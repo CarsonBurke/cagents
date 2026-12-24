@@ -2698,12 +2698,12 @@ pub(super) fn project_view<'a>(
     // expanded header there repeats none of it. Otherwise an expanded header
     // says only what none of the rows drawn under it does: a Folder root,
     // which has no row in the sidebar, whatever the checkout
-    // display, and for hidden checkouts news of a pane a search leaves out
-    // or of no pane at all.
+    // display, for hidden checkouts news of a pane a search leaves out
+    // or of no pane at all, and always a request no open pane shows.
     let header_attention = if !expanded {
         nav.shown_attention(nav.project_attention(project_id))
     } else if attention_list {
-        AttentionSummary::default()
+        nav.project_requests(project_id)
     } else if nav.lists_panes(entity) || entity.kind == ProjectKind::Folder {
         undrawn_attention(
             nav,
@@ -2714,7 +2714,7 @@ pub(super) fn project_view<'a>(
     } else if !nav.shows_checkouts(project_id) {
         nav.project_attention(project_id)
     } else {
-        AttentionSummary::default()
+        nav.project_requests(project_id)
     };
     // A folded header speaks for every row under it, loop marks and what
     // stopped chats left too, and a Folder's for its root, which has no row
@@ -3179,7 +3179,8 @@ fn compact_project<'a>(
     // own and hidden checkouts leave their panes' rows, so the chip keeps
     // what no drawn channel or pane carries. The Attention list draws every
     // row it counts, in its main section or Working, so its chip
-    // repeats none of them, as the expanded header does not.
+    // repeats none of them, as the expanded header does not, and adds only
+    // the requests no open pane shows.
     let badge = if members.is_empty() {
         Some(nav.project_attention(entity.id))
     } else if nav.lists_panes(entity)
@@ -3192,7 +3193,7 @@ fn compact_project<'a>(
             project.cards.iter().copied(),
         ))
     } else {
-        None
+        Some(nav.project_requests(entity.id))
     };
     // A chip with nothing under it speaks for every row it folds, and a
     // Folder's in All for its root.

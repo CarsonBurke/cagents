@@ -802,7 +802,11 @@ pub(super) fn filtered_projects<'a>(
                         || !channels.is_empty()
                         || !cards.is_empty()
                 }
-                SidebarFilter::Attention => !channels.is_empty() || !cards.is_empty(),
+                SidebarFilter::Attention => {
+                    !channels.is_empty()
+                        || !cards.is_empty()
+                        || project_matches && nav.project_requests(project.id).needs_attention()
+                }
             };
             (visible || !project.operations.is_empty()).then_some(FilteredProject {
                 project,

@@ -818,6 +818,16 @@ impl SidebarState {
         !changed.is_empty()
     }
 
+    /// Replaces how many requests of each project wait for the user's approval
+    /// with no open pane to show them. Returns whether any changed.
+    pub fn set_project_requests(&mut self, requests: BTreeMap<ProjectId, usize>) -> bool {
+        if self.nav.project_requests == requests {
+            return false;
+        }
+        self.nav.project_requests = requests;
+        true
+    }
+
     /// Replaces the cards whose agent goes on by itself once its account has
     /// usage again. Returns whether any card's attention changed.
     pub fn set_usage_waits(&mut self, cards: BTreeSet<CardId>) -> bool {

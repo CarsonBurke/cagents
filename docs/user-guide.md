@@ -1595,8 +1595,8 @@ The definition is saved separately from schedules. The request appears in the
 conversation that asked for it, between its transcript and composer (above the
 terminal, for an agent in a terminal), and the sidebar marks that conversation,
 its channel and its project as waiting for your approval, whichever project the
-window shows. A request whose conversation isn't open appears at the top of
-the window while that project is shown. **Review request** opens **Approve scheduled work?** with the saved prompt,
+window shows. A request whose conversation isn't open marks its project, and
+appears at the top of the window while that project is shown. **Review request** opens **Approve scheduled work?** with the saved prompt,
 schedule and timezone, directory, channel, account, model, permissions, and any
 shell precheck. **Approve and enable** atomically creates the schedule and its
 approval receipt; **Decline** creates no schedule. The waiting conversation

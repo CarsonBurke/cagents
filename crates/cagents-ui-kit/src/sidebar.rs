@@ -3409,6 +3409,9 @@ struct NavigationListState {
     long_titles: crate::settings::SidebarTitles,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
     raw_project_attention: BTreeMap<ProjectId, AttentionSummary>,
+    /// How many requests of each project wait for the user's approval with no
+    /// open pane to show them. Only the project's own mark tells of them.
+    project_requests: BTreeMap<ProjectId, usize>,
     /// Clean display maps from the latest [`AttentionProjection`]; `None`
     /// while no clean projection is available.
     projected_attention: Option<ProjectedAttention>,
@@ -3780,10 +3783,28 @@ impl NavigationListState {
     }
 
     fn project_attention(&self, project: ProjectId) -> AttentionSummary {
-        self.project_attention_map()
+        let mut attention = self
+            .project_attention_map()
             .get(&project)
             .copied()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        attention.add(self.project_requests(project));
+        attention
+    }
+
+    /// The project's requests that no open pane shows, which no row under its
+    /// header tells of either.
+    fn project_requests(&self, project: ProjectId) -> AttentionSummary {
+        let requests = self
+            .project_requests
+            .get(&project)
+            .copied()
+            .unwrap_or_default();
+        AttentionSummary {
+            waiting: requests,
+            approval: requests,
+            ..AttentionSummary::default()
+        }
     }
 
     /// How much of their project's attention the rows of `channels` speak

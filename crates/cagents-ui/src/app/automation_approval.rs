@@ -17,8 +17,8 @@ pub(super) struct State {
     /// conversation that asked for it. A request whose conversation no pane
     /// here holds has none.
     request_cards: HashMap<uuid::Uuid, CardId>,
-    /// The live sessions continuing each asking conversation, as last read.
-    askers: HashMap<crate::agent_execution::Lineage, Vec<crate::model::TerminalId>>,
+    /// The asking conversations, as last read.
+    askers: HashMap<crate::agent_execution::Lineage, Asker>,
     /// The definition each request to change a saved command would replace,
     /// by request.
     replaced: HashMap<uuid::Uuid, crate::commands::Definition>,
@@ -159,6 +159,15 @@ fn sessions_fingerprint(cards: &HashMap<TerminalId, Option<CardId>>) -> u64 {
         .fold(0, |digest, (session, _)| digest ^ hasher.hash_one(session))
 }
 
+/// A conversation that asked for something only the user can approve.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Asker {
+    /// The live sessions continuing it, which a relaunch or recovery gives a
+    /// new ID.
+    sessions: Vec<TerminalId>,
+    title: Option<String>,
+}
+
 /// What one read of pending requests found.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pending {
@@ -169,9 +178,8 @@ pub struct Pending {
     /// Whether saved-command requests could not be read this time. Previously
     /// read command requests stay offered.
     commands_unread: bool,
-    /// The live sessions continuing each asking conversation, which a
-    /// relaunch or recovery gives a new ID.
-    askers: HashMap<crate::agent_execution::Lineage, Vec<crate::model::TerminalId>>,
+    /// The asking conversations with a live session.
+    askers: HashMap<crate::agent_execution::Lineage, Asker>,
     /// The definition each request to change a saved command would replace,
     /// by request, where it is still the revision the agent changed.
     replaced: HashMap<uuid::Uuid, crate::commands::Definition>,
@@ -364,11 +372,12 @@ fn pending_proposals(
             Ok(directory) => {
                 for entry in directory.caller.into_iter().chain(directory.sessions) {
                     if lineages.contains(&entry.lineage) {
-                        pending
-                            .askers
-                            .entry(entry.lineage)
-                            .or_default()
-                            .push(entry.id);
+                        let asker = pending.askers.entry(entry.lineage).or_default();
+                        asker.sessions.push(entry.id);
+                        asker.title = asker
+                            .title
+                            .take()
+                            .or(entry.title.filter(|title| !title.trim().is_empty()));
                     }
                 }
             }
@@ -520,6 +529,15 @@ fn placement_description(proposal: &crate::automations::Proposal) -> String {
                 .unwrap_or("Selected channel")
         ),
         None => "New channel named after this automation".into(),
+    }
+}
+
+/// What the notice of one request says of the others behind it.
+fn more_requests(more: usize) -> Option<String> {
+    match more {
+        0 => None,
+        1 => Some("1 more request is waiting.".to_owned()),
+        more => Some(format!("{more} more requests are waiting.")),
     }
 }
 
@@ -1017,7 +1035,7 @@ impl Cagents {
                     .askers
                     .get(&parent)
                     .into_iter()
-                    .flatten()
+                    .flat_map(|asker| &asker.sessions)
                     .chain(std::iter::once(&parent.0))
                     .find_map(|session| cards.get(session).copied().flatten())
                 {
@@ -1044,7 +1062,22 @@ impl Cagents {
         let marked = request_cards.values().copied().collect();
         self.automation_approval.request_cards = request_cards;
         self.sync_pending_proposal_views();
-        if self.sidebar_state.set_approval_requests(marked) {
+        // One no open pane shows marks its project, which leads to the
+        // workspace whose notice offers it.
+        let mut unplaced: BTreeMap<ProjectId, usize> = BTreeMap::new();
+        for proposal in &self.automation_approval.available {
+            if let Some(repository) = proposal.repository()
+                && !self.request_has_pane(proposal)
+            {
+                for project in &self.sidebar_model.projects {
+                    if project.repository == repository {
+                        *unplaced.entry(project.id).or_default() += 1;
+                    }
+                }
+            }
+        }
+        let projects_changed = self.sidebar_state.set_project_requests(unplaced);
+        if self.sidebar_state.set_approval_requests(marked) || projects_changed {
             self.refresh_sidebar_channels();
         }
     }
@@ -1161,17 +1194,17 @@ impl Cagents {
     /// since it asked: a notice heading the workspace, since there is no
     /// conversation to show it in.
     pub(super) fn automation_request_notice(&self) -> Element<'_, Message> {
-        let Some(proposal) = self.unplaced_automation_request() else {
+        let mut requests = self.unplaced_automation_requests();
+        let Some(proposal) = requests.next() else {
             return iced::widget::Space::new().height(Length::Shrink).into();
         };
+        let more = requests.count();
+        let asked = self.unplaced_request_origin(proposal);
         let severity = NoticeSeverity::Warning;
         let (title, detail, review_name) = match proposal {
             Proposal::Automation(automation) => (
                 format!("Scheduled work requested: {}", automation.definition.name),
-                format!(
-                    "Asked by a chat that isn't open here. {}",
-                    request_schedule(automation)
-                ),
+                format!("{asked} {}", request_schedule(automation)),
                 format!(
                     "Review the request to schedule {}",
                     automation.definition.name
@@ -1180,7 +1213,7 @@ impl Cagents {
             Proposal::Command(command) => (
                 format!("Saved command requested: {}", command.definition.name),
                 format!(
-                    "Asked by a chat that isn't open here. {}",
+                    "{asked} {}",
                     command_change_summary(
                         command,
                         &self.commands.rows,
@@ -1196,6 +1229,7 @@ impl Cagents {
         notice_surface(
             severity,
             widget::column::with_children(vec![notice_body(title), notice_surface_details(detail)])
+                .push_maybe(more_requests(more).map(notice_surface_details))
                 .spacing(space::XXS)
                 .width(Length::Fill)
                 .into(),
@@ -1211,23 +1245,42 @@ impl Cagents {
         )
     }
 
-    /// The oldest pending request that no open pane here shows (matching the
-    /// active project for automations, or any workspace for saved commands).
-    fn unplaced_automation_request(&self) -> Option<&Proposal> {
+    /// Who asked for `proposal`, which no open pane shows.
+    fn unplaced_request_origin(&self, proposal: &Proposal) -> String {
+        proposal
+            .asker_lineage()
+            .and_then(|asker| self.automation_approval.askers.get(&asker))
+            .and_then(|asker| asker.title.as_deref())
+            .map_or_else(
+                || "Asked by a chat that isn't open here.".to_owned(),
+                |title| format!("Asked by “{title}”, which isn't open here."),
+            )
+    }
+
+    /// Whether an open pane here shows `proposal`.
+    fn request_has_pane(&self, proposal: &Proposal) -> bool {
+        self.automation_approval
+            .request_cards
+            .get(&proposal.id())
+            .and_then(|card| self.card_state(*card))
+            .is_some_and(|card| card.existence.is_open())
+    }
+
+    /// The pending requests that no open pane here shows, oldest first
+    /// (matching the active project for automations, or any workspace for
+    /// saved commands).
+    fn unplaced_automation_requests(&self) -> impl Iterator<Item = &Proposal> {
         let active_repository = self.approval_repository();
-        self.automation_approval.available.iter().find(|proposal| {
-            let scope_matches = match proposal.repository() {
-                Some(repository) => active_repository == Some(repository),
-                None => true,
-            };
-            scope_matches
-                && !self
-                    .automation_approval
-                    .request_cards
-                    .get(&proposal.id())
-                    .and_then(|card| self.card_state(*card))
-                    .is_some_and(|card| card.existence.is_open())
-        })
+        self.automation_approval
+            .available
+            .iter()
+            .filter(move |proposal| {
+                let scope_matches = match proposal.repository() {
+                    Some(repository) => active_repository == Some(repository),
+                    None => true,
+                };
+                scope_matches && !self.request_has_pane(proposal)
+            })
     }
 
     /// A timer runs only while a focused window owes a read it could not
@@ -1498,9 +1551,9 @@ impl Cagents {
                 for proposal in &available {
                     if let Some(parent) = proposal.asker_lineage()
                         && !askers.contains_key(&parent)
-                        && let Some(sessions) = previous.get(&parent)
+                        && let Some(asker) = previous.get(&parent)
                     {
-                        askers.insert(parent, sessions.clone());
+                        askers.insert(parent, asker.clone());
                     }
                 }
                 self.automation_approval.askers = askers;
@@ -2510,13 +2563,19 @@ mod tests {
             Some(crate::sidebar::AttentionState::Approval)
         );
         assert_eq!(
-            app.unplaced_automation_request().map(Proposal::id),
+            app.unplaced_automation_requests().next().map(Proposal::id),
             Some(unplaced.id)
+        );
+        // It marks its project, which no pane's row does for it.
+        let project = app.sidebar_model.projects.last().unwrap().id;
+        assert_eq!(
+            app.sidebar_state.project_attention(project).state(),
+            Some(crate::sidebar::AttentionState::Approval)
         );
         // Another project shown: its unplaced request does not head it.
         list_project(&mut app, "/second");
         app.active_workspace = Some("/second".into());
-        assert!(app.unplaced_automation_request().is_none());
+        assert!(app.unplaced_automation_requests().next().is_none());
         app.active_workspace = Some("/fixture".into());
 
         // Deciding the request takes it and its mark away.
@@ -2543,8 +2602,29 @@ mod tests {
         );
         assert_eq!(
             app.automation_approval.available,
-            vec![Proposal::from(unplaced)]
+            vec![Proposal::from(unplaced.clone())]
         );
+        let request = Proposal::from(unplaced);
+        assert_eq!(
+            app.unplaced_request_origin(&request),
+            "Asked by a chat that isn't open here."
+        );
+        app.automation_approval.askers.insert(
+            request.asker_lineage().unwrap(),
+            Asker {
+                sessions: Vec::new(),
+                title: Some("Tidy the backlog".into()),
+            },
+        );
+        assert_eq!(
+            app.unplaced_request_origin(&request),
+            "Asked by “Tidy the backlog”, which isn't open here."
+        );
+        // Its project keeps its mark until it is decided too.
+        assert_eq!(app.sidebar_state.project_attention(project).approval, 1);
+        app.automation_approval.available.clear();
+        app.reproject_automation_requests();
+        assert_eq!(app.sidebar_state.project_attention(project).approval, 0);
     }
 
     /// A conversation relaunched or recovered since it asked continues under
@@ -2575,7 +2655,13 @@ mod tests {
                 ],
                 unread: Vec::new(),
                 commands_unread: false,
-                askers: HashMap::from([(first, vec![current])]),
+                askers: HashMap::from([(
+                    first,
+                    Asker {
+                        sessions: vec![current],
+                        title: None,
+                    },
+                )]),
                 replaced: HashMap::new(),
             })),
         }));
@@ -2586,7 +2672,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [asked.id]
         );
-        assert!(app.unplaced_automation_request().is_none());
+        assert!(app.unplaced_automation_requests().next().is_none());
         assert!(!app.automation_approval_read_owed());
 
         // The second project refuses: its request stays offered, and the
@@ -2599,7 +2685,13 @@ mod tests {
                 proposals: vec![Proposal::from(asked.clone())],
                 unread: vec!["/second".into()],
                 commands_unread: false,
-                askers: HashMap::from([(first, vec![current])]),
+                askers: HashMap::from([(
+                    first,
+                    Asker {
+                        sessions: vec![current],
+                        title: None,
+                    },
+                )]),
                 replaced: HashMap::new(),
             })),
         }));
@@ -3339,7 +3431,7 @@ mod tests {
         );
         // The unplaced command proposal remains available and surfaces as workspace notice.
         assert_eq!(
-            app.unplaced_automation_request().map(Proposal::id),
+            app.unplaced_automation_requests().next().map(Proposal::id),
             Some(automation.id)
         );
         // Remove the automation proposal so the unplaced command proposal heads the workspace.
@@ -3347,7 +3439,7 @@ mod tests {
             .available
             .retain(|proposal| proposal.id() != automation.id);
         assert_eq!(
-            app.unplaced_automation_request().map(Proposal::id),
+            app.unplaced_automation_requests().next().map(Proposal::id),
             Some(unplaced.id)
         );
 

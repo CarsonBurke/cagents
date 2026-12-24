@@ -21207,3 +21207,29 @@ fn attention_decisions_bar_shows_count_refresh_and_holds_height_under_hover() {
         names(&state)
     );
 }
+
+/// A request that no open pane shows has no row of its own, so its project's
+/// header tells of it, folded or open, and the Attention list names the project.
+#[test]
+fn a_project_tells_of_its_requests_that_no_pane_shows() {
+    let entry = project();
+    let id = entry.id;
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    let mut state = SidebarState::default();
+    let quiet = sidebar_props(&model, &state);
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    assert!(filtered_projects(&model, &state, false).is_empty());
+
+    assert!(state.set_project_requests(BTreeMap::from([(id, 2)])));
+    assert!(!state.set_project_requests(BTreeMap::from([(id, 2)])));
+    let attention = state.project_attention(id);
+    assert_eq!(attention.state(), Some(AttentionState::Approval));
+    assert_eq!(attention.approval, 2);
+    assert_eq!(filtered_projects(&model, &state, false).len(), 1);
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::All));
+    assert_ne!(quiet, sidebar_props(&model, &state));
+
+    assert!(state.set_project_requests(BTreeMap::new()));
+    assert_eq!(state.project_attention(id).state(), None);
+    assert_eq!(quiet, sidebar_props(&model, &state));
+}
