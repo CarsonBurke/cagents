@@ -541,6 +541,27 @@ fn remote_association_requires_public_github_or_a_known_enterprise_host() {
 }
 
 #[test]
+fn only_a_failure_to_connect_blames_the_connection() {
+    for (detail, connection) in [
+        ("gh: error connecting to api.github.com", true),
+        (
+            "gh: GraphQL: Could not resolve to a Repository with the name 'o/r'. (repository)",
+            false,
+        ),
+    ] {
+        let failed = GitHubAvailability::Failed {
+            detail: detail.into(),
+        };
+        let guidance = failed.guidance();
+        assert!(guidance.contains(detail), "{guidance}");
+        for said in [failed.label(), &guidance] {
+            assert_eq!(said.contains("Check your connection"), connection, "{said}");
+            assert_eq!(said.contains("gh auth status"), !connection, "{said}");
+        }
+    }
+}
+
+#[test]
 fn only_what_the_person_can_change_or_wait_out_is_a_refusal() {
     for availability in [
         GitHubAvailability::MissingCli,
@@ -1033,6 +1054,20 @@ fn a_refused_creation_is_told_from_an_unknown_one() {
         (
             "pull request create failed: GraphQL: octo does not have the correct permissions to execute `CreatePullRequest` (createPullRequest)\n",
             Some(CreationRefusal::NotAllowed),
+        ),
+        // The mutation ran, so there is a pull request.
+        (
+            "pull request create failed: GraphQL: Resource not accessible by integration (createPullRequest.pullRequest)\n",
+            None,
+        ),
+        (
+            "pull request create failed: GraphQL: Resource not accessible by integration (createPullRequest), Resource not accessible by integration (createPullRequest.pullRequest.id)\n",
+            None,
+        ),
+        // It isn't said to be the mutation that was refused.
+        (
+            "pull request create failed: GraphQL: Resource not accessible by integration (repository.id)\n",
+            None,
         ),
         (
             "pull request create failed: GraphQL: Something went wrong while executing your query.\n",

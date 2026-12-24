@@ -227,18 +227,15 @@ fn an_older_device_says_to_update_it() {
 #[test]
 fn a_device_read_failure_is_shown_as_github_unavailable() {
     let mut device = Device::new();
-    device.read(Err("gh: connection refused".into()));
+    device.read(Err(
+        "gh: dial tcp 192.0.2.1:443: connect: connection refused".into(),
+    ));
+    let reason = "Could not connect to GitHub. Check your connection and try again.";
     assert_eq!(
         device.project().github_offer(),
-        GitHubOffer::Refused("Could not connect to GitHub. Check your connection and try again.")
+        GitHubOffer::Refused(reason)
     );
-    assert_eq!(
-        device.project().github_status,
-        GitHubAvailability::Failed {
-            detail: String::new()
-        }
-        .label()
-    );
+    assert_eq!(device.project().github_status, reason);
     drop(device.app.open_device_github(device.project_id));
     let shown = device
         .app

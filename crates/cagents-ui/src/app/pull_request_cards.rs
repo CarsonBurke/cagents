@@ -874,7 +874,7 @@ pub(super) fn not_created_notice(failure: &crate::process::ProcessFailure) -> Tr
             }
             CreationRefusal::NothingToMerge => "The head branch has no commits that the base doesn't have. Commit and push your changes, then try again.".into(),
             CreationRefusal::NotAllowed => {
-                "Your GitHub account can't create pull requests in this repository.".into()
+                "This GitHub sign-in isn't allowed to create pull requests here. Check its access.".into()
             }
         };
         return TransientNotice::failure(Raised::Asked, message, failure);

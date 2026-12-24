@@ -914,6 +914,11 @@ impl CreationRefusal {
         }
         // gh says "update failed" once there is a pull request.
         let (_, reason) = said.split_once("pull request create failed:")?;
+        // gh names the field each error is about. One beneath the mutation
+        // means it ran, and only reading what it made was refused.
+        if reason.contains("(createPullRequest.") {
+            return None;
+        }
         let says = |phrase: &str| reason.contains(phrase);
         // GitHub lists everything a missing branch leads to, "No commits
         // between" included, so the branches come first.
@@ -926,10 +931,13 @@ impl CreationRefusal {
             Some(Self::NothingToMerge)
         } else if says("A pull request already exists") {
             Some(Self::AlreadyOpen { url: None })
-        } else if says("Resource not accessible")
-            || says("must be a collaborator")
-            || says("does not have the correct permissions")
+        } else if says("(createPullRequest)")
+            && (says("Resource not accessible")
+                || says("must be a collaborator")
+                || says("does not have the correct permissions"))
         {
+            // Reading anything can be refused in these words, so they count
+            // only of the mutation itself.
             Some(Self::NotAllowed)
         } else {
             None
@@ -1666,8 +1674,11 @@ impl GitHubAvailability {
             }
             Self::Loading { .. } => "Connecting to GitHub…".into(),
             Self::RateLimited { limit } => limit.to_string(),
-            Self::Failed { detail } => {
+            Self::Failed { detail } if is_connection_failure(detail) => {
                 format!("Could not connect to GitHub: {detail}. Check your connection and try again.")
+            }
+            Self::Failed { detail } => {
+                format!("GitHub CLI couldn't read this repository: {detail}. Check your access with gh auth status.")
             }
             Self::Ready { .. } => self.label().into(),
         }
@@ -1692,8 +1703,11 @@ impl GitHubAvailability {
             }
             Self::Ready { .. } => "GitHub is up to date.",
             Self::RateLimited { .. } => "GitHub rate limit reached. Waiting until reset.",
-            Self::Failed { .. } => {
+            Self::Failed { detail } if is_connection_failure(detail) => {
                 "Could not connect to GitHub. Check your connection and try again."
+            }
+            Self::Failed { .. } => {
+                "GitHub CLI couldn't read this repository. Check your access with gh auth status."
             }
         }
     }
