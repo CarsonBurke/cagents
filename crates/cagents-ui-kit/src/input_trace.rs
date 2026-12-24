@@ -99,6 +99,7 @@ fn marked<'a, Message: 'static>(
     let size = content.as_widget().size();
     cosmic::widget::container(content)
         .id(part.clone())
+        .class(crate::design::transparent())
         .width(size.width)
         .height(size.height)
         .into()
