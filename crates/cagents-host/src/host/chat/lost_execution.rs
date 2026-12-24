@@ -117,6 +117,43 @@ pub(super) fn refuse_scheduled_agent(host: &SharedHost, session: &Session) -> Re
     Ok(())
 }
 
+/// Whether nothing of `session` still runs, whose helper left no word of how
+/// it ended. True only while the caller claims the conversation, as an exact
+/// close does; see [`settle_lost_execution`].
+pub(in crate::host) fn nothing_runs(host: &SharedHost, session: &Session) -> Result<bool, String> {
+    let proof = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !claimed_for_close(&state, session) {
+            return Ok(false);
+        }
+        state.proof().clone()
+    };
+    Ok(what_holds(host, session, &proof)?.is_none())
+}
+
+/// Holds an automation's lost agent while its close commits, where its helper
+/// left no word and [`nothing_runs`] of it. `None` leaves it to the ordinary
+/// close, whose refusal says what holds it.
+pub(in crate::host) fn fence_lost_automation(
+    host: &SharedHost,
+    session: &Session,
+    console: Option<&crate::model::TerminalSession>,
+) -> Result<Option<LostHolderFence>, String> {
+    let Ok(fence) = reserve_unhosted_allocation(host, session, console) else {
+        return Ok(None);
+    };
+    Ok(nothing_runs(host, session)?.then_some(LostHolderFence(fence)))
+}
+
+/// Lets go of what was kept for `session` until its helper answered, once its
+/// close or release is saved. The caller still claims the conversation.
+pub(in crate::host) fn let_go_of_lost(host: &SharedHost, session: &Session) {
+    let _ = return_listener_allocation(session);
+    host.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .settle_native_adoption(session.id);
+}
+
 /// Gives back the listener allocation of a Codex conversation whose provider
 /// has ended, as its holder does when it releases. A holder that died never
 /// will, and its directory would outlive the conversation. An endpoint that

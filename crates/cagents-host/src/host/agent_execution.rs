@@ -3789,6 +3789,14 @@ pub(super) fn close_owned(
                     // commits. An unconfirmed launch has no such process to
                     // reason about, and stays with the refusal below.
                     lost_holder_fence = Some(fence_lost_agent(host, &agent, session)?);
+                } else if pending.is_none()
+                    && matches!(agent.origin, Origin::Automation { .. })
+                    && let Some(fence) =
+                        super::chat::fence_lost_automation(host, session, agent.console.as_ref())?
+                {
+                    // Its helper went with an earlier daemon, as in a crash,
+                    // so nobody can say how it ended.
+                    lost_holder_fence = Some(fence);
                 } else {
                     let startup = host.execution_startups().get(&id);
                     if let Some((expected, context)) = startup {
@@ -3849,6 +3857,12 @@ pub(super) fn close_owned(
     }
     let result = store.close_agent(&origin, id)?;
     drop(store);
+    if let (Some(_), Some(HostedSession::Chat(session))) = (&lost_holder_fence, &agent.session) {
+        super::chat::let_go_of_lost(host, session);
+        // An update may have left it unattached; closed, it owes no answer.
+        super::state::retire_unattached_upgrade_chat(host, session.id);
+        super::state::retire_recovered_upgrade_chat(host, session.id);
+    }
     drop(lost_holder_fence);
     host.execution_startups().remove(&id);
     retire_closed_agent_attention(host, agent.session.as_ref().or(pending.as_ref()));

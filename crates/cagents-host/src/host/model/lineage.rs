@@ -8,6 +8,7 @@ use crate::{
     chat::Session,
     model::{CardId, ChannelId, TerminalId},
     terminal_ipc::PaneResumeOrigin,
+    workspace_model::views::Scope,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::BTreeMap;
@@ -302,19 +303,33 @@ impl Registry {
     /// pane, or the channel or project it is in. One that merely ended, or
     /// that no window ever showed, was not put away.
     pub(in crate::host) fn was_put_away(&self, agent: &Agent) -> Result<bool, String> {
-        if agent.closed || !super::views::exists(&self.db, &agent.placement)? {
-            return Ok(true);
+        Ok(self.how_put_away(agent)?.is_some())
+    }
+
+    /// What someone did that put `agent` away, as its waiting run ends with;
+    /// see [`Self::was_put_away`].
+    pub(super) fn how_put_away(&self, agent: &Agent) -> Result<Option<&'static str>, String> {
+        const CHAT: &str = "Its chat was closed while it waited to go on";
+        if !super::views::exists(&self.db, &agent.placement)? {
+            return Ok(Some(match agent.placement {
+                Scope::Channel(_) => "Its channel was deleted while it waited to go on",
+                Scope::Worktree { .. } => "Its project was closed while it waited to go on",
+            }));
+        }
+        if agent.closed {
+            return Ok(Some(CHAT));
         }
         // Closing the pane of a chat that nothing runs can leave the agent's
         // record open.
         if !super::views::store::is_retired(&self.db, CardId::from_uuid(agent.id.as_uuid()))? {
-            return Ok(false);
+            return Ok(None);
         }
         // The person may have opened its conversation in another pane since.
-        Ok(match &agent.session {
-            Some(session) => self.chat_placement(session.id())?.panes.is_empty(),
-            None => true,
-        })
+        let shown = match &agent.session {
+            Some(session) => !self.chat_placement(session.id())?.panes.is_empty(),
+            None => false,
+        };
+        Ok((!shown).then_some(CHAT))
     }
 
     /// Whether a message to `agent`'s conversation becomes one of its runs;
