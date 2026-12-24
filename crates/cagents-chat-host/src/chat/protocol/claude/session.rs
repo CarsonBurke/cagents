@@ -1012,14 +1012,15 @@ impl Claude {
     }
     /// The status of the turn. A Stop decides the turn, and a compaction
     /// holds it until it ends: what else the turn reports meanwhile, such as
-    /// a queued message's progress, waits beneath them.
+    /// a queued message's progress, waits beneath them. A request that is made
+    /// again holds up either work.
     pub(super) fn turn_status(&self) -> Event {
         let detail = if self.stopping() {
             chat::TURN_STOPPING
-        } else if self.activity.is_compacting() {
-            COMPACTING
         } else if let Some(again) = &self.trying_again {
             again
+        } else if self.activity.is_compacting() {
+            COMPACTING
         } else if self.compaction_failed {
             COMPACTION_FAILED
         } else if self.reported.is_empty() {
@@ -1031,8 +1032,8 @@ impl Claude {
         self.activity.status(detail)
     }
     /// Claude Code's request failed and it makes it again by itself, which it
-    /// does for minutes when the network is gone. The first time is soon over
-    /// and says nothing.
+    /// does for minutes when the network is gone. A first time that is soon
+    /// over says nothing. One of a subagent comes as its tool's progress.
     pub(super) fn try_again(&mut self, frame: &Value, step: &mut Step) {
         if frame["parent_tool_use_id"]
             .as_str()
@@ -1041,11 +1042,16 @@ impl Claude {
         {
             return;
         }
-        let (Some(attempt @ 2..), Some(most)) =
+        let (Some(attempt), Some(most)) =
             (frame["attempt"].as_u64(), frame["max_retries"].as_u64())
         else {
             return;
         };
+        // Such as a wait for a usage limit, or for an answer that never began.
+        let long = most == 1 || frame["retry_delay_ms"].as_u64() >= Some(5_000);
+        if attempt < 2 && !long {
+            return;
+        }
         let why = match frame["error_status"].as_u64() {
             // It got no answer at all.
             None => "Can't reach Claude",
@@ -1082,6 +1088,7 @@ impl Claude {
             Some("compacting") => {
                 if self.activity.is_compacting() {
                     // Claude Code repeats it while the compaction runs.
+                    self.answered(step);
                     return;
                 }
                 // Claude Code compacts only within a turn. One that it
@@ -1136,6 +1143,7 @@ impl Claude {
             return;
         }
         self.activity.set_compacting(false);
+        self.trying_again = None;
         self.compaction_failed = failed;
         step.events.push(self.turn_status());
     }

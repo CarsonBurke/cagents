@@ -3053,7 +3053,9 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
                 phase: chat::Phase::Final,
             },
         );
-        Arc::make_mut(&mut tool_rt.snapshot).items.push(reply);
+        Arc::make_mut(&mut tool_rt.snapshot)
+            .items
+            .push(Arc::new(reply));
         let (_, label) = tool_rt.timeline_activity(false, None).unwrap();
         assert_eq!(label, again);
     }

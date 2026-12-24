@@ -996,9 +996,13 @@ fn a_request_claude_code_makes_again_says_why_until_it_is_answered() {
     };
     let mut adapter = working();
     assert!(adapter.receive(retry(1, None)).unwrap().events.is_empty());
-    let mut child = retry(2, None);
-    child["parent_tool_use_id"] = json!("child");
-    assert!(adapter.receive(child).unwrap().events.is_empty());
+    // Unless the wait is long.
+    let mut long = retry(1, Some(429));
+    long["retry_delay_ms"] = json!(3_600_000);
+    assert_eq!(
+        shown(&adapter.receive(long).unwrap()),
+        Some((true, "Claude is limiting requests. Trying again (1 of 10)"))
+    );
     let lost = "Can't reach Claude. Trying again (3 of 10)";
     let step = adapter.receive(retry(3, None)).unwrap();
     assert_eq!(shown(&step), Some((true, lost)));
@@ -1020,6 +1024,14 @@ fn a_request_claude_code_makes_again_says_why_until_it_is_answered() {
         )
         .unwrap();
     assert_eq!(shown(&answer), Some((true, WORKING)));
+
+    // A compaction makes requests too.
+    let status = |status: Option<&str>| json!({"type":"system","subtype":"status","status":status});
+    adapter.receive(status(Some("compacting"))).unwrap();
+    let held = adapter.receive(retry(3, None)).unwrap();
+    assert_eq!(shown(&held), Some((true, lost)));
+    let over = adapter.receive(status(None)).unwrap();
+    assert_eq!(shown(&over), Some((true, WORKING)));
 
     // One that gives up ends the turn.
     adapter.receive(retry(2, None)).unwrap();
