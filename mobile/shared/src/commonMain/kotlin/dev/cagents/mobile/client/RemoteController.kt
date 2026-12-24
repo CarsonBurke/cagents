@@ -1279,11 +1279,17 @@ class RemoteController(
         /** How long nothing has moved since [since]. */
         fun quiet(since: TimeMark = asked) = minOf(since.elapsedNow(), bridge.quietFor(), sinceSent())
 
+        /**
+         * [limit], or the whole deadline where something slow to leave goes
+         * ahead of the check: a slow link takes it in steps seconds apart.
+         */
+        fun patience(limit: Duration) = if (bridge.heldUp(config.pingTimeout)) config.pingTimeout else limit
+
         // Silence while the check waits says, before its deadline, that the
         // computer may be gone; anything heard meanwhile says it isn't.
         val silence = launch {
             while (true) {
-                val wait = config.unresponsiveAfter - quiet()
+                val wait = patience(config.unresponsiveAfter) - quiet()
                 if (wait.isPositive()) {
                     answering(bridge)
                     delay(wait)
@@ -1316,9 +1322,7 @@ class RemoteController(
                 // However busy the connection, an answer stuck behind it this
                 // long is one that isn't coming: a fresh connection is.
                 val latest = config.pingTimeout * PING_GIVE_UP - minOf(asked.elapsedNow(), sinceSent())
-                // The end of what was slow to leave goes ahead of the check, which takes more than the short limit.
-                val heldUp = bridge.lastHeldUp?.let { it.elapsedNow() < config.pingTimeout } == true
-                val left = minOf((if (heldUp) config.pingTimeout else limit) - quiet(since), latest)
+                val left = minOf(patience(limit) - quiet(since), latest)
                 if (!left.isPositive()) return null
                 withTimeoutOrNull(left) { wait() }?.let { return it }
             }

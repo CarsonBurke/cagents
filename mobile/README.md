@@ -286,8 +286,8 @@ later), then:
    goes once the app has the computer's list again. The check is then tried
    again once there is a network, with growing pauses for about an hour,
    unless only the person can mend what failed. Until one works, the
-   notifications already showing stay. A new wake is checked at once
-   meanwhile.
+   notifications already showing stay. A new wake is checked without
+   waiting for the next try.
 
 Turning it off, or blocking the app's notifications or the "Agents need you"
 channel, unsubscribes and tells the computer with `notifications.unregister`

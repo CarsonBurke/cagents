@@ -22,6 +22,8 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerializationException
@@ -73,10 +75,12 @@ class BridgeSession(
     @kotlin.concurrent.Volatile
     private var lastSent: TimeMark = timeSource.markNow()
 
-    /** When a line last took a while to leave, waiting its turn included: the end of it may still be on its way. */
+    /** Since when each line other than a check has been leaving, waiting its turn included. */
+    private val leaving = MutableStateFlow<Map<Long, TimeMark>>(emptyMap())
+
+    /** When a line last took a while to leave: the end of it may still be on its way. */
     @kotlin.concurrent.Volatile
-    var lastHeldUp: TimeMark? = null
-        private set
+    private var lastHeldUp: TimeMark? = null
 
     /** What its messages go to, as the computer names it, once it has answered; null when it can't be asked after one. */
     @kotlin.concurrent.Volatile
@@ -135,7 +139,12 @@ class BridgeSession(
         try {
             try {
                 val asked = timeSource.markNow()
-                channel.writeLine(encodeRequest(id, call))
+                if (call != Call.Ping) leaving.update { it + (id to asked) }
+                try {
+                    channel.writeLine(encodeRequest(id, call))
+                } finally {
+                    leaving.update { it - id }
+                }
                 val sent = timeSource.markNow()
                 lastSent = sent
                 if (asked.elapsedNow() >= HELD_UP) lastHeldUp = sent
@@ -248,6 +257,10 @@ class BridgeSession(
 
     /** When the network last took bytes of a line being written; see [LineChannel.lastWritten]. */
     val lastWritten: TimeMark? get() = channel.lastWritten
+
+    /** Whether something such as a photo is slow to leave, or was less than [recent] ago. */
+    fun heldUp(recent: Duration): Boolean =
+        leaving.value.values.any { it.elapsedNow() >= HELD_UP } || lastHeldUp?.let { it.elapsedNow() < recent } == true
 
     /** How long this side has sent nothing. */
     fun silentFor(): Duration = lastSent.elapsedNow()

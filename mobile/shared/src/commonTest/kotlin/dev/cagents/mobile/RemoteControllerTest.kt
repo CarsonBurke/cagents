@@ -1570,12 +1570,14 @@ class RemoteControllerTest {
     fun aPhotoStillLeavingKeepsTheConnection() = runTest {
         val controller = controller(ControllerConfig(pingInterval = 10.seconds, pingTimeout = 10.seconds, unresponsiveAfter = 3.seconds))
         val (connection, leaves) = sendingAPhoto(controller)
-        // Far longer than any deadline, with a keepalive waiting behind it.
-        repeat(30) {
-            advanceTimeBy(2.seconds)
-            connection.drain(testScheduler.timeSource.markNow())
+        // Far longer than any deadline, with a keepalive waiting behind it, and the app opened again meanwhile.
+        repeat(20) { step ->
+            advanceTimeBy(6.seconds)
             runCurrent()
             assertTrue(controller.state.value.live)
+            connection.drain(testScheduler.timeSource.markNow())
+            if (step == 10) controller.checkConnection()
+            runCurrent()
         }
         leaves.complete(Unit)
         val photo = connection.next()
