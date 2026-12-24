@@ -1664,8 +1664,10 @@ impl Cagents {
             );
         }
         // An inspector's related automation says how soon it runs, which the
-        // daemon's listing does not change as the clock moves.
-        if visible().any(|runtime| runtime.lists_automation_due()) {
+        // daemon's listing does not change as the clock moves. A hidden window
+        // reads no listing, so a run that has passed would keep this going.
+        if !self.refresh_ui.is_occluded() && visible().any(|runtime| runtime.lists_automation_due())
+        {
             subscriptions.push(
                 iced::time::every(SCHEDULE_CHECK_INTERVAL).map(|_| Message::ChatUi(Action::Tick)),
             );

@@ -18783,6 +18783,27 @@ fn a_conversations_activity_projects_nothing() {
     assert_eq!(projections(), before);
 }
 
+/// Only the inspector shows what a conversation set going, so a hidden window
+/// doesn't ask for it.
+#[test]
+fn a_hidden_window_does_not_read_a_conversations_activity() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1600.0);
+    let card = live_chat(&mut app, Some("session"));
+    app.open_pane_inspector_now(card);
+
+    // Where nothing says whether it is hidden, it reads without focus too.
+    app.refresh_ui.focused = false;
+    assert_eq!(app.refresh_ui.occluded, None);
+    assert_eq!(app.chat_activity_subscription().units(), 1);
+
+    drop(app.main_window_occlusion_changed(true));
+    assert_eq!(app.chat_activity_subscription().units(), 0);
+
+    drop(app.main_window_occlusion_changed(false));
+    assert_eq!(app.chat_activity_subscription().units(), 1);
+}
+
 #[test]
 fn a_chat_labels_its_links_from_the_projects_and_the_inspector() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -44688,6 +44709,11 @@ fn chat_subscription_omits_one_second_tick_for_busy_chats_and_live_subagents() {
         idle_subs.is_subset(&schedule_subs) && schedule_subs.len() == idle_subs.len() + 1,
         "lists_automation_due() must add the single 15s SCHEDULE_CHECK_INTERVAL tick"
     );
+
+    // A hidden window has no "runs in 5 min" to keep current.
+    app.refresh_ui.occluded = Some(true);
+    let tick = &schedule_subs - &idle_subs;
+    assert!(fingerprints(app.chat_subscription()).is_disjoint(&tick));
 }
 
 #[test]
