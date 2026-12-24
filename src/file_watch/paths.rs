@@ -1,4 +1,5 @@
-//! One watch subscription for open documents. No scans or timer.
+//! One watch subscription for open documents and listed folders. No scans or
+//! timer.
 //! Parent/ancestor watches survive atomic saves and missing path components.
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use std::{
@@ -7,13 +8,15 @@ use std::{
     sync::{Arc, Mutex, Weak, mpsc},
 };
 
-#[derive(Clone, Debug)]
-pub(super) struct DocumentWatch(Arc<State>);
-#[derive(Debug)]
+use super::Target;
+
+/// Reports that some of its targets changed, by calling its `wake`.
+#[derive(Clone)]
+pub struct PathWatch(Arc<State>);
 struct State {
     id: uuid::Uuid,
-    changed: async_channel::Sender<()>,
-    receiver: async_channel::Receiver<()>,
+    /// Runs on the watching thread, so it may only signal.
+    wake: Box<dyn Fn() + Send + Sync>,
     status: Mutex<Status>,
 }
 #[derive(Debug, Default)]
@@ -26,7 +29,16 @@ impl State {
         let mut status = self.status.lock().unwrap_or_else(|p| p.into_inner());
         status.revision = status.revision.wrapping_add(1);
         status.error = error;
-        let _ = self.changed.try_send(());
+        drop(status);
+        (self.wake)();
+    }
+}
+impl std::fmt::Debug for PathWatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("PathWatch")
+            .field(&self.0.id)
+            .finish()
     }
 }
 impl Drop for State {
@@ -36,13 +48,12 @@ impl Drop for State {
         }
     }
 }
-impl DocumentWatch {
-    pub fn new() -> Self {
-        let (changed, receiver) = async_channel::bounded(1);
+impl PathWatch {
+    /// `wake` must only signal: it runs on the thread every watch shares.
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
         Self(Arc::new(State {
             id: uuid::Uuid::new_v4(),
-            changed,
-            receiver,
+            wake: Box::new(wake),
             status: Mutex::new(Status::default()),
         }))
     }
@@ -64,11 +75,10 @@ impl DocumentWatch {
             .error
             .clone()
     }
-    pub fn receiver(&self) -> async_channel::Receiver<()> {
-        self.0.receiver.clone()
-    }
-    /// Called on the file worker, and acknowledged before its first read.
-    pub fn arm(&self, targets: Vec<PathBuf>) {
+    /// Watches `targets` in place of those before, and returns once it does:
+    /// a read that follows sees every change that isn't reported. Only files
+    /// and folders; whoever watches a checkout does that by other means.
+    pub fn arm(&self, targets: Vec<Target>) {
         let service = {
             let mut slot = SERVICE.lock().unwrap_or_else(|p| p.into_inner());
             if slot.is_none() {
@@ -100,17 +110,17 @@ impl DocumentWatch {
 }
 static SERVICE: Mutex<Option<mpsc::Sender<Command>>> = Mutex::new(None);
 enum Command {
-    Register(Weak<State>, Vec<PathBuf>, mpsc::SyncSender<()>),
+    Register(Weak<State>, Vec<Target>, mpsc::SyncSender<()>),
     Remove(uuid::Uuid),
     Events,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
     InspectNativeWatches(PathBuf, mpsc::SyncSender<usize>),
 }
 
 /// Samples the kernel between coordinator operations. A test thread reading
 /// fdinfo directly can otherwise catch a rebuild between unwatch and watch.
-#[cfg(all(test, target_os = "linux"))]
-pub(super) fn native_watch_count(path: &Path) -> usize {
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+pub fn native_watch_count(path: &Path) -> usize {
     let service = SERVICE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -126,7 +136,7 @@ pub(super) fn native_watch_count(path: &Path) -> usize {
         .expect("document watch inspection completed")
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
 fn count_kernel_watches(path: &Path) -> usize {
     use std::os::unix::fs::MetadataExt;
 
@@ -159,8 +169,14 @@ struct Pending {
 }
 struct Entry {
     state: Weak<State>,
-    targets: Vec<PathBuf>,
-    matched: Vec<PathBuf>,
+    targets: Vec<Target>,
+    matched: Vec<Matched>,
+}
+/// A target as a watched directory's events name it.
+struct Matched {
+    path: PathBuf,
+    /// Its entries coming and going count too.
+    folder: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum DirectoryKey {
@@ -194,7 +210,13 @@ fn plan(
     for (&id, entry) in entries {
         entry.matched.clear();
         for target in &entry.targets {
-            for ancestor in target.ancestors().skip(1) {
+            let (target, folder) = match target {
+                Target::File(path) => (path, false),
+                Target::Folder(path) => (path, true),
+                Target::Checkout(_) => continue,
+            };
+            // A folder's own watch reports its entries.
+            for ancestor in target.ancestors().skip(usize::from(!folder)) {
                 let Ok(canonical) = ancestor.canonicalize() else {
                     continue;
                 };
@@ -216,19 +238,31 @@ fn plan(
                 });
                 directory.owners.insert(id);
                 if let Ok(suffix) = target.strip_prefix(ancestor) {
-                    entry.matched.push(directory.path.join(suffix));
+                    entry.matched.push(Matched {
+                        path: directory.path.join(suffix),
+                        folder,
+                    });
                 }
             }
         }
     }
     desired
 }
-fn relevant(event: &Event, targets: &[PathBuf]) -> bool {
+fn relevant(event: &Event, targets: &[Matched]) -> bool {
+    use notify::event::ModifyKind;
+    let entries_moved = !matches!(
+        event.kind,
+        EventKind::Access(_) | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
+    );
     event.need_rescan()
-        || event
-            .paths
-            .iter()
-            .any(|path| targets.iter().any(|target| target.starts_with(path)))
+        || event.paths.iter().any(|path| {
+            targets.iter().any(|target| {
+                target.path.starts_with(path)
+                    || (target.folder
+                        && entries_moved
+                        && path.parent() == Some(target.path.as_path()))
+            })
+        })
 }
 fn start() -> Result<mpsc::Sender<Command>, String> {
     let (sender, commands) = mpsc::channel();
@@ -247,7 +281,7 @@ fn run(commands: mpsc::Receiver<Command>, wake: mpsc::Sender<Command>) {
         // Reads of a watched directory's other files, by Git status or a
         // build, would otherwise wake this thread only to be discarded: ask
         // the kernel for changes and completed writes alone.
-        cagents::path_watch::PathWatcher::new(
+        crate::path_watch::PathWatcher::new(
             move |event: notify::Result<Event>| {
                 if event.as_ref().is_ok_and(|event| {
                     !event.need_rescan()
@@ -320,7 +354,7 @@ fn run(commands: mpsc::Receiver<Command>, wake: mpsc::Sender<Command>) {
                     &mut *pending.lock().unwrap_or_else(|p| p.into_inner()),
                 ));
             }
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
             Command::InspectNativeWatches(path, reply) => {
                 let _ = reply.send(count_kernel_watches(&path));
                 continue;

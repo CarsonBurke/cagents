@@ -1505,11 +1505,7 @@ pub(super) fn editor_surface<'a>(
     };
     // The content first, so a notice under it never moves its text.
     let mut rows = vec![content];
-    if let Some(error) = runtime
-        .document_watch
-        .as_ref()
-        .and_then(DocumentWatch::error)
-    {
+    if let Some(error) = runtime.document_watch.as_ref().and_then(FileWatch::error) {
         rows.push(
             widget::row::with_children(vec![
                 crate::design::body(format!("Live updates unavailable: {error}"))

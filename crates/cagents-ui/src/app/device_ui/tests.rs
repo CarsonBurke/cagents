@@ -843,7 +843,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
     );
     assert!(
         app.refresh_ui.source_reload.due().is_some(),
-        "with no watcher on the device, shown Files are read again on a timer"
+        "until the device reports changes, shown Files are read again on a timer"
     );
 
     // A file opens in a pane that reads it on the device, at the

@@ -22,6 +22,7 @@ use crate::{
         FileContent, FileIoError, LoadedFile, MAX_EDITABLE_FILE_BYTES, OversizeKind, PdfTone,
         PdfZoom, ReadOnlyReason, SaveDurability, SaveOutcome,
     },
+    file_watch::FileWatch,
     fs_safety::FileRevision,
     repository::{
         DiffBasis, DiffContent, FileInventoryDigest, HeadState, HistoryRequest, HistoryRevision,
@@ -43,6 +44,11 @@ pub trait DeviceFiles: Send + Sync + fmt::Debug {
     /// Sends one save, whose outcome is unknown when the connection fails
     /// after sending it.
     fn save(&self, request: FileWriteRequest) -> Result<FileWriteOutcome, FileSaveFailure>;
+
+    /// Reports changes to its files.
+    fn watch(&self) -> Option<FileWatch> {
+        None
+    }
 }
 
 /// The device this window was opened for.
@@ -56,6 +62,10 @@ impl DeviceFiles for SelectedDevice {
 
     fn save(&self, request: FileWriteRequest) -> Result<FileWriteOutcome, FileSaveFailure> {
         crate::device_service::request_editor_save(request)
+    }
+
+    fn watch(&self) -> Option<FileWatch> {
+        Some(FileWatch::on_device())
     }
 }
 

@@ -81,6 +81,34 @@ impl ControlClient {
         )
     }
 
+    /// Waits for files to change, as a window on another computer does; see
+    /// [`crate::file_watch`]. `Ok(None)` from a daemon that predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn watch_files(
+        &mut self,
+        request: String,
+        timeout: Duration,
+    ) -> Result<Option<String>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::WatchFiles(request),
+            Instant::now() + timeout,
+        )
+    }
+
+    /// Searches files, as a window on another computer does; see
+    /// [`crate::file_search`]. `Ok(None)` from a daemon that predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn search_files(
+        &mut self,
+        request: String,
+        timeout: Duration,
+    ) -> Result<Option<String>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::SearchFiles(request),
+            Instant::now() + timeout,
+        )
+    }
+
     /// Whether a landed worktree may be cleared with others. `Ok(None)` from
     /// a daemon that predates it.
     pub fn plan_worktree_clearing(
