@@ -3578,6 +3578,38 @@ fn the_picker_looks_in_its_project_until_told_to_look_wider() {
     assert_eq!(app.resume_ui.counts, [0, 0, 0]);
 }
 
+/// Chats of other projects can be read before this one's, so an empty list says
+/// that none are here, or match, only once all were read.
+#[test]
+fn an_empty_list_denies_no_chat_while_chats_are_still_being_read() {
+    let here = tempfile::tempdir().unwrap();
+    let there = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    app.resume_ui.scope = Some(Scope {
+        reach: Reach::Project,
+        project: "shop".into(),
+        roots: vec![here.path().into()],
+        worktree: None,
+    });
+    let generation = app.resume_ui.generation;
+    list(&mut app, generation, vec![saved(there.path())]);
+    assert!(app.resume_ui.visible.is_empty());
+
+    app.resume_ui.indexing = Some((1, 4));
+    assert_eq!(app.resume_empty_reason(), "Looking for chats in shop…");
+    let _ = app.update_resume(Action::Query("zzzz".into()));
+    assert_eq!(
+        app.resume_empty_reason(),
+        "No chats match “zzzz” yet. Still looking…"
+    );
+
+    app.resume_ui.indexing = None;
+    assert_eq!(app.resume_empty_reason(), "No chats match “zzzz”.");
+    let _ = app.update_resume(Action::Query(String::new()));
+    assert_eq!(app.resume_empty_reason(), "No chats in shop yet.");
+}
+
 /// Resuming a chat another window has open is refused, so its row says where
 /// it is rather than that resuming switches to it.
 #[test]
