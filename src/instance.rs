@@ -2123,8 +2123,17 @@ impl ApplicationLease {
 #[derive(Debug, Clone)]
 pub struct UiActivation {
     pub token: Option<String>,
-    pub session: Option<crate::model::TerminalId>,
+    /// What to show in it, when the caller named something.
+    pub place: Option<UiPlace>,
     pub update: Option<UiUpdateRequest>,
+}
+
+/// Something in a window that another window can send the person to.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiPlace {
+    Session(crate::model::TerminalId),
+    Channel(crate::model::ChannelId),
 }
 
 #[cfg(feature = "ui")]
@@ -2275,13 +2284,36 @@ pub fn activate_window_session(
     session: crate::model::TerminalId,
     token: Option<&str>,
 ) -> io::Result<bool> {
-    activate_window_session_in(&runtime_directory()?, slot, session, token)
+    activate_window_place_in(
+        &runtime_directory()?,
+        slot,
+        &format!("session {session}"),
+        token,
+    )
 }
 
-fn activate_window_session_in(
+/// Asks the window to show this channel, as [`activate_window_session`] asks
+/// for a session. Channel IDs are unique across computers, so a window of
+/// another one finds nothing to show. `false` when no window is open there,
+/// or it is one from before this request.
+#[cfg(feature = "ui")]
+pub fn activate_window_channel(
+    slot: &str,
+    channel: crate::model::ChannelId,
+    token: Option<&str>,
+) -> io::Result<bool> {
+    activate_window_place_in(
+        &runtime_directory()?,
+        slot,
+        &format!("channel {channel}"),
+        token,
+    )
+}
+
+fn activate_window_place_in(
     runtime: &Path,
     slot: &str,
-    session: crate::model::TerminalId,
+    place: &str,
     token: Option<&str>,
 ) -> io::Result<bool> {
     validate_window_slot(slot)?;
@@ -2301,8 +2333,8 @@ fn activate_window_session_in(
     stream.set_write_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
     stream.set_read_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
     match token.filter(|token| valid_activation_token(token)) {
-        Some(token) => writeln!(stream, "session {session} {token}")?,
-        None => writeln!(stream, "session {session}")?,
+        Some(token) => writeln!(stream, "{place} {token}")?,
+        None => writeln!(stream, "{place}")?,
     }
     Ok(read_capped_line(&stream)? == "ok")
 }
@@ -2652,7 +2684,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                 if events
                     .send_blocking(UiActivation {
                         token,
-                        session: None,
+                        place: None,
                         update: None,
                     })
                     .is_err()
@@ -2662,11 +2694,11 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                 }
                 let _ = writeln!(&stream, "ok");
             }
-            Ok(ActivationRequest::Session(session, token)) => {
+            Ok(ActivationRequest::Show(place, token)) => {
                 if events
                     .send_blocking(UiActivation {
                         token,
-                        session: Some(session),
+                        place: Some(place),
                         update: None,
                     })
                     .is_err()
@@ -2681,7 +2713,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                 if events
                     .send_blocking(UiActivation {
                         token: None,
-                        session: None,
+                        place: None,
                         update: Some(UiUpdateRequest { action, response }),
                     })
                     .is_err()
@@ -2719,7 +2751,7 @@ fn recheck_cutover_ready(
             if events
                 .try_send(UiActivation {
                     token: None,
-                    session: None,
+                    place: None,
                     update: Some(UiUpdateRequest {
                         action: UiUpdateAction::Recheck(job),
                         response,
@@ -2850,7 +2882,7 @@ fn wait_for_cutover_window(
 #[cfg(feature = "ui")]
 enum ActivationRequest {
     Activate(Option<String>),
-    Session(crate::model::TerminalId, Option<String>),
+    Show(UiPlace, Option<String>),
     Shutdown,
     UpdateReady,
     Update(UiUpdateAction),
@@ -2893,7 +2925,7 @@ fn parse_activation_request(line: &str) -> io::Result<ActivationRequest> {
         None if line == "update-prepare" => Ok(ActivationRequest::Update(UiUpdateAction::Prepare)),
         None if line == "update-cancel" => Ok(ActivationRequest::Update(UiUpdateAction::Cancel)),
         None if line == "update-commit" => Ok(ActivationRequest::Update(UiUpdateAction::Commit)),
-        Some(("session", identity)) => {
+        Some((kind @ ("session" | "channel"), identity)) => {
             let (id, token) = identity
                 .split_once(' ')
                 .map_or((identity, None), |(id, token)| (id, Some(token)));
@@ -2903,8 +2935,13 @@ fn parse_activation_request(line: &str) -> io::Result<ActivationRequest> {
                     "invalid activation token",
                 ));
             }
-            id.parse::<crate::model::TerminalId>()
-                .map(|id| ActivationRequest::Session(id, token.map(str::to_owned)))
+            let place = if kind == "session" {
+                id.parse().map(UiPlace::Session)
+            } else {
+                id.parse().map(UiPlace::Channel)
+            };
+            place
+                .map(|place| ActivationRequest::Show(place, token.map(str::to_owned)))
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
         }
         Some(("activate", token)) if !token.is_empty() => {
@@ -3437,9 +3474,7 @@ mod startup_update_tests {
         assert!(activate_window_at_with_token(runtime.path(), PRIMARY_WINDOW, None).unwrap());
         let activation = receiver.recv_blocking().unwrap();
         assert!(
-            activation.update.is_none()
-                && activation.session.is_none()
-                && activation.token.is_none()
+            activation.update.is_none() && activation.place.is_none() && activation.token.is_none()
         );
         assert!(
             private_lock_is_held(

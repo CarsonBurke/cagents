@@ -119,7 +119,7 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
 /// How long an observer waits between connection attempts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Reconnect {
+pub(super) struct Reconnect {
     first: Duration,
     longest: Duration,
 }
@@ -135,13 +135,13 @@ impl Reconnect {
     /// Another device can be asleep or off the network for hours. Each
     /// failed attempt doubles the wait, up to a minute, so a window showing
     /// several such devices doesn't keep opening connections to them.
-    const DEVICE: Self = Self {
+    pub(super) const DEVICE: Self = Self {
         first: RECONNECT_DELAY,
         longest: Duration::from_secs(60),
     };
 
     /// The wait after `failures` attempts in a row found no daemon.
-    fn after(self, failures: u32) -> Duration {
+    pub(super) fn after(self, failures: u32) -> Duration {
         self.first
             .saturating_mul(1 << failures.saturating_sub(1).min(16))
             .min(self.longest)
@@ -768,11 +768,16 @@ fn sleep_unless_closed(
     model: Option<&async_channel::Sender<ModelUpdate>>,
     inventory: Option<&async_channel::Sender<InventoryObservation>>,
 ) {
+    sleep_until_closed(delay, || observers_closed(model, inventory));
+}
+
+/// Waits `delay`, or less once `closed` says so.
+pub(super) fn sleep_until_closed(delay: Duration, closed: impl Fn() -> bool) {
     const SLICE: Duration = Duration::from_secs(1);
     let until = Instant::now() + delay;
     loop {
         let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() || observers_closed(model, inventory) {
+        if left.is_zero() || closed() {
             return;
         }
         std::thread::sleep(left.min(SLICE));
@@ -933,7 +938,7 @@ enum ObserveFailure {
 }
 
 /// Clean termination can use the same connection plan for the next daemon.
-fn daemon_connection_ended(error: &ControlError) -> bool {
+pub(super) fn daemon_connection_ended(error: &ControlError) -> bool {
     use crate::terminal_ipc::FrameError;
     use std::io::ErrorKind;
 

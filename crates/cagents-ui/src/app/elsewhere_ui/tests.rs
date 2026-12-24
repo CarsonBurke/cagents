@@ -1,0 +1,138 @@
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::{
+    agent::ActivityState,
+    app::channel_ui::tests::channel_with_a_conversation,
+    sidebar::AttentionSummary,
+    workspace_model::{ModelChannel, ModelProject},
+};
+
+fn app() -> Cagents {
+    crate::app::tests::context_inspector_test_app(false)
+}
+
+fn registry(channel: ChannelId) -> WorkspaceModel {
+    WorkspaceModel {
+        projects: vec![ModelProject {
+            repository: "/home/user/cagents".into(),
+            name: "cagents".into(),
+            kind: Default::default(),
+            ordinal: 1,
+        }],
+        channels: vec![ModelChannel {
+            id: channel,
+            repository: "/home/user/cagents".into(),
+            title: "fix the build".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            checkout: None,
+            internal: false,
+            agent_title: None,
+        }],
+        ..WorkspaceModel::default()
+    }
+}
+
+/// Two computers with the same path, name and channel title, even the same
+/// channel ID, stay apart: each row carries its own computer and state.
+#[test]
+fn a_row_is_its_computers_alone() {
+    let channel = ChannelId::new();
+    let model = registry(channel);
+    let working = ChannelActivity {
+        open: true,
+        attention: AttentionSummary::card(Some(ActivityState::Working), false, None),
+    };
+    let studio = projects(
+        "studio",
+        &model,
+        &BTreeMap::from([(channel, working)]),
+        None,
+    );
+    let local = projects(LOCAL, &model, &BTreeMap::new(), Some("Away.".into()));
+    let [studio] = studio.as_slice() else {
+        panic!("one project")
+    };
+    let [local] = local.as_slice() else {
+        panic!("one project")
+    };
+    assert_eq!(
+        (studio.device.as_str(), studio.target.as_str()),
+        ("studio", "studio")
+    );
+    assert_eq!(
+        (local.device.as_str(), local.target.as_str()),
+        ("This computer", "local")
+    );
+    assert_ne!(studio.key(), local.key());
+    assert!(studio.channels[0].open && studio.channels[0].attention == working.attention);
+    assert!(!local.channels[0].open);
+    assert_eq!(local.away.as_deref(), Some("Away."));
+
+    // One its own window closed isn't listed here either.
+    let mut closed = model;
+    closed.closed_projects.insert("/home/user/cagents".into());
+    assert!(projects("studio", &closed, &BTreeMap::new(), None).is_empty());
+}
+
+/// While a computer's window opens, the row pressed last is where it goes,
+/// and another computer's opening is its own.
+#[test]
+fn the_row_pressed_last_is_shown() {
+    let mut app = app();
+    let [first, last, other] = [(); 3].map(|()| ChannelId::new());
+    drop(app.open_channel_elsewhere("studio".into(), first));
+    drop(app.open_channel_elsewhere("attic".into(), other));
+    drop(app.open_channel_elsewhere("studio".into(), last));
+    assert_eq!(app.elsewhere_ui.opening["studio"], last);
+    assert_eq!(app.elsewhere_ui.opening["attic"], other);
+
+    drop(app.elsewhere_opened(Opened {
+        target: "studio".into(),
+        slot: Err(OpenFailure::Other("no route to host".into())),
+    }));
+    assert!(!app.elsewhere_ui.opening.contains_key("studio"));
+    assert_eq!(app.elsewhere_ui.opening["attic"], other);
+    assert!(
+        app.status
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("Couldn’t open studio")
+    );
+}
+
+/// A window sent to a channel shows it once it has it, and gives up on one
+/// that never comes; a later wait outlives an earlier one's expiry.
+#[test]
+fn a_window_waits_for_the_channel_it_was_opened_for() {
+    let (mut app, _, survivor, _) = channel_with_a_conversation();
+    drop(app.await_channel(survivor));
+    assert_eq!(app.durable.active_channel, Some(survivor));
+    assert_eq!(app.elsewhere_ui.awaited, None);
+
+    let missing = ChannelId::new();
+    drop(app.await_channel(missing));
+    let earlier = app.elsewhere_ui.wait;
+    drop(app.await_channel(missing));
+    app.channel_activation_expired(earlier);
+    assert_eq!(app.elsewhere_ui.awaited, Some(missing));
+    app.channel_activation_expired(app.elsewhere_ui.wait);
+    assert_eq!(app.elsewhere_ui.awaited, None);
+    assert_eq!(app.durable.active_channel, Some(survivor));
+    assert!(app.status.is_some());
+}
+
+/// Without the experiment, nothing is listed and nothing redrawn.
+#[test]
+fn a_window_for_one_computer_lists_no_other() {
+    let mut app = app();
+    let revision = sidebar::SharedRevisioned::revision(&app.sidebar_model.elsewhere);
+    app.sync_elsewhere();
+    assert!(app.sidebar_model.elsewhere.is_empty());
+    assert_eq!(
+        sidebar::SharedRevisioned::revision(&app.sidebar_model.elsewhere),
+        revision
+    );
+}

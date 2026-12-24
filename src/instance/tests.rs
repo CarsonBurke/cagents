@@ -2609,17 +2609,18 @@ fn session_activation_delivers_the_originating_windows_token() {
     let (sender, receiver) = async_channel::unbounded();
     let _listener = UiActivationListener::bind_in(runtime.path(), sender).unwrap();
     let session = crate::model::TerminalId::new();
+    let place = format!("session {session}");
     assert!(
-        activate_window_session_in(runtime.path(), PRIMARY_WINDOW, session, Some("click-token"))
+        activate_window_place_in(runtime.path(), PRIMARY_WINDOW, &place, Some("click-token"))
             .unwrap()
     );
     let activation = receiver.recv_blocking().unwrap();
-    assert_eq!(activation.session, Some(session));
+    assert_eq!(activation.place, Some(UiPlace::Session(session)));
     assert_eq!(activation.token.as_deref(), Some("click-token"));
     assert!(activation.update.is_none());
-    assert!(activate_window_session_in(runtime.path(), PRIMARY_WINDOW, session, None).unwrap());
+    assert!(activate_window_place_in(runtime.path(), PRIMARY_WINDOW, &place, None).unwrap());
     let activation = receiver.recv_blocking().unwrap();
-    assert_eq!(activation.session, Some(session));
+    assert_eq!(activation.place, Some(UiPlace::Session(session)));
     assert_eq!(activation.token, None);
 }
 
@@ -2643,11 +2644,16 @@ fn activation_request_parses_focus_tokens_and_rejects_noise() {
     ));
     let session = crate::model::TerminalId::new();
     assert!(
-        matches!(parse_activation_request(&format!("session {session}")).unwrap(), ActivationRequest::Session(id, None) if id == session)
+        matches!(parse_activation_request(&format!("session {session}")).unwrap(), ActivationRequest::Show(UiPlace::Session(id), None) if id == session)
     );
     assert!(parse_activation_request("session invalid").is_err());
+    let channel = crate::model::ChannelId::new();
     assert!(
-        matches!(parse_activation_request(&format!("session {session} wayland-token")).unwrap(), ActivationRequest::Session(id, Some(token)) if id == session && token == "wayland-token")
+        matches!(parse_activation_request(&format!("channel {channel} token")).unwrap(), ActivationRequest::Show(UiPlace::Channel(id), Some(token)) if id == channel && token == "token")
+    );
+    assert!(parse_activation_request("channel invalid").is_err());
+    assert!(
+        matches!(parse_activation_request(&format!("session {session} wayland-token")).unwrap(), ActivationRequest::Show(UiPlace::Session(id), Some(token)) if id == session && token == "wayland-token")
     );
     assert!(parse_activation_request(&format!("session {session} ")).is_err());
     assert!(parse_activation_request(&format!("session {session} token\nnoise")).is_err());

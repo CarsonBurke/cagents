@@ -1,0 +1,323 @@
+//! The projects of the person's other computers, listed after this one's.
+//!
+//! A window that shows several computers lists what each of the others has:
+//! its projects, and their channels with what their agents are doing. The
+//! rows are kept apart from [`SidebarProject`] and [`SidebarChannel`], so no
+//! command that acts on a checkout, a pane or a channel of this window can
+//! be offered for one, or be handed one by a mistaken match on a path. A row
+//! names the computer it is on, and pressing it goes there.
+
+use super::*;
+
+/// A project on another computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElsewhereProject {
+    /// The computer, as the list names it.
+    pub device: String,
+    /// The name that opens the computer, which can differ from what the list
+    /// calls it: this computer is `local`.
+    pub target: String,
+    /// Where the project is on that computer. The same path on two computers
+    /// is two projects.
+    pub repository: PathBuf,
+    pub name: String,
+    pub channels: Vec<ElsewhereChannel>,
+    /// Why the computer can't be reached now, in a sentence. Its rows stay,
+    /// as it last had them, without what its agents were doing: nobody knows
+    /// whether they still are.
+    pub away: Option<String>,
+}
+
+/// A channel of an [`ElsewhereProject`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElsewhereChannel {
+    pub id: ChannelId,
+    pub title: String,
+    /// Whether anything is open in it.
+    pub open: bool,
+    pub attention: AttentionSummary,
+}
+
+/// Which project a fold is about: the computer, by the name that opens it,
+/// and the path on it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct ElsewhereKey {
+    pub target: String,
+    pub repository: PathBuf,
+}
+
+impl ElsewhereProject {
+    pub fn key(&self) -> ElsewhereKey {
+        ElsewhereKey {
+            target: self.target.clone(),
+            repository: self.repository.clone(),
+        }
+    }
+
+    /// What `channel`'s row shows of its agents: nothing while the computer
+    /// can't be asked.
+    fn attention(&self, channel: &ElsewhereChannel) -> AttentionSummary {
+        if self.away.is_some() {
+            AttentionSummary::default()
+        } else {
+            channel.attention
+        }
+    }
+}
+
+/// A project as the list draws it now: the channels that match.
+pub(in crate::sidebar) struct Listed<'a> {
+    project: &'a ElsewhereProject,
+    channels: Vec<&'a ElsewhereChannel>,
+    folded: bool,
+}
+
+/// The projects the search and the filter leave, in their own order. A
+/// project whose name or computer matches keeps all its channels.
+pub(in crate::sidebar) fn listed<'a>(
+    projects: &'a [ElsewhereProject],
+    nav: &NavigationListState,
+    compact: bool,
+) -> Vec<Listed<'a>> {
+    let query = project_filter_query(nav, compact);
+    let matches = |text: &str| search_score(&fold(text), &query).is_some();
+    projects
+        .iter()
+        .filter_map(|project| {
+            let whole = query.is_empty() || matches(&project.name) || matches(&project.device);
+            let attention = nav.filter == SidebarFilter::Attention;
+            let channels: Vec<_> = project
+                .channels
+                .iter()
+                .filter(|channel| whole || matches(&channel.title))
+                .filter(|channel| !attention || project.attention(channel).needs_attention())
+                .collect();
+            let listed = !channels.is_empty() || (whole && !attention);
+            listed.then(|| Listed {
+                project,
+                folded: query.is_empty() && nav.folded_elsewhere.contains(&project.key()),
+                channels,
+            })
+        })
+        .collect()
+}
+
+/// The first channel on another computer that a search finds, which Enter
+/// opens when nothing on this one matches.
+pub fn first_elsewhere_result(
+    model: &SidebarModel,
+    state: &SidebarState,
+    compact: bool,
+) -> Option<(String, ChannelId)> {
+    if project_filter_query(&state.nav, compact).is_empty() {
+        return None;
+    }
+    listed(&model.elsewhere, &state.nav, compact)
+        .into_iter()
+        .find_map(|row| Some((row.project.target.clone(), row.channels.first()?.id)))
+}
+
+/// The rows of every listed project, one group each.
+pub(in crate::sidebar) fn section(
+    rows: &[Listed<'_>],
+    nav: &NavigationListState,
+    compact: bool,
+    modal_open: bool,
+) -> Element<'static, SidebarAction> {
+    let groups = rows.iter().map(|row| group(row, nav, compact, modal_open));
+    widget::column::with_children(groups.collect::<Vec<_>>())
+        .spacing(if compact { space::XS } else { space::S })
+        .width(Length::Fill)
+        .into()
+}
+
+fn group(
+    row: &Listed<'_>,
+    nav: &NavigationListState,
+    compact: bool,
+    modal_open: bool,
+) -> Element<'static, SidebarAction> {
+    let mut rows = vec![header(row, nav, compact, modal_open)];
+    if !row.folded {
+        rows.extend(
+            row.channels
+                .iter()
+                .map(|channel| channel_row(row.project, channel, nav, compact, modal_open)),
+        );
+    }
+    widget::column::with_children(rows)
+        .width(Length::Fill)
+        .into()
+}
+
+fn header(
+    row: &Listed<'_>,
+    nav: &NavigationListState,
+    compact: bool,
+    modal_open: bool,
+) -> Element<'static, SidebarAction> {
+    let project = row.project;
+    let grid = RowGrid::project(compact);
+    let away = project.away.is_some();
+    // An unfolded project's channels show their own state.
+    let attention = if row.folded {
+        row.channels
+            .iter()
+            .fold(AttentionSummary::default(), |mut all, channel| {
+                all.add(project.attention(channel));
+                all
+            })
+    } else {
+        AttentionSummary::default()
+    };
+    let content = if compact {
+        let (initials, color) = project_identity(&project.name);
+        grid.rail(
+            rail::project_chip(None, initials, color, away),
+            rail::Badges::attention(attention),
+        )
+    } else {
+        let status = attention
+            .folded_header_state()
+            .map(|state| status_of(attention, state, StatusTooltip::Row, FailureWord::Shown));
+        let ink = if away { RowInk::Muted } else { RowInk::Full };
+        let label = widget::row::with_children(vec![
+            // The name keeps the width it needs and the computer gives way
+            // first, as a pane's place does.
+            search_text(
+                &project.name,
+                &nav.query,
+                design::TEXT_HEADING,
+                ink.text_class(),
+                TitleWeight::Heading,
+            )
+            .into(),
+            crate::ui_controls::fade_text(format!(" · {}", project.device))
+                .size(CHILD_ROW_TEXT_SIZE)
+                .class(theme::Text::Custom(design::secondary_text))
+                .width(Length::Fill)
+                .into(),
+        ])
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+        grid.content(
+            crate::ui_controls::project_icon(None, ROW_ICON_SIZE),
+            Some(label.into()),
+            None,
+        )
+        .push_maybe(status.map(|status| status.element))
+        .push(crate::ui_controls::passive_icon(
+            if row.folded {
+                Icon::ChevronRight
+            } else {
+                Icon::ChevronDown
+            }
+            .handle(),
+            CHILD_ROW_ICON_SIZE,
+        ))
+    };
+    let contents = folded_contents(row.channels.len(), 0, "");
+    let mut name = format!("Project {} on {}, {contents}", project.name, project.device);
+    let mut tip = format!(
+        "{} on {}\n{}\n{contents}",
+        project.name,
+        project.device,
+        project.repository.display()
+    );
+    let news = attention.description();
+    if !news.is_empty() {
+        name.push_str(&format!(", {news}"));
+        tip.push_str(&format!("\n{news}"));
+    }
+    if let Some(reason) = &project.away {
+        name.push_str(&format!(". {reason}"));
+        tip.push_str(&format!("\n{reason}"));
+    }
+    let control = grid
+        .control(content, false)
+        .id(stable_id(format!(
+            "elsewhere.{}.{}",
+            project.target,
+            project.repository.display()
+        )))
+        .name(name)
+        .on_press_maybe(gated(
+            SidebarAction::ToggleElsewhere(project.key()),
+            modal_open,
+        ));
+    grid.mount(crate::interaction::tooltip(control, tip))
+}
+
+fn channel_row(
+    project: &ElsewhereProject,
+    channel: &ElsewhereChannel,
+    nav: &NavigationListState,
+    compact: bool,
+    modal_open: bool,
+) -> Element<'static, SidebarAction> {
+    let grid = RowGrid::child(compact);
+    let attention = project.attention(channel);
+    let unread = attention.unread != 0;
+    let ink = if project.away.is_some() {
+        RowInk::Muted
+    } else {
+        RowInk::of(channel.open, unread)
+    };
+    let glyph = row_glyph(
+        WorkspaceGlyph::Channel,
+        ink,
+        if compact {
+            rail::CHILD_GLYPH
+        } else {
+            CHILD_ROW_ICON_SIZE
+        },
+    );
+    let content = if compact {
+        grid.rail(glyph, rail::Badges::attention(attention))
+    } else {
+        let label = search_text(
+            &channel.title,
+            &nav.query,
+            CHILD_ROW_TEXT_SIZE,
+            ink.text_class(),
+            TitleWeight::news(unread),
+        )
+        .width(Length::Fill)
+        .into();
+        let (status, _) = RowStatus::split(attention_status(
+            attention,
+            StatusTooltip::Row,
+            FailureWord::Shown,
+        ));
+        grid.content(glyph, Some(label), status)
+    };
+    let mut name = format!("Channel {} on {}", channel.title, project.device);
+    let mut tip = format!("{}\nOpens on {}", channel.title, project.device);
+    let news = attention.description();
+    if !news.is_empty() {
+        name.push_str(&format!(", {news}"));
+        tip.push_str(&format!("\n{news}"));
+    }
+    if let Some(reason) = &project.away {
+        name.push_str(&format!(". {reason}"));
+        tip.push_str(&format!("\n{reason}"));
+    }
+    let control = grid
+        .control(content, false)
+        .id(stable_id(format!(
+            "elsewhere.{}.{}",
+            project.target, channel.id
+        )))
+        .name(name)
+        .on_press_maybe(gated(
+            SidebarAction::OpenElsewhere {
+                target: project.target.clone(),
+                channel: channel.id,
+            },
+            modal_open,
+        ));
+    grid.mount(crate::interaction::tooltip(control, tip))
+}
+
+#[cfg(test)]
+mod tests;

@@ -70,6 +70,8 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         // window never draws an unavailable one.
         | SidebarAction::RetryUnavailableProject(_)
         | SidebarAction::RemoveUnavailableProject(_)
+        | SidebarAction::OpenElsewhere { .. }
+        | SidebarAction::ToggleElsewhere(_)
         | SidebarAction::ToggleProjects
         | SidebarAction::SetProjectsCollapsed(_)
         | SidebarAction::ToggleProject(_)

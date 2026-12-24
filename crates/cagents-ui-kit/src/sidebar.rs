@@ -92,14 +92,15 @@ use project_list::{
     worktree_indicator, worktree_status, worktree_view,
 };
 pub use project_list::{
-    ChatRow, PanelScope, ProjectCommand, RowInk, WindowControls, WindowControlsEdge, WindowCorner,
-    WorkspaceMark, WorktreeIndicators, attention_filter_focus_id, attention_indicator,
-    attention_mark, checkouts_toggle_focus_id, clamp_expanded_width, commit_message_focus_id_for,
-    device_menu_commands, effective_width, files_block_id, files_block_id_for,
-    files_filter_focus_id, files_filter_focus_id_for, files_scroll_id, files_scroll_id_for,
-    focused_row, in_progress_focus_id, in_progress_holds_focus, is_primary_worktree,
-    opaque_row_fill, publish_branch_focus_id, publish_branch_focus_id_for, pull_choice_focus_id,
-    pull_focus_id, resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
+    ChatRow, ElsewhereChannel, ElsewhereKey, ElsewhereProject, PanelScope, ProjectCommand, RowInk,
+    WindowControls, WindowControlsEdge, WindowCorner, WorkspaceMark, WorktreeIndicators,
+    attention_filter_focus_id, attention_indicator, attention_mark, checkouts_toggle_focus_id,
+    clamp_expanded_width, commit_message_focus_id_for, device_menu_commands, effective_width,
+    files_block_id, files_block_id_for, files_filter_focus_id, files_filter_focus_id_for,
+    files_scroll_id, files_scroll_id_for, first_elsewhere_result, focused_row,
+    in_progress_focus_id, in_progress_holds_focus, is_primary_worktree, opaque_row_fill,
+    publish_branch_focus_id, publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id,
+    resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
     selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 use project_list::{
@@ -301,6 +302,9 @@ pub struct SidebarModel {
     /// Each is drawn where its project will sort once it loads; see
     /// [`Self::project_ranks`].
     pub unavailable_projects: SharedRevisioned<Vec<UnavailableProject>>,
+    /// The projects of the person's other computers, listed after these.
+    /// Empty unless the window shows several computers.
+    pub elsewhere: SharedRevisioned<Vec<ElsewhereProject>>,
     /// Each arranged project's place in the order the sidebar was last sorted
     /// by, by repository. Projects without one follow, by path. It is kept
     /// apart from `projects` because an unavailable project has no row there
@@ -316,6 +320,12 @@ pub struct SidebarModel {
 impl SidebarModel {
     pub fn has_project_rows(&self) -> bool {
         !self.projects.is_empty() || !self.unavailable_projects.is_empty()
+    }
+
+    /// Whether the list has anything to draw or search: this window's
+    /// projects, or another computer's.
+    pub fn has_rows(&self) -> bool {
+        self.has_project_rows() || !self.elsewhere.is_empty()
     }
 
     /// Apply timestamps from successful, persisted worktree creation journals.
@@ -471,6 +481,7 @@ impl SidebarModel {
             data_state: SidebarDataState::Ready,
             projects: projects.into(),
             unavailable_projects: SharedRevisioned::default(),
+            elsewhere: SharedRevisioned::default(),
             project_ranks: SharedRevisioned::default(),
             source_control: None,
             external_editors: SharedRevisioned::default(),
@@ -499,6 +510,7 @@ impl SidebarModel {
             data_state: SidebarDataState::Error(message.into()),
             projects: SharedRevisioned::default(),
             unavailable_projects: SharedRevisioned::default(),
+            elsewhere: SharedRevisioned::default(),
             project_ranks: SharedRevisioned::default(),
             source_control: None,
             external_editors: SharedRevisioned::default(),
@@ -3135,6 +3147,9 @@ pub struct SidebarView {
     collapsed_projects: BTreeSet<ProjectId>,
     #[serde(default)]
     expanded_worktree_groups: BTreeSet<ProjectId>,
+    /// The other computers' projects that are folded.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    folded_elsewhere: BTreeSet<ElsewhereKey>,
     selection: Option<SidebarSelection>,
     #[serde(default)]
     expanded_directories: BTreeSet<RepoPath>,
@@ -3398,6 +3413,8 @@ struct NavigationListState {
     /// settings hold, and nothing offers to show checkouts.
     checkouts_withheld: bool,
     expanded_worktree_groups: BTreeSet<ProjectId>,
+    /// The other computers' projects that are folded.
+    folded_elsewhere: BTreeSet<ElsewhereKey>,
     /// Whether the Attention list's Working section is unfolded. It starts
     /// folded.
     in_progress_open: bool,
@@ -4222,6 +4239,13 @@ pub enum SidebarAction {
     /// Asks to remove an unavailable project from cagents, as a listed
     /// project's Remove does.
     RemoveUnavailableProject(PathBuf),
+    /// Opens a channel where it is: on the computer the row names, by
+    /// [`ElsewhereProject::target`].
+    OpenElsewhere {
+        target: String,
+        channel: ChannelId,
+    },
+    ToggleElsewhere(ElsewhereKey),
     CreatePullRequest {
         project_id: ProjectId,
         worktree: Option<PathBuf>,

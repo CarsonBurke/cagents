@@ -509,9 +509,17 @@ impl Cagents {
                 widget::Id::new("sidebar.projects.scroll"),
                 iced::widget::operation::AbsoluteOffset { x: 0.0, y },
             ).map(cosmic::Action::App),
-            SidebarAction::OpenFirstSearchResult => self
-                .first_sidebar_result()
-                .map_or_else(Task::none, |row| self.activate_focused_sidebar_row(row)),
+            SidebarAction::OpenFirstSearchResult => match self.first_sidebar_result() {
+                Some(row) => self.activate_focused_sidebar_row(row),
+                None => sidebar::first_elsewhere_result(
+                    &self.sidebar_model,
+                    &self.sidebar_state,
+                    self.projects_sidebar_mode() == SidebarMode::Compact,
+                )
+                .map_or_else(Task::none, |(target, channel)| {
+                    self.open_channel_elsewhere(target, channel)
+                }),
+            },
             SidebarAction::FocusFirstSearchResult => self.first_sidebar_result().map_or_else(
                 Task::none,
                 |row| sidebar::focus_and_reveal(sidebar::selection_row_focus_id(row)).map(cosmic::Action::App),
@@ -654,6 +662,9 @@ impl Cagents {
             }
             SidebarAction::RetryUnavailableProject(repository) => {
                 self.retry_shared_checkout(&repository)
+            }
+            SidebarAction::OpenElsewhere { target, channel } => {
+                self.open_channel_elsewhere(target, channel)
             }
             SidebarAction::RemoveUnavailableProject(repository) => {
                 self.remove_unavailable_project(&repository)
@@ -1179,7 +1190,7 @@ impl Cagents {
             | SidebarAction::SetFilter(_)
             | SidebarAction::ToggleProject(_)
             | SidebarAction::ToggleWorktrees(_) => self.save_window_view_soon(),
-            SidebarAction::ToggleInProgress | SidebarAction::ListHover(_) => Task::none(),
+            SidebarAction::ToggleInProgress | SidebarAction::ToggleElsewhere(_) | SidebarAction::ListHover(_) => Task::none(),
             // Nothing offers these while checkouts are withheld; one sent
             // anyway, as from another window's stale menu, changes nothing.
             SidebarAction::ToggleCheckouts | SidebarAction::SetWorktreeDisplay { .. }
