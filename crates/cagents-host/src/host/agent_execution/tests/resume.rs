@@ -1030,7 +1030,7 @@ fn assert_boot_leaves_automation_chat_stopped(workspace_visible: bool) {
 struct EndedConsole {
     root: std::path::PathBuf,
     agent: AgentId,
-    session: Session,
+    session: crate::chat::Session,
     console: crate::model::TerminalSession,
     host: SharedHost,
 }
