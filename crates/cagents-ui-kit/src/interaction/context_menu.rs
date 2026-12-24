@@ -481,7 +481,17 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
         self.inner
             .as_overlay_mut()
             .update(event, layout, cursor, renderer, clipboard, shell);
-        shell.merge(motion, std::convert::identity);
+        if matches!(event, Event::Keyboard(_)) {
+            // A key came before the menu's first frame. Measuring it for that
+            // frame captures its own motion, which says nothing of the key:
+            // Escape has yet to reach the widget that closes the menu.
+            if motion.is_layout_invalid() {
+                shell.invalidate_layout();
+            }
+            shell.request_redraw_at(motion.redraw_request());
+        } else {
+            shell.merge(motion, std::convert::identity);
+        }
     }
     fn draw(
         &self,
