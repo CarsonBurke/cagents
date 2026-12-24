@@ -216,6 +216,20 @@ started from, one device at a time. When this computer cannot update the
 device, such as one whose cagents was not installed with `install.sh`, the
 banner says why instead of offering to.
 
+## Links to a device's localhost
+
+In a device's window, a link to `http://localhost:5173` or another loopback
+address means the device, where the server that printed it runs. Opening one
+makes that port listen on this computer too, on its loopback addresses only,
+and each connection goes to the device through SSH. The same port is used where
+it is free here; otherwise the link opens on another, and a notice says which.
+
+Only opening such a link does this, for that port alone. The port stays open to
+programs on this computer until the window closes. An address typed in a
+browser pane, or a pane restored after a restart, still means this computer
+until the link is opened again. The device's SSH server must allow forwarding
+(`AllowTcpForwarding`), which it does by default.
+
 ## Starting a chat on another device
 
 Once you have saved another device, the one named above a new chat's message is
@@ -329,8 +343,9 @@ reopen after a cagents update bring it back connected to that device, until you
 switch it back to **This computer**. This computer records which device each of
 its windows shows in `window-devices.json` in its data directory. When the
 device takes more than two seconds to answer, a notice says cagents is
-connecting to it. When the window cannot reconnect, a screen says why, offers
-**Try again**, the device's update or install when versions differ, and
+connecting to it. When the window cannot reconnect, a screen says why, and
+opens the window by itself once a device that was asleep or off the network can
+be reached. It also offers **Try again**, the device's update or install when versions differ, and
 **Open on this computer**, which opens the window here and forgets the device.
 `cagents --device local ui` opens this computer's window without changing the
 record.
@@ -355,10 +370,14 @@ Then a session on this computer uses the device as you would:
 
 ```console
 cagents --device build-host agent spawn --provider codex --project /home/user/projects/example 'Run the tests'
-cagents --device build-host agent wait AGENT
-cagents --device build-host agent send AGENT 'Fix the failure too'
-cagents --device build-host agent close AGENT
+cagents agent wait build-host:AGENT
+cagents agent send build-host:AGENT 'Fix the failure too'
+cagents agent close build-host:AGENT
 ```
+
+`build-host:AGENT` is short for `--device build-host` with `AGENT`, wherever
+`send`, `ask`, `transcript`, `compact`, `resume` or `agent` takes a session, agent
+or run. Without either, it is looked up on this computer only.
 
 On the device, the session has a session's scope: it may start, message, wait
 for and close its own agents and terminals there, and message other sessions.

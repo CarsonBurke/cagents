@@ -636,7 +636,12 @@ pub enum Message {
         update: crate::browser::DownloadUpdate,
     },
     #[cfg(target_os = "linux")]
-    BrowserDocumentOpened(Result<(), String>),
+    /// A download or a browser pane's PDF opened in its application: the
+    /// file's name, and what the opener reported.
+    BrowserDocumentOpened {
+        name: String,
+        result: Result<file_manager::Opened, String>,
+    },
     #[cfg(target_os = "linux")]
     /// Which of the pane's own controls has the keyboard now.
     BrowserTyping {

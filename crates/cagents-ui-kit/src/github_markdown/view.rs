@@ -614,7 +614,7 @@ mod tests {
     fn a_section_opens_without_moving_what_was_read() {
         let mut article = Article::new(SyntaxTheme::default(), false);
         article.show_now(
-            "Opens it.\n\n## Testing\n\nToday every case ran. Twice, on both machines.",
+            "Opens it.\n\n## Testing\n\nToday every case ran. Twice, on both machines.\n\n```sh\nmise run test\n```",
             None,
         );
         let mut renderer = headless_renderer_in(cosmic::font::default());

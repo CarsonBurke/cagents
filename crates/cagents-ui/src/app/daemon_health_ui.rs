@@ -1878,6 +1878,7 @@ mod tests {
         app.daemon_health_ui.health = daemon_health::State::Unresponsive {
             since: std::time::SystemTime::now(),
             timeout: Duration::from_secs(5),
+            disk: false,
         };
         let banner = texts(app.daemon_health_banner());
         assert!(

@@ -128,6 +128,8 @@ use crate::model::{OperationId, WorktreeId};
 #[cfg(all(test, feature = "ui"))]
 use crate::persistence::StateStore;
 pub use cagents_repository::git::{RemoteRecord, ValidatedBranchName, ValidationError};
+#[doc(hidden)]
+pub use cagents_repository::git_read;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -2661,6 +2663,9 @@ pub struct RepositoryService<E = SystemProcessExecutor> {
     indexes: Option<Arc<PrivateIndexes>>,
     /// See [`RepositoryService::waits_for_hooks`].
     waits_for_hooks: bool,
+    /// Whether a directory given to a read may itself be the repository's Git
+    /// directory; see [`RepositoryService::discover_file_worktree_root`].
+    accepts_git_directories: bool,
 }
 
 /// The ten NUL-separated fields [`parse_history`] expects, in order.
@@ -2671,6 +2676,7 @@ fn log_arguments() -> Vec<OsString> {
     vec![
         OsString::from("log"),
         OsString::from("--no-color"),
+        OsString::from(git_read::NO_SIGNATURES),
         OsString::from("-z"),
         format!("--format={HISTORY_FORMAT}").into(),
         OsString::from("--date=raw"),
@@ -2762,10 +2768,18 @@ fn argv_summary(command: &CommandSpec) -> String {
 /// window is open.
 /// The comparison itself is unaffected, because a diff reads content rather
 /// than trusting the stat cache.
+///
+/// [`git_read`] says what the rest is for.
 #[doc(hidden)]
 pub fn read_options(command: CommandSpec) -> CommandSpec {
     command
-        .args(["--no-optional-locks", "-c", "diff.autoRefreshIndex=false"])
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "diff.autoRefreshIndex=false",
+            "-c",
+            git_read::NO_FOUND_BARE_REPOSITORY,
+        ])
         .env("GIT_OPTIONAL_LOCKS", "0")
 }
 

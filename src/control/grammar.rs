@@ -20,6 +20,7 @@ pub mod mobile_notify;
 pub mod providers;
 pub mod resume;
 pub mod sessions;
+mod tips;
 pub mod transcript;
 pub mod usage;
 pub mod work;
@@ -248,7 +249,7 @@ impl Cli {
             {
                 Self::help_command().try_get_matches_from(&arguments)?
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(tips::with_tip(error, &Self::grammar(), &arguments)),
         };
         Self::from_arg_matches_mut(&mut matches)
             .map_err(|error| error.format(&mut Self::command()))

@@ -2733,6 +2733,7 @@ fn a_notice_that_paused_nothing_opens_the_automation() {
             .any(|card| card.kind == CardKind::Automations && card.existence.is_open())
     );
     // Seeing the automation is seeing what it waits for.
+    super::activation_tests::show_automation(&mut app, id);
     assert!(app.notification_ui.acknowledged_for_test(notice));
 }
 
