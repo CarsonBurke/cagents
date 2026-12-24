@@ -1658,6 +1658,8 @@ fn revision_8_moves_shortcuts_still_on_their_default_off_shift() {
         let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
         document.insert("shortcut_defaults_revision".into(), 7.into());
         let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        // Quick chat came later, onto the account picker's old default.
+        shortcuts.remove("quick_chat");
         for (action, old, _) in revision_7 {
             shortcuts.insert(action.into(), vec![old].into());
         }
@@ -2106,8 +2108,8 @@ fn turning_an_experiment_on_restores_its_unbound_shortcuts_default_where_free() 
 }
 
 /// macOS's account picker moved off `Cmd+Shift+A` at revision 9 and off
-/// `Cmd+A`, Select All, at revision 10, and neither chord it left is held
-/// in the table that replaced it.
+/// `Cmd+A`, Select All, at revision 10. Nothing holds `Cmd+A` since, and
+/// `Cmd+Shift+A` went to quick chat.
 #[test]
 fn macos_retires_the_account_pickers_earlier_chords() {
     let retired = |revision| {
@@ -2121,14 +2123,13 @@ fn macos_retires_the_account_pickers_earlier_chords() {
     assert_eq!(retired(10), ["Cmd+A"]);
     let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
     assert_eq!(mac.chat_account, ["Cmd+E"]);
-    for old in ["Cmd+Shift+A", "Cmd+A"] {
-        assert!(
-            mac.actions()
-                .iter()
-                .all(|chords| !chords.iter().any(|chord| chord == old)),
-            "no macOS default holds the retired {old}"
-        );
-    }
+    assert_eq!(mac.quick_chat, ["Cmd+Shift+A"]);
+    assert!(
+        mac.actions()
+            .iter()
+            .all(|chords| !chords.iter().any(|chord| chord == "Cmd+A")),
+        "no macOS default holds the retired Cmd+A"
+    );
     assert_eq!(
         mac.fault_on(ShortcutPlatform::MacOs).map(|f| f.action),
         None
