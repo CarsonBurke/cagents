@@ -487,9 +487,7 @@ impl Source {
                 return None;
             }
             row.append_search(&mut matcher, self.pruned + index as u64);
-            if !matcher.finish_row(row.wrapped && index + 1 < self.rows.len()) {
-                break;
-            }
+            matcher.finish_row(row.wrapped && index + 1 < self.rows.len());
         }
         Some(matcher.results())
     }

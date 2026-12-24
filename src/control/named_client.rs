@@ -64,6 +64,15 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
+    /// Makes a removed worktree again. `Ok(None)` from a daemon that predates
+    /// it.
+    pub fn restore_worktree(
+        &mut self,
+        request: crate::work::Restore,
+    ) -> Result<Option<crate::work::Restored>, ControlError> {
+        self.request_named_until(request, Instant::now() + crate::worktree_deletion::DEADLINE)
+    }
+
     /// Reads the models each of `accounts` can choose from now; see
     /// [`crate::terminal_ipc::named::AccountModels`]. `Ok(None)` from a
     /// daemon that predates it.
@@ -277,6 +286,23 @@ impl ControlClient {
             agent,
             including_subagents,
         })
+    }
+
+    /// What each open agent the caller may read lost when it stopped, answered by
+    /// `deadline`; see [`crate::terminal_ipc::named::AgentsLost`]. `Ok(None)`
+    /// from a daemon that predates it.
+    pub fn agents_lost(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        deadline: Instant,
+    ) -> Result<Option<Vec<crate::terminal_ipc::named::AgentLost>>, ControlError> {
+        use crate::terminal_ipc::named::AgentsLost;
+        if !self.supports(AgentsLost::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named_until(AgentsLost { authority }, deadline)
+            .map(|reply| reply.map(|lost| lost.0))
     }
 
     /// Starts a new agent on the defaults the person set for new chats

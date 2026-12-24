@@ -8,7 +8,8 @@ const CONTEXT_FOOTER: &str = "\n```";
 const CONTEXT_TITLE_BYTES: usize = 2 * 1024;
 const CONTEXT_BODY_BYTES: usize = 32 * 1024;
 const CONTEXT_BRANCH_BYTES: usize = 1024;
-// Leave room for the escaping-aware field budgets, JSON keys and the fence.
+// Leave room for the escaping-aware field budgets, JSON keys, the fence and
+// the link of an item the prompt doesn't name.
 const CONTEXT_BYTES: usize = CONTEXT_TITLE_BYTES + CONTEXT_BODY_BYTES + CONTEXT_BRANCH_BYTES + 1024;
 
 impl Definition {
@@ -32,15 +33,7 @@ impl Definition {
                 ),
             });
         }
-        let mut uses_input = false;
-        self.visit_placeholders(|_, placeholder| {
-            uses_input |= placeholder == "input";
-            Ok(())
-        })?;
-        if self.input_label.is_some() && !uses_input {
-            return Err("Add {{input}} to the prompt to use the requested input".into());
-        }
-        Ok(())
+        self.visit_placeholders(|_, _| Ok(())).map(|_| ())
     }
 
     pub fn validate_run_input(
@@ -81,6 +74,9 @@ impl Definition {
         self.prompt.contains("{{repo}}")
     }
 
+    /// The instructions with their placeholders filled in. What they run on
+    /// and what was typed for them reach the agent whether or not they name
+    /// a placeholder for it: one they don't is said after them.
     pub fn render_prompt(
         &self,
         subject: Option<&Subject>,
@@ -99,6 +95,8 @@ impl Definition {
             self.template_limit()
         };
         let mut prompt = String::new();
+        let mut says_subject = false;
+        let mut says_input = false;
         let tail = self.visit_placeholders(|before, placeholder| {
             let value = match placeholder {
                 "pr.url" | "issue.url" => url.as_deref(),
@@ -109,12 +107,34 @@ impl Definition {
                 _ => unreachable!("validated placeholder"),
             }
             .ok_or_else(|| format!("The {placeholder} placeholder has no value for this run"))?;
+            match placeholder {
+                "input" => says_input = true,
+                "repo" | "project" => {}
+                _ => says_subject = true,
+            }
             append(&mut prompt, before, limit)?;
             append(&mut prompt, value, limit)
         })?;
         append(&mut prompt, tail, limit)?;
         if prompt.trim().is_empty() {
             return Err("The rendered prompt is empty".into());
+        }
+        if let (Some(label), Some(input), false) = (&self.input_label, input, says_input) {
+            append(&mut prompt, "\n\n", limit)?;
+            append(&mut prompt, label.trim_end_matches(':'), limit)?;
+            append(&mut prompt, ": ", limit)?;
+            append(&mut prompt, input, limit)?;
+        }
+        // Within the room kept for the context, so that instructions of any
+        // accepted length still say what they are about.
+        let mut added = String::new();
+        if let (Some(subject), Some(url), false) = (subject, &url, says_subject) {
+            added.push_str(match subject.kind {
+                SubjectKind::PullRequest => "\n\nPull request: ",
+                SubjectKind::Issue => "\n\nIssue: ",
+            });
+            added.push_str(url);
+            prompt.push_str(&added);
         }
         if let Some(context) = context {
             // JSON string escaping keeps every value on one line, even when a
@@ -130,7 +150,8 @@ impl Definition {
                 .replace('\u{2028}', "\\u2028")
                 .replace('\u{2029}', "\\u2029");
             debug_assert!(
-                CONTEXT_HEADER.len() + json.len() + CONTEXT_FOOTER.len() <= CONTEXT_BYTES
+                added.len() + CONTEXT_HEADER.len() + json.len() + CONTEXT_FOOTER.len()
+                    <= CONTEXT_BYTES
             );
             prompt.push_str(CONTEXT_HEADER);
             prompt.push_str(&json);
@@ -256,15 +277,34 @@ mod tests {
     }
 
     #[test]
-    fn labelled_input_must_appear_in_the_template() {
-        let mut def = definition(Accepts::Nothing, "Review {{project}}");
-        def.input_label = Some("Instructions".into());
+    fn what_the_prompt_has_no_placeholder_for_is_said_after_it() {
+        let render = |prompt: &str| {
+            let mut def = definition(Accepts::Issue, prompt);
+            def.input_label = Some("Focus:".into());
+            assert_eq!(def.validate_template(), Ok(()));
+            let subject =
+                Subject::parse(SubjectKind::Issue, "https://github.com/x/y/issues/7").unwrap();
+            def.render_prompt(
+                Some(&subject),
+                subject.repository.as_ref(),
+                Path::new("/project"),
+                Some("the parser"),
+                None,
+            )
+            .unwrap()
+        };
         assert_eq!(
-            def.validate_template(),
-            Err("Add {{input}} to the prompt to use the requested input".into())
+            render("Triage this issue."),
+            "Triage this issue.\n\nFocus: the parser\n\nIssue: https://github.com/x/y/issues/7"
         );
-        def.prompt.push_str(" with {{input}}");
-        assert_eq!(def.validate_template(), Ok(()));
+        assert_eq!(
+            render("Triage #{{issue.number}} in {{repo}}."),
+            "Triage #7 in x/y.\n\nFocus: the parser"
+        );
+        assert_eq!(
+            render("Triage {{issue.url}} for {{input}}."),
+            "Triage https://github.com/x/y/issues/7 for the parser."
+        );
     }
 
     #[test]
@@ -375,9 +415,10 @@ mod tests {
             body: None,
             branch: None,
         });
+        let link = "\n\nPull request: https://github.com/x/y/pull/1";
         assert_eq!(
             &empty[limit..],
-            format!("{CONTEXT_HEADER}{{}}{CONTEXT_FOOTER}")
+            format!("{link}{CONTEXT_HEADER}{{}}{CONTEXT_FOOTER}")
         );
 
         let text = "\u{2028}\u{2029}\u{0085}\0".repeat(CONTEXT_BODY_BYTES / 24 + 1);
@@ -389,6 +430,8 @@ mod tests {
         assert!(rendered.len() <= MAX_PROMPT_BYTES);
         assert!(rendered.starts_with(&def.prompt));
         let json = rendered[limit..]
+            .strip_prefix(link)
+            .unwrap()
             .strip_prefix(CONTEXT_HEADER)
             .unwrap()
             .strip_suffix(CONTEXT_FOOTER)

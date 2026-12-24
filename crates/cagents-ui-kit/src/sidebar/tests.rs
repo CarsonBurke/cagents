@@ -1258,7 +1258,7 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
     assert!(
         names.iter().any(|name| name.contains(&project.name)
             && name.contains(&format!(
-                "\n{}: clean, 1 agent waiting for your input\n",
+                "\n{}: no changes, 1 agent waiting for your input\n",
                 project.worktrees[0].label()
             ))
             && name.ends_with("\n1 agent waiting for your input")),
@@ -2045,6 +2045,7 @@ fn worktree(id: u128, branch: &str, dirty: bool) -> SidebarWorktree {
         },
         Some(&StatusSnapshot {
             untracked_omitted: false,
+            untracked_overflow: false,
             head: crate::repository::HeadState::Unknown,
             tracking: TrackingState::NoUpstream,
             dirty: DirtyState {
@@ -8475,6 +8476,56 @@ fn the_main_checkout_offers_no_deletion() {
 }
 
 #[test]
+fn a_worktrees_menu_offers_to_steward_its_work_where_there_is_a_queue() {
+    use crate::candidates::steward::Mode;
+    let worktree = Some(WorktreeId::from_uuid(Uuid::from_u128(2)));
+    let offered = |worktree, git, steward, primary, selected| {
+        project_menu_commands(
+            project_id(1),
+            worktree,
+            git,
+            true,
+            ProjectMenus {
+                primary,
+                steward,
+                ..ProjectMenus::default()
+            },
+            Some(selected),
+        )
+        .into_iter()
+        .filter_map(|(label, _, command)| match command {
+            ProjectCommand::Steward(mode) => Some((label, mode)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        offered(worktree, true, true, false, 1),
+        [
+            ("Steward".to_owned(), Mode::Soft),
+            ("Steward and merge".to_owned(), Mode::Merge),
+        ]
+    );
+    assert!(
+        offered(worktree, true, false, false, 1).is_empty(),
+        "no queue"
+    );
+    assert!(
+        offered(worktree, true, true, true, 1).is_empty(),
+        "main checkout"
+    );
+    assert!(
+        offered(worktree, false, true, false, 1).is_empty(),
+        "no Git"
+    );
+    assert!(offered(None, true, true, false, 1).is_empty(), "a project");
+    assert!(
+        offered(worktree, true, true, false, 2).is_empty(),
+        "several"
+    );
+}
+
+#[test]
 fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
     let editors = [SidebarEditor {
         id: "code".into(),
@@ -8492,6 +8543,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 editors: &editors,
                 device,
                 primary: false,
+                steward: false,
             },
             Some(1),
         )
@@ -11010,6 +11062,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     file_management: false,
                     device: None,
                     beside_start_page: false,
+                    steward_queue: false,
                 };
                 for selection in &selections {
                     for controls_expanded in [false, true] {
@@ -16780,7 +16833,6 @@ fn partial_status_does_not_claim_untracked_files_are_clean() {
     };
     worktree.apply_status(&status);
     assert!(worktree.chrome.tooltip.contains("no tracked changes"));
-    assert!(!worktree.chrome.tooltip.contains("clean"));
     status.dirty.unstaged = 1;
     worktree.apply_status(&status);
     assert_eq!(
@@ -16790,6 +16842,9 @@ fn partial_status_does_not_claim_untracked_files_are_clean() {
     status.untracked_omitted = false;
     worktree.apply_status(&status);
     assert_eq!(worktree.chrome.dirty_badge.as_deref(), Some("1 change"));
+    status.dirty.unstaged = 0;
+    worktree.apply_status(&status);
+    assert!(worktree.chrome.tooltip.contains("no changes"));
 }
 
 #[test]
@@ -16823,6 +16878,7 @@ fn branch_only_changes_keep_historical_paths_and_accent() {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            created_base: None,
         },
     );
     assert!(!source.has_changes());
@@ -19350,6 +19406,29 @@ fn panel_texts(model: &SidebarModel, state: &SidebarState) -> Vec<String> {
     .into_iter()
     .map(|(text, _)| text)
     .collect()
+}
+
+#[test]
+fn too_many_untracked_files_are_said_and_never_called_clean() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries.clear();
+    snapshot.status.untracked_omitted = true;
+    snapshot.status.untracked_overflow = true;
+    for operation in [None, Some(merge_in_progress(None))] {
+        snapshot.operation = operation;
+        let (model, state) = operation_panel(&snapshot);
+        let texts = panel_texts(&model, &state);
+        let says = |start: &str| texts.iter().any(|text| text.starts_with(start));
+        assert!(
+            says("Untracked") && says("Too many files to list"),
+            "{texts:?}"
+        );
+        assert!(says("No tracked changes"), "{texts:?}");
+        assert!(
+            !says("Working tree clean") && !says("No changes"),
+            "{texts:?}"
+        );
+    }
 }
 
 /// Someone who wrote a message to amend one commit must see that another came

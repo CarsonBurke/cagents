@@ -33,11 +33,15 @@
         second step, once the tests have run. The program that takes the most
         of the `ui` or `host` lane's time runs beside the lane's others, which
         run one after another
+  scripts/rust-ci shipped LANE
+        check the lane's executable as a release builds it. Test targets turn on
+        their dev-dependencies' features for everything in their build, so what
+        `build` compiled can use code the executable lacks. A warning fails it
   scripts/rust-ci program longest|others NAME PROGRAM...
         what Cargo runs in place of each test program, for `test`: PROGRAM, if it
         belongs to that part
   scripts/rust-ci verdict LANE
-        write verdict.json from what the two steps left, and the same as the
+        write verdict.json from what these steps left, and the same as the
         job's summary. Exits 0 whatever the verdict
 
 Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
@@ -50,7 +54,8 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  to fail: run it again, and blame no change unless `stopped`
                  names the same test twice
   step           the step that decided it: null, `setup`, `build`, `tests`,
-                 or `lint` when only warnings failed the lane
+                 `lint` when only warnings failed the lane, or `shipped` when
+                 only the check of the executable as it ships did
   diagnostics    [{level, message, path, line}] from the compiler
   failed_tests   [{target, test}]; `target` is Cargo's selection of the
                  harness, or null when the log does not settle which it was
@@ -92,7 +97,7 @@ import warm_target
 LANES = ("cli", "editor", "ui", "host")
 REQUESTED_LANES = ("ui", "host")
 # The steps that judge a lane.
-RUST_STEPS = {"Build and lint", "Test"}
+RUST_STEPS = {"Build and lint", "Test", "Check the executable as it ships"}
 # What a lane's mise task adds to its selection when it tests every target.
 FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture", "host": "cagents-host/qualification"}
 # Compilers at once, for a lane whose largest crates would not fit in the
@@ -304,6 +309,20 @@ def lane_command(root, lane, *options):
     return [*gate, "--no-fail-fast", *selection, "--all-targets", *features]
 
 
+# A release compiles without debug assertions, and so without the items only they
+# keep. Other packages' stay on, so that the build scripts and macros the tests built are reused.
+RELEASE_CODE = ("--config", "profile.dev.debug-assertions=false", "--config", 'profile.dev.package."*".debug-assertions=true')
+
+
+def shipped_command(root, lane):
+    """Checks the lane's executable as a release selects it: without tests, whose
+    dev-dependencies turn on features in the packages it is made of, with the
+    product's own identity, and with this workspace's code as a release has it."""
+    package, executable = lane_manifest.PRODUCTS[lane]
+    return [str(root / "scripts/cargo-lane"), "--gate", "cargo", "check", "--locked", *RELEASE_CODE,
+            "--package", package, "--bin", executable]
+
+
 def lane_environment(lane):
     """What the build gate gives a lane's tests: Clippy as the workspace's
     compiler, every core that memory allows, and nothing incremental, which a
@@ -466,8 +485,7 @@ def judge(build, test, build_log, test_log):
     if build is None:
         return "none", "build" if build_log else "setup"
     if build:
-        rejected = build == CARGO_FAILED and not EXHAUSTED.search(build_log)
-        return ("failed" if rejected else "none"), "build"
+        return ("failed" if rejected(build, build_log) else "none"), "build"
     if test == 0:
         return "passed", None
     if test == 1 and WARNED.search(test_log):
@@ -504,6 +522,11 @@ def missed_scripts(hidden, log):
             if re.search(rf"{re.escape(script)}(?![\w-])|No module named '{re.escape(Path(script).stem)}'", log)]
 
 
+def rejected(status, log):
+    """Whether a compile that ended with STATUS and left LOG failed for code that does not compile."""
+    return status == CARGO_FAILED and not EXHAUSTED.search(log)
+
+
 def verdict(sha, lane, out):
     parts = ["test", "test-others"] if lane in LONGEST else ["test"]
     build_log, test_logs = read(out / "build.log"), [read(out / f"{part}.log") for part in parts]
@@ -522,10 +545,19 @@ def verdict(sha, lane, out):
             result = "failed"
         elif ("failed", "lint") in judged:
             result, step = "failed", "lint"
-    return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log),
+    shipped, shipped_log = ended(out, "shipped"), read(out / "shipped.log")
+    if build == 0 and shipped != 0:
+        # An error outranks the tests' warnings, and nothing outranks a failed test.
+        if rejected(shipped, shipped_log) and (result != "failed" or step == "lint"):
+            result, step = "failed", "shipped"
+        elif shipped == 1 and WARNED.search(shipped_log) and result != "failed":
+            result, step = "failed", "shipped"
+        elif result == "passed":
+            result, step = "none", "shipped"
+    return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log + shipped_log),
             "failed_tests": tests, "failed_targets": targets, "skipped_tests": skips(test_log),
             "stopped": [{"part": part, "says": stopped(status, log), "running": interrupted(log)[2]} for part, status, log in unanswered],
-            "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log)
+            "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log + shipped_log)
             if result == "failed" else []}
 
 
@@ -550,7 +582,7 @@ def summary(found):
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "hide-scripts", "warm", "keep", "build", "test", "verdict"):
+    for name in ("plan", "hide-scripts", "warm", "keep", "build", "test", "shipped", "verdict"):
         command = commands.add_parser(name)
         command.add_argument("lane", choices=LANES)
         if name == "plan":
@@ -600,6 +632,8 @@ def main(arguments=None):
                 return status
             helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"), *lane_command(ROOT, "host")[2:]]
             return run(helper, out / "build.log", environment, answer=out / "host-helper")
+        if options.command == "shipped":
+            return run(shipped_command(ROOT, options.lane), out / "shipped.log", lane_environment(options.lane))
         if options.command == "test":
             environment = lane_environment(options.lane)
             if options.lane == "host":

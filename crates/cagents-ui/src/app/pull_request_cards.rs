@@ -516,6 +516,7 @@ impl Cagents {
             )));
         }
         runtime.set_auto_save(self.settings.editor_auto_save);
+        runtime.set_auto_close(self.settings.editor_auto_close);
         runtime.set_editor_font(
             cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),

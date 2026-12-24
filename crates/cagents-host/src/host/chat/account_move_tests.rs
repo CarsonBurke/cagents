@@ -675,7 +675,25 @@ fn a_move_leaves_a_conversation_whose_turn_is_running() {
     let (response, steps) = chat.run(|_| {});
     let refused = response.unwrap_err();
     assert_eq!(steps, STEPS[..2], "{refused:?}");
+    assert_eq!(refused.code, ProtocolErrorCode::NotAdmitted, "{refused:?}");
     assert!(refused.message.contains("busy"), "{refused:?}");
+    chat.assert_working();
+}
+
+/// A turn can start by itself after the last look, such as when a background
+/// task ends. The original goes on with it, and is not reported as lost.
+#[test]
+fn a_move_leaves_a_conversation_whose_turn_starts_just_before_the_close() {
+    let chat = AccountMove::new(false);
+    let handle = chat.handle.clone();
+    let (response, steps) = chat.run(move |step| {
+        if step == Reached::Closing {
+            work(&handle);
+        }
+    });
+    let refused = response.unwrap_err();
+    assert_eq!(steps, STEPS[..2], "{refused:?}");
+    assert_eq!(refused.code, ProtocolErrorCode::NotAdmitted, "{refused:?}");
     chat.assert_working();
 }
 

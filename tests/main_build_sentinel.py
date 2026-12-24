@@ -683,6 +683,13 @@ if Path('warning-' + lane).exists():
             self.tick()
         self.assertEqual(self.saved()["last_good"], self.first)
 
+    def test_a_release_s_tests_do_not_keep_github_unread(self):
+        self.tick()
+        asked = self.commit("release only")
+        with patch.object(sentinel, "during_lanes") as reported:
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, asked)["passed"])
+        self.assertTrue(reported.called)
+
     def test_a_report_that_cannot_be_made_beside_a_lane_costs_no_result(self):
         with (patch.object(sentinel, "during_lanes", side_effect=sentinel.GitHubNotificationError("offline")) as reported,
               contextlib.redirect_stderr(io.StringIO())):

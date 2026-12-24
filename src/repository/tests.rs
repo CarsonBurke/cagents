@@ -819,6 +819,98 @@ mod git_contracts {
         assert!(digest.is_some());
     }
 
+    /// Every listing with untracked files in it is over the limit.
+    struct TooManyUntracked;
+
+    impl ProcessExecutor for TooManyUntracked {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            let lists_them = command
+                .arguments
+                .iter()
+                .any(|argument| argument == "--untracked-files=all" || argument == "-tco");
+            if lists_them {
+                return Err(ProcessFailure {
+                    kind: ProcessFailureKind::OutputLimit,
+                    program: command.program.clone(),
+                    exit_code: None,
+                    signal: None,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    message: "too much".into(),
+                    started: true,
+                });
+            }
+            IsolatedExecutor.execute(command, cancellation)
+        }
+    }
+
+    #[test]
+    fn too_many_untracked_files_leave_the_tracked_changes_readable() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "main"]);
+        fs::write(root.join("tracked.txt"), "one\n").unwrap();
+        git(root, &["add", "tracked.txt"]);
+        git(root, &["commit", "-m", "first"]);
+        fs::write(root.join("tracked.txt"), "two\n").unwrap();
+        let read = |service: RepositoryService<_>, options, previous: Option<&SnapshotDigest>| {
+            service
+                .snapshot_settled_before(
+                    root,
+                    options,
+                    previous,
+                    std::time::SystemTime::now() + Duration::from_secs(1),
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+        };
+        let limited = || RepositoryService::new("git", Arc::new(TooManyUntracked));
+        let SnapshotRead::Changed { snapshot, digest } =
+            read(limited(), SnapshotOptions::default(), None)
+        else {
+            panic!("a read without a digest always reads in full");
+        };
+        assert!(snapshot.status.untracked_overflow && snapshot.status.untracked_omitted);
+        assert_eq!(snapshot.status.dirty.unstaged, 1);
+        assert_eq!(snapshot.files.paths, vec![path("tracked.txt")]);
+
+        // Nobody asked for them here, so nothing is said about them.
+        let collapsed = SnapshotOptions {
+            untracked_changes: false,
+            untracked_files: false,
+        };
+        let SnapshotRead::Changed { snapshot, .. } = read(limited(), collapsed, None) else {
+            panic!("a read without a digest always reads in full");
+        };
+        assert!(!snapshot.status.untracked_overflow);
+
+        // The Files view asks for them while their changes are folded away.
+        let browsing = SnapshotOptions {
+            untracked_changes: false,
+            untracked_files: true,
+        };
+        let SnapshotRead::Changed { snapshot, .. } = read(limited(), browsing, None) else {
+            panic!("a read without a digest always reads in full");
+        };
+        assert_eq!(snapshot.files.paths, vec![path("tracked.txt")]);
+
+        // Once they are gone the status reads the same, but isn't.
+        let listed = service()
+            .snapshot_settled_before(
+                root,
+                SnapshotOptions::default(),
+                digest.as_ref(),
+                std::time::SystemTime::now() + Duration::from_secs(1),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert!(matches!(listed, SnapshotRead::Changed { .. }));
+    }
+
     #[test]
     fn collapsed_untracked_snapshot_skips_untracked_status_and_file_listing() {
         let directory = tempfile::tempdir().unwrap();
@@ -2181,6 +2273,7 @@ fn both_halves_of_a_ref_listing_name_a_remote_the_same_way() {
         remote_heads: refs.remote_heads.clone(),
         operation: None,
         upstream_replaced: 0,
+        created_base: None,
     };
     assert_eq!(
         snapshot
@@ -2873,6 +2966,8 @@ fn a_successful_push_reports_the_pushed_commit() {
         success(b""),
         success(format!("{}\n", oid(4)).as_bytes()),
         success(format!("{}\n", oid(4)).as_bytes()),
+        success(b"origin\0"),
+        success(b"refs/heads/feature\0"),
     ]);
     let outcome = service
         .push(&publish_request(), &CancellationToken::new())
@@ -2884,6 +2979,7 @@ fn a_successful_push_reports_the_pushed_commit() {
             remote: "origin".into(),
             remote_ref: RemoteSideRef::parse("refs/heads/feature").unwrap(),
             oid: oid(4),
+            warnings: Vec::new(),
         }
     );
 }
@@ -2992,6 +3088,8 @@ fn an_uncertain_push_whose_remote_matches_is_reconciled_as_pushed() {
         success(b""),
         success(b"/origin\n"),
         success(format!("{}\trefs/heads/feature\n", oid(4)).as_bytes()),
+        success(b"origin\0"),
+        success(b"refs/heads/feature\0"),
     ]);
     let cancelled = CancellationToken::new();
     cancelled.cancel();
@@ -3003,6 +3101,7 @@ fn an_uncertain_push_whose_remote_matches_is_reconciled_as_pushed() {
             remote: "origin".into(),
             remote_ref: RemoteSideRef::parse("refs/heads/feature").unwrap(),
             oid: oid(4),
+            warnings: Vec::new(),
         }
     );
     let commands = service.executor.commands.lock().unwrap();
@@ -3308,6 +3407,8 @@ fn failed_push_destination_capture_preserves_definitive_results_and_refuses_reco
                 success(b""),
                 success(format!("{}\n", oid(4)).as_bytes()),
                 success(format!("{}\n", oid(4)).as_bytes()),
+                success(b"origin\0"),
+                success(b"refs/heads/feature\0"),
             ]);
         }
         let service = fake_service(responses);
@@ -3320,7 +3421,7 @@ fn failed_push_destination_capture_preserves_definitive_results_and_refuses_reco
             matches!(outcome, PushOutcome::OutcomeUnknown { .. })
         });
         let commands = service.executor.commands.lock().unwrap();
-        assert_eq!(commands.len(), if definite_success { 9 } else { 6 });
+        assert_eq!(commands.len(), if definite_success { 11 } else { 6 });
         assert!(
             commands[5]
                 .arguments

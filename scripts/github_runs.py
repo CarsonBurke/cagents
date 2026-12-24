@@ -49,7 +49,7 @@ RUST = ".github/workflows/rust.yml"
 DISPATCHED = {".github/workflows/pages.yml"}
 # The steps of its jobs that fail for the code, when no log says why.
 BUILD_STEP = "Build and lint"
-CODE_STEPS = {BUILD_STEP, "Test"}
+CODE_STEPS = {BUILD_STEP, "Test", "Check the executable as it ships"}
 # The files a push may change without a Rust run, as its workflow has them.
 RUST_IGNORES = ("docs/**.md", "website/**", "mobile/**")
 # How many of its runs are remembered.
@@ -144,7 +144,7 @@ def verdict_lines(verdict):
         if verdict["result"] == "none":
             return [f"not judged: it stopped in {verdict['step']}, for a reason outside the code"]
         found = [f"{entry['path']}:{entry['line']}: {entry['level']}: {entry['message']}"
-                 for entry in verdict["diagnostics"] if entry["level"] == "error" or verdict["step"] == "lint"]
+                 for entry in verdict["diagnostics"] if entry["level"] == "error" or verdict["step"] in ("lint", "shipped")]
         found += [f"test {entry['test']}" + (f" in {entry['target']}" if entry["target"] else "")
                   for entry in verdict["failed_tests"]]
         named = {entry["target"] for entry in verdict["failed_tests"]}

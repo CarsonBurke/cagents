@@ -1459,7 +1459,8 @@ def require_tests(repository, directory, revision):
         if verdict is None:
             verdict = inherit_non_rust_verdict(repository, directory, state, sha)
         if verdict is None:
-            verdict = test_commit(repository, directory, state, sha)
+            # The watcher can't read them meanwhile: this holds its locks for hours.
+            verdict = beside_github(repository, directory, test_commit, repository, directory, state, sha)
             # Back where the watcher left its checkout, which it builds from.
             checked = state.get("checked")
             if checked:
@@ -1739,7 +1740,7 @@ def report_github_runs(repository, directory, github_repository, *, locked=False
 
 
 def beside_github(repository, directory, work, *arguments):
-    """Runs a lane, WORK, and meanwhile reports what GitHub says of main. A report
+    """Runs WORK, a lane or a commit's tests, and meanwhile reports what GitHub says of main. A report
     that can't be made is left to the next one: it must not cost the lane's result."""
     with ThreadPoolExecutor(max_workers=1) as pool:
         lane, ended = pool.submit(work, *arguments), False

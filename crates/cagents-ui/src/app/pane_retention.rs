@@ -1126,7 +1126,7 @@ mod tests {
             app.update_terminal_failure(super::terminal_failure::Action::Probed {
                 card: first,
                 operation: op1,
-                available: true,
+                result: Ok(()),
             }),
         );
         let labels = {
@@ -1164,7 +1164,7 @@ mod tests {
             app.update_terminal_failure(super::terminal_failure::Action::Probed {
                 card: first,
                 operation: op2,
-                available: false,
+                result: Err(crate::transcript_location::Unavailable::MetadataMissing),
             }),
         );
         let labels = {

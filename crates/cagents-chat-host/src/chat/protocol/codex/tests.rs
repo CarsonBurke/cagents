@@ -2958,7 +2958,7 @@ fn codex_cost_estimate_keeps_active_turn_tariff_through_model_and_fast_changes()
     );
 }
 
-fn adapter() -> Codex {
+pub(super) fn adapter() -> Codex {
     Codex {
         idle_retirement: IdleRetirement::default(),
         permission_mode: None,
@@ -2979,6 +2979,8 @@ fn adapter() -> Codex {
         unknown_kinds: BTreeMap::new(),
         requests: BTreeMap::new(),
         request_limit_notified: false,
+        submissions: Default::default(),
+        queue_inputs: Vec::new(),
         terminals: Default::default(),
         active_items: BTreeMap::new(),
         output_streams: BTreeMap::new(),
@@ -3546,6 +3548,50 @@ fn child_disconnect_diagnostics_remain_unmarked_and_do_not_fail_the_parent() {
         assert!(matches!(&notice.content, ItemContent::Text {text,..} if text == expected));
         assert!(chat::failure::provider_error_text(Provider::Codex, notice).is_none());
     }
+}
+
+#[test]
+fn a_deleted_child_leaves_no_command_running() {
+    let command = |method: &str, id: &str, status: &str| {
+        json!({"method":method,"params":{
+            "threadId":"child-thread","turnId":"child-turn","item":{
+                "type":"commandExecution","id":id,"command":"make","cwd":"/tmp",
+                "status":status,"commandActions":[],"aggregatedOutput":"so far",
+        }}})
+    };
+    let (parent, mut frames) = child_error_runtime_fixture();
+    frames.extend([
+        command("item/completed", "done", "completed"),
+        command("item/started", "cut", "inProgress"),
+        json!({"method":"thread/deleted","params":{"threadId":"child-thread"}}),
+        parent_question_after_child_error(),
+    ]);
+    let (_, state) = crate::chat::runtime::notification_frames_with_snapshot_for_test(
+        Box::new(parent),
+        frames,
+        false,
+    );
+    let child = state
+        .subagents
+        .iter()
+        .find(|child| child.id == "child-thread")
+        .unwrap();
+    assert_eq!(child.detail, "Removed by Codex");
+    let commands: Vec<_> = child
+        .items
+        .iter()
+        .filter_map(|item| match &item.content {
+            ItemContent::Command { status, output, .. } => Some((*status, output.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            (ToolStatus::Succeeded, "so far"),
+            (ToolStatus::Stopped, "so far")
+        ]
+    );
 }
 
 #[test]
@@ -7229,7 +7275,7 @@ fn codex_caps_pending_requests_across_the_parent_and_its_children() {
         };
         assert_eq!(item.role, Role::System);
         assert!(
-            matches!(&item.content, ItemContent::Text { text, .. } if text.contains("too many are pending"))
+            matches!(&item.content, ItemContent::Text { text, .. } if text.contains("were declined"))
         );
         assert!(chat::failure::provider_error_text(Provider::Codex, item).is_none());
     };
@@ -7258,7 +7304,12 @@ fn codex_caps_pending_requests_across_the_parent_and_its_children() {
     let refilled = parent
         .receive(command_approval(MAX_PENDING + 1, "child"))
         .unwrap();
-    assert_notice(&refilled);
+    // Said once while requests keep waiting, not on every one near the limit.
+    assert!(refilled.events.is_empty());
+    assert_eq!(
+        refilled.writes[0]["error"]["code"], SERVER_OVERLOADED,
+        "still declined"
+    );
 }
 
 #[test]
@@ -9995,9 +10046,12 @@ fn changing_model_never_sends_control_to_a_running_turn() {
             mode: PromptMode::Steer,
         })
         .unwrap();
+    let client = &steer.writes[0]["params"]["clientUserMessageId"];
+    assert!(client.is_string());
     assert_eq!(
         steer.writes[0]["params"],
-        json!({"threadId":"thread-exact","expectedTurnId":"active","input":[{"type":"text","text":"follow up"}]})
+        json!({"threadId":"thread-exact","expectedTurnId":"active","clientUserMessageId":client,
+            "input":[{"type":"text","text":"follow up"}]})
     );
     assert!(
         adapter
@@ -10030,9 +10084,12 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
     assert!(adapter.courier_steers());
     let sent = steer(&mut adapter);
     assert_eq!(sent.writes[0]["method"], "turn/steer");
+    let client = &sent.writes[0]["params"]["clientUserMessageId"];
+    assert!(client.is_string());
     assert_eq!(
         sent.writes[0]["params"],
-        json!({"threadId":"thread-exact","expectedTurnId":"active","input":[{"type":"text","text":"from a peer"}]})
+        json!({"threadId":"thread-exact","expectedTurnId":"active","clientUserMessageId":client,
+            "input":[{"type":"text","text":"from a peer"}]})
     );
     // Undecided until Codex answers, and one at a time.
     assert!(adapter.courier_steer_pending());

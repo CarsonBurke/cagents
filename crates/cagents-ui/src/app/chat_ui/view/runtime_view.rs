@@ -851,6 +851,7 @@ impl Runtime {
                 && !self.snapshot.compacting
                 && !self.snapshot.stopping()
                 && !self.snapshot.waits_on_background_work()
+                && !chat::is_trying_again(&self.snapshot.detail)
                 && !self.snapshot.detail.is_empty() =>
             {
                 Some(self.snapshot.detail.as_str())
@@ -1363,7 +1364,7 @@ impl Runtime {
         let stamp = self.finished_stamp.as_ref()?;
         let caption = self.closing_outcome().caption(&stamp.when);
         // A chat the provider will run again by itself is not done.
-        let again = schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default());
+        let again = self.runs_again();
         // What failed it is drawn right above, and says so.
         if again.is_none() && self.failure_closes() {
             return None;
@@ -1491,7 +1492,7 @@ impl Runtime {
     /// doesn't read as a push to resume what they just stopped.
     #[cfg(test)]
     pub(in crate::app::chat_ui) fn unknown_outcome_text(&self, when: &str) -> String {
-        let again = schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default());
+        let again = self.runs_again();
         self.unknown_outcome_text_with_again(when, again.as_deref())
     }
 
@@ -1511,6 +1512,11 @@ impl Runtime {
             text = format!("{text} This chat {again}.");
         }
         text
+    }
+
+    /// When the provider runs the chat again by itself, as "runs again at 9".
+    pub(in crate::app::chat_ui) fn runs_again(&self) -> Option<String> {
+        schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default())
     }
 
     /// How the last turn ended, for the stamp that closes a settled
@@ -3224,15 +3230,8 @@ impl Runtime {
         }
         let attachment_tray = self.attachment_tray(target, transitioning);
         let pictures = self.pictures_above(target, transitioning, pane_height);
-        if let Some(caption) = self
-            .attachment_loading_caption()
-            .filter(|_| !self.loads_pictures_only())
-        {
-            content.push(
-                design::caption(caption)
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .into(),
-            );
+        if let Some(transfer) = self.attachment_transfer_row(target) {
+            content.push(transfer);
         }
         // Keep the named composer and retained transcript in fixed sibling
         // slots as above-transcript chrome, provider controls, requests, and

@@ -2553,6 +2553,14 @@ impl Cagents {
                 }
                 self.compare_worktree_base()
             }
+            Message::PickWorktreeBranch(field, name) => {
+                let picked = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, |dialog| dialog.pick_branch(field, name));
+                Task::batch([picked, self.compare_worktree_base()])
+            }
             Message::WorktreeRefsLoaded {
                 project_id,
                 repository,
@@ -3188,7 +3196,11 @@ impl Cagents {
                 close.chain(self.reset_settings())
             }
             Message::Lsp(event) => {
-                if let Some((card, locations)) = self.apply_lsp_event(event) {
+                let effect = self.apply_lsp_event(event);
+                if let Some(lsp_ui::LspEffect::Edited(card)) = effect {
+                    return self.drain_lsp_intents(card);
+                }
+                if let Some(lsp_ui::LspEffect::Definition(card, locations)) = effect {
                     if locations.len() == 1
                         && let crate::lsp::LspTarget::Workspace { path } = &locations[0].target
                     {
@@ -3267,7 +3279,7 @@ impl Cagents {
                     projection = Projection::Unchanged;
                 }
                 self.device_ui.load.set(load);
-                Task::none()
+                self.say_disk_is_full()
             }
             Message::DeviceLoadTransition => {
                 // The watcher already atomically updated `device_ui.load`; this
@@ -3276,7 +3288,7 @@ impl Cagents {
                 if !self.update_tail_may_close_or_commit() {
                     projection = Projection::Unchanged;
                 }
-                Task::none()
+                self.say_disk_is_full()
             }
             Message::CursorBlink(prefs) => {
                 // Every text cursor and wheel-animated scrollable reads these on
@@ -3318,6 +3330,7 @@ impl Cagents {
                 // rather than at the probe's next turn.
                 if answered_again {
                     self.device_ui.probe.returned(Instant::now());
+                    self.device_transcripts_returned();
                 }
                 // A project that lost its connection waits on the outage the
                 // banner now names, rather than offering Try again.
@@ -3356,7 +3369,8 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([inspection, confirmation, reattach, rejoin, panes])
+                let release = self.check_device_release();
+                Task::batch([inspection, confirmation, reattach, rejoin, panes, release])
             }
             Message::AcknowledgeSessionRecovery => {
                 if let Some(health) = &mut self.save_health {
@@ -3366,7 +3380,7 @@ impl Cagents {
             }
             message @ (Message::DismissStatus | Message::DismissAllNotices) => {
                 let saved = if matches!(message, Message::DismissAllNotices) {
-                    self.acknowledge_merged_worktree_notices(None)
+                    self.acknowledge_notices(None)
                 } else {
                     Task::none()
                 };
@@ -3380,7 +3394,7 @@ impl Cagents {
             }
             Message::RetrySharedWorktreeClose(id) => self.retry_worktree_close(id),
             Message::DismissNotice(id) => {
-                let saved = self.acknowledge_merged_worktree_notices(Some(id));
+                let saved = self.acknowledge_notices(Some(id));
                 let put_aside = self.put_update_failure_aside(Some(id));
                 self.notices.dismiss(id);
                 let reconciled = self.reconcile_notice_popup();
