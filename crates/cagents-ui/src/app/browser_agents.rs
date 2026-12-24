@@ -83,9 +83,10 @@ pub(super) struct State {
     /// button still does. Cleared when the pane's control changes.
     #[cfg(target_os = "linux")]
     refused: HashSet<BrowserId>,
-    /// The notice under a browser pane's toolbar, while one shows.
+    /// The notices under a browser pane's toolbar, oldest first, while any
+    /// show: at most that the person took the page over, and one other.
     #[cfg(target_os = "linux")]
-    notices: HashMap<BrowserId, Notice>,
+    notices: HashMap<BrowserId, Vec<Notice>>,
     /// The last notice's number, which tells a notice's expiry from a later
     /// one's.
     #[cfg(target_os = "linux")]
@@ -1258,13 +1259,11 @@ impl Cagents {
             Action::OpenBlank { card } => self.open_waiting_browser_blank(card),
             #[cfg(target_os = "linux")]
             Action::NoticeExpired { browser, number } => {
-                if self
-                    .browser_agents
-                    .notices
-                    .get(&browser)
-                    .is_some_and(|notice| notice.number == number)
-                {
-                    self.browser_agents.notices.remove(&browser);
+                if let Some(notices) = self.browser_agents.notices.get_mut(&browser) {
+                    notices.retain(|notice| notice.number != number);
+                    if notices.is_empty() {
+                        self.browser_agents.notices.remove(&browser);
+                    }
                 }
                 Task::none()
             }
@@ -1272,7 +1271,8 @@ impl Cagents {
     }
 
     /// Shows `text` under browser pane `browser`'s toolbar for a while, in
-    /// place of any notice it showed. The same notice again only shows
+    /// place of any notice it showed but that the person took the page
+    /// over. The same notice again only shows
     /// longer, so a page that repeats what was refused adds nothing.
     #[cfg(target_os = "linux")]
     pub(super) fn show_notice(&mut self, browser: BrowserId, text: String) -> Task<Message> {
@@ -1290,14 +1290,13 @@ impl Cagents {
     ) -> Task<Message> {
         self.browser_agents.last_notice += 1;
         let number = self.browser_agents.last_notice;
-        self.browser_agents.notices.insert(
-            browser,
-            Notice {
-                text,
-                number,
-                took_over,
-            },
-        );
+        let notices = self.browser_agents.notices.entry(browser).or_default();
+        notices.retain(|notice| notice.took_over != took_over);
+        notices.push(Notice {
+            text,
+            number,
+            took_over,
+        });
         cosmic::task::future(async move {
             tokio::time::sleep(NOTICE).await;
             Message::BrowserAgent(Action::NoticeExpired { browser, number })
@@ -1520,8 +1519,8 @@ impl Cagents {
                     .is_some_and(|agent| agent.control == BrowserControl::Agent))
     }
 
-    /// The rows under browser pane `browser`'s toolbar, in card `card`: the
-    /// latest notice, and the warning about its agent's code, which takes
+    /// The rows under browser pane `browser`'s toolbar, in card `card`: its
+    /// notices on one row, and the warning about its agent's code, which takes
     /// in the notice that the person took the page over.
     #[cfg(target_os = "linux")]
     pub(super) fn browser_agent_notices<'a>(
@@ -1529,18 +1528,27 @@ impl Cagents {
         card: CardId,
         browser: BrowserId,
     ) -> Vec<Element<'a, Message>> {
-        let notice = self.browser_agents.notices.get(&browser);
+        let notices = self
+            .browser_agents
+            .notices
+            .get(&browser)
+            .map_or(&[][..], Vec::as_slice);
         let warning = self.agent_code_warning(card, browser);
         let mut rows = Vec::new();
-        if let Some(notice) = notice.filter(|notice| !(notice.took_over && warning.is_some())) {
+        let shown = notices
+            .iter()
+            .filter(|notice| !(notice.took_over && warning.is_some()))
+            .map(|notice| notice.text.as_str())
+            .collect::<Vec<_>>();
+        if !shown.is_empty() {
             rows.push(
-                widget::container(design::caption(notice.text.as_str()))
+                widget::container(design::caption(shown.join(" · ")))
                     .padding([space::XXS, space::S])
                     .into(),
             );
         }
         if let Some(warning) = warning {
-            let text = match notice.filter(|notice| notice.took_over) {
+            let text = match notices.iter().find(|notice| notice.took_over) {
                 Some(notice) => format!("{} {warning}", notice.text),
                 None => warning,
             };

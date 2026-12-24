@@ -1466,12 +1466,13 @@ impl Runtime {
     ///
     /// Without one, a draft whose provider isn't installed says so, before
     /// it is tried. That follows Accounts, so it has nothing to dismiss.
-    pub(super) fn composer_note_view(
+    pub(in crate::app::chat_ui) fn composer_note_view(
         &self,
         provider_note: Option<String>,
         can_copy_draft: bool,
     ) -> Option<Element<'_, Message>> {
-        let (mut note, dismiss): (Cow<'_, str>, _) = match self.composer_note() {
+        let mut lines = self.composer_note_lines();
+        let (mut note, dismiss): (Cow<'_, str>, _) = match lines.next() {
             Some(note) => (note.into(), true),
             None => (provider_note?.into(), false),
         };
@@ -1487,13 +1488,21 @@ impl Runtime {
             note = ANTIGRAVITY_ORIGINAL_HOME_NOTE.into();
             None
         };
+        let said = move |line: Cow<'_, str>| {
+            design::caption(line.into_owned())
+                .live(if dismiss { Live::Polite } else { Live::Off })
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .width(Length::Fill)
+                .into()
+        };
+        let mut said_lines: Vec<Element<'_, Message>> = vec![said(note)];
+        said_lines.extend(lines.map(|line| said(line.into())));
         let notice = widget::row::with_children(
             [
                 crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
-                design::caption(note)
-                    .live(if dismiss { Live::Polite } else { Live::Off })
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .wrapping(iced::widget::text::Wrapping::Word)
+                widget::column::with_children(said_lines)
+                    .spacing(step::GAP_XS)
                     .width(Length::Fill)
                     .into(),
             ]
@@ -1537,7 +1546,7 @@ impl Runtime {
             Replaced::Harness {
                 why: Unavailable::TurnedOff,
                 ..
-            } => ("Open Settings", action(Action::OpenNewChatsSettings)),
+            } => ("Open Settings", action(Action::OpenAgentSettings)),
             Replaced::Harness { .. } => (
                 "Open Accounts",
                 Message::AccountUi(crate::app::account_ui::Action::OpenPane),
@@ -1625,6 +1634,7 @@ impl Runtime {
         let held = self.queue_held();
         let send_now = self.send_now_standing();
         let compacting = self.waiting_for_compaction();
+        let after_stop = self.queue_after_stop();
         for queued in &self.snapshot.queued_messages {
             if self.queue_taken_back(&queued.id) {
                 continue;
@@ -1695,6 +1705,7 @@ impl Runtime {
                     held,
                     send_now,
                     compacting,
+                    after_stop,
                 ),
                 text: preview.as_ref().map_or_else(
                     || Cow::Borrowed("Message…"),
@@ -1745,6 +1756,8 @@ impl Runtime {
                 key: queue_row_key("outgoing", outgoing.delivery.as_bytes()),
                 timing: match outgoing.mode {
                     _ if !taken => QueueTiming::Leaving,
+                    // Written since the stop, it goes after it.
+                    PromptMode::Queue if after_stop.is_some() => QueueTiming::AfterStop,
                     PromptMode::Steer if compacting => QueueTiming::AfterCompaction,
                     PromptMode::Steer => QueueTiming::NextStep,
                     _ => QueueTiming::NextTurn,
@@ -1766,14 +1779,20 @@ impl Runtime {
                 key: queue_row_key("followup", &followup.id.to_le_bytes()),
                 timing: if sending {
                     QueueTiming::Leaving
-                } else if self.followups_wait_for_reader() {
+                } else if followup.restored == Some(update_held::Restored::Doubtful) {
+                    QueueTiming::Check
+                } else if self.followups_stopped && !self.snapshot.busy {
                     QueueTiming::Held
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
+                } else if self.provider_stopped() && !self.silently_parked() {
+                    QueueTiming::OnceRunning
                 } else if self.followups_wait_for_usage(&self.snapshot) {
                     QueueTiming::WithUsage
+                } else if self.provider_stopped() {
+                    QueueTiming::OnceRunning
                 } else {
-                    QueueTiming::NextTurn
+                    self.followups_after_stop().unwrap_or(QueueTiming::NextTurn)
                 },
                 text: followup.preview.as_str().into(),
                 full: &followup.text,
@@ -1942,13 +1961,18 @@ impl Runtime {
             let mixed = timings.any(|timing| Some(timing) != first);
             let send_now = self.send_now_standing();
             let heading_says = match first {
-                Some(QueueTiming::AfterUpdate | QueueTiming::WithUsage | QueueTiming::Held) => {
-                    send_now != Some(chat::SendNow::Declined)
-                }
-                _ => {
-                    (self.snapshot.stopping() && self.send_now_count() > 0)
-                        || send_now.is_some_and(chat::SendNow::in_flight)
-                }
+                // The heading tells of the turn's own while one runs.
+                Some(QueueTiming::Check) if self.snapshot.busy => false,
+                Some(
+                    QueueTiming::AfterUpdate
+                    | QueueTiming::WithUsage
+                    | QueueTiming::OnceRunning
+                    | QueueTiming::Held
+                    | QueueTiming::Check,
+                ) => send_now != Some(chat::SendNow::Declined),
+                // A stop decides what happens to them, whatever Send now did.
+                Some(QueueTiming::AfterStop | QueueTiming::HeldByStop) => true,
+                _ => send_now.is_some_and(chat::SendNow::in_flight),
             };
             let mut place = 0;
             let mut list: Vec<([u8; 32], Element<'a, Message>)> =
@@ -2164,7 +2188,7 @@ impl Runtime {
         let logical =
             selectable_prose::Logical::new(selection::logical_identity("queued-prompt", &[2]), 0);
         let body: Element<'static, Message> = if let Some(prepared) = prepared {
-            let text = prepared.words();
+            let text = &prepared.full;
             let mut settings =
                 design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
             settings.style.font = iced::Font::default();
@@ -2201,16 +2225,18 @@ impl Runtime {
         let quotes = prepared.map_or(&[][..], |prepared| prepared.quotes.as_slice());
         if !quotes.is_empty() {
             rows.push(sent_quotes(
-                self.target.card,
+                self.target,
                 &format!("local-{}", local.source.id),
+                "queued-prompt",
                 quotes,
+                None,
                 self.open_local_quote
                     .and_then(|(source, index)| (source == local.source.id).then_some(index)),
                 |index| Action::ToggleLocalQuote(self.target, local.source.id, index),
             ));
         }
         if !local.text().trim().is_empty()
-            && !prepared.is_some_and(|prepared| prepared.only_quotes(false))
+            && !prepared.is_some_and(|prepared| prepared.only_quotes())
         {
             rows.push(user_bubble(body, false, false));
         }
@@ -2383,10 +2409,7 @@ impl Runtime {
         let long = prepared.map_or(pending_long, |prompt| prompt.long);
         let expanded = self.row_expanded(item);
         let quotes = prepared.map_or(&[][..], |prompt| prompt.quotes.as_slice());
-        // Opened by a search that found something in its quotes, a message of
-        // a few words has no other row to fold it with.
-        let long = long || (expanded && !quotes.is_empty());
-        let wordless = prepared.is_some_and(|prompt| prompt.only_quotes(expanded));
+        let wordless = prepared.is_some_and(|prompt| prompt.only_quotes());
         let logical =
             selectable_prose::Logical::new(selection::logical_identity(&item.id, &[2]), 0);
         let body: Element<'static, Message> = if attachment {
@@ -2454,7 +2477,7 @@ impl Runtime {
                         settings.text_size,
                         settings.style.font,
                         self.target,
-                        None,
+                        self.find.as_deref(),
                         logical,
                         flow,
                     )
@@ -2464,7 +2487,7 @@ impl Runtime {
                         settings.text_size,
                         settings.style.font,
                         self.target,
-                        None,
+                        self.find.as_deref(),
                         logical,
                     )
                 }
@@ -2499,9 +2522,11 @@ impl Runtime {
         };
         let quotes = (!quotes.is_empty()).then(|| {
             sent_quotes(
-                self.target.card,
+                self.target,
+                &item.id,
                 &item.id,
                 quotes,
+                self.find.as_deref(),
                 self.open_quote(item),
                 |index| {
                     Action::Unfold(

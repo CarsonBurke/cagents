@@ -1272,6 +1272,24 @@ pub fn window_input_reporting_steps<'a, Message: Clone + 'a>(
     .into()
 }
 
+/// `content`, the whole window, with every key offered to `on_key` first,
+/// whatever control has the keyboard. A key it answers goes no further: a
+/// terminal or an editor never sees it. What is typed at a surface that is
+/// opening goes through here until the surface has the keyboard, so none of it
+/// reaches the control the surface opened over.
+pub fn window_key<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    on_key: impl Fn(&cosmic::iced::keyboard::Event) -> Option<Message> + 'a,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::WindowKey,
+        tip: None,
+        on_focused_key: Some(Box::new(on_key)),
+    }
+    .into()
+}
+
 /// Where `event` presses, by mouse or touch, for an overlay told `cursor`:
 /// `None` when it is no press, or one on something raised over the overlay.
 pub(crate) fn press_position(event: &Event, cursor: mouse::Cursor) -> Option<Point> {
@@ -2926,6 +2944,9 @@ enum Kind {
     WindowInput {
         keyboard_nav: bool,
     },
+    /// Offers every key to the window before the control that has the
+    /// keyboard: see [`window_key`].
+    WindowKey,
 }
 
 struct Effect<'a, Message> {
@@ -3081,6 +3102,45 @@ struct ListRowTag;
 struct FadeTag;
 struct TooltipTag;
 
+/// Whether the pointer is over a control under `element` that has a tooltip.
+/// An unavailable control counts, though it has no pointer cursor of its own
+/// and its tip may stay closed.
+pub(crate) fn over_tooltip_control<Message>(
+    element: &mut Element<'_, Message>,
+    tree: &mut Tree,
+    layout: Layout<'_>,
+    cursor: mouse::Cursor,
+    renderer: &Renderer,
+) -> bool {
+    struct At {
+        point: Point,
+        found: bool,
+    }
+    impl Operation for At {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            if !self.found {
+                operate(self);
+            }
+        }
+        fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+            // Only a tooltip offers this state.
+            self.found |= state.is::<State>() && bounds.contains(self.point);
+        }
+    }
+    let Some(point) = cursor.position() else {
+        return false;
+    };
+    let mut at = At {
+        // Tooltips report where they are drawn, not where they are laid out.
+        point: point - layout.virtual_offset(),
+        found: false,
+    };
+    element
+        .as_widget_mut()
+        .operate(tree, layout, renderer, &mut at);
+    at.found
+}
+
 #[cfg(test)]
 pub(crate) fn has_tooltip(tree: &tree::Tree) -> bool {
     tree.tag == tree::Tag::of::<TooltipTag>() || tree.children.iter().any(has_tooltip)
@@ -3103,6 +3163,7 @@ struct SpacePressesTag;
 struct ContextMenuTag;
 struct RevealWidthTag;
 struct NotesInputTag;
+struct WindowKeyTag;
 
 fn effect_layout<'a>(kind: &Kind, layout: Layout<'a>) -> Layout<'a> {
     if matches!(kind, Kind::RevealWidth { .. }) {
@@ -3349,6 +3410,8 @@ struct State {
     tip_suppressed: Option<PressSuppression>,
     /// Keyboard focus on the control, and the tip that follows it.
     focus: FocusTracker,
+    /// Whether focus belongs to this tip or one inside it, open or on its way.
+    follows_focus: bool,
     /// The tips opened when this one last opened: see [`TIPS_OPENED`].
     tips_seen: TipsOpened,
     /// Where the pointer rested when this tip stepped aside for one that
@@ -3374,6 +3437,7 @@ impl Default for State {
             tip_pointer: None,
             tip_suppressed: None,
             focus: FocusTracker::default(),
+            follows_focus: false,
             tips_seen: TipsOpened::default(),
             tip_yielded: None,
             inspect_control: true,
@@ -3382,6 +3446,29 @@ impl Default for State {
             focused: true,
             now: Instant::now(),
             faded: RefCell::new(None),
+        }
+    }
+}
+
+/// What the tooltips inside another one's control answer to now.
+#[derive(Default)]
+struct NestedTips {
+    /// The pointer is on a control with a tip of its own.
+    pointed: bool,
+    /// The keyboard is on one.
+    focused: bool,
+}
+
+impl NestedTips {
+    /// Reads them from `tree`, whose widgets have already had the event.
+    fn find(&mut self, tree: &Tree) {
+        if tree.tag == tree::Tag::of::<TooltipTag>() {
+            let state = tree.state.downcast_ref::<State>();
+            self.pointed |= state.hover.value();
+            self.focused |= state.follows_focus;
+        }
+        for child in &tree.children {
+            self.find(child);
         }
     }
 }
@@ -3490,6 +3577,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::ContextMenu => tree::Tag::of::<ContextMenuTag>(),
             Kind::RevealWidth { .. } => tree::Tag::of::<RevealWidthTag>(),
             Kind::NotesInput { .. } | Kind::WindowInput { .. } => tree::Tag::of::<NotesInputTag>(),
+            Kind::WindowKey => tree::Tag::of::<WindowKeyTag>(),
         }
     }
     fn state(&self) -> tree::State {
@@ -3650,6 +3738,18 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             {
                 return;
             }
+        }
+        if matches!(self.kind, Kind::WindowKey)
+            && !shell.is_event_captured()
+            && let Event::Keyboard(event) = event
+            && let Some(message) = self
+                .on_focused_key
+                .as_ref()
+                .and_then(|on_key| on_key(event))
+        {
+            shell.publish(message);
+            shell.capture_event();
+            return;
         }
         if matches!(self.kind, Kind::FocusedKey)
             && let Some(on_key) = &self.on_focused_key
@@ -4100,6 +4200,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 | Kind::A11yTarget
                 | Kind::NotesInput { .. }
                 | Kind::WindowInput { .. }
+                | Kind::WindowKey
         ) {
             return;
         }
@@ -4235,6 +4336,15 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             shell.request_redraw();
         }
 
+        // A tip inside this one says more about what is under the pointer, or
+        // about the control with the keyboard, so this one leaves it the
+        // place. A press above still puts both away.
+        let mut within = NestedTips::default();
+        if matches!(self.kind, Kind::Tooltip) && (inside || state.focus.opens_at().is_some()) {
+            within.find(&tree.children[0]);
+            inside &= !within.pointed;
+        }
+
         if state.hover.value() != inside {
             state.hover.go_mut(inside, now);
             state.entered = inside.then_some(now);
@@ -4269,12 +4379,15 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 // disabled, whatever brought focus there. A tip whose
                 // control scrolled out of view waits until it is back.
                 let mut focused = false;
-                if let Some(deadline) = state.focus.opens_at().filter(|_| {
+                let follows = state.focus.opens_at().filter(|_| {
                     state.focused
                         && has_tip
+                        && !within.focused
                         && layout.bounds().intersects(viewport)
                         && (explains_disabled || !state.disabled)
-                }) {
+                });
+                state.follows_focus = follows.is_some() || within.focused;
+                if let Some(deadline) = follows {
                     focused = now >= deadline;
                     if !focused {
                         shell.request_redraw_at(deadline);

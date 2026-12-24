@@ -444,7 +444,7 @@ pub enum RunError {
     Unsupported,
     #[error("{0}")]
     InvalidRequest(String),
-    #[error("This command was removed or renamed")]
+    #[error("This command was removed")]
     CommandUnavailable { command: Uuid },
     #[error("The command changed since it was listed (current revision {current_revision})")]
     CommandChanged { current_revision: u64 },
@@ -690,6 +690,6 @@ mod tests {
         let error = RunError::CommandUnavailable {
             command: Uuid::new_v4(),
         };
-        assert_eq!(error.to_string(), "This command was removed or renamed");
+        assert_eq!(error.to_string(), "This command was removed");
     }
 }

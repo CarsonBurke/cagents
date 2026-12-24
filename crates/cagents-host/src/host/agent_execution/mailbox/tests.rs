@@ -1553,6 +1553,34 @@ fn a_stopped_conversation_hears_nothing_from_cagents() {
     fixture.actor.close();
 }
 
+/// What cagents says shows as cagents' own, so it shares no prompt with what
+/// another conversation wrote.
+#[test]
+fn what_cagents_says_goes_in_a_prompt_of_its_own() {
+    let mut fixture = Delivering::new(&["First", "Second"]);
+    let _chats = fixture.records_chats();
+    let message = Message {
+        id: MessageId::new(),
+        from: Party::cagents(),
+        body: "News of agents you started".into(),
+        created_ms: fixture.messages[0].created_ms + 1,
+        ..fixture.messages[0].clone()
+    };
+    {
+        let mut registry = fixture.registry.lock().unwrap();
+        registry.keep_relayed_message(&message).unwrap();
+    }
+    fixture.pass();
+    fixture.assert_batch();
+    fixture.actor.settle();
+    fixture.pass();
+    assert_eq!(
+        fixture.actor.prompt_texts()[1..],
+        [FramedPrompt::batch([&message], 0).text]
+    );
+    fixture.actor.close();
+}
+
 /// Counts a thread that waits for a steer's answer while it lives.
 pub(super) struct Answering(Arc<std::sync::atomic::AtomicUsize>);
 

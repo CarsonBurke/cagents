@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -73,19 +74,44 @@ internal data class PullRequestDraft(val title: String, val body: String, val no
 internal fun stepLabel(step: WorkStep, next: WorkNext): String = when (step) {
     WorkStep.Commit -> "Commit ${count(next.commit?.everyFile ?: 0, "file")}"
     WorkStep.Push -> {
-        val commits = next.push?.commits.orEmpty().size.toLong()
-        if (commits > 0 && next.push?.moreCommits == false) "Push ${count(commits, "commit")}" else "Push"
+        val commits = next.push?.everyCommit ?: 0L
+        if (commits > 0) "Push ${count(commits, "commit")}" else "Push"
     }
     WorkStep.OpenPullRequest -> "Open pull request"
+}
+
+/** How many commits it pushes, without merges, when that is known. */
+private val BranchPush.everyCommit: Long?
+    get() = (if (moreCommits) earlierCommits else 0)?.let { commits.size.toLong() + it }
+
+/** What a push takes that its list of commits doesn't show, and why; null when that is all of it. */
+internal fun unlistedCommits(offer: BranchPush): String? {
+    val earlier = offer.earlierCommits
+    return when {
+        offer.commits.isEmpty() && offer.moreCommits -> "Every commit the branch has goes with it."
+        offer.commits.isEmpty() -> "Only merges, with nothing else of their own."
+        !offer.moreCommits -> null
+        // Nothing says what the remote has, or they are too many to count.
+        earlier == null -> "Any earlier commits ${offer.remote} doesn’t have go with it too."
+        earlier == 1 -> "1 earlier commit ${offer.remote} doesn’t have goes with it."
+        else -> "$earlier earlier commits ${offer.remote} doesn’t have go with it."
+    }
 }
 
 private val CommitOffer.everyFile: Long get() = files.size.toLong() + moreFiles
 
 private val FirstStaged.everyFile: Long get() = files.size.toLong() + moreFiles
 
-/** The next step with a branch, in reach of a thumb, and beside it one that can be taken as well. Each opens a sheet that shows it first. */
+/** Whether the bar offers to merge, and whether that is what comes next for the pull request. */
+internal enum class MergeButton { None, Offered, Next }
+
+/**
+ * The next step with a branch, in reach of a thumb, and beside it one that can
+ * be taken as well; and merging its pull request, which stands out only once
+ * it is what comes next. Each opens a sheet that shows it first.
+ */
 @Composable
-internal fun StepBar(next: WorkNext, enabled: Boolean, onOpen: (WorkStep) -> Unit) {
+internal fun StepBar(next: WorkNext?, merge: MergeButton, enabled: Boolean, onMerge: () -> Unit, onOpen: (WorkStep) -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
         Row(
             Modifier
@@ -95,10 +121,23 @@ internal fun StepBar(next: WorkNext, enabled: Boolean, onOpen: (WorkStep) -> Uni
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            next.steps.asReversed().forEach { step ->
-                val label = @Composable { Text(stepLabel(step, next), maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                val size = Modifier.weight(1f).heightIn(min = 48.dp)
-                if (step == next.steps.first()) Button({ onOpen(step) }, size, enabled) { label() } else TextButton({ onOpen(step) }, size, enabled) { label() }
+            val steps = next?.steps.orEmpty()
+            if (merge != MergeButton.None) {
+                val alone = steps.isEmpty()
+                val size = (if (alone) Modifier.weight(1f) else Modifier).heightIn(min = 48.dp)
+                val label = @Composable { Text("Merge…", maxLines = 1) }
+                when {
+                    !alone -> TextButton(onMerge, size, enabled) { label() }
+                    merge == MergeButton.Next -> Button(onMerge, size, enabled) { label() }
+                    else -> FilledTonalButton(onMerge, size, enabled) { label() }
+                }
+            }
+            if (next != null) {
+                steps.asReversed().forEach { step ->
+                    val label = @Composable { Text(stepLabel(step, next), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    val size = Modifier.weight(1f).heightIn(min = 48.dp)
+                    if (step == steps.first()) Button({ onOpen(step) }, size, enabled) { label() } else TextButton({ onOpen(step) }, size, enabled) { label() }
+                }
             }
         }
     }
@@ -180,7 +219,7 @@ internal fun StepSheet(item: String, model: WorkItemModel, steps: WorkSteps, wor
 }
 
 @Composable
-private fun Heading(text: String) =
+internal fun Heading(text: String) =
     Text(text, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 16.dp).semantics { heading() })
 
 @Composable
@@ -260,11 +299,7 @@ private fun ColumnScope.PushSheet(offer: BranchPush, label: String, busy: Boolea
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
             )
         }
-        when {
-            offer.commits.isEmpty() && offer.moreCommits -> item { SheetNote("Every commit the branch has goes with it.") }
-            offer.commits.isEmpty() -> item { SheetNote("Only merges, with nothing else of their own.") }
-            offer.moreCommits -> item { SheetNote("More commits go with it than are listed here.") }
-        }
+        unlistedCommits(offer)?.let { item { SheetNote(it) } }
     }
     problem?.let { SheetProblem(it) }
     GoOnButton(label, "Pushing…", busy, enabled = live, onClick = onPush)

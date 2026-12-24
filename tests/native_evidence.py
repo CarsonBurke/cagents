@@ -3437,6 +3437,7 @@ exec(compile(code, "native-evidence copy helper", "exec"))
             "-f owner=Octo-Org -f name=app").stdout)["data"]["repository"]["pullRequests"]["nodes"]
         self.assertEqual([(node["number"], node["viewerLatestReviewRequest"]["requestedReviewer"]["__typename"])
                           for node in poll], [(7, "User")])
+        self.assertEqual([(node["author"]["login"], node["isDraft"]) for node in poll], [("fixture", False)])
         history = json.loads(self.fixture_shell(
             "gh api graphql --hostname github.com -f 'query=query CagentsReviewRequestHistory"
             "($owner:String!,$name:String!,$number:Int!){viewer{id}}' "
@@ -4196,8 +4197,10 @@ class RemoteEvidence(unittest.TestCase):
         ssh = REMOTE_STUBS["ssh"].replace(
             "        login=(", textwrap.indent(textwrap.dedent(intercept), "        ") + "\n        login=(", 1)
         write_executable(self.bin / "ssh", ssh, self.logs)
+        # Every transfer gets this deadline, so it leaves the retry room on a
+        # busy machine.
         result = self.run_tool("build", "after", str(checkout),
-                               extra={"CAGENTS_BUILD_TRANSPORT_TIMEOUT_SECONDS": "2"})
+                               extra={"CAGENTS_BUILD_TRANSPORT_TIMEOUT_SECONDS": "10"})
         self.assertIn("transport deadline expired", result.stderr)
         self.assertEqual(result.stderr.count("source upload failed (status 124), retrying once"), 1)
         proxy = int((self.logs / "proxy-pid").read_text())

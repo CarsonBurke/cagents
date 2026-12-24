@@ -222,6 +222,8 @@ pub(super) struct State {
     /// Derived once per broker snapshot, never searched during row rendering.
     pub previews: HashMap<TerminalId, Preview>,
     pub(super) unfinished: Unfinished,
+    /// The chats off screen that could not start, and why.
+    refused_starts: BTreeMap<CardId, crate::chat::unfinished::Fact>,
     preview_generation: u64,
     presence: Arc<Mutex<Presence>>,
     pending: Arc<Mutex<Pending>>,
@@ -273,6 +275,7 @@ impl Default for State {
             snapshot: Snapshot::default(),
             previews: HashMap::new(),
             unfinished: Unfinished::default(),
+            refused_starts: BTreeMap::new(),
             preview_generation: 0,
             presence: Arc::new(Mutex::new(Presence::default())),
             pending: Arc::new(Mutex::new(Pending::default())),
@@ -800,11 +803,11 @@ impl Cagents {
     }
 
     /// Counts on Automations the automations the system paused until the
-    /// user acts whose pause nobody has looked at, which no channel or pane
-    /// row can show: one per automation, however often it paused. The
-    /// Automations list marks the same ones. The daemon retires their
-    /// notices once the automation is edited, enabled or removed, and
-    /// opening the automation in the list acknowledges them; see
+    /// user acts, or that wait for a sign-in, which nobody has looked at and
+    /// no channel or pane row can show: one per automation, however often it
+    /// happened. The Automations list marks the paused ones. The daemon
+    /// retires their notices once the automation is edited, enabled or removed,
+    /// and opening the automation in the list acknowledges them; see
     /// [`Self::acknowledge_automation_pauses`]. Opening a historical receipt
     /// doesn't.
     fn refresh_automation_attention(&mut self) {
@@ -1242,6 +1245,21 @@ impl Cagents {
                     }
                     result => result.map_err(|_| ()),
                 };
+                // What was sent while nothing paused the automation is about
+                // the automation as it is now, such as that it waits for a
+                // sign-in, so that is what opens.
+                if let Ok(page) = &result
+                    && let [event] = page.events.as_slice()
+                    && event.automation == activation.id
+                    && event.sequence == activation.sequence
+                    && event.cause.pause_reason().is_none()
+                {
+                    self.automation_ui.make_way();
+                    let open = self.open_utility_card(CardKind::Automations);
+                    let read = self
+                        .update_automation_ui(crate::automation_ui::Action::Select(activation.id));
+                    return Task::batch([open, read, self.activate_main_window(None)]);
+                }
                 if !self.automation_ui.show_lifecycle_receipt(
                     activation.id,
                     activation.sequence,

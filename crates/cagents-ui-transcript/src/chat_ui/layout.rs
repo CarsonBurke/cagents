@@ -18,7 +18,7 @@ pub fn pane<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Element::new(Pane {
         children: [body, footer],
-        centred: false,
+        arrangement: Arrangement::Filled,
     })
 }
 
@@ -31,13 +31,46 @@ pub fn centred_pane<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Element::new(Pane {
         children: [body, footer],
-        centred: true,
+        arrangement: Arrangement::Centred,
     })
 }
 
+/// As [`pane`], for a `body` only as tall as what it holds, in a pane only as
+/// tall as both: a composer shown over something else rather than in a pane
+/// of its own.
+pub fn fitted_pane<'a, Message: 'a>(
+    body: Element<'a, Message>,
+    footer: Element<'a, Message>,
+) -> Element<'a, Message> {
+    Element::new(Pane {
+        children: [body, footer],
+        arrangement: Arrangement::Fitted,
+    })
+}
+
+/// How a pane gives its height to the body and the footer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arrangement {
+    /// The body takes all the footer leaves.
+    Filled,
+    /// The body is as tall as what it holds, its last child in the middle.
+    Centred,
+    /// The pane is as tall as the two.
+    Fitted,
+}
+
 struct Pane<'a, Message> {
-    centred: bool,
+    arrangement: Arrangement,
     children: [Element<'a, Message>; 2],
+}
+
+impl<Message> Pane<'_, Message> {
+    fn height(&self) -> Length {
+        match self.arrangement {
+            Arrangement::Filled | Arrangement::Centred => Length::Fill,
+            Arrangement::Fitted => Length::Shrink,
+        }
+    }
 }
 
 impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Pane<'_, Message> {
@@ -48,7 +81,7 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Pane<'_, Mess
         tree.diff_children(&mut self.children);
     }
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fill)
+        Size::new(Length::Fill, self.height())
     }
 
     fn layout(
@@ -77,13 +110,20 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Pane<'_, Mess
             &mut tree.children[0],
             renderer,
             &layout::Limits::new(
-                Size::new(pane, if self.centred { 0.0 } else { body_height }),
+                Size::new(
+                    pane,
+                    if self.arrangement == Arrangement::Filled {
+                        body_height
+                    } else {
+                        0.0
+                    },
+                ),
                 Size::new(pane, body_height),
             ),
         );
         // The composer's middle is the pane's, as far as what stands over
         // and under it leaves room.
-        let top = if self.centred {
+        let top = if self.arrangement == Arrangement::Centred {
             let middle = body
                 .children()
                 .last()
@@ -99,7 +139,7 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Pane<'_, Mess
         let foot = top + body.size().height + space::S;
         let size = limits.resolve(
             Length::Fill,
-            Length::Fill,
+            self.height(),
             Size::new(pane, foot + footer.size().height),
         );
         footer.move_to_mut(Point::new((size.width - width) / 2.0, foot));
@@ -352,5 +392,30 @@ mod tests {
             assert_eq!(footer.bounds().y, top + composer + space::S);
             assert!(footer.bounds().y + footer.size().height <= 600.0);
         }
+    }
+
+    #[test]
+    fn a_fitted_composer_takes_only_its_own_height() {
+        let renderer = crate::tests::headless_renderer();
+        let block = |height: f32| -> Element<'static, Message> {
+            widget::Space::new()
+                .width(Length::Fill)
+                .height(height)
+                .into()
+        };
+        let mut element = fitted_pane::<Message>(
+            widget::column::with_children(vec![block(30.0), block(100.0)])
+                .width(Length::Fill)
+                .into(),
+            block(20.0),
+        );
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(900.0, 600.0)),
+        );
+        assert_eq!(node.size(), Size::new(900.0, 130.0 + space::S + 20.0));
+        assert_eq!(node.children()[0].bounds().y, 0.0);
     }
 }

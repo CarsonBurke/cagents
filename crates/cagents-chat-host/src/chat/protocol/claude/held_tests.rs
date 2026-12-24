@@ -111,6 +111,48 @@ fn a_stop_takes_the_queue_from_claude_before_the_turn_ends_and_keeps_it_listed()
     assert_eq!(kept, ["first", "second"], "and outlives Claude Code");
 }
 
+/// What a Stop is taking out of Claude Code's queue waits for the reader from
+/// then on, before Claude Code has let go of it, until they write again.
+#[test]
+fn a_stop_says_the_queue_waits_before_claude_has_let_go_of_it() {
+    let holds = |step: &Step| {
+        step.events.iter().rev().find_map(|event| match event {
+            Event::Capabilities(capabilities) => Some(capabilities.queue_holds),
+            _ => None,
+        })
+    };
+    let mut adapter = working();
+    queue(&mut adapter, "first", PromptMode::Queue, true);
+    let stop = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(holds(&stop), Some(true));
+    let since = adapter
+        .command(Command::Prompt {
+            text: "since".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
+    assert_eq!(holds(&since), Some(false), "written since, it goes");
+    let again = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(holds(&again), Some(true));
+
+    // Taken back, or gone before the Stop reached it, nothing waits.
+    let mut adapter = working();
+    let taken = queue(&mut adapter, "first", PromptMode::Queue, true);
+    adapter.interrupt_by_reader().unwrap();
+    let taken = adapter
+        .command(Command::RemoveQueued { id: taken })
+        .unwrap();
+    assert_eq!(holds(&taken), Some(false));
+    let mut adapter = working();
+    let started = queue(&mut adapter, "first", PromptMode::Queue, true);
+    adapter.interrupt_by_reader().unwrap();
+    assert_eq!(
+        holds(&lifecycle(&mut adapter, &started, "started")),
+        Some(false)
+    );
+}
+
 /// The daemon stops a turn for an update or a follow-up. Nobody asked for
 /// what waits behind it to stop as well.
 #[test]

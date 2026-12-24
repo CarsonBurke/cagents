@@ -49,7 +49,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "${CAGENTS_AGENT_AUTHORITY+x}" = x ]; then
-    fail 'installation and removal require your own terminal; hosted sessions cannot change the installation. Cagents terminals are hosted sessions. A person must run this command from a system terminal outside cagents.'
+    fail 'installing and removing cagents require your own terminal; chats and terminals in cagents cannot do it. A person must run this command from a system terminal outside cagents.'
 fi
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -99,12 +99,12 @@ stop_daemon_and_wait() {
     case $DAEMON_STATUS in
         stopped) return 0 ;;
         running) ;;
-        transitioning) fail 'the daemon is starting or stopping; retry once it has settled; cagents was not removed' ;;
-        *) fail 'cannot verify daemon status; cagents was not removed' ;;
+        transitioning) fail 'the background service is starting or stopping; retry once it has settled; cagents was not removed' ;;
+        *) fail 'cannot verify the background service'\''s status; cagents was not removed' ;;
     esac
 
     "$daemon_cli" daemon stop --require-empty >/dev/null 9>&- \
-        || fail 'daemon was not stopped: finish terminals or explicitly confirm their termination with cagents daemon stop --confirm, then retry; cagents was not removed'
+        || fail 'the background service was not stopped: finish your chats and terminals, or end them with cagents daemon stop --confirm, then retry; cagents was not removed'
 
     daemon_wait=30
     while [ "$daemon_wait" -gt 0 ]; do
@@ -113,7 +113,7 @@ stop_daemon_and_wait() {
         daemon_wait=$((daemon_wait - 1))
         [ "$daemon_wait" -eq 0 ] || sleep 1
     done
-    fail 'could not verify that the daemon stopped; cagents was not removed'
+    fail 'could not verify that the background service stopped; cagents was not removed'
 }
 
 # BEGIN shared uninstall

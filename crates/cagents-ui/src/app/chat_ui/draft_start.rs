@@ -1215,6 +1215,7 @@ impl Cagents {
         reason.record(target.card, target.generation);
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.note_attempt(note);
+            runtime.composer_notes.declined = true;
             runtime.keep_refused_send();
         } else {
             let pane = self.pane_name(target.card);
@@ -1896,6 +1897,14 @@ impl Cagents {
                 }
             }
         }
+        // Going to its terminal, the conversation takes no message from here:
+        // what waits goes to the composer, or goes on waiting should it stay.
+        if matches!(
+            self.chat_ui.phases.get(&target.card),
+            Some(Phase::Returning { .. })
+        ) {
+            return Task::none();
+        }
         // Held until a confirmed update is installed or given up, when the
         // update's own end dispatches it here or after the window reopens.
         if self.chat_held_for_update(target) {
@@ -1938,6 +1947,8 @@ impl Cagents {
             return self.submit_queue(target);
         }
         let elsewhere = self.card_elsewhere_device(target.card);
+        let starting =
+            self.chat_start_pending(target.card) || self.workspace_holds_chat_start(target.card);
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
@@ -1961,6 +1972,21 @@ impl Cagents {
                 Message::ChatUi(Action::DispatchQueued(target))
             });
         }
+        // Nobody asked its provider, parked while idle, for anything since
+        // these were restored, so they start it again themselves, once.
+        if latest.exited && latest.provider_parked {
+            let wakes = !runtime.woken_for_followups
+                && !runtime.followups_stopped
+                && runtime.silently_parked()
+                && runtime.commands.outgoing().next().is_none()
+                && runtime.going_followups().next().is_some();
+            if wakes && !starting {
+                runtime.woken_for_followups = true;
+                return self.take_chat_recovery(target, stopped::Press::Reconnect);
+            }
+        } else if latest.ready && !latest.exited {
+            runtime.woken_for_followups = false;
+        }
         // Held follow-ups wait until a message just sent has shown, which
         // is when the turn it starts can be seen.
         if latest.ready
@@ -1968,7 +1994,7 @@ impl Cagents {
             && !latest.busy
             && !latest.exited
             && !(latest.history_loading && !runtime.resume_guards.is_empty())
-            && !runtime.followups.is_empty()
+            && runtime.going_followups().next().is_some()
             && runtime.commands.outgoing().next().is_none()
         {
             if !runtime.resume_guards.is_empty() {
@@ -2000,7 +2026,7 @@ impl Cagents {
                     return Task::none();
                 }
             }
-            let (text, attachments) = runtime.combined_followups();
+            let (text, attachments) = combine_followups(runtime.going_followups());
             if !attachments.is_empty()
                 && let Some(device) = elsewhere
             {
@@ -2027,8 +2053,7 @@ impl Cagents {
                 }
             };
             let ids = runtime
-                .followups
-                .iter()
+                .going_followups()
                 .map(|followup| followup.id)
                 .collect();
             let message =
@@ -2853,8 +2878,17 @@ impl Cagents {
         step: Option<QueuedStep>,
         latest_reader: LatestReader,
     ) -> Task<Message> {
-        self.enqueue_chat_command(target, command, carrying, step, latest_reader)
-            .unwrap_or_else(Task::none)
+        // A draft says itself why it wasn't sent, and a first message's step
+        // is not the person's press.
+        let pressed =
+            (step.is_none() && matches!(carrying, Carrying::Nothing)).then(|| command.clone());
+        let sent = self.enqueue_chat_command(target, command, carrying, step, latest_reader);
+        if sent.is_none()
+            && let Some(command) = pressed
+        {
+            self.say_command_refused(target, &command);
+        }
+        sent.unwrap_or_else(Task::none)
     }
 
     /// Wakes a silently parked conversation and queues `pending` to run once
@@ -2878,21 +2912,8 @@ impl Cagents {
             if let Some(runtime) = self.chat_runtime_mut(target) {
                 runtime.idle_resume = Some((attempted, pending));
             }
-        } else if matches!(pending, IdleResumeAction::Submit { .. }) {
-            let connecting = self
-                .chat_ui
-                .deferred_pane_resumes
-                .contains_key(&target.card);
-            if let Some(runtime) = self.chat_runtime_mut(target) {
-                if connecting {
-                    // It connects once its pane is saved, without the message.
-                    runtime.note_attempt(
-                        "This chat is still connecting. Send again once it's back; your message is kept.",
-                    );
-                } else if runtime.composer_note().is_none() {
-                    runtime.note_attempt(NOT_CONNECTED_NOT_SENT);
-                }
-            }
+        } else {
+            self.say_wake_refused(target, &pending);
         }
         reconnect
     }
@@ -3104,6 +3125,9 @@ impl Cagents {
         let id = runtime.next_command;
         let mut pending = commands::PendingCommand::new(id, &command);
         pending.queued = step;
+        if command == Command::Interrupt {
+            pending.saw = runtime.name_seen_turn();
+        }
         if runtime.session.launch.provider == Provider::Omp
             && matches!(command, Command::Prompt { .. })
         {
@@ -3308,7 +3332,8 @@ impl Cagents {
 
     /// Saves follow-ups on their way from `target` as such, where storage has
     /// them to send on their own: the next window would send them again, were
-    /// this one to stop before that is replaced. They go once this has landed.
+    /// this one to stop before that is replaced. They go once this has landed,
+    /// also where they left the queue for the composer and go from there.
     /// While an earlier such save is still waited for, any message waits for
     /// this one, as it may be what came back then. `command` is the one to go,
     /// and `held` whether it carries follow-ups.
@@ -3319,12 +3344,30 @@ impl Cagents {
         held: bool,
     ) -> Option<GoingSave> {
         let card = target.card;
-        if !(held && self.durable.chat_update_held.contains_key(&card)
-            || self.chat_ui.held_until_saved.contains_key(&card))
-        {
+        let stored = self.durable.chat_update_held.get(&card).cloned();
+        let waited_for = self.chat_ui.held_until_saved.contains_key(&card);
+        if stored.is_none() && !waited_for {
             return None;
         }
         self.persist();
+        // Any other message leaves the queue as storage has it.
+        let mut left: Vec<_> = self
+            .durable
+            .chat_update_held
+            .get(&card)
+            .into_iter()
+            .flatten()
+            .collect();
+        // Each stands for one, as two can read the same.
+        let taken = stored.into_iter().flatten().any(|prompt| {
+            left.iter()
+                .position(|left| left.text == prompt.text && left.attachments == prompt.attachments)
+                .map(|found| left.swap_remove(found))
+                .is_none()
+        });
+        if !taken && !waited_for {
+            return None;
+        }
         let receipt = self.session.as_ref()?.request_pane_flush(card);
         self.chat_ui
             .held_until_saved
@@ -3615,6 +3658,9 @@ impl Cagents {
     }
 
     pub(in crate::app) fn handle_chat_ui(&mut self, action: Action) -> Task<Message> {
+        if let Some(sent) = self.send_quick_chat(&action) {
+            return sent;
+        }
         if let Some(target) = action
             .mutation_target()
             .or_else(|| action.submission_target())
@@ -3627,6 +3673,7 @@ impl Cagents {
         }
         let changed = action.mutation_target();
         let task = self.apply_chat_ui_action(action);
+        self.return_kept_messages();
         self.unfold_emptied_queues();
         // Its account may be pinned now, or what it says keep it there.
         if let Some(target) = changed {

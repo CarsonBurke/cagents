@@ -339,6 +339,8 @@ fn this_computers_saved_conversations_appear_only_once_there_are_some() {
 fn a_sign_in_started_here_closes_its_tab_and_keeps_the_wait() {
     for from_page in [true, false] {
         let mut app = app_with(&[(Provider::Claude, UsageStatus::NeedsLogin)]);
+        // No other window shows a pane, which closing one waits to know.
+        app.shared_views.registry_unavailable = true;
         app.active_workspace = Some("/fixture".into());
         let _ = app.sync_start_page();
         let id = app.account_ui.sign_in_account(Provider::Claude).unwrap();

@@ -263,6 +263,11 @@ impl Incident {
             .any(|source| matches!(source, Source::Snapshot | Source::Local(_)))
     }
 
+    /// Whether it is a usage limit.
+    pub(super) fn limits(&self) -> bool {
+        self.kind == Some(FailureKind::AccountLimit)
+    }
+
     /// Whether the provider reports it as the conversation's state.
     pub(super) fn reported_by_provider(&self) -> bool {
         self.sources.contains(&Source::Snapshot)
@@ -279,6 +284,16 @@ impl Incident {
     /// read the account again.
     fn occurrence(&self) -> (String, Option<String>) {
         (format!("{}\0{}", self.key, self.attempts), None)
+    }
+
+    /// What it is called beside its controls: a usage limit without the
+    /// provider's words for its reset, which outlast the reset itself.
+    fn name(&self) -> &str {
+        if self.limits() {
+            limit_wait::limit_name(&self.summary)
+        } else {
+            &self.summary
+        }
     }
 
     /// What happened, and that it has happened to each message sent since.
@@ -1004,6 +1019,33 @@ impl State {
             .any(|incident| incident.kind == Some(FailureKind::AccountLimit) && incident.current())
     }
 
+    /// Makes one incident of the sign-in failures the card above the composer
+    /// speaks for. A provider can word one refused sign-in differently in its
+    /// reply and in its report, and signing in answers them all, so the
+    /// card's Details hold every one.
+    fn join_active_sign_ins(&mut self) {
+        let signs_in = |incident: &Incident| {
+            incident.active_recovery && incident.kind == Some(FailureKind::Authentication)
+        };
+        let Some(first) = self.incidents.iter().position(signs_in) else {
+            return;
+        };
+        let (others, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.incidents)
+            .into_iter()
+            .enumerate()
+            .partition(|(index, incident)| *index != first && signs_in(incident));
+        self.incidents = kept.into_iter().map(|(_, incident)| incident).collect();
+        // Nothing before the first one was taken out.
+        let card = &mut self.incidents[first];
+        for (_, other) in others {
+            for source in other.sources {
+                if !card.sources.contains(&source) {
+                    card.sources.push(source);
+                }
+            }
+        }
+    }
+
     fn limit_carrier(&self, provider: Provider, source: &Source) -> Option<String> {
         let (item, _, _) = self.item_metadata.get(source)?;
         let carrier = chat::failure::provider_error_carrier(provider, item).unwrap_or(&item.id);
@@ -1318,7 +1360,42 @@ impl State {
                 }
             }
         }
+        // An agent can say the limit itself, as its answer. That is the same
+        // report, so the conversation has it once.
+        for item in &runtime.snapshot.items {
+            let ItemContent::Text { text, .. } = &item.content else {
+                continue;
+            };
+            let text = text.trim();
+            if item.role != chat::Role::Assistant
+                || text.is_empty()
+                || !runtime
+                    .snapshot
+                    .error
+                    .iter()
+                    .chain(runtime.failures.iter().map(|note| &note.text))
+                    .any(|error| error.trim() == text)
+            {
+                continue;
+            }
+            let scope = contexts.get(item.id.as_str()).map_or("", String::as_str);
+            if let Some(meta) = Self::metadata(provider, text, true, scope)
+                && meta.kind == Some(FailureKind::AccountLimit)
+                && let Some(incident) = state
+                    .incidents
+                    .iter_mut()
+                    .find(|incident| incident.key == meta.key)
+            {
+                let source = Source::Item(item.id.clone());
+                if !incident.sources.contains(&source) {
+                    incident.sources.push(source);
+                    incident.first_item.get_or_insert_with(|| item.id.clone());
+                }
+            }
+        }
         let recovering = runtime.auth_error().is_some();
+        // The line above the composer says what the conversation waits for.
+        let limit_told = runtime.limit_wait_shown();
         // The pane's line above the composer says it isn't connected, and
         // discloses why.
         let unconnected = runtime.connection_offer_stands();
@@ -1370,6 +1447,7 @@ impl State {
                     _ => None,
                 });
             }
+            incident.active_recovery |= limit_told && incident.limits() && incident.current();
             let (anchor, at) = incident
                 .first_item
                 .as_ref()
@@ -1436,6 +1514,9 @@ impl State {
                 .unwrap_or_else(|| (runtime.turns.last().map(|turn| turn.key.clone()), None));
             incident.anchor = anchor;
             incident.at = at;
+        }
+        if recovering {
+            state.join_active_sign_ins();
         }
         state.limit_markers = state
             .incidents
@@ -2009,6 +2090,66 @@ impl Runtime {
         evidence
     }
 
+    /// When `incident` was reported, in Unix milliseconds, where that is
+    /// known.
+    pub(super) fn incident_at(&self, incident: &Incident) -> Option<u64> {
+        incident
+            .sources
+            .iter()
+            .filter_map(|source| {
+                let (items, id) = match source {
+                    Source::Item(id) => (&self.snapshot.items, id),
+                    Source::ChildItem(child, id) => (
+                        &self
+                            .snapshot
+                            .subagents
+                            .iter()
+                            .find(|agent| &agent.id == child)?
+                            .items,
+                        id,
+                    ),
+                    _ => return None,
+                };
+                items.iter().find(|item| &item.id == id)?.at
+            })
+            .max()
+            .or_else(|| self.snapshot.finished_at.filter(|_| incident.current()))
+    }
+
+    /// The usage limit the line above the composer speaks for.
+    pub(super) fn limit_told(&self) -> Option<&Incident> {
+        self.failure_ui
+            .incidents
+            .iter()
+            .find(|incident| incident.active_recovery && incident.limits())
+    }
+
+    /// Whether a reset of its account cleared `incident` since.
+    pub(super) fn limit_was_cleared(
+        &self,
+        incident: &Incident,
+        controls: &crate::app::account_ui::resets::Controls,
+    ) -> bool {
+        controls
+            .for_incident(&self.reset_incident_evidence(incident))
+            .limit_cleared(&incident.summary)
+    }
+
+    /// The resets `incident`'s account can use against it.
+    pub(super) fn limit_resets_view(
+        &self,
+        incident: &Incident,
+        controls: &crate::app::account_ui::resets::Controls,
+    ) -> Option<Element<'static, Message>> {
+        Some(
+            controls
+                .for_incident(&self.reset_incident_evidence(incident))
+                .for_limit(&incident.summary)?
+                .on_surface(format!("chat/{}/{}", self.target.card, incident.key))
+                .view(),
+        )
+    }
+
     /// An incident's notice, and whether it is drawn as a card set apart
     /// from the timeline rather than as one of its lines.
     pub(super) fn failure_notice(
@@ -2022,12 +2163,17 @@ impl Runtime {
             && reset_controls
                 .as_ref()
                 .is_some_and(|controls| controls.limit_cleared(&incident.summary));
+        // What it says of a limit now, rather than when it was reported.
+        let limit = (incident.limits() && !cleared)
+            .then(|| self.limit_words(incident, &crate::ui_controls::Calendar::now()));
         let summary = if cleared {
             let label = incident
                 .summary
                 .split_once(" limit reached")
                 .map_or("usage", |(label, _)| label);
             format!("Earlier {label} limit · cleared")
+        } else if let Some((said, _)) = &limit {
+            said.clone()
         } else {
             incident.headline()
         };
@@ -2078,6 +2224,7 @@ impl Runtime {
         };
         let mut body = Vec::new();
         let mut controls = Vec::new();
+        let current_limit = limit.is_some() && incident.current() && blocked_start.is_none();
         if let Some(reason) = incident.reason.as_ref().filter(|_| blocked_start.is_none()) {
             body.push(card_text(reason.clone()));
         }
@@ -2085,9 +2232,13 @@ impl Runtime {
             body.push(card_text(self.failed_reply_text(failed, incident.guidance)));
             controls.extend(self.try_again_button(failed));
         } else if !cleared && blocked_start.is_none() {
+            let (said, guidance) = limit.as_ref().map_or(
+                (incident.summary.as_str(), incident.guidance),
+                |(said, guidance)| (said.as_str(), *guidance),
+            );
             let guidance = reset_controls.as_ref().map_or_else(
-                || incident.guidance.to_owned(),
-                |controls| controls.limit_guidance(&incident.summary, incident.guidance),
+                || guidance.to_owned(),
+                |controls| controls.limit_guidance(said, guidance),
             );
             if !guidance.is_empty() {
                 body.push(card_text(guidance));
@@ -2099,6 +2250,11 @@ impl Runtime {
                     .on_press(Message::AccountUi(crate::app::account_ui::Action::OpenPane))
                     .into(),
             );
+        }
+        if current_limit && let Some(offer) = &self.limit_ways.borrow().offer {
+            controls.push(offer.button(self.target));
+            controls.extend(offer.cancel(self.target));
+            body.extend(offer.list(self.target));
         }
         if incident.kind == Some(FailureKind::AccountLimit)
             && let Some(controls) = reset_controls
@@ -2341,10 +2497,7 @@ impl Runtime {
     fn details_copy(&self, incident: &Incident) -> Element<'static, Message> {
         let copy = crate::ui_controls::button::quiet("Copy details")
             .outdent()
-            .name(format!(
-                "Copy original diagnostics for {}",
-                incident.summary
-            ))
+            .name(format!("Copy original diagnostics for {}", incident.name()))
             .on_press(action(Action::CopyFailure(
                 self.target,
                 incident.key.clone(),
@@ -2421,7 +2574,7 @@ impl Runtime {
             .name(format!(
                 "{} technical details for {}",
                 if open { "Hide" } else { "Show" },
-                incident.summary
+                incident.name()
             ))
             .keep_room_for(["Details", "Hide details"])
             .on_press(action(Action::ToggleFailure(

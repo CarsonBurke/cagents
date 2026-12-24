@@ -995,7 +995,7 @@ pub fn handle(request: Option<Request>) {
             if pressed && key == "Escape" && cancel_drag(pane, true) {
                 return;
             }
-            let Some(translated) = with_host(|host| {
+            let Some((translated, asked_again)) = with_host(|host| {
                 let state = host.panes.get_mut(&pane)?;
                 if pressed {
                     let now = Instant::now();
@@ -1004,8 +1004,9 @@ pub fn handle(request: Option<Request>) {
                 }
                 let input = &mut state.input;
                 let modifiers = keys::held_after(&key, pressed, modifiers);
+                let changed = input.modifiers != modifiers;
                 input.modifiers = modifiers;
-                Some(keys::translate(
+                let translated = keys::translate(
                     pressed,
                     &key,
                     &code,
@@ -1013,10 +1014,19 @@ pub fn handle(request: Option<Request>) {
                     modifiers,
                     repeat,
                     input.composing,
-                ))
+                );
+                let asked_again = state
+                    .drag
+                    .as_ref()
+                    .filter(|_| changed)
+                    .and_then(|dragging| dragging.drag.modifiers_changed());
+                Some((translated, asked_again))
             }) else {
                 return;
             };
+            if let Some(step) = asked_again {
+                play_drag(pane, &[step]);
+            }
             let Some(browser) = browser_host(pane) else {
                 return;
             };

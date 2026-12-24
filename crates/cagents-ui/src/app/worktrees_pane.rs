@@ -4,7 +4,7 @@
 use super::worktree_ui::{ResolveRoot, card_directory};
 use super::*;
 use crate::model::{ProjectId, WorktreeId};
-use crate::worktrees_ui::{Action, Agent, AgentChannel, AgentState, Agents, Effect};
+use crate::worktrees_ui::{Action, Agent, AgentChannel, AgentState, Agents, Effect, Setup};
 
 impl Cagents {
     /// Shows the Work pane on its checkouts, where the user is.
@@ -32,6 +32,11 @@ impl Cagents {
                 self.save_settings_task(false)
             }
             Effect::OpenCandidate(id) => self.open_candidates(Some(id)),
+            Effect::DeletionReasonShown(worktree) => {
+                self.notices
+                    .shown_on_row(NoticeKey::WorktreeDelete(worktree));
+                Task::none()
+            }
         }
     }
 
@@ -162,6 +167,14 @@ impl Cagents {
         {
             let activity = self.sidebar_state.card_activity(card.id);
             let (provider, state) = match (&card.kind, activity) {
+                (CardKind::Terminal(session), _)
+                    if crate::upgrade::is_worktree_setup_recipe(&session.launch) =>
+                {
+                    (
+                        None,
+                        AgentState::Setup(self.worktree_setup(card.id, session)),
+                    )
+                }
                 (CardKind::Chat(_) | CardKind::Terminal(_), Some(activity)) => (
                     Some(activity.provider),
                     match crate::sidebar::AttentionState::of_activity(activity.state) {
@@ -232,6 +245,22 @@ impl Cagents {
             }
         }
         agents
+    }
+
+    /// How far the setup that `card`'s terminal runs got.
+    fn worktree_setup(&self, card: CardId, session: &TerminalSession) -> Setup {
+        match &session.continuity {
+            TerminalContinuity::Live { .. } | TerminalContinuity::DetachedSameBoot { .. } => {
+                Setup::Running
+            }
+            _ if terminal_completed(session) => Setup::Finished,
+            _ if terminal_ended(session) => Setup::Failed,
+            _ if self.terminal_creation_failed(card) => Setup::NotStarted,
+            TerminalContinuity::Failed { .. } => Setup::Failed,
+            // Saved, and about to start.
+            _ if self.terminal_never_started(card) => Setup::Running,
+            _ => Setup::Interrupted,
+        }
     }
 }
 
@@ -361,6 +390,76 @@ mod tests {
             app.worktrees_ui.agents()[&(project, main)][0]
                 .last_used
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn a_new_worktree_shows_how_its_setup_went() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let project = ProjectId::new();
+        let feature = WorktreeId::new();
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "repo".into(),
+            "/repo".into(),
+            vec![SidebarWorktree::from_durable(
+                feature,
+                "/repo-feature".into(),
+                Some("feature".into()),
+            )],
+            vec![],
+        ));
+        let card = app.durable.cards[0].id;
+        let recipe = super::super::worktree_dialog::worktree_setup_launch_recipe(
+            "/repo-feature".into(),
+            "npm ci".into(),
+        );
+        let ended = |code| TerminalContinuity::RelaunchAvailable {
+            recipe: recipe.clone(),
+            last_exit: Some(terminal_exit(code, None)),
+        };
+        let unstarted = TerminalContinuity::RelaunchAvailable {
+            recipe: recipe.clone(),
+            last_exit: None,
+        };
+        if let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind {
+            session.launch = recipe.clone();
+        }
+        drop(app.open_worktrees());
+        let shown = |app: &mut Cagents, continuity: &TerminalContinuity| {
+            if let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind {
+                session.continuity = continuity.clone();
+            }
+            drop(app.project_workspace(false));
+            app.worktrees_ui.agents()[&(project, feature)][0].state
+        };
+
+        assert_eq!(
+            shown(&mut app, &ended(0)),
+            AgentState::Setup(Setup::Finished)
+        );
+        assert_eq!(shown(&mut app, &ended(1)), AgentState::Setup(Setup::Failed));
+        // A restart lost it.
+        assert_eq!(
+            shown(&mut app, &unstarted),
+            AgentState::Setup(Setup::Interrupted)
+        );
+        // New, and waiting for its terminal.
+        Arc::make_mut(&mut app.durable)
+            .pending_terminal_creations
+            .insert(card);
+        assert_eq!(
+            shown(&mut app, &unstarted),
+            AgentState::Setup(Setup::Running)
+        );
+        app.cards.insert(
+            card,
+            CardRuntime::Failed(terminal_failure::Failure::Generic("refused".into())),
+        );
+        assert_eq!(
+            shown(&mut app, &unstarted),
+            AgentState::Setup(Setup::NotStarted)
         );
     }
 

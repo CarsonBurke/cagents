@@ -127,7 +127,6 @@ impl Cagents {
             return Some(self.decline_send(target, reason, note));
         }
         let AnswerSubmission {
-            session,
             request: plan,
             action,
             ..
@@ -136,7 +135,7 @@ impl Cagents {
         let command = if attachments.is_empty() {
             let mut text = Some(text);
             Command::Answer {
-                request_id: request_id.clone(),
+                request_id,
                 action,
                 answers: plan
                     .fields
@@ -149,30 +148,20 @@ impl Cagents {
             }
         } else {
             Command::RevisePlan {
-                request_id: request_id.clone(),
+                request_id,
                 text,
                 attachments,
             }
         };
-        Some(
-            match self.enqueue_chat_command(
+        let sent =
+            self.enqueue_chat_command(target, command, Carrying::Draft, None, LatestReader::Follow);
+        Some(sent.unwrap_or_else(|| {
+            self.decline_send(
                 target,
-                command,
-                Carrying::Draft,
-                None,
-                LatestReader::Follow,
-            ) {
-                Some(sent) => {
-                    self.decision_inbox.note_answer_sent(session, &request_id);
-                    sent
-                }
-                None => self.decline_send(
-                    target,
-                    SendRefusal::CommandNotAdmitted,
-                    "The plan couldn’t be answered. What you wrote is kept.",
-                ),
-            },
-        )
+                SendRefusal::CommandNotAdmitted,
+                "The plan couldn’t be answered. What you wrote is kept.",
+            )
+        }))
     }
 }
 
@@ -449,5 +438,27 @@ mod tests {
         assert!(!changes && message, "a recalled prompt was a message");
         chat.does(Action::HistoryNewer(chat.target));
         assert_eq!(chat.draft(), ("Smaller steps".into(), true, false));
+    }
+    /// A question from a pull request's page joins what is written without
+    /// making it something else.
+    #[test]
+    fn what_is_added_to_a_draft_leaves_what_it_was_about() {
+        let mut chat = Chat::new();
+        chat.asks(vec![plan("plan", "# One")]);
+        chat.types("Smaller steps");
+        chat.app.add_to_draft(chat.card, "And this?");
+        assert_eq!(
+            chat.draft(),
+            ("Smaller steps\n\nAnd this?".into(), true, false)
+        );
+
+        let mut chat = Chat::new();
+        chat.types("Also update the docs");
+        chat.asks(vec![plan("plan", "# One")]);
+        chat.app.add_to_draft(chat.card, "And this?");
+        assert_eq!(
+            chat.draft(),
+            ("Also update the docs\n\nAnd this?".into(), false, true)
+        );
     }
 }

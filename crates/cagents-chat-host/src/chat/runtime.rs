@@ -52,8 +52,9 @@ mod projection;
 #[cfg(test)]
 pub(crate) use projection::project_events_for_test;
 use projection::{
-    MAX_SUBAGENT_HISTORY_BYTES, Retired, apply_projected_event, record_turn_outcome,
-    recover_history_error, recover_login_error, stop_snapshot_steps, stop_snapshot_subagents,
+    MAX_SUBAGENT_HISTORY_BYTES, Retired, apply_projected_event, end_confirmed_turn,
+    record_turn_outcome, recover_history_error, recover_login_error, stop_snapshot_steps,
+    stop_snapshot_subagents,
 };
 #[cfg(test)]
 use projection::{apply_event, subagent, trim_subagents};
@@ -101,6 +102,9 @@ pub(crate) use store::history_test;
 /// provider's active turn, so a caller can tell a turn that ended first
 /// from a provider that would not stop.
 pub const RUN_NO_LONGER_ACTIVE: &str = "The requested run is no longer the provider's active turn";
+
+/// The refusal to stop a turn that ended while another began, which goes on.
+pub const ANOTHER_TURN: &str = "the turn to stop had ended, and another one began";
 
 /// The refusal of a conditional idle close whose actor was idle at a newer
 /// generation. Nothing closed, so the caller may take a new snapshot and
@@ -580,8 +584,9 @@ pub enum Update {
         generation: u64,
         schedule: super::Schedule,
     },
-    /// The commands the provider runs in the background changed; see
-    /// [`super::Snapshot::background_commands`]. For the daemon alone, which
+    /// The commands the provider runs in the background changed, or what
+    /// ended there; see [`super::Snapshot::background_commands`] and
+    /// [`super::Snapshot::background_ends`]. For the daemon alone, which
     /// reads a retained helper's from its resident metadata.
     #[serde(skip)]
     BackgroundCommands(Vec<String>),
@@ -1165,6 +1170,8 @@ struct Actor {
     published_schedule: super::Schedule,
     /// The commands last published with [`Update::BackgroundCommands`].
     published_commands: Vec<String>,
+    /// The ends last published with them.
+    published_ends: Vec<crate::agent::background::End>,
     published_error: Option<String>,
     last_present: Instant,
     first_frame: bool,

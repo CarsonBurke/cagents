@@ -64,9 +64,9 @@ import kotlinx.coroutines.withContext
 @Stable
 internal class PhotoSources(val takePhoto: () -> Unit, val choosePhotos: () -> Unit)
 
-/** [watch]'s [PhotoSources], adding to a message of at most [limit] photos; [tell] says why one can't. */
+/** The [PhotoSources] adding to [attached], in a message of at most [limit] photos; [tell] says why one can't. */
 @Composable
-internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (String) -> Unit): PhotoSources {
+internal fun rememberPhotoSources(attached: Attachments, limit: Int, tell: (String) -> Unit): PhotoSources {
     val context = LocalContext.current
     val latestLimit by rememberUpdatedState(limit)
     // Where the camera writes the photo it takes, kept across the app being ended while it is open.
@@ -76,7 +76,7 @@ internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (S
         shot = null
         val file = File(path)
         if (taken && file.length() > 0) {
-            watch.attach(context, listOf(cameraUri(context, file)), latestLimit) { file.delete() }
+            attached.addPhotos(context, listOf(cameraUri(context, file)), latestLimit) { file.delete() }
         } else {
             file.delete()
         }
@@ -102,13 +102,13 @@ internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (S
         }
     }
     val one = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) watch.attach(context, listOf(uri), latestLimit)
+        if (uri != null) attached.addPhotos(context, listOf(uri), latestLimit)
     }
     val pickUpTo = remember { PickUpTo() }
     val several = rememberLauncherForActivityResult(pickUpTo) { uris ->
-        watch.attach(context, uris, latestLimit)
+        attached.addPhotos(context, uris, latestLimit)
     }
-    return remember(watch) {
+    return remember(attached) {
         PhotoSources(
             takePhoto = {
                 if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
@@ -120,7 +120,7 @@ internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (S
             choosePhotos = {
                 val request = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 // Where only one goes, a new one takes the place of the one there.
-                val room = if (latestLimit == 1) 1 else latestLimit - watch.images.size - watch.preparing
+                val room = if (latestLimit == 1) 1 else latestLimit - attached.images.size - attached.preparing
                 when {
                     room <= 0 -> tell(photoLimitNote(latestLimit))
                     room == 1 -> one.launch(request)

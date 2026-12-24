@@ -489,6 +489,7 @@ impl LocalHandle {
                     waiting_fingerprint: None,
                     published_schedule: Default::default(),
                     published_commands: Vec::new(),
+                    published_ends: Vec::new(),
                     published_error: None,
                     last_present: Instant::now(),
                     first_frame: false,
@@ -1401,9 +1402,8 @@ impl LocalHandle {
         })
     }
 
-    pub(super) fn interrupt_turn(&self, generation: u64) -> Result<(), String> {
+    pub(super) fn interrupt_turn(&self, generation: u64) -> Result<(), Rejection> {
         self.ownership_command(ActorCommand::InterruptTurn { generation })
-            .map_err(String::from)
     }
 
     pub(super) fn wake(&self) {
@@ -2208,6 +2208,16 @@ impl LocalHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .background_commands
+            .clone()
+    }
+
+    /// See [`super::super::Snapshot::background_ends`].
+    pub(crate) fn background_ends(&self) -> Vec<crate::agent::background::End> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .background_ends
             .clone()
     }
 

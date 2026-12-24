@@ -38,6 +38,9 @@ struct State {
     /// it: the same judgment that marks its tab and sidebar row.
     limited: bool,
     busy: bool,
+    /// Whether the turn was told to stop, by the provider's account or by a
+    /// Stop of the reader's it has yet to act on.
+    stopping: bool,
     activity: &'static str,
     finished: Option<view::TurnOutcome>,
     draft: bool,
@@ -54,7 +57,6 @@ struct Text<T> {
     error: Option<T>,
     provider_error: Option<T>,
     detail: T,
-    resets: Option<T>,
     failed_task: Option<T>,
 }
 
@@ -64,7 +66,6 @@ impl<T> Text<T> {
             error: self.error.map(&mut f),
             provider_error: self.provider_error.map(&mut f),
             detail: f(self.detail),
-            resets: self.resets.map(&mut f),
             failed_task: self.failed_task.map(f),
         }
     }
@@ -161,7 +162,6 @@ impl Memo {
                 && strings.error.as_deref() == text.error
                 && strings.provider_error.as_deref() == text.provider_error
                 && strings.detail == text.detail
-                && strings.resets.as_deref() == text.resets
                 && strings.failed_task.as_deref() == text.failed_task
         }) {
             self.key = Some((state, text.map(str::to_owned)));
@@ -205,6 +205,15 @@ impl Runtime {
             .snapshot_facts(&self.snapshot, self.session.launch.provider)
             .asked_steps
             .clone()
+    }
+
+    /// Whether the turn under way was told to stop. Not every provider says
+    /// so itself, and none does before the Stop reaches it.
+    pub(super) fn stopping_turn(&self) -> bool {
+        self.snapshot.busy
+            && (self.snapshot.stopping()
+                || self.commands.stopping()
+                || self.stopped_turn == Some(self.snapshot.turn_generation))
     }
 
     pub(super) fn status_is_working(&self) -> bool {
@@ -295,6 +304,7 @@ impl Runtime {
             wait,
             limited: self.usage_limit.is_some(),
             busy: snapshot.busy,
+            stopping: self.stopping_turn(),
             activity: view::activity_label(snapshot),
             finished: snapshot.finished_at.map(|at| {
                 self.finished_stamp
@@ -311,10 +321,6 @@ impl Runtime {
             error: diagnostic_key(self.own_error()),
             provider_error: diagnostic_key(snapshot.error.as_deref()),
             detail: snapshot.detail.as_str(),
-            resets: self
-                .usage_limit
-                .as_ref()
-                .and_then(|limit| limit.reset.as_deref()),
             failed_task: first_failed
                 .filter(|_| children.failed == 1)
                 .map(|index| Self::agent_failure_source(&snapshot.subagents[index])),
@@ -414,7 +420,7 @@ impl State {
                 .filter(|state| state.waits_on_user())
                 .unwrap_or(crate::sidebar::AttentionState::Waiting);
             (state.glyph(), state.look().label)
-        } else if self.busy && text.detail == chat::TURN_STOPPING {
+        } else if self.busy && self.stopping {
             (Some(Icon::AgentWorking), chat::TURN_STOPPING)
         } else if self.busy && text.detail == chat::WAITING_ON_BACKGROUND_WORK {
             (
@@ -512,15 +518,14 @@ impl State {
         };
         // A usage limit is said as the tab says it, and only while it holds
         // as the daemon judges it, so the two never disagree. A wait outranks
-        // it there, so it does here too. The reset is when the conversation
-        // can carry on.
+        // it there, so it does here too. When it resets is said where the
+        // conversation says what it waits for.
         let limited = self.limited && self.wait.is_none();
         let limit_label = limited.then(|| {
-            let limit = crate::sidebar::AttentionState::Limited.look().label;
-            text.resets.map_or_else(
-                || limit.to_owned(),
-                |reset| format!("{limit} · resets {reset}"),
-            )
+            crate::sidebar::AttentionState::Limited
+                .look()
+                .label
+                .to_owned()
         });
         let failure_label = active.as_ref().and_then(|failure| match failure.kind {
             // Said above while it holds; one that has lifted is no failure.

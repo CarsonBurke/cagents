@@ -326,7 +326,7 @@ impl Runtime {
             .then(|| chat::failure::Failure::parse(self.session.launch.provider, detail))
             .flatten();
             match failure {
-                Some(failure) => identity.push_str(&failure.summary),
+                Some(_) => identity.push_str(&self.child_failure_words(agent, detail)),
                 None => identity.push_str(&Self::short_description(detail, 120)),
             }
         }
@@ -497,10 +497,7 @@ impl Runtime {
                         } else {
                             Icon::AgentWorking
                         };
-                    (
-                        glyph,
-                        chat::failure::summary(self.session.launch.provider, error).into_owned(),
-                    )
+                    (glyph, self.child_failure_words(agent, error))
                 } else {
                     let activity = items_activity(&agent.items);
                     let label = if activity == "Working" && !agent.detail.trim().is_empty() {
@@ -990,16 +987,41 @@ impl Runtime {
         if !self.snapshot.queue_can_go_early() {
             return held;
         }
-        held + self
-            .snapshot
-            .queued_messages
-            .iter()
-            .filter(|queued| {
-                !self.queue_taken_back(&queued.id)
-                    && !self.is_recalling(&queued.id)
-                    && queued.delivery != chat::QueueDelivery::WithAgent
-            })
-            .count()
+        held + self.provider_waiting().count()
+    }
+
+    /// The messages the provider holds that have yet to go anywhere: neither
+    /// with the agent nor on their way back to the composer.
+    fn provider_waiting(&self) -> impl Iterator<Item = &chat::QueuedMessage> {
+        self.snapshot.queued_messages.iter().filter(|queued| {
+            !self.queue_taken_back(&queued.id)
+                && !self.is_recalling(&queued.id)
+                && queued.delivery != chat::QueueDelivery::WithAgent
+        })
+    }
+
+    /// What becomes of what the provider holds once the turn being stopped
+    /// has, while one is. A stop leaves the queue to the reader, whom the
+    /// provider then says it holds it for; written since, it goes by itself.
+    pub(super) fn queue_after_stop(&self) -> Option<QueueTiming> {
+        self.snapshot.stopping().then(|| {
+            if self.snapshot.capabilities.queue_holds {
+                QueueTiming::HeldByStop
+            } else {
+                QueueTiming::AfterStop
+            }
+        })
+    }
+
+    /// [`Self::queue_after_stop`] for what this window holds.
+    pub(super) fn followups_after_stop(&self) -> Option<QueueTiming> {
+        self.snapshot.stopping().then(|| {
+            if self.followups_go_after(&self.snapshot) {
+                QueueTiming::AfterStop
+            } else {
+                QueueTiming::HeldByStop
+            }
+        })
     }
 
     /// Whether all that is queued is held here until the conversation's
@@ -1037,7 +1059,7 @@ impl Runtime {
     pub(super) fn send_now_offered(&self) -> bool {
         self.send_now_count() > 0
             && !self.disconnected
-            && !self.provider_stopped()
+            && (!self.provider_stopped() || self.can_send_after_idle_resume())
             && self.snapshot.read_only_reason.is_none()
     }
 
@@ -1079,8 +1101,18 @@ impl Runtime {
         let send_now = self.send_now_count();
         let provider = self.session.launch.provider.label();
         let queued = |status: &str| ("Queued", Some(status.to_owned()));
+        let after_stop = if self.provider_waiting().next().is_some() {
+            self.queue_after_stop()
+        } else if !self.followups.is_empty() && !self.update_holds {
+            self.followups_after_stop()
+        } else {
+            None
+        };
         match self.snapshot.send_now {
-            _ if self.snapshot.stopping() && send_now > 0 => queued("waiting for the turn to stop"),
+            _ if after_stop == Some(QueueTiming::HeldByStop) => {
+                queued("waits for you after the stop")
+            }
+            _ if after_stop.is_some() => queued("goes after the stop"),
             Some(standing)
                 if standing.in_flight() && self.waiting_for_compaction() && send_now > 0 =>
             {
@@ -1094,7 +1126,16 @@ impl Runtime {
             Some(chat::SendNow::Declined) if send_now > 0 => queued("couldn't send early"),
             _ if self.update_holds && !self.followups.is_empty() => queued("held for the update"),
             _ if self.queue_held() => queued("waiting for you"),
+            _ if self.provider_stopped()
+                && !self.silently_parked()
+                && !self.followups.is_empty() =>
+            {
+                queued("waiting for the agent to run again")
+            }
             _ if self.followups_wait_for_usage(&self.snapshot) => queued("waiting for usage"),
+            _ if self.provider_stopped() && !self.followups.is_empty() => {
+                queued("waiting for the agent to run again")
+            }
             // Everything listed has gone to the agent, which has yet to read it.
             _ if self
                 .snapshot
@@ -1119,7 +1160,7 @@ impl Runtime {
     /// Why what is queued can't be sent now, while Send now is under way, was
     /// declined, or waits for a stop to finish: the queue then says how that
     /// stands in place of the control.
-    pub(super) fn send_now_waits(&self) -> Option<Cow<'static, str>> {
+    pub(in crate::app::chat_ui) fn send_now_waits(&self) -> Option<Cow<'static, str>> {
         let count = self.send_now_count();
         if count == 0 {
             return None;
@@ -1132,9 +1173,17 @@ impl Runtime {
         };
         let provider = self.session.launch.provider.label();
         Some(match self.snapshot.send_now {
-            _ if self.snapshot.stopping() => {
-                format!("{provider} is stopping this turn; send {it} once it has stopped.").into()
-            }
+            _ if self.queue_after_stop() == Some(QueueTiming::HeldByStop) => format!(
+                "{provider} is stopping this turn. {} with your next message, even one you \
+                 write now, or with Send now once it has stopped.",
+                if one { "It goes" } else { "They go" }
+            )
+            .into(),
+            _ if self.snapshot.stopping() => format!(
+                "{provider} is stopping this turn; {} once it has stopped.",
+                if one { "it goes" } else { "they go" }
+            )
+            .into(),
             Some(standing) if standing.in_flight() && self.waiting_for_compaction() => format!(
                 "{} for {provider} to finish compacting the chat.",
                 if one { "It waits" } else { "They wait" }
@@ -1519,6 +1568,17 @@ impl Runtime {
             queued: self
                 .local_prompt()
                 .map(|local| (local.source.id, local.presentation.revision)),
+            unfolded: match &self.selected_subagent {
+                Some(child) => self.child_unfolded.get(child).map(Revised::stamp),
+                None => Some(self.unfolded.stamp()),
+            },
+            rows: [
+                self.row_expansions.stamp(),
+                self.row_unfolded.stamp(),
+                self.find_expanded_rows.stamp(),
+                self.find_unfolded_rows.stamp(),
+            ],
+            open_local_quote: self.open_local_quote,
         }
     }
 
@@ -1814,8 +1874,10 @@ impl Runtime {
             if let Some(local) = self.local_prompt()
                 && let Some(prepared) = &local.presentation.prepared
             {
-                let text = prepared.words();
-                builder.indexed("queued-prompt", &[2], text.plain(), text.plain_prefixes());
+                let open = self
+                    .open_local_quote
+                    .and_then(|(source, index)| (source == local.source.id).then_some(index));
+                select_prompt(&mut builder, "queued-prompt", prepared, open, true);
             }
         }
         builder
@@ -1853,8 +1915,8 @@ impl Runtime {
         if item.role == chat::Role::User && !matches!(item.content, ItemContent::Delivery { .. }) {
             if matches!(item.content, ItemContent::Text { .. }) {
                 if let Some(prompt) = self.prepared_prompt(item) {
-                    let text = prompt.shown(self.row_expanded(item));
-                    builder.indexed(&item.id, &[2], text.plain(), text.plain_prefixes());
+                    let expanded = self.row_expanded(item);
+                    select_prompt(builder, &item.id, prompt, self.open_quote(item), expanded);
                 }
             } else if matches!(item.content, ItemContent::Image { .. }) {
                 if let Some(text) = self
@@ -3106,7 +3168,11 @@ impl Runtime {
             );
         }
         let attachment_tray = self.attachment_tray(target, transitioning);
-        if let Some(caption) = self.attachment_loading_caption() {
+        let pictures = self.pictures_above(target, transitioning, pane_height);
+        if let Some(caption) = self
+            .attachment_loading_caption()
+            .filter(|_| !self.loads_pictures_only())
+        {
             content.push(
                 design::caption(caption)
                     .class(cosmic::theme::Text::Custom(design::muted_text))
@@ -3124,19 +3190,20 @@ impl Runtime {
         // needs the transcript's room, so the composer stands below it.
         let mut place = place;
         let scope = place.scope.take().filter(|_| selected.is_none());
-        let centred = scope.is_some()
+        let composer_alone = scope.is_some()
             && show_transcript
             && self.nothing_said()
             && self.image_viewer.is_none();
+        let fitted = composer_alone && place.fitted;
         if let Some(scope) = scope {
             content.push(self.new_chat_row(scope, transitioning));
         }
-        let transcript_slot = if centred {
+        let transcript_slot = if composer_alone {
             widget::Space::new().into()
         } else {
             transcript_slot
         };
-        let body_height = if centred {
+        let body_height = if composer_alone {
             Length::Shrink
         } else {
             Length::Fill
@@ -3200,7 +3267,9 @@ impl Runtime {
             })
             .or_else(|| {
                 waiting_for_account_home.then_some(blocked_recovery::Unsendable {
-                    placeholder: "Relink to send",
+                    // The pane above offers the way: Restore account, or
+                    // Relink original home.
+                    placeholder: "Bring this chat's account back to send",
                 })
             })
             .or_else(|| {
@@ -3219,6 +3288,7 @@ impl Runtime {
                 selected.is_some(),
                 modes.first().copied(),
                 self.turn_running(),
+                snapshot.stopping(),
             )
         };
         let placeholder = match self.composer.quotes().len() {
@@ -3246,6 +3316,11 @@ impl Runtime {
         // long paste from squeezing the transcript out, past which the editor
         // scrolls as before.
         let composer_ceiling = 12.0 * COMPOSER_LINE_HEIGHT + 2.0 * COMPOSER_INSET_Y;
+        let composer_ceiling = if place.fitted {
+            composer_ceiling.min(self.boxed_text_ceiling(pane_height))
+        } else {
+            composer_ceiling
+        };
         let suggestion = if available && !transitioning {
             self.prompt_suggestion()
         } else {
@@ -3627,8 +3702,13 @@ impl Runtime {
                             self.submit_action(mode, true),
                         ));
                     }
-                    let (name, tooltip) =
-                        submit_control(shown, alternate, enter_sends, send_refusal.clone());
+                    let (name, tooltip) = submit_control(
+                        shown,
+                        alternate,
+                        enter_sends,
+                        snapshot.stopping(),
+                        send_refusal.clone(),
+                    );
                     let control = crate::ui_controls::icon_button(name, tooltip)
                         .id(card_control_id(target.card, "chat-submit-0"))
                         .on_press(action(if read_only {
@@ -3707,6 +3787,7 @@ impl Runtime {
                             // its place for the second press.
                             .chain(self.stop_confirmation())
                             .chain(self.message_beside_plan_view(read_only))
+                            .chain(pictures)
                             .chain(attachment_tray),
                     )
                     .spacing(step::GAP_XS)
@@ -4012,11 +4093,14 @@ impl Runtime {
                 .map(|control| card_control_id(target.card, control)),
             ),
         );
-        let arrange = if centred {
+        let arrange = if fitted {
+            super::super::layout::fitted_pane
+        } else if composer_alone {
             super::super::layout::centred_pane
         } else {
             super::super::layout::pane
         };
+        let pane_height = if fitted { Length::Shrink } else { Length::Fill };
         let pane = widget::container(arrange(
             // The first block holds the transcript, which runs on down to
             // the next block when it ends that one: see `transcript` above.
@@ -4055,10 +4139,10 @@ impl Runtime {
             ),
         ))
         .width(Length::Fill)
-        .height(Length::Fill);
+        .height(pane_height);
         let pane = widget::container(pane)
             .center_x(Length::Fill)
-            .height(Length::Fill);
+            .height(pane_height);
         // The whole pane takes a drop, not just the composer: the transcript
         // is most of what a reader aims at, and a drop lands in the draft
         // wherever it was aimed.
@@ -4071,5 +4155,23 @@ impl Runtime {
             move |hovering| action(Action::DropHover(target, hovering)),
         )
         .map(move |message| capture_document_link(message, target, &document))
+    }
+}
+
+/// What a message of the reader's own shows, in the order it is drawn: the
+/// lines of the quote that is `open`, then its words.
+fn select_prompt(
+    builder: &mut selection::Source,
+    item: &str,
+    prompt: &prompt::Prepared,
+    open: Option<usize>,
+    expanded: bool,
+) {
+    if let Some((index, quote)) = open.and_then(|index| Some((index, prompt.quotes.get(index)?))) {
+        builder.plain(item, &prompt::quote_path(index), quote.code().clone());
+    }
+    if !prompt.only_quotes() {
+        let text = prompt.shown(expanded);
+        builder.indexed(item, &[2], text.plain(), text.plain_prefixes());
     }
 }

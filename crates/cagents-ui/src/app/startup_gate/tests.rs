@@ -1912,7 +1912,7 @@ fn a_chat_with_the_store_unavailable_is_not_told_it_reopens_on_its_own() {
 }
 
 /// What an updater from before relaunch grouping writes, in a stopped update.
-const OLDER_RETAINED_JOB: &str = "primary: recovery-incomplete: the background service could not reconnect saved chats and terminals after the update: Upgrade restore retained original ownership: terminal dimensions or scrollback are outside supported bounds; checkpoint retained at /home/someone/.local/state/daemon-upgrade.json. Their original processes were kept and nothing was closed or deleted; this window remains available. The update has not been verified.; window-2: recovery-incomplete: the background service could not reconnect saved chats and terminals after the update: Upgrade restore retained original ownership: terminal dimensions or scrollback are outside supported bounds; checkpoint retained at /home/someone/.local/state/daemon-upgrade.json. Their original processes were kept and nothing was closed or deleted; this window remains available. The update has not been verified.";
+const OLDER_RETAINED_JOB: &str = "primary: recovery-incomplete: the terminal service could not reconnect saved sessions after the update: Upgrade restore retained original ownership: terminal dimensions or scrollback are outside supported bounds; checkpoint retained at /home/someone/.local/state/daemon-upgrade.json. Their original processes were kept and nothing was closed or deleted; this window remains available. The update has not been verified.; window-2: recovery-incomplete: the terminal service could not reconnect saved sessions after the update: Upgrade restore retained original ownership: terminal dimensions or scrollback are outside supported bounds; checkpoint retained at /home/someone/.local/state/daemon-upgrade.json. Their original processes were kept and nothing was closed or deleted; this window remains available. The update has not been verified.";
 
 #[test]
 fn a_stopped_update_leads_with_its_steps_whichever_build_wrote_it() {
@@ -1921,7 +1921,12 @@ fn a_stopped_update_leads_with_its_steps_whichever_build_wrote_it() {
         .strip_prefix("primary: recovery-incomplete: the")
         .map(|rest| format!("The{rest}"))
         .unwrap();
-    for message in [OLDER_RETAINED_JOB, current.as_str()] {
+    let renamed = current.replace(
+        "The terminal service could not reconnect saved sessions",
+        "The background service could not reconnect saved chats and terminals",
+    );
+    assert_ne!(renamed, current);
+    for message in [OLDER_RETAINED_JOB, current.as_str(), renamed.as_str()] {
         let failure = update_failure(message);
         assert!(failure.retained);
         assert_eq!(failure.notice.message, RETAINED_NOTICE);

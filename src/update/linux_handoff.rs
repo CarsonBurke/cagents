@@ -155,9 +155,7 @@ impl Handoff {
             entries: work,
         })?;
         if saved.get().len() as u64 >= JOB_STATE_LIMIT {
-            return Err(invalid(
-                "The update conversation report exceeds its size limit",
-            ));
+            return Err(invalid("The update chat report exceeds its size limit"));
         }
         write_state_file(state, &work_artifact(&self.job), &saved)?;
         Ok(work_digest(saved.get().as_bytes()))
@@ -171,13 +169,11 @@ impl Handoff {
         let bytes = read_private(&state.join(work_artifact(&self.job)), JOB_STATE_LIMIT)?;
         let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
         if work_digest(bytes) != expected {
-            return Err(invalid("The original worker's conversation report changed"));
+            return Err(invalid("The original worker's chat report changed"));
         }
         let saved: ConversationWork<Vec<RecordedWork>> = serde_json::from_slice(bytes)?;
         if saved.handoff_digest != self.work_scope()? {
-            return Err(invalid(
-                "The conversation report belongs to a different handoff",
-            ));
+            return Err(invalid("The chat report belongs to a different handoff"));
         }
         Ok(saved.entries)
     }
@@ -330,7 +326,7 @@ fn start_finisher(
     // channel. The worker and launch fences must settle independently of it.
     unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
     let work_digest = approved.save_work(state, work).map_err(|error| {
-        eprintln!("Could not save the update conversation report: {error}");
+        eprintln!("Could not save the update chat report: {error}");
     });
     let mut child = command.spawn()?;
     drop(command);
@@ -365,6 +361,29 @@ fn start_finisher(
     Ok(approved)
 }
 
+/// What the worker of `job` recorded of the conversations before it let the
+/// replacement service start, and when. Nothing where it recorded none.
+#[cfg(feature = "host")]
+pub(super) fn recorded_outcomes(
+    state: &Path,
+    job: &str,
+) -> Result<Option<(std::time::SystemTime, Vec<in_flight::Outcome>)>, UpdateError> {
+    let path = state.join(work_artifact(job));
+    let bytes = match read_private(&path, JOB_STATE_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(UpdateError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let work: ConversationWork<Vec<RecordedWork>> = serde_json::from_slice(&bytes)?;
+    let outcomes = work.entries.into_iter().map(|entry| entry.outcome);
+    Ok(Some((
+        fs::symlink_metadata(&path)?.modified()?,
+        outcomes.collect(),
+    )))
+}
+
 /// Called before restoration, with the authenticated inherited runtime and
 /// launch leases held. An ordinary restart has no authority to accept this job.
 #[cfg(feature = "host")]
@@ -389,7 +408,9 @@ pub fn accept(serving: &HostSessionProof) -> Result<Option<String>, UpdateError>
     }
     handoff.verify_target(&layout, &state)?;
     if fs::metadata("/proc/self/exe").map(|m| (m.dev(), m.ino()))? != handoff.build.daemon_inode() {
-        return Err(invalid("The successor is not the approved daemon image"));
+        return Err(invalid(
+            "The successor is not the approved background service image",
+        ));
     }
     handoff.census(&state)?;
     recovery::checkpoint_status()?
@@ -506,7 +527,7 @@ pub fn run_finisher() -> Result<(), UpdateError> {
         approved.original_work(&state, expected)
     })()
     .unwrap_or_else(|error| {
-        eprintln!("Could not read the update conversation report: {error}");
+        eprintln!("Could not read the update chat report: {error}");
         Vec::new()
     });
     drop(channel);

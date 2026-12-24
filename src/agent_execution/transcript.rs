@@ -25,6 +25,9 @@ pub const TOOL_OUTPUT_BYTES: usize = 600;
 /// What one reply carries at most, whatever the options. Older entries
 /// beyond it remain readable from the page's `earlier` cursor.
 pub const MAX_PAGE_BYTES: usize = 512 * 1024;
+/// How a read is refused when nothing open has the name it was given, as
+/// once the session is closed.
+pub const NO_SESSION: &str = "No session with a conversation matches";
 /// Edited paths a compact tool summary names before counting the rest.
 const EDITED_PATHS: usize = 8;
 

@@ -325,7 +325,9 @@ impl Cagents {
                 let refresh_part =
                     crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake refresh");
                 let signed_in_before = runtime.signed_in_at;
+                let refused_before = runtime.auth_error().is_some();
                 runtime.refresh();
+                let signed_out = !refused_before && runtime.auth_error().is_some();
                 let signed_in = runtime.signed_in_at != signed_in_before;
                 let draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
                 drop(refresh_part);
@@ -404,7 +406,6 @@ impl Cagents {
                 runtime.set_agent_addresses(handle.agent_addresses());
                 let limited = runtime.usage_limit.is_some();
                 let session = runtime.session.clone();
-                let hydrated = runtime.is_hydrated_live();
                 let snapshot = handle.snapshot();
                 // Pane names use the same bounded observation cache as
                 // channel names, including secondary conversations. Only
@@ -415,11 +416,6 @@ impl Cagents {
                     self.publish_observed_channel_name(target, name, source);
                 }
                 self.decision_inbox.clear_disconnected(session.id);
-                self.decision_inbox.note_requests_observed(
-                    session.id,
-                    &snapshot.requests,
-                    hydrated,
-                );
                 self.observe_agent_status_for_card(target.card, Some(activity), background);
                 self.sync_decision_inbox_for(target.card, session.id);
                 self.sidebar_state.set_card_limited(target.card, limited);
@@ -451,8 +447,8 @@ impl Cagents {
                     settled,
                     refresh_limits,
                     refresh_login,
-                    if reported_limit {
-                        self.refresh_alternates_for_limit(target)
+                    if reported_limit || signed_out {
+                        self.refresh_alternates(target)
                     } else {
                         Task::none()
                     },
@@ -498,7 +494,7 @@ impl Cagents {
                 // conversation waits for changes.
                 Task::batch([
                     if reported_limit {
-                        self.refresh_alternates_for_limit(target)
+                        self.refresh_alternates(target)
                     } else {
                         Task::none()
                     },
@@ -558,11 +554,8 @@ impl Cagents {
                 runtime.error = Some(error);
                 runtime.side_question_lost();
                 let session = runtime.session.clone();
-                self.decision_inbox.note_disconnected(
-                    target.card,
-                    session.id,
-                    pending_before_disconnect,
-                );
+                self.decision_inbox
+                    .note_disconnected(session.id, pending_before_disconnect);
                 self.commit_chat_session(target.card, session);
                 self.observe_agent_activity_for_card(target.card, None);
                 self.sync_decision_inbox_summary();
@@ -618,6 +611,7 @@ impl Cagents {
         if draft && self.pane_transfer_pending(target.card) {
             return self.decline_send(target, SendRefusal::PaneMoving, PANE_MOVING);
         }
+        let in_box = self.quick_chat.shown_card() == Some(target.card);
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
@@ -655,6 +649,12 @@ impl Cagents {
                 }
             }
             return Task::none();
+        }
+        // The box's pictures are all in by now, and the message goes as one
+        // written in a pane does.
+        if runtime.pictures_above && !in_box {
+            runtime.name_pictures();
+            runtime.show_pictures_above(false);
         }
         if let Some(sent) = self.send_plan_changes(target) {
             return sent;
@@ -884,7 +884,8 @@ impl Cagents {
                 return if close {
                     self.begin_chat_close(target.card)
                 } else {
-                    report
+                    // Its turn may have ended meanwhile.
+                    Task::batch([report, self.dispatch_queued(target)])
                 };
             }
         };
@@ -897,6 +898,11 @@ impl Cagents {
         {
             self.status = Some(TransientNotice::error(Raised::Asked, reason));
             return Task::none();
+        }
+        // The terminal has the next turn. What waited here for it is kept in
+        // the composer, and never goes by itself beside the terminal.
+        if !runtime.followups_sending() {
+            runtime.return_followups();
         }
         let Some(snapshot) = runtime.handle().map(|handle| handle.snapshot()) else {
             return Task::none();

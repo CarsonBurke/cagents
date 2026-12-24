@@ -82,8 +82,9 @@ fn a_better_user_prompt_replaces_an_automatic_conversation_placeholder() {
 #[cfg(feature = "host")]
 fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
     use super::{
-        CARRY_ON, CONTINUE_AFTER_UPDATE, CONTINUE_ON_ACCOUNT, DeliveryKind, Item, ItemContent,
-        Phase, Role, continue_on_account, internal_prompt,
+        CARRY_ON, CONTINUE_AFTER_UPDATE, CONTINUE_ELSEWHERE, CONTINUE_ON_ACCOUNT,
+        CONTINUE_SIGNED_OUT, DeliveryKind, Item, ItemContent, Phase, Role, continue_on_account,
+        internal_prompt,
     };
     let item = |text: &str| Item {
         id: "prompt".into(),
@@ -96,23 +97,37 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
         started_at: None,
         at: None,
     };
-    let notice = "Continued on Work. Personal is out until Tuesday.";
-    for ended in 0..3 {
-        let sent = continue_on_account(notice, ended);
-        assert_eq!(sent.contains("in the background"), ended > 0);
-        let Some(ItemContent::Delivery {
-            kind,
-            summary,
-            body,
-            ..
-        }) = internal_prompt(&item(&sent))
-        else {
-            panic!("{sent:?} reads as the person's message");
-        };
-        assert_eq!(kind, DeliveryKind::Notice);
-        assert_eq!(summary, notice);
-        assert!(body.starts_with(CONTINUE_ON_ACCOUNT));
-        assert_eq!(super::OpeningTitle::from_text(&sent), None);
+    for (why, notice) in [
+        (
+            CONTINUE_ON_ACCOUNT,
+            "Continued on Work. Personal is out until Tuesday.",
+        ),
+        (
+            CONTINUE_SIGNED_OUT,
+            "Continued on Work. Personal is signed out.",
+        ),
+        (
+            CONTINUE_ELSEWHERE,
+            "Continued on Work. Personal had no capacity for the model.",
+        ),
+    ] {
+        for ended in 0..3 {
+            let sent = continue_on_account(notice, why, ended);
+            assert_eq!(sent.contains("in the background"), ended > 0);
+            let Some(ItemContent::Delivery {
+                kind,
+                summary,
+                body,
+                ..
+            }) = internal_prompt(&item(&sent))
+            else {
+                panic!("{sent:?} reads as the person's message");
+            };
+            assert_eq!(kind, DeliveryKind::Notice);
+            assert_eq!(summary, notice);
+            assert!(body.starts_with(why));
+            assert_eq!(super::OpeningTitle::from_text(&sent), None);
+        }
     }
     for other in [
         format!("Two\nlines\n\n{CONTINUE_ON_ACCOUNT}"),
@@ -124,6 +139,7 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
     // An encoded read is searched for one sentence before it is opened.
     assert!(CONTINUE_AFTER_UPDATE.contains(CARRY_ON));
     assert!(CONTINUE_ON_ACCOUNT.contains(CARRY_ON));
+    assert!(CONTINUE_SIGNED_OUT.contains(CARRY_ON));
     assert!(super::CONTINUE_PAST_LIMIT.contains(CARRY_ON));
     // A provider's own queue has messages refused after the stop.
     let asked_before = super::CONTINUE_PAST_LIMIT
@@ -194,6 +210,51 @@ fn only_the_prompt_cagents_sent_reads_as_its_note() {
     ] {
         assert_eq!(internal_prompt(&other), None, "{other:?}");
     }
+}
+
+/// A provider records only that a turn was interrupted. What cagents asked
+/// next tells its own stops from the person's.
+#[test]
+fn a_stop_is_explained_by_what_cagents_asked_next() {
+    use super::{
+        CONTINUE_AFTER_CUT, CONTINUE_AFTER_UPDATE, CONTINUE_PAST_LIMIT, CUT_OFF_NOTICE, Item,
+        ItemContent, Phase, Role, STOPPED_BY_UPDATE_NOTICE, explain_stop, is_stopped_notice,
+        recognize_internal_prompt, stop_explained_by, stopped_notice,
+    };
+    let asked = |role, text: &str| Item {
+        id: "next".into(),
+        role,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: false,
+            phase: Phase::default(),
+        },
+        started_at: None,
+        at: None,
+    };
+    for (text, notice) in [
+        (CONTINUE_AFTER_UPDATE, Some(STOPPED_BY_UPDATE_NOTICE)),
+        (CONTINUE_AFTER_CUT, Some(CUT_OFF_NOTICE)),
+        (CONTINUE_PAST_LIMIT, None),
+        ("Carry on", None),
+    ] {
+        let mut next = asked(Role::User, text);
+        assert_eq!(stop_explained_by(&next), notice, "{text}");
+        // The note it is shown as explains the stop as well.
+        recognize_internal_prompt(&mut next);
+        assert_eq!(stop_explained_by(&next), notice, "{text}");
+    }
+    assert_eq!(
+        stop_explained_by(&asked(Role::Assistant, CONTINUE_AFTER_UPDATE)),
+        None
+    );
+
+    let mut marker = stopped_notice("stop".into());
+    assert!(explain_stop(&mut marker, STOPPED_BY_UPDATE_NOTICE));
+    assert!(is_stopped_notice(&marker.content));
+    assert!(!explain_stop(&mut marker, STOPPED_BY_UPDATE_NOTICE));
+    let mut other = asked(Role::User, "Carry on");
+    assert!(!explain_stop(&mut other, STOPPED_BY_UPDATE_NOTICE));
 }
 
 #[test]

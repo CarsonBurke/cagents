@@ -177,7 +177,8 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     assert_eq!(lines[3], format!("  {}  interrupted", handle(theirs)));
     assert_eq!(lines[4], "  and 1 more");
     assert!(lines[5].contains("agent close --interrupted"), "{text}");
-    assert!(lines[6].contains("agent limits --per-caller N"), "{text}");
+    // Nothing sends an agent to a person for a higher limit.
+    assert_eq!(lines.len(), 6, "{text}");
 
     // Another caller's runs are counted, never named.
     let global = LimitReached {
@@ -193,7 +194,7 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
         text.contains("32 agent runs are active or unconfirmed across all callers"),
         "{text}"
     );
-    assert!(text.contains("agent limits --total N"), "{text}");
+    assert!(!text.contains("agent limits"), "{text}");
 
     // A sentence that only looks like one, or a final refusal, is not.
     assert_eq!(protocol_error(remote(false)).kind, "protocol");
@@ -1631,6 +1632,51 @@ fn a_follow_up_says_whether_it_went_now_or_waits() {
 }
 
 #[test]
+fn an_interrupt_says_what_it_withdrew_and_what_runs_next() {
+    use cagents::{agent_execution::Interrupted, model::RunId};
+    let said = |withdrawn: &[RunId], next| {
+        interrupted_queue(
+            &Interrupted {
+                withdrawn: withdrawn.to_vec(),
+                next,
+            },
+            Handles::default(),
+        )
+    };
+    let [one, two, message] = [RunId::new(), RunId::new(), RunId::new()];
+    let name = |run| Handles::default().name(run);
+    assert_eq!(said(&[], None), "");
+    assert_eq!(
+        said(&[one], Some(message)),
+        format!(
+            "\nWithdrew your waiting prompt, never sent: run {}\nA message that was waiting runs next: run {}",
+            name(one),
+            name(message)
+        )
+    );
+    assert_eq!(
+        said(&[one, two], None),
+        format!(
+            "\nWithdrew your 2 waiting prompts, never sent: runs {}, {}",
+            name(one),
+            name(two)
+        )
+    );
+}
+
+#[test]
+fn an_interrupting_prompt_that_stopped_nothing_is_not_to_be_retried() {
+    let run = cagents::model::RunId::new();
+    let message = format!(
+        "Nothing was stopped: the reason. Run {run} {}",
+        cagents::agent_execution::WAITS_NEXT
+    );
+    let error = with_retry_key(AppError::new("daemon", message.clone()), "k1");
+    assert_eq!(error.message, message);
+    assert_eq!(error.details, Some(json!({ "run": run })));
+}
+
+#[test]
 fn only_a_retry_that_can_still_start_the_work_names_its_key() {
     use cagents::agent_execution::{ENDED, NOT_SENT, OUTCOME_UNKNOWN};
     let lost = with_retry_key(AppError::new("daemon", "The connection closed"), "k1");
@@ -2410,6 +2456,10 @@ fn a_shell_s_agent_starts_on_the_default_set_for_new_chats() {
         said.as_deref(),
         Some("Claude Code is signed out, so this chat starts on Codex.")
     );
+    // A default permission mode names no harness.
+    let mut mode = snapshot(json!({}));
+    mode["new_agents"]["made"] = json!({"permission_modes": ["claude"]});
+    assert_eq!(chosen_harness(&mode).unwrap_err().message, CHOOSE_PROVIDER);
     // What was used last is no default the person set for their commands, and
     // an older daemon doesn't say, so the provider has to be named.
     let mut last_used = snapshot(json!({}));
@@ -2461,6 +2511,15 @@ fn an_older_daemon_is_told_the_permission_mode_fixed_for_new_chats() {
             None
         );
     }
+    let mut one = snapshot("fixed", "yolo");
+    one["new_agents"]["made"] = json!({"permission_modes": ["claude"]});
+    assert_eq!(fixed_permission_mode(&one, Provider::Codex).unwrap(), None);
+    assert_eq!(
+        fixed_permission_mode(&one, Provider::Claude)
+            .unwrap()
+            .as_deref(),
+        Some("manual")
+    );
     // One that can't be named is never left for the provider to choose.
     let refused = fixed_permission_mode(&snapshot("fixed", "future"), Provider::Codex).unwrap_err();
     assert!(refused.message.contains("Choose --permission-mode"));
@@ -2781,4 +2840,27 @@ fn results_show_their_end_unless_asked_for_all() {
         tail: 2,
     };
     assert_eq!(full.result(&text), text);
+}
+
+#[test]
+fn a_results_end_still_names_the_pictures_before_it() {
+    let tail = ShowArgs {
+        full: false,
+        tail: 2,
+    };
+    let inline = format!("![Inline](data:image/png;base64,{})", "A".repeat(2_000));
+    let text = format!(
+        "The button is blue now.\n![Before](/a/before.png)\n![After](/a/after.png)\n{inline}\n\nNot checked:\nthe phone"
+    );
+    assert_eq!(
+        tail.result(&text),
+        "… 5 earlier lines (--full for all), with these pictures:\n\
+         ![Before](/a/before.png)\n![After](/a/after.png)\n\n\
+         Not checked:\nthe phone"
+    );
+    // One the end shows is not named twice.
+    assert_eq!(
+        tail.result("Done\n\n![After](/a/after.png)\nNot checked: the phone"),
+        "… 2 earlier lines (--full for all)\n![After](/a/after.png)\nNot checked: the phone"
+    );
 }

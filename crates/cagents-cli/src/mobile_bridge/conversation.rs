@@ -426,7 +426,7 @@ impl Connection {
             provider,
             snapshot,
             detail: details::Scope::new(self.detail.clone(), place.directory.clone()),
-            mirror: Mirror::new(provider, place),
+            mirror: Mirror::new(provider, place, self.detail.files),
             // Attaching dropped the change notices that arrived during it,
             // so read once to begin with.
             changed: true,
@@ -573,17 +573,20 @@ impl Connection {
 
     /// Send the phone what changed since it was last sent anything.
     fn publish(&self, followed: &mut Followed, refresh: Option<ReadCheckpoint>) {
+        // Finding the pictures reads the disk, which ending the watch must not
+        // wait for.
+        let update = self.current.active().then(|| {
+            followed
+                .mirror
+                .update(&followed.session, &followed.snapshot, refresh.is_some())
+        });
         let publication = self.current.send(|| {
             if let Some(refresh) = &refresh {
                 followed.read_checkpoint = uuid::Uuid::new_v4();
                 followed.read_notice = refresh.notice;
                 self.outbox.ok(refresh.id);
             }
-            if let Some(mut update) =
-                followed
-                    .mirror
-                    .update(&followed.session, &followed.snapshot, refresh.is_some())
-            {
+            if let Some(mut update) = update.flatten() {
                 if update.reset {
                     update.read_checkpoint = Some(followed.read_checkpoint.to_string());
                 }
@@ -757,10 +760,7 @@ impl Connection {
                 drop(slot);
                 self.finish_detail(id, Ok(page));
             }
-            Ok(details::Page::Daemon(read)) => match self.request(ClientRequest::ChatCommand {
-                chat_id: self.chat_id,
-                command: read.command(),
-            }) {
+            Ok(details::Page::Daemon(read)) => match self.request(read.request(self.chat_id)) {
                 Ok(request_id) => {
                     self.pending
                         .insert(request_id, Pending::Detail { id, read, slot });
@@ -1029,8 +1029,8 @@ impl Connection {
             },
             Some(Pending::Detail { id, read, slot }) => {
                 let result = match envelope.message {
-                    ServerMessage::Response { response } => read.finish(response),
-                    ServerMessage::Error(error) => Err(refused(&error)),
+                    ServerMessage::Response { response } => read.finish(response, &followed.detail),
+                    ServerMessage::Error(error) => Err(read.refused(refused(&error))),
                     _ => Err(internal("The background service answered unexpectedly.")),
                 };
                 drop(slot);
@@ -1312,7 +1312,7 @@ pub(super) fn admissible(
 
 /// Why a command waits for the running turn to end.
 const BETWEEN_TURNS: &str =
-    "Commands run between turns. Send it once this turn ends, or steer it in as words.";
+    "Commands run between turns. Send it once this turn ends, or send it now as words.";
 
 /// What the phone's message asks of the conversation, as
 /// [`chat::compose::submission`] decides it for the desktop, or why it
@@ -1422,9 +1422,7 @@ pub fn refused(error: &ProtocolError) -> api::Error {
 /// refusal would be asked for twice.
 fn not_done(error: &ProtocolError) -> api::Error {
     let unknown = error.code == ProtocolErrorCode::TerminalUnavailable
-        && (error.message == chat::failure::COMMAND_UNACKNOWLEDGED
-            || chat::failure::DeliveryOutcome::parse(&error.message)
-                .is_some_and(|outcome| outcome.unknown));
+        && chat::failure::unacknowledged(&error.message);
     if unknown {
         outcome_unknown()
     } else {

@@ -3428,6 +3428,135 @@ fn parser_metadata_storm_is_collapsed_before_semantic_delivery() {
 }
 
 #[test]
+fn a_program_can_write_the_clipboards_but_never_read_or_clear_them() {
+    use crate::terminal::ProgramClipboard::{Primary, Standard};
+    let (mut worker, events) = capture_worker();
+    let written = |events: &Receiver<TerminalEvent>| {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                TerminalEvent::ClipboardWrite { clipboard, text } => Some((clipboard, text)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // "c29vbg==" is "soon", "eWFuaw==" is "yank".
+    worker.process_output(
+        b"\x1b]52;c;c29vbg==\x07\x1b]52;p;c29vbg==\x07\x1b]52;c;eWFuaw==\x1b\\".to_vec(),
+    );
+    worker.publish_program_copies();
+    let mut copies = written(&events);
+    worker.program_copies.next = None;
+    worker.publish_program_copies();
+    copies.extend(written(&events));
+    copies.dedup();
+    assert_eq!(copies.last(), Some(&(Standard, "yank".into())));
+    assert!(copies.contains(&(Primary, "soon".into())));
+
+    worker.program_copies.next = None;
+    let replies = worker.effects.borrow().ordered.len();
+    worker.process_output(
+        b"\x1b]52;c;?\x07\x1b]52;c;\x07\x1b]52;c;!\x07\x1b]5522;type=read;dGV4dC9wbGFpbg==\x1b\\"
+            .to_vec(),
+    );
+    worker.publish_program_copies();
+    assert!(written(&events).is_empty());
+    assert_eq!(worker.effects.borrow().ordered.len(), replies);
+    assert!(
+        !worker.reply_pending(),
+        "a read must get no answer with contents"
+    );
+    worker.run();
+}
+
+#[test]
+fn rapid_program_copies_leave_only_the_newest() {
+    use crate::terminal::ProgramClipboard::{Primary, Standard};
+    let now = std::time::Instant::now();
+    let mut copies = ProgramCopies::default();
+    copies.push(Standard, "first".into());
+    assert_eq!(copies.take_ready(now), [(Standard, "first".to_owned())]);
+    for index in 0..100 {
+        copies.push(Standard, format!("copy {index}"));
+        copies.push(Primary, "selected".into());
+        assert!(
+            copies
+                .take_ready(now + PROGRAM_CLIPBOARD_INTERVAL / 2)
+                .is_empty()
+        );
+    }
+    assert!(copies.release_after().is_some());
+    assert_eq!(
+        copies.take_ready(now + PROGRAM_CLIPBOARD_INTERVAL),
+        [
+            (Standard, "copy 99".to_owned()),
+            (Primary, "selected".to_owned())
+        ]
+    );
+    assert!(copies.release_after().is_none());
+}
+
+#[test]
+fn a_copy_takes_its_text_after_older_rows_are_dropped() {
+    let (mut worker, events) = capture_worker();
+    let write = |worker: &mut Worker, lines: std::ops::Range<usize>| {
+        for start in lines.step_by(1_000) {
+            let text = (start..start + 1_000)
+                .fold(String::new(), |text, line| text + &format!("{line:07}\r\n"));
+            worker.process_output(text.into_bytes());
+        }
+    };
+    let latest = Arc::new(AtomicU64::new(1));
+    let copy = |worker: &mut Worker, selection| {
+        worker.handle_command(Command::CopySelection {
+            request: uuid::Uuid::new_v4(),
+            selection,
+        });
+        events
+            .try_iter()
+            .find_map(|event| match event {
+                TerminalEvent::ClipboardText { result, .. } => Some(result),
+                _ => None,
+            })
+            .unwrap()
+    };
+    // Fill the history until it drops rows, then name a row near its end.
+    let mut line = 0;
+    while worker.pruned_rows.measure(&worker.terminal).unwrap() == 0 {
+        write(&mut worker, line..line + 1_000);
+        line += 1_000;
+        assert!(line < 5_000_000, "the history never reached its limit");
+    }
+    let wanted = format!("{:07}", line - 1);
+    worker.handle_command(Command::Search {
+        owner: None,
+        request: 1,
+        query: wanted.clone(),
+        case_sensitive: true,
+        latest,
+    });
+    let found = events
+        .try_iter()
+        .find_map(|event| match event {
+            TerminalEvent::SearchResults { matches, .. } => matches.first().copied(),
+            _ => None,
+        })
+        .unwrap();
+    let before = worker.pruned_rows.last();
+    while worker.pruned_rows.measure(&worker.terminal).unwrap() == before {
+        write(&mut worker, line..line + 1_000);
+        line += 1_000;
+    }
+    assert_eq!(copy(&mut worker, found), Ok(wanted));
+    while worker.pruned_rows.measure(&worker.terminal).unwrap() <= found.start_row {
+        write(&mut worker, line..line + 1_000);
+        line += 1_000;
+    }
+    assert_eq!(copy(&mut worker, found), Err(search::unavailable()));
+    worker.run();
+}
+
+#[test]
 fn bells_publish_promptly_then_keep_one_pending_reminder() {
     let now = std::time::Instant::now();
     let mut bell = Bell {
@@ -5400,8 +5529,8 @@ fn wheel_key_tap_does_not_release_a_physical_arrow_key() {
 }
 
 #[test]
-fn wheel_key_repeat_keeps_the_physical_release_obligation_after_a_mode_change() {
-    let (mut worker, _) = capture_worker();
+fn a_key_held_through_a_mode_change_ends_with_its_one_release() {
+    let (mut worker, events) = capture_worker();
     worker.test_write_budget = Some(0);
     worker.terminal.vt_write(b"\x1b[?1049h");
 
@@ -5415,17 +5544,57 @@ fn wheel_key_repeat_keeps_the_physical_release_obligation_after_a_mode_change() 
     assert_eq!(worker.pending_input.front(), b"\x1b[1;1:2B");
     worker.pending_input.consume(b"\x1b[1;1:2B".len());
 
-    // Legacy encoding can no longer express the release owed by the repeat.
+    // Legacy encoding has no release, so the one the view sends is the last
+    // of the hold, and the child is told nothing.
     worker.terminal.vt_write(b"\x1b[<u");
     worker.handle_command(arrow(KeyAction::Release));
-    assert!(worker.pending_input.has_held_input());
-    assert!(worker.input_drained_for_handoff().is_err());
-
-    worker.terminal.vt_write(b"\x1b[>2u");
-    worker.handle_command(arrow(KeyAction::Release));
-    assert_eq!(worker.pending_input.front(), b"\x1b[1;1:3B");
-    worker.pending_input.consume(b"\x1b[1;1:3B".len());
+    assert!(worker.pending_input.is_empty());
+    assert!(!worker.pending_input.has_held_input());
     assert!(worker.input_drained_for_handoff().is_ok());
+    assert!(
+        !events
+            .try_iter()
+            .any(|event| matches!(event, TerminalEvent::Error { .. }))
+    );
+    worker.run();
+}
+
+/// As when a click on a full-screen program's own Quit button ends it: the
+/// button comes up after the program stopped asking for the mouse.
+#[test]
+fn a_mouse_button_released_after_reporting_ends_is_no_failure() {
+    let (mut worker, events) = capture_worker();
+    worker.test_write_budget = Some(0);
+    worker.terminal.vt_write(b"\x1b[?1000h\x1b[?1006h");
+    let click = |action| {
+        Command::Mouse(MouseInput {
+            action,
+            button: Some(MouseButton::Left),
+            modifiers: KeyModifiers::default(),
+            x: 25.0,
+            y: 45.0,
+            screen_width: 800,
+            screen_height: 600,
+            cell_width: 10,
+            cell_height: 20,
+            any_button_pressed: action != MouseAction::Release,
+        })
+    };
+    worker.handle_command(click(MouseAction::Press));
+    let sent = worker.pending_input.len();
+    assert_ne!(sent, 0);
+    worker.pending_input.consume(sent);
+    assert!(worker.pending_input.owes_release());
+
+    worker.terminal.vt_write(b"\x1b[?1006l\x1b[?1000l");
+    worker.handle_command(click(MouseAction::Release));
+    assert!(worker.pending_input.is_empty());
+    assert!(!worker.pending_input.has_held_input());
+    assert!(
+        !events
+            .try_iter()
+            .any(|event| matches!(event, TerminalEvent::Error { .. }))
+    );
     worker.run();
 }
 
@@ -5886,7 +6055,7 @@ fn transcript_writer_privatizes_storage_and_preserves_append_behavior() {
     fs::write(&path, b"before\n").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
 
-    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 1, 1 << 20).unwrap();
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 1 << 20).unwrap();
     writer.send(b"after\n".to_vec()).unwrap();
     writer.finish();
 
@@ -5907,7 +6076,7 @@ fn transcript_output_reaches_disk_without_an_orderly_finish() {
     let directory = root.path().join("transcripts");
     fs::create_dir(&directory).unwrap();
     let path = directory.join("terminal.log");
-    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 1 << 20).unwrap();
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 1 << 20).unwrap();
     writer.send(b"output before the crash\n".to_vec()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while fs::read(&path).unwrap() != b"output before the crash\n" {
@@ -5917,13 +6086,33 @@ fn transcript_output_reaches_disk_without_an_orderly_finish() {
     writer.finish();
 }
 
+/// Small pieces come faster than a busy disk writes them, and count for what
+/// they hold rather than for how many they are.
+#[test]
+fn a_transcript_records_small_output_faster_than_its_disk() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("transcripts/terminal.log");
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 1 << 20).unwrap();
+    let mut expected = Vec::new();
+    for line in 0..20_000 {
+        let line = format!("line {line:06}\r\n").into_bytes();
+        expected.extend_from_slice(&line);
+        writer.send(line).unwrap();
+    }
+    writer.finish();
+    assert!(
+        fs::read(&path).unwrap() == expected,
+        "the transcript lost output"
+    );
+}
+
 #[test]
 fn transcript_writer_creates_private_storage() {
     let root = tempdir().unwrap();
     let directory = root.path().join("new-transcripts");
     let path = directory.join("terminal.log");
 
-    TranscriptWriter::start(path.clone(), TerminalId::new(), 1, 1 << 20)
+    TranscriptWriter::start(path.clone(), TerminalId::new(), 1 << 20)
         .unwrap()
         .finish();
 
@@ -5951,7 +6140,7 @@ fn transcript_writer_caps_output_and_pruning_keeps_the_marked_file() {
     let path = directory.join(format!("{terminal}.log"));
     let limit = DEFAULT_TRANSCRIPT_MAX_BYTES;
 
-    let writer = TranscriptWriter::start(path.clone(), terminal, 8, limit).unwrap();
+    let writer = TranscriptWriter::start(path.clone(), terminal, limit).unwrap();
     writer.send(vec![b'x'; limit as usize]).unwrap();
     writer.send(b"overflow".to_vec()).unwrap();
     writer.send(b"discarded".to_vec()).unwrap();
@@ -5965,7 +6154,7 @@ fn transcript_writer_caps_output_and_pruning_keeps_the_marked_file() {
     assert!(content[..limit as usize].iter().all(|&byte| byte == b'x'));
     assert!(content.ends_with(TRANSCRIPT_TRUNCATED_MARKER));
 
-    let reopened = TranscriptWriter::start(path.clone(), terminal, 8, limit).unwrap();
+    let reopened = TranscriptWriter::start(path.clone(), terminal, limit).unwrap();
     assert!(!reopened.accepts());
     reopened.finish();
 
@@ -5990,17 +6179,17 @@ fn transcript_writer_continues_after_a_literal_marker_below_the_cap() {
     let root = tempdir().unwrap();
     let path = root.path().join("terminal.log");
     let terminal = TerminalId::new();
-    let writer = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
+    let writer = TranscriptWriter::start(path.clone(), terminal, 128).unwrap();
     writer.send(b"before\n".to_vec()).unwrap();
     let (first, last) = TRANSCRIPT_TRUNCATED_MARKER.split_at(12);
     writer.send(first.to_vec()).unwrap();
     writer.finish();
 
-    let writer = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
+    let writer = TranscriptWriter::start(path.clone(), terminal, 128).unwrap();
     writer.send(last.to_vec()).unwrap();
     writer.finish();
 
-    let reopened = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
+    let reopened = TranscriptWriter::start(path.clone(), terminal, 128).unwrap();
     assert!(reopened.accepts());
     reopened.send(b"after\n".to_vec()).unwrap();
     reopened.finish();
@@ -6015,7 +6204,7 @@ fn transcript_writer_persists_an_early_cap_on_reopen() {
     let root = tempdir().unwrap();
     let path = root.path().join("terminal.log");
     let terminal = TerminalId::new();
-    let writer = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
+    let writer = TranscriptWriter::start(path.clone(), terminal, 128).unwrap();
     writer.send(vec![b'x'; 64]).unwrap();
     writer.send(vec![b'y'; 128]).unwrap();
     writer.finish();
@@ -6023,7 +6212,7 @@ fn transcript_writer_persists_an_early_cap_on_reopen() {
     assert_eq!(fs::read(&path).unwrap(), capped);
     assert!(capped.len() < 128);
 
-    let reopened = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
+    let reopened = TranscriptWriter::start(path.clone(), terminal, 128).unwrap();
     assert!(!reopened.accepts());
     reopened.send(b"must stay discarded".to_vec()).unwrap();
     reopened.finish();
@@ -6037,7 +6226,7 @@ fn transcript_writer_preserves_an_early_legacy_cap() {
     let capped = [b"before\n", TRANSCRIPT_TRUNCATED_MARKER].concat();
     fs::write(&path, &capped).unwrap();
 
-    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 128).unwrap();
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 128).unwrap();
     assert!(!writer.accepts());
     writer.send(b"discarded".to_vec()).unwrap();
     writer.finish();
@@ -6051,7 +6240,7 @@ fn transcript_writer_keeps_a_fallback_cap_after_a_literal_marker() {
     let terminal = TerminalId::new();
     let (saving, cap_save_started) = crossbeam_channel::bounded(1);
     let (release, resume_save) = crossbeam_channel::bounded(1);
-    let writer = TranscriptWriter::start_with_cap_save(path.clone(), terminal, 8, 256, move |_| {
+    let writer = TranscriptWriter::start_with_cap_save(path.clone(), terminal, 256, move |_| {
         saving.send(()).unwrap();
         resume_save.recv_timeout(Duration::from_secs(5)).unwrap();
         Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
@@ -6065,7 +6254,7 @@ fn transcript_writer_keeps_a_fallback_cap_after_a_literal_marker() {
 
     // A different terminal ID cannot take over the inode while the cap
     // is being persisted and the log still ends in the literal marker.
-    assert!(TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 256).is_err());
+    assert!(TranscriptWriter::start(path.clone(), TerminalId::new(), 256).is_err());
     release.send(()).unwrap();
     writer.finish();
 
@@ -6081,7 +6270,7 @@ fn transcript_writer_keeps_a_fallback_cap_after_a_literal_marker() {
         .as_deref(),
         Some((TRANSCRIPT_MARKER_LEN as u64).to_le_bytes().as_slice())
     );
-    let reopened = TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 256).unwrap();
+    let reopened = TranscriptWriter::start(path.clone(), TerminalId::new(), 256).unwrap();
     assert!(!reopened.accepts());
     reopened.send(b"discarded".to_vec()).unwrap();
     reopened.finish();
@@ -6102,7 +6291,7 @@ fn transcript_writer_uses_the_marker_when_attributes_are_unsupported() {
     let root = tempdir().unwrap();
     let path = root.path().join("terminal.log");
     let terminal = TerminalId::new();
-    let writer = TranscriptWriter::start_with_cap_save(path.clone(), terminal, 8, 128, |_| {
+    let writer = TranscriptWriter::start_with_cap_save(path.clone(), terminal, 128, |_| {
         Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
     })
     .unwrap();
@@ -6110,7 +6299,7 @@ fn transcript_writer_uses_the_marker_when_attributes_are_unsupported() {
     writer.send(vec![b'x'; 128]).unwrap();
     writer.finish();
 
-    let reopened = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
+    let reopened = TranscriptWriter::start(path.clone(), terminal, 128).unwrap();
     assert!(!reopened.accepts());
     reopened.finish();
     assert_eq!(
@@ -6129,7 +6318,7 @@ fn transcript_writer_keeps_a_persisted_cap_without_a_marker() {
     save_transcript_cap_attribute(&file, TRANSCRIPT_CAPPED).unwrap();
     drop(file);
 
-    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 128).unwrap();
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 128).unwrap();
     assert!(!writer.accepts());
     writer.send(b"discarded".to_vec()).unwrap();
     writer.finish();
@@ -6142,13 +6331,13 @@ fn transcript_writer_cap_follows_the_inherited_file_across_terminal_owners() {
     let original = TerminalId::new();
     let resumed = TerminalId::new();
     let path = root.path().join(format!("{original}.log"));
-    let writer = TranscriptWriter::start(path.clone(), original, 8, 128).unwrap();
+    let writer = TranscriptWriter::start(path.clone(), original, 128).unwrap();
     writer.send(b"before\n".to_vec()).unwrap();
     writer.send(vec![b'x'; 128]).unwrap();
     writer.finish();
 
     let saved = [b"before\n", TRANSCRIPT_TRUNCATED_MARKER].concat();
-    let inherited = TranscriptWriter::start(path.clone(), resumed, 8, 128).unwrap();
+    let inherited = TranscriptWriter::start(path.clone(), resumed, 128).unwrap();
     assert!(!inherited.accepts());
     inherited.send(b"discarded".to_vec()).unwrap();
     inherited.finish();
@@ -6158,7 +6347,7 @@ fn transcript_writer_cap_follows_the_inherited_file_across_terminal_owners() {
     // the same path is writable even when the resumed terminal ID is reused.
     let old = root.path().join("old.log");
     fs::rename(&path, &old).unwrap();
-    let fresh = TranscriptWriter::start(path.clone(), resumed, 8, 128).unwrap();
+    let fresh = TranscriptWriter::start(path.clone(), resumed, 128).unwrap();
     assert!(fresh.accepts());
     fresh.send(b"new file\n".to_vec()).unwrap();
     fresh.finish();
@@ -6172,7 +6361,7 @@ fn transcript_writer_leaves_preexisting_oversized_files_untouched() {
     let path = root.path().join("terminal.log");
     fs::write(&path, vec![b'y'; 32]).unwrap();
 
-    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 16).unwrap();
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 16).unwrap();
     assert!(!writer.accepts());
     writer.send(b"new output\n".to_vec()).unwrap();
     writer.finish();
@@ -6190,7 +6379,7 @@ fn transcript_writer_rejects_file_and_directory_symlinks() {
     let linked_file = directory.join("linked.log");
     symlink(&victim, &linked_file).unwrap();
 
-    assert!(TranscriptWriter::start(linked_file, TerminalId::new(), 1, 1 << 20).is_err());
+    assert!(TranscriptWriter::start(linked_file, TerminalId::new(), 1 << 20).is_err());
     assert_eq!(fs::read(&victim).unwrap(), b"unchanged");
 
     let real_directory = root.path().join("real");
@@ -6201,7 +6390,6 @@ fn transcript_writer_rejects_file_and_directory_symlinks() {
         TranscriptWriter::start(
             linked_directory.join("terminal.log"),
             TerminalId::new(),
-            1,
             1 << 20
         )
         .is_err()

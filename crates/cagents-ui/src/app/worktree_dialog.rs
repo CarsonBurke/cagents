@@ -10,7 +10,10 @@
 use super::*;
 use crate::{
     model::OperationId,
-    repository::{RepositoryError, ValidationError, WorktreeInput},
+    repository::{
+        LocalCopy, RepositoryError, ValidationError, WorktreeInput, WorktreeOutcome, WorktreeRefs,
+        WorktreeStart,
+    },
 };
 
 /// What the user typed, kept verbatim so a failed attempt never has to be
@@ -221,6 +224,13 @@ pub struct WorktreeDialog {
     resolving: Option<Resolution>,
     setup_probe: Option<CancellationToken>,
     setup: WorktreeSetupView,
+    /// Stops reading the branches and comparing them.
+    refs_probe: CancellationToken,
+    /// The branches there were when the dialog opened, once they are read.
+    refs: Option<Box<WorktreeRefs>>,
+    /// How far local branches are ahead of and behind their remote copies,
+    /// as each was asked about, `None` until or unless Git says.
+    pub(super) compared: HashMap<LocalCopy, Option<(u64, u64)>>,
     error: Option<WorktreeInputError>,
     /// The failed creation this dialog reopened. Its row stays until this
     /// input resolves, so cancelling the dialog loses nothing.
@@ -247,6 +257,9 @@ impl WorktreeDialog {
             resolving: None,
             setup_probe: None,
             setup: WorktreeSetupView::Absent,
+            refs_probe: CancellationToken::new(),
+            refs: None,
+            compared: HashMap::new(),
             error: None,
             replaces: None,
         }
@@ -282,6 +295,12 @@ impl WorktreeDialog {
         {
             self.error = None;
         }
+    }
+
+    /// Starts from `base`, and shows the options that say so.
+    pub fn use_base(&mut self, base: String) {
+        self.edit(WorktreeField::Base, base);
+        self.advanced |= self.draft.uses_options();
     }
 
     pub fn toggle_options(&mut self) {
@@ -344,6 +363,18 @@ impl WorktreeDialog {
         crate::repository::worktree_branch_input(branch).ok()
     }
 
+    /// What the request would create, where the branches here say. A pull
+    /// request's checkout says so itself, and a recreated worktree's title
+    /// does.
+    fn outcome(&self) -> Option<WorktreeOutcome> {
+        if self.checkout_notice.is_some() || self.draft.recreates.is_some() {
+            return None;
+        }
+        self.refs
+            .as_ref()?
+            .outcome(&self.draft.branch, &self.draft.base)
+    }
+
     fn can_submit(&self) -> bool {
         self.resolving.is_none() && !self.draft.branch.trim().is_empty()
     }
@@ -356,6 +387,7 @@ impl WorktreeDialog {
         if let Some(probe) = &self.setup_probe {
             probe.cancel();
         }
+        self.refs_probe.cancel();
     }
 }
 
@@ -387,8 +419,67 @@ impl Cagents {
             Some(error) => dialog.show_error(error),
             None => WorktreeField::Branch.focus(),
         };
+        let refs =
+            load_worktree_refs_task(project_id, probe_repo.clone(), dialog.refs_probe.clone());
         let probe = load_worktree_setup_task(project_id, probe_repo, probe_token);
-        Task::batch([focus, probe])
+        Task::batch([focus, probe, refs])
+    }
+
+    pub(super) fn finish_worktree_refs_load(
+        &mut self,
+        project_id: ProjectId,
+        repository: &Path,
+        result: Result<Box<WorktreeRefs>, String>,
+    ) -> Task<Message> {
+        let Some(dialog) =
+            self.dialogs.worktree.as_mut().filter(|dialog| {
+                dialog.project_id == project_id && dialog.repository == repository
+            })
+        else {
+            return Task::none();
+        };
+        match result {
+            Ok(refs) => dialog.refs = Some(refs),
+            // The request itself reads them again and reports what is wrong.
+            Err(error) => {
+                tracing::debug!(%error, "the branches for a new worktree could not be read");
+            }
+        }
+        self.compare_worktree_base()
+    }
+
+    /// Asks Git how far the local branch the request starts at is from its
+    /// remote copy, unless it was asked before.
+    pub(super) fn compare_worktree_base(&mut self) -> Task<Message> {
+        let Some(dialog) = &mut self.dialogs.worktree else {
+            return Task::none();
+        };
+        let Some(copy) = dialog.outcome().and_then(|outcome| outcome.local_copy) else {
+            return Task::none();
+        };
+        let Some(directory) = dialog.refs.as_ref().map(|refs| refs.directory.clone()) else {
+            return Task::none();
+        };
+        if dialog.compared.contains_key(&copy) {
+            return Task::none();
+        }
+        dialog.compared.insert(copy.clone(), None);
+        let token = dialog.refs_probe.clone();
+        cosmic::task::future(async move {
+            let asked = copy.clone();
+            let counts = tokio::task::spawn_blocking(move || {
+                RepositoryService::system("git")
+                    .ahead_behind(&directory, &asked.oid, &asked.remote_oid, &token)
+                    .ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            Message::WorktreeBaseCompared {
+                copy: Box::new(copy),
+                counts,
+            }
+        })
     }
 
     pub(super) fn finish_worktree_setup_load(
@@ -541,21 +632,8 @@ impl Cagents {
                 if prepared.skipped {
                     return Task::none();
                 }
-                if !prepared.copied.is_empty() || !prepared.skipped_paths.is_empty() {
-                    let copied = prepared.copied.len();
-                    let skipped = prepared.skipped_paths.len();
-                    let summary = if skipped > 0 {
-                        format!(
-                            "Worktree setup copied {copied} file(s) and skipped {skipped} existing or excluded path(s)."
-                        )
-                    } else {
-                        format!("Worktree setup copied {copied} file(s).")
-                    };
-                    self.status = Some(if skipped > 0 {
-                        TransientNotice::warning(Raised::Asked, summary)
-                    } else {
-                        TransientNotice::success(Raised::Asked, summary)
-                    });
+                if let Some(notice) = worktree_setup_notice(&prepared) {
+                    self.status = Some(notice);
                 }
                 if let Some(command) = prepared.command {
                     return self
@@ -897,6 +975,9 @@ impl Cagents {
                 )),
             ));
         }
+        if let Some(outcome) = dialog.outcome() {
+            rows.push(outcome_row(&outcome, &dialog.compared, editable));
+        }
         if let Some(setup_section) = worktree_setup_section(&dialog.setup, editable) {
             rows.push(setup_section);
         }
@@ -961,6 +1042,65 @@ impl Cagents {
     }
 }
 
+/// What `outcome` creates, and whether it starts from commits its remote
+/// copy has moved past.
+fn outcome_text(
+    outcome: &WorktreeOutcome,
+    compared: &HashMap<LocalCopy, Option<(u64, u64)>>,
+) -> (String, Option<LocalCopy>) {
+    let mut text = match &outcome.start {
+        WorktreeStart::NewBranch { base } if outcome.local_copy.is_some() => {
+            format!("Creates a new branch from your local {base}")
+        }
+        WorktreeStart::NewBranch { base } => format!("Creates a new branch from {base}"),
+        WorktreeStart::Existing { branch } => format!("Checks out the existing branch {branch}"),
+        WorktreeStart::Remote { remote, branch } => format!("Checks out {branch} from {remote}"),
+    };
+    let behind = outcome.local_copy.as_ref().and_then(|copy| {
+        let (_, behind) = (*compared.get(copy)?)?;
+        (behind > 0).then_some((copy, behind))
+    });
+    if let Some((copy, behind)) = behind {
+        text.push_str(&format!(
+            ", which is {behind} {} behind {}",
+            if behind == 1 { "commit" } else { "commits" },
+            copy.remote
+        ));
+    }
+    text.push('.');
+    (text, behind.map(|(copy, _)| copy.clone()))
+}
+
+/// The line that says what will be created. A new branch from a stale local
+/// one warns, and offers the remote copy as its base instead.
+fn outcome_row<'a>(
+    outcome: &WorktreeOutcome,
+    compared: &HashMap<LocalCopy, Option<(u64, u64)>>,
+    editable: bool,
+) -> Element<'a, Message> {
+    let (text, stale) = outcome_text(outcome, compared);
+    let stale = stale.filter(|_| matches!(outcome.start, WorktreeStart::NewBranch { .. }));
+    let text = widget::text::caption(text)
+        .size(design::TEXT_CAPTION)
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .class(cosmic::theme::Text::Custom(if stale.is_some() {
+            design::warning_text
+        } else {
+            design::muted_text
+        }));
+    widget::row::with_capacity(2)
+        .push(text)
+        .push_maybe(stale.map(|copy| {
+            crate::ui_controls::button::secondary(format!("Use {}", copy.remote))
+                .id(widget::Id::new("dialog.worktree.use-remote-base"))
+                .on_press_maybe(editable.then_some(Message::UseWorktreeBase(copy.remote)))
+        }))
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 /// A labelled input with the one line under it that is about it, shown
 /// together when the keyboard focuses the input.
 pub(super) fn field<'a>(
@@ -988,6 +1128,33 @@ pub(super) fn error_note(message: &str) -> Element<'_, Message> {
 /// The worktree dialog's first field, focused when it opens.
 pub(super) fn worktree_dialog_focus_id() -> widget::Id {
     widget::Id::new("dialog.worktree.branch")
+}
+
+fn load_worktree_refs_task(
+    project_id: ProjectId,
+    repository: PathBuf,
+    token: CancellationToken,
+) -> Task<Message> {
+    if crate::device::is_remote() || !repository.exists() {
+        return Task::none();
+    }
+    cosmic::task::future(async move {
+        let asked = repository.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            RepositoryService::system("git")
+                .worktree_refs(&asked, &token)
+                .map(Box::new)
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|result| result);
+        Message::WorktreeRefsLoaded {
+            project_id,
+            repository,
+            result,
+        }
+    })
 }
 
 fn load_worktree_setup_task(
@@ -1060,6 +1227,39 @@ pub(super) fn worktree_setup_launch_recipe(
         environment,
         unset_environment,
     }
+}
+
+/// What setup did besides starting its terminal, when it did anything or
+/// held its commands back.
+fn worktree_setup_notice(
+    prepared: &crate::worktree_setup::SetupPreparation,
+) -> Option<TransientNotice> {
+    let copied = prepared.copied.len();
+    let skipped = prepared.skipped_paths.len();
+    let mut message = Vec::new();
+    if copied > 0 || skipped > 0 {
+        let mut summary = format!(
+            "Worktree setup copied {copied} {}",
+            if copied == 1 { "file" } else { "files" }
+        );
+        if skipped > 0 {
+            summary.push_str(&format!(" and left out {skipped}"));
+        }
+        summary.push('.');
+        message.push(summary);
+    }
+    if prepared.trust_required {
+        message.push("Its setup commands didn't run because you haven't trusted them.".to_owned());
+    }
+    if message.is_empty() {
+        return None;
+    }
+    let message = message.join(" ");
+    Some(if skipped > 0 || prepared.trust_required {
+        TransientNotice::warning(Raised::Asked, message)
+    } else {
+        TransientNotice::success(Raised::Asked, message)
+    })
 }
 
 fn worktree_setup_summary(plan: &crate::worktree_setup::SetupPlan) -> String {
@@ -1167,11 +1367,15 @@ fn worktree_setup_section<'a>(
             let status_note: Element<'a, Message> = if *skip {
                 design::caption("Skipped for this worktree.").into()
             } else if plan.requires_trust() && !trusted {
-                widget::text::caption("Commands are not trusted yet.")
-                    .size(design::TEXT_CAPTION)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into()
+                widget::text::caption(if plan.copy.is_empty() {
+                    "Commands don't run until you trust them."
+                } else {
+                    "Commands don't run until you trust them. Files are copied either way."
+                })
+                .size(design::TEXT_CAPTION)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .into()
             } else if plan.requires_trust() {
                 widget::text::caption("Trusted — runs in a setup terminal after creation.")
                     .size(design::TEXT_CAPTION)
@@ -1181,10 +1385,8 @@ fn worktree_setup_section<'a>(
             } else {
                 design::caption("Copies files automatically after creation.").into()
             };
-            let mut action_row: Vec<Element<'a, Message>> = vec![
-                status_note,
-                iced::widget::Space::new().width(Length::Fill).into(),
-            ];
+            let mut action_row: Vec<Element<'a, Message>> =
+                vec![widget::container(status_note).width(Length::Fill).into()];
             if !skip && plan.requires_trust() && !trusted {
                 action_row.push(
                     crate::ui_controls::button::secondary("Trust commands")
@@ -1911,6 +2113,80 @@ mod tests {
         dialog.edit(WorktreeField::Branch, "feature/one".into());
         assert_eq!(dialog.branch_preview(), None);
     }
+
+    /// A local `main` two commits behind `origin/main` says so as the base
+    /// of a new branch, and the remote one is a press away.
+    #[test]
+    fn a_stale_local_base_is_named_and_can_be_swapped_for_the_remote_one() {
+        use crate::repository::test_fixture::git::git;
+        let directory = tempfile::tempdir().unwrap();
+        let origin = directory.path().join("origin");
+        let clone = directory.path().join("clone");
+        std::fs::create_dir(&origin).unwrap();
+        let commit = |message| git(&origin, &["commit", "-q", "--allow-empty", "-m", message]);
+        git(&origin, &["init", "-q", "-b", "main"]);
+        commit("Start");
+        git(
+            directory.path(),
+            &["clone", "-q", "origin", clone.to_str().unwrap()],
+        );
+        commit("One");
+        commit("Two");
+        git(&clone, &["fetch", "-q"]);
+
+        let mut fixture = fixture();
+        let app = &mut fixture.app;
+        drop(app.open_worktree_dialog(
+            fixture.project,
+            clone.clone(),
+            WorktreeDraft {
+                base: "main".into(),
+                ..WorktreeDraft::branch("feature/one")
+            },
+            None,
+        ));
+        let git = RepositoryService::system("git");
+        let token = CancellationToken::new();
+        let refs = git.worktree_refs(&clone, &token).unwrap();
+        drop(app.update(Message::WorktreeRefsLoaded {
+            project_id: fixture.project,
+            repository: clone,
+            result: Ok(Box::new(refs.clone())),
+        }));
+        let said = |app: &Cagents| {
+            let dialog = dialog(app);
+            let (text, stale) = outcome_text(&dialog.outcome().unwrap(), &dialog.compared);
+            (text, stale.map(|copy| copy.remote))
+        };
+        // Nothing is claimed before Git has counted.
+        assert_eq!(
+            said(app),
+            ("Creates a new branch from your local main.".into(), None)
+        );
+        let copy = dialog(app).outcome().unwrap().local_copy.unwrap();
+        let counts = git
+            .ahead_behind(&refs.directory, &copy.oid, &copy.remote_oid, &token)
+            .unwrap();
+        drop(app.update(Message::WorktreeBaseCompared {
+            copy: Box::new(copy),
+            counts: Some(counts),
+        }));
+        assert_eq!(
+            said(app),
+            (
+                "Creates a new branch from your local main, which is 2 commits behind origin/main."
+                    .into(),
+                Some("origin/main".into())
+            )
+        );
+        drop(app.update(Message::UseWorktreeBase("origin/main".into())));
+        assert_eq!(dialog(app).draft.base, "origin/main");
+        assert_eq!(
+            said(app),
+            ("Creates a new branch from origin/main.".into(), None)
+        );
+    }
+
     #[test]
     fn prepared_pr_checkout_keeps_its_head_branch_and_base_while_destination_is_editable() {
         let mut dialog = WorktreeDialog::new(
@@ -2516,6 +2792,30 @@ mod tests {
             }
         ));
         assert!(fixture.app.worktree_dialog_view().is_some());
+    }
+
+    /// Untrusted commands start no terminal, and the notice says they were
+    /// held back beside what was copied.
+    #[test]
+    fn untrusted_setup_reports_its_copies_and_the_commands_it_held_back() {
+        let mut app = fixture().app;
+        let prepared = crate::worktree_setup::SetupPreparation {
+            copied: vec![".env".into()],
+            trust_required: true,
+            ..Default::default()
+        };
+        let terminals = app.cards.len();
+        drop(app.update(Message::WorktreeSetupPrepared {
+            worktree: "/tmp/worktree".into(),
+            result: Ok(Box::new(prepared)),
+        }));
+        assert_eq!(app.cards.len(), terminals);
+        let notice = &app.notices.entries.back().expect("a notice").notice;
+        assert_eq!(
+            notice.message,
+            "Worktree setup copied 1 file. Its setup commands didn't run because you haven't trusted them."
+        );
+        assert_eq!(notice.severity, NoticeSeverity::Warning);
     }
 
     #[test]

@@ -151,7 +151,9 @@ pub(super) fn move_pane(
                 // A session no saved pane shows, or one named by the prefix
                 // `sessions` prints: the daemon moves its pane or gives it one.
                 Err(error) if error.kind == "not_found" && !target.trim().is_empty() => {
-                    let session = live_chat(client, target)?.ok_or(error)?;
+                    let Some(session) = live_chat(client, target)? else {
+                        return Err(paneless_terminal(client, target).unwrap_or(error));
+                    };
                     Some(CardId::from_uuid(session.as_uuid()))
                 }
                 Err(error) => return Err(error),
@@ -623,10 +625,34 @@ fn live_chat(client: &mut ControlClient, target: &str) -> Result<Option<Terminal
     if found.next().is_some() {
         return Err(AppError::new(
             "ambiguous",
-            "More than one session starts with that; use more of its ID",
+            "More than one chat starts with that; use more of its ID",
         ));
     }
     Ok(session)
+}
+
+/// Why `target` can't be moved, when it names a running terminal: each window
+/// shows one started from the command line in a pane of its own, so there is
+/// no shared pane to move (#5705).
+fn paneless_terminal(client: &mut ControlClient, target: &str) -> Option<AppError> {
+    let target = target.trim().to_ascii_lowercase();
+    // Only what can start an ID, and no shorter than a listing's handles, so
+    // a name or a stray letter finds nothing.
+    if target.len() < 4 || !target.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return None;
+    }
+    let id = client
+        .list()
+        .ok()?
+        .into_iter()
+        .map(|terminal| terminal.session.id)
+        .find(|id| id.to_string().starts_with(&target))?;
+    Some(AppError::new(
+        "unsupported",
+        format!(
+            "Terminal {id} has no pane that windows share, so it can't be moved into a channel yet. To start an agent in a channel, use `cagents agent spawn --channel CHANNEL 'PROMPT'`"
+        ),
+    ))
 }
 
 /// One line saying where a conversation that had no pane now shows.
@@ -713,8 +739,9 @@ mod tests {
         agent::Provider,
         agent_execution::{Agent, HostedSession, Origin, Spec, Surface, Target},
         control::grammar::FileTarget,
-        model::{AgentId, BootId, HostIncarnation, HostSessionId},
+        model::{AgentId, BootId, HostIncarnation, HostSessionId, LaunchRecipe},
         terminal::ipc::ProtocolError,
+        terminal_ipc::TerminalDescriptor,
     };
 
     fn fixture() -> (WorkspaceModel, Pane, ChannelId) {
@@ -1515,6 +1542,44 @@ mod tests {
         drop(client);
         server.join().unwrap();
         assert_eq!(error.kind, "not_found");
+
+        // A terminal started from the command line has no shared pane.
+        let (model, _, to) = fixture();
+        let terminal = TerminalDescriptor::relaunchable(
+            TerminalId::new(),
+            LaunchRecipe {
+                program: "/bin/sh".into(),
+                arguments: Vec::new(),
+                working_directory: "/fixture".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            None,
+        );
+        let id = terminal.session.id.to_string();
+        let (mut client, server) = serve(
+            move |request| ServerMessage::Response {
+                response: match request {
+                    ClientRequest::ReadWorkspaceModel => ServerResponse::WorkspaceModel {
+                        model: model.clone(),
+                    },
+                    ClientRequest::Agent { .. } => return sessions_reply(vec![]),
+                    ClientRequest::ListPage { after: None } => ServerResponse::ListedPage {
+                        terminals: vec![terminal.clone()],
+                        complete: true,
+                    },
+                    other => panic!("a terminal without a pane sends no move: {other:?}"),
+                },
+            },
+            3,
+        );
+        let error = move_pane(&mut client, Some(&id[..8]), PaneDestination::Channel(to))
+            .err()
+            .unwrap();
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(error.kind, "unsupported");
+        assert!(error.message.contains(&id), "{}", error.message);
     }
 
     fn sessions_reply(sessions: Vec<cagents::agent_execution::directory::Member>) -> ServerMessage {

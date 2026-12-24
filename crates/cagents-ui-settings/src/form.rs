@@ -96,11 +96,11 @@ pub enum SettingsField {
     TerminalPadding,
     TerminalScrollSize,
     TerminalScrollSpeed,
+    TerminalScrollOnInput,
+    TerminalClipboardWrite,
     TerminalCursorStyle,
     TerminalTheme,
     TerminalMinimumContrast,
-    MaxHotCards,
-    HibernationDelayMs,
     WorkStaleAfterDays,
     /// Whether the window offers candidates, as
     /// `AppSettings::candidates_enabled` reads it.
@@ -136,6 +136,7 @@ pub enum SettingsField {
     AccountUsageDisplay,
     ContextUsageDisplay,
     ShowWorktreeChangesIcons,
+    SidebarTitles,
     ShowMentionedPullRequests,
     PullRequestCopyFormat,
     InspectorOpenByDefault,
@@ -217,11 +218,12 @@ pub enum SettingsField {
     ShortcutNextDecision,
     ShortcutEndChat,
     ShortcutPreviousDecision,
+    ShortcutQuickChat,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 62] = [
+    pub const SHORTCUTS: [Self; 63] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -284,6 +286,7 @@ impl SettingsField {
         Self::ShortcutNextDecision,
         Self::ShortcutEndChat,
         Self::ShortcutPreviousDecision,
+        Self::ShortcutQuickChat,
     ];
 
     /// The shortcut table in the order the settings pane lists it: as
@@ -309,13 +312,14 @@ impl SettingsField {
 
     /// Newer actions listed right after an older one they belong with,
     /// rather than at the end of the table.
-    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 7] = [
+    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 8] = [
         (Self::ShortcutCloseFocusedColumn, Self::ShortcutEndChat),
         (Self::ShortcutFilterAttention, Self::ShortcutNextDecision),
         (
             Self::ShortcutFilterAttention,
             Self::ShortcutPreviousDecision,
         ),
+        (Self::ShortcutNewThread, Self::ShortcutQuickChat),
         (Self::ShortcutCyclePaneWidth, Self::ShortcutFitPanes),
         (Self::ShortcutOpenWorktrees, Self::ShortcutOpenCandidates),
         (Self::ShortcutNewTerminal, Self::ShortcutNewEditor),
@@ -346,8 +350,6 @@ impl SettingsField {
             Self::TerminalCursorStyle => "Cursor shape",
             Self::TerminalTheme => "Color theme",
             Self::TerminalMinimumContrast => "Make faint text readable",
-            Self::MaxHotCards => "Panes kept ready",
-            Self::HibernationDelayMs => "Free a hidden pane’s memory after",
             Self::WorkStaleAfterDays => "Call work stale after",
             Self::CandidatesEnabled => "Candidates",
             Self::TerminalFontSize => "Font size",
@@ -368,6 +370,8 @@ impl SettingsField {
             Self::EditorFontSize => "Font size",
             Self::BrowserSearchUrl => "Search with",
             Self::ConfirmMultilinePaste => "Ask before pasting several lines",
+            Self::TerminalScrollOnInput => "Return to the prompt when you type",
+            Self::TerminalClipboardWrite => "Let programs copy to the clipboard",
             Self::ShortcutToggleProjects => "Toggle Projects sidebar",
             Self::ShortcutRenamePane => "Rename focused pane",
             Self::ShortcutCommandPalette => "Command palette",
@@ -398,6 +402,7 @@ impl SettingsField {
             Self::ShortcutEndChat => "End chat",
             Self::ShortcutNextDecision => "Next agent to look at",
             Self::ShortcutPreviousDecision => "Previous agent to look at",
+            Self::ShortcutQuickChat => "Quick chat",
             Self::ShortcutNewEditor => "New editor",
             Self::ShortcutToggleTabFocus => "Toggle Tab moves focus",
             Self::ShortcutMovePaneLeft => "Move pane left",
@@ -424,6 +429,7 @@ impl SettingsField {
             Self::AccountUsageDisplay => "Usage limits show",
             Self::ContextUsageDisplay => "The context meter shows",
             Self::ShowWorktreeChangesIcons => "Mark worktrees with uncommitted changes",
+            Self::SidebarTitles => "Long titles in the sidebar",
             Self::ShowMentionedPullRequests => "Mentioned pull requests",
             Self::PullRequestCopyFormat => "Copy pull requests as",
             Self::InspectorOpenByDefault => "Show it with each pane",
@@ -482,15 +488,16 @@ impl SettingsField {
             | Self::UiScale
             | Self::ShowStatusBar
             | Self::ShowWorktreeChangesIcons
+            | Self::SidebarTitles
             | Self::DefaultColumnFraction
             | Self::PanesSideBySide
-            | Self::FocusFollowsMouse
-            | Self::MaxHotCards
-            | Self::HibernationDelayMs => SettingsCategory::Appearance,
+            | Self::FocusFollowsMouse => SettingsCategory::Appearance,
             Self::TerminalLineHeight
             | Self::TerminalPadding
             | Self::TerminalScrollSize
             | Self::TerminalScrollSpeed
+            | Self::TerminalScrollOnInput
+            | Self::TerminalClipboardWrite
             | Self::TerminalCursorStyle
             | Self::TerminalTheme
             | Self::TerminalMinimumContrast
@@ -565,6 +572,7 @@ impl SettingsField {
             | Self::ShortcutNextDecision
             | Self::ShortcutEndChat
             | Self::ShortcutPreviousDecision
+            | Self::ShortcutQuickChat
             | Self::ShortcutNewEditor
             | Self::ShortcutToggleTabFocus
             | Self::ShortcutMovePaneLeft
@@ -647,6 +655,7 @@ pub(crate) struct ShortcutDraft {
     next_decision: String,
     end_chat: String,
     previous_decision: String,
+    quick_chat: String,
     new_editor: String,
     toggle_tab_focus: String,
     move_pane_left: String,
@@ -714,6 +723,7 @@ impl ShortcutDraft {
             next_decision: settings::format_chords(&shortcuts.next_decision),
             end_chat: settings::format_chords(&shortcuts.end_chat),
             previous_decision: settings::format_chords(&shortcuts.previous_decision),
+            quick_chat: settings::format_chords(&shortcuts.quick_chat),
             new_editor: settings::format_chords(&shortcuts.new_editor),
             toggle_tab_focus: settings::format_chords(&shortcuts.toggle_tab_focus),
             move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
@@ -759,12 +769,12 @@ pub struct SettingsDraft {
     pub(crate) terminal_padding: String,
     pub(crate) terminal_scroll_size: String,
     pub(crate) terminal_scroll_speed: String,
+    pub(crate) terminal_scroll_on_input: bool,
+    pub(crate) terminal_clipboard_write: bool,
     pub(crate) terminal_cursor_style: String,
     pub(crate) terminal_theme: String,
     pub(crate) terminal_minimum_contrast: String,
     pub(crate) has_custom_terminal_theme: bool,
-    pub(crate) max_hot_cards: String,
-    pub(crate) hibernation_delay_ms: String,
     pub(crate) work_stale_after_days: String,
     pub(crate) terminal_font_size: String,
     pub(crate) terminal_font_family: String,
@@ -802,6 +812,7 @@ pub struct SettingsDraft {
     pub(crate) account_usage_display: settings::AccountUsageDisplay,
     pub(crate) context_usage_display: settings::AccountUsageDisplay,
     pub(crate) show_worktree_changes_icons: bool,
+    pub(crate) sidebar_titles: settings::SidebarTitles,
     pub(crate) show_mentioned_pull_requests: bool,
     pub(crate) pull_request_copy_format: settings::PullRequestCopyFormat,
     pub(crate) inspector_open_by_default: bool,
@@ -898,6 +909,8 @@ impl SettingsDraft {
             terminal_padding: settings.terminal_padding.to_string(),
             terminal_scroll_size: settings.terminal_scroll_size.to_string(),
             terminal_scroll_speed: settings.terminal_scroll_speed.to_string(),
+            terminal_scroll_on_input: settings.terminal_scroll_on_input,
+            terminal_clipboard_write: settings.terminal_clipboard_write,
             terminal_cursor_style: match settings.terminal_cursor_style {
                 TerminalCursorStyle::Application => "application",
                 TerminalCursorStyle::Block => "block",
@@ -908,8 +921,6 @@ impl SettingsDraft {
             terminal_theme: settings.terminal_theme.id().into(),
             terminal_minimum_contrast: settings.terminal_minimum_contrast.key().into(),
             has_custom_terminal_theme: settings.custom_terminal_theme.is_some(),
-            max_hot_cards: settings.max_hot_cards.to_string(),
-            hibernation_delay_ms: settings.hibernation_delay_ms.to_string(),
             work_stale_after_days: settings.work_stale_after_days.to_string(),
             terminal_font_size: settings.terminal_font_size.to_string(),
             terminal_font_family: settings.terminal_font_family.clone(),
@@ -957,6 +968,7 @@ impl SettingsDraft {
             account_usage_display: settings.account_usage_display,
             context_usage_display: settings.context_usage_display,
             show_worktree_changes_icons: settings.show_worktree_changes_icons,
+            sidebar_titles: settings.sidebar_titles,
             show_mentioned_pull_requests: settings.show_mentioned_pull_requests,
             pull_request_copy_format: settings.pull_request_copy_format,
             inspector_open_by_default: settings.inspector_open_by_default,
@@ -986,11 +998,15 @@ impl SettingsDraft {
             SettingsField::TerminalPadding => self.terminal_padding = value,
             SettingsField::TerminalScrollSize => self.terminal_scroll_size = value,
             SettingsField::TerminalScrollSpeed => self.terminal_scroll_speed = value,
+            SettingsField::TerminalScrollOnInput => {
+                self.terminal_scroll_on_input = value == "true";
+            }
+            SettingsField::TerminalClipboardWrite => {
+                self.terminal_clipboard_write = value == "true";
+            }
             SettingsField::TerminalTheme => self.terminal_theme = value,
             SettingsField::TerminalMinimumContrast => self.terminal_minimum_contrast = value,
             SettingsField::TerminalCursorStyle => self.terminal_cursor_style = value,
-            SettingsField::MaxHotCards => self.max_hot_cards = value,
-            SettingsField::HibernationDelayMs => self.hibernation_delay_ms = value,
             SettingsField::WorkStaleAfterDays => self.work_stale_after_days = value,
             SettingsField::TerminalFontSize => self.terminal_font_size = value,
             SettingsField::TerminalFontFamily => self.terminal_font_family = value,
@@ -1056,6 +1072,11 @@ impl SettingsDraft {
             }
             SettingsField::ShowWorktreeChangesIcons => {
                 self.show_worktree_changes_icons = value == "true"
+            }
+            SettingsField::SidebarTitles => {
+                if let Some(titles) = settings::SidebarTitles::from_key(&value) {
+                    self.sidebar_titles = titles;
+                }
             }
             SettingsField::ShowMentionedPullRequests => {
                 self.show_mentioned_pull_requests = value == "true"
@@ -1154,6 +1175,7 @@ impl SettingsDraft {
             SettingsField::ShortcutPreviousDecision => {
                 self.keyboard_shortcuts.previous_decision = value
             }
+            SettingsField::ShortcutQuickChat => self.keyboard_shortcuts.quick_chat = value,
             SettingsField::ShortcutNewEditor => self.keyboard_shortcuts.new_editor = value,
             SettingsField::ShortcutToggleTabFocus => {
                 self.keyboard_shortcuts.toggle_tab_focus = value;
@@ -1368,6 +1390,10 @@ pub fn settings_update(
             next.keyboard_shortcuts.previous_decision = settings::parse_chords(value);
             Ok(())
         }
+        SettingsField::ShortcutQuickChat => {
+            next.keyboard_shortcuts.quick_chat = settings::parse_chords(value);
+            Ok(())
+        }
         SettingsField::ShortcutNewEditor => {
             next.keyboard_shortcuts.new_editor = settings::parse_chords(value);
             Ok(())
@@ -1444,6 +1470,14 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.set_experiment(experiment, enabled))
             .map_err(|_| "Choose whether this experiment is on.".to_owned()),
+        SettingsField::TerminalScrollOnInput => value
+            .parse::<bool>()
+            .map(|value| next.terminal_scroll_on_input = value)
+            .map_err(|_| "Choose whether typing returns to the prompt.".to_owned()),
+        SettingsField::TerminalClipboardWrite => value
+            .parse::<bool>()
+            .map(|value| next.terminal_clipboard_write = value)
+            .map_err(|_| "Choose whether programs may copy to the clipboard.".to_owned()),
         SettingsField::ConfirmMultilinePaste => value
             .parse::<bool>()
             .map(|value| next.confirm_multiline_paste = value)
@@ -1503,6 +1537,9 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.show_worktree_changes_icons = enabled)
             .map_err(|_| "Choose whether worktree changes icons are shown.".to_owned()),
+        SettingsField::SidebarTitles => settings::SidebarTitles::from_key(value)
+            .map(|titles| next.sidebar_titles = titles)
+            .ok_or_else(|| "Choose two lines or one line.".to_owned()),
         SettingsField::ShowMentionedPullRequests => value
             .parse::<bool>()
             .map(|enabled| next.show_mentioned_pull_requests = enabled)
@@ -1685,14 +1722,6 @@ pub fn settings_update(
             .parse::<f32>()
             .map(|value| next.terminal_scroll_speed = value)
             .map_err(|_| format!("{} must be a number.", field.label())),
-        SettingsField::MaxHotCards => value
-            .parse::<usize>()
-            .map(|value| next.max_hot_cards = value)
-            .map_err(|_| format!("{} must be a whole number.", field.label())),
-        SettingsField::HibernationDelayMs => value
-            .parse::<u64>()
-            .map(|value| next.hibernation_delay_ms = value)
-            .map_err(|_| format!("{} must be a whole number of milliseconds.", field.label())),
         SettingsField::WorkStaleAfterDays => value
             .parse::<u16>()
             .map(|value| next.work_stale_after_days = value)
@@ -1866,15 +1895,11 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
             "{label} must be 0–{} MB.",
             grouped_digits(settings::MAX_TERMINAL_SCROLLBACK_MIB)
         ),
-        SettingsField::MaxHotCards => format!("{label} must be a whole number, at least 1."),
         SettingsField::PanesSideBySide => format!(
             "{label} must be {}–{}.",
             settings::PANES_SIDE_BY_SIDE.start(),
             settings::PANES_SIDE_BY_SIDE.end()
         ),
-        SettingsField::HibernationDelayMs => {
-            format!("{label} must be a whole number of milliseconds.")
-        }
         SettingsField::WorkStaleAfterDays => {
             format!("{label} must be 1–{} days.", work::MAX_STALE_AFTER_DAYS)
         }
@@ -2030,6 +2055,7 @@ impl SettingsField {
             Self::ShortcutNextDecision => Some(Command::NextDecision),
             Self::ShortcutEndChat => Some(Command::EndChat),
             Self::ShortcutPreviousDecision => Some(Command::PreviousDecision),
+            Self::ShortcutQuickChat => Some(Command::QuickChat),
             Self::ShortcutNewEditor => Some(Command::NewEditor),
             Self::ShortcutToggleTabFocus => Some(Command::ToggleTabFocus),
             Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
@@ -2129,6 +2155,7 @@ impl ShortcutDraft {
             (Command::NextDecision, self.next_decision.as_str()),
             (Command::EndChat, self.end_chat.as_str()),
             (Command::PreviousDecision, self.previous_decision.as_str()),
+            (Command::QuickChat, self.quick_chat.as_str()),
             (Command::NewEditor, self.new_editor.as_str()),
             (Command::ToggleTabFocus, self.toggle_tab_focus.as_str()),
             (Command::MovePaneLeft, self.move_pane_left.as_str()),

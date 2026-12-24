@@ -83,11 +83,24 @@ pub fn prune_saved_transcripts<G>(
     transcripts.and_then(|status| outcomes.map(|()| status))
 }
 
+/// The stops updates made, which their providers record as they would the
+/// person's own.
+fn turns_stopped_by_updates() -> HashSet<String> {
+    saved::root().map_or_else(HashSet::new, |root| {
+        crate::update::stopped_turns::load(&root)
+    })
+}
+
 /// The step that shows context a hook added for the model, whichever
 /// provider ran the hook.
 pub(crate) const HOOK_CONTEXT: &str = "Hook context";
 /// The name of the step that replaces a conversation's context with a summary.
 pub(crate) const COMPACT_CONTEXT: &str = "Compact context";
+
+/// Why a follow-up doesn't stop a turn: the stop could reach the message
+/// instead, which starts by itself.
+pub const PERSON_QUEUED: &str =
+    "a message the person queued goes next, and stopping now could stop that instead";
 
 /// What a failed call says when the model named a tool its harness doesn't
 /// have, in place of the harness's reply to the model. Nothing ran, and the
@@ -994,11 +1007,13 @@ pub trait Adapter: Send {
         self.command(Command::Interrupt)
     }
 
-    /// Called after the actor checks the observed parent turn. A provider
-    /// that can start independent turns needs a turn-addressed stop on the
-    /// wire, since it may have advanced before the actor sees that event.
+    /// Stops the parent turn the actor has just checked, for a prompt that is
+    /// to go next. A provider that starts turns of its own may have advanced
+    /// before the actor sees that event, so its adapter refuses whenever a
+    /// message the person queued could be the turn the stop reaches. The
+    /// error says why nothing was stopped.
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
-        Ok(Step::default())
+        Err("its provider can't stop the turn for another prompt".into())
     }
 
     /// The actor has checked that this exact run still owns an execution.

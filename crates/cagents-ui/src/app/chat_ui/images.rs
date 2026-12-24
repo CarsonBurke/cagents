@@ -715,11 +715,11 @@ pub(super) fn attachment_preview(attachment: &chat::Attachment) -> Loaded {
         )
     })
 }
-pub(super) fn managed_thumbnail(reference: &chat::ImageReference) -> Loaded {
+pub(super) fn managed_thumbnail(reference: &chat::ImageReference, bound: (u32, u32)) -> Loaded {
     managed_with_request(
         reference,
         crate::device::is_remote(),
-        Some((128, 128)),
+        Some(bound),
         DecodeAdmission::Defer,
         crate::device_service::stored_image::read,
     )
@@ -1406,6 +1406,8 @@ enum ViewerSource {
     Transcript(Arc<chat::Item>, Origin),
     Attachment(chat::Attachment),
     File(PathBuf, Origin),
+    /// A picture at a commit, in the repository its conversation is in.
+    Committed(crate::chat_pictures::CommittedPicture, Origin),
 }
 
 impl ViewerSource {
@@ -1431,6 +1433,19 @@ impl ViewerSource {
                 crate::device_service::request,
             )
             .into(),
+            Self::Committed(picture, origin) => {
+                let loaded = match picture.read(&origin.root, chat::MAX_INLINE_IMAGE_BYTES) {
+                    Ok(bytes) => decode_handle(
+                        &bytes,
+                        budget(),
+                        Fit::Full.bound(),
+                        chat::MAX_INLINE_IMAGE_BYTES,
+                        DecodeAdmission::Wait,
+                    ),
+                    Err(_) => Loaded::Unavailable,
+                };
+                loaded.into()
+            }
         }
     }
 }
@@ -1524,6 +1539,27 @@ impl Gallery {
         let mut gallery = Self::file(path.clone(), origin.device.as_deref(), handle);
         gallery.transcript = transcript;
         gallery.reload = Some(ViewerSource::File(path, origin));
+        gallery
+    }
+
+    /// A figure the conversation's repository holds at a commit, opened as
+    /// [`Self::figure`] opens a file. Its source is its address, `url`.
+    fn committed(
+        transcript: Option<String>,
+        url: &str,
+        origin: Origin,
+        handle: iced::widget::image::Handle,
+    ) -> Self {
+        let mut gallery = Self::file(PathBuf::new(), None, handle);
+        let entry = &mut gallery.entries[0];
+        entry.path = url.to_owned();
+        let picture = crate::chat_pictures::committed(url);
+        entry.label = picture
+            .as_ref()
+            .map_or(url, |picture| picture.name())
+            .to_owned();
+        gallery.transcript = transcript;
+        gallery.reload = picture.map(|picture| ViewerSource::Committed(picture, origin));
         gallery
     }
 
@@ -2566,7 +2602,7 @@ impl Cagents {
         if captured {
             return None;
         }
-        let card = self.workspace.focused()?;
+        let card = self.composing_card()?;
         if !self.card_holds_keyboard(card) {
             return None;
         }

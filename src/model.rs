@@ -789,9 +789,10 @@ impl KeptChatDraft {
     }
 }
 
-/// A prompt written to a conversation while a confirmed update held its new
-/// turns. The window that shows the conversation next, on whichever daemon
-/// then serves it, sends it as it would have been sent.
+/// A prompt written to a conversation and not yet sent when its window was
+/// saved, because a turn was running, the account was out of usage or an
+/// update held new turns. The window that shows the conversation next, on
+/// whichever daemon then serves it, holds it as [`HeldFor`] says.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateHeldPrompt {
     pub text: String,
@@ -804,9 +805,41 @@ pub struct UpdateHeldPrompt {
     /// conversation's latest messages were out of view, have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<HeldPromptAnchor>,
+    #[serde(default, skip_serializing_if = "HeldFor::is_update")]
+    pub held_for: HeldFor,
+    /// Whether the window that saved it knew that none had sent it. One
+    /// that sends a saved prompt first saves it as gone, so this holds for
+    /// as long as it is saved. Without it, a prompt nothing tells of is
+    /// left to the reader.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsent: bool,
 }
 
-/// Where a conversation stood when a prompt was held for an update: the
+/// What a saved prompt waits for, which decides whether it goes by itself
+/// once its conversation is back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldFor {
+    /// An update that held new turns, and stopped the running one itself.
+    /// Prompts saved before the others were recorded say so.
+    #[default]
+    Update,
+    /// The conversation's next turn, unless the reader stopped the last one.
+    Turn,
+    /// The reader, who sends it or takes it back.
+    Reader,
+    /// The reader, as the conversation may already have it: it stays until
+    /// they send or remove it, whatever else they send.
+    Check,
+}
+
+impl HeldFor {
+    fn is_update(&self) -> bool {
+        *self == Self::Update
+    }
+}
+
+/// Where a conversation stood when a prompt was held in its window: the
 /// reader's last message in it then, with the conversation it belongs to.
 /// A copy of the prompt the conversation shows after that message, or its
 /// provider holds, is the prompt already sent.
@@ -829,6 +862,12 @@ impl HeldPromptAnchor {
 
     pub fn matches_session(&self, session: &crate::chat::Session) -> bool {
         self.conversation.matches_session(session)
+    }
+
+    /// Whether `session` continues the same conversation, also on another
+    /// account, which keeps it in a home of its own.
+    pub fn matches_conversation(&self, session: &crate::chat::Session) -> bool {
+        self.conversation.matches_conversation_id(session)
     }
 }
 
@@ -2517,6 +2556,14 @@ pub struct UnsentText {
     /// Commit messages typed in a device's files.
     #[serde(default)]
     pub device_commits: Vec<UnsentDeviceCommit>,
+    /// The chat being written over the window, in no channel yet.
+    #[serde(default)]
+    pub chat: Option<UnsentChat>,
+    /// The clipboard picture last put in such a chat, by its content's hash.
+    /// It is no text of the person's: it only keeps the picture from being
+    /// put in again.
+    #[serde(default)]
+    pub chat_picture: Option<String>,
 }
 
 impl UnsentText {
@@ -2525,7 +2572,19 @@ impl UnsentText {
             && self.runs.is_empty()
             && self.commits.is_empty()
             && self.device_commits.is_empty()
+            && self.chat.is_none()
     }
+}
+
+/// A new chat a person wrote over the window and has not sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentChat {
+    /// What it starts as: its provider, account, permissions and folder.
+    pub session: crate::chat::Session,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<crate::chat::Attachment>,
 }
 
 /// A commit message a person wrote and has not committed.
@@ -2954,8 +3013,29 @@ mod tests {
             text: "held".into(),
             attachments: Vec::new(),
             anchor: HeldPromptAnchor::new(&session, Some("u-1".into())),
+            held_for: HeldFor::Update,
+            unsent: false,
         };
         let saved = serde_json::to_value(&held).unwrap();
+        assert!(saved.get("held_for").is_none(), "read as it was before");
+        assert!(saved.get("unsent").is_none() && !earlier.unsent);
+        assert_eq!(earlier.held_for, HeldFor::Update);
+        for (held_for, name) in [
+            (HeldFor::Turn, "turn"),
+            (HeldFor::Reader, "reader"),
+            (HeldFor::Check, "check"),
+        ] {
+            let waiting = UpdateHeldPrompt {
+                held_for,
+                ..held.clone()
+            };
+            let saved = serde_json::to_value(&waiting).unwrap();
+            assert_eq!(saved["held_for"], name);
+            assert_eq!(
+                serde_json::from_value::<UpdateHeldPrompt>(saved).unwrap(),
+                waiting
+            );
+        }
         assert_eq!(saved["anchor"]["last_user"], "u-1");
         assert_eq!(saved["anchor"]["provider_session"], "thread");
         let loaded: UpdateHeldPrompt = serde_json::from_value(saved).unwrap();

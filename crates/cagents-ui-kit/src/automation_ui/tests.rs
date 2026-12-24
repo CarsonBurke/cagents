@@ -435,6 +435,7 @@ fn a_run_waiting_for_an_agent_slot_reads_as_waiting() {
     );
     let mut queued = waiting.clone();
     queued.run = Some(crate::model::RunId::new());
+    queued.diagnostic = None;
     assert_eq!(firing_state_label(&queued, &Calendar::now()), "Queued");
 
     let automation = test_support::automation();
@@ -468,10 +469,37 @@ fn a_run_waiting_for_an_agent_slot_reads_as_waiting() {
     let mut finished = state.rows[0].clone();
     finished.last_state = Some(FiringState::Succeeded);
     finished.active_firing = None;
-    state.forget_slot_wait(&finished);
+    state.forget_wait(&finished);
     state.rows[0] = finished;
     state.rows[0].last_state = Some(FiringState::Accepted);
     state.rows[0].active_firing = Some(Uuid::new_v4());
+    assert_eq!(state.last_label(&state.rows[0]), "Queued");
+}
+
+/// A run its account stopped says so beside its automation too, though it
+/// already started.
+#[test]
+fn a_run_waiting_for_its_account_reads_as_waiting() {
+    use crate::automations::FiringState;
+    let automation = test_support::automation();
+    let mut waiting = history_firing(100, FiringState::Accepted);
+    waiting.automation = automation.id;
+    waiting.run = Some(crate::model::RunId::new());
+    waiting.diagnostic = Some("Waiting for usage: Personal is out until 14:30.".into());
+    assert_eq!(
+        firing_state_label(&waiting, &Calendar::now()),
+        "Waiting for usage"
+    );
+    let mut state = State {
+        rows: vec![automation.summary(None)].into(),
+        ..Default::default()
+    };
+    state.refresh_last_outcome(&waiting, true);
+    state.rows[0].active_firing = Some(waiting.id);
+    assert_eq!(state.last_label(&state.rows[0]), "Waiting for usage");
+
+    waiting.diagnostic = None;
+    state.refresh_last_outcome(&waiting, true);
     assert_eq!(state.last_label(&state.rows[0]), "Queued");
 }
 
@@ -2906,10 +2934,98 @@ fn the_form_asks_what_then_when_then_where() {
     let (state, _) = editing(None, None);
     for width in [560.0, 1200.0] {
         let outline = Outline::of(&state, width, 2400.0);
-        let [what, when, place] = ["What", "When", "Where"].map(|title| outline.text(title));
+        let [what, when, place] =
+            ["What the agent should do", "When", "Where"].map(|title| outline.text(title));
         assert!(what.y < when.y && what.x == when.x, "{width}");
         assert!(when.y < place.y || when.x < place.x, "{width}");
     }
+}
+
+/// A new automation asks for what, when and where; the rest has its defaults
+/// and waits under "Show more settings".
+#[test]
+fn a_new_automation_shows_what_when_and_where_first() {
+    let mut state = State::default();
+    state.set_choices(
+        vec![TargetChoice {
+            label: "Fixture".into(),
+            target: automation().definition.agent.target,
+            defaults: BTreeMap::new(),
+        }],
+        vec![AccountChoice {
+            label: "Claude".into(),
+            provider: Provider::Claude,
+            id: crate::account::Account::system(Provider::Claude).id(),
+        }],
+        Models::default(),
+    );
+    state.update(Action::New);
+    let hidden = ["Agent", "Account", "Name", "Continue in the same chat"];
+    // All of it, down to saving, fits a pane without scrolling.
+    let save = Outline::of(&state, 1130.0, 2400.0).text("Save automation");
+    assert!(save.y + save.height < 780.0, "{save:?}");
+    let shown = |state: &State, label: &str| {
+        Outline::of(state, 1200.0, 2400.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text == label)
+    };
+    for label in hidden {
+        assert!(!shown(&state, label), "{label}");
+    }
+
+    state.update(Action::ToggleAdvanced);
+    for label in hidden {
+        assert!(shown(&state, label), "{label}");
+    }
+
+    // The daemon may refuse what is under it, such as the account.
+    state.update(Action::ToggleAdvanced);
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Insert('x'),
+    )));
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Save) else {
+        panic!("the draft should save: {:?}", state.error);
+    };
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Err("The account is signed out".into())),
+    });
+    assert!(state.draft.as_ref().unwrap().advanced);
+}
+
+/// A choice under "Show more settings" is open when the automation is edited,
+/// and so is one that has to be made before it can be saved.
+#[test]
+fn more_settings_open_for_what_was_chosen_or_is_missing() {
+    let open = |state: &State| state.draft.as_ref().unwrap().advanced;
+    let (mut state, _) = editing(Some("luna"), None);
+    assert!(open(&state));
+
+    // A saved automation's name can be changed without opening it.
+    state.update(Action::ToggleAdvanced);
+    assert!(
+        Outline::of(&state, 1200.0, 2400.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text == "Name")
+    );
+
+    // No account for the first provider: it has to be chosen.
+    let (mut state, _) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.update(Action::New);
+    assert!(open(&state));
+
+    // What is refused is under it.
+    state.update(Action::Provider(1));
+    state.update(Action::ToggleAdvanced);
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Insert('x'),
+    )));
+    state.update(Action::Field(Field::Name, "x".repeat(4096)));
+    assert!(state.update(Action::Save).is_none());
+    assert!(open(&state));
 }
 
 #[test]

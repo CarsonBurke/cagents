@@ -261,6 +261,9 @@ impl Runtime {
     /// The numbers of the draft's images, which the caret and selection keep
     /// whole; `None` while it holds none.
     pub(in crate::app) fn live_references(&self) -> Option<HashSet<u64>> {
+        if self.pictures_above {
+            return None;
+        }
         let live = draft_images::live_numbers(&self.attachments);
         (!live.is_empty()).then_some(live)
     }
@@ -311,9 +314,96 @@ impl Runtime {
     }
 
     pub(in crate::app) fn refresh_reference_counts(&mut self) {
-        self.reference_counts =
-            draft_images::tracked(&self.attachments, &self.detached_attachments)
-                .then(|| draft_images::ReferenceCounts::read(&self.composer));
+        self.reference_counts = (!self.pictures_above
+            && draft_images::tracked(&self.attachments, &self.detached_attachments))
+        .then(|| draft_images::ReferenceCounts::read(&self.composer));
+    }
+
+    /// Stands the draft's images above its text, or back where the text
+    /// names them.
+    pub(in crate::app) fn show_pictures_above(&mut self, above: bool) {
+        self.pictures_above = above;
+        self.refresh_reference_counts();
+        self.thumbnails.show_pictures(above);
+        self.sync_thumbnails();
+    }
+
+    /// Names the images standing above the text in it, as every agent is
+    /// sent them: on a line before the words, or after a command, which has
+    /// to come first.
+    pub(in crate::app) fn name_pictures(&mut self) {
+        if !self.pictures_above {
+            return;
+        }
+        let text = self.composer.words();
+        let tokens: Vec<_> = self
+            .attachments
+            .iter()
+            .filter_map(|image| image.reference.as_ref())
+            .map(chat::ImageReference::token)
+            .collect();
+        let missing: Vec<_> = tokens
+            .iter()
+            .filter(|token| !text.contains(*token))
+            .map(String::as_str)
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let names = missing.join(" ");
+        // How far the names the text starts with go: one that came later
+        // follows them.
+        let mut words = &text[..];
+        while let Some(rest) = tokens
+            .iter()
+            .find_map(|token| words.trim_start_matches(' ').strip_prefix(token.as_str()))
+        {
+            words = rest;
+        }
+        let named = text.len() - words.len();
+        let started = self.composer.selection_span();
+        self.composer.perform(text_editor::Action::Move(
+            text_editor::Motion::DocumentStart,
+        ));
+        let names = if text.trim_start().starts_with(completion::COMMAND_SIGIL) {
+            self.composer
+                .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+            format!(" {names}")
+        } else if named != 0 {
+            attachment_draft::move_to(
+                &mut self.composer,
+                text_editor::Cursor {
+                    position: text_editor::Position {
+                        line: 0,
+                        column: named,
+                    },
+                    selection: None,
+                },
+            );
+            format!(" {names}")
+        } else if text.trim().is_empty() {
+            names
+        } else {
+            format!("{names}\n")
+        };
+        let Some(change) = attachment_draft::edit(
+            &mut self.composer,
+            text_editor::Edit::Paste(Arc::new(names)),
+        ) else {
+            return;
+        };
+        self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
+        if let Some(mapped) = attachment_draft::mapped(started, &change) {
+            attachment_draft::move_to(&mut self.composer, mapped);
+        }
+        self.composer_undo.record(
+            change,
+            crate::editor_history::EditKind::Other,
+            started,
+            self.composer.cursor(),
+            std::time::Instant::now(),
+        );
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Which tracked images are named before a bulk draft operation.
@@ -594,6 +684,7 @@ impl Runtime {
         let token = attachment
             .reference
             .as_ref()
+            .filter(|_| !self.pictures_above)
             .map(|reference| reference.token());
         if !token.is_some_and(|token| self.remove_image_token(&token)) {
             let Some(removed) = draft_images::remove(&mut self.attachments, index) else {
@@ -1006,15 +1097,22 @@ impl Runtime {
             && (snapshot.unknown_turn_stopped_by_reader
                 || chat::turn_outcome::TurnOutcome::of(snapshot)
                     == chat::turn_outcome::TurnOutcome::Stopped)
-            && self.followups_go != Some(snapshot.turn_generation)
+            && !self.followups_go_after(snapshot)
             && !self.update_holds
-            && !self
-                .followups
-                .iter()
-                .any(|followup| followup.restored.is_some() || followup.resumes_work)
         {
             self.followups_stopped = true;
         }
+    }
+
+    /// Whether what this window holds goes once `snapshot`'s turn has ended,
+    /// even if it was stopped: it was written since the stop, or it takes up
+    /// work that was cut short.
+    pub(super) fn followups_go_after(&self, snapshot: &Snapshot) -> bool {
+        self.followups_go == Some(snapshot.turn_generation)
+            || self
+                .followups
+                .iter()
+                .any(|followup| followup.held_for_update || followup.resumes_work)
     }
 
     /// Lets what this window holds go once `turn` has ended, however it does.
@@ -1023,10 +1121,32 @@ impl Runtime {
         self.followups_go = Some(turn);
     }
 
-    /// Whether what this window holds waits for the reader, no turn running
-    /// that could carry it.
+    /// Whether anything this window holds waits for the reader, no turn
+    /// running that could carry it.
     pub(super) fn followups_wait_for_reader(&self) -> bool {
-        self.followups_stopped && !self.followups.is_empty() && !self.snapshot.busy
+        !self.snapshot.busy
+            && self.followups.iter().any(|followup| {
+                self.followups_stopped || followup.restored == Some(update_held::Restored::Doubtful)
+            })
+    }
+
+    /// The reader sends all this window holds, also what the conversation
+    /// may already have.
+    pub(super) fn send_followups(&mut self) {
+        for followup in &mut self.followups {
+            if followup.restored == Some(update_held::Restored::Doubtful) {
+                followup.restored = Some(update_held::Restored::Checked);
+            }
+        }
+        self.release_followups(self.snapshot.turn_generation);
+    }
+
+    /// What this window holds that goes without the reader sending it: all
+    /// but what the conversation may already have.
+    pub(super) fn going_followups(&self) -> impl Iterator<Item = &Followup> {
+        self.followups
+            .iter()
+            .filter(|followup| followup.restored != Some(update_held::Restored::Doubtful))
     }
 
     /// Whether what this window holds waits for its account to have usage
@@ -1038,7 +1158,7 @@ impl Runtime {
     pub(super) fn followups_wait_for_usage(&self, snapshot: &Snapshot) -> bool {
         /// How long the daemon is given to judge a turn that just ended.
         const JUDGING_MS: u64 = 5_000;
-        if self.followups.is_empty() || snapshot.busy {
+        if snapshot.busy || self.going_followups().next().is_none() {
             return false;
         }
         if self.usage_limit.is_some() {
@@ -1191,6 +1311,10 @@ impl Runtime {
                     }
                     self.taken_back.push(recall.message.id);
                 }
+                // The same answer withdrew the offer to remove any.
+                Some(_) if listed && !snapshot.capabilities.queue_remove => {
+                    kept = Some(recall.unsupported(label));
+                }
                 Some(_) => kept = Some(recall.refused(label, listed, None)),
                 None if listed => self.recalling.push(recall),
                 // Gone without an answer: the agent started on it, unless
@@ -1199,9 +1323,8 @@ impl Runtime {
                 None => kept = Some(recall.refused(label, false, None)),
             }
         }
-        // Said of the draft as any message that did come back left it.
         if let Some(kept) = kept {
-            self.note_attempt(kept);
+            self.note_waiting_message(kept);
         }
         // Once every message of a batch has been answered, where the rest
         // would go no longer matters.
@@ -1829,7 +1952,6 @@ impl Runtime {
             draft_plan: None,
             draft_model_chosen: false,
             draft_mode_chosen: false,
-            replaced_default: None,
             unlisted_preference: None,
             moved_with_model: None,
             target,
@@ -1851,6 +1973,8 @@ impl Runtime {
             files_elsewhere: None,
             usage_limit: None,
             limit_wait: Default::default(),
+            limit_ways: Default::default(),
+            continuing: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,
@@ -1858,6 +1982,8 @@ impl Runtime {
             signed_in_at: None,
             agent_addresses: Default::default(),
             agents_beside: std::cell::Cell::new(false),
+            worktree: std::cell::RefCell::new(None),
+            quotable: std::cell::Cell::new(false),
             helper_rows: std::cell::RefCell::new(None),
             queued: None,
             followups: Vec::new(),
@@ -1866,7 +1992,9 @@ impl Runtime {
             usage_rechecking: false,
             update_holds: false,
             followups_stopped: false,
+            woken_for_followups: false,
             followups_go: None,
+            stop_named: None,
             routed_chat: None,
             restored_wait: None,
             resume_guards: Vec::new(),
@@ -1889,6 +2017,7 @@ impl Runtime {
             mode_to_remember: None,
             branch_picker: false,
             schedule_stops: Vec::new(),
+            stopped_turn: None,
             schedule_shown: None,
             changes: changes::State::default(),
             logical_prose: logical_prose::State::default(),
@@ -1957,6 +2086,7 @@ impl Runtime {
             revision: 0,
             attachments: Vec::new(),
             detached_attachments: Vec::new(),
+            pictures_above: false,
             reference_counts: None,
             composer_undo: draft_images::History::new(),
             caret_reference: None,
@@ -2213,6 +2343,27 @@ impl Runtime {
     /// subagents beside the transcript about to be drawn.
     pub(in crate::app) fn show_agents_beside(&self, shown: bool) {
         self.agents_beside.set(shown);
+    }
+
+    /// Records what the menu of the diffs about to be drawn offers: patches
+    /// for `worktree`, which holds the conversation's folder, and asking
+    /// about lines where the message box is `quotable`.
+    pub(in crate::app) fn show_patches_of(&self, worktree: Option<PathBuf>, quotable: bool) {
+        self.worktree.replace(worktree);
+        self.quotable.set(quotable);
+    }
+
+    /// Whether a diff that [`Self::show_patches_of`] concerns can be on show.
+    pub(in crate::app) fn may_show_patches(&self) -> bool {
+        self.changes.open || !self.snapshot.requests.is_empty()
+    }
+
+    /// Where what is copied from a diff names its file from.
+    pub(super) fn patch_place(&self) -> patch_view::Place {
+        patch_view::Place {
+            folder: self.working_directory().to_owned(),
+            worktree: self.worktree.borrow().clone(),
+        }
     }
 
     /// Takes how the provider addresses this conversation's subagents now.
@@ -3068,7 +3219,7 @@ impl Runtime {
         mode: PromptMode,
         held_for_update: bool,
     ) -> bool {
-        ((held_for_update || !self.followups.is_empty()) && mode != PromptMode::Steer
+        ((held_for_update || self.going_followups().next().is_some()) && mode != PromptMode::Steer
             || mode == PromptMode::Queue
                 && !self.snapshot.capabilities.queue
                 && self.turn_under_way())
@@ -3300,7 +3451,7 @@ impl Runtime {
         }
         let key = self.cache_key(item);
         let unfolded = match &self.selected_subagent {
-            Some(child) => self.child_unfolded.get(child),
+            Some(child) => self.child_unfolded.get(child).map(|set| &**set),
             None => Some(&*self.unfolded),
         };
         unfolded.is_some_and(|set| {
@@ -3440,8 +3591,78 @@ impl Runtime {
 
     /// Which of the quotes in the reader's own message `item` shows its lines.
     pub(super) fn open_quote(&self, item: &chat::Item) -> Option<usize> {
-        let quotes = &self.prepared_prompt(item)?.quotes;
-        (0..quotes.len()).find(|index| self.row_part_unfolded(item, &prompt::quote_part(*index)))
+        let quotes = self.prepared_prompt(item)?.quotes.len();
+        // One a search opened covers the reader's own until the search ends.
+        (0..quotes)
+            .find(|index| self.find_opened_part(item, &prompt::quote_part(*index)))
+            .or_else(|| {
+                (0..quotes).find(|index| self.row_part_unfolded(item, &prompt::quote_part(*index)))
+            })
+    }
+
+    /// Whether Find, not the reader, unfolded `part` of `item`'s row.
+    fn find_opened_part(&self, item: &chat::Item, part: &str) -> bool {
+        if requires_row_identity(&self.colliding_row_ids, &item.id) {
+            return self
+                .find_unfolded_rows
+                .iter()
+                .any(|(row, open)| open == part && self.owns_row(row, item));
+        }
+        let disclosure = match &self.selected_subagent {
+            Some(child) => self.child_find_disclosure.get(child),
+            None => Some(&self.find_disclosure),
+        };
+        disclosure.is_some_and(|found| found.opened_part(&self.fold_key(item, part)))
+    }
+
+    /// Shows the lines of the `index`th quote in the reader's own message
+    /// `item`, or folds them again. A message shows one of its quotes at a
+    /// time, so any other gives way, whether the reader or a search opened it.
+    pub(super) fn toggle_quote(&mut self, item: &chat::Item, index: usize) {
+        let Some(prompt) = self.prepared_prompt(item) else {
+            return;
+        };
+        let parts: Vec<_> = (0..prompt.quotes.len()).map(prompt::quote_part).collect();
+        let opens = (self.open_quote(item) != Some(index))
+            .then(|| parts.get(index))
+            .flatten();
+        self.find_navigation.cancel();
+        if self.selected_subagent.is_none() {
+            self.ensure_disclosure_synced();
+        }
+        if requires_row_identity(&self.colliding_row_ids, &item.id) {
+            let row = self.row_target(item);
+            let quote = |(owner, part): &(RowTarget, String)| owner == &row && parts.contains(part);
+            for unfolded in [&mut self.row_unfolded, &mut self.find_unfolded_rows] {
+                if unfolded.iter().any(quote) {
+                    unfolded.edit().retain(|choice| !quote(choice));
+                }
+            }
+            if let Some(part) = opens {
+                self.row_unfolded.edit().insert((row, part.clone()));
+            }
+        } else {
+            let keys: Vec<_> = parts.iter().map(|part| self.fold_key(item, part)).collect();
+            let opens = opens.map(|part| self.fold_key(item, part));
+            let (unfolded, found) = match &self.selected_subagent {
+                Some(child) => (
+                    self.child_unfolded.entry(child.clone()).or_default(),
+                    self.child_find_disclosure.get_mut(child),
+                ),
+                None => (&mut self.unfolded, Some(&mut self.find_disclosure)),
+            };
+            if let Some(found) = found {
+                for key in &keys {
+                    found.manual_part(key);
+                }
+            }
+            let unfolded = unfolded.edit();
+            for key in &keys {
+                unfolded.remove(key);
+            }
+            unfolded.extend(opens);
+        }
+        self.note_disclosure_item(item);
     }
 
     pub(in crate::app) fn row_unfolded_parts<'a>(
@@ -3873,7 +4094,7 @@ impl Runtime {
             .and_then(|id| self.child_expanded.get(id))
             .unwrap_or(&self.expanded);
         let unfolded = match context.as_ref() {
-            Some(id) => self.child_unfolded.get(id),
+            Some(id) => self.child_unfolded.get(id).map(|set| &**set),
             None => Some(&*self.unfolded),
         };
         let is_parent = context.is_none();
@@ -4068,7 +4289,7 @@ impl Runtime {
                     self.preparation.forget(key);
                     let mut cached = CachedItem::preparing(item, theme);
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(false);
+                    cached.figures = self.figures.shared(false).finished(item.at);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
                     if is_parent {
@@ -4114,7 +4335,7 @@ impl Runtime {
                     cached.diagnostic = true;
                     cached.item = Some(item.clone());
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some());
+                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
                     cached.reader_context.clone_from(&context);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
@@ -4138,7 +4359,7 @@ impl Runtime {
                         CachedItem::updated(&item.content, theme, previous, false, false, None);
                     cached.item = Some(item.clone());
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some());
+                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
                     cached.reader_context.clone_from(&context);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
@@ -4312,7 +4533,7 @@ impl Runtime {
                         cached.placeholder |= report_reveal;
                     }
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some());
+                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
                     cached.reader_context.clone_from(&context);
                     if self.preparation.was_deferred() {
                         // A saved row that waits is met again at the head of
@@ -4342,7 +4563,7 @@ impl Runtime {
                 });
             if let Some(cached) = cache.get_mut(key) {
                 cached.reader_memory = self.scroll_memory.clone();
-                cached.figures = self.figures.shared(context.is_some());
+                cached.figures = self.figures.shared(context.is_some()).finished(item.at);
                 cached.reader_context.clone_from(&context);
                 if is_picture(&item.content) {
                     // Snapshot items are immutable. A retained Arc makes the
@@ -4401,7 +4622,7 @@ impl Runtime {
             }
             cached.item = Some(item.clone());
             cached.reader_memory = self.scroll_memory.clone();
-            cached.figures = self.figures.shared(context.is_some());
+            cached.figures = self.figures.shared(context.is_some()).finished(item.at);
             cached.reader_context.clone_from(&context);
             cache.insert(key.to_owned(), cached);
             presentation_changed = true;

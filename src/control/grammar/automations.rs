@@ -22,7 +22,7 @@ pub enum AutomationCommand {
         #[arg(help = "Maximum seconds to wait (1 through 3600).")]
         wait_seconds: u64,
     },
-    /// Read an approval request this conversation proposed.
+    /// Read an approval request this chat proposed.
     #[command(after_help = "Requests are immutable, and only the proposing chat can read one.")]
     Proposal {
         #[arg(help = "The stable resource ID.")]
@@ -152,9 +152,9 @@ pub enum AutomationCommand {
         #[arg(help = "The firing ID reported by history.")]
         firing: Uuid,
     },
-    /// Let automations answer one session's permission prompts, or stop them.
+    /// Let automations answer one chat's or terminal's permission prompts, or stop them.
     #[command(
-        after_help = "Applies to every automation that starts when an agent asks for permission, and to the sessions that resume this one."
+        after_help = "Applies to every automation that starts when an agent asks for permission, and to whatever resumes this one."
     )]
     Session {
         /// The full session ID from `cagents sessions --json --fields id`.

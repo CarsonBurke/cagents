@@ -20,7 +20,7 @@ use crate::{
     agent_execution::Spec,
     chat,
     commands::RoutingReason,
-    host::state::SharedHost,
+    host::{model::Cause, state::SharedHost},
     model::{RunId, TerminalId},
     project_location::place_among,
     terminal_ipc::named::{ChatAccountRoute, ChatAccountRouteReply},
@@ -29,6 +29,15 @@ use crate::{
 /// How long a reservation outlives a launch that never reported back, in
 /// milliseconds: longer than any provider takes to start.
 const RESERVATION_TTL_MS: u64 = 10 * 60_000;
+
+/// How long a signed-out account that work waits for goes unread, in
+/// milliseconds. Signing in to it here is seen at once; elsewhere, only by
+/// asking.
+pub(in crate::host) const LOGIN_RECHECK: u64 = 5 * 60_000;
+
+/// How long an account that was last read to be out or signed out counts as
+/// that, in milliseconds, while it can't be read again.
+const STOP_HOLDS: u64 = 24 * 60 * 60_000;
 
 /// How long a native chat's reservation outlives a start that never
 /// produced its conversation, in milliseconds. A window starts the chat
@@ -599,6 +608,18 @@ impl AccountSelection {
             .select_running(provider, &handle)
     }
 
+    /// Where new work in `repository` that is to start on `account` can go
+    /// instead.
+    pub(in crate::host) fn reach(&self, repository: &std::path::Path, account: &Account) -> Reach {
+        self.registry.reach(
+            Some(repository),
+            account.provider,
+            Some(account),
+            None,
+            self.homes.as_ref(),
+        )
+    }
+
     /// Counts the conversations each account hosts and the launches reserved
     /// on it. Hold `routing` until the chosen account is reserved.
     pub(in crate::host) fn with_load(
@@ -863,7 +884,11 @@ impl AccountSelection {
         reasoning_effort: Option<&str>,
     ) -> Option<u64> {
         let reading = self.reading(account)?;
-        routing::refusal_ends(account, reading, self.now, model, reasoning_effort)
+        routing::refusal_ends(account, reading, self.now, model, reasoning_effort).or_else(|| {
+            self.refused(account, model, reasoning_effort)
+                .then(|| routing::back_at(reading.snapshot(), reading.snapshot().observed_at))
+                .flatten()
+        })
     }
 
     /// Provider reads that could show `account` itself to have room again.
@@ -879,6 +904,16 @@ impl AccountSelection {
             .filter(|key| Some(key) != own.as_ref())
             .collect();
         self.refresh_of(host, account.provider, others)
+    }
+
+    /// Every account but `account`, for a choice only that one may win.
+    pub(in crate::host) fn but(&self, account: &AccountId) -> BTreeSet<AccountId> {
+        self.registry
+            .accounts(self.homes.as_ref())
+            .iter()
+            .map(Account::id)
+            .filter(|id| id != account)
+            .collect()
     }
 
     /// The name the reader gave `account`, if any.
@@ -922,6 +957,78 @@ impl AccountSelection {
     ) -> bool {
         self.reading(account).is_some_and(|reading| {
             routing::refuses(account, reading, self.now, model, reasoning_effort)
+        })
+    }
+
+    /// Why `account` can't take this work now, where its usage says so.
+    pub(in crate::host) fn stops(
+        &self,
+        account: &Account,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Option<Cause> {
+        if self.block_for(account, model, reasoning_effort) == Some(AdmissionBlock::LoginNeeded) {
+            return Some(Cause::SignIn);
+        }
+        self.refuses(account, model, reasoning_effort)
+            .then_some(Cause::Usage)
+    }
+
+    /// Whether `account` was read since `since`, in Unix milliseconds, and
+    /// was signed in then.
+    pub(in crate::host) fn signed_in_since(&self, account: &Account, since: u64) -> bool {
+        self.reading(account).is_some_and(|reading| {
+            let snapshot = reading.snapshot();
+            snapshot.observed_at > since
+                && probe::confirms_login(reading.identity(), snapshot.status)
+        })
+    }
+
+    /// Why `account` couldn't take this work when it was last read, where
+    /// that is too long ago to go by and nothing says that it can since.
+    /// After [`STOP_HOLDS`] that is worth finding out by trying.
+    pub(in crate::host) fn stopped_when_read(
+        &self,
+        account: &Account,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Option<Cause> {
+        let reading = self.reading(account)?;
+        let read = reading.snapshot().observed_at;
+        if self.now.saturating_sub(read) > STOP_HOLDS
+            || !self.refused(account, model, reasoning_effort)
+        {
+            return None;
+        }
+        let block = routing::admission_block(account, reading, read, model, reasoning_effort);
+        Some(if block == Some(AdmissionBlock::LoginNeeded) {
+            Cause::SignIn
+        } else {
+            Cause::Usage
+        })
+    }
+
+    /// A read of `account`, which was signed out when it stopped a run at
+    /// `stopped`, that tells whether it is signed in now. None while one was
+    /// made a moment ago.
+    pub(in crate::host) fn prepare_login_refresh(
+        &self,
+        host: &SharedHost,
+        account: &Account,
+        stopped: u64,
+    ) -> Option<RoutingRefresh> {
+        let read = self
+            .reading(account)
+            .map_or(0, |reading| reading.snapshot().observed_at);
+        if self.now.saturating_sub(read.max(stopped)) < LOGIN_RECHECK
+            || super::super::account_lifecycle::ensure_paths(host, account.resolved_home()).is_err()
+        {
+            return None;
+        }
+        Some(RoutingRefresh {
+            candidates: Vec::new(),
+            login: Some(account.clone()),
+            cache: self.cache.clone()?,
         })
     }
 
@@ -1018,7 +1125,7 @@ impl AccountSelection {
     /// Provider reads that could change where work goes: the other accounts'
     /// where `selected` refuses it, and `selected`'s own where it did when it
     /// was last read.
-    fn prepare_refresh(
+    pub(in crate::host) fn prepare_refresh(
         &self,
         host: &SharedHost,
         selected: &Account,
@@ -1092,6 +1199,7 @@ impl AccountSelection {
             .collect();
         (!candidates.is_empty()).then(|| RoutingRefresh {
             candidates,
+            login: None,
             cache: cache.clone(),
         })
     }
@@ -1102,6 +1210,34 @@ impl AccountSelection {
             spec.model.as_deref(),
             spec.reasoning_effort.as_deref(),
         )
+    }
+
+    /// What `account` lacks to take this work, where
+    /// [`Self::select_elsewhere`] doesn't choose it.
+    pub(in crate::host) fn lacks(
+        &self,
+        account: &Account,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Lack {
+        let Some(reading) = self.reading(account) else {
+            return Lack::Reading;
+        };
+        match self.block_for(account, model, reasoning_effort) {
+            Some(AdmissionBlock::LoginNeeded) => return Lack::SignIn,
+            Some(AdmissionBlock::Exhausted { .. }) => return Lack::Usage,
+            Some(AdmissionBlock::ModelNotOffered) => return Lack::Model,
+            None => {}
+        }
+        if !routing::available(reading.snapshot(), self.now) {
+            Lack::Reading
+        } else if self.refuses(account, model, reasoning_effort) {
+            Lack::ModelUsage
+        } else if model.is_some_and(|model| reading.offers(model, self.now) == Some(false)) {
+            Lack::Model
+        } else {
+            Lack::Reading
+        }
     }
 
     fn block_for(
@@ -1123,10 +1259,25 @@ impl AccountSelection {
     }
 }
 
+/// What keeps an account from taking a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::host) enum Lack {
+    /// Its sign-in.
+    SignIn,
+    Usage,
+    /// Usage for the model, though it has some for others.
+    ModelUsage,
+    Model,
+    /// A current reading of its usage.
+    Reading,
+}
+
 /// Only the provider reads. The caller rechecks admission and reloads the
 /// account registry and usage cache before accepting a spawn.
 pub(in crate::host) struct RoutingRefresh {
     candidates: Vec<Account>,
+    /// An account whose sign-in is asked for however recently it was read.
+    login: Option<Account>,
     cache: Cache,
 }
 
@@ -1135,13 +1286,21 @@ impl RoutingRefresh {
         self,
         host: &SharedHost,
     ) -> Result<(), crate::terminal_ipc::ProtocolError> {
-        let Self { candidates, cache } = self;
+        let Self {
+            candidates,
+            login,
+            cache,
+        } = self;
         crate::host::account_refresh::run_foreground(host, async {
             let refresh = async {
                 // Bound fan-out while giving more than one home a chance to
                 // answer if a provider stalls on the first one.
                 let mut remaining = candidates.into_iter();
                 let mut running = tokio::task::JoinSet::new();
+                if let Some(account) = login {
+                    let cache = Some(cache.clone());
+                    running.spawn(probe::run_with_standard_deadline(account, cache));
+                }
                 loop {
                     for account in remaining.by_ref().take(3 - running.len()) {
                         running.spawn(probe::run_for_routing(account, cache.clone()));
@@ -1157,7 +1316,7 @@ impl RoutingRefresh {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::host) mod tests {
     use super::*;
     use crate::{
         account::{UsageSnapshot, UsageStatus, cache::Entry, registry::Registered},
@@ -1210,10 +1369,10 @@ pub(super) mod tests {
 
     /// Accounts of one provider signed in here, the first of them the
     /// reader's default, and what each last reported of its usage.
-    pub(in crate::host::agent_execution) struct Accounts {
+    pub(in crate::host) struct Accounts {
         now: u64,
-        pub(in crate::host::agent_execution) default: Account,
-        pub(in crate::host::agent_execution) other: Account,
+        pub(in crate::host) default: Account,
+        pub(in crate::host) other: Account,
     }
 
     impl Accounts {
@@ -1223,7 +1382,7 @@ pub(super) mod tests {
             Self::of(Self::PROVIDER)
         }
 
-        pub(in crate::host::agent_execution) fn of(provider: Provider) -> Self {
+        pub(in crate::host) fn of(provider: Provider) -> Self {
             let now = super::super::now();
             let homes = Homes::installation().unwrap();
             let register = || {
@@ -1260,13 +1419,13 @@ pub(super) mod tests {
             accounts
         }
 
-        pub(in crate::host::agent_execution) fn edit(&self, change: impl FnOnce(&mut Registry)) {
+        pub(in crate::host) fn edit(&self, change: impl FnOnce(&mut Registry)) {
             Store::installation().unwrap().update(change).unwrap();
         }
 
         /// `account` reported `status` at `at`, a day before its allowance is
         /// back, with `used` of it spent and `spark` of what that model has.
-        pub(in crate::host::agent_execution) fn reported(
+        pub(in crate::host) fn reported(
             &self,
             account: &Account,
             status: UsageStatus,
@@ -1313,12 +1472,7 @@ pub(super) mod tests {
                 .unwrap();
         }
 
-        pub(in crate::host::agent_execution) fn keep(
-            &self,
-            account: &Account,
-            status: UsageStatus,
-            used: f32,
-        ) {
+        pub(in crate::host) fn keep(&self, account: &Account, status: UsageStatus, used: f32) {
             self.reported(account, status, used, 0.0, self.now);
         }
 

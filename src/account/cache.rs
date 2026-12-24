@@ -104,8 +104,14 @@ impl RoutingEntry {
     }
 
     /// Whether the account offers `model`; see [`CatalogObservation::offers`].
-    pub(super) fn offers(&self, model: &str, now: u64) -> Option<bool> {
+    pub fn offers(&self, model: &str, now: u64) -> Option<bool> {
         self.catalog.as_ref()?.offers(model, now)
+    }
+
+    /// Who was signed in when it was read, where that said.
+    #[cfg(feature = "host")]
+    pub fn identity(&self) -> Option<&super::Identity> {
+        self.entry.identity.as_ref()
     }
 
     pub(super) fn antigravity_quota(

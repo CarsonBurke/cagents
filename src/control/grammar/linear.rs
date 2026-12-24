@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 #[derive(Debug, Args)]
 pub struct LinearCommand {
-    /// Credential workspace alias (CAGENTS_LINEAR_API_KEY_<ALIAS>).
+    /// Name of the workspace whose key to use, saved with `linear key set` or
+    /// in CAGENTS_LINEAR_API_KEY_<NAME>.
     #[arg(long, global = true)]
     pub workspace: Option<String>,
     #[command(subcommand)]
@@ -134,13 +135,31 @@ pub enum Operation {
         #[command(subcommand)]
         command: RelationCommand,
     },
-    /// Save a validated issue UUID and credential alias for this checkout.
+    /// Save a validated issue UUID and credential alias for this worktree.
     Link {
         #[arg(help = "The stable resource ID.")]
         id: String,
     },
     /// Remove this worktree's ticket link without contacting Linear.
     Unlink,
+    /// Save or remove the Linear API key in the desktop keyring, where every
+    /// session finds it.
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
+}
+#[derive(Debug, Subcommand)]
+pub enum KeyCommand {
+    /// Check a personal API key with Linear and save it.
+    #[command(
+        after_help = "The key is asked for, or read from standard input when that isn't a terminal. \
+                      With `linear --workspace NAME`, it is that workspace's key. A key in the \
+                      environment is used before a saved one."
+    )]
+    Set,
+    /// Remove the saved key.
+    Remove,
 }
 #[derive(Debug, Args)]
 pub struct Target {
@@ -368,6 +387,9 @@ impl LinearCommand {
     /// Whether the command reads a body from standard input, as the CLI does for `--body-file -`.
     pub fn reads_stdin(&self) -> bool {
         let body_file = match &self.command {
+            Operation::Key {
+                command: KeyCommand::Set,
+            } => return true,
             Operation::Create(save) => &save.body_file,
             Operation::Comment {
                 command: CommentCommand::Add { body_file, .. },
@@ -424,6 +446,12 @@ impl LinearCommand {
             } => ("Removed a ticket relation", String::new()),
             Operation::Link { id } => ("Linked this checkout to", id.clone()),
             Operation::Unlink => ("Unlinked this checkout's ticket", String::new()),
+            Operation::Key {
+                command: KeyCommand::Set,
+            } => ("Saved a Linear key", String::new()),
+            Operation::Key {
+                command: KeyCommand::Remove,
+            } => ("Removed a Linear key", String::new()),
         }
     }
 }

@@ -82,6 +82,42 @@ pub(super) fn limit_waits(
     reply::<LimitWaits>(frame, proof, waits, Vec::new())
 }
 
+pub(super) fn continue_on(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let request = payload::<ChatContinueOn>(frame)?;
+    {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        // Admitted as the message to go on that it sends for the person.
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::ChatCommand {
+                chat_id: request.chat,
+                command: crate::chat::Command::Prompt {
+                    text: crate::chat::CONTINUE_ON_ACCOUNT.into(),
+                    attachments: Vec::new(),
+                    mode: crate::chat::PromptMode::Send,
+                },
+            },
+        )?;
+    }
+    // The move takes seconds and is admitted on its own where it changes
+    // anything, so nothing else waits for it.
+    let continued = crate::host::agent_execution::continuation::continue_on(
+        host,
+        client_id,
+        request.chat,
+        &request.account,
+    )
+    .map_err(|message| ProtocolError::new(ProtocolErrorCode::NotAdmitted, message, true))?;
+    reply::<ChatContinueOn>(frame, proof, continued, Vec::new())
+}
+
 pub(super) fn latest(
     host: &SharedHost,
     client_id: ClientId,
@@ -167,6 +203,25 @@ pub(super) fn find(
     }
     let found = crate::host::chat::find(host, client_id, &request)?;
     reply::<ChatFind>(frame, proof, ChatFindReply(found), Vec::new())
+}
+
+pub(super) fn stop(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatStop { chat, seen } = payload::<ChatStop>(frame)?;
+    // Admitted as the plain command is: it only says what it was for.
+    let request = ClientRequest::ChatCommand {
+        chat_id: chat,
+        command: crate::chat::Command::Interrupt,
+    };
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    admit_shared_request(host, client_id, &request)?;
+    let late = crate::host::chat::stop_seen(host, client_id, chat, seen)?;
+    reply::<ChatStop>(frame, proof, ChatStopReply { late }, Vec::new())
 }
 
 pub(super) fn open_history(

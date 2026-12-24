@@ -2670,7 +2670,7 @@ fn verify_agent_run_warning(
         } else {
             (
                 QueuedPrompts::ContinuesWithQueue,
-                "after the update it carries on from where it stopped, where its conversation can, then takes the prompts queued behind it, in order",
+                "after the update it carries on from where it stopped, where its chat can, then takes the prompts queued behind it, in order",
             )
         };
         assert_eq!(

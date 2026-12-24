@@ -1,13 +1,14 @@
-//! "Make default" (#7755): while new chats start with defaults set for
-//! them, a chat's model and permission menus say what those are, and make
-//! the chat's own choice the default on request, with a way back.
+//! "Make default" (#7755): a chat's model and permission menus say what new
+//! chats start with, and make the chat's own choice the default, or remove
+//! that default again.
 
-use super::new_chats_settings::DEFAULT_MODEL;
 use super::*;
 use crate::chat::permission_mode;
 use crate::new_agents::Defaults;
 use crate::settings::ChatPreference;
-use cagents_ui_settings::NewChatsScope;
+
+/// What an agent that lists its default as a model of its own calls it.
+const DEFAULT_MODEL: &str = "default";
 
 /// The part of a chat's choices one of its menus makes the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,20 +16,6 @@ pub enum DefaultPart {
     /// The agent with its model and effort, which the model menu chooses.
     Model,
     PermissionMode,
-}
-
-/// What a chat's menu made the default in place of, for its Undo.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Replaced {
-    Model {
-        provider: Provider,
-        harness: Option<Provider>,
-        preference: ModelPreference,
-    },
-    PermissionMode {
-        provider: Provider,
-        mode: Option<String>,
-    },
 }
 
 /// A model and its effort as the settings keep them: none where new chats
@@ -40,7 +27,7 @@ type ModelPreference = Option<(String, Option<String>)>;
 pub(super) struct DefaultFooter {
     pub(super) part: DefaultPart,
     pub(super) text: String,
-    /// Whether pressing makes new chats skip approval checks.
+    /// Whether the text says that new chats skip approval checks.
     pub(super) warns: bool,
     pub(super) press: Option<Press>,
 }
@@ -48,9 +35,10 @@ pub(super) struct DefaultFooter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Press {
     Make,
-    Undo,
-    /// The chat's choice differs from defaults that are set on this device,
-    /// and changed only there.
+    /// The chat's choice is the default.
+    Remove,
+    /// The chat's choice differs from a default made on this device, and
+    /// changed only there.
     Elsewhere(String),
 }
 
@@ -62,10 +50,19 @@ fn preference(model: Option<&str>, effort: Option<&str>) -> ModelPreference {
         .map(|model| (model.to_owned(), effort.map(str::to_owned)))
 }
 
-fn default_preference(defaults: &Defaults, provider: Provider) -> ModelPreference {
-    defaults
-        .choice(provider)
-        .and_then(|choice| preference(choice.model.as_deref(), choice.reasoning.as_deref()))
+/// What an agent that lists `models` calls the model it starts on unless told
+/// otherwise, where it says.
+pub(super) fn default_model_name(
+    models: &[chat::Model],
+    catalog: Option<&CatalogObservation>,
+) -> Option<String> {
+    match models.iter().find(|model| model.id == DEFAULT_MODEL) {
+        Some(alias) => {
+            view::default_display_parts(&view::model_choice_label(alias)).map(str::to_owned)
+        }
+        None => view::advertised_default(models, catalog.map(|catalog| &catalog.catalog))
+            .map(|model| model.label.clone()),
+    }
 }
 
 impl Runtime {
@@ -92,9 +89,8 @@ impl Runtime {
 }
 
 impl Cagents {
-    /// What `runtime`'s open model or permission menu says of the defaults.
-    /// Without any set, a choice made in a chat already is where the next
-    /// one starts, so there is nothing to make of it.
+    /// What `runtime`'s open model or permission menu says of the default,
+    /// or that there is none.
     pub(super) fn default_footer(&self, runtime: &Runtime) -> Option<DefaultFooter> {
         let part = if runtime.model_picker.is_some() {
             DefaultPart::Model
@@ -103,62 +99,119 @@ impl Cagents {
         } else {
             return None;
         };
-        let defaults = self.new_chat_defaults();
-        if !defaults.are_set() {
-            return None;
+        match part {
+            DefaultPart::Model => self.default_model_footer(runtime),
+            DefaultPart::PermissionMode => self.default_permission_footer(runtime),
         }
+    }
+
+    fn default_model_footer(&self, runtime: &Runtime) -> Option<DefaultFooter> {
+        let part = DefaultPart::Model;
+        let defaults = self.new_chat_defaults();
         let provider = runtime.session.launch.provider;
-        let differs = match part {
-            DefaultPart::Model => {
-                defaults.chosen_harness() != Some(provider)
-                    || default_preference(&defaults, provider) != runtime.model_preference()
-            }
-            DefaultPart::PermissionMode => runtime
-                .startable_permission_mode()
-                .is_some_and(|mode| defaults.chosen_permission_mode(provider) != Some(mode)),
-        };
-        let made = !differs
-            && matches!(
-                (&runtime.replaced_default, part),
-                (Some(Replaced::Model { .. }), DefaultPart::Model)
-                    | (
-                        Some(Replaced::PermissionMode { .. }),
-                        DefaultPart::PermissionMode
-                    )
-            );
-        let press = match self.new_chats_scope() {
-            NewChatsScope::Device(device) => differs.then(|| {
-                Press::Elsewhere(format!(
-                    "New chats here start with {device}’s own choices. Change them in cagents on {device}."
-                ))
-            }),
-            NewChatsScope::Computer | NewChatsScope::Window if differs => Some(Press::Make),
-            NewChatsScope::Computer | NewChatsScope::Window => made.then_some(Press::Undo),
-        };
-        let skips = part == DefaultPart::PermissionMode
-            && press == Some(Press::Make)
-            && runtime
-                .startable_permission_mode()
-                .is_some_and(permission_mode::skips_approvals);
-        let text = match part {
-            DefaultPart::Model => {
-                let harness = self.new_chat_harness(None).provider?;
+        let (text, is_default) = if defaults.sets_start() {
+            let starts_on = defaults
+                .chosen_harness()
+                .or_else(|| self.new_chat_harness(None).provider)?;
+            let kept = defaults.choice(provider).and_then(|choice| {
+                preference(choice.model.as_deref(), choice.reasoning.as_deref())
+            });
+            (
                 format!(
-                    "New chats {}start with\n{}",
-                    if made { "now " } else { "" },
-                    self.default_start(&defaults, harness)
-                )
-            }
-            DefaultPart::PermissionMode => {
-                self.default_permissions(&defaults, provider, made, skips)
-            }
+                    "Default for new chats\n{}",
+                    self.default_start(&defaults, starts_on)
+                ),
+                starts_on == provider && kept == runtime.model_preference(),
+            )
+        } else {
+            ("New chats start with what you used last.".to_owned(), false)
         };
         Some(DefaultFooter {
             part,
             text,
-            warns: skips,
+            warns: false,
+            press: self.default_press(part, provider, is_default),
+        })
+    }
+
+    fn default_permission_footer(&self, runtime: &Runtime) -> Option<DefaultFooter> {
+        let part = DefaultPart::PermissionMode;
+        let defaults = self.new_chat_defaults();
+        let provider = runtime.session.launch.provider;
+        let label = provider.label();
+        let set = defaults.sets_permission_mode(provider);
+        let default = defaults.chosen_permission_mode(provider).filter(|_| set);
+        let own = runtime.startable_permission_mode();
+        let press = if own.is_none() && default.is_none() {
+            None
+        } else {
+            let is_default = default.is_some() && own.is_none_or(|own| Some(own) == default);
+            self.default_press(part, provider, is_default)
+        };
+        let makes = press == Some(Press::Make);
+        let warns = if makes { own } else { default }.is_some_and(permission_mode::skips_approvals);
+        let text = if warns && !makes && self.default_reaches_everywhere(provider) {
+            format!(
+                "New {label} chats skip approval checks, also from your phone and the command line."
+            )
+        } else if warns {
+            format!(
+                "New {label} chats you start here {}skip approval checks, but not those from your phone, the command line or automations.",
+                if makes { "will " } else { "" }
+            )
+        } else if set {
+            format!(
+                "Default for new {label} chats\n{}",
+                default.map_or_else(
+                    || format!("{label}’s own permissions"),
+                    |mode| permission_mode::label(provider, mode).to_owned()
+                )
+            )
+        } else {
+            // Nothing to make of plan mode, which no new chat starts in.
+            press.as_ref()?;
+            format!("New {label} chats start with what you used last.")
+        };
+        Some(DefaultFooter {
+            part,
+            text,
+            warns,
             press,
         })
+    }
+
+    /// What the button does, where the chat's choice `is_default` or could be.
+    fn default_press(
+        &self,
+        part: DefaultPart,
+        provider: Provider,
+        is_default: bool,
+    ) -> Option<Press> {
+        if self.default_is_the_devices(part, provider) {
+            let device = conversation_place();
+            (!is_default)
+                .then(|| Press::Elsewhere(format!("Set in cagents on {device}. Change it there.")))
+        } else if is_default {
+            Some(Press::Remove)
+        } else {
+            Some(Press::Make)
+        }
+    }
+
+    /// Whether the device this window works on has a default of its own,
+    /// which holds for every chat it runs.
+    fn default_is_the_devices(&self, part: DefaultPart, provider: Provider) -> bool {
+        self.account_ui
+            .device_new_agents()
+            .is_some_and(|device| sets(device, part, provider))
+    }
+
+    /// Whether `provider`'s default permissions hold for a chat started away
+    /// from this computer's windows too, as those chosen in the settings of
+    /// an older cagents do even where they skip approvals.
+    fn default_reaches_everywhere(&self, provider: Provider) -> bool {
+        self.default_is_the_devices(DefaultPart::PermissionMode, provider)
+            || Defaults::elsewhere(&self.settings).sets_permission_mode(provider)
     }
 
     /// The agent, model and effort a new chat of `provider` starts with:
@@ -172,8 +225,9 @@ impl Cagents {
                 .iter()
                 .find(|model| model.id == id)
                 .map_or_else(|| id.to_owned(), |model| model.label.clone()),
-            None => new_chats_settings::default_model_name(models, catalog)
-                .unwrap_or_else(|| "its default model".into()),
+            None => {
+                default_model_name(models, catalog).unwrap_or_else(|| "its default model".into())
+            }
         };
         let effort = resolved
             .reasoning
@@ -186,146 +240,72 @@ impl Cagents {
         start
     }
 
-    /// What `provider`'s new chats may do as they start: `now` that the
-    /// chat's own choice is the default, or as they `will` skip approval
-    /// checks once it is.
-    fn default_permissions(
-        &self,
-        defaults: &Defaults,
-        provider: Provider,
-        now: bool,
-        will: bool,
-    ) -> String {
-        let label = provider.label();
-        let adverb = if now {
-            "now "
-        } else if will {
-            "will "
-        } else {
-            ""
-        };
-        let offered = self.startable_modes(provider);
-        let starts_in = defaults.permission_mode(provider, &offered);
-        if will || starts_in.mode.is_some_and(permission_mode::skips_approvals) {
-            return format!(
-                "New {label} chats {adverb}skip approval checks, also from your phone and the command line."
-            );
-        }
-        match starts_in.mode {
-            Some(mode) => format!(
-                "New {label} chats {adverb}start in {}.",
-                permission_mode::label(provider, mode)
-            ),
-            None if starts_in.must_choose() => {
-                format!("New {label} chats wait for you to choose their permissions.")
-            }
-            None => format!("New {label} chats start with {label}’s own permissions."),
-        }
-    }
-
     /// Starts new chats with what `target`'s chat runs, by the menu `part`
     /// was pressed in.
     pub(super) fn make_default(&mut self, target: Target, part: DefaultPart) -> Task<Message> {
-        let before = self.new_chat_defaults();
-        if !before.are_set() || matches!(self.new_chats_scope(), NewChatsScope::Device(_)) {
-            return Task::none();
-        }
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
         };
         let provider = runtime.session.launch.provider;
-        let replaced = match part {
+        let chosen = runtime.model_preference();
+        let mode = runtime.startable_permission_mode().map(str::to_owned);
+        self.change_default(part, provider, |settings| match part {
             DefaultPart::Model => {
-                let chosen = runtime.model_preference();
-                let replaced = Replaced::Model {
-                    provider,
-                    harness: before.chosen_harness(),
-                    preference: default_preference(&before, provider),
-                };
-                self.settings.set_new_agent_harness(Some(provider));
-                self.set_model_preference(provider, chosen);
-                replaced
+                let (model, effort) = chosen.unzip();
+                settings.make_default_model(provider, model, effort.flatten());
             }
             DefaultPart::PermissionMode => {
-                let Some(mode) = runtime.startable_permission_mode().map(str::to_owned) else {
-                    return Task::none();
-                };
-                let replaced = Replaced::PermissionMode {
-                    provider,
-                    mode: self
-                        .settings
-                        .chat_permission_mode(provider)
-                        .map(str::to_owned),
-                };
-                self.settings.set_chat_permission_mode(provider, &mode);
-                replaced
-            }
-        };
-        if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.replaced_default = Some(replaced);
-        }
-        self.default_made(&before, part, provider)
-    }
-
-    /// Puts back what the last "Make default" in `target`'s open menu took
-    /// the place of.
-    pub(super) fn undo_default(&mut self, target: Target) -> Task<Message> {
-        let before = self.new_chat_defaults();
-        if !before.are_set() || matches!(self.new_chats_scope(), NewChatsScope::Device(_)) {
-            return Task::none();
-        }
-        let Some(replaced) = self
-            .chat_runtime_mut(target)
-            .and_then(|runtime| runtime.replaced_default.take())
-        else {
-            return Task::none();
-        };
-        let (part, provider) = match replaced {
-            Replaced::Model {
-                provider,
-                harness,
-                preference,
-            } => {
-                self.settings.set_new_agent_harness(harness);
-                self.set_model_preference(provider, preference);
-                (DefaultPart::Model, provider)
-            }
-            Replaced::PermissionMode { provider, mode } => {
-                match mode {
-                    Some(mode) => {
-                        self.settings.set_chat_permission_mode(provider, &mode);
-                    }
-                    None => {
-                        self.settings.clear_chat_permission_mode(provider);
-                    }
+                if let Some(mode) = mode {
+                    settings.make_default_permission_mode(provider, &mode);
                 }
-                (DefaultPart::PermissionMode, provider)
             }
+        })
+    }
+
+    /// Starts new chats with what is used last again.
+    pub(super) fn remove_default(&mut self, target: Target, part: DefaultPart) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime(target) else {
+            return Task::none();
         };
-        self.default_made(&before, part, provider)
+        let provider = runtime.session.launch.provider;
+        self.change_default(part, provider, |settings| match part {
+            DefaultPart::Model => settings.remove_default_model(),
+            DefaultPart::PermissionMode => settings.remove_default_permission_mode(provider),
+        })
     }
 
-    fn set_model_preference(&mut self, provider: Provider, preference: ModelPreference) {
-        let (model, effort) = preference.unzip();
-        self.settings
-            .set_chat_model_preference(provider, model, effort.flatten());
-    }
-
-    fn default_made(
+    fn change_default(
         &mut self,
-        before: &Defaults,
         part: DefaultPart,
         provider: Provider,
+        change: impl FnOnce(&mut AppSettings),
     ) -> Task<Message> {
-        // Chosen anew, a model is tried again where a launch refused it.
-        if part == DefaultPart::Model {
-            self.chat_ui.rejected_draft_models.remove(&provider);
+        if self.default_is_the_devices(part, provider) {
+            return Task::none();
         }
-        let changed = self.new_chat_defaults_changed(before);
-        let choices = match part {
-            DefaultPart::Model => vec![ChatPreference::Harness, ChatPreference::Model(provider)],
-            DefaultPart::PermissionMode => vec![ChatPreference::PermissionMode(provider)],
+        let before = self.new_chat_defaults();
+        change(&mut self.settings);
+        let choice = match part {
+            DefaultPart::Model => {
+                // Chosen anew, a model is tried again where a launch refused it.
+                self.chat_ui.rejected_draft_models.remove(&provider);
+                ChatPreference::Model(provider)
+            }
+            DefaultPart::PermissionMode => ChatPreference::PermissionMode(provider),
         };
-        Task::batch([self.save_new_chat_choices(choices), changed])
+        let changed = self.new_chat_defaults_changed(&before);
+        Task::batch([
+            self.save_new_chat_choices([ChatPreference::NewAgents, choice]),
+            changed,
+        ])
+    }
+}
+
+/// Whether `defaults` has one for the `part` that `provider`'s chats start
+/// with.
+fn sets(defaults: &Defaults, part: DefaultPart, provider: Provider) -> bool {
+    match part {
+        DefaultPart::Model => defaults.sets_start(),
+        DefaultPart::PermissionMode => defaults.sets_permission_mode(provider),
     }
 }

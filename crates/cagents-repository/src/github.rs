@@ -29,6 +29,7 @@ pub mod checkout;
 #[cfg(feature = "host")]
 mod command_context;
 mod conditional;
+pub mod issue_status;
 pub mod merging;
 mod numbered;
 mod objections;
@@ -1252,6 +1253,19 @@ pub trait GitHubReviewApi: Send + Sync {
         ))
     }
 
+    /// Comments on the pull request itself, outside any review.
+    fn add_comment(
+        &self,
+        _repository: &GitHubRepoKey,
+        _pull_request_id: &str,
+        _body: &str,
+        _cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        Err(GitHubError::Inspection(
+            "Comments are unavailable with this review service".into(),
+        ))
+    }
+
     fn reply_to_thread(
         &self,
         repository: &GitHubRepoKey,
@@ -2258,6 +2272,69 @@ impl<E: ProcessExecutor> GitHubService<E> {
         })
     }
 
+    /// Like [`Self::graphql`], for a request about several things at once: the
+    /// errors GitHub gave beside its data are returned with it, for the caller
+    /// to tell by their `path` which answers they leave incomplete.
+    fn graphql_with_errors(
+        &self,
+        repository: &GitHubRepoKey,
+        query: &str,
+        variables: Vec<(&str, GraphQlValue)>,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<(serde_json::Value, Vec<serde_json::Value>), GitHubError> {
+        self.with_transport_scope(&repository.authority(), "graphql", || {
+            let authority = repository.authority();
+            repository.validate()?;
+            if let Some(limit) = polling::rate_limit(&authority) {
+                return Err(GitHubError::RateLimited { limit });
+            }
+            let command = self
+                .graphql_command(repository, query, variables)
+                .timeout(timeout);
+            let output = self
+                .execute(&command, cancellation)
+                .map_err(GitHubError::from);
+            if let Ok(output) = &output
+                && let Some((data, errors)) = partial_data(graphql_body(&output.stdout))
+            {
+                let headers =
+                    &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
+                let headers = String::from_utf8_lossy(headers);
+                // Titles in the data can say anything; only errors and headers
+                // speak of a limit.
+                let refused = errors
+                    .iter()
+                    .any(|error| polling::classify(&error.to_string(), polling::now()).is_some());
+                let said = if refused {
+                    format!("{headers}\n{}", serde_json::Value::from(errors.clone()))
+                } else {
+                    headers.into_owned()
+                };
+                match polling::classify(&said, polling::now()) {
+                    Some(limit) => {
+                        let error = GitHubError::RateLimited { limit };
+                        polling::failed(&authority, &error);
+                        if refused {
+                            return Err(error);
+                        }
+                    }
+                    None => polling::succeeded(&authority),
+                }
+                return Ok((data, errors));
+            }
+            let output = charge_host(
+                repository,
+                output.and_then(|output| self.checked_output(output, repository)),
+            )?;
+            let result = attach_process(parse_graphql(&output.stdout), &output);
+            if let Err(error) = &result {
+                polling::failed(&authority, error);
+            }
+            result.map(|data| (data, Vec::new()))
+        })
+    }
+
     fn pull_request_variables(key: &PullRequestKey) -> Vec<(&'static str, GraphQlValue)> {
         vec![
             ("owner", key.repository.owner.as_str().into()),
@@ -2603,18 +2680,39 @@ impl<E: ProcessExecutor> GitHubService<E> {
         command: &CommandSpec,
         cancellation: &CancellationToken,
     ) -> Result<ProcessOutput, ProcessFailure> {
-        let _permit = GH_PERMITS
-            .acquire(cancellation)
-            .ok_or_else(|| ProcessFailure {
-                kind: ProcessFailureKind::Cancelled,
-                program: command.program.clone(),
-                exit_code: None,
-                signal: None,
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-                message: "operation was cancelled before launch".into(),
-                started: false,
-            })?;
+        self.execute_by(command, None, cancellation)
+    }
+
+    /// As [`Self::execute`], starting nothing from `start_by` on: the wait for
+    /// a permit has no bound of its own.
+    fn execute_by(
+        &self,
+        command: &CommandSpec,
+        start_by: Option<Instant>,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        let not_started = |kind, message: &str| ProcessFailure {
+            kind,
+            program: command.program.clone(),
+            exit_code: None,
+            signal: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            message: message.into(),
+            started: false,
+        };
+        let _permit = GH_PERMITS.acquire(cancellation).ok_or_else(|| {
+            not_started(
+                ProcessFailureKind::Cancelled,
+                "operation was cancelled before launch",
+            )
+        })?;
+        if start_by.is_some_and(|start_by| Instant::now() >= start_by) {
+            return Err(not_started(
+                ProcessFailureKind::Refused,
+                "It wasn't sent: GitHub took too long to answer what came before it. Try again.",
+            ));
+        }
         let output = self.executor.execute(command, cancellation)?;
         // The installed coordinator can refuse before it execs the real gh.
         // This reserved exit/protocol is proof a mutation was not submitted;
@@ -2761,14 +2859,15 @@ impl<E: ProcessExecutor> GitHubService<E> {
         self.mutate_within(repository, mutation, variables, payload, None, cancellation)
     }
 
-    /// As [`Self::mutate`], taking at most `timeout` rather than the default.
+    /// As [`Self::mutate`], sent before the first of `bounds` or not at all,
+    /// and taking at most the second rather than the default.
     fn mutate_within(
         &self,
         repository: &GitHubRepoKey,
         mutation: &str,
         variables: Vec<(&str, GraphQlValue)>,
         payload: &str,
-        timeout: Option<Duration>,
+        bounds: Option<(Instant, Duration)>,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<serde_json::Value>, GitHubError> {
         self.with_transport_scope(&repository.authority(), "graphql", || {
@@ -2777,10 +2876,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 return Err(GitHubError::RateLimited { limit });
             }
             let mut command = self.graphql_command(repository, mutation, variables);
-            if let Some(timeout) = timeout {
+            if let Some((_, timeout)) = bounds {
                 command = command.timeout(timeout);
             }
-            let output = match self.execute(&command, cancellation) {
+            let send_by = bounds.map(|(send_by, _)| send_by);
+            let output = match self.execute_by(&command, send_by, cancellation) {
                 Ok(output) => output,
                 Err(failure) if failure.started => {
                     return Ok(ReviewMutationOutcome::OutcomeUnknown { failure });
@@ -3243,6 +3343,25 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Vec<(String, Result<ReviewMutationOutcome<()>, GitHubError>)> {
         self.viewed_batch(repository, pr, paths, viewed, cancellation)
+    }
+
+    fn add_comment(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_request_id: &str,
+        body: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        validate_node_id("pull_request_id", pull_request_id)?;
+        validate_comment_body(body)?;
+        let outcome = self.mutate(
+            repository,
+            "mutation($pull:ID!,$body:String!){addComment(input:{subjectId:$pull,body:$body}){clientMutationId}}",
+            vec![("pull", pull_request_id.into()), ("body", body.into())],
+            "/addComment",
+            cancellation,
+        )?;
+        Ok(outcome.map(drop))
     }
 
     fn reply_to_thread(
@@ -3711,6 +3830,17 @@ fn not_found_data(output: &[u8], repository_may_be_missing: bool) -> Option<serd
                 .is_some_and(|path| found_parent(path) || missing_repository(path))
     };
     (data.is_object() && !errors.is_empty() && errors.iter().all(not_found)).then_some(data)
+}
+
+/// The data and the errors of a GraphQL envelope that has both.
+fn partial_data(output: &[u8]) -> Option<(serde_json::Value, Vec<serde_json::Value>)> {
+    let mut envelope: serde_json::Value = serde_json::from_slice(output).ok()?;
+    let envelope = envelope.as_object_mut()?;
+    let data = envelope.remove("data").filter(|data| data.is_object())?;
+    match envelope.remove("errors")? {
+        serde_json::Value::Array(errors) if !errors.is_empty() => Some((data, errors)),
+        _ => None,
+    }
 }
 
 fn parse_graphql(output: &[u8]) -> Result<serde_json::Value, GitHubError> {

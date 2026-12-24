@@ -11,7 +11,8 @@
 //! 4. the title its provider wrote about the conversation. What a provider
 //!    calls every new conversation, or picks at random, is not one: see
 //!    [`crate::agent::muse::Opening`] and the ACP adapter's placeholders;
-//! 5. a short form of the first thing asked in it ([`request_title`]);
+//! 5. a short form of the first thing asked in it ([`request_title`]), which
+//!    aims at the thirty-odd characters a sidebar row shows;
 //! 6. [`NEW_CHAT`].
 //!
 //! A given name stays until whoever gave it changes or clears it. The
@@ -104,9 +105,17 @@ pub fn channel_title(text: &str) -> Option<String> {
     Some(format!("{}…", shortened.trim_end()))
 }
 
+/// The longest a request's line names its conversation whole.
+const SHORT_WHOLE: usize = 45;
+/// How much of a longer one names it.
+const SHORT: usize = 36;
+/// Fewer characters than this seldom say what was asked.
+const SHORT_LEAST: usize = 16;
+
 /// The short form of a request that names the conversation it opens: the line
 /// [`channel_title_from_prompt`] picks, else, for a request too short to read
-/// as a task, such as "Refactor", its first line with words.
+/// as a task, such as "Refactor", its first line with words. A long line is
+/// cut to its first [`SHORT`] characters or so.
 pub fn request_title(prompt: &str) -> Option<String> {
     request_title_with_images(prompt, false)
 }
@@ -115,8 +124,87 @@ pub fn request_title(prompt: &str) -> Option<String> {
 pub fn request_title_with_images(prompt: &str, has_image: bool) -> Option<String> {
     let mut lines = candidates(prompt, has_image).peekable();
     let first = lines.peek().map(|(_, title)| title.clone());
-    best_task(lines).or(first)
+    best_task(lines).or(first).map(shortened)
 }
+
+/// `title`, a request's line, less what a list of chats has no room for. The
+/// links go first, then what follows the first sentence or gives its reasons,
+/// then whole words from the end.
+fn shortened(title: String) -> String {
+    if title.chars().count() <= SHORT_WHOLE {
+        return title;
+    }
+    let short = without_links(&title).map_or_else(|| cut_short(&title), |text| cut_short(&text));
+    // A title that names no task gives way to a later message's.
+    if names_task(&title) && !names_task(&short) {
+        return title;
+    }
+    short
+}
+
+/// `title` without its bare links, or `None` when it has none or little else.
+fn without_links(title: &str) -> Option<String> {
+    let is_link = |word: &&str| word.contains("://");
+    title.split(' ').any(|word| is_link(&word)).then_some(())?;
+    let rest = title
+        .split(' ')
+        .filter(|word| !is_link(word))
+        .collect::<Vec<_>>()
+        .join(" ");
+    has_task_words(&rest).then_some(rest)
+}
+
+fn cut_short(title: &str) -> String {
+    if title.chars().count() <= SHORT_WHOLE {
+        return title.to_owned();
+    }
+    // The words that fit, each with where it starts.
+    let end = title
+        .char_indices()
+        .nth(SHORT)
+        .map_or(title.len(), |(end, _)| end);
+    let mut kept = &title[..end];
+    if !title[end..].starts_with(' ') {
+        match kept.rfind(' ') {
+            Some(space) if kept[..space].chars().count() >= SHORT_LEAST => kept = &kept[..space],
+            // One long word, or a script that puts no spaces between them.
+            _ => return format!("{}…", kept.trim_end()),
+        }
+    }
+    let mut start = 0;
+    let next = title[kept.len()..].split_whitespace().next();
+    for word in kept.split(' ').chain(next) {
+        let before = title[..start].trim_end();
+        if before.chars().count() >= SHORT_LEAST
+            && (before.ends_with(['.', '!', '?', ';'])
+                || word == "–"
+                || word == "—"
+                || AFTERTHOUGHTS.contains(&word))
+        {
+            // What was asked is whole, so nothing says it was cut.
+            return before
+                .trim_end_matches(['.', '!', ';', ',', ':'])
+                .to_owned();
+        }
+        start += word.len() + 1;
+    }
+    while let Some((before, last)) = kept.rsplit_once(' ')
+        && before.chars().count() >= SHORT_LEAST
+        && LINKING_WORDS.contains(&last.to_ascii_lowercase().as_str())
+    {
+        kept = before;
+    }
+    format!("{}…", kept.trim_end_matches([',', ';', ':', '.', '-', ' ']))
+}
+
+/// What opens the reasons and conditions of a request already made.
+const AFTERTHOUGHTS: &[&str] = &["so", "because", "since", "but", "unless", "whereas"];
+
+/// Words that say nothing at the end of a cut title.
+const LINKING_WORDS: &[&str] = &[
+    "a", "an", "the", "of", "to", "in", "on", "at", "for", "and", "or", "with", "by", "from",
+    "that", "is", "are", "as", "its", "their", "our", "my", "this", "when", "which",
+];
 
 /// Whether a request's short form names a task, so no later message of the
 /// conversation replaces it.
@@ -367,6 +455,11 @@ fn strip_courtesy(line: &str) -> &str {
             "could you ",
             "i want you to ",
             "i'd like you to ",
+            "i would like you to ",
+            "i need you to ",
+            "we need to ",
+            "we should ",
+            "let's ",
             "help me ",
         ],
     )
@@ -976,10 +1069,53 @@ mod tests {
             "Work out why the first paint of a long conversation takes so long and then make it quicker",
         )
         .unwrap();
-        assert_eq!(
-            title,
-            "Work out why the first paint of a long conversation takes so long and then make…"
-        );
+        assert_eq!(title, "Work out why the first paint…");
+    }
+
+    #[test]
+    fn a_requests_short_form_keeps_its_first_words() {
+        for (prompt, title) in [
+            // What a row holds stays whole.
+            (
+                "Fix the token refresh race in the client",
+                "Fix the token refresh race in the client",
+            ),
+            (
+                "We need to fix the token refresh race, which signs people out twice a day",
+                "Fix the token refresh race…",
+            ),
+            // A request whose reasons follow it is whole without them.
+            (
+                "Fix the token refresh race because it signs people out",
+                "Fix the token refresh race",
+            ),
+            (
+                "Fix the token refresh race. It signs people out twice a day",
+                "Fix the token refresh race",
+            ),
+            (
+                "Compare https://example.org/a/very/long/link/to/a/build with the last release",
+                "Compare with the last release",
+            ),
+            // An opening too short to say anything is not the request.
+            (
+                "In the list, but only there, the titles of long chats are cut off",
+                "In the list, but only there…",
+            ),
+            (
+                "Review abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz",
+                "Review abcdefghijklmnopqrstuvwxyzabc…",
+            ),
+        ] {
+            let short = request_title(prompt).unwrap();
+            assert_eq!(short, title, "{prompt:?}");
+            assert_eq!(request_title(&short).as_deref(), Some(title), "{prompt:?}");
+        }
+        let unspaced = request_title(&"修复登录刷新竞态问题".repeat(6)).unwrap();
+        assert_eq!(unspaced.chars().count(), SHORT + 1);
+        // A name someone or a provider gave is not a request.
+        let given = "Work out why the first paint of a long conversation takes so long";
+        assert_eq!(channel_title(given).as_deref(), Some(given));
     }
 
     /// Only a chat that opened with something that names no task is renamed
@@ -1237,6 +1373,11 @@ Review irrelevant expanded context";
         }
         assert_eq!(
             channel_title_from_prompt("[Image 206] Please fix the spacing [Image 207]").as_deref(),
+            Some("Fix the spacing")
+        );
+        // As the new-chat box names its pictures.
+        assert_eq!(
+            channel_title_from_prompt("[Image 1] [Image 2]\nPlease fix the spacing").as_deref(),
             Some("Fix the spacing")
         );
         assert_eq!(

@@ -66,10 +66,20 @@ fn a_row_says_what_the_command_runs_on_or_asks_for() {
         detail(&ask, &here),
         "app · main · Asks for \u{201c}Question\u{201d}"
     );
-    // With nothing to run on yet, the row says what the command does.
+    // With no project selected, the row says that it needs one.
+    assert_eq!(detail(&tidy, &Context::default()), "Needs a project");
+    assert_eq!(
+        detail(&ask, &Context::default()),
+        "Needs a project · Asks for \u{201c}Question\u{201d}"
+    );
+    // A project with no name to show yet leaves what the command does.
     let mut tidy = tidy;
     tidy.description = "Tidies the workspace".into();
-    assert_eq!(detail(&tidy, &Context::default()), "Tidies the workspace");
+    let unnamed = Context {
+        label: None,
+        ..here
+    };
+    assert_eq!(detail(&tidy, &unnamed), "Tidies the workspace");
 }
 
 #[test]
@@ -304,6 +314,26 @@ fn done_closes_the_palette() {
     let _ = app.update_command_run(Action::Done);
     assert!(app.palette.command_run.is_none());
     assert!(app.palette.query.is_none());
+}
+
+/// The daemon answers a run before this window hears of its agent, so Open
+/// agent pressed at once waits for it rather than asking for a second press.
+#[test]
+fn open_agent_opens_the_agent_as_soon_as_the_window_hears_of_it() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone()]);
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    let _ = app.update_command_run(Action::Choose(tidy.id));
+    let agent = crate::agent_execution::Agent::fixture_placed_in(crate::model::ChannelId::new());
+    let _ = app.update_command_run(Action::OpenAgent(agent.id));
+    assert_eq!(flow(&app).awaited, Some(agent.id));
+    assert_eq!(app.open_awaited_agent().units(), 0, "nothing to open yet");
+
+    app.workspace_model.agents.push(agent.clone());
+    assert_ne!(app.open_awaited_agent().units(), 0);
+    assert_eq!(app.open_awaited_agent().units(), 0, "asked for once");
+    let _ = app.update_command_run(Action::OpenAgent(agent.id));
+    assert!(app.palette.query.is_none(), "the palette makes way for it");
 }
 
 #[test]

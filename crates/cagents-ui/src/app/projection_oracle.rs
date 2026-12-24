@@ -449,7 +449,9 @@ impl Cagents {
                     | Message::RunCommand(
                         workspace_widget::GlobalShortcut::CommandPalette
                             | workspace_widget::GlobalShortcut::RunSavedCommand
+                            | workspace_widget::GlobalShortcut::QuickChat
                     )
+                    | Message::QuickChat(_)
                     | Message::ResumeConversation(
                         resume_ui::Action::Query(_)
                             | resume_ui::Action::Reach(_)

@@ -532,6 +532,22 @@ impl Adapter for Claude {
         }
     }
 
+    fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
+        if self.history_only {
+            return Err(READ_ONLY.into());
+        }
+        // Claude Code's stop reaches whichever turn it runs when it reads it.
+        // What the person queued starts by itself once this turn ends, so a
+        // stop that comes late could end that instead.
+        if !self.queued.is_empty() {
+            return Err(crate::chat::protocol::PERSON_QUEUED.into());
+        }
+        if !self.turn_start.is_started() {
+            return Err("Claude Code has no turn under way to stop".into());
+        }
+        self.interrupt(StopBy::Daemon)
+    }
+
     fn interrupt_by_owner(
         &mut self,
         _run: Option<crate::model::RunId>,
@@ -600,8 +616,11 @@ impl Adapter for Claude {
                 }
                 // A Stop is taking it out of the queue already: it leaves
                 // rather than being held.
+                let held = self.holds_for_reader();
                 if self.take_back_from_stop(&id) {
-                    return Ok(Step::default());
+                    let mut step = Step::default();
+                    self.publish_hold_change(held, &mut step);
+                    return Ok(step);
                 }
                 self.control(json!({"subtype":"cancel_async_message", "message_uuid":id}))
             }
@@ -907,7 +926,9 @@ impl Adapter for Claude {
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
+        let held = self.holds_for_reader();
         let mut step = self.receive_frame(frame)?;
+        self.publish_hold_change(held, &mut step);
         step.events.retain_mut(|event| {
             if let Event::Subagent {
                 id,

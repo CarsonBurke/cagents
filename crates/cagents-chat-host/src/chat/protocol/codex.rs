@@ -19,11 +19,12 @@ use crate::chat::{
 use serde_json::{Value, json};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     path::PathBuf,
 };
 
 mod adapter;
+mod ends;
 mod events;
 mod images;
 mod reports;
@@ -678,11 +679,13 @@ fn create_inner(
             alias,
             cwd: launch.recipe.working_directory.clone(),
             expected_home,
+            stopped_by_updates: super::turns_stopped_by_updates(),
             next_id: 0,
             pending: BTreeMap::new(),
             requests: BTreeMap::new(),
             request_limit_notified: false,
             terminals: terminals::Terminals::new(joined_server),
+            ends: ends::Ends::default(),
             active_items: BTreeMap::new(),
             unknown_kinds: BTreeMap::new(),
             output_streams: BTreeMap::new(),
@@ -738,6 +741,7 @@ fn create_inner(
             history_loading: false,
             history_refresh: false,
             queue_available: true,
+            queue_delete_unsupported: false,
             queue_stale: false,
             queue_listing: Vec::new(),
             queue_cursors: std::collections::BTreeSet::new(),
@@ -1181,11 +1185,14 @@ struct Codex {
     alias: Option<PathBuf>,
     cwd: PathBuf,
     expected_home: PathBuf,
+    /// The turns updates interrupted, in any conversation.
+    stopped_by_updates: HashSet<String>,
     next_id: u64,
     pending: BTreeMap<String, Pending>,
     requests: BTreeMap<String, PendingRequest>,
     request_limit_notified: bool,
     terminals: terminals::Terminals,
+    ends: ends::Ends,
     active_items: BTreeMap<String, Item>,
     /// For each running file change, the entries whose kind this version
     /// doesn't know, by their place in its changes, with the kind as Codex
@@ -1276,6 +1283,8 @@ struct Codex {
     history_loading: bool,
     history_refresh: bool,
     queue_available: bool,
+    /// The app-server has a queue but no way to take a message out of it.
+    queue_delete_unsupported: bool,
     queue_stale: bool,
     queue_listing: Vec<chat::QueuedMessage>,
     queue_cursors: std::collections::BTreeSet<String>,
@@ -2299,7 +2308,7 @@ fn parse_item_with_windows(
         "userMessage" => {
             let mut items = Vec::new();
             let contents = array(value, "content")?;
-            let mut synthetic = std::collections::HashSet::new();
+            let mut synthetic = HashSet::new();
             let mut references = std::collections::HashMap::new();
             let mut unverified = std::collections::HashMap::new();
             for (index, pair) in contents.windows(2).enumerate() {

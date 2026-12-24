@@ -635,6 +635,7 @@ impl Draft {
             value.fill(&automation.definition);
         }
         value.preselect_account();
+        value.reveal_hidden_settings();
         value.refresh_timezone_matches();
         value.baseline = Some(value.values());
         value
@@ -649,8 +650,6 @@ impl Draft {
             definition.agent.reasoning_effort.as_deref(),
         );
         self.permission = definition.agent.permission_mode.clone().unwrap_or_default();
-        self.advanced = (!self.permission.is_empty() && !definition.when.answers_prompts())
-            || definition.precheck.is_some();
         self.provider = provider_index(definition.agent.provider).unwrap_or_default();
         self.account = self
             .accounts
@@ -737,6 +736,7 @@ impl Draft {
         self.provider = index;
         self.preselect_account();
         self.choose_model(ModelChoice::Default, models);
+        self.reveal_hidden_settings();
         self.baseline = Some(self.values());
     }
 
@@ -828,6 +828,7 @@ impl Draft {
         let target = targets.first()?.target.clone();
         draft.fill(&builtin::default(key, target)?);
         draft.preselect_account();
+        draft.reveal_hidden_settings();
         draft.baseline = Some(draft.values());
         Some(draft)
     }
@@ -863,6 +864,7 @@ impl Draft {
             self.reuse_minutes = minutes;
         }
         self.preselect_account();
+        self.reveal_hidden_settings();
         true
     }
 
@@ -899,13 +901,9 @@ impl Draft {
             .then(|| timezone_matches(query, 6));
     }
 
-    /// Unless the reader picked one, the account is the target's default for
-    /// the provider, as a new conversation there would use, or the provider's
-    /// only account.
-    fn preselect_account(&mut self) {
-        if self.account_chosen {
-            return;
-        }
+    /// The account a new conversation in the target would use: its default
+    /// for the provider, or else the provider's only one.
+    fn default_account(&self) -> Option<usize> {
         let provider = provider(self.provider);
         let default = self
             .target
@@ -917,11 +915,50 @@ impl Draft {
             .enumerate()
             .filter(|(_, account)| account.provider == provider);
         let only = candidates.clone().nth(1).is_none();
-        self.account = candidates
+        candidates
             .clone()
             .find(|(_, account)| Some(&account.id) == default)
             .or_else(|| candidates.next().filter(|_| only))
-            .map(|(index, _)| index);
+            .map(|(index, _)| index)
+    }
+
+    /// Unless the reader picked one, the account is the default one.
+    fn preselect_account(&mut self) {
+        if !self.account_chosen {
+            self.account = self.default_account();
+        }
+    }
+
+    /// Whether it can't be saved until something under "Show more settings"
+    /// is chosen.
+    fn needs_hidden_choice(&self) -> bool {
+        self.account.is_none()
+            || (self.answers_prompts()
+                && crate::automations::prompts::read_only_mode(provider(self.provider)).is_none())
+    }
+
+    /// Opens "Show more settings" when something there was chosen, so that it
+    /// is seen, or has to be. A saved automation's name is above it.
+    fn reveal_hidden_settings(&mut self) {
+        self.advanced = self.needs_hidden_choice()
+            || self.provider != 0
+            || self.account != self.default_account()
+            || !self.launch.model.is_empty()
+            || self.launch.effort.is_some()
+            || (!self.permission.is_empty() && !self.answers_prompts())
+            || self.precheck
+            || self.reuse
+            || self.visibility != Visibility::default();
+    }
+
+    /// Whether a refusal to save is about something under "Show more
+    /// settings": a model's effort, or anything once what, when and where are
+    /// filled in.
+    fn refused_for_hidden_setting(&self, models: &Models) -> bool {
+        self.launch.check(provider(self.provider), models).is_err()
+            || (!self.prompt.text().trim().is_empty()
+                && self.target.is_some()
+                && (self.trigger != 0 || self.schedule().is_ok()))
     }
 
     #[cfg(test)]
@@ -1218,10 +1255,10 @@ pub struct State {
     // The newest firing learned from an authoritative first history page.
     // Older pages and detail reads may update it, but cannot replace it.
     last_firings: BTreeMap<Uuid, (u64, Uuid)>,
-    // Automations whose newest firing read, still accepted, waits for an
-    // agent slot. The list's summaries carry only the state, so a row reads
-    // the wait from here until its state moves on.
-    awaiting_slot: Tracked<BTreeSet<Uuid>>,
+    // What each automation's newest firing read, still accepted, waits for:
+    // an agent slot, or its account. The list's summaries carry only the
+    // state, so a row reads the wait from here until its state moves on.
+    waits: Tracked<BTreeMap<Uuid, &'static str>>,
     more: bool,
     after: Option<Uuid>,
     loaded_list_refresh: Option<LoadedListRefresh>,
@@ -1582,6 +1619,16 @@ impl State {
                 .is_none_or(|(_, pending)| pending.background_read())
     }
 
+    /// Makes way for a notice that opens an automation itself: what was being
+    /// read behind it is let go, and so is an open receipt.
+    pub fn make_way(&mut self) {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.pending = None;
+        self.history_refresh = None;
+        self.lifecycle_notice = None;
+        self.clear_error();
+    }
+
     /// Adopt only the exact authorized historical receipt. No definition or
     /// latest-row fallback is needed, including for a removed automation.
     pub fn show_lifecycle_receipt(
@@ -1772,41 +1819,41 @@ impl State {
         if let Some(row) = self.rows.iter_mut().find(|row| row.id == firing.automation) {
             row.last_state = Some(firing.state);
             self.last_firings.insert(firing.automation, key);
-            if firing.awaits_agent_slot() {
-                self.awaiting_slot.insert(firing.automation);
-            } else {
-                self.end_slot_wait(firing.automation);
+            match firing.waits_for() {
+                Some(label) => {
+                    self.waits.insert(firing.automation, label);
+                }
+                None => self.end_wait(firing.automation),
             }
         }
     }
 
-    fn end_slot_wait(&mut self, automation: Uuid) {
-        if self.awaiting_slot.contains(&automation) {
-            self.awaiting_slot.remove(&automation);
+    fn end_wait(&mut self, automation: Uuid) {
+        if self.waits.contains_key(&automation) {
+            self.waits.remove(&automation);
         }
     }
 
-    /// Forgets a slot wait read earlier once the list says the automation's
+    /// Forgets a wait read earlier once the list says the automation's
     /// newest run is no longer accepted and active: the wait ended, and a later
     /// run must be read again before it reads as one.
-    fn forget_slot_wait(&mut self, row: &Summary) {
+    fn forget_wait(&mut self, row: &Summary) {
         if row.last_state != Some(crate::automations::FiringState::Accepted)
             || row.active_firing.is_none()
         {
-            self.end_slot_wait(row.id);
+            self.end_wait(row.id);
         }
     }
 
-    /// How a list row's newest run reads: a wait for an agent slot this pane
-    /// has read says so; otherwise the summary's state.
+    /// How a list row's newest run reads: a wait this pane has read says what
+    /// for; otherwise the summary's state.
     fn last_label(&self, row: &Summary) -> &'static str {
+        let waits = row
+            .active_firing
+            .filter(|_| row.last_state == Some(crate::automations::FiringState::Accepted))
+            .and_then(|_| self.waits.get(&row.id));
         match row.last_state {
-            Some(crate::automations::FiringState::Accepted)
-                if row.active_firing.is_some() && self.awaiting_slot.contains(&row.id) =>
-            {
-                crate::automations::AWAITING_AGENT_SLOT
-            }
-            Some(state) => state.label(),
+            Some(state) => waits.copied().unwrap_or_else(|| state.label()),
             None => "No runs",
         }
     }
@@ -1840,7 +1887,7 @@ impl State {
         self.rows
             .retain(|row| !in_range(row.id) || listed.contains(&row.id));
         for row in rows {
-            self.forget_slot_wait(&row);
+            self.forget_wait(&row);
             if let Some(current) = self.rows.iter_mut().find(|loaded| loaded.id == row.id) {
                 self.last_firings.remove(&row.id);
                 *current = row;
@@ -2753,6 +2800,13 @@ impl State {
                     // open, so a poll's success must not erase why it did not.
                     let opening_run = matches!(pending, Pending::ViewRun) && self.run.is_none();
                     self.set_error(error, pending.command() || opening_run);
+                    // The daemon doesn't say which field it refused, and the
+                    // visible ones passed here: show the rest beside it.
+                    if matches!(pending, Pending::Save)
+                        && let Some(draft) = &mut self.draft
+                    {
+                        draft.advanced = true;
+                    }
                     // An open automation that can't be read may have been
                     // removed elsewhere, which the list beside it shows.
                     // Its error stays until the list says it was removed.
@@ -2779,7 +2833,7 @@ impl State {
                         // The list is authoritative but does not carry the latest
                         // firing identity. Retire our earlier detail-read fence.
                         self.last_firings.remove(&row.id);
-                        self.forget_slot_wait(&row);
+                        self.forget_wait(&row);
                         if let Some(current) =
                             self.rows.iter_mut().find(|current| current.id == row.id)
                         {
@@ -2957,9 +3011,9 @@ impl State {
                     {
                         self.manual_requests.remove(&firing.automation);
                     }
-                    // A run waiting for an agent slot says what holds it.
+                    // A run that waits says what holds it.
                     self.notice = Some(match &firing.diagnostic {
-                        Some(diagnostic) if firing.awaits_agent_slot() => {
+                        Some(diagnostic) if firing.waits_for().is_some() => {
                             format!("Run requested. {diagnostic}")
                         }
                         _ => format!("Run requested: {}", firing.state_label()),
@@ -3257,7 +3311,10 @@ impl State {
                         draft.account_chosen = false;
                         draft.preselect_account();
                         draft.choose_model(ModelChoice::Default, &self.models);
+                        // Its agent was changed for it, which is to be seen.
+                        draft.advanced = true;
                     }
+                    draft.advanced |= draft.needs_hidden_choice();
                 }
             }
             Action::Scope(index) => {
@@ -3321,7 +3378,14 @@ impl State {
                             };
                             return self.request(Pending::Save, request);
                         }
-                        Err(error) => self.set_error(error, true),
+                        Err(error) => {
+                            if draft.refused_for_hidden_setting(&self.models)
+                                && let Some(draft) = &mut self.draft
+                            {
+                                draft.advanced = true;
+                            }
+                            self.set_error(error, true);
+                        }
                     }
                 }
             }
@@ -3383,6 +3447,7 @@ impl State {
                 {
                     draft.target = Some(index);
                     draft.preselect_account();
+                    draft.advanced |= draft.needs_hidden_choice();
                 }
             }
             Action::Schedule(index) if index < SCHEDULES.len() => {

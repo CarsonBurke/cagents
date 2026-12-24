@@ -133,10 +133,15 @@ impl Cagents {
         ) {
             main.push(toolbar);
         } else {
+            let heading = if review.is_open() {
+                "Changes"
+            } else {
+                "Pull requests"
+            };
             main.push(
                 widget::container(
                     widget::row::with_children(vec![
-                        design::heading("Changes").width(Length::Fill).into(),
+                        design::heading(heading).width(Length::Fill).into(),
                         file_panel_toggle().into(),
                     ])
                     .align_y(Alignment::Center),
@@ -481,21 +486,26 @@ impl Cagents {
                             .and_then(|browser| browser_view::zoom_reset(id, browser.zoom)),
                     )
                     .chain(agent_indicator)
-                    .chain([{
-                        let system =
-                            crate::ui_controls::button::secondary("Open in system browser")
+                    // Beside an agent's name and Take over, it is an icon,
+                    // which leaves the address its room.
+                    .chain([if agent_page {
+                        crate::interaction::tooltip_above(
+                            widget::button::icon(Icon::Open)
                                 .id(card_control_id(id, "browser.system"))
-                                .on_press(Message::OpenBrowserInSystem(id));
-                        // The agent's page leaves its own profile for the
-                        // person's browser, where the person's sign-ins are.
-                        if agent_page {
-                            crate::interaction::tooltip_above(
-                                system,
-                                "Opens this page in your own browser, with your sign-ins",
-                            )
-                        } else {
-                            system.into()
-                        }
+                                .name("Open in system browser")
+                                .width(ICON_CONTROL_SIZE)
+                                .height(ICON_CONTROL_SIZE)
+                                .on_press(Message::OpenBrowserInSystem(id)),
+                            // The agent's page leaves its own profile for
+                            // the person's browser, where the person's
+                            // sign-ins are.
+                            "Open in system browser, with your sign-ins",
+                        )
+                    } else {
+                        crate::ui_controls::button::secondary("Open in system browser")
+                            .id(card_control_id(id, "browser.system"))
+                            .on_press(Message::OpenBrowserInSystem(id))
+                            .into()
                     }])
                     // Logins go to the person's profile, which an agent's
                     // page doesn't use.
@@ -703,6 +713,7 @@ impl Cagents {
                     self.sidebar_model.device.as_deref(),
                     self.worktrees_current(),
                     self.modal_is_open(),
+                    card_focused,
                     &self.settings.keyboard_shortcuts,
                 )
                 .map(Message::WorktreesUi),
@@ -908,13 +919,7 @@ impl Cagents {
                                 }
                                 controls
                             } else if lead == FailedPaneLead::NewTerminal { vec![
-                                // What the pane says to do instead.
-                                crate::ui_controls::button::primary("Open new terminal")
-                                    .id(card_control_id(id, "failure.new_terminal"))
-                                    .on_press_maybe((!self.terminal_close_in_progress(id)).then_some(
-                                        Message::TerminalFailure(terminal_failure::Action::NewTerminal(id)),
-                                    ))
-                                    .into(),
+                                self.failed_pane_new_terminal(id),
                                 // Disabled rather than hidden, so the pane
                                 // still says why Retry can't help: the
                                 // message above it, and its description.
@@ -923,8 +928,12 @@ impl Cagents {
                                     .name(format!("{retry_label} {}", labels.type_label))
                                     .disabled_reason(terminal_failure::RETRY_UNAVAILABLE)
                                     .into(),
-                            ] } else { vec![
-                                (if self.terminal_retry_is_blocked(id) {
+                            ] } else {
+                                let mut controls = Vec::new();
+                                if self.terminal_suggests_new_terminal(id) {
+                                    controls.push(self.failed_pane_new_terminal(id));
+                                }
+                                controls.push((if self.terminal_retry_is_blocked(id) {
                                     crate::ui_controls::button::secondary(retry_label)
                                 } else {
                                     crate::ui_controls::button::primary(retry_label)
@@ -943,8 +952,9 @@ impl Cagents {
                                             },
                                         ),
                                     )
-                                    .into(),
-                            ] };
+                                    .into());
+                                controls
+                            };
                             // A conversation no retry can reach still has one
                             // thing left to do with it, and the reader has to
                             // be the one who asks for it.

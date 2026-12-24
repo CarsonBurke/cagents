@@ -2458,11 +2458,31 @@ fn deletion_records_its_tombstone_without_waiting_for_the_catalog() {
             branch: Some("feature".into()),
             existence: Existence::Open,
         }]);
+    let written = |path: &Path| {
+        let commit = crate::model::UnsentCommit {
+            message: "Fix startup".into(),
+            amend: false,
+            amends: None,
+            prepared: None,
+        };
+        (path.to_owned(), commit)
+    };
+    app.sidebar_state
+        .restore_unsent_commits([written(&primary.path), written(&linked.path)].into());
+    app.device_ui
+        .restore_unsent_commits(vec![crate::model::UnsentDeviceCommit {
+            device: None,
+            directory: linked.path.join("src"),
+            message: "Fix startup".into(),
+        }]);
     let _ = app.handle_project_action(Action::Deleted {
         capture: Box::new(app.capture_worktree_removal(&target)),
         target,
         result: Ok(Box::default()),
     });
+    let unsent = app.unsent_text();
+    assert_eq!(unsent.commits, [written(&primary.path)].into());
+    assert!(unsent.device_commits.is_empty());
     assert!(app.project_ui.deletions.is_empty());
     assert!(
         !app.sidebar_model.projects[0]
@@ -2658,6 +2678,21 @@ fn retry_after_a_worktree_identity_refusal_requires_confirmation() {
     );
     let key = NoticeKey::WorktreeDelete(linked.id);
     app.notices.record_at(notice, Instant::now());
+
+    // The status bar says it until the worktree's row has; Notices keeps it.
+    let in_the_bar = |app: &Cagents| {
+        app.notices
+            .answers()
+            .any(|entry| entry.notice.key.as_ref() == Some(&key))
+    };
+    assert!(in_the_bar(&app));
+    drop(app.update_worktrees_ui(crate::worktrees_ui::Action::DeletionReasonShown(linked.id)));
+    assert!(!in_the_bar(&app));
+    assert!(
+        app.notices
+            .recent()
+            .any(|entry| entry.notice.key.as_ref() == Some(&key))
+    );
 
     drop(app.handle_project_action(Action::RetryDelete(linked.id)));
 
@@ -4349,4 +4384,5 @@ fn a_deletion_says_which_agents_it_stops() {
             Some("1 agent is still working and will be stopped.")
         )
     );
+    assert!(!sessions.terminals, "no terminal's program stops with them");
 }

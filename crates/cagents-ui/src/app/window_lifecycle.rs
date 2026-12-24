@@ -451,7 +451,8 @@ impl Cagents {
             .collect::<HashSet<_>>();
         let mut failures = Vec::new();
         for (id, runtime) in &mut self.cards {
-            let visible = workspace_visible && visible_cards.contains(id);
+            let visible = (workspace_visible && visible_cards.contains(id))
+                || self.quick_chat.shown_card() == Some(*id);
             if let Err(error) = runtime.set_visible(visible) {
                 failures.push((*id, visible, error));
             }
@@ -541,7 +542,15 @@ impl Cagents {
         }
     }
 
+    /// Whether something over the workspace, the message box included, has
+    /// its input.
     pub(super) fn workspace_inputs_blocked(&self) -> bool {
+        self.quick_chat.is_shown() || self.inputs_blocked_over_quick_chat()
+    }
+
+    /// Whether something drawn over the message box, or in its place, has
+    /// the window's input.
+    pub(super) fn inputs_blocked_over_quick_chat(&self) -> bool {
         self.modal_is_open() || self.chrome_ui.is_open() || self.palette.is_open()
     }
 
@@ -681,12 +690,16 @@ impl Cagents {
         modal_in_window
             || overlay_in_window
             || popup_in_window
+            || self.quick_chat.is_shown()
             || self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
     }
 
     /// A pane's overlay takes input from its covered content, while the other
     /// panes and the inspector's own controls remain usable.
     pub(super) fn pane_content_inputs_blocked(&self, card: CardId) -> bool {
+        if self.quick_chat.shown_card() == Some(card) {
+            return self.inputs_blocked_over_quick_chat();
+        }
         self.workspace_inputs_blocked()
             || self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
     }
@@ -729,6 +742,15 @@ impl Cagents {
         focused_save_in_flight(self.workspace.focused(), |card| {
             self.cards.get(&card).is_some_and(CardRuntime::is_saving)
         })
+    }
+
+    /// Says that a command was turned away because the focused file is being
+    /// written, which takes long enough to notice only on a slow disk.
+    pub(super) fn report_command_awaits_save(&mut self) {
+        self.status = Some(TransientNotice::warning(
+            Raised::Asked,
+            "Wait for the file to finish saving, then try again.",
+        ));
     }
 
     /// Whether a completion that moves the window, such as a repository open,
@@ -1192,6 +1214,7 @@ impl Cagents {
                 DirtyCloseIntent::Card(card) => self.dispatch(Message::CloseCard(card)),
                 DirtyCloseIntent::Application(window) => self.begin_window_close_save(window),
                 DirtyCloseIntent::Channel(channel) => self.resume_channel_deletion(channel),
+                DirtyCloseIntent::SelectedChannels => self.resume_sidebar_group_delete(),
             };
         };
         // Keep a stable workspace fallback even when another modal is
@@ -1348,6 +1371,7 @@ impl Cagents {
             DirtyCloseIntent::Card(card) => self.dispatch(Message::CloseCard(card)),
             DirtyCloseIntent::Application(window) => self.begin_window_close_save(window),
             DirtyCloseIntent::Channel(channel) => self.resume_channel_deletion(channel),
+            DirtyCloseIntent::SelectedChannels => self.resume_sidebar_group_delete(),
         }
     }
 
@@ -1370,6 +1394,7 @@ impl Cagents {
         match close.intent {
             DirtyCloseIntent::PaneGroup => self.chrome_ui.closing_group.clear(),
             DirtyCloseIntent::Channel(channel) => self.cancel_channel_deletion(channel),
+            DirtyCloseIntent::SelectedChannels => self.sidebar_selection_ui.resolving = None,
             DirtyCloseIntent::Card(_) | DirtyCloseIntent::Application(_) => {}
         }
         let restore_focus = self.nested_modal_focus_target().unwrap_or_else(|| {

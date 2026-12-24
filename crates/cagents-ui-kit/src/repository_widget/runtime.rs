@@ -592,10 +592,17 @@ impl RepositoryRuntime {
                     })
                 })
             }
-            ClipboardOp::SelectAll => self.update(RepositoryAction::EditorAction {
-                card,
-                action: text_editor::Action::SelectAll,
-            }),
+            ClipboardOp::SelectAll => {
+                let selected = self.update(RepositoryAction::EditorAction {
+                    card,
+                    action: text_editor::Action::SelectAll,
+                });
+                // As a selection made with the mouse or the keyboard is.
+                match self.selected_text().filter(|text| !text.is_empty()) {
+                    Some(text) => Task::batch([selected, iced::clipboard::write_primary(text)]),
+                    None => selected,
+                }
+            }
         }
     }
 
@@ -4210,6 +4217,10 @@ impl RepositoryRuntime {
                         self.diff_model().is_some_and(|baseline| baseline.absent[0]),
                         false,
                     ];
+                    // Saving the buffer keeps the file's mode.
+                    model.executable = self
+                        .diff_model()
+                        .map_or([false; 2], |baseline| baseline.executable);
                     self.working_diff.additions = self.editor_lines(added_source_lines(&model));
                     self.working_diff.applied = completed.clone();
                     self.working_diff.gutter_applied = completed;
@@ -4370,7 +4381,10 @@ impl RepositoryRuntime {
 
     pub fn can_save(&self) -> bool {
         matches!(&self.document, DocumentState::Editable(document)
-            if (document.dirty || document.durability_warning().is_some() || !document.device_unconfirmed.is_empty())
+            if (document.dirty
+                || document.durability_warning().is_some()
+                || document.deleted_on_disk()
+                || !document.device_unconfirmed.is_empty())
                 && document.active_save.is_none())
     }
 
@@ -4418,6 +4432,11 @@ impl RepositoryRuntime {
             )
     }
 
+    /// Whether the open file is gone from disk, so that saving creates it.
+    pub fn deleted_on_disk(&self) -> bool {
+        matches!(&self.document, DocumentState::Editable(document) if document.deleted_on_disk())
+    }
+
     pub fn has_durability_warning(&self) -> bool {
         self.unconfirmed_save_cause().is_some()
     }
@@ -4443,6 +4462,10 @@ impl RepositoryRuntime {
             DocumentState::None => "No file selected",
             DocumentState::Loading { .. } => "Loading",
             DocumentState::Editable(_) if self.is_saving() => "Saving",
+            DocumentState::Editable(document) if document.disk_problem.is_some() => document
+                .disk_problem
+                .as_ref()
+                .map_or("Unavailable", DiskProblem::heading),
             DocumentState::Editable(document) if document.conflict => "Save conflict",
             DocumentState::Editable(document) if document.durability_warning().is_some() => {
                 "Save not confirmed"
@@ -4629,5 +4652,22 @@ impl RepositoryRuntime {
 
     pub fn has_save_conflict(&self) -> bool {
         matches!(&self.document, DocumentState::Editable(document) if document.conflict)
+    }
+
+    /// Whether the buffer can only be saved over something it was not read
+    /// from. A file that is gone, or one a link merely stopped leading to,
+    /// holds nothing newer than the buffer knows of.
+    pub fn save_replaces_disk(&self) -> bool {
+        let DocumentState::Editable(document) = &self.document else {
+            return false;
+        };
+        document.conflict
+            && match document.disk_problem {
+                Some(DiskProblem::Deleted) => false,
+                Some(DiskProblem::Relinked { .. }) => {
+                    document.error.as_deref() == Some(SAVE_CONFLICT)
+                }
+                _ => true,
+            }
     }
 }

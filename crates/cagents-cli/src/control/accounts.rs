@@ -23,7 +23,7 @@ pub(super) fn hosted_refusal(command: &AccountCommand) -> Option<AppError> {
     match command {
         AccountCommand::Reset { yes: false, .. } => Some(AppError::new(
             "confirmation",
-            "Using a reset from a hosted session requires --yes after the person asks you to spend it",
+            "Using a reset from a chat or terminal in cagents requires --yes after the person asks you to spend it",
         )),
         AccountCommand::Link { .. }
         | AccountCommand::Restore { .. }
@@ -32,7 +32,7 @@ pub(super) fn hosted_refusal(command: &AccountCommand) -> Option<AppError> {
         | AccountCommand::RemovalPlan { .. }
         | AccountCommand::Archive { .. } => Some(AppError::new(
             "permission_denied",
-            "Account changes require your own terminal. Cagents terminals are hosted sessions. A person must run this command from a system terminal outside cagents.",
+            "Account changes require your own terminal. A terminal inside cagents doesn't count: a person must run this command from a system terminal outside cagents.",
         )),
         _ => None,
     }
@@ -229,13 +229,13 @@ fn human(
             (None, Some(limit)) => {
                 format!("Context: occupancy unknown; reported limit {limit} tokens")
             }
-            _ => "Context: unavailable from this provider session".into(),
+            _ => "Context: unavailable from this agent".into(),
         });
         if let Some(detail) = &caller.account_detail {
             lines.push(detail.clone());
         }
     } else {
-        lines.push("Caller context: not running inside a live cagents session".into());
+        lines.push("Caller context: not running inside a live cagents chat or terminal".into());
     }
     for account in &report.accounts {
         lines.push(format!(

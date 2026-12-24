@@ -7,6 +7,7 @@ impl Cagents {
     pub(super) fn card_state(&self, id: CardId) -> Option<&CardState> {
         self.card_index(id)
             .and_then(|index| self.durable.cards.get(index))
+            .or_else(|| self.quick_chat.card(id))
     }
 
     pub(super) fn card_index(&self, id: CardId) -> Option<usize> {
@@ -16,7 +17,9 @@ impl Cagents {
     /// Copy-on-write access; callers must confirm a change is needed first, as
     /// this clones the workspace while the writer thread holds the last snapshot.
     pub(super) fn card_state_mut(&mut self, id: CardId) -> Option<&mut CardState> {
-        let index = self.card_index(id)?;
+        let Some(index) = self.card_index(id) else {
+            return self.quick_chat.card_mut(id);
+        };
         Arc::make_mut(&mut self.durable).cards.get_mut(index)
     }
 
@@ -1359,6 +1362,8 @@ impl Cagents {
             .retain(|target| *target != card);
         self.slots_ui.recent_panes.retain(|target| *target != card);
         self.tab_history.retain(|target| target != card);
+        // The usage limit of a closed chat stops nobody's work.
+        self.refresh_candidate_halts();
     }
 
     pub(super) fn fail_runtime(&mut self, card: CardId, message: String) {
@@ -1402,6 +1407,16 @@ impl Cagents {
         } else {
             FailedPaneLead::Retry(retry_label(browser))
         }
+    }
+
+    /// A failed pane's way on when Retry isn't one.
+    pub(super) fn failed_pane_new_terminal(&self, card: CardId) -> Element<'_, Message> {
+        crate::ui_controls::button::primary("Open new terminal")
+            .id(card_control_id(card, "failure.new_terminal"))
+            .on_press_maybe((!self.terminal_close_in_progress(card)).then_some(
+                Message::TerminalFailure(super::terminal_failure::Action::NewTerminal(card)),
+            ))
+            .into()
     }
 
     /// What a notice about `card`'s failure tells the reader to do in its

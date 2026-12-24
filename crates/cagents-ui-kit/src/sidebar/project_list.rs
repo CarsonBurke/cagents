@@ -1163,6 +1163,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         )
     });
     let sticky_viewport = row_interaction::StickyViewport::default();
+    let titles = long_titles::RowLog::default();
     if projects.is_empty() && unavailable.is_empty() {
         let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
         return project_scroll(
@@ -1189,6 +1190,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
             },
             nav.filter,
             sticky_viewport,
+            titles,
         );
     }
 
@@ -1226,6 +1228,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
                     selection,
                     modal_open,
                     sticky_viewport.clone(),
+                    &titles,
                 ));
                 ids.push(Some(project_id));
             }
@@ -1272,6 +1275,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
             .into(),
         nav.filter,
         sticky_viewport,
+        titles,
     )
 }
 
@@ -1316,22 +1320,26 @@ pub(super) fn project_scroll(
     content: Element<'_, SidebarAction>,
     filter: SidebarFilter,
     viewport: row_interaction::StickyViewport,
+    titles: long_titles::RowLog,
 ) -> Element<'_, SidebarAction> {
     // Rows passing either edge fade into the pane, but while a project
     // header is pinned the top edge is the header's, which fades what passes
     // under it. The fade wraps the filtered scroll, whose direct child must
     // stay the scrollable: it swaps that child's state between filters.
     crate::interaction::overflow_fade_y_under_headers(
-        RowInteraction::filtered_scroll(
-            widget::scrollable(content)
-                .id(stable_id("projects.scroll"))
-                .direction(sidebar_scroll_direction())
-                .class(cosmic::style::iced::Scrollable::Minimal)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-            filter,
-            viewport,
+        long_titles::steady(
+            RowInteraction::filtered_scroll(
+                widget::scrollable(content)
+                    .id(stable_id("projects.scroll"))
+                    .direction(sidebar_scroll_direction())
+                    .class(cosmic::style::iced::Scrollable::Minimal)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+                filter,
+                viewport,
+            ),
+            titles,
         ),
         pane_fill,
     )
@@ -1535,6 +1543,9 @@ pub(super) struct RowGrid {
     /// The rail renders one centred glyph per row, with its status pinned to
     /// the glyph's corners; see [`rail`].
     compact: bool,
+    /// Whether the row is as tall as its title needs, up to two lines, rather
+    /// than one height; see [`long_titles`].
+    grows: bool,
 }
 
 /// One row's content while its slots are being filled.
@@ -1545,6 +1556,7 @@ impl RowGrid {
         Self {
             kind: RowKind::Project,
             compact,
+            grows: false,
         }
     }
 
@@ -1552,18 +1564,53 @@ impl RowGrid {
         Self {
             kind: RowKind::Child,
             compact,
+            grows: false,
         }
+    }
+
+    /// The grid of a row inside a [`long_titles::row`], which it fills.
+    const fn growing(mut self, grows: bool) -> Self {
+        self.grows = grows && !self.compact;
+        self
     }
 
     pub(super) fn gutter(self) -> f32 {
         if self.compact { 0.0 } else { ROW_GUTTER }
     }
 
-    fn height(self) -> f32 {
+    fn height(self) -> Length {
         match self.kind {
-            RowKind::Project => PROJECT_HEADER_HEIGHT,
-            RowKind::Child => WORKTREE_ROW_HEIGHT,
+            _ if self.grows => Length::Fill,
+            RowKind::Project => Length::Fixed(PROJECT_HEADER_HEIGHT),
+            RowKind::Child => Length::Fixed(WORKTREE_ROW_HEIGHT),
         }
+    }
+
+    /// How tall what stands beside the title is: the whole of a row of one
+    /// height, and the first line's part of one that grows.
+    fn band(self) -> Length {
+        if self.grows {
+            Length::Fixed(WORKTREE_ROW_HEIGHT)
+        } else {
+            Length::Fill
+        }
+    }
+
+    /// Where `band` sits in the row.
+    fn band_align(self) -> Alignment {
+        if self.grows {
+            Alignment::Start
+        } else {
+            Alignment::Center
+        }
+    }
+
+    /// A fact about the row after its content, beside the title's first line.
+    fn beside_title<'a>(
+        self,
+        fact: impl Into<Element<'a, SidebarAction>>,
+    ) -> Element<'a, SidebarAction> {
+        widget::container(fact).center_y(self.band()).into()
     }
 
     /// The scroll viewport's own inset, rail included.
@@ -1600,13 +1647,13 @@ impl RowGrid {
         status: Option<Element<'a, SidebarAction>>,
     ) -> RowContent<'a> {
         let mut content = widget::row::with_capacity(3)
-            .align_y(Alignment::Center)
+            .align_y(self.band_align())
             .height(Length::Fill)
             .spacing(self.gutter())
             .push(
                 widget::container(icon)
                     .center_x(Length::Fixed(ROW_ICON_WIDTH))
-                    .center_y(Length::Fill),
+                    .center_y(self.band()),
             );
         match (label, self.kind) {
             (Some(label), RowKind::Child) => {
@@ -1630,6 +1677,40 @@ impl RowGrid {
             (None, _) => {}
         }
         content
+    }
+
+    /// The title of a row that grows, with `words`, what its stopped chats
+    /// left unfinished, and its status after the first line.
+    ///
+    /// The status keeps its column while there is none, as the row's height
+    /// was decided for: one that arrives moves no word of the title. Words
+    /// are there only while nothing runs, and shorten the title.
+    fn growing_label<'a>(
+        self,
+        label: Element<'a, SidebarAction>,
+        words: Option<&str>,
+        status: Option<Element<'a, SidebarAction>>,
+    ) -> Element<'a, SidebarAction> {
+        let width = if words.is_some() && status.is_none() {
+            0.0
+        } else {
+            ROW_STATUS_WIDTH
+        };
+        let words = words.map(|words| {
+            widget::container(unfinished_words(words))
+                .padding(Padding::ZERO.right(if width > 0.0 { self.gutter() } else { 0.0 }))
+                .into()
+        });
+        let marks = widget::row::with_children(vec![
+            slot(words),
+            at_least(slot(status), width, Alignment::Center),
+        ])
+        .align_y(Alignment::Center);
+        crate::ui_controls::row_end(label, Some(marks.into()))
+            .gap(self.gutter())
+            .height(Length::Fill)
+            .marks_within(WORKTREE_ROW_HEIGHT)
+            .into()
     }
 
     /// A rail row's content: its glyph and corner badges, and nothing else.
@@ -1661,7 +1742,7 @@ impl RowGrid {
             .selected(selected)
             .padding([0.0, self.gutter()])
             .width(Length::Fill)
-            .height(Length::Fixed(self.height()))
+            .height(self.height())
     }
 
     /// Navigation rows share the entire list width and the same icon column.
@@ -2589,9 +2670,11 @@ pub(super) fn project_view<'a>(
     selection: Option<SidebarSelection>,
     modal_open: bool,
     sticky_viewport: row_interaction::StickyViewport,
+    titles: &long_titles::RowLog,
 ) -> Element<'static, SidebarAction> {
     let entity = project.project;
     let nav = project.nav;
+    let titles = nav.channel_titles_wrap().then_some(titles);
     let chrome = &entity.chrome;
     let project_id = entity.id;
     if let Some(stand_in) = entity.stand_in() {
@@ -2774,6 +2857,7 @@ pub(super) fn project_view<'a>(
                         nav.rows.group_size(SelectionRow::Channel(channel.id)),
                         &nav.query,
                         nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
+                        titles,
                     ),
                     SelectionRow::Channel(channel.id),
                     nav,
@@ -3031,6 +3115,7 @@ fn compact_project<'a>(
                     nav.rows.group_size(SelectionRow::Channel(channel.id)),
                     &nav.query,
                     nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
+                    None,
                 ),
                 SelectionRow::Channel(channel.id),
                 nav,
@@ -3791,20 +3876,26 @@ struct FailedDeletionAnswers {
 fn with_failed_deletion_answers(
     row: Element<'static, SidebarAction>,
     deletion: Option<&RowDeletion>,
-    compact: bool,
+    grid: RowGrid,
     label: &str,
     answers: FailedDeletionAnswers,
 ) -> Element<'static, SidebarAction> {
     let Some(RowDeletion::Failed {
         can_keep, review, ..
-    }) = deletion.filter(|_| !compact)
+    }) = deletion.filter(|_| !grid.compact)
     else {
         return row;
     };
+    let height = if grid.grows {
+        Length::Fill
+    } else {
+        Length::Shrink
+    };
+    let answer = |answer| widget::container(answer).center_y(Length::Fixed(WORKTREE_ROW_HEIGHT));
     let mut row = widget::row::with_capacity(3)
-        .align_y(Alignment::Center)
+        .height(height)
         .push(row)
-        .push(icon_action(
+        .push(answer(icon_action(
             Icon::Refresh,
             if *review {
                 format!("Review deleting {label} again")
@@ -3813,9 +3904,9 @@ fn with_failed_deletion_answers(
             },
             answers.retry,
             answers.retry_id,
-        ));
+        )));
     if *can_keep {
-        row = row.push(icon_action(
+        row = row.push(answer(icon_action(
             Icon::Close,
             if *review {
                 format!("Keep {label}")
@@ -3824,7 +3915,7 @@ fn with_failed_deletion_answers(
             },
             answers.dismiss,
             answers.dismiss_id,
-        ));
+        )));
     }
     row.into()
 }
@@ -3851,6 +3942,8 @@ fn with_deletion_name(
 }
 
 /// `attention` is the news the row draws; see [`SidebarState::shown_attention`].
+/// With `titles`, the list's log of rows whose heights differ, a title that
+/// doesn't fit takes a second line.
 pub(super) fn channel_view(
     project: &SidebarProject,
     channel: &SidebarChannel,
@@ -3861,8 +3954,10 @@ pub(super) fn channel_view(
     selection_count: Option<usize>,
     query: &str,
     new_slot: bool,
+    titles: Option<&long_titles::RowLog>,
 ) -> Element<'static, SidebarAction> {
-    let grid = RowGrid::child(compact);
+    let titles = titles.filter(|_| !compact);
+    let grid = RowGrid::child(compact).growing(titles.is_some());
     let deletion = channel.deletion.as_ref();
     let deleting = deletion == Some(&RowDeletion::Deleting);
     let ink = channel_ink(channel, listing);
@@ -3901,7 +3996,7 @@ pub(super) fn channel_view(
             rail_deletion_badges(deletion, attention, channel.scheduled.is_some()),
         )
     } else {
-        let label = search_label(
+        let title = search_text(
             &channel.title,
             query,
             CHILD_ROW_TEXT_SIZE,
@@ -3910,7 +4005,6 @@ pub(super) fn channel_view(
         );
         let words =
             Unfinished::shown(channel.unfinished.as_ref(), channel.attention).filter(|_| !deleting);
-        let label = with_unfinished(label, words);
         let (indicator, width) = match deletion {
             Some(RowDeletion::Deleting) => (Some(deleting_indicator()), ROW_STATUS_WIDTH),
             // The mark and its badge show who is there, and the tooltip
@@ -3926,13 +4020,22 @@ pub(super) fn channel_view(
             )),
         };
         indicator_width = width;
-        grid.content(glyph, Some(label), indicator)
+        if grid.grows {
+            let title = title.two_lines_of(TITLE_LINE);
+            grid.content(glyph, None, None)
+                .push(grid.growing_label(title, words, indicator))
+        } else {
+            let label = with_unfinished(title.width(Length::Fill).into(), words);
+            grid.content(glyph, Some(label), indicator)
+        }
     };
     if !compact {
         match deletion {
-            Some(RowDeletion::Deleting) => content = content.push(design::caption("Deleting…")),
+            Some(RowDeletion::Deleting) => {
+                content = content.push(grid.beside_title(design::caption("Deleting…")))
+            }
             Some(RowDeletion::Failed { reason, .. }) => {
-                content = content.push(deletion_failed_badge(reason))
+                content = content.push(grid.beside_title(deletion_failed_badge(reason)))
             }
             None => {}
         }
@@ -3974,11 +4077,11 @@ pub(super) fn channel_view(
             inert,
         ),
         channel.delete_id.clone(),
-        compact,
+        grid,
         channel.selected,
         indicator_width,
     );
-    crate::reorder::channel_target(
+    let row = crate::reorder::channel_target(
         grid.mount(with_failed_deletion_answers(
             channel_context_controls(
                 action,
@@ -3989,7 +4092,7 @@ pub(super) fn channel_view(
                 new_slot,
             ),
             deletion,
-            compact,
+            grid,
             &channel.title,
             FailedDeletionAnswers {
                 retry: gated(
@@ -4010,7 +4113,11 @@ pub(super) fn channel_view(
         )),
         channel.id,
         !inert,
-    )
+    );
+    match titles {
+        Some(log) => long_titles::row(row, channel.id, &channel.title, log),
+        None => row,
+    }
 }
 
 /// A child row's leading glyph, in the row's tone.
@@ -4070,17 +4177,19 @@ fn with_unfinished(
     words: Option<&str>,
 ) -> Element<'static, SidebarAction> {
     let Some(words) = words else { return label };
-    widget::row::with_children(vec![
-        label,
-        // The row's name says them.
-        crate::ui_controls::decorative(
-            design::caption(words.to_owned()).wrapping(cosmic::iced::widget::text::Wrapping::None),
-        ),
-    ])
-    .spacing(space::XS)
-    .align_y(Alignment::Center)
-    .width(Length::Fill)
-    .into()
+    widget::row::with_children(vec![label, unfinished_words(words)])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+}
+
+/// What a row's stopped chats left unfinished, in the row.
+fn unfinished_words(words: &str) -> Element<'static, SidebarAction> {
+    // The row's name says them.
+    crate::ui_controls::decorative(
+        design::caption(words.to_owned()).wrapping(cosmic::iced::widget::text::Wrapping::None),
+    )
 }
 
 /// One pane the Attention list names on its own row: its kind, its title and
@@ -4461,14 +4570,14 @@ fn row_quick_delete(
     label: &str,
     action: Option<SidebarAction>,
     id: Id,
-    compact: bool,
+    grid: RowGrid,
     selected: bool,
     covers: f32,
 ) -> Element<'static, SidebarAction> {
     // A rail cell is one glyph wide: a hover-revealed delete would land on
     // the badges and next to the glyph a press means to open. The row's
     // context menu and the Delete key still reach it.
-    if compact {
+    if grid.compact {
         return content;
     }
     let control = centered_icon_button(Icon::Delete, ICON_CONTROL_SIZE, WORKTREE_ROW_HEIGHT)
@@ -4479,10 +4588,13 @@ fn row_quick_delete(
     let width = quick_delete_width(covers) + QUICK_DELETE_LEAD;
     let ground = widget::container(crate::interaction::tooltip(control, label.to_owned()))
         .align_right(width)
-        .height(WORKTREE_ROW_HEIGHT)
-        .align_y(Alignment::Center)
+        .height(grid.height())
+        .align_y(grid.band_align())
         .class(hovered_row_end(selected, width, QUICK_DELETE_LEAD));
-    let controls = widget::container(ground).align_right(Length::Fill).into();
+    let controls = widget::container(ground)
+        .align_right(Length::Fill)
+        .height(grid.height())
+        .into();
     RowInteraction::actions(content, controls, 0.0)
 }
 
@@ -5006,7 +5118,7 @@ pub(super) fn worktree_view(
                 inert,
             ),
             chrome.delete_id.clone(),
-            compact,
+            grid,
             selected,
             status_width,
         )
@@ -5033,7 +5145,7 @@ pub(super) fn worktree_view(
             },
         ),
         deletion,
-        compact,
+        grid,
         &chrome.label,
         FailedDeletionAnswers {
             retry: gated(

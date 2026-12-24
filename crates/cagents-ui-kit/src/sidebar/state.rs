@@ -123,6 +123,13 @@ impl SidebarState {
         }
     }
 
+    /// How many lines a channel's title may take in the list.
+    pub fn set_long_titles(&mut self, titles: crate::settings::SidebarTitles) {
+        if self.nav.long_titles != titles {
+            self.nav.long_titles = titles;
+        }
+    }
+
     pub fn select_rows(
         &mut self,
         row: SelectionRow,
@@ -2006,6 +2013,19 @@ impl SidebarState {
             } else {
                 self.parked_commit_drafts.insert(path, draft);
             }
+        }
+    }
+
+    /// Drops the commit message written for the worktree at `path`, which was
+    /// deleted with the changes it was about.
+    pub fn forget_unsent_commit(&mut self, path: &Path) {
+        self.parked_commit_drafts.remove(path);
+        if self
+            .active_worktree
+            .as_ref()
+            .is_some_and(|key| key.canonical_path == path)
+        {
+            self.commit_draft = CommitDraft::default();
         }
     }
 

@@ -27,27 +27,25 @@ const CHOOSE_PROVIDER: &str = "Choose --provider claude, codex, agy, muse or omp
 fn chosen_harness(
     snapshot: &serde_json::Value,
 ) -> Result<(cagents::agent::Provider, Option<String>), AppError> {
-    use cagents::new_agents::{Computer, Defaults, Subject};
+    use cagents::new_agents::{Computer, Defaults};
     let unnamed = || AppError::new("agent_request", CHOOSE_PROVIDER);
     let defaults: Defaults = snapshot
         .get("new_agents")
         .and_then(|defaults| serde::Deserialize::deserialize(defaults).ok())
-        .filter(Defaults::are_set)
+        .filter(Defaults::sets_start)
         .ok_or_else(unnamed)?;
     let computer = Computer::read(snapshot);
     let harness = defaults.harness(None, |provider| computer.standing(provider));
     let provider = harness.provider.ok_or_else(unnamed)?;
     Ok((
         provider,
-        harness
-            .stand_in()
-            .map(|replaced| replaced.sentence(Subject::ThisOne)),
+        harness.stand_in().map(|replaced| replaced.sentence()),
     ))
 }
 
-/// The permission mode the person fixed for `provider`'s new chats, as a
+/// The default permission mode the person set for `provider`'s new chats, as a
 /// launch names it, from `snapshot`, the daemon's Accounts. For a daemon that
-/// says what they fixed but doesn't start agents by it. Whether policy allows
+/// says what they set but doesn't start agents by it. Whether policy allows
 /// the mode is left to that computer, as for one they name themselves.
 fn fixed_permission_mode(
     snapshot: &serde_json::Value,
@@ -57,7 +55,7 @@ fn fixed_permission_mode(
     let defaults: Option<Defaults> = snapshot
         .get("new_agents")
         .and_then(|defaults| serde::Deserialize::deserialize(defaults).ok());
-    let Some(defaults) = defaults.filter(Defaults::are_set) else {
+    let Some(defaults) = defaults.filter(|defaults| defaults.sets_permission_mode(provider)) else {
         return Ok(None);
     };
     let Some(mode) = defaults.chosen_permission_mode(provider) else {
@@ -160,7 +158,8 @@ trait ResultTail {
 
 impl ResultTail for ShowArgs {
     /// The end of a result, as much as was asked for, with a line saying how
-    /// much was left out.
+    /// much was left out. Pictures in what was left out are still named, or
+    /// whoever started the agent wouldn't know there is something to show.
     fn result(self, text: &str) -> String {
         let text = text.trim_end();
         let lines: Vec<&str> = text.lines().collect();
@@ -168,12 +167,40 @@ impl ResultTail for ShowArgs {
             return text.to_owned();
         }
         let hidden = lines.len() - self.tail;
-        format!(
-            "… {hidden} earlier line{} (--full for all)\n{}",
+        let (earlier, shown) = lines.split_at(hidden);
+        let mut pictures: Vec<&str> = earlier
+            .iter()
+            .rev()
+            .copied()
+            .filter(|line| names_picture(line))
+            .take(MAX_EARLIER_PICTURES)
+            .collect();
+        pictures.reverse();
+        let mut text = format!(
+            "… {hidden} earlier line{} (--full for all)",
             if hidden == 1 { "" } else { "s" },
-            lines[hidden..].join("\n")
-        )
+        );
+        if !pictures.is_empty() {
+            text.push_str(", with these pictures:\n");
+            text.push_str(&pictures.join("\n"));
+            text.push('\n');
+        }
+        text.push('\n');
+        text.push_str(&shown.join("\n"));
+        text
     }
+}
+
+/// How many lines with pictures are named of those a result's end leaves out.
+const MAX_EARLIER_PICTURES: usize = 8;
+
+/// Whether `line` shows a picture in Markdown, as `![After](/a/after.png)`.
+/// A long line is prose or carries the picture's own bytes.
+fn names_picture(line: &str) -> bool {
+    line.len() <= 1024
+        && line
+            .split_once("![")
+            .is_some_and(|(_, rest)| rest.contains("]("))
 }
 
 /// Refuses a working directory that the open project `containing` it, if
@@ -930,6 +957,42 @@ impl Session {
             })
     }
 
+    /// Interrupts `agent`: what still waits for an answer, and what became of
+    /// its queue, which an older daemon doesn't say.
+    fn interrupt(
+        &mut self,
+        agent: AgentId,
+        including_subagents: bool,
+    ) -> Result<
+        (
+            Vec<cagents::chat::Request>,
+            Option<cagents::agent_execution::Interrupted>,
+        ),
+        AppError,
+    > {
+        let authority = self.context.authority.clone();
+        let interrupted = self
+            .client()?
+            .interrupt_agent(authority, agent, including_subagents)
+            .map_err(protocol_error)?;
+        if interrupted.is_none() {
+            let requests = requests_reply(self.call(Operation::Control {
+                agent,
+                command: Control::Interrupt {
+                    including_subagents,
+                },
+            })?)?;
+            return Ok((requests, None));
+        }
+        // The interrupt is done, so failing to read what is left to answer,
+        // as of a provider that is gone, is no failure of it.
+        let requests = self
+            .call(Operation::Requests(agent))
+            .and_then(requests_reply)
+            .unwrap_or_default();
+        Ok((requests, interrupted))
+    }
+
     /// Waits for the targets. An agent's wait also ends when a message arrives
     /// for it. The user's shell has `cagents inbox` and is never busy.
     fn wait(
@@ -1635,24 +1698,32 @@ pub(super) fn execute_with_context(
             including_subagents,
         } => {
             let agent = session.agent(&agent)?;
-            let requests = requests_reply(session.call(Operation::Control {
-                agent,
-                command: Control::Interrupt {
-                    including_subagents,
-                },
-            })?)?;
+            let (requests, interrupted) = session.interrupt(agent, including_subagents)?;
+            let mut human = format!(
+                "Interrupted agent {}{}",
+                session.handles(&[agent.to_string()]).name(agent),
+                if including_subagents {
+                    " including its background subagents"
+                } else {
+                    ""
+                }
+            );
+            let mut data = json!({"agent": agent, "requests": requests, "including_subagents": including_subagents});
+            if let Some(interrupted) = interrupted {
+                let runs: Vec<_> = interrupted
+                    .withdrawn
+                    .iter()
+                    .chain(&interrupted.next)
+                    .map(ToString::to_string)
+                    .collect();
+                human.push_str(&interrupted_queue(&interrupted, session.handles(&runs)));
+                data["withdrawn"] = json!(interrupted.withdrawn);
+                data["next"] = json!(interrupted.next);
+            }
             Ok(CommandOutput {
                 command: "agent.interrupt",
-                data: json!({"agent": agent, "requests": requests, "including_subagents": including_subagents}),
-                human: format!(
-                    "Interrupted agent {}{}",
-                    session.handles(&[agent.to_string()]).name(agent),
-                    if including_subagents {
-                        " including its background subagents"
-                    } else {
-                        ""
-                    }
-                ),
+                data,
+                human,
             })
         }
         AgentCommand::Close {
@@ -1680,6 +1751,37 @@ pub(super) fn execute_with_context(
             })
         }
     }
+}
+
+/// What an interrupt did to the runs waiting behind the one it stopped, said
+/// after it; nothing when none waited.
+fn interrupted_queue(
+    interrupted: &cagents::agent_execution::Interrupted,
+    handles: Handles,
+) -> String {
+    let mut said = String::new();
+    match interrupted.withdrawn.as_slice() {
+        [] => {}
+        [run] => said.push_str(&format!(
+            "\nWithdrew your waiting prompt, never sent: run {}",
+            handles.name(run)
+        )),
+        runs => said.push_str(&format!(
+            "\nWithdrew your {} waiting prompts, never sent: runs {}",
+            runs.len(),
+            runs.iter()
+                .map(|run| handles.name(run))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+    if let Some(next) = interrupted.next {
+        said.push_str(&format!(
+            "\nA message that was waiting runs next: run {}",
+            handles.name(next)
+        ));
+    }
+    said
 }
 
 /// What an agent's settings are now, and when they apply.
@@ -1808,8 +1910,10 @@ fn limits(
     let path = concurrency::path().map_err(|error| refused(error.to_string()))?;
     let unreadable = |error| {
         refused(format!(
-            "{}: {error}. The background service is using the defaults; `--per-caller N --total N` together replace the file",
-            path.display()
+            "{}: {error}. The background service keeps the last limits it could read, or, if it started with the file like this, {} for each caller and {} in all; `--per-caller N --total N` together replace the file",
+            path.display(),
+            concurrency::DEFAULT_PER_CALLER,
+            concurrency::DEFAULT_TOTAL,
         ))
     };
     let limits = if changed {
@@ -1827,12 +1931,12 @@ fn limits(
         command: "agent.limits",
         human: if changed {
             format!(
-                "Each session or automation may now have {} agent runs at once; all runs together, yours included, may be {}. The background service applies this at its next submission.",
+                "Each chat, terminal or automation may now have {} agent runs at once; all runs together, yours included, may be {}. The background service applies this at its next submission.",
                 limits.per_caller, limits.total
             )
         } else {
             format!(
-                "Each session or automation may have {} agent runs at once; all runs together, yours included, may be {} ({}).",
+                "Each chat, terminal or automation may have {} agent runs at once; all runs together, yours included, may be {} ({}).",
                 limits.per_caller,
                 limits.total,
                 path.display()
@@ -1948,13 +2052,6 @@ fn limit_message(
             " Use `{program} agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `{program} agent send --acknowledge-interrupted`."
         ));
     }
-    let flag = match refusal.scope {
-        Scope::Caller => "--per-caller",
-        Scope::Global => "--total",
-    };
-    text.push_str(&format!(
-        "\nA person can raise the limit with `{program} agent limits {flag} N`."
-    ));
     text
 }
 
@@ -1962,21 +2059,39 @@ fn limit_message(
 /// retry could still start the work.
 fn with_retry_key(mut error: AppError, key: &str) -> AppError {
     // A limit's refusal is definite: nothing was accepted to retry. A run
-    // that ended has spent its key: retrying reports the same end.
+    // that ended has spent its key: retrying reports the same end. One that
+    // stopped nothing still waits to go.
     if is_limited_refusal(&error) || ended_run(&error) || error.kind == "limit_reached" {
+        return error;
+    }
+    if let Some(run) = waiting_run(&error) {
+        with_detail(&mut error, "run", json!(run));
         return error;
     }
     error.message = format!(
         "{}; retry with --idempotency-key {key} to avoid starting the work twice",
         error.message
     );
+    with_detail(&mut error, "idempotency_key", json!(key));
+    error
+}
+
+fn with_detail(error: &mut AppError, name: &str, value: Value) {
     let mut details = match error.details.take() {
         Some(Value::Object(details)) => details,
         _ => serde_json::Map::new(),
     };
-    details.insert("idempotency_key".into(), json!(key));
+    details.insert(name.into(), value);
     error.details = Some(Value::Object(details));
-    error
+}
+
+/// The run of an interrupting follow-up that the daemon reports as accepted
+/// though it stopped nothing.
+fn waiting_run(error: &AppError) -> Option<RunId> {
+    let before = error
+        .message
+        .strip_suffix(cagents::agent_execution::WAITS_NEXT)?;
+    before.split_whitespace().next_back()?.parse().ok()
 }
 
 /// Whether the daemon reports the run a follow-up was accepted as having
@@ -2039,7 +2154,9 @@ fn submitted(
         Reply::Prompted { accepted, start } => (accepted, Some(start)),
         _ => return Err(AppError::new(command, "Unexpected submit response")),
     };
-    acceptance(session, command, accepted, start, retried, key, wait, show)
+    acceptance(
+        session, command, accepted, start, interrupt, retried, key, wait, show,
+    )
 }
 
 /// Starts a new agent on what `request` names and, for the rest, the
@@ -2060,6 +2177,7 @@ fn spawned(
         "agent.spawn",
         started.accepted,
         None,
+        false,
         retried,
         key,
         wait,
@@ -2079,13 +2197,16 @@ fn submission_key(request: &Submit) -> Result<String, AppError> {
 }
 
 /// What a submission the daemon accepted prints, once its run settles where
-/// `wait` asks for that.
+/// `wait` asks for that. One that `interrupts` can go ahead of others that
+/// wait, so what waits for it names the run whole: its agent's handle and a
+/// prefix both stand for the last of them.
 #[allow(clippy::too_many_arguments)]
 fn acceptance(
     session: &mut Session,
     command: &'static str,
     mut accepted: Accepted,
     start: Option<cagents::agent_execution::Start>,
+    interrupts: bool,
     retried: bool,
     key: String,
     wait: WaitArgs,
@@ -2111,12 +2232,18 @@ fn acceptance(
     if let Some(start) = &start {
         human.push_str(&start_phrase(start, handles));
     }
-    let steps = run_steps(
+    let mut steps = run_steps(
         &program,
         &handles.name(accepted.agent.id),
         accepted.agent.spec.provider,
         accepted.run.state,
     );
+    if interrupts && !accepted.run.state.is_terminal() {
+        steps.push((
+            format!("{program} agent wait {}", accepted.run.id),
+            "waits for this prompt, whatever waits behind it",
+        ));
+    }
     if !steps.is_empty() {
         human.push('\n');
         human.push_str(&super::format::hint(&steps));
@@ -2153,7 +2280,7 @@ fn acceptance(
         let steps = arrived_steps(
             &program,
             &messages,
-            format!("{program} agent wait {}", handles.name(agent.id)),
+            format!("{program} agent wait {}", run.id),
         );
         if !steps.is_empty() {
             human.push_str("\n\n");

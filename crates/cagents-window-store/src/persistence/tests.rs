@@ -2139,6 +2139,8 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             directory: "/remote/kernel".into(),
             message: "Tune the kernel".into(),
         }],
+        chat: None,
+        chat_picture: Some("b".repeat(64)),
     };
     workspace.unsent_text = unsent.clone();
     let mut lane = SaveLane::default();
@@ -3010,6 +3012,94 @@ fn waiting_messages_are_saved_for_open_chats_and_absent_keys_read_empty() {
             .chat_waiting_messages
             .is_empty()
     );
+}
+
+/// A version that knows only `chat_update_held` sends all of it. So what
+/// waits for the reader is stored in the draft, and comes back to its place in
+/// the queue unless another version showed that draft since.
+#[test]
+fn messages_only_the_reader_sends_are_stored_as_a_draft() {
+    use crate::model::{HeldFor, HeldPromptAnchor, UpdateHeldPrompt};
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("reader-held.sqlite3");
+    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+    let (mut workspace, source) = agent_workspace(crate::agent::Provider::Claude);
+    let chat = workspace.cards[0].id;
+    let anchor = HeldPromptAnchor::new(&source, Some("u-1".into()));
+    assert!(anchor.is_some());
+    workspace.cards[0].kind = CardKind::Chat(source);
+    let prompt = |text: &str, held_for| UpdateHeldPrompt {
+        text: text.into(),
+        anchor: anchor.clone(),
+        held_for,
+        ..Default::default()
+    };
+    let mut checked = prompt("may be sent", HeldFor::Check);
+    checked.attachments = vec![crate::chat::Attachment::file("/project/notes.txt")];
+    let queue = vec![
+        prompt("goes", HeldFor::Turn),
+        checked,
+        UpdateHeldPrompt {
+            anchor: None,
+            ..prompt("place unknown", HeldFor::Turn)
+        },
+        prompt("goes too", HeldFor::Update),
+    ];
+    workspace.chat_update_held.insert(chat, queue.clone());
+    workspace.chat_drafts.insert(chat, "typed since".into());
+    SaveLane::default().save(&store, &workspace).unwrap();
+
+    let stored = |key: &str| -> serde_json::Value {
+        let value: String = store
+            .lock_inner()
+            .unwrap()
+            .connection
+            .query_row(
+                "SELECT value FROM metadata WHERE key LIKE '%:navigation:' || ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&value).unwrap()
+    };
+    let id = serde_json::to_value(chat).unwrap();
+    let id = id.as_str().unwrap();
+    assert_eq!(
+        stored("chat_drafts")[id],
+        "may be sent\nplace unknown\ntyped since"
+    );
+    assert_eq!(
+        stored("chat_update_held")[id]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|prompt| prompt["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["goes", "goes too"]
+    );
+    let saved = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(saved.chat_update_held[&chat], queue);
+    assert_eq!(saved.chat_drafts[&chat], "typed since");
+    assert!(!saved.chat_draft_attachments.contains_key(&chat));
+    assert!(!saved.chat_drafts_sending.contains_key(&chat));
+
+    // An older version sends the draft, and saves what it knows.
+    store
+        .lock_inner()
+        .unwrap()
+        .connection
+        .execute(
+            "UPDATE metadata SET value = '{}' WHERE key LIKE '%:navigation:chat_drafts'",
+            [],
+        )
+        .unwrap();
+    let saved = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(
+        saved.chat_update_held[&chat],
+        [queue[0].clone(), queue[3].clone()]
+    );
+    assert!(!saved.chat_drafts.contains_key(&chat));
 }
 
 #[test]
@@ -6475,7 +6565,7 @@ fn a_chat_refuses_a_terminal_that_differs_from_its_resume_by_more_than_its_mode(
 
 /// A native Codex thread returns through a CLI view the daemon opens
 /// under the chat's own identity; refusing it left every later save of
-/// the window failing with "saved state is invalid".
+/// the window failing as refused by storage.
 #[test]
 fn a_native_codex_thread_converts_to_the_cli_view_the_daemon_opened_for_it() {
     // The app records the view as the chat's source before it converts

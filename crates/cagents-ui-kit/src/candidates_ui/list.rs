@@ -16,8 +16,8 @@ use cosmic::{
 };
 
 use super::{
-    Action, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, Seen, State, author, candidates,
-    files, old_id, row_id,
+    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, Seen, State, author,
+    candidates, files, old_id, row_id,
     rows::{self, Group, Line, Row},
 };
 use crate::{
@@ -33,6 +33,7 @@ use crate::{
         MarkSweep, hover_reveal, icon_button,
         listbox::{listbox, option_id, walked_option_of},
         mark_sweep, owned, placeholder, pointer_moves_focus, popover, popover_choice, row_mark,
+        trailing_keeping,
     },
     work::{CheckState, Item, PullRequest, Review, Size, WorkSession as _},
     work_ui::{self, Layout, Toned, sized_glyph},
@@ -56,6 +57,9 @@ const OLD_HEIGHT: f32 = 26.0;
 /// The mark keeps to the list grid's icon column, and what follows starts on
 /// its label column, under the text of the filter field.
 const MARK_WIDTH: f32 = design::list::INSET + design::list::TEXT_INDENT;
+/// What a row says of its agent that stopped keeps this much room from what
+/// blocks the work beside it.
+const LEAST_HALT_WIDTH: f32 = 48.0;
 /// Room for the agent on a row's work, whether or not there is one.
 const AGENT_WIDTH: f32 = 22.0;
 /// The most a figure or a sign takes at the caption size.
@@ -851,7 +855,7 @@ impl<'a> View<'a> {
                 Halt::Stopped(fact) => (AttentionState::of_left(fact), fact.detail.as_deref()),
             };
             if let Some(icon) = state.glyph() {
-                let mut tip = RichTip::new("Open its chat");
+                let mut tip = RichTip::new("Open its chat").shortcut(CHAT_KEY);
                 if let Some(more) = more {
                     tip = tip.note(more);
                 }
@@ -1315,40 +1319,42 @@ struct Words<'a> {
 type TextClass = fn(&Theme) -> iced::widget::text::Style;
 
 impl<'a> Words<'a> {
+    /// The line, which fades where it runs out of room. What the person can
+    /// clear stays in view beside an agent that stopped.
     fn line(self) -> Element<'a, Action> {
+        let sized = |line: FadeText<'a>| {
+            line.size(design::TEXT_DESCRIPTION).line_height(
+                iced::widget::text::LineHeight::Absolute(design::LINE_CAPTION.into()),
+            )
+        };
         let class = cosmic::theme::Text::Custom(self.class);
         let line = match (self.lead.as_str(), self.text) {
-            ("", text) if self.also.is_none() => FadeText::caption(text).class(class),
+            ("", text) => FadeText::caption(text).class(class),
             (lead, text) if text.is_empty() => FadeText::caption(lead.to_owned()),
             (lead, text) => {
-                let mut line = match lead {
-                    "" => String::new(),
-                    lead => format!("{lead} · "),
-                };
+                let mut line = format!("{lead} · ");
                 let start = line.len();
                 line.push_str(&text);
                 let said = start..line.len();
-                let also = self.also.map(|also| {
-                    line.push_str(" · ");
-                    let start = line.len();
-                    line.push_str(&also);
-                    start..line.len()
-                });
-                let line = FadeText::caption(line).tint(said, class);
-                match also {
-                    Some(also) => {
-                        line.tint(also, cosmic::theme::Text::Custom(design::destructive_text))
-                    }
-                    None => line,
-                }
+                FadeText::caption(line).tint(said, class)
             }
         };
-        line.size(design::TEXT_DESCRIPTION)
-            .line_height(iced::widget::text::LineHeight::Absolute(
-                design::LINE_CAPTION.into(),
-            ))
-            .width(Length::Fill)
-            .into()
+        let Some(also) = self.also else {
+            return sized(line).width(Length::Fill).into();
+        };
+        let dot = "· ";
+        let also = format!("{dot}{also}");
+        let said = dot.len()..also.len();
+        let also = FadeText::caption(also)
+            .tint(said, cosmic::theme::Text::Custom(design::destructive_text));
+        widget::container(trailing_keeping(
+            sized(line),
+            sized(also),
+            space::XS,
+            LEAST_HALT_WIDTH,
+        ))
+        .width(Length::Fill)
+        .into()
     }
 }
 
@@ -1426,6 +1432,33 @@ fn row_style(current: bool, selected: bool) -> cosmic::theme::Button {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What blocks the work is whole where the stop beside it is cut.
+    #[test]
+    fn what_blocks_the_work_keeps_its_room_beside_a_stop() {
+        use iced::advanced::{layout, widget::Tree};
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let blocks_at = |width: f32| {
+            let mut line = Words {
+                lead: "fix/labels".into(),
+                text: "Out of usage until tomorrow 17:00".into(),
+                class: design::muted_text,
+                also: Some("Has merge conflicts".into()),
+            }
+            .line();
+            let mut tree = Tree::new(line.as_widget());
+            let node = line.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 20.0)),
+            );
+            node.children()[0].children()[1].bounds()
+        };
+        let (wide, narrow) = (blocks_at(900.0), blocks_at(220.0));
+        assert!(wide.width > 0.0);
+        assert_eq!(narrow.width, wide.width);
+        assert!(narrow.x + narrow.width <= 220.0, "{narrow:?}");
+    }
 
     /// The daemon's own words, when it was, and what to do about it.
     #[test]

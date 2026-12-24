@@ -1362,6 +1362,42 @@ fn worktree_changes_icons_default_on_and_persist_when_disabled() {
 }
 
 #[test]
+fn long_sidebar_titles_take_two_lines_until_one_is_chosen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let defaults = AppSettings::default();
+    let document = toml::to_string(&defaults).unwrap();
+    // A file from before the setting.
+    let legacy = document
+        .lines()
+        .filter(|line| !line.starts_with("sidebar_titles"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_ne!(legacy, document.trim_end());
+    fs::write(&path, legacy).unwrap();
+    assert_eq!(load(&path).unwrap().sidebar_titles, SidebarTitles::TwoLines);
+
+    let one_line = AppSettings {
+        sidebar_titles: SidebarTitles::OneLine,
+        ..defaults
+    };
+    fs::write(&path, toml::to_string(&one_line).unwrap()).unwrap();
+    assert_eq!(load(&path).unwrap(), one_line);
+    // A version that doesn't know a setting reads the file all the same, as
+    // the versions before this one read theirs.
+    let newer = format!(
+        "a_setting_of_a_later_version = \"kept\"\n{}",
+        toml::to_string(&one_line).unwrap()
+    );
+    fs::write(&path, newer).unwrap();
+    assert_eq!(load(&path).unwrap(), one_line);
+
+    for titles in SidebarTitles::ALL {
+        assert_eq!(SidebarTitles::from_key(titles.key()), Some(titles));
+    }
+}
+
+#[test]
 fn existing_settings_keep_preferences_when_appearance_keys_are_absent() {
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
@@ -1658,6 +1694,8 @@ fn revision_8_moves_shortcuts_still_on_their_default_off_shift() {
         let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
         document.insert("shortcut_defaults_revision".into(), 7.into());
         let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        // Quick chat came later, onto the account picker's old default.
+        shortcuts.remove("quick_chat");
         for (action, old, _) in revision_7 {
             shortcuts.insert(action.into(), vec![old].into());
         }
@@ -2106,8 +2144,8 @@ fn turning_an_experiment_on_restores_its_unbound_shortcuts_default_where_free() 
 }
 
 /// macOS's account picker moved off `Cmd+Shift+A` at revision 9 and off
-/// `Cmd+A`, Select All, at revision 10, and neither chord it left is held
-/// in the table that replaced it.
+/// `Cmd+A`, Select All, at revision 10. Nothing holds `Cmd+A` since, and
+/// `Cmd+Shift+A` went to quick chat.
 #[test]
 fn macos_retires_the_account_pickers_earlier_chords() {
     let retired = |revision| {
@@ -2121,14 +2159,13 @@ fn macos_retires_the_account_pickers_earlier_chords() {
     assert_eq!(retired(10), ["Cmd+A"]);
     let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
     assert_eq!(mac.chat_account, ["Cmd+E"]);
-    for old in ["Cmd+Shift+A", "Cmd+A"] {
-        assert!(
-            mac.actions()
-                .iter()
-                .all(|chords| !chords.iter().any(|chord| chord == old)),
-            "no macOS default holds the retired {old}"
-        );
-    }
+    assert_eq!(mac.quick_chat, ["Cmd+Shift+A"]);
+    assert!(
+        mac.actions()
+            .iter()
+            .all(|chords| !chords.iter().any(|chord| chord == "Cmd+A")),
+        "no macOS default holds the retired Cmd+A"
+    );
     assert_eq!(
         mac.fault_on(ShortcutPlatform::MacOs).map(|f| f.action),
         None
@@ -4359,12 +4396,12 @@ fn new_agents_choose_a_harness_and_keep_what_a_newer_build_wrote() {
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
     let base = AppSettings::default();
-    // What you used last, on no harness in particular, until chosen.
-    assert!(base.remembers_chat_choices());
+    // What was used last, on no harness in particular, until chosen.
+    assert_eq!(base.new_agents.start_with, StartWith::LastUsed);
     assert_eq!(base.new_agent_harness(), None);
     save(&path, &base).unwrap();
 
-    // One window chooses a fixed start; another, from the same stale
+    // One window makes a default; another, from the same stale
     // base, the harness. Both survive, and so does the explicit choice
     // over a third window whose base predates it.
     let mut fixed = base.clone();
@@ -4375,7 +4412,7 @@ fn new_agents_choose_a_harness_and_keep_what_a_newer_build_wrote() {
     assert!(!claude.set_new_agent_harness(Some(Provider::Claude)));
     save_merged_with_chat_preferences(&path, &base, &claude, [ChatPreference::Harness]).unwrap();
     let saved = load(&path).unwrap();
-    assert!(!saved.remembers_chat_choices());
+    assert_eq!(saved.new_agents.start_with, StartWith::Fixed);
     assert_eq!(saved.new_agent_harness(), Some(Provider::Claude));
     let mut cleared = claude.clone();
     cleared.set_new_agent_harness(None);
@@ -4405,69 +4442,134 @@ fn new_agents_choose_a_harness_and_keep_what_a_newer_build_wrote() {
     );
 }
 
-/// A window from before fixed choices writes the mode picked in a chat to
+/// A window from before defaults writes the mode picked in a chat to
 /// `chat_permission_modes`, and keeps what it doesn't know of `new_agents`.
-/// The mode the person fixed stays the one everything starts in.
+/// The default stays the one everything starts in.
 #[test]
-fn a_mode_an_older_window_saves_leaves_the_fixed_one_alone() {
+fn a_mode_an_older_window_saves_leaves_the_default_alone() {
     use crate::agent::Provider;
 
-    let older_window_saves = |path: &Path| {
-        let mut file: toml::Table = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-        file["chat_permission_modes"] = toml::Value::Table(toml::toml! {
-            claude = "bypassPermissions"
-            codex = "yolo"
-        });
-        fs::write(path, toml::to_string(&file).unwrap()).unwrap();
-    };
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
     let base = AppSettings::default();
     save(&path, &base).unwrap();
-    let mut fixed = base.clone();
-    fixed.set_new_agents_start_with(StartWith::Fixed);
-    fixed.set_chat_permission_mode(Provider::Claude, "manual");
-    save_merged(&path, &base, &fixed).unwrap();
+    let mut made = base.clone();
+    made.make_default_permission_mode(Provider::Claude, "manual");
+    let choices = [
+        ChatPreference::NewAgents,
+        ChatPreference::PermissionMode(Provider::Claude),
+    ];
+    save_merged_with_chat_preferences(&path, &base, &made, choices).unwrap();
 
-    older_window_saves(&path);
+    let mut file: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    // Present though empty of Codex, or a build that knows only fixed choices
+    // would fix the mode last used too.
+    assert_eq!(
+        file["new_agents"]["permission_modes"],
+        toml::Value::Table(toml::toml! { claude = "manual" })
+    );
+    file["chat_permission_modes"] = toml::Value::Table(toml::toml! {
+        claude = "bypassPermissions"
+        codex = "readOnly"
+    });
+    fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
     let read = load(&path).unwrap();
     assert_eq!(read.chat_permission_mode(Provider::Claude), Some("manual"));
-    // Nothing was fixed for Codex, so it stays on its own mode.
-    assert_eq!(read.chat_permission_mode(Provider::Codex), None);
-    let defaults = crate::new_agents::Defaults::of(&read);
-    assert_eq!(
-        defaults.chosen_permission_mode(Provider::Claude),
-        Some("manual")
-    );
+    // Codex has no default, so its last use counts.
+    assert_eq!(read.chat_permission_mode(Provider::Codex), Some("readOnly"));
 
-    // Changed in Settings, it is what was chosen there, whatever the older
-    // window wrote meanwhile.
-    let mut changed = fixed.clone();
-    changed.set_chat_permission_mode(Provider::Claude, "acceptEdits");
-    let choice = ChatPreference::PermissionMode(Provider::Claude);
-    save_merged_with_chat_preferences(&path, &fixed, &changed, [choice]).unwrap();
+    // Removed, the default is where the last use starts from.
+    let mut removed = read.clone();
+    removed.remove_default_permission_mode(Provider::Claude);
+    save_merged_with_chat_preferences(&path, &read, &removed, choices).unwrap();
     let read = load(&path).unwrap();
+    assert_eq!(read.new_agents, NewAgents::default());
+    assert_eq!(read.chat_permission_mode(Provider::Claude), Some("manual"));
+}
+
+#[test]
+fn a_default_that_skips_approvals_is_written_where_no_other_build_takes_it() {
+    use crate::agent::Provider;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut settings = AppSettings::default();
+    settings.make_default_permission_mode(Provider::Claude, "bypassPermissions");
+    save(&path, &settings).unwrap();
+    let file: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        file["new_agents"]["permission_modes"],
+        toml::Value::Table(toml::Table::new())
+    );
+    let read = load(&path).unwrap();
+    assert_eq!(read.new_agents, settings.new_agents);
     assert_eq!(
         read.chat_permission_mode(Provider::Claude),
-        Some("acceptEdits")
+        Some("bypassPermissions")
     );
-    let mut cleared = read.clone();
-    cleared.clear_chat_permission_mode(Provider::Claude);
-    save_merged_with_chat_preferences(&path, &read, &cleared, [choice]).unwrap();
-    let read = load(&path).unwrap();
-    assert_eq!(read.chat_permission_mode(Provider::Claude), None);
+    assert_eq!(read.permission_mode_everywhere("claude"), None);
+}
 
-    // Going back to what was used last starts from the fixed choices.
-    older_window_saves(&path);
-    let read = load(&path).unwrap();
-    let mut last_used = read.clone();
-    last_used.set_new_agents_start_with(StartWith::LastUsed);
-    save_merged(&path, &read, &last_used).unwrap();
-    let read = load(&path).unwrap();
-    assert!(read.remembers_chat_choices());
-    assert_eq!(read.new_agents.permission_modes, None);
-    assert_eq!(read.chat_permission_mode(Provider::Claude), None);
-    assert_eq!(read.chat_permission_mode(Provider::Codex), None);
+/// Everything a person fixed in Settings stays their default, and changing
+/// one of them leaves the others.
+#[test]
+fn choices_fixed_in_settings_stay_defaults_when_one_changes() {
+    use crate::agent::Provider;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+    document.extend(toml::toml! {
+        [new_agents]
+        start_with = "fixed"
+        harness = "claude"
+        [new_agents.permission_modes]
+        claude = "bypassPermissions"
+        codex = "readOnly"
+        [chat_permission_modes]
+        claude = "bypassPermissions"
+        codex = "readOnly"
+        [chat_model_preferences.claude]
+        model = "opus"
+    });
+    fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+    let fixed = load(&path).unwrap();
+    save(&path, &fixed).unwrap();
+    assert_eq!(load(&path).unwrap().new_agents, fixed.new_agents);
+    assert_eq!(fixed.new_agents.made, None);
+    // Chosen with the warning that it holds everywhere, it still does.
+    assert_eq!(
+        fixed.permission_mode_everywhere("claude"),
+        Some("bypassPermissions")
+    );
+
+    let mut changed = fixed.clone();
+    changed.make_default_permission_mode(Provider::Codex, "workspaceWrite");
+    let defaults = crate::new_agents::Defaults::elsewhere(&changed);
+    assert_eq!(defaults.chosen_harness(), Some(Provider::Claude));
+    assert!(defaults.sets_model(Provider::Claude));
+    assert_eq!(
+        defaults.chosen_permission_mode(Provider::Claude),
+        Some("bypassPermissions")
+    );
+    assert_eq!(
+        defaults.chosen_permission_mode(Provider::Codex),
+        Some("workspaceWrite")
+    );
+
+    // Without the default start, the permissions stay, and what new chats
+    // started on is what was used last.
+    changed.remove_default_model();
+    let defaults = crate::new_agents::Defaults::of(&changed);
+    assert!(!defaults.sets_start());
+    assert_eq!(defaults.chosen_harness(), Some(Provider::Claude));
+    assert_eq!(
+        defaults
+            .choice(Provider::Claude)
+            .and_then(|choice| choice.model.as_deref()),
+        Some("opus")
+    );
+    assert!(defaults.sets_permission_mode(Provider::Claude));
 }
 
 /// Choices fixed before they had a table of their own are kept there from the
@@ -4781,6 +4883,47 @@ fn an_older_table_keeps_its_own_use_of_the_open_candidates_chord() {
             assert!(loaded.keyboard_shortcuts.open_candidates.is_empty());
         } else {
             assert_eq!(loaded.keyboard_shortcuts.open_candidates, chord);
+        }
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+    }
+}
+
+/// Quick chat has a chord of its own on each platform. A table from before
+/// it existed keeps a chord it bound to something else, and takes the new
+/// default only where it is free.
+#[test]
+fn quick_chat_takes_its_chord_only_where_it_is_free() {
+    let linux = KeyboardShortcuts::for_platform(ShortcutPlatform::Linux);
+    let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
+    assert_eq!(linux.quick_chat, ["Ctrl+Shift+A"]);
+    assert_eq!(mac.quick_chat, ["Cmd+Shift+A"]);
+    assert_eq!(
+        linux.fault_on(ShortcutPlatform::Linux).map(|f| f.action),
+        None
+    );
+    assert_eq!(
+        mac.fault_on(ShortcutPlatform::MacOs).map(|f| f.action),
+        None
+    );
+
+    let chord = KeyboardShortcuts::default().quick_chat;
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for taken in [false, true] {
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("quick_chat");
+        if taken {
+            shortcuts.insert("new_terminal".into(), chord.clone().into());
+        }
+        fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        if taken {
+            assert_eq!(loaded.keyboard_shortcuts.new_terminal, chord);
+            assert!(loaded.keyboard_shortcuts.quick_chat.is_empty());
+        } else {
+            assert_eq!(loaded.keyboard_shortcuts.quick_chat, chord);
         }
         save(&path, &loaded).unwrap();
         assert_eq!(load(&path).unwrap(), loaded);

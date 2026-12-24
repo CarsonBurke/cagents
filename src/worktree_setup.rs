@@ -414,6 +414,10 @@ pub struct SetupPreparation {
     pub skipped_paths: Vec<SkippedCopy>,
     pub missing_patterns: Vec<String>,
     pub command: Option<String>,
+    /// The commands this project hasn't been trusted to run, which `command`
+    /// therefore leaves out.
+    #[serde(default)]
+    pub trust_required: bool,
 }
 
 /// Load a checked-in configuration from the primary checkout, not the new branch.
@@ -654,8 +658,8 @@ fn matches(
 }
 
 /// Copy approved files and return a shell recipe; never run it implicitly.
-/// Skip is checked before config, Git, trust, or filesystem effects. Commands
-/// require trust before copies begin. Copy-only configurations need no trust.
+/// Skip is checked before config, Git, trust, or filesystem effects. Copies
+/// need no trust. Commands do: without it, the recipe is withheld.
 pub fn prepare(
     primary: &Path,
     destination: &Path,
@@ -703,9 +707,6 @@ fn prepare_with_checkpoints(
     check_cancel(cancel)?;
     let _protection = crate::worktree_cleanup::protect(destination).map_err(error)?;
     current(primary, plan)?;
-    if !is_trusted(primary, plan, cancel)? {
-        return Err(SetupError::TrustRequired);
-    }
     let common = git_lock::common_dir(primary, cancel).map_err(error)?;
     if fs::canonicalize(primary).map_err(error)? == fs::canonicalize(destination).map_err(error)? {
         return Err(error(
@@ -875,7 +876,8 @@ fn prepare_with_checkpoints(
     checkout.check()?;
     current(primary, plan)?;
     if !is_trusted(primary, plan, cancel)? {
-        return Err(SetupError::TrustRequired);
+        result.trust_required = true;
+        return Ok(result);
     }
     result.command = (!plan.commands.is_empty()).then(|| {
         plan.commands
@@ -1151,6 +1153,21 @@ mod tests {
         }
     }
 
+    /// The configuration `copy` alone, and with commands nobody has trusted:
+    /// what a copy may touch must not depend on them.
+    fn alone_and_with_untrusted_commands(copy: &str) -> [String; 2] {
+        [
+            copy.to_owned(),
+            format!("{copy}\nsetup = 'touch setup-ran'"),
+        ]
+    }
+
+    /// Untrusted commands are held back and copy-only plans have none.
+    fn assert_no_command(plan: &SetupPlan, result: &SetupPreparation) {
+        assert_eq!(result.command, None);
+        assert_eq!(result.trust_required, plan.requires_trust());
+    }
+
     #[test]
     fn parses_both_command_forms_and_rejects_unknown_or_escaping_config() {
         let fixture = Fixture::new();
@@ -1168,6 +1185,9 @@ mod tests {
             "copy = ['[']",
             "setpu = 'oops'",
             "setup = ''",
+            "copy = ['../secret']\nsetup = 'true'",
+            "copy = ['.git/config']\nsetup = 'true'",
+            "copy = ['/etc/passwd']\nsetup = 'true'",
         ] {
             fs::write(fixture.primary.join(CONFIG_PATH), text).unwrap();
             assert!(load(&fixture.primary).is_err(), "{text}");
@@ -1175,38 +1195,42 @@ mod tests {
     }
 
     #[test]
-    fn copy_only_preserves_modes_skips_missing_sources_and_never_overwrites_tracked_files() {
-        let fixture = Fixture::new();
-        let plan = fixture.config("copy = ['.env*', 'tracked', 'missing/local.toml']");
-        fs::write(fixture.primary.join(".env"), "secret").unwrap();
-        fs::set_permissions(
-            fixture.primary.join(".env"),
-            fs::Permissions::from_mode(0o640),
-        )
-        .unwrap();
-        fs::write(fixture.primary.join("tracked"), "local change").unwrap();
-        // Even a tracked file absent in the destination must not be recreated.
-        fs::remove_file(fixture.destination.join("tracked")).unwrap();
-        let result = fixture.prepare(&plan).unwrap();
-        assert_eq!(result.copied, [PathBuf::from(".env")]);
-        assert_eq!(
-            fs::read(fixture.destination.join(".env")).unwrap(),
-            b"secret"
-        );
-        assert_eq!(
-            fs::metadata(fixture.destination.join(".env"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o640
-        );
-        assert!(!fixture.destination.join("tracked").exists());
-        assert_eq!(result.skipped_paths[0].path, PathBuf::from("tracked"));
-        assert_eq!(result.missing_patterns, ["missing/local.toml"]);
-        assert!(result.command.is_none());
-        let admin = git_lock::git_dir(&fixture.destination, &CancellationToken::new()).unwrap();
-        assert!(!admin.join("index.lock").exists());
+    fn copies_preserve_modes_skip_missing_sources_and_never_overwrite_tracked_files() {
+        for config in
+            alone_and_with_untrusted_commands("copy = ['.env*', 'tracked', 'missing/local.toml']")
+        {
+            let fixture = Fixture::new();
+            let plan = fixture.config(&config);
+            fs::write(fixture.primary.join(".env"), "secret").unwrap();
+            fs::set_permissions(
+                fixture.primary.join(".env"),
+                fs::Permissions::from_mode(0o640),
+            )
+            .unwrap();
+            fs::write(fixture.primary.join("tracked"), "local change").unwrap();
+            // Even a tracked file absent in the destination must not be recreated.
+            fs::remove_file(fixture.destination.join("tracked")).unwrap();
+            let result = fixture.prepare(&plan).unwrap();
+            assert_no_command(&plan, &result);
+            assert_eq!(result.copied, [PathBuf::from(".env")]);
+            assert_eq!(
+                fs::read(fixture.destination.join(".env")).unwrap(),
+                b"secret"
+            );
+            assert_eq!(
+                fs::metadata(fixture.destination.join(".env"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o640
+            );
+            assert!(!fixture.destination.join("tracked").exists());
+            assert_eq!(result.skipped_paths[0].path, PathBuf::from("tracked"));
+            assert_eq!(result.missing_patterns, ["missing/local.toml"]);
+            let admin = git_lock::git_dir(&fixture.destination, &CancellationToken::new()).unwrap();
+            assert!(!admin.join("index.lock").exists());
+        }
     }
 
     #[test]
@@ -1856,111 +1880,131 @@ mod tests {
 
     #[test]
     fn recursive_globs_are_bounded_to_real_directories_and_copy_nested_files() {
-        let fixture = Fixture::new();
-        fs::create_dir_all(fixture.primary.join("config/nested")).unwrap();
-        fs::write(fixture.primary.join("config/root.pem"), "root").unwrap();
-        fs::write(fixture.primary.join("config/nested/cert.pem"), "cert").unwrap();
-        let outside = fixture._directory.path().join("outside");
-        fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("secret.pem"), "outside").unwrap();
-        symlink(&outside, fixture.primary.join("config/link")).unwrap();
-        let plan = fixture.config("copy = ['config/**/*.pem']");
-        let result = fixture.prepare(&plan).unwrap();
-        assert_eq!(result.copied.len(), 2);
-        assert_eq!(
-            fs::read(fixture.destination.join("config/nested/cert.pem")).unwrap(),
-            b"cert"
-        );
-        assert!(!fixture.destination.join("config/link").exists());
+        for config in alone_and_with_untrusted_commands("copy = ['config/**/*.pem']") {
+            let fixture = Fixture::new();
+            fs::create_dir_all(fixture.primary.join("config/nested")).unwrap();
+            fs::write(fixture.primary.join("config/root.pem"), "root").unwrap();
+            fs::write(fixture.primary.join("config/nested/cert.pem"), "cert").unwrap();
+            let outside = fixture._directory.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("secret.pem"), "outside").unwrap();
+            symlink(&outside, fixture.primary.join("config/link")).unwrap();
+            symlink(
+                outside.join("secret.pem"),
+                fixture.primary.join("config/linked.pem"),
+            )
+            .unwrap();
+            let plan = fixture.config(&config);
+            let result = fixture.prepare(&plan).unwrap();
+            assert_no_command(&plan, &result);
+            assert_eq!(result.copied.len(), 2);
+            assert_eq!(
+                fs::read(fixture.destination.join("config/nested/cert.pem")).unwrap(),
+                b"cert"
+            );
+            assert!(!fixture.destination.join("config/link").exists());
+            assert!(!fixture.destination.join("config/linked.pem").exists());
+        }
     }
 
     #[test]
     fn deep_glob_traversal_refuses_before_copy_and_keeps_created_checkout() {
-        let fixture = Fixture::new();
-        let mut directory = fixture.primary.clone();
-        for _ in 0..SCAN_DEPTH_LIMIT + 2 {
-            directory.push("nested");
+        for config in alone_and_with_untrusted_commands("copy = ['**/.env']") {
+            let fixture = Fixture::new();
+            let mut directory = fixture.primary.clone();
+            for _ in 0..SCAN_DEPTH_LIMIT + 2 {
+                directory.push("nested");
+            }
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join(".env"), "deep secret").unwrap();
+            let plan = fixture.config(&config);
+            assert!(
+                fixture
+                    .prepare(&plan)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("64 directory levels")
+            );
+            assert_eq!(fs::read(directory.join(".env")).unwrap(), b"deep secret");
+            assert!(fixture.destination.join("tracked").exists());
+            assert!(!fixture.destination.join("nested").exists());
         }
-        fs::create_dir_all(&directory).unwrap();
-        fs::write(directory.join(".env"), "deep secret").unwrap();
-        let plan = fixture.config("copy = ['**/.env']");
-        assert!(
-            fixture
-                .prepare(&plan)
-                .unwrap_err()
-                .to_string()
-                .contains("64 directory levels")
-        );
-        assert_eq!(fs::read(directory.join(".env")).unwrap(), b"deep secret");
-        assert!(fixture.destination.join("tracked").exists());
-        assert!(!fixture.destination.join("nested").exists());
     }
 
     #[test]
     fn broad_globs_do_not_copy_other_managed_worktrees_or_the_destination() {
-        let fixture = Fixture::with_nested_destination(true);
-        let other = fixture.primary.join(".worktrees/other");
-        fixture.git(&["worktree", "add", "--detach", other.to_str().unwrap()]);
-        fs::write(fixture.primary.join(".env"), "primary secret").unwrap();
-        fs::write(other.join(".env"), "other agent secret").unwrap();
-        let config = fixture.primary.join("config");
-        fs::create_dir_all(config.join(".git")).unwrap();
-        fs::write(config.join(".env"), "nested config").unwrap();
-        let plan = fixture.config("copy = ['**/.env']");
-        let result = fixture.prepare(&plan).unwrap();
-        assert_eq!(
-            result.copied,
-            [PathBuf::from(".env"), PathBuf::from("config/.env")]
-        );
-        assert_eq!(
-            fs::read(fixture.destination.join("config/.env")).unwrap(),
-            b"nested config"
-        );
-        assert_eq!(
-            fs::read(fixture.destination.join(".env")).unwrap(),
-            b"primary secret"
-        );
-        assert!(!fixture.destination.join(".worktrees").exists());
-        assert_eq!(fs::read(other.join(".env")).unwrap(), b"other agent secret");
-        // A second preparation must not feed the destination's new .env back
-        // into a nested copy of itself.
-        assert!(fixture.prepare(&plan).unwrap().copied.is_empty());
-        assert!(!fixture.destination.join(".worktrees").exists());
+        for text in alone_and_with_untrusted_commands("copy = ['**/.env']") {
+            let fixture = Fixture::with_nested_destination(true);
+            let other = fixture.primary.join(".worktrees/other");
+            fixture.git(&["worktree", "add", "--detach", other.to_str().unwrap()]);
+            fs::write(fixture.primary.join(".env"), "primary secret").unwrap();
+            fs::write(other.join(".env"), "other agent secret").unwrap();
+            fs::write(fixture.primary.join(".git/.env"), "in the repository").unwrap();
+            let config = fixture.primary.join("config");
+            fs::create_dir_all(config.join(".git")).unwrap();
+            fs::write(config.join(".env"), "nested config").unwrap();
+            let plan = fixture.config(&text);
+            let result = fixture.prepare(&plan).unwrap();
+            assert_no_command(&plan, &result);
+            assert_eq!(
+                result.copied,
+                [PathBuf::from(".env"), PathBuf::from("config/.env")]
+            );
+            assert_eq!(
+                fs::read(fixture.destination.join("config/.env")).unwrap(),
+                b"nested config"
+            );
+            assert_eq!(
+                fs::read(fixture.destination.join(".env")).unwrap(),
+                b"primary secret"
+            );
+            assert!(!fixture.destination.join(".worktrees").exists());
+            assert_eq!(fs::read(other.join(".env")).unwrap(), b"other agent secret");
+            // A second preparation must not feed the destination's new .env back
+            // into a nested copy of itself.
+            assert!(fixture.prepare(&plan).unwrap().copied.is_empty());
+            assert!(!fixture.destination.join(".worktrees").exists());
+        }
     }
 
     #[test]
     fn refuses_symlinked_destination_parent_and_keeps_outside_content() {
-        let fixture = Fixture::new();
-        fs::create_dir(fixture.primary.join("config")).unwrap();
-        fs::write(fixture.primary.join("config/local"), "source").unwrap();
-        let outside = fixture._directory.path().join("outside");
-        fs::create_dir(&outside).unwrap();
-        symlink(&outside, fixture.destination.join("config")).unwrap();
-        let plan = fixture.config("copy = ['config/local']");
-        assert!(fixture.prepare(&plan).is_err());
-        assert!(!outside.join("local").exists());
-        assert!(fixture.destination.exists());
+        for config in alone_and_with_untrusted_commands("copy = ['config/local']") {
+            let fixture = Fixture::new();
+            fs::create_dir(fixture.primary.join("config")).unwrap();
+            fs::write(fixture.primary.join("config/local"), "source").unwrap();
+            let outside = fixture._directory.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            symlink(&outside, fixture.destination.join("config")).unwrap();
+            let plan = fixture.config(&config);
+            assert!(fixture.prepare(&plan).is_err());
+            assert!(!outside.join("local").exists());
+            assert!(fixture.destination.exists());
+        }
     }
 
     #[test]
     fn keeps_existing_untracked_and_dangling_symlink_destinations() {
-        let fixture = Fixture::new();
-        fs::write(fixture.primary.join(".env"), "source").unwrap();
-        fs::write(fixture.primary.join(".env.local"), "source local").unwrap();
-        fs::write(fixture.destination.join(".env"), "existing").unwrap();
-        symlink("missing", fixture.destination.join(".env.local")).unwrap();
-        let plan = fixture.config("copy = ['.env*']");
-        let result = fixture.prepare(&plan).unwrap();
-        assert!(result.copied.is_empty());
-        assert_eq!(result.skipped_paths.len(), 2);
-        assert_eq!(
-            fs::read(fixture.destination.join(".env")).unwrap(),
-            b"existing"
-        );
-        assert_eq!(
-            fs::read_link(fixture.destination.join(".env.local")).unwrap(),
-            PathBuf::from("missing")
-        );
+        for config in alone_and_with_untrusted_commands("copy = ['.env*']") {
+            let fixture = Fixture::new();
+            fs::write(fixture.primary.join(".env"), "source").unwrap();
+            fs::write(fixture.primary.join(".env.local"), "source local").unwrap();
+            fs::write(fixture.destination.join(".env"), "existing").unwrap();
+            symlink("missing", fixture.destination.join(".env.local")).unwrap();
+            let plan = fixture.config(&config);
+            let result = fixture.prepare(&plan).unwrap();
+            assert_no_command(&plan, &result);
+            assert!(result.copied.is_empty());
+            assert_eq!(result.skipped_paths.len(), 2);
+            assert_eq!(
+                fs::read(fixture.destination.join(".env")).unwrap(),
+                b"existing"
+            );
+            assert_eq!(
+                fs::read_link(fixture.destination.join(".env.local")).unwrap(),
+                PathBuf::from("missing")
+            );
+        }
     }
 
     #[test]
@@ -1970,14 +2014,14 @@ mod tests {
         let plan = fixture.config("copy = ['.env']\nsetup = 'printf done > setup-result'");
         let token = CancellationToken::new();
         assert!(!is_trusted(&fixture.primary, &plan, &token).unwrap());
-        assert!(matches!(
-            fixture.prepare(&plan),
-            Err(SetupError::TrustRequired)
-        ));
-        assert!(!fixture.destination.join(".env").exists());
+        let untrusted = fixture.prepare(&plan).unwrap();
+        assert_eq!(untrusted.copied, [PathBuf::from(".env")]);
+        assert!(untrusted.trust_required);
+        assert_eq!(untrusted.command, None);
         trust(&fixture.primary, &plan, &token).unwrap();
         assert!(is_trusted(&fixture.primary, &plan, &token).unwrap());
         let preparation = fixture.prepare(&plan).unwrap();
+        assert!(!preparation.trust_required);
         assert!(
             !fixture.destination.join("setup-result").exists(),
             "prepare must never run commands"
@@ -2063,10 +2107,10 @@ mod tests {
             let plan = load(&primary).unwrap().unwrap();
             let cancel = CancellationToken::new();
             assert!(!is_trusted(&primary, &plan, &cancel).unwrap());
-            assert!(matches!(
-                prepare(&primary, &destination, &plan, false, &cancel),
-                Err(SetupError::TrustRequired)
-            ));
+            let untrusted = prepare(&primary, &destination, &plan, false, &cancel).unwrap();
+            assert!(untrusted.trust_required);
+            assert_eq!(untrusted.command, None);
+            fs::remove_file(destination.join(".env")).unwrap();
             // Explicit approval here must update this clone, not inherited GIT_DIR.
             trust(&primary, &plan, &cancel).unwrap();
             let prepared = prepare(&primary, &destination, &plan, false, &cancel).unwrap();

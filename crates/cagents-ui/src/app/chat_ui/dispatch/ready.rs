@@ -470,16 +470,8 @@ impl Cagents {
                     if folder_still_missing {
                         runtime.note_attempt(FOLDER_STILL_MISSING);
                     }
-                    let reconnected_requests = runtime.snapshot.requests.clone();
-                    let reconnected_hydrated = runtime.is_hydrated_live();
                     self.decision_inbox.clear_disconnected(cleared_previous);
                     self.decision_inbox.clear_disconnected(cleared_current);
-                    self.decision_inbox.note_reconnected(
-                        target.card,
-                        cleared_current,
-                        &reconnected_requests,
-                        reconnected_hydrated,
-                    );
                     self.sync_decision_inbox_summary();
                 } else {
                     let mut runtime = Runtime::new(
@@ -490,21 +482,14 @@ impl Cagents {
                         self.settings.syntax_theme(),
                     );
                     // Whatever was typed before this card last left the
-                    // chat surface comes back with it.
+                    // chat surface comes back with it, and what waited to
+                    // be sent waits again.
                     self.restore_saved_draft(target.card, &mut runtime);
-                    // Prompts an update held were written before
-                    // anything this window can send here, so they
-                    // are queued before anything can be.
-                    if let Some(prompts) = self.chat_ui.held_for_update.remove(&target.card) {
-                        runtime.hold_update_prompts(prompts);
-                    }
                     runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
                     runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
                     runtime.show(visible);
                     // It may have asked since it was attached.
                     runtime.follow_waiting(activity.state);
-                    let reconnected_requests = runtime.snapshot.requests.clone();
-                    let reconnected_hydrated = runtime.is_hydrated_live();
                     if let Some(CardRuntime::Terminal(terminal)) = self
                         .cards
                         .insert(target.card, CardRuntime::Chat(Box::new(runtime)))
@@ -512,12 +497,6 @@ impl Cagents {
                         self.retire_switched_terminal(terminal, &session);
                     }
                     self.decision_inbox.clear_disconnected(session.id);
-                    self.decision_inbox.note_reconnected(
-                        target.card,
-                        session.id,
-                        &reconnected_requests,
-                        reconnected_hydrated,
-                    );
                     self.sync_decision_inbox_summary();
                     // The same daemon still hosts the provider that
                     // held the saved queue, and lists what it holds.

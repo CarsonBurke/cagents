@@ -408,6 +408,27 @@ class Comparison(unittest.TestCase):
                 mutate(candidate)
                 self.assertIsNone(records.verified_recovery(before,candidate))
 
+    def test_a_chat_moving_to_the_new_helper_leaves_the_recovery_verified(self):
+        before, after = self.paused_replacement()
+        after['recovery']['issued']['outcome']['chats'] = 7
+        for chats, verified in ((7, True), (6, True), (8, False), (-1, False), (None, False), (True, False)):
+            with self.subTest(chats=chats):
+                candidate = copy.deepcopy(after)
+                candidate['recovery']['current']['outcome']['chats'] = chats
+                self.assertEqual(records.verified_recovery(before, candidate) is not None, verified)
+
+    def test_a_recovery_that_counts_no_chats_stays_verified(self):
+        before, after = self.paused_replacement()
+        for receipt in ('issued', 'current'):
+            after['recovery'][receipt]['outcome'].pop('chats', None)
+        self.assertIsNotNone(records.verified_recovery(before, after))
+        for receipt in ('issued', 'current'):
+            for chats in (0, None):
+                with self.subTest(only=receipt, chats=chats):
+                    candidate = copy.deepcopy(after)
+                    candidate['recovery'][receipt]['outcome']['chats'] = chats
+                    self.assertIsNone(records.verified_recovery(before, candidate))
+
     def test_verified_pause_does_not_accept_foreign_history_in_original_pane(self):
         before, after = self.paused_replacement()
         after["stores"]["windows/main/sessions.sqlite3"]["rows"]["cards"][1]["content"]["launch"]["session_id"] = "foreign-thread"
@@ -1490,6 +1511,19 @@ class QueuedWork(unittest.TestCase):
         scenario.seed_options(parser)
         args = parser.parse_args(['--queue-behind', '3', '--turn-seconds', '20'])
         self.assertEqual(parser.parse_args(scenario.seed_flags(args)), args)
+
+    def test_the_desktop_outlasts_the_queued_turns(self):
+        spec = importlib.util.spec_from_file_location('rehearsal_desktop', REPOSITORY/'scripts/rehearse_update_run.py')
+        scenario = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scenario)
+        seconds = lambda **run: scenario.desktop_seconds(
+            SimpleNamespace(**{'go_back': None, 'queue_behind': 0, 'turn_seconds': 0, **run}))
+        self.assertEqual(seconds(), 900)
+        self.assertEqual(seconds(turn_seconds=240), 900)
+        self.assertEqual(seconds(queue_behind=1, turn_seconds=150), 1350)
+        self.assertEqual(seconds(go_back='converted'), 1500)
+        # A desktop may hold a native slot for no longer.
+        self.assertEqual(seconds(queue_behind=2, turn_seconds=240), 1800)
 
 
 class PermissionReviewer(unittest.TestCase):

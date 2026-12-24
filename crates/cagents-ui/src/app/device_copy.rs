@@ -699,10 +699,7 @@ impl Cagents {
                 self.device_copy_compared(id, read, prepared);
                 Task::none()
             }
-            Event::CompareView(event) => {
-                self.device_copy_comparison_view(event);
-                Task::none()
-            }
+            Event::CompareView(event) => self.device_copy_comparison_view(event),
             Event::CloseComparison => self.close_device_copy_comparison(),
             Event::Retry(id) => {
                 self.chose_in_device_dialog(id);

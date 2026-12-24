@@ -877,7 +877,8 @@ pub fn test_image(name: &str) -> Attachment {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn fixture_bytes(name: &str) -> Vec<u8> {
+#[doc(hidden)]
+pub fn fixture_bytes(name: &str) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(name.as_bytes());
     let mut bytes = Vec::new();

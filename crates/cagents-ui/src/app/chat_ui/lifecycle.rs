@@ -1,5 +1,18 @@
 use super::*;
 
+/// Says why [`Cagents::new_draft_session`] made no draft: only binding the
+/// folder's account to the launch can fail.
+pub(super) fn account_binding_failed(provider: Provider, error: String) -> TransientNotice {
+    TransientNotice::failure(
+        Raised::Asked,
+        format!(
+            "Couldn't start a {} chat with the account this folder uses. Pick a different account for it in Accounts, then try again.",
+            provider.label()
+        ),
+        error,
+    )
+}
+
 impl Cagents {
     /// The conversation this window's own first send from draft `card` has
     /// already queued for storage, while that send is still saving.
@@ -160,6 +173,16 @@ impl Cagents {
         directory: PathBuf,
         text: &str,
     ) -> Task<Message> {
+        self.draft_new_chat_at(directory, text).1
+    }
+
+    /// [`Self::draft_native_thread_at`], saying which card has the text,
+    /// unless a new chat is refused.
+    pub(super) fn draft_new_chat_at(
+        &mut self,
+        directory: PathBuf,
+        text: &str,
+    ) -> (Option<CardId>, Task<Message>) {
         let (card, opened) =
             self.place_new_chat(self.preferred_chat_provider(), Some(directory), false);
         if let Some(CardRuntime::Chat(runtime)) = card.and_then(|card| self.cards.get_mut(&card)) {
@@ -168,7 +191,7 @@ impl Cagents {
             runtime.replace_draft(composer);
             self.persist();
         }
-        opened
+        (card, opened)
     }
 
     pub(super) fn preferred_chat_provider(&self) -> Provider {
@@ -177,9 +200,8 @@ impl Cagents {
 
     /// The provider a new conversation starts on, as
     /// [`crate::new_agents::Defaults::harness`] resolves this window's
-    /// defaults: starting with what was used last, the focused or latest
-    /// open conversation's, else the one last used; otherwise the one chosen
-    /// in Settings. One turned off, missing or signed out where this
+    /// defaults: the default one, else the focused or latest open
+    /// conversation's, else the one last used. One turned off, missing or signed out where this
     /// window's conversations run, as Accounts reports, gives way to the
     /// first that can start one. `None` when none can.
     pub(in crate::app) fn available_chat_provider(&self) -> Option<Provider> {
@@ -693,9 +715,8 @@ impl Cagents {
             } else if !runtime.session.is_unstarted() {
                 chat_draft_models.remove(card);
             }
-            // Prompts a confirmed update holds are saved to send on their
-            // own once the conversation reopens, not folded into its draft,
-            // as are those an earlier window saved, until they are sent.
+            // Prompts waiting for the conversation's next turn are saved to
+            // wait there again once it reopens, not folded into its draft.
             let holds = self.update_holds_turns(runtime.session.id);
             let held = runtime.update_held_prompts(holds);
             if !held.is_empty() {
@@ -932,6 +953,23 @@ impl Cagents {
         Arc::new(saved)
     }
 
+    /// Runs `change` without its discarding any of `cards` as an unused
+    /// default chat. They are as disposable afterwards as they were before.
+    pub(in crate::app) fn sparing_default_chats<T>(
+        &mut self,
+        cards: &[CardId],
+        change: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let spared: Vec<CardId> = cards
+            .iter()
+            .copied()
+            .filter(|card| self.chat_ui.default_chats.remove(card))
+            .collect();
+        let result = change(self);
+        self.chat_ui.default_chats.extend(spared);
+        result
+    }
+
     /// Remove only automatic placeholders in the scope being left. This is
     /// synchronous: a delayed close message would target the replacement strip
     /// and could delete the channel rather than just its unused placeholder.
@@ -1007,8 +1045,7 @@ impl Cagents {
     /// Whether the focused chat shows one of the pickers
     /// [`Self::dismiss_chat_picker`] puts away.
     pub(in crate::app) fn chat_picker_is_open(&self) -> bool {
-        self.workspace
-            .focused()
+        self.composing_card()
             .and_then(|card| self.cards.get(&card))
             .is_some_and(|card| {
                 matches!(card, CardRuntime::Chat(runtime)
@@ -1022,7 +1059,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn dismiss_chat_picker(&mut self) -> bool {
-        let Some(card) = self.workspace.focused() else {
+        let Some(card) = self.composing_card() else {
             return false;
         };
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
@@ -1096,15 +1133,7 @@ impl Cagents {
         let session = match self.new_draft_session(provider, working_directory.clone()) {
             Ok(session) => session,
             Err(error) => {
-                // Only binding the folder's account to the launch can fail.
-                self.status = Some(TransientNotice::failure(
-                    Raised::Asked,
-                    format!(
-                        "Couldn't start a {} chat with the account this folder uses. Pick a different account for it in Accounts, then try again.",
-                        provider.label()
-                    ),
-                    error,
-                ));
+                self.status = Some(account_binding_failed(provider, error));
                 return (None, Task::none());
             }
         };
@@ -1469,7 +1498,8 @@ impl Cagents {
             snapshot.reasoning = reasoning;
         }
         let target = self.chat_ui.next_target(card);
-        let visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
+        let visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+            || self.quick_chat.shown_card() == Some(card);
         let mut runtime = Runtime::draft(
             target,
             session,
@@ -1480,6 +1510,7 @@ impl Cagents {
         runtime.draft_model_chosen = model_chosen;
         runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
         runtime.unlisted_preference = unlisted;
+        self.draft_saved_queue(card);
         self.restore_saved_draft(card, &mut runtime);
         // Nothing runs, so there is nothing for the lifecycle to hydrate or
         // hibernate: the card is whole as it stands.
@@ -1855,6 +1886,8 @@ impl Cagents {
             && !draft.is_empty()
         {
             let mut composer = text_editor::Content::with_text(&draft);
+            // Whoever is still typing goes on after what is there.
+            composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
             if let Some(selection) = selection {
                 selection.restore_for_draft(&runtime.session, &draft, &mut composer);
             }
@@ -1887,6 +1920,16 @@ impl Cagents {
         } else if let Some(delivery) = delivery {
             runtime.await_draft_echo(DraftEcho::Repeat(delivery));
         }
+        // They were written before anything this window can send here, so
+        // they are queued before anything can be.
+        if let Some(held) = self.chat_ui.held_for_update.remove(&card) {
+            runtime.hold_update_prompts(held);
+        }
+        if let Some(note) = self.chat_ui.move_notes.get(&card)
+            && note.is_recent()
+        {
+            runtime.note_attempt(note.text.clone());
+        }
     }
 
     pub(in crate::app) fn shared_chat_has_local_work(&self, card: CardId) -> bool {
@@ -1901,6 +1944,7 @@ impl Cagents {
             runtime.closed_elsewhere
                 || runtime.has_unsent_words_or_attachments()
                 || !runtime.commands.unconfirmed().is_empty()
+                || !runtime.followups.is_empty()
                 || runtime.transition_blocker().is_some()
         }) || self
             .chat_ui
@@ -1917,6 +1961,11 @@ impl Cagents {
                 .unconfirmed
                 .get(&card)
                 .is_some_and(|messages| !messages.is_empty())
+            || self
+                .chat_ui
+                .held_for_update
+                .get(&card)
+                .is_some_and(|held| !held.is_empty())
     }
 
     /// Gives `to` the model and effort picked in `from`'s draft, when a shared
@@ -1991,7 +2040,11 @@ impl Cagents {
         self.chat_ui.phases.contains_key(&card)
             || self.chat_ui.parked.contains_key(&card)
             || runtime.is_some_and(|runtime| {
-                runtime.closed_elsewhere || runtime.transition_blocker().is_some()
+                runtime.closed_elsewhere
+                    // A pane that has not connected sends nothing: its queue is
+                    // only saved text, which can move with the draft.
+                    || (!runtime.followups.is_empty() && !runtime.awaiting_admission())
+                    || runtime.transition_blocker().is_some()
             })
     }
 

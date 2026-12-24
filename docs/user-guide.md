@@ -95,6 +95,10 @@ are listed there too, if there are any.
   to a channel there with its message, model and permissions; **Open
   folder…** adds a project and moves the chat to it. Choosing a device opens the
   chat in [that device's window](devices.md#starting-a-chat-on-another-device).
+- **Quick chat** (`Ctrl+Shift+A`) opens the composer of a new chat over what
+  you are doing, with the picture on the clipboard already in it. **Enter**
+  starts the chat in the sidebar and puts you back where you were; **Escape**
+  closes it and keeps what you wrote.
 
 ### Move and reorder panes
 
@@ -152,6 +156,7 @@ last column.
 | --- | --- | --- |
 | Open a project folder | `Ctrl+Shift+O` | `Cmd+O` |
 | New chat | `Ctrl+T` or `Ctrl+Shift+N` | `Cmd+T` or `Cmd+Shift+N` |
+| Quick chat: write to a new agent from anywhere | `Ctrl+Shift+A` | `Cmd+Shift+A` |
 | New terminal | `Ctrl+Shift+T` | `Cmd+Shift+T` |
 | New channel | `Ctrl+Shift+G` | `Cmd+Shift+G` |
 | New editor | Unbound | Unbound |
@@ -531,8 +536,10 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   discussion counts; the viewed progress stays visible above the list.
 - One pane serves each repository, and a restored pane reopens its pull request,
   at the file you left it on, once GitHub has been read.
-- Settings → Browser & links → **Open pull requests in** switches rows back to plain
-  links.
+- **Open pull request** in a worktree's menu opens that worktree's pull request
+  here.
+- Settings → Browser & links → **Open pull requests in** switches rows and that
+  menu back to plain links.
 
 The header names the pull request and holds its whole-PR controls; the title,
 author, and branches read in full beneath it, with the viewed progress beside
@@ -578,13 +585,16 @@ Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines
 crediting an AI are left out; **Put back** adds them again. When something
 stands against it, choose **Merge anyway** as well. Commits that came after the
-page or row was read count as that too. The merge uses the way your repository
-offers first: a squash, a merge commit or a rebase.
+page or row was read count as that too. So does a change in the last ten minutes
+while GitHub lists no checks, because some may still start. After that, the
+question says "No checks". The merge uses the way your repository offers first: a
+squash, a merge commit or a rebase.
 
 The question reads the checks and reviews from GitHub as it opens, and again
 right before it merges. If they can't be read, it says so and merges nothing.
 When nothing stands against the merge, `Enter` merges and `Escape` cancels.
-Otherwise the keyboard starts on the way out.
+Otherwise, or when you pressed a key before GitHub answered, the keyboard starts
+on the way out.
 
 What you confirmed is what merges. If commits, a different base branch, a new
 failure or a new request for changes came in the meantime, nothing is merged and
@@ -597,6 +607,11 @@ GitHub.
 
 Only you can merge this way. cagents never merges by itself, and it refuses
 agents, whatever their permissions, on this computer and on linked ones.
+
+From your phone, open the pull request under **Work** and press **Merge…**. It
+asks the same question and follows the same rules. A phone you paired before it
+could merge has to be allowed first: press **Allow…** beside it in the phone
+menu.
 
 ### Work on a pull request's code
 
@@ -625,9 +640,15 @@ Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choo
 
 Enter a branch name, a Linear issue ID such as
 `APP-42`, or an `https://linear.app/.../issue/APP-42/title-slug` URL. URLs use
-the issue ID and title slug without fetching Linear metadata. New worktrees go
-under `.worktrees/` in the repository by default; Settings accepts an absolute
-or repository-relative parent, and the creation dialog accepts an explicit
+the issue ID and title slug without fetching Linear metadata.
+
+The dialog says what it will create: a new branch and what that starts from, or
+a branch that exists already, here or on a remote. A base such as `main` means
+your local branch. If it is behind its remote copy, as last fetched, the dialog
+says by how many commits and offers the remote one.
+
+New worktrees go under `.worktrees/` in the repository by default; Settings
+accepts an absolute or repository-relative parent, and the creation dialog accepts an explicit
 destination. Creation adds a clone-local Git exclude rule when needed, leaving
 tracked `.gitignore` unchanged. Existing worktrees under `worktrees/` stay in
 place and are excluded on the next creation. An explicitly configured parent
@@ -649,14 +670,21 @@ Created commit, and a failure to release it is reported rather than hidden.
 
 `cagents linear` reads and updates tickets directly through Linear's GraphQL
 API, independently of the UI and daemon. It requires `curl` and a personal API
-key in `LINEAR_API_KEY`; create a key in Linear's **Security & access** settings
-with the permissions your workflow needs. Cagents never persists this key or
-puts it in command arguments. OAuth sign-in is not currently supported.
+key, which you create in Linear's **Security & access** settings with the
+permissions your workflow needs. OAuth sign-in is not currently supported.
 
-For multiple workspaces, provide `CAGENTS_LINEAR_API_KEY_WORK` and select it
-with `--workspace WORK`. Aliases contain ASCII letters, digits, and underscores,
-and are case insensitive. Each invocation selects one key; it does not search
-across all workspaces. Commands operate on the local machine's environment and
+`cagents linear key set` asks for the key, checks it with Linear and saves it in
+your desktop keyring, where every session finds it, also agents that the app
+starts without your shell's environment. It needs `secret-tool`
+(libsecret-tools). `cagents linear key remove` removes it. A key in
+`LINEAR_API_KEY` is used before a saved one. Cagents keeps the key nowhere else
+and never puts it in command arguments.
+
+For multiple workspaces, save each key under a name, with
+`cagents linear --workspace WORK key set` or in `CAGENTS_LINEAR_API_KEY_WORK`,
+and select it with `--workspace WORK`. Names contain ASCII letters, digits, and
+underscores, and are case insensitive. Each invocation selects one key; it does
+not search across all workspaces. Commands operate on the local machine's environment and
 checkout; `--device` is not supported for Linear.
 
 ### Read and search tickets
@@ -963,6 +991,24 @@ sessions did, and `forge_error` says why GitHub could not be asked. When GitHub
 never said which pull request it is, sessions that worked on it can be missing,
 which `holders_incomplete` marks.
 
+### A chat goes on when its agents finish
+
+A chat that started agents with cagents can end its turn and carries on by itself
+when they finish, fail or ask it something. You don't have to tell it. Ends that
+come close together come as one message from cagents, which also says how many
+agents haven't finished. This works after an update or a restart too, and uses
+your allowance as any turn does.
+
+A Codex chat goes on the same way when its own subagents or a command it left
+running end. Claude already does that by itself.
+
+A chat you stopped stays stopped until you write to it, press **Send now** or have
+it go on after a usage limit, and is then told what ended in the last seven days.
+One you closed stays closed, and opening it again just to read it sets nothing off:
+it too waits until you write. A chat whose last turn failed isn't told either, until
+you take it up again. While a chat asks you something, or a message of yours waits
+in it, the news waits as well. At a usage limit it comes once the chat can go on.
+
 ### Problems go back to the agent
 
 When a pull request you handed over conflicts with its base branch, fails a check
@@ -988,16 +1034,16 @@ turn:
   who can push to the repository.
 
 An agent hears of a problem once at each commit. After two tries at the same
-problem, or six messages about one pull request within 24 hours, it needs you.
-A message of yours waiting for the agent goes first, and so does a question it
+problem, or six messages about one pull request within 24 hours, it needs you. A
+message of yours waiting for the agent goes first, and so does a question it
 asked you. An agent at its usage limit is told once the limit is over. One you
-closed is left as it is, and one that runs in a terminal is never told. One you
-stopped is left until it works again, as when you write to it, and so are the
-agents it started. A message cagents left it that it had not begun on when you
-stopped it is never given to it, and still counts as sent. When cagents
-can't tell for certain which agent a pull request belongs to, it tells nobody.
-Each computer counts its own messages, so two computers with agents on the same
-pull request can each send that many.
+closed is left as it is, also once you open it again, until you write to it, and
+one that runs in a terminal is never told. One you stopped is left until it works
+again, as when you write to it, and so are the agents it started. A message
+cagents left it that it had not begun on when you stopped it is never given to
+it, and still counts as sent. When cagents can't tell for certain which agent a
+pull request belongs to, it tells nobody. Each computer counts its own messages,
+so two computers with agents on the same pull request can each send that many.
 
 The Work board and `cagents work` say with the pull request how it stands, such as
 "Sent back to its agent" or "Needs you: `test` still fails after two tries". Where
@@ -1007,6 +1053,47 @@ Nothing starts until you send it, and as a chat started in the window, it is not
 told of later problems.
 
 To stop all of it, turn off **Settings → Projects → Pull requests → Send problems back to the agent**.
+
+### Check which issues are finished
+
+```sh
+cagents gh issue-status 12 15 18 -R OWNER/REPO         # one line each
+cagents gh issue-status 12 15 18 -R OWNER/REPO --json  # the same, for a script or an agent
+```
+
+This reads up to 500 issues of one GitHub repository and says where each
+stands:
+
+- **finished**: a merged pull request closed it, or a commit on the default
+  branch did; the line names which. A pull request counts whatever branch it was
+  merged into, and the line names any but the default one, as in `into release`:
+  the change may not have reached the default branch yet. The last closing
+  counts, so an issue that was reopened and then closed with no change named
+  isn't finished.
+- **open**, with the open pull requests that would close it. One into another
+  branch than the default closes nothing when it is merged, so the line only says
+  that it is linked, as in `linked to it: pull request #42 into release`.
+- **closed**, where GitHub names no merged change that closed it. The work may
+  have landed all the same, so check the issue before doing it again. The line
+  names the merged pull requests linked to the issue, which may be what finished
+  it, and says if it was closed as not planned or as a duplicate.
+- **not found**: the repository shows your account nothing by that number.
+- **unknown**: GitHub gave no whole answer. It says why, and what was last known.
+
+A pull request's number works too: it is finished once merged.
+
+The command needs a signed-in `gh` and no running daemon. Agents that ask about
+the same issues share one answer for two minutes. In `--json`, `data.items` has
+each number's `state` (`finished`, `open`, `closed`, `not_found` or `unknown`),
+`finished_by`, `open_pull_requests`, `linked_merged_pull_requests` and
+`age_seconds`. Each pull request in them has its `base` branch, and
+`base_is_default` says whether that is the default one; it is false too when
+GitHub doesn't say which branch is the default. A `last_read` beside an
+`unknown` state is out of date; ask again after `data.retry_at`. If
+`open_pull_requests_complete` is false, more pull requests are linked to the
+issue than were read. The exit status is 0 when every number was answered,
+finished or not, 4 when any is unknown, and 1 when nothing could be read, as for
+a wrong repository name's form.
 
 ### How the board stays current
 
@@ -1082,11 +1169,11 @@ branch; hover its marks to see how much is not committed yet, or that GitHub is
 still checking for merge conflicts. Work nobody touched for as long as makes a
 card **Stale** waits behind one line at the end of the list.
 
-The same place says when the agent stopped partway through, such as "Cut off
-5 min ago", or is out of usage, and until when if the provider says. Press the
-mark at the row's agent to open its chat and carry on. If there is nothing left
-to do, select the row and press **Mark as done**, and it stops saying so. Usage
-limits show only for chats this window has loaded.
+The same place says when the agent stopped partway through, such as "Cut off 5
+min ago", or is out of usage, and until when if the provider says. Press the
+mark at the row's agent, or `C` on the row, to open its chat and carry on. If
+there is nothing left to do, select the row and press **Mark as done**, and it
+stops saying so. Usage limits show only for chats this window has loaded.
 
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
 its worktree when it has none. `Space` selects the row, holding `Shift` selects
@@ -1253,20 +1340,23 @@ showing that session. Closing a window leaves its processes running.
 ## Scheduled automations
 
 Open **Automations** from the clock button in the sidebar footer. Say what the
-agent should do, then when: every hour, day, weekday or week, or a cron
-expression. A time can be typed as `9`, `9:30`, `21:30` or `9:30 pm`. The
-timezone starts as the system's, and typing a city or region searches the known
-ones. The form shows when the schedule as entered runs next, in its timezone
-and, if that differs, in yours. Left empty, the name is made from how the
-instructions begin.
+agent should do, when, and in which project or worktree. It can start every
+hour, day, weekday or week, or on a cron expression. A time can be typed as `9`,
+`9:30`, `21:30` or `9:30 pm`. The timezone starts as the system's, and typing a
+city or region searches the known ones. The form shows when the schedule as
+entered runs next, in its timezone and, if that differs, in yours.
 
-Under **Where**, choose the project or worktree, the agent, its account, model
-and effort. The account starts as the one a new chat there would use, and
-follows the agent and project until you pick another. **Show more settings** has
-the permissions and a command to run first. New automations are paused. **Enable…** and **Run now…** show the
-exact saved launch settings before confirmation; changing those settings or the
-schedule pauses future runs until you confirm again. Renaming preserves the
-existing execution settings.
+**Show more settings** has the agent, its account, model, effort and
+permissions, the name, how runs are started and shown, and a command to run
+first. A saved automation's name is at the top of its form instead. The account starts as the one a new chat there would use, and follows the
+agent and project until you pick another. Left empty, the name is made from how
+the instructions begin. It opens by itself when something in it was chosen or
+still has to be.
+
+New automations are paused. **Enable…** and **Run now…** show the exact saved
+launch settings before confirmation; changing those settings or the schedule
+pauses future runs until you confirm again. Renaming preserves the existing
+execution settings.
 
 ### Where an automation's runs appear
 
@@ -1312,6 +1402,38 @@ the automation's name can be edited while the run waits. Cancel the run to stop
 waiting; pausing or resuming the automation, or closing its project, skips it.
 A precheck that passed before the wait is not run again. Once started, the
 run's history notes that it waited, unless it ends with an error of its own.
+
+A run whose account can't take its work waits as well, before it starts or
+wherever it was stopped, and says what for:
+
+- **Waiting for usage**: the account is at its limit. The run continues once the
+  limit resets, or sooner on another account that has room.
+- **Waiting for a sign-in**: the account is signed out. Sign in to it under
+  **Accounts** and the run continues by itself, within a minute or so. If you
+  sign in elsewhere, it can take about five minutes. You get one notification
+  for the account, however many automations wait for it, and it goes away once
+  none does.
+- **Waiting for the model**: there is no capacity for the chosen model now. The
+  run is tried again after a minute, then after longer waits. If there is still
+  none after several tries, the run fails and says so.
+
+A run that could not start at all, with nothing sent to its agent, reads
+**Trying again** with the reason. It is tried again after 15 seconds, then after
+1, 5 and 15 minutes, and fails if none of those works. A run whose chat is
+busy with other work asks once a minute until it is free.
+
+The automation's directory and account are checked before anything is created
+for a run. If the directory or the account is gone, the run fails without a new
+agent or channel, and the automation is paused until you fix it.
+
+A run moves to another account only where the automation is saved with your
+default one. An account chosen for the automation or its project is kept, and so
+is every account when you have no default. The next run starts on the saved
+account again. A run that was stopped continues in the same chat with a short
+prompt saying what happened; its own prompt is never sent twice. A stopped
+run holds no agent slot while it waits, so it may wait for one before it
+continues. All of this holds when the background service restarts in
+between.
 
 ### Keep one conversation across runs
 
@@ -1502,8 +1624,8 @@ restarts are decided afterwards. Each decision appears in the session's
 transcript, such as "Approved by Permission reviewer: …", and under
 **Decisions** on the automation's page, where selecting one opens its session. A
 waiting prompt says whether an automation is deciding it, will decide it, will
-try it again or has left it for you, and offers **Turn off for this session**,
-which holds for the sessions that resume it; the session's permissions menu has
+try it again or has left it for you, and offers **Turn off for this chat**,
+which holds for the chats that resume it; the chat's permissions menu has
 the same switch. Only you can change these settings; an agent's request is
 refused.
 
@@ -1801,7 +1923,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   lines, and its **×** or Delete to take it off. Several can go in one message,
   and so can lines without a question. Nothing is sent until you send it, and
   the agent gets the lines in full. The sent message shows the same chips, which
-  open the same way.
+  open the same way. An opened quote's lines can be selected and copied, and
+  **Find in chat** opens the quote a match is in.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.
@@ -1877,12 +2000,12 @@ appear once they connect.
 ### Resume from the command line
 
 Without a window, as on a headless machine after a reboot, resume them from the
-CLI. `cagents resume` on its own lists the stopped sessions that can be
-resumed, with the reason each one stopped, such as a provider whose sign-in
+CLI. `cagents resume` on its own lists the stopped chats that can be
+resumed, with the reason each one stopped, such as an agent whose sign-in
 needs attention, and how many more only their panes in the app can reopen. It
-resumes nothing. Then resume sessions by session, lineage or agent ID, or a
+resumes nothing. Then resume chats by session, lineage or agent ID, or a
 prefix of at least four characters, as `cagents send` takes them, or every
-stopped session in a scope:
+stopped chat in a scope:
 
 ```sh
 cagents resume                      # list what can be resumed
@@ -2069,10 +2192,12 @@ removed but not taken back.
 **Stop** also takes back everything waiting, so nothing you wrote before it
 starts work by itself: the messages return to the composer in the order you
 wrote them, above anything typed since, with their attachments. What you write
-after pressing it goes once the turn has stopped. When the turn is stopped from
-another window, your phone or the command line, the messages stay in the queue
-and read **Waiting for you**. **Send now** sends them, and so does the next
-message you send. A turn that ends by itself sends the queue as usual.
+after pressing it goes once the turn has stopped: the composer then says **Send
+once it has stopped**. When the turn is stopped from another window, your phone
+or the command line, the messages stay in the queue. They read **Waits for you
+after the stop** while it stops and **Waiting for you** once it has. **Send
+now** sends them then, and so does the next message you send, also one written
+while the turn is stopping. A turn that ends by itself sends the queue as usual.
 
 ### Branches and child agents
 
@@ -2492,18 +2617,16 @@ the window.
 
 Closing a tab never stops a chat. One that is working, waiting for you,
 scheduled, or has something you haven't seen only loses its tab: it stays in
-the sidebar and carries on, and nothing of it is deleted. While its channel has
-other tabs, the button after them, such as **2 more chats**, lists the chats
-without one and opens them again. When it has none, click its row in the
-sidebar. From wherever you are, **Ctrl+Shift+Z** brings the tab back, as does
-going to the chat from a notification or search. A chat that is done and that
-you have seen closes with its
-tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
+the sidebar and carries on, and nothing of it is deleted. Click its row there to
+bring the tab back; when you closed several tabs of one channel, each click
+brings back one, first a chat that waits for you. From wherever you are,
+**Ctrl+Shift+Z** brings the tab back, as does going to the chat from a
+notification or search. A chat that is done and that you have seen closes with
+its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
 
-**End chat**, in a tab's menu, the command palette and that list, stops a chat
-that is still working. It asks first; **Stop it** in the notice after closing
-a tab doesn't. A terminal that runs an agent follows the same rule while the
-agent is known to be working or waiting for you.
+**End chat**, in a tab's menu and the command palette, stops a chat that is
+still working. It asks first. A terminal that runs an agent follows the same
+rule while the agent is known to be working or waiting for you.
 
 A chat that loses its connection, as when the
 daemon restarts, keeps its draft and reconnects by itself: the chats on screen
@@ -2621,7 +2744,9 @@ preserving the original line wrapping and column coordinates.
 - `Alt+Shift+A` goes through every agent to look at, in any project: those
   waiting for you first, then the failed ones, then the finished ones you
   haven't read, and around again. `Alt+Shift+Z` goes back. The command palette
-  has both, as **Next agent to look at** and **Previous agent to look at**.
+  has both, as **Next agent to look at** and **Previous agent to look at**. To
+  return to where you were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same
+  channel.
 - **Mark as read** in a channel's or worktree's menu clears what is unread
   there, and **Mark all as read** in the command palette clears all of it. A
   failure stays until you deal with it.

@@ -145,6 +145,7 @@ fn item(id: &str, role: Role, body: ItemBody) -> Item {
         started_at: Some(1),
         at: Some(2),
         step: None,
+        pictures: Vec::new(),
     }
 }
 
@@ -336,9 +337,76 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 Call::ReadImage {
                     session: session(),
                     item: "image".into(),
+                    picture: None,
                     cursor: None,
                 },
             ),
+        ),
+        (
+            "conversation.image picture",
+            request(
+                97,
+                Call::ReadImage {
+                    session: session(),
+                    item: "answer".into(),
+                    picture: Some("3f1c9a7be0d24c58".into()),
+                    cursor: None,
+                },
+            ),
+        ),
+        (
+            "welcome pictures",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.4.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                now: None,
+                features: vec![Feature::ConversationDetails, Feature::Pictures],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "event conversation pictures",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: state(),
+                catalog: None,
+                order: None,
+                items: vec![Item {
+                    pictures: vec![
+                        Picture {
+                            id: "3f1c9a7be0d24c58".into(),
+                            address: "/tmp/before.png".into(),
+                            width: 1080,
+                            height: 2400,
+                            version: "18a2-5f".into(),
+                            changed: true,
+                            unavailable: None,
+                        },
+                        Picture {
+                            id: "8be0217dd4a65b19".into(),
+                            address: "after.png".into(),
+                            unavailable: Some("This picture isn’t on the computer.".into()),
+                            ..Picture::default()
+                        },
+                    ],
+                    ..item(
+                        "answer",
+                        Role::Assistant,
+                        ItemBody::Text {
+                            text: "| Before | After |\n| --- | --- |\n| ![](/tmp/before.png) | ![](after.png) |".into(),
+                            thinking: false,
+                            commentary: false,
+                        },
+                    )
+                }],
+                appends: Vec::new(),
+            }))),
         ),
         (
             "conversation.send_image",
@@ -517,6 +585,46 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     key: None,
                 },
             ),
+        ),
+        (
+            "session.start_attached",
+            request(
+                96,
+                Call::StartAttached(AttachedStart {
+                    channel: "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44".into(),
+                    provider: "claude".into(),
+                    permission_mode: Some("acceptEdits".into()),
+                    model: None,
+                    reasoning: None,
+                    account: None,
+                    prompt: "Why does the build fail?".into(),
+                    idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e96".into(),
+                    images: vec![ImageUpload {
+                        name: "screen.png".into(),
+                        png_base64: "c2NyZWVu".into(),
+                    }],
+                    files: vec!["5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10".into()],
+                }),
+            ),
+        ),
+        (
+            "welcome start attachments",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.4.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                now: None,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::StartWork,
+                    Feature::AttachFiles,
+                    Feature::StartAttachments,
+                ],
+                push: None,
+                withheld: Vec::new(),
+            })),
         ),
         (
             "welcome attach files",
@@ -2434,6 +2542,29 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                             preview: Vec::new(),
                         }],
                         more_files: 40,
+                        more_uncommitted: None,
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok changes with more not committed",
+            server(ServerLine::Ok {
+                id: 73,
+                reply: Reply {
+                    changes: Some(Box::new(WorkChanges {
+                        uncommitted: vec![FileChange {
+                            path: "notes.md".into(),
+                            change: ChangeKind::Added,
+                            from: None,
+                            added_lines: 2,
+                            removed_lines: 0,
+                            preview: Vec::new(),
+                        }],
+                        more_files: 243,
+                        more_uncommitted: Some(203),
+                        ..Default::default()
                     })),
                     ..Default::default()
                 },
@@ -2706,6 +2837,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 at: 1700000000000,
                             }],
                             more_commits: true,
+                            earlier_commits: None,
                             remote: "origin".into(),
                             address: "github.com/acme/shop".into(),
                             remote_branch: "invoice-totals".into(),
@@ -2763,6 +2895,35 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             }),
         ),
         (
+            "ok work next with a long push",
+            server(ServerLine::Ok {
+                id: 80,
+                reply: Reply {
+                    next: Some(Box::new(WorkNext {
+                        push: Some(PushOffer {
+                            seen: "1f0c6b7e5a109d2a".into(),
+                            branch: "invoice-totals".into(),
+                            commits: vec![WorkCommit {
+                                id: "b".repeat(40),
+                                subject: "Total invoices by currency".into(),
+                                body: String::new(),
+                                author: "Ada".into(),
+                                at: 1700000000000,
+                            }],
+                            more_commits: true,
+                            earlier_commits: Some(12),
+                            remote: "fork".into(),
+                            address: "github.com/ada/shop".into(),
+                            remote_branch: "invoice-totals".into(),
+                            creates: true,
+                        }),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
             "ok work next with nothing",
             server(ServerLine::Ok {
                 id: 80,
@@ -2780,6 +2941,123 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     done: Some(Box::new(WorkDone {
                         text: "Opened pull request #12.".into(),
                         url: Some("https://github.com/acme/shop/pull/12".into()),
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "welcome merge withheld",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.3.5".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                now: None,
+                features: vec![Feature::ConversationDetails, Feature::Work],
+                push: None,
+                withheld: vec![Feature::Merge],
+            })),
+        ),
+        (
+            "welcome merge",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.3.5".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                now: None,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::Work,
+                    Feature::Merge,
+                ],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "work.merge_question",
+            request(
+                85,
+                Call::AskMerge {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    shown: Some("a".repeat(40)),
+                },
+            ),
+        ),
+        (
+            "work.merge",
+            request(
+                86,
+                Call::MergePullRequest {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    seen: "9d2a1f0c6b7e5a10".into(),
+                    message: Some(MergeWords {
+                        title: "Total invoices by currency (#12)".into(),
+                        body: "Adding them as one was wrong.".into(),
+                    }),
+                    anyway: true,
+                },
+            ),
+        ),
+        (
+            "work.merge without a commit of its own",
+            request(
+                86,
+                Call::MergePullRequest {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    seen: "9d2a1f0c6b7e5a10".into(),
+                    message: None,
+                    anyway: false,
+                },
+            ),
+        ),
+        (
+            "ok work merge question",
+            server(ServerLine::Ok {
+                id: 85,
+                reply: Reply {
+                    merge: Some(Box::new(MergeOffer {
+                        seen: Some("9d2a1f0c6b7e5a10".into()),
+                        number: 12,
+                        title: "Total invoices by currency".into(),
+                        repository: "acme/shop".into(),
+                        head: "invoice-totals".into(),
+                        base: "main".into(),
+                        commit: "b".repeat(40),
+                        verb: "Squash and merge".into(),
+                        message: Some(MergeWords {
+                            title: "Total invoices by currency (#12)".into(),
+                            body: "Adding them as one was wrong.".into(),
+                        }),
+                        left_out: vec!["Assisted-by: GPT-5".into()],
+                        against: vec!["1 check is still running: test".into()],
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok work merge question held",
+            server(ServerLine::Ok {
+                id: 85,
+                reply: Reply {
+                    merge: Some(Box::new(MergeOffer {
+                        number: 12,
+                        title: "Total invoices by currency".into(),
+                        repository: "acme/shop".into(),
+                        head: "invoice-totals".into(),
+                        base: "main".into(),
+                        commit: "b".repeat(40),
+                        verb: "Merge".into(),
+                        held: Some("It's already merged.".into()),
+                        again: true,
+                        merged: true,
+                        ..Default::default()
                     })),
                     ..Default::default()
                 },

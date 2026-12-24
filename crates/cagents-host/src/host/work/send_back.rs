@@ -51,7 +51,8 @@ mod decide;
 #[cfg(test)]
 mod tests;
 
-use decide::{Problem, body, decide, quotable, reading};
+pub(super) use decide::quotable;
+use decide::{Problem, body, decide, reading};
 
 /// Changes that arrive together are looked at once.
 const FLOOR: Duration = Duration::from_secs(10);
@@ -211,6 +212,9 @@ struct Watcher<E> {
     reviews: HashMap<String, (String, Instant, Option<Vec<Objection>>)>,
     /// How checks fare on the base of a pull request, by both.
     bases: HashMap<(String, String), (Instant, Option<BaseChecks>)>,
+    /// Since when what a pull request's agent was told has waited for one that
+    /// ended.
+    unheard: HashMap<String, u64>,
     /// Sends that came to nothing.
     tried: HashMap<String, Tried>,
     /// Messages the mailbox can't read, which the log names once.
@@ -233,6 +237,7 @@ impl<E: ProcessExecutor> Watcher<E> {
             at_rest: HashMap::new(),
             reviews: HashMap::new(),
             bases: HashMap::new(),
+            unheard: HashMap::new(),
             tried: HashMap::new(),
             unreadable: BTreeSet::new(),
         }
@@ -272,6 +277,7 @@ impl<E: ProcessExecutor> Watcher<E> {
         let names: BTreeSet<_> = candidates.iter().map(Candidate::name).collect();
         self.reviews.retain(|name, _| names.contains(name));
         self.bases.retain(|(name, _), _| names.contains(name));
+        self.unheard.retain(|name, _| names.contains(name));
         self.tried.retain(|name, _| names.contains(name));
         let names: Vec<_> = names.into_iter().collect();
         let told = work
@@ -398,12 +404,23 @@ impl<E: ProcessExecutor> Watcher<E> {
         let settled = matches!(readiness, Readiness::Ready { since_unix_ms }
             if candidate.read_at_unix_ms > since_unix_ms);
         let step = decide(&read.problems, told, head, base, settled, now_unix_ms);
+        let unheard = if step.shown == Some(SendBack::Sent) {
+            self.unheard_at(registry, sessions, candidate, told, now_unix_ms)?
+        } else {
+            None
+        };
         let shown = match (&readiness, step.shown) {
             // Told, it will not get to it.
             (Readiness::NeedsYou(why), Some(SendBack::Sent)) => Some(why.clone()),
+            (_, Some(SendBack::Sent)) if unheard.is_some_and(|at| at <= now_unix_ms) => {
+                Some(SendBack::AgentCutOff)
+            }
             (_, shown) => shown.or(on_base),
         };
         let wait = |until: u64| Duration::from_millis(until.saturating_sub(now_unix_ms));
+        if let Some(at) = unheard.filter(|at| *at > now_unix_ms) {
+            again = Some(again.map_or(wait(at), |again: Duration| again.min(wait(at))));
+        }
         let soonest = |at: Duration| Some(again.map_or(at, |again: Duration| again.min(at)));
         if step.send.is_empty() {
             return Ok((
@@ -475,6 +492,43 @@ impl<E: ProcessExecutor> Watcher<E> {
                 Ok((shown, soonest(RETRY)))
             }
         }
+    }
+
+    /// From when on it counts as said to nobody that the holder of `candidate`
+    /// was `told` something at its commit: the message still waits, and the
+    /// agent ended. One a person talks to takes messages only while it runs,
+    /// so only the person can have it read this one. One that is only being
+    /// attached to again, as after a restart, is back sooner.
+    fn unheard_at(
+        &mut self,
+        registry: &SharedRegistry,
+        sessions: &Sessions<'_>,
+        candidate: &Candidate,
+        told: &[Told],
+        now_unix_ms: u64,
+    ) -> Result<Option<u64>, String> {
+        let name = candidate.name();
+        let Some((holder, agent)) = candidate.chain.first() else {
+            return Ok(None);
+        };
+        let waits = sessions.standing_of(*holder) == Standing::Exited && {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            !registry.takes_messages_as_runs(agent)?
+                && told
+                    .iter()
+                    .filter(|told| told.head == candidate.pull_request.head_ref_oid)
+                    .filter_map(|told| told.message.parse::<MessageId>().ok())
+                    .any(|message| {
+                        matches!(registry.message(message), Ok(Some(message))
+                            if message.state == MessageState::Pending)
+                    })
+        };
+        if !waits {
+            self.unheard.remove(&name);
+            return Ok(None);
+        }
+        let since = *self.unheard.entry(name).or_insert(now_unix_ms);
+        Ok(Some(since.saturating_add(QUIET)))
     }
 
     /// The reviews that ask for changes, read when the pull request changed.

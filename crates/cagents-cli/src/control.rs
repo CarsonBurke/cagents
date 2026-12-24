@@ -121,6 +121,59 @@ fn read_json_definition<T: serde::de::DeserializeOwned>(
     kind: &'static str,
     entity: &str,
 ) -> Result<T, AppError> {
+    parse_definition(&definition_bytes(path, kind, entity)?)
+        .map_err(|error| AppError::new(kind, error))
+}
+
+/// A definition, whose agents may name their provider and surface as commands
+/// take them and listings print them, such as `codex`, besides `Codex`, as a
+/// definition is saved. Those names aren't aliases on the types themselves
+/// because the daemon's protocol records the types' names.
+fn parse_definition<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
+    let mut definition: Value = serde_json::from_slice(bytes)?;
+    let mut respelled = false;
+    if let Some(agent) = definition.get_mut("agent") {
+        respelled |= saved_names(agent);
+    }
+    if let Some(variants) = definition.get_mut("variants").and_then(Value::as_array_mut) {
+        for variant in variants {
+            respelled |= saved_names(variant);
+        }
+    }
+    if respelled {
+        serde_json::from_value(definition)
+    } else {
+        // Names the line of a mistake.
+        serde_json::from_slice(bytes)
+    }
+}
+
+/// Spells the provider and surface of `agent` as definitions are saved, and
+/// whether that changed anything.
+fn saved_names(agent: &mut Value) -> bool {
+    use cagents::{agent::Provider, agent_execution::Surface};
+    let provider = agent["provider"].as_str().and_then(|name| match name {
+        "antigravity" => Some(Provider::Antigravity),
+        _ => Provider::ALL
+            .into_iter()
+            .find(|provider| provider.executable() == name),
+    });
+    let surface = agent["surface"].as_str().and_then(|name| match name {
+        "chat" => Some(Surface::Chat),
+        "terminal" => Some(Surface::Terminal),
+        _ => None,
+    });
+    if let Some(provider) = provider {
+        agent["provider"] = json!(provider);
+    }
+    if let Some(surface) = surface {
+        agent["surface"] = json!(surface);
+    }
+    provider.is_some() || surface.is_some()
+}
+
+/// The bytes of the definition file at `path`, or of standard input.
+fn definition_bytes(path: &Path, kind: &'static str, entity: &str) -> Result<Vec<u8>, AppError> {
     let reader: Box<dyn Read> = if standard_input(path) {
         Box::new(io::stdin())
     } else {
@@ -137,7 +190,7 @@ fn read_json_definition<T: serde::de::DeserializeOwned>(
             format!("The {entity} definition exceeds 2 MiB"),
         ));
     }
-    serde_json::from_slice(&bytes).map_err(|error| AppError::new(kind, error))
+    Ok(bytes)
 }
 
 struct CommandOutput {
@@ -449,8 +502,11 @@ where
         .is_none_or(|name| name == "local")
         && !cagents::device::is_remote();
     if hosted
-        && let TopCommand::Account { command } = &cli.command
-        && let Some(error) = accounts::hosted_refusal(command)
+        && let Some(error) = match &cli.command {
+            TopCommand::Account { command } => accounts::hosted_refusal(command),
+            TopCommand::Linear(command) => linear::hosted_refusal(command),
+            _ => None,
+        }
         && !caller_is_person_in_shell()
     {
         emit_error(cli.global.json, &error);
@@ -540,7 +596,7 @@ where
             &AppError::new(
                 "permission_denied",
                 format!(
-                    "{message}. Cagents terminals are hosted sessions. A person must run this command from a system terminal outside cagents."
+                    "{message}. A terminal inside cagents doesn't count: a person must run this command from a system terminal outside cagents."
                 ),
             ),
         );
@@ -1614,7 +1670,7 @@ fn upgrade_attention() -> Option<(Value, String)> {
             return Some((
                 json!({ "evidence": evidence, "error": error }),
                 format!(
-                    "cannot read retained-conversation upgrade evidence: {}",
+                    "cannot read the update's record of retained chats: {}",
                     printable(&error)
                 ),
             ));
@@ -2030,7 +2086,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             }
             if matches!(shutdown, Some(ShutdownState::CleanupFailed { .. })) {
                 human.push_str(
-                    "\nThe background service still holds the lock that keeps another background service from starting. It could not confirm that all session processes have closed.\n\
+                    "\nThe background service still holds the lock that keeps another background service from starting. It could not confirm that every process of its chats and terminals has closed.\n\
                      On the device that is shutting down, run `cagents terminal list` to find open terminals. To close one, run `cagents terminal close <terminal-id>`.\n\
                      The background service retries automatically. To retry now, run `cagents daemon stop`.\n\
                      Find the log under `daemon-events/` in the directory shown by `cagents diagnostics` on that device.",
@@ -2122,7 +2178,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             if !yes {
                 return Err(AppError::new(
                     "confirmation_required",
-                    "full upgrade restarts the background service: terminals are carried across where supported; other sessions resume in new processes, stopping their active turns and background subagents. Background work will not resume automatically; pass --yes to proceed",
+                    "full upgrade restarts the background service: terminals are carried across where supported; everything else resumes in new processes, stopping its active turns and background subagents. Background work will not resume automatically; pass --yes to proceed",
                 ));
             }
             let relaunch_agents = if relaunch_agents || no_relaunch_agents {
@@ -2172,7 +2228,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 Some(identities) if identities.is_empty() => {}
                 Some(identities) => {
                     human.push_str(&format!(
-                        ".\nOnly the checkpoint records the provider chat of {} chat(s). The next background service start saves each to the agent and pane still showing it, and logs any it cannot:",
+                        ".\nOnly the checkpoint records which saved history {} chat(s) continue. The next background service start saves each to the agent and pane still showing it, and logs any it cannot:",
                         identities.len()
                     ));
                     for identity in identities {
@@ -2340,8 +2396,9 @@ fn stop_daemon_at(
                 eprintln!("{commands}.");
             }
             eprint!(
-                "Stop background service and terminate {} hosted terminal/chat sessions and all their background subagents ({} currently running or waiting on their own background work; includes pending spawns and unconfirmed provider work)? Type yes to confirm: ",
-                preflight.capability.live_terminals, preflight.capability.background_subagents
+                "Stop the background service and end {} with all background subagents ({} currently running or waiting on their own background work; includes pending spawns and unconfirmed provider work)? Type yes to confirm: ",
+                cagents::control::chats_and_terminals(preflight.capability.live_terminals),
+                preflight.capability.background_subagents
             );
             io::stderr()
                 .flush()
@@ -2483,7 +2540,7 @@ pub fn shutdown_outcome_message(outcome: &ShutdownOutcome) -> String {
         ),
         ShutdownOutcome::ConfirmationRequired { current_count } => format!(
             "Shutdown rejected: confirmation_required, current_count={current_count}, termination_requested=false; \
-             hosted sessions still own work — re-run with `cagents daemon stop --confirm`, or \
+             chats or terminals are still open — re-run with `cagents daemon stop --confirm`, or \
              `cagents daemon stop --confirm \"$(cagents daemon preflight)\"` when no terminal is attached"
         ),
         ShutdownOutcome::Expired => {
@@ -3045,11 +3102,19 @@ fn project_output(
             let model = client.read_workspace_model().map_err(protocol_error)?;
             // The order every window's sidebar lists them in.
             let projects = model.projects_in_order();
-            let human = projects
-                .iter()
-                .map(|project| project_line(project))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let human = format::table(
+                ["PROJECT", "NAME"],
+                projects
+                    .iter()
+                    .map(|project| {
+                        [
+                            format::project_location(&project.repository),
+                            project.name.clone(),
+                        ]
+                    })
+                    .collect(),
+                "No projects",
+            );
             Ok(CommandOutput {
                 command: "project.list",
                 data: json!({ "projects": projects, "sequence": model.sequence }),
@@ -3134,8 +3199,7 @@ fn close_project(
             Err(error) => return Err(protocol_error(error)),
         }
     };
-    // Exactly what was removed, in the spellings `project list` and
-    // `channel list` print: the project's own line, then one line per channel
+    // Exactly what was removed: the project's own line, then one line per channel
     // that went with it. A project the registry did not hold removed nothing
     // and prints nothing.
     let human = project
@@ -3161,13 +3225,13 @@ fn close_project(
     })
 }
 
-/// One project per line: repository, name.
-///
-/// The key comes first, following `channel_line`, so the `cut -f1` that names a
-/// channel names a project - and names it in the spelling `project close`
-/// takes.
+/// One project per line: its checkout, which `project close` takes, and name.
 fn project_line(project: &ModelProject) -> String {
-    format!("{}\t{}", project.repository.display(), project.name)
+    format!(
+        "{}\t{}",
+        cagents::workspace_model::primary_checkout(&project.repository).display(),
+        project.name
+    )
 }
 
 /// Runs a shared-channel verb against the daemon's registry.
@@ -3532,7 +3596,7 @@ fn channel_list_human(channels: &[&ModelChannel], width: usize) -> String {
     )
 }
 
-/// One channel per line: id, repository, title.
+/// One channel per line: id, its project's checkout, title.
 ///
 /// Tab separated and in that order, following `descriptor_line`, so the same
 /// `cut -f1` that names a terminal names a channel.
@@ -3540,7 +3604,7 @@ fn channel_line(channel: &ModelChannel) -> String {
     format!(
         "{}\t{}\t{}",
         channel.id,
-        channel.repository.display(),
+        cagents::workspace_model::primary_checkout(&channel.repository).display(),
         channel.title,
     )
 }
