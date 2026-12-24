@@ -634,7 +634,9 @@ mod tests {
             "a ".repeat(60),
             "b ".repeat(200)
         );
-        let passage = query.passage(&keys, &["nothing", &said], &[], LEAD).unwrap();
+        let passage = query
+            .passage(&keys, &["nothing", &said], &[], LEAD)
+            .unwrap();
         assert!(
             passage.starts_with('…') && passage.ends_with('…'),
             "{passage}"

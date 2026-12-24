@@ -774,9 +774,7 @@ impl<'a> Records<'a> {
             let mut prompt = prompt.split_whitespace();
             let first = prompt.next().unwrap_or_default().chars();
             let rest = prompt.flat_map(|word| std::iter::once(' ').chain(word.chars()));
-            found
-                .asked
-                .extend(first.chain(rest).take(room.min(240)));
+            found.asked.extend(first.chain(rest).take(room.min(240)));
         }
         found.last_prompt = Some(excerpt);
     }
