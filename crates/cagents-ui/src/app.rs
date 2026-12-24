@@ -781,6 +781,40 @@ impl Cagents {
         Task::batch([focus, read])
     }
 
+    /// Brings `card` into view as [`Self::choose_workspace_card`] does, and
+    /// leaves the keyboard in `list`, where it was opened from, unless that
+    /// takes some of `list` out of view.
+    fn show_beside(&mut self, card: CardId, list: CardId) -> Task<Message> {
+        if self.closes_out_of_sight(card) {
+            return Task::none();
+        }
+        let back = self.bring_back(card);
+        let opened = self.open_in_slot(card).unwrap_or_else(Task::none);
+        let update = match self.workspace.focus(card) {
+            Ok(update) => update,
+            Err(error) => {
+                self.report_strip_error(StripAttempt::Focus, Some(card), &error);
+                return Task::batch([back, opened]);
+            }
+        };
+        // The list has the focus again before the panes hear of the move, so
+        // the keyboard never leaves it.
+        let kept = self
+            .workspace
+            .rests_in_view(list)
+            .then(|| self.workspace.focus_without_scrolling(list).ok())
+            .flatten();
+        let shown = self.apply_viewport(update, true, DurableChange::None);
+        let kept = match kept {
+            Some(update) => Task::batch([
+                self.apply_viewport(update, false, DurableChange::None),
+                self.note_chosen(list),
+            ]),
+            None => self.note_chosen(card),
+        };
+        Task::batch([back, opened, shown, kept])
+    }
+
     /// Whether the wheel over `id` reads or chooses anything, so only those
     /// panes report it.
     fn reads_on_scroll(&self, id: CardId) -> bool {
