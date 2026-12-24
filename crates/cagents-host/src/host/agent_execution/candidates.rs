@@ -507,8 +507,8 @@ fn choose_provider(
             })
     });
     let settings = super::starting::settings()?;
-    let defaults = Defaults::of(&settings);
-    let provider = if defaults.are_set() {
+    let defaults = Defaults::elsewhere(&settings);
+    let provider = if defaults.sets_start() {
         let computer = crate::device_service::computer(&settings);
         defaults
             .harness(None, |provider| computer.standing(provider))

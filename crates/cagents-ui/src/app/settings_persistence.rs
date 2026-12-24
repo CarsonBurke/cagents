@@ -452,9 +452,9 @@ impl Cagents {
         self.save_settings_task(false)
     }
 
-    /// Saves what new chats start with, changed on purpose in Settings or
-    /// with "Make default": a failure to is said, unlike one to remember a
-    /// choice made in a chat.
+    /// Saves what new chats start with, changed on purpose with "Make
+    /// default": a failure to is said, unlike one to remember a choice made in
+    /// a chat.
     pub(super) fn save_new_chat_choices(
         &mut self,
         choices: impl IntoIterator<Item = settings::ChatPreference>,
@@ -1100,6 +1100,8 @@ impl Cagents {
         tasks.push(self.sync_candidates_enabled());
         self.sidebar_state
             .set_show_worktree_changes_icons(self.settings.show_worktree_changes_icons);
+        self.sidebar_state
+            .set_long_titles(self.settings.sidebar_titles);
         if previous.app_theme != self.settings.app_theme
             || previous.ui_scale != self.settings.ui_scale
         {

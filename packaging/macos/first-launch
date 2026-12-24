@@ -153,7 +153,7 @@ cannot_update() {
 
 $(quote "$cli") daemon upgrade --version $bundled"
     else
-        instead="Cagents opens $current. To update, close every terminal and agent session, quit cagents, then run these in Terminal. The first stops the cagents daemon, and refuses while sessions remain.
+        instead="Cagents opens $current. To update, close every chat and terminal, quit cagents, then run these in Terminal. The first stops the cagents background service, and refuses while chats or terminals are open.
 
 $(quote "$cli") --no-start daemon stop --require-empty
 curl -fsSL https://github.com/CarsonBurke/cagents/releases/download/v$bundled/install-macos.sh | sh -s -- --version $bundled"
@@ -178,7 +178,7 @@ update() {
     else
         verified_installer || { rm -rf "$directory"; cannot_update "The installer in this copy of Cagents is incomplete or changed."; }
         update="CAGENTS_ARCHIVE=$(quote "$archive") CAGENTS_CHECKSUMS=$(quote "$checksums") /bin/sh $(quote "$resources/install-macos.sh") --version $(quote "$bundled") --prefix $(quote "$prefix")"
-        retry="Close every terminal and agent session, quit cagents, and open Cagents again; it runs the installer for you."
+        retry="Close every chat and terminal, quit cagents, and open Cagents again; it runs the installer for you."
     fi
     # Any release's window, and nothing else, runs PREFIX/versions/*/bin/cagents-ui.
     # Windows run from the real path the launcher resolves.
@@ -192,9 +192,9 @@ update() {
             # The login item keeps this release's daemon running; the installer
             # refuses beside it, and stopping it refuses while sessions remain.
             printf 'if %s --no-start daemon status --json 2>/dev/null | grep -Eq %s; then\n' "$cli_quoted" "$(quote '"(running|daemon_present)": *true')"
-            printf '    printf "%%s\\n" %s\n' "$(quote "Stopping the cagents daemon. It refuses while terminals or agents are still running.")"
+            printf '    printf "%%s\\n" %s\n' "$(quote "Stopping the cagents background service. It refuses while terminals or agents are still running.")"
             printf '    if ! %s --no-start daemon stop --require-empty; then\n' "$cli_quoted"
-            printf '        printf "\\n%%s\\n" %s\n' "$(quote "The daemon is still running, so nothing was changed. $retry")"
+            printf '        printf "\\n%%s\\n" %s\n' "$(quote "The background service is still running, so nothing was changed. $retry")"
             printf '        exit 1\n'
             printf '    fi\n'
             printf 'fi\n'
@@ -268,7 +268,7 @@ offer_newer() {
     if [ "$route" = updater ]; then
         how="The update downloads cagents $bundled and runs in Terminal. It shows which terminals and agents it stops or restarts, and asks before changing anything. Cagents then opens on $bundled."
     else
-        how="cagents $current cannot update itself, so this app's installer runs in Terminal. Before you continue, save your work, close every terminal and agent session, and quit cagents. Terminal then stops the cagents daemon (this is refused while sessions remain) and installs $bundled. Cagents then opens on $bundled."
+        how="cagents $current cannot update itself, so this app's installer runs in Terminal. Before you continue, save your work, close every chat and terminal, and quit cagents. Terminal then stops the cagents background service (this is refused while chats or terminals are open) and installs $bundled. Cagents then opens on $bundled."
     fi
     choice=$(alert "Update cagents to $bundled?" "cagents $current is installed. This copy of Cagents contains $bundled.
 

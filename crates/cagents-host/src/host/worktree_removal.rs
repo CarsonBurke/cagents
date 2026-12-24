@@ -345,10 +345,10 @@ impl Scope {
             if !self.contains(&directory) {
                 continue;
             }
-            // A run waiting for an agent slot will start here; it isn't running.
-            if firing.as_ref().is_some_and(|run| run.awaits_agent_slot()) {
+            // A run waiting for an agent slot or an account will start here; it isn't running.
+            if firing.as_ref().is_some_and(|run| run.awaits_start()) {
                 return Err(
-                    "An automation run waiting for an agent slot will start in this worktree; cancel it first"
+                    "An automation run waiting to start will work in this worktree; cancel it first"
                         .into(),
                 );
             }

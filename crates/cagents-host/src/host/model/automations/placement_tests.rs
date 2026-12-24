@@ -172,7 +172,7 @@ fn a_replacement_channel_is_opened_only_with_its_accepted_run() {
     let before = placement_channels(&registry);
 
     let waiting = placement_claim(&mut registry, automation.id, Uuid::new_v4(), 200);
-    assert!(waiting.firing.awaits_agent_slot());
+    assert!(waiting.firing.awaits_start());
     assert_eq!(placement_channels(&registry), before);
     assert!(matches!(
         registry

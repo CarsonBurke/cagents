@@ -218,7 +218,7 @@ fn a_held_account_list_is_a_refusal_in_its_own_words() {
     }
     assert_eq!(
         Refusal::Busy.cause(),
-        "The cagents daemon was busy finishing another operation"
+        "The background service was busy finishing another operation"
     );
 }
 
@@ -662,9 +662,9 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
             if case != "user" {
                 assert!(errors.iter().all(|error| {
                     let message = error["error"]["message"].as_str().unwrap();
-                    message.contains("Cagents terminals are hosted sessions.")
+                    message.contains("A terminal inside cagents doesn't count: ")
                         && message.contains(
-                            "A person must run this command from a system terminal outside cagents.",
+                            "a person must run this command from a system terminal outside cagents.",
                         )
                 }));
             }

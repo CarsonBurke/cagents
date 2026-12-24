@@ -189,7 +189,7 @@ fn cli_spawn_preview_names_the_destination_without_repeating_the_task() {
     let long_destination = format!("in channel “{}”", long_task.trim());
     let oversized_task = "x".repeat(TIP_CHARS + 100);
     // A task is previewed as a conversation title would be.
-    let oversized_preview = format!("in channel “Release” · {}…", "x".repeat(79));
+    let oversized_preview = format!("in channel “Release” · {}…", "x".repeat(36));
     for (name, placed, title, task, expected) in [
         (
             name,

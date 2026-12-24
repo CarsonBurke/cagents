@@ -22,8 +22,8 @@
 #              history
 #   changed    the file was written again after the answer
 #   folded     an answer, then background work ending twice, then the next
-#              questions, which let it fold once a long answer has pushed it
-#              out of view
+#              question, asked while another chat shows: what is in view never
+#              folds
 set -u
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -145,18 +145,16 @@ ended first 'One suite is still running.' >>"$config/fixture-frames.jsonl"
 ask 'Add it to the export as well' <<<'Nothing new.'
 sleep 4
 rm -f -- "$config/fixture-frames.jsonl"
-# An exchange folds only while it is out of view, so a long answer takes it
-# there, and the next question lets it fold.
-ask 'What else changed?' < <(printf -- '- Invoice page %s\n' $(seq 40))
-ask 'Thanks' <<<'Glad to help.'
-for _ in $(seq 30); do
-    # Rows out of view are listed too, so its place tells whether it shows.
-    y=$("$ne" drive observe 2>/dev/null | grep 'Add it to the export' | tail -1 |
-        sed -nE 's/^ *\[[at][0-9]+\] +-?[0-9]+, +(-?[0-9]+) .*/\1/p')
-    [ "${y:-0}" -gt 60 ] && break
-    "$ne" drive scroll --at 660,400 v -- -3 >/dev/null 2>&1
-    sleep 0.5
+printf '%s\n' 'The build folder is empty.' >"$config/fixture-reply.md"
+"$ne" cli agent spawn --provider claude --model haiku --surface chat \
+    --repository "$project" --prompt 'Empty the build folder' >/dev/null 2>&1 || log 'no second chat'
+for _ in $(seq 10); do
+    sleep 1
+    "$ne" drive hover 1,1 >/dev/null 2>&1
+    open_channel 'Empty the build' && break
 done
-log "asked at ${y:-nowhere}"
-shot 'Add it to the export' folded
+sleep 2
+ask 'Thanks' <<<'Glad to help.'
+open_channel 'Show overdue' || log 'the conversation did not open again'
+shot 'Glad to help' folded
 log done

@@ -12,7 +12,7 @@ fn with_local<T>(
     if hosted {
         return Err(AppError::new(
             "image_assets_user_only",
-            "Image asset management requires the user's local CLI, outside a hosted agent session",
+            "Image asset management requires the user's local CLI, outside cagents chats and terminals",
         ));
     }
     if remote_selected || device.is_some_and(|device| device != "local") {
