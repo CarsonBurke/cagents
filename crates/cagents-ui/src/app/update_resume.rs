@@ -381,10 +381,7 @@ impl Cagents {
                     self.resume_offered(ids),
                 ])
             }
-            Action::LimitWaitsChanged(answer) => {
-                self.limit_waits_changed(answer);
-                Task::none()
-            }
+            Action::LimitWaitsChanged(answer) => self.limit_waits_changed(answer),
             Action::DismissUnsure => {
                 let unsure = self.unsure_here().map(|wait| wait.chat).collect();
                 self.change_limit_waits(unsure, LimitWaitChange::Stop)
