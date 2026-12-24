@@ -2028,7 +2028,9 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
-    /// The agent whose conversation is, or is starting as, the session `id`.
+    /// The agent whose conversation is, or is starting as, the session `id`,
+    /// closed or not. A resumed conversation has a session of its own before
+    /// its agent moves there, so its lineage counts too.
     pub(in crate::host) fn agent_of_session(
         &self,
         id: TerminalId,
@@ -2036,7 +2038,8 @@ impl Registry {
         if let Some(agent) = agent_for_session_in(&self.db, id)? {
             return Ok(Some(agent));
         }
-        self.db
+        let starting = self
+            .db
             .query_row(
                 "SELECT agents.record FROM agents JOIN agent_launches ON agent_launches.agent = agents.id
                  WHERE agent_launches.session_id = ?1",
@@ -2044,9 +2047,11 @@ impl Registry {
                 |row| row.get::<_, String>(0),
             )
             .optional()
-            .map_err(|error| error.to_string())?
-            .map(|record| decode(&record))
-            .transpose()
+            .map_err(|error| error.to_string())?;
+        match starting {
+            Some(record) => decode(&record).map(Some),
+            None => self.agent_of_lineage(self.session_lineage(id)?.unwrap_or(Lineage(id))),
+        }
     }
 
     pub(crate) fn pending_agent_launch(

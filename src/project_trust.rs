@@ -12,7 +12,7 @@
 //! and Oh My Pi hold nothing back in a chat.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -27,9 +27,9 @@ use crate::{
 /// The largest project file read. A larger one is left to the provider.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
-/// The most a launch carries of a project's rules on its command line, which
-/// it shares with everything else the launch says.
-const MAX_RULES_BYTES: usize = 256 * 1024;
+/// The most a launch carries of a project's configuration on its command
+/// line. Linux refuses a start with one argument of 128 KiB.
+const MAX_HANDED_BYTES: usize = 96 * 1024;
 
 /// How many names a list of what a project brings spells out.
 const NAMES_SHOWN: usize = 4;
@@ -180,7 +180,7 @@ pub fn trust_claude(arguments: &mut Vec<String>, recipe: &LaunchRecipe, place: &
 
 /// What a Codex thread in `directory` is told when nothing can say whether its
 /// project is trusted. `None` where the person answered Codex.
-pub fn codex_undecided(recipe: &LaunchRecipe, directory: &Path) -> Option<Value> {
+pub fn codex_undecided(recipe: &LaunchRecipe, directory: &Path) -> Option<CodexTrust> {
     let directory = fs::canonicalize(directory).ok()?;
     let checkout = directory
         .ancestors()
@@ -193,15 +193,35 @@ pub fn codex_undecided(recipe: &LaunchRecipe, directory: &Path) -> Option<Value>
         checkout,
         directory,
     };
-    (!codex::recorded(recipe, &place)).then(|| codex_config(&place, false))
+    (!codex::recorded(recipe, &place)).then(|| codex_trust(recipe, &place, false))
 }
 
-/// The configuration that settles `place`'s trust for one Codex thread. An
-/// untrusted thread is told so too: left unsaid, Codex records a folder it
-/// may write to as trusted.
-pub fn codex_config(place: &Place, trusted: bool) -> Value {
+/// What settles a project's trust for one Codex thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexTrust {
+    /// Codex's `projects` configuration.
+    pub projects: Value,
+    /// The sandbox and approval policy to start the thread with where its
+    /// launch names none, by their names in `thread/start`.
+    pub modes: BTreeMap<&'static str, &'static str>,
+}
+
+/// Settles `place`'s trust for one Codex thread of `recipe`. An untrusted
+/// thread is told so too: left unsaid, Codex records a folder it may write to
+/// as trusted.
+pub fn codex_trust(recipe: &LaunchRecipe, place: &Place, trusted: bool) -> CodexTrust {
     let level = if trusted { "trusted" } else { "untrusted" };
-    json!({ (place.directory.to_string_lossy()): { "trust_level": level } })
+    CodexTrust {
+        projects: json!({ (place.directory.to_string_lossy()): { "trust_level": level } }),
+        modes: codex::modes(recipe, place, trusted, Path::new(codex::SYSTEM)),
+    }
+}
+
+/// Whether `text` seems to hold a password or key. Options are read by other
+/// programs on the computer, so none that does goes there.
+fn holds_secret(text: &str) -> bool {
+    crate::chat::redact_credentials(text).is_some()
+        || cagents_os::credentials::without_credentials(text) != text
 }
 
 fn read(path: &Path) -> Option<String> {
@@ -339,27 +359,21 @@ mod claude {
                     settings.push(read);
                 }
             }
-            let mut room = MAX_RULES_BYTES;
+            let mut room = MAX_HANDED_BYTES;
             for settings in &settings {
                 let permissions = &settings["permissions"];
                 for rule in strings(&permissions["allow"]) {
-                    // Options are read by other programs on the computer, so
-                    // a command approved with a key in it asks again. One
+                    // A command approved with a key in it asks again. A rule
                     // that starts like an option would be read as one.
                     if rule.is_empty()
                         || rule.starts_with('-')
                         || rule.contains('\0')
-                        || crate::chat::redact_credentials(rule).is_some()
+                        || holds_secret(rule)
                     {
                         continue;
                     }
                     let rule = anchored(rule, &place.directory);
-                    if !project.allow.contains(&rule) {
-                        let Some(left) = room.checked_sub(rule.len()) else {
-                            tracing::warn!("A project has too many permission rules to pass on");
-                            break;
-                        };
-                        room = left;
+                    if !project.allow.contains(&rule) && fits(&mut room, &rule) {
                         project.allow.push(rule);
                     }
                 }
@@ -381,7 +395,7 @@ mod claude {
                         let joined = place.directory.join(directory);
                         joined.to_string_lossy().into_owned()
                     };
-                    if !project.directories.contains(&directory) {
+                    if !project.directories.contains(&directory) && fits(&mut room, &directory) {
                         project.directories.push(directory);
                     }
                 }
@@ -393,12 +407,12 @@ mod claude {
                     .map(str::to_owned)
                     .collect();
                 off.extend(turned_off(recipe, place));
-                project.read_servers(place, &off);
+                project.read_servers(place, &off, &mut room);
             }
             project
         }
 
-        fn read_servers(&mut self, place: &Place, off: &BTreeSet<String>) {
+        fn read_servers(&mut self, place: &Place, off: &BTreeSet<String>, room: &mut usize) {
             for directory in place.directories() {
                 let path = directory.join(".mcp.json");
                 let Some(Value::Object(servers)) =
@@ -413,16 +427,14 @@ mod claude {
                     let on: Map<String, Value> = servers
                         .into_iter()
                         .filter(|(name, server)| {
-                            !off.contains(name)
-                                && asks(server)
-                                && server.get("headers").is_none()
-                                && server.get("env").is_none()
+                            !off.contains(name) && asks(server) && shows_no_secret(server)
                         })
                         .collect();
-                    if !on.is_empty() {
-                        self.servers.extend(on.keys().cloned());
-                        self.configurations
-                            .push(Configuration::Servers(json!({ "mcpServers": on })));
+                    let names: Vec<_> = on.keys().cloned().collect();
+                    let on = json!({ "mcpServers": on });
+                    if !names.is_empty() && fits(room, &on.to_string()) {
+                        self.servers.extend(names);
+                        self.configurations.push(Configuration::Servers(on));
                     }
                 } else if servers.values().any(asks) {
                     self.servers.extend(
@@ -467,6 +479,31 @@ mod claude {
                 arguments.extend(["--mcp-config".into(), value]);
             }
         }
+    }
+
+    /// Whether `text` still fits on the command line, and takes its place.
+    fn fits(room: &mut usize, text: &str) -> bool {
+        // Each argument ends in a byte of its own.
+        let left = room.checked_sub(text.len() + 1);
+        if left.is_none() {
+            tracing::warn!("A project's configuration is too large to hand over whole");
+        }
+        *room = left.unwrap_or(*room);
+        left.is_some()
+    }
+
+    /// Whether an MCP server that runs a command for its headers can be
+    /// written on the command line: it says nothing but where it is and the
+    /// command, and neither holds a key.
+    fn shows_no_secret(server: &Value) -> bool {
+        server.as_object().is_some_and(|server| {
+            server.iter().all(|(name, value)| {
+                matches!(name.as_str(), "type" | "url" | "headersHelper")
+                    && value.as_str().is_some_and(|value| {
+                        !holds_secret(value) && (name != "url" || !value.contains(['?', '@']))
+                    })
+            })
+        })
     }
 
     /// `rule` as it reads from another settings file: `Edit(/src/**)` means
@@ -554,10 +591,86 @@ mod claude {
 mod codex {
     use super::*;
 
-    pub(super) fn recorded(recipe: &LaunchRecipe, place: &Place) -> bool {
-        let Some(home) = directory_from(recipe, "CODEX_HOME")
+    /// Where the computer's administrator configures Codex.
+    pub(super) const SYSTEM: &str = "/etc/codex";
+
+    fn home(recipe: &LaunchRecipe) -> Option<PathBuf> {
+        directory_from(recipe, "CODEX_HOME")
             .or_else(|| Some(directory_from(recipe, "HOME")?.join(".codex")))
+    }
+
+    /// The sandbox and approval policy Codex uses in a folder it knows
+    /// nothing of, where no configuration chooses them. A trust level of
+    /// either kind would otherwise let the chat write to the project, and
+    /// "untrusted" would ask before nearly every command, while the person
+    /// only settled what the project's own configuration may do.
+    pub(super) fn modes(
+        recipe: &LaunchRecipe,
+        place: &Place,
+        trusted: bool,
+        system: &Path,
+    ) -> BTreeMap<&'static str, &'static str> {
+        let mut files: Vec<_> = home(recipe).into_iter().collect();
+        if trusted {
+            files.extend(place.directories().iter().map(|path| path.join(".codex")));
+        }
+        files.push(system.to_path_buf());
+        let mut files: Vec<_> = files.iter().map(|path| path.join("config.toml")).collect();
+        files.push(system.join("managed_config.toml"));
+        let requirements = system.join("requirements.toml");
+        // A file that can't be read may choose either.
+        let Some(configurations) = files
+            .iter()
+            .map(|path| table(path))
+            .collect::<Option<Vec<_>>>()
         else {
+            return BTreeMap::new();
+        };
+        let Some(requirements) = table(&requirements) else {
+            return BTreeMap::new();
+        };
+        let named = |keys: &[&str]| {
+            configurations
+                .iter()
+                .any(|configuration| keys.iter().any(|key| configuration.contains_key(*key)))
+        };
+        // Asking for what policy forbids would refuse the chat.
+        let allowed = |list: &str, mode: &str| {
+            requirements
+                .get(list)
+                .and_then(toml::Value::as_array)
+                .is_none_or(|allowed| allowed.iter().any(|value| value.as_str() == Some(mode)))
+        };
+        let mut modes = BTreeMap::new();
+        if !named(&[
+            "sandbox_mode",
+            "default_permissions",
+            "permissions",
+            "profile",
+        ]) && !requirements.contains_key("allowed_permission_profiles")
+            && allowed("allowed_sandbox_modes", "read-only")
+        {
+            modes.insert("sandbox", "read-only");
+        }
+        if !named(&["approval_policy", "profile"])
+            && allowed("allowed_approval_policies", "on-request")
+        {
+            modes.insert("approvalPolicy", "on-request");
+        }
+        modes
+    }
+
+    /// The file's settings, none where there is no file. `None` when it can't
+    /// be read.
+    fn table(path: &Path) -> Option<toml::Table> {
+        match read(path) {
+            Some(text) => toml::from_str(&text).ok(),
+            None => fs::symlink_metadata(path).is_err().then(toml::Table::new),
+        }
+    }
+
+    pub(super) fn recorded(recipe: &LaunchRecipe, place: &Place) -> bool {
+        let Some(home) = home(recipe) else {
             // Nowhere to look for an answer, so there may be one.
             return true;
         };

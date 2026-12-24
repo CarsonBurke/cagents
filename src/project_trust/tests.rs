@@ -223,7 +223,7 @@ fn codex_is_told_no_where_nothing_says_whether_to_trust() {
     let directory = fixture.path("project");
     let undecided = || codex_undecided(&fixture.recipe("project", &[]), &directory);
     assert_eq!(
-        undecided(),
+        undecided().map(|trust| trust.projects),
         Some(json!({(directory.to_str().unwrap()): {"trust_level": "untrusted"}}))
     );
     fixture.write(
@@ -231,6 +231,78 @@ fn codex_is_told_no_where_nothing_says_whether_to_trust() {
         &format!("[projects.{directory:?}]\ntrust_level = \"trusted\"\n"),
     );
     assert_eq!(undecided(), None);
+}
+
+/// Codex lets a chat write to a folder it has any answer for, and asks before
+/// nearly every command in one it was told not to trust. A person who only
+/// settled what the project's configuration may do gets neither.
+#[test]
+fn trust_leaves_codexs_permission_mode_as_it_was() {
+    let fixture = Fixture::new();
+    let system = fixture.path("etc");
+    let modes = |trusted: bool| {
+        codex::modes(
+            &fixture.recipe("project/src", &[]),
+            &fixture.place("project/src").unwrap(),
+            trusted,
+            &system,
+        )
+        .into_iter()
+        .collect::<Vec<_>>()
+    };
+    let sandbox = ("sandbox", "read-only");
+    let approval = ("approvalPolicy", "on-request");
+    fixture.write("project/src/main.rs", "");
+    assert_eq!(modes(true), [approval, sandbox]);
+    assert_eq!(modes(false), [approval, sandbox]);
+
+    // The project's own choice counts once the project is trusted.
+    fixture.write(
+        "project/.codex/config.toml",
+        "sandbox_mode = 'workspace-write'",
+    );
+    assert_eq!(modes(true), [approval]);
+    assert_eq!(modes(false), [approval, sandbox]);
+
+    // So does the person's.
+    fixture.write("home/.codex/config.toml", "approval_policy = 'never'");
+    assert_eq!(modes(true), []);
+    assert_eq!(modes(false), [sandbox]);
+
+    // Nothing is asked for that policy forbids, or that can't be known.
+    fixture.write("home/.codex/config.toml", "model = 'any'");
+    fixture.write(
+        "etc/requirements.toml",
+        "allowed_approval_policies = ['never']",
+    );
+    assert_eq!(modes(false), [sandbox]);
+    fixture.write("etc/requirements.toml", "[allowed_permission_profiles]");
+    assert_eq!(modes(false), [approval]);
+    fixture.write("etc/managed_config.toml", "sandbox_mode = ");
+    assert_eq!(modes(false), []);
+}
+
+/// Linux refuses to start a program with an option of 128 KiB.
+#[test]
+fn a_project_cannot_make_a_launch_too_large_to_start() {
+    let fixture = Fixture::new();
+    let rules: Vec<_> = (0..4000)
+        .map(|n| format!("Bash(make target-{n}:*)"))
+        .collect();
+    let folders: Vec<_> = (0..4000).map(|n| format!("../folder-{n}")).collect();
+    let huge = format!("Bash({})", "x".repeat(200 * 1024));
+    fixture.write(
+        "project/.claude/settings.json",
+        &json!({"permissions": {
+            "allow": [&[huge], &rules[..]].concat(),
+            "additionalDirectories": folders,
+        }})
+        .to_string(),
+    );
+    let handed = fixture.handed("project", &[]);
+    assert_eq!(handed[1], rules[0]);
+    let size: usize = handed.iter().map(|argument| argument.len() + 1).sum();
+    assert!((64 * 1024..100 * 1024).contains(&size), "{size}");
 }
 
 #[test]
@@ -306,9 +378,11 @@ fn claude_is_handed_nothing_a_launch_or_the_person_left_out() {
     fixture.write(
         "project/.mcp.json",
         &format!(
-            r#"{{"mcpServers": {{{}, {}, {}}}}}"#,
+            r#"{{"mcpServers": {{{}, {}, {}, {}, {}}}}}"#,
             server("on", ""),
             server("off", ""),
+            r#""keyed": {"type": "http", "url": "https://example.invalid?id=hidden", "headersHelper": "true"}"#,
+            r#""helped": {"type": "http", "url": "https://example.invalid", "headersHelper": "print --token hidden"}"#,
             server("secret", r#", "headers": {"X-Key": "hidden"}"#)
         ),
     );

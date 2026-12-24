@@ -3184,6 +3184,22 @@ fn an_agent_is_found_by_its_conversation_before_and_after_it_started() {
         .bind_agent(accepted.agent.id, None, session.clone())
         .unwrap();
     assert_eq!(found(&registry), Some(accepted.agent.id));
+
+    // Resumed, the conversation starts in a session its agent isn't in yet.
+    let HostedSession::Chat(chat) = &session else {
+        unreachable!()
+    };
+    let successor = TerminalId::new();
+    registry
+        .prepare_chat_successor(successor, chat, None, |_| false)
+        .unwrap();
+    assert_eq!(
+        registry
+            .agent_of_session(successor)
+            .unwrap()
+            .map(|agent| agent.id),
+        Some(accepted.agent.id)
+    );
 }
 
 #[test]

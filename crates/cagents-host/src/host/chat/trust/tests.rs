@@ -18,8 +18,8 @@ use std::{fs, path::PathBuf};
 struct Recorder(Option<Value>);
 
 impl Adapter for Recorder {
-    fn trust_project(&mut self, projects: Value) {
-        self.0 = Some(projects);
+    fn trust_project(&mut self, trust: project_trust::CodexTrust) {
+        self.0 = Some(trust.projects);
     }
     fn initialize(&mut self) -> Result<Step, String> {
         Ok(Step::default())

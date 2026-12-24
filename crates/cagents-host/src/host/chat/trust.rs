@@ -27,11 +27,8 @@ pub(super) fn apply(
     adapter: &mut dyn Adapter,
 ) -> Option<Item> {
     let settings = || {
-        readable(
-            crate::instance::settings_path()
-                .map(|path| crate::settings::read_file(&path))
-                .unwrap_or_default(),
-        )
+        crate::instance::settings_path()
+            .and_then(|path| readable(crate::settings::read_file(&path)))
     };
     apply_with(host, session, managed, settings, spec, adapter)
 }
@@ -121,14 +118,16 @@ fn apply_with(
                         spec.arguments.push(TRUST.into());
                     }
                 }
-                _ => adapter.trust_project(project_trust::codex_config(&place, true)),
+                _ => {
+                    adapter.trust_project(project_trust::codex_trust(&launch.recipe, &place, true))
+                }
             }
             return None;
         }
         Decision::Trust | Decision::Refuse | Decision::Ask => {}
     }
     if provider == Provider::Codex {
-        adapter.trust_project(project_trust::codex_config(&place, false));
+        adapter.trust_project(project_trust::codex_trust(&launch.recipe, &place, false));
     }
     let off = project_trust::brings(provider, &launch.recipe, &place);
     if off.is_empty() {
