@@ -388,8 +388,10 @@ fn an_agent_closed_after_the_helper_that_reopens_it_is_killed_leaves_no_start() 
         .unwrap();
     work.owner = other_helper(Some(&work.owner));
     work.lose_helper();
+    // Held, so that it can't be tried again before the killed start is seen.
+    let gate = agent_gate(&work.host, work.agent);
+    let held = gate.lock().unwrap();
     release.send(()).unwrap();
-    // It waits to try again, and the killed start is still listed.
     eventually(
         || {
             let state = work.host.lock().unwrap();
@@ -397,12 +399,43 @@ fn an_agent_closed_after_the_helper_that_reopens_it_is_killed_leaves_no_start() 
         },
         "the killed start was never given up",
     );
+    drop(held);
     process(
         &work.host,
         Authority::default(),
         Operation::Close(work.agent),
     )
     .unwrap();
+    assert_nothing_held(&work.host, None);
+}
+
+/// As above, closed while that start is still under way.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn an_agent_closed_while_the_helper_that_reopens_it_starts_leaves_no_start() {
+    if isolated_retained() {
+        return;
+    }
+    let mut work = AtWork::new();
+    let (arrived, release) = crate::host::chat::retained_actor::startup_install_fixture::arm_next();
+    work.courier = Some(mailbox::Courier::start(&work.host).unwrap());
+    work.lose_helper();
+    arrived
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .unwrap();
+    work.owner = other_helper(Some(&work.owner));
+    work.lose_helper();
+    process(
+        &work.host,
+        Authority::default(),
+        Operation::Close(work.agent),
+    )
+    .unwrap();
+    assert!(!work.host.lock().unwrap().native_actor_startups.is_empty());
+    release.send(()).unwrap();
     assert_nothing_held(&work.host, None);
 }
 

@@ -1298,8 +1298,10 @@ fn resume(
     // about the conversation is prepared, and says why.
     working_directory::open_for_start(registry, agent)
         .map_err(|error| format!("Cannot reopen the agent's conversation: {error}"))?;
-    let reopened = resume::reopen(host, source, resume::Basis::Prompt)
-        .map_err(|error| format!("Cannot reopen the agent's conversation: {error}"))?;
+    let reopened = resume::reopen(host, source, resume::Basis::Prompt).map_err(|error| {
+        release_start_of_closed(host, registry, agent.id, source);
+        format!("Cannot reopen the agent's conversation: {error}")
+    })?;
     let session = reopened.session;
     let bound = registry
         .lock()
@@ -1319,6 +1321,29 @@ fn resume(
         return Err("The reopened conversation did not take over the agent".into());
     }
     Ok(session)
+}
+
+/// Lets go of a start of `source` that failed, if its agent was closed
+/// meanwhile. The close leaves a start still under way alone, and an open
+/// agent's is let go of by its next start or its close.
+fn release_start_of_closed(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    id: AgentId,
+    source: &chat::Session,
+) {
+    let gate = agent_gate(host, id);
+    let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    let agent = registry.lock().unwrap_or_else(|p| p.into_inner()).agent(id);
+    let released = agent.and_then(|agent| {
+        if agent.closed {
+            super::chat::retained_actor::release_ended_startups(host, source, false)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = released {
+        tracing::warn!(agent = %id, %error, "A failed start of a closed agent was not released");
+    }
 }
 
 /// Restarts a parked provider for work addressed to its conversation, without
@@ -3543,6 +3568,7 @@ pub(super) fn close_lost_agent_from_pane(
         return Ok(false);
     };
     let _fence = fence_lost_agent(host, &agent, bound)?;
+    super::chat::retained_actor::release_ended_startups(host, bound, false)?;
     retired(host, bound)?;
     Ok(true)
 }
@@ -3698,6 +3724,14 @@ pub(super) fn close_owned(
         }
         agent
     };
+    // A start that was to reopen its conversation may have been killed, and
+    // nothing else lets go of that once the agent is closed.
+    let release_startups = || match agent.session.as_ref() {
+        Some(HostedSession::Chat(session)) => {
+            super::chat::retained_actor::release_ended_startups(host, session, false)
+        }
+        _ => Ok(()),
+    };
     let close_unpublished_startup = || {
         if let Some(HostedSession::Chat(session)) = agent.session.as_ref()
             && super::chat::retained_actor::has_local_startup(host, session.id)
@@ -3711,6 +3745,7 @@ pub(super) fn close_owned(
         // Repeating close repairs only that retained presentation; it does not
         // start or contact a provider, and keeps the completed run history.
         close_unpublished_startup()?;
+        release_startups()?;
         let closed = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -3750,11 +3785,7 @@ pub(super) fn close_owned(
     if ended {
         super::chat::codex_reconnect::reconcile_startup(host, &registry, id)?;
         close_unpublished_startup()?;
-        // What was to reopen its conversation may have been killed since it
-        // ended, and nothing else lets go of that once the agent is closed.
-        if let Some(HostedSession::Chat(session)) = agent.session.as_ref() {
-            super::chat::retained_actor::release_ended_startups(host, session, false)?;
-        }
+        release_startups()?;
     }
     // A daemon stop already proved this agent's process ended and revoked its
     // authority; only its saved conversation remains to retire.
@@ -3847,6 +3878,9 @@ pub(super) fn close_owned(
             HostedSession::Terminal(_) => {
                 return Err("Structured terminal close is not available in this build".into());
             }
+        }
+        if lost_holder_fence.is_some() {
+            release_startups()?;
         }
         registry
             .lock()

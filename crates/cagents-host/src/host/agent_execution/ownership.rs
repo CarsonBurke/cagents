@@ -394,7 +394,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         };
         // As a Close does. The run is over either way, so what can't be let go
         // of yet doesn't hold its automation up.
-        if stopped
+        if release != AutomationRelease::Reuse
             && let Err(error) =
                 super::super::chat::retained_actor::release_ended_startups(host, source, false)
         {
