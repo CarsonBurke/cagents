@@ -1195,7 +1195,10 @@ terminal as Codex. `codex PROMPT` starts on that prompt: a turn for it in
 `home/.codex/fixture-terminal-turns.json` draws its steps and stays working,
 with its rollout held open and the turn unfinished, which is what cagents
 reads a Codex terminal's activity from, and it names the terminal after the
-turn's `title`; any other prompt gets an invented reply and finishes.
+turn's `title`; any other prompt gets an invented reply and finishes, and a
+chat that then takes the conversation over shows that turn.
+[`codex-by-hand-to-chat.sh`](../tests/fixtures/codex-by-hand-to-chat.sh) switches
+such a Codex to chat, run from a `pair` with `--codex tool-rows` at 1500x900.
 
 ```sh
 scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-rows \

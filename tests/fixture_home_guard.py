@@ -127,6 +127,7 @@ NOT_APPLICABLE = {
     "chat-footer-scene.sh": "all writes go through native-evidence env/cli",
     "chat-terminal-roundtrip.sh": "all writes go through native-evidence env/cli",
     "ended-terminal-to-chat.sh": "all writes go through native-evidence env/cli",
+    "codex-by-hand-to-chat.sh": "all writes go through native-evidence env/cli",
     "codex-terminal-roundtrip.sh": "all writes go through native-evidence env/cli",
     "declined-send-scene.sh": "all writes go through native-evidence env/cli",
     "delivery-notices-scene.sh": "all writes go through native-evidence env/cli",
