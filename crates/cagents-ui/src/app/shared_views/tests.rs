@@ -12939,6 +12939,110 @@ fn move_back_fixture(checkout: &str) -> (Cagents, Pane, ProjectId, TestModelRequ
     (app, pane, home, rx)
 }
 
+/// Each window shows a terminal started from the command line in a pane of its
+/// own. Moving it to a channel shares it there, in place of that pane (#5705).
+#[test]
+fn a_terminal_only_this_window_shows_moves_to_a_channel_as_one_shared_pane() {
+    use crate::app::workspace_model_sync::test_server;
+    use crate::workspace_model::delta::{EditEffects, EditReceipt, ViewRevision};
+
+    let (mut app, source, destination, pane) =
+        channel_move_fixture_with_kind(Some(moving_terminal_kind()));
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    app.workspace_model.views[0].panes.clear();
+    app.retain_local_pane(pane.id);
+    app.chrome_ui
+        .user_titles
+        .insert(pane.id, "Build watch".into());
+    drop(app.reconcile_shared_views());
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let listed = |app: &Cagents, channel| {
+        app.durable
+            .channels
+            .iter()
+            .find(|row| row.id == channel)
+            .unwrap()
+            .cards
+            .clone()
+    };
+    assert_eq!(listed(&app, source), [pane.id]);
+    assert!(app.pane_has_move_destination(pane.id));
+    assert!(
+        !app.can_move_pane_to_channel(pane.id, source),
+        "it is there"
+    );
+
+    // Refused, it stays as it was and can be moved again.
+    let mut moved = None;
+    for refuse in [true, false] {
+        drop(app.move_pane_to_channel(pane.id, destination));
+        assert!(app.pane_transfer_pending(pane.id));
+        let request = rx.try_recv_request().expect("the move is asked for");
+        let ModelEdit::ChangeView {
+            scope,
+            operation,
+            change: Change::Insert { pane: shared, .. },
+            ..
+        } = &request.edit
+        else {
+            panic!("expected one shared pane, not {:?}", request.edit);
+        };
+        assert_eq!(*scope, Scope::Channel(destination));
+        assert_eq!(shared.kind, pane.kind);
+        assert_eq!(shared.user_title.as_deref(), Some("Build watch"));
+        assert_ne!(shared.id, pane.id);
+        if refuse {
+            drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+                scope: scope.clone(),
+                operation: *operation,
+                error: "fixture rejected move".into(),
+            }));
+            assert_eq!(listed(&app, source), [pane.id]);
+            assert!(app.can_move_pane_to_channel(pane.id, destination));
+        } else {
+            moved = Some((shared.clone(), request));
+        }
+    }
+    let (shared, request) = moved.unwrap();
+    let mut view = app
+        .workspace_model
+        .views
+        .iter()
+        .find(|view| view.scope == Scope::Channel(destination))
+        .unwrap()
+        .clone();
+    let before = view.revision;
+    view.revision += 1;
+    view.panes.push(shared.clone());
+    let receipt = EditReceipt {
+        identity: app.workspace_model.identity,
+        sequence: app.workspace_model.sequence + 1,
+        effects: EditEffects {
+            views: vec![ViewRevision {
+                scope: view.scope.clone(),
+                before: Some(before),
+                after: Some(view.revision),
+            }],
+            ..Default::default()
+        },
+    };
+    drop(app.apply_workspace_model_update(test_server::published(request, receipt, vec![view])));
+
+    assert!(!app.pane_transfer_pending(pane.id));
+    assert_eq!(listed(&app, source), []);
+    assert_eq!(listed(&app, destination), [shared.id]);
+    assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+    assert!(app.card_state(shared.id).unwrap().existence.is_open());
+    assert_eq!(
+        app.chrome_ui
+            .user_titles
+            .get(&shared.id)
+            .map(String::as_str),
+        Some("Build watch")
+    );
+}
+
 /// The channel "Move back" asked the registry for, and the checkout it named.
 fn requested_channel(rx: &TestModelRequests) -> Option<(ChannelId, Option<PathBuf>)> {
     std::iter::from_fn(|| rx.try_recv().ok()).find_map(|edit| match edit {
@@ -13134,8 +13238,8 @@ fn a_refused_move_back_retires_only_its_new_destination() {
     assert!(!app.pane_transfer_pending(pane.id));
     assert_eq!(
         app.pane_transfer_source(pane.id)
-            .map(|(view, _)| &view.scope),
-        Some(&scope)
+            .map(|source| source.scope.into_owned()),
+        Some(scope)
     );
 }
 

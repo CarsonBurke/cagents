@@ -2143,7 +2143,8 @@ impl Cagents {
             || self.reopen_pending(card)
     }
 
-    pub(super) fn pane_transfer_source(&self, card: CardId) -> Option<(&View, &Path)> {
+    /// Where `card` moves from, when it can move now.
+    pub(super) fn pane_transfer_source(&self, card: CardId) -> Option<PaneSource<'_>> {
         if self.workspace_write_held() {
             return None;
         }
@@ -2170,11 +2171,14 @@ impl Cagents {
         if self.shared_views.quarantined.contains(&card) {
             return None;
         }
-        let source = self
+        let Some(source) = self
             .workspace_model
             .views
             .iter()
-            .find(|view| view.panes.iter().any(|pane| pane.id == card))?;
+            .find(|view| view.panes.iter().any(|pane| pane.id == card))
+        else {
+            return self.local_terminal_source(card);
+        };
         if self.shared_views.blocked.contains(&source.scope)
             || self.shared_views.seed_failures.contains_key(&source.scope)
             || matches!(&source.scope, Scope::Channel(id) if self.channel_ui.is_deleting(*id) || self.channel_ui.was_deleted(*id))
@@ -2185,7 +2189,79 @@ impl Cagents {
             Scope::Channel(id) => &self.workspace_model.channel(*id)?.repository,
             Scope::Worktree { repository, .. } => repository,
         };
-        Some((source, repository))
+        Some(PaneSource {
+            scope: Cow::Borrowed(&source.scope),
+            revision: Some(source.revision),
+            shown_in: repository,
+        })
+    }
+
+    /// Where this window shows `card`, a running terminal it holds in a pane
+    /// of its own, as it does one started from the command line (#5705).
+    fn local_terminal_source(&self, card: CardId) -> Option<PaneSource<'_>> {
+        if !self.shared_views.retained.contains(&card) {
+            return None;
+        }
+        let CardKind::Terminal(session) = &self.card_state(card)?.kind else {
+            return None;
+        };
+        session.continuity.live_proof()?;
+        let channel = self
+            .durable
+            .channels
+            .iter()
+            .filter(|channel| channel.cards.contains(&card))
+            .find_map(|channel| self.workspace_model.channel(channel.id));
+        if let Some(channel) = channel {
+            return Some(PaneSource {
+                scope: Cow::Owned(Scope::Channel(channel.id)),
+                revision: None,
+                shown_in: &channel.repository,
+            });
+        }
+        let (project, checkout) = self
+            .worktree_paths
+            .checkout_of(self.local_terminal_directory(card, session))?;
+        let repository = &self.sidebar_model.project(project)?.repository;
+        Some(PaneSource {
+            scope: Cow::Owned(Scope::Worktree {
+                repository: repository.clone(),
+                path: checkout.to_path_buf(),
+            }),
+            revision: None,
+            shown_in: repository,
+        })
+    }
+
+    /// Where this window filed a terminal of its own: the workspace that was
+    /// open when no project held its directory, else that directory.
+    fn local_terminal_directory<'a>(
+        &'a self,
+        card: CardId,
+        session: &'a TerminalSession,
+    ) -> &'a Path {
+        self.durable
+            .card_scopes
+            .get(&card)
+            .unwrap_or(&session.launch.working_directory)
+    }
+
+    /// The shared pane a running terminal of this window's own gets when it
+    /// moves to a channel. Under an identity of its own, it takes the place
+    /// of every window's pane for that terminal, this one's included.
+    fn shared_terminal_pane(&self, card: CardId) -> Option<Pane> {
+        let state = self.card_state(card)?;
+        let CardKind::Terminal(session) = &state.kind else {
+            return None;
+        };
+        let checkout = self
+            .worktree_paths
+            .checkout_of(self.local_terminal_directory(card, session))
+            .map(|(_, checkout)| checkout.to_path_buf());
+        let mut pane = Pane::from_card(state, checkout)?;
+        pane.id = CardId::new();
+        pane.user_title = self.chrome_ui.user_titles.get(&card).cloned();
+        Some(pane)
     }
 
     /// Any open channel but the pane's own: in any open project for a
@@ -2243,22 +2319,21 @@ impl Cagents {
         &self,
         card: CardId,
         channel: crate::model::ChannelId,
-    ) -> Option<(Scope, u64)> {
-        let (source, shown_in) = self.pane_transfer_source(card)?;
+    ) -> Option<PaneSource<'_>> {
+        let source = self.pane_transfer_source(card)?;
         let destination = self.workspace_model.channel(channel)?;
         let crosses = self.pane_moves_across_projects(card);
-        self.pane_move_destination_allowed(&source.scope, shown_in, crosses, destination)
-            .then(|| (source.scope.clone(), source.revision))
+        self.pane_move_destination_allowed(&source.scope, source.shown_in, crosses, destination)
+            .then_some(source)
     }
 
     pub(in crate::app) fn pane_has_move_destination(&self, card: CardId) -> bool {
         let crosses = self.pane_moves_across_projects(card);
-        self.pane_transfer_source(card)
-            .is_some_and(|(source, shown_in)| {
-                self.workspace_model.channels.iter().any(|channel| {
-                    self.pane_move_destination_allowed(&source.scope, shown_in, crosses, channel)
-                })
+        self.pane_transfer_source(card).is_some_and(|source| {
+            self.workspace_model.channels.iter().any(|channel| {
+                self.pane_move_destination_allowed(&source.scope, source.shown_in, crosses, channel)
             })
+        })
     }
 
     pub(super) fn pane_moves_across_projects(&self, card: CardId) -> bool {
@@ -2335,17 +2410,14 @@ impl Cagents {
         &self,
         card: CardId,
     ) -> Vec<&crate::workspace_model::ModelChannel> {
-        let Some((source, shown_in)) = self.pane_transfer_source(card) else {
+        let Some(PaneSource {
+            scope, shown_in, ..
+        }) = self.pane_transfer_source(card)
+        else {
             return Vec::new();
         };
         let open_projects = self.open_project_names();
-        self.pane_move_destinations_with_projects(
-            card,
-            &source.scope,
-            shown_in,
-            false,
-            &open_projects,
-        )
+        self.pane_move_destinations_with_projects(card, &scope, shown_in, false, &open_projects)
     }
 
     /// Batch version of `pane_move_destinations` paired with each
@@ -2363,13 +2435,16 @@ impl Cagents {
             Many,
         }
 
-        let Some((source, shown_in)) = self.pane_transfer_source(card) else {
+        let Some(PaneSource {
+            scope, shown_in, ..
+        }) = self.pane_transfer_source(card)
+        else {
             return Vec::new();
         };
         let open_projects = self.open_project_names();
         let destinations = self.pane_move_destinations_with_projects(
             card,
-            &source.scope,
+            &scope,
             shown_in,
             elsewhere,
             &open_projects,
@@ -2422,7 +2497,7 @@ impl Cagents {
     /// named by channel alone.
     pub(in crate::app) fn pane_move_shown_in(&self, card: CardId) -> Option<&Path> {
         self.pane_transfer_source(card)
-            .map(|(_, repository)| repository)
+            .map(|source| source.shown_in)
     }
 
     /// A destination's name in a move menu or picker: its title, numbered
@@ -2527,10 +2602,10 @@ impl Cagents {
         if let Some(channel) = existing {
             return self.move_pane_to_channel(card, channel);
         }
-        let Some((from, _)) = self.pane_transfer_source(card) else {
+        let Some(from) = self.pane_transfer_source(card) else {
             return Task::none();
         };
-        let from = from.scope.clone();
+        let from = from.scope.into_owned();
         if self.is_chat_card(card)
             && let Some(open) = self.open_automation_pane_for_input(card, || {
                 super::super::automation_pane::Interaction::Move {
@@ -2631,7 +2706,7 @@ impl Cagents {
             };
             let still_there = self
                 .pane_transfer_source(card)
-                .is_some_and(|(source, _)| source.scope == awaited.from);
+                .is_some_and(|source| *source.scope == awaited.from);
             if still_there {
                 moves.push(self.start_pane_transfer(card, channel, Some(home)));
             }
@@ -2732,7 +2807,10 @@ impl Cagents {
             ));
             return Task::none();
         }
-        let Some((scope, expected_revision)) = self.pane_channel_transfer(card, channel) else {
+        let Some((scope, revision)) = self
+            .pane_channel_transfer(card, channel)
+            .map(|source| (source.scope.into_owned(), source.revision))
+        else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 "That channel can't take this pane right now; choose another",
@@ -2751,10 +2829,25 @@ impl Cagents {
             return open;
         }
         let operation = uuid::Uuid::new_v4();
-        let change = Change::Transfer {
-            id: card,
-            destination: Scope::Channel(channel),
-            before: None,
+        let destination = Scope::Channel(channel);
+        let (scope, expected_revision, change) = if let Some(revision) = revision {
+            let change = Change::Transfer {
+                id: card,
+                destination,
+                before: None,
+            };
+            (scope, revision, change)
+        } else {
+            let Some(pane) = self.shared_terminal_pane(card) else {
+                return Task::none();
+            };
+            let revision = self
+                .workspace_model
+                .views
+                .iter()
+                .find(|view| view.scope == destination)
+                .map_or(0, |view| view.revision);
+            (destination, revision, Change::Insert { pane, before: None })
         };
         self.shared_views.requested_transfers.insert(
             operation,
@@ -2789,7 +2882,7 @@ impl Cagents {
     ) -> Task<Message> {
         if !self
             .pane_transfer_source(card)
-            .is_some_and(|(view, _)| &view.scope == source)
+            .is_some_and(|from| from.scope.as_ref() == source)
         {
             self.report_move_refusal("The pane's location changed. Try moving it again.".into());
             return Task::none();

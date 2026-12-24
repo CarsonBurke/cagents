@@ -1127,7 +1127,7 @@ mod tests {
         assert!(placement.predecessor);
         assert_eq!(placement.panes, [card].into());
         assert!(matches!(
-            Registry::guard_paneless_chat_insert(&registry.db, successor),
+            Registry::guard_paneless_insert(&registry.db, successor),
             Err(EditError::RevisionConflict)
         ));
     }

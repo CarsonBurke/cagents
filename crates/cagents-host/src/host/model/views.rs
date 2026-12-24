@@ -1333,7 +1333,7 @@ impl Registry {
         }
     }
 
-    pub(in crate::host) fn guard_paneless_chat_insert(
+    pub(in crate::host) fn guard_paneless_insert(
         db: &Connection,
         session: crate::model::TerminalId,
     ) -> Result<(), EditError> {
@@ -1347,7 +1347,7 @@ impl Registry {
     }
 
     pub(in crate::host) const CHAT_PANE_ALREADY_SAVED: &str =
-        "This conversation already has a saved pane. Move it from the window or name its pane ID.";
+        "This session already has a saved pane. Move it from the window or name its pane ID.";
 
     pub(crate) fn view_revision(&self, scope: &Scope) -> Result<u64, String> {
         store::revision(&self.db, scope)

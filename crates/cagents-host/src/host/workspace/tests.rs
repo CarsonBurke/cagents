@@ -693,6 +693,85 @@ fn watching_before_snapshot_cannot_lose_a_concurrent_execution_writer_edge() {
     assert_eq!(edges, vec![(applied.model.sequence, edit)]);
 }
 
+/// `cagents terminal spawn` starts a terminal no saved pane shows. Moving it
+/// into a channel gives it one, once, and it keeps running (#5705).
+#[test]
+fn moving_a_terminal_no_pane_shows_opens_its_pane_in_the_channel() {
+    use crate::workspace_model::PaneDestination;
+    let (directory, host, _) = fixture();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let project = root.join("project");
+    let elsewhere = root.join("elsewhere");
+    for path in [&project, &elsewhere] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let edit = |edit| {
+        process_request(&host, 1, ClientRequest::EditWorkspaceModel { edit }).unwrap();
+    };
+    edit(open_project(&project));
+    let channels = [ChannelId::new(), ChannelId::new()];
+    for id in channels {
+        edit(ModelEdit::CreateChannel {
+            id,
+            repository: project.clone(),
+            title: "Channel".into(),
+            title_source: Default::default(),
+            checkout: None,
+        });
+    }
+    let move_to = |session: TerminalId, channel| {
+        process_request(
+            &host,
+            1,
+            ClientRequest::MovePane {
+                pane: Some(CardId::from_uuid(session.as_uuid())),
+                destination: PaneDestination::Channel(channel),
+                operation: uuid::Uuid::new_v4(),
+            },
+        )
+        .map(|(response, _, _)| match response {
+            ServerResponse::PaneMoved(moved) => moved,
+            response => panic!("unexpected move reply {response:?}"),
+        })
+    };
+
+    let (session, running) = terminal(&host, &project, "cat");
+    let opened = move_to(session.id, channels[0]).unwrap();
+    assert!(opened.opened);
+    assert_eq!(opened.pane.title, "project");
+    assert_eq!(opened.pane.scope.as_deref(), Some(project.as_path()));
+    let CardKind::Terminal(shown) = &opened.pane.kind else {
+        panic!("not a terminal pane: {:?}", opened.pane)
+    };
+    assert_eq!(shown.id, session.id);
+    assert!(
+        shown.continuity.live_proof().is_some(),
+        "a window attaches it"
+    );
+    assert!(!running.0.is_completed());
+
+    // Named again, that pane moves on; there is never a second.
+    let moved = move_to(session.id, channels[1]).unwrap();
+    assert!(!moved.opened);
+    assert_eq!(moved.pane.id, opened.pane.id);
+    let model = snapshot(&host, None).unwrap();
+    let panes: Vec<_> = model
+        .views
+        .iter()
+        .flat_map(|view| view.panes.iter().map(move |pane| (&view.scope, pane.id)))
+        .collect();
+    assert_eq!(panes, [(&Scope::Channel(channels[1]), opened.pane.id)]);
+
+    // One in no open project has no channel to go to.
+    let (outside, _running) = terminal(&host, &elsewhere, "cat");
+    let refusal = move_to(outside.id, channels[0]).unwrap_err();
+    assert!(
+        refusal.message.contains("no open project contains"),
+        "{}",
+        refusal.message
+    );
+}
+
 #[test]
 fn shared_view_publication_preserves_the_exact_worker_retirement_fence() {
     let (directory, host, _) = fixture();

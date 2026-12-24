@@ -599,6 +599,16 @@ pub(super) struct AwaitedMove {
     published: Option<crate::workspace_model::ChannelIncarnation>,
 }
 
+/// Where a pane moves from.
+pub(super) struct PaneSource<'a> {
+    pub(super) scope: Cow<'a, Scope>,
+    /// The revision of the view that lists it. None lists a terminal only
+    /// this window shows, which moving shares.
+    pub(super) revision: Option<u64>,
+    /// The project it is shown in.
+    pub(super) shown_in: &'a Path,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) struct RequestedTransfer {
     pub(in crate::app) card: CardId,

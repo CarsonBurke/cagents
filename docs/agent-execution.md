@@ -465,7 +465,9 @@ open project, with `cagents channel move --to CHANNEL`, or another session's
 pane by naming it (`cagents channel move SESSION --to CHANNEL`) when it has
 Full permission; a browser pane moves only while its lineage controls it, as
 `cagents browser close` would close it. It can also create the channel
-with `--new TITLE`, adding `--project PATH` to make it in another project. The
+with `--new TITLE`, adding `--project PATH` to make it in another project. A
+terminal started with `cagents terminal spawn` has no saved pane until it is
+moved, by its ID, to the channel that is to show it. The
 move preserves its conversation, draft and tab and leaves the current channel
 focused. It changes only where the pane is shown: the session keeps working in
 its own checkout, with its own working directory, and keeps taking prompts,

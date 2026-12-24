@@ -11,7 +11,9 @@
 //! A live conversation can outlive every pane that showed it, as when its
 //! channel is deleted or a window's stop is refused. Naming its session
 //! gives it a new pane in the destination instead: the same conversation,
-//! with no provider started or replayed.
+//! with no provider started or replayed. So does naming a live terminal, such
+//! as one `cagents terminal spawn` started, which each window otherwise shows
+//! in a pane of its own.
 use super::{
     super::agent_execution::terminals, Registry, edit_then_guarded, snapshot, unavailable, writer,
 };
@@ -189,6 +191,7 @@ fn attempt(
         let opened = matches!(found, Found::Unshown { .. });
         let opening = match &found.pane().kind {
             CardKind::Chat(session) if opened => Some(session.id),
+            CardKind::Terminal(session) if opened => Some(session.id),
             _ => None,
         };
         // An agent moves a browser pane only while it still controls it: a
@@ -264,7 +267,7 @@ fn attempt(
                     return Ok(None);
                 }
                 if let Some(session) = opening {
-                    Registry::guard_paneless_chat_insert(db, session)?;
+                    Registry::guard_paneless_insert(db, session)?;
                 }
                 if let Some(browser) = agents_browser {
                     Registry::guard_browser_control(
@@ -414,8 +417,8 @@ fn make_channel(
 enum Found<'a> {
     /// A saved pane, in the view holding it.
     Saved(&'a View, &'a Pane, Option<Box<crate::chat::Session>>),
-    /// A live conversation no saved pane shows, with the pane it would get,
-    /// the checkout it works in and that checkout's open project.
+    /// A live conversation or terminal no saved pane shows, with the pane it
+    /// would get, the checkout it works in and that checkout's open project.
     Unshown {
         pane: Box<Pane>,
         home: Scope,
@@ -433,8 +436,8 @@ impl Found<'_> {
 }
 
 /// The pane to move: the named pane, the one pane showing the named
-/// session, a new pane for a live conversation no saved pane shows, or
-/// the pane showing the agent's own live session.
+/// session, a new pane for a live conversation or terminal no saved pane
+/// shows, or the pane showing the agent's own live session.
 fn locate<'a>(
     host: &SharedHost,
     model: &'a WorkspaceModel,
@@ -506,7 +509,11 @@ fn locate<'a>(
             "Your session has no saved pane in a channel yet, so it can't move. Ask the person to move it from the window",
         ));
     };
-    unshown(host, model, session)?.ok_or_else(|| {
+    let found = match unshown(host, model, session)? {
+        None => unshown_terminal(host, model, session)?,
+        found => found,
+    };
+    found.ok_or_else(|| {
         refused(format!(
             "No saved pane or live session {id}. A pane that only one window shows yet can be moved from that window"
         ))
@@ -625,7 +632,65 @@ fn unshown(
         }
         (record.current_session(), record.handle().title())
     };
-    let directory = &source.launch.recipe.working_directory;
+    // The conversation's own title where it has one, as its old tab had.
+    let title = title
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| source.launch.provider.chat_title().into());
+    let directory = source.launch.recipe.working_directory.clone();
+    new_pane(model, session, &directory, title, CardKind::Chat(source)).map(Some)
+}
+
+/// A new pane for `session`, a live terminal no saved pane shows, or `None`
+/// when the daemon hosts no such terminal. A window that shows it in a pane of
+/// its own takes this one in its place.
+fn unshown_terminal(
+    host: &SharedHost,
+    model: &WorkspaceModel,
+    session: TerminalId,
+) -> Result<Option<Found<'static>>, ProtocolError> {
+    let source = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = state.terminals.get(&session) else {
+            return Ok(None);
+        };
+        if record.handle.is_completed() {
+            return Err(refused(format!("Terminal {session} has ended")));
+        }
+        // Its conversation's pane is on its way to showing this terminal.
+        if record.chat_handoff.is_some()
+            || crate::agent_execution::console_agent(&record.session.launch).is_some()
+        {
+            return Err(refused(format!(
+                "Terminal {session} belongs to a conversation, whose pane shows it; move that pane"
+            )));
+        }
+        state.descriptor_as(false, session)?.session
+    };
+    let directory = source.launch.working_directory.clone();
+    // As a window names a terminal it finds running.
+    let title = directory
+        .file_name()
+        .map(|name| name.to_string_lossy().trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Terminal".into());
+    new_pane(
+        model,
+        session,
+        &directory,
+        title,
+        CardKind::Terminal(source),
+    )
+    .map(Some)
+}
+
+/// The pane `session`, which works in `directory`, would get.
+fn new_pane(
+    model: &WorkspaceModel,
+    session: TerminalId,
+    directory: &Path,
+    title: String,
+    kind: CardKind,
+) -> Result<Found<'static>, ProtocolError> {
     let placement = crate::project_location::place(directory, model);
     let Some(repository) = placement.project else {
         return Err(refused(format!(
@@ -636,27 +701,24 @@ fn unshown(
     let checkout = placement.worktree.unwrap_or_else(|| repository.clone());
     let pane = Box::new(Pane {
         id: CardId::new(),
-        // The conversation's own title where it has one, as its old tab had.
-        title: title
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| source.launch.provider.chat_title().into()),
+        title,
         user_title: None,
         agent_title: None,
         pending_terminal_start: false,
         width_fraction: default_pane_width(),
-        // The checkout the conversation works in, as an agent's pane names
-        // the directory it was started in.
+        // The checkout it works in, as an agent's pane names the directory it
+        // was started in.
         scope: Some(checkout.clone()),
-        kind: CardKind::Chat(source),
+        kind,
     });
-    Ok(Some(Found::Unshown {
+    Ok(Found::Unshown {
         pane,
         home: Scope::Worktree {
             repository: repository.clone(),
             path: checkout,
         },
         repository,
-    }))
+    })
 }
 
 pub(super) fn default_pane_width() -> f32 {

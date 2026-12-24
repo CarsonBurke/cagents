@@ -3143,7 +3143,7 @@ impl HostState {
     /// Attachment is the only per-client input, so a broadcast to observers
     /// that are all unattached by construction can build one descriptor
     /// instead of one per recipient.
-    fn descriptor_as(
+    pub(super) fn descriptor_as(
         &self,
         attached: bool,
         terminal_id: TerminalId,
