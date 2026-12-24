@@ -191,7 +191,11 @@ pub(super) fn project_menu_commands(
         ),
     ];
     if git {
-        commands.push(("New worktree".to_owned(), None, ProjectCommand::NewWorktree));
+        commands.push((
+            "New worktree…".to_owned(),
+            None,
+            ProjectCommand::NewWorktree,
+        ));
     }
     commands.push(("Copy path".into(), None, ProjectCommand::CopyPath));
     if worktree_id.is_some() {

@@ -19516,7 +19516,7 @@ fn too_many_untracked_files_are_said_and_never_called_clean() {
         );
         assert!(says("No tracked changes"), "{texts:?}");
         assert!(
-            !says("Working tree clean") && !says("No changes"),
+            !says("Nothing to commit") && !says("No changes"),
             "{texts:?}"
         );
     }
