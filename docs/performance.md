@@ -310,9 +310,10 @@ starts the time over. `palette shown MS` runs to the palette's first frame.
 `scripts/native-evidence start SIDE --ui-trace` sets the variable for a session;
 the lines go to its `logs/ui-SIDE.log`. With the variable set, one thread writes
 these and the ordinary debug lines, so no timed step includes waiting for a busy
-disk to take a line; a crash loses the last few. Without it a scope reads one
-flag, the UI thread writes its own debug lines, and other builds compile the
-trace out.
+disk to take a line. Lines still queued when the process ends are lost, and a
+panic's report, which doesn't wait for them, can come before lines logged
+earlier. Without it a scope reads one flag, the UI thread writes its own debug
+lines, and other builds compile the trace out.
 
 Use it to tell which work keeps the UI thread busy when the app stalls. Pair it
 with `/proc/PID/task/PID/syscall` sampling to see whether the thread is ever
