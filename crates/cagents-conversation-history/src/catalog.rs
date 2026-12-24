@@ -56,6 +56,11 @@ impl Candidate {
         self.modified_ms
     }
 
+    /// The file system it is on, and which file there it is.
+    pub(crate) fn file(&self) -> (u64, u64) {
+        (self.version.device, self.version.inode)
+    }
+
     /// The version of the file it was found as, to tell whether it changed.
     pub(crate) fn stamp(&self) -> Vec<u8> {
         postcard::to_stdvec(&self.version).unwrap_or_default()

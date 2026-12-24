@@ -11,15 +11,16 @@ use crate::agent::Provider;
 use crate::scan::{Scan, Stretch};
 use crate::search::Query;
 use crate::wire::{Heard, Passage};
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension as _, TransactionBehavior, params,
 };
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Raised when a row or what is read from the transcripts changes meaning; a
 /// file of any other version is made again.
@@ -37,69 +38,147 @@ const MAX_TOLD: usize = 1_000;
 const MAX_PASSAGES: usize = 4;
 /// Bytes of a message around a match that its passage is cut from.
 const AROUND: usize = 2_048;
+/// How long one use of the file waits for another.
+const BUSY: Duration = Duration::from_secs(5);
+/// Messages looked through between two looks at the clock.
+const TICK: usize = 64;
+
+/// Why the store can't be used.
+#[derive(Debug)]
+pub(super) enum Trouble {
+    /// The file is damaged, which only making it again mends.
+    Damaged(String),
+    Other(String),
+}
+
+impl std::fmt::Display for Trouble {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Damaged(why) | Self::Other(why)) = self;
+        formatter.write_str(why)
+    }
+}
+
+impl From<rusqlite::Error> for Trouble {
+    fn from(error: rusqlite::Error) -> Self {
+        match error.sqlite_error_code() {
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
+                Self::Damaged(error.to_string())
+            }
+            _ => Self::Other(error.to_string()),
+        }
+    }
+}
+
+impl From<std::io::Error> for Trouble {
+    fn from(error: std::io::Error) -> Self {
+        Self::Other(error.to_string())
+    }
+}
+
+impl From<postcard::Error> for Trouble {
+    fn from(error: postcard::Error) -> Self {
+        Self::Other(error.to_string())
+    }
+}
+
+impl From<regex::Error> for Trouble {
+    fn from(error: regex::Error) -> Self {
+        Self::Other(error.to_string())
+    }
+}
+
+/// A transcript as it was last read.
+pub(super) struct Known {
+    /// The version read to its end, or `None` for one that was not yet.
+    pub stamp: Option<Vec<u8>>,
+    /// The file system it was on, and which file there it was.
+    pub device: u64,
+    pub inode: u64,
+}
+
+impl Known {
+    /// Whether the transcript at `path` was deleted, rather than being out of
+    /// reach: where it was is then still on its own file system, by the number
+    /// that has now, which `devices` gives where it changed. The folder that
+    /// an unmounted disk leaves is on another.
+    pub(super) fn deleted(&self, path: &Path, devices: &HashMap<u64, u64>) -> bool {
+        let gone = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        };
+        let device = devices.get(&self.device).unwrap_or(&self.device);
+        gone(path)
+            && path
+                .ancestors()
+                .skip(1)
+                .find(|folder| !gone(folder))
+                .and_then(|folder| std::fs::symlink_metadata(folder).ok())
+                .is_some_and(|folder| folder.dev() == *device)
+    }
+}
 
 pub(super) struct Store(Connection);
 
 impl Store {
     /// Opens the file at `path`, creating it for this user alone. One of
     /// another version, or one that is damaged, is made again.
-    pub(super) fn open(path: &Path) -> Result<Self, String> {
-        match open(path)? {
-            Some(store) => Ok(store),
-            None => {
-                discard(path)?;
-                open(path)?.ok_or_else(|| failed("the file can't be made again"))
-            }
+    pub(super) fn open(path: &Path) -> Result<Self, Trouble> {
+        match open(path) {
+            Ok(Some(store)) => return Ok(store),
+            Ok(None) | Err(Trouble::Damaged(_)) => discard(path)?,
+            Err(error) => return Err(error),
         }
+        open(path)?.ok_or_else(|| Trouble::Other("the file can't be made again".into()))
     }
 
-    /// The version of every transcript when it was last read to its end, or
-    /// `None` for one that was not yet.
-    pub(super) fn stamps(&self) -> Result<HashMap<PathBuf, Option<Vec<u8>>>, String> {
+    /// Every transcript something was read of.
+    pub(super) fn known(&self) -> Result<HashMap<PathBuf, Known>, Trouble> {
         let mut statement = self
             .0
-            .prepare("SELECT path, stamp FROM transcripts")
-            .map_err(failed)?;
-        let rows = statement
-            .query_map([], |row| {
-                let path: Vec<u8> = row.get(0)?;
-                Ok((PathBuf::from(OsStr::from_bytes(&path)), row.get(1)?))
-            })
-            .map_err(failed)?;
-        rows.collect::<Result<_, _>>().map_err(failed)
+            .prepare("SELECT path, stamp, device, inode FROM transcripts")?;
+        let rows = statement.query_map([], |row| {
+            let path: Vec<u8> = row.get(0)?;
+            let known = Known {
+                stamp: row.get(1)?,
+                device: row.get::<_, i64>(2)?.cast_unsigned(),
+                inode: row.get::<_, i64>(3)?.cast_unsigned(),
+            };
+            Ok((PathBuf::from(OsStr::from_bytes(&path)), known))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Where reading the transcript at `path` stopped.
-    pub(super) fn place(&self, path: &Path) -> Result<Option<Scan>, String> {
+    /// Where reading a transcript stopped, if it is still the same file: one
+    /// put in its place can differ anywhere.
+    pub(super) fn place(&self, unread: &Unread) -> Result<Option<Scan>, Trouble> {
         let place: Option<Vec<u8>> = self
             .0
-            .prepare_cached("SELECT place FROM transcripts WHERE path = ?1")
-            .and_then(|mut statement| {
-                statement
-                    .query_row([bytes(path)], |row| row.get(0))
-                    .optional()
-            })
-            .map_err(failed)?;
+            .prepare_cached("SELECT place FROM transcripts WHERE path = ?1 AND inode = ?2")?
+            .query_row(
+                params![bytes(&unread.path), unread.inode.cast_signed()],
+                |row| row.get(0),
+            )
+            .optional()?;
         // One that can't be read starts over, in place of what is kept.
         Ok(place.and_then(|place| postcard::from_bytes(&place).ok()))
     }
 
     /// Keeps what the next stretch of a transcript says, and where it ends.
-    pub(super) fn keep(&mut self, unread: &Unread, stretch: &Stretch) -> Result<(), String> {
-        let place = postcard::to_stdvec(&stretch.place).map_err(failed)?;
+    pub(super) fn keep(&mut self, unread: &Unread, stretch: &Stretch) -> Result<(), Trouble> {
+        let place = postcard::to_stdvec(&stretch.place)?;
         let tx = self
             .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(failed)?;
-        let write = || -> rusqlite::Result<()> {
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let write = || -> rusqlite::Result<bool> {
             let transcript: i64 = tx
                 .prepare_cached(
-                    "INSERT INTO transcripts(path, provider, conversation, modified, stamp, place)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                    "INSERT INTO transcripts(
+                         path, provider, conversation, modified, stamp, device, inode, place)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT(path) DO UPDATE SET
                          provider = excluded.provider, conversation = excluded.conversation,
                          modified = excluded.modified, stamp = excluded.stamp,
-                         place = excluded.place
+                         device = excluded.device, inode = excluded.inode, place = excluded.place
                      RETURNING id",
                 )?
                 .query_row(
@@ -109,102 +188,103 @@ impl Store {
                         stretch.place.conversation(),
                         unread.modified_ms,
                         stretch.ended.then_some(&unread.stamp),
+                        unread.device.cast_signed(),
+                        unread.inode.cast_signed(),
                         place,
                     ],
                     |row| row.get(0),
                 )?;
-            if stretch.anew {
-                tx.prepare_cached("DELETE FROM messages WHERE transcript = ?1")?
-                    .execute([transcript])?;
-            }
+            let replaced = stretch.anew
+                && tx
+                    .prepare_cached("DELETE FROM messages WHERE transcript = ?1")?
+                    .execute([transcript])?
+                    > 0;
             let mut add = tx.prepare_cached(
                 "INSERT INTO messages(transcript, by_reader, text) VALUES(?1, ?2, ?3)",
             )?;
             for said in &stretch.said {
                 add.execute(params![transcript, said.by_reader, said.text])?;
             }
-            Ok(())
+            Ok(replaced)
         };
-        write().map_err(failed)?;
-        tx.commit().map_err(failed)
+        let replaced = write()?;
+        tx.commit()?;
+        if replaced {
+            self.wipe()?;
+        }
+        Ok(())
     }
 
     /// Forgets what was said in the transcripts at `paths`.
-    pub(super) fn forget(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+    pub(super) fn forget(&mut self, paths: &[PathBuf]) -> Result<(), Trouble> {
         if paths.is_empty() {
             return Ok(());
         }
         let tx = self
             .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(failed)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for path in paths {
             tx.prepare_cached(
                 "DELETE FROM messages
                  WHERE transcript = (SELECT id FROM transcripts WHERE path = ?1)",
-            )
-            .and_then(|mut statement| statement.execute([bytes(path)]))
-            .map_err(failed)?;
-            tx.prepare_cached("DELETE FROM transcripts WHERE path = ?1")
-                .and_then(|mut statement| statement.execute([bytes(path)]))
-                .map_err(failed)?;
+            )?
+            .execute([bytes(path)])?;
+            tx.prepare_cached("DELETE FROM transcripts WHERE path = ?1")?
+                .execute([bytes(path)])?;
         }
-        tx.commit().map_err(failed)
+        tx.commit()?;
+        self.wipe()
+    }
+
+    /// Has what was deleted overwritten in the file now, rather than when it
+    /// is next tidied. While a search reads the file, that is left for later.
+    fn wipe(&self) -> Result<(), Trouble> {
+        Ok(self.0.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?)
     }
 }
 
 /// Opens the file at `path` to write, or answers `None` when it has to be
 /// made again.
-fn open(path: &Path) -> Result<Option<Store>, String> {
-    drop(crate::secure_file::open_private_append_file(path).map_err(failed)?);
-    let ready = || -> rusqlite::Result<Option<Store>> {
-        let mut db = Connection::open(path)?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
-        // A power cut can only lose the last steps together with the places
-        // they reached. What is deleted is wiped, since people delete
-        // conversations to be rid of them.
-        db.execute_batch(
-            "PRAGMA page_size=16384; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-             PRAGMA secure_delete=ON;",
-        )?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match version(&tx)? {
-            0 => tx.execute_batch(&format!(
-                "CREATE TABLE transcripts(
-                     id INTEGER PRIMARY KEY, path BLOB NOT NULL UNIQUE, provider TEXT NOT NULL,
-                     conversation TEXT, modified INTEGER NOT NULL, stamp BLOB, place BLOB NOT NULL
-                 );
-                 CREATE TABLE messages(
-                     id INTEGER PRIMARY KEY, transcript INTEGER NOT NULL,
-                     by_reader INTEGER NOT NULL, text TEXT NOT NULL
-                 );
-                 CREATE INDEX messages_transcript ON messages(transcript);
-                 PRAGMA user_version={SCHEMA};"
-            ))?,
-            SCHEMA => {}
-            _ => return Ok(None),
-        }
-        tx.commit()?;
-        Ok(Some(Store(db)))
-    };
-    ready().or_else(|error| {
-        let damaged = matches!(
-            error.sqlite_error_code(),
-            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-        );
-        damaged.then_some(None).ok_or_else(|| failed(error))
-    })
+fn open(path: &Path) -> Result<Option<Store>, Trouble> {
+    crate::secure_file::prepare_private_sqlite_file(path)?;
+    let mut db = Connection::open(path)?;
+    db.busy_timeout(BUSY)?;
+    // A power cut can only lose the last steps together with the places
+    // they reached. What is deleted is wiped, since people delete
+    // conversations to be rid of them.
+    db.execute_batch(
+        "PRAGMA page_size=16384; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+         PRAGMA secure_delete=ON;",
+    )?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match version(&tx)? {
+        0 => tx.execute_batch(&format!(
+            "CREATE TABLE transcripts(
+                 id INTEGER PRIMARY KEY, path BLOB NOT NULL UNIQUE, provider TEXT NOT NULL,
+                 conversation TEXT, modified INTEGER NOT NULL, stamp BLOB,
+                 device INTEGER NOT NULL, inode INTEGER NOT NULL, place BLOB NOT NULL
+             );
+             CREATE TABLE messages(
+                 id INTEGER PRIMARY KEY, transcript INTEGER NOT NULL,
+                 by_reader INTEGER NOT NULL, text TEXT NOT NULL
+             );
+             CREATE INDEX messages_transcript ON messages(transcript);
+             PRAGMA user_version={SCHEMA};"
+        ))?,
+        SCHEMA => {}
+        _ => return Ok(None),
+    }
+    tx.commit()?;
+    Ok(Some(Store(db)))
 }
 
 /// Removes the file at `path`, and what SQLite keeps beside it.
-fn discard(path: &Path) -> Result<(), String> {
+pub(super) fn discard(path: &Path) -> Result<(), Trouble> {
     for suffix in ["", "-wal", "-shm"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         match std::fs::remove_file(name) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(failed(error));
-            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
         }
     }
@@ -216,19 +296,16 @@ fn version(db: &Connection) -> rusqlite::Result<i32> {
 }
 
 /// Opens the file for reading only, or `None` before anything was kept.
-fn open_to_read(path: &Path) -> Result<Option<Connection>, String> {
-    if !path.try_exists().map_err(failed)? {
+fn open_to_read(path: &Path) -> Result<Option<Connection>, Trouble> {
+    if !path.try_exists()? {
         return Ok(None);
     }
-    let ready = || -> rusqlite::Result<Option<Connection>> {
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        db.busy_timeout(std::time::Duration::from_secs(1))?;
-        Ok((version(&db)? == SCHEMA).then_some(db))
-    };
-    ready().map_err(failed)
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(BUSY)?;
+    Ok((version(&db)? == SCHEMA).then_some(db))
 }
 
 /// A query as it is looked for in messages, whatever their case.
@@ -236,27 +313,35 @@ struct Terms<'a> {
     text: &'a [String],
     /// Any of the words, which most messages have none of.
     any: Regex,
+    /// Which of them, in one pass.
+    which: RegexSet,
     words: Vec<Regex>,
     whole: Regex,
 }
 
 impl<'a> Terms<'a> {
     /// `None` for a query of no words.
-    fn new(query: &'a Query) -> Result<Option<Self>, String> {
-        let text = &query.words()[..query.words().len().min(MAX_WORDS)];
+    fn new(query: &'a Query) -> Result<Option<Self>, Trouble> {
+        let text = query.words();
         if text.is_empty() {
             return Ok(None);
         }
         let escaped: Vec<_> = text.iter().map(|word| regex::escape(word)).collect();
-        let regex = |pattern: &str| Regex::new(&format!("(?i:{pattern})")).map_err(failed);
+        let pattern = |pattern: &str| format!("(?i:{pattern})");
+        let words: Vec<_> = escaped
+            .iter()
+            .take(MAX_WORDS)
+            .map(|word| pattern(word))
+            .collect();
         Ok(Some(Self {
             text,
-            any: regex(&escaped.join("|"))?,
-            words: escaped
+            any: Regex::new(&words.join("|"))?,
+            which: RegexSet::new(&words)?,
+            words: words
                 .iter()
-                .map(|word| regex(word))
+                .map(|word| Regex::new(word))
                 .collect::<Result<_, _>>()?,
-            whole: regex(&escaped.join(r"\s+"))?,
+            whole: Regex::new(&pattern(&escaped.join(r"\s+")))?,
         }))
     }
 
@@ -265,16 +350,12 @@ impl<'a> Terms<'a> {
         if !self.any.is_match(text) {
             return None;
         }
-        if self.words.len() == 1 {
+        if self.text.len() == 1 {
             return Some((1, true));
         }
-        let words = self
-            .words
-            .iter()
-            .enumerate()
-            .filter(|(_, word)| word.is_match(text))
-            .fold(0, |words, (index, _)| words | (1 << index));
-        Some((words, self.whole.is_match(text)))
+        let which = self.which.matches(text);
+        let words = which.iter().fold(0, |words, index| words | (1 << index));
+        Some((words, which.matched_all() && self.whole.is_match(text)))
     }
 
     /// What `text` says around the word at `index`, or around the query as
@@ -284,20 +365,19 @@ impl<'a> Terms<'a> {
             Some(index) => (&self.words[index], self.text[index].clone()),
             None => (&self.whole, self.text.join(" ")),
         };
-        let starts_word = |at: &usize| {
-            text[..*at]
+        let starts_word = |at: usize| {
+            text[..at]
                 .chars()
                 .next_back()
                 .is_none_or(|before| !before.is_alphanumeric())
         };
         let at = found
             .find_iter(text)
-            .map(|found| found.start())
-            .find(starts_word)
-            .or_else(|| Some(found.find(text)?.start()))?;
+            .find(|found| starts_word(found.start()))
+            .or_else(|| found.find(text))?;
         // A message can be as long as a book.
-        let start = text.floor_char_boundary(at.saturating_sub(AROUND));
-        let end = text.floor_char_boundary(at.saturating_add(AROUND).min(text.len()));
+        let start = text.floor_char_boundary(at.start().saturating_sub(AROUND));
+        let end = text.floor_char_boundary((at.end() + AROUND).min(text.len()));
         crate::search::around(&text[start..end], &words, crate::search::LEAD)
     }
 }
@@ -349,43 +429,44 @@ impl Match {
 }
 
 /// The conversations with a message that has any word of `query`, the closest
-/// first and the latest first among those alike.
-pub(super) fn search(path: &Path, query: &Query) -> Result<Vec<Heard>, String> {
+/// first and the latest first among those alike, and whether every message was
+/// looked through before `deadline`.
+pub(super) fn search(
+    path: &Path,
+    query: &Query,
+    deadline: Instant,
+) -> Result<(Vec<Heard>, bool), Trouble> {
     let Some(terms) = Terms::new(query)? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), true));
     };
     let Some(db) = open_to_read(path)? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), true));
     };
-    let span = db
-        .query_row(
-            "SELECT (SELECT min(id) FROM messages), (SELECT max(id) FROM messages)",
-            [],
-            |row| Ok(row.get::<_, Option<i64>>(0)?.zip(row.get(1)?)),
-        )
-        .map_err(failed)?;
+    let span = db.query_row(
+        "SELECT (SELECT min(id) FROM messages), (SELECT max(id) FROM messages)",
+        [],
+        |row| Ok(row.get::<_, Option<i64>>(0)?.zip(row.get(1)?)),
+    )?;
     let Some((first, last)) = span else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), true));
     };
-    let found = look_through(path, &terms, first, last)?;
+    let (found, whole) = look_through(path, &terms, (first, last), deadline)?;
 
     let mut conversations: HashMap<(String, String), (Match, i64)> = HashMap::new();
-    let mut statement = db
-        .prepare(
-            "SELECT id, provider, conversation, modified FROM transcripts
+    let mut statement = db.prepare(
+        "SELECT id, provider, conversation, modified FROM transcripts
              WHERE conversation IS NOT NULL",
-        )
-        .map_err(failed)?;
-    let mut rows = statement.query([]).map_err(failed)?;
-    while let Some(row) = rows.next().map_err(failed)? {
-        let Some(found) = found.get(&row.get::<_, i64>(0).map_err(failed)?) else {
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some(found) = found.get(&row.get::<_, i64>(0)?) else {
             continue;
         };
-        let conversation = (row.get(1).map_err(failed)?, row.get(2).map_err(failed)?);
+        let conversation = (row.get(1)?, row.get(2)?);
         // An account's copy of a conversation is the same one.
         let (merged, modified) = conversations.entry(conversation).or_default();
         merged.merge(found);
-        *modified = (*modified).max(row.get(3).map_err(failed)?);
+        *modified = (*modified).max(row.get(3)?);
     }
     let mut ranked: Vec<_> = conversations.into_iter().collect();
     ranked.sort_by_cached_key(|((_, conversation), (found, modified))| {
@@ -404,8 +485,8 @@ pub(super) fn search(path: &Path, query: &Query) -> Result<Vec<Heard>, String> {
         else {
             continue;
         };
-        let passages = if heard.len() < MAX_TOLD {
-            passages(&db, &terms, &found).map_err(failed)?
+        let passages = if heard.len() < MAX_TOLD && Instant::now() < deadline {
+            passages(&db, &terms, &found)?
         } else {
             Vec::new()
         };
@@ -417,7 +498,7 @@ pub(super) fn search(path: &Path, query: &Query) -> Result<Vec<Heard>, String> {
             passages,
         });
     }
-    Ok(heard)
+    Ok((heard, whole))
 }
 
 /// What the best messages of a conversation say of the query as typed, or
@@ -450,14 +531,19 @@ fn passages(db: &Connection, terms: &Terms<'_>, found: &Match) -> rusqlite::Resu
     Ok(passages)
 }
 
+/// What each transcript has of a query, and whether all there is to look
+/// through was.
+type Looked = Result<(HashMap<i64, Match>, bool), Trouble>;
+
 /// What each transcript's messages from `first` to `last` have of `terms`,
-/// looked through side by side when there are many.
+/// looked through side by side when there are many, and whether that was all
+/// of them.
 fn look_through(
     path: &Path,
     terms: &Terms<'_>,
-    first: i64,
-    last: i64,
-) -> Result<HashMap<i64, Match>, String> {
+    (first, last): (i64, i64),
+    deadline: Instant,
+) -> Looked {
     let messages = last - first + 1;
     // Half the processors at most: agents are at work on the others.
     let threads = std::thread::available_parallelism()
@@ -469,39 +555,47 @@ fn look_through(
         let looking: Vec<_> = (0..threads)
             .map(|thread| {
                 let from = first + thread * share;
-                scope.spawn(move || -> Result<HashMap<i64, Match>, String> {
+                scope.spawn(move || -> Looked {
                     match open_to_read(path)? {
-                        Some(db) => look(&db, terms, from, from + share).map_err(failed),
-                        None => Ok(HashMap::new()),
+                        Some(db) => look(&db, terms, (from, from + share), deadline),
+                        None => Ok((HashMap::new(), true)),
                     }
                 })
             })
             .collect();
         let mut found: HashMap<i64, Match> = HashMap::new();
+        let mut whole = true;
         for looked in looking {
-            let looked = looked
+            let (looked, all) = looked
                 .join()
-                .map_err(|_| failed("a search of them stopped"))??;
+                .map_err(|_| Trouble::Other("a search of them stopped".into()))??;
+            whole &= all;
             for (transcript, new) in looked {
                 found.entry(transcript).or_default().merge(&new);
             }
         }
-        Ok(found)
+        Ok((found, whole))
     })
 }
 
 fn look(
     db: &Connection,
     terms: &Terms<'_>,
-    from: i64,
-    until: i64,
-) -> rusqlite::Result<HashMap<i64, Match>> {
+    (from, until): (i64, i64),
+    deadline: Instant,
+) -> Looked {
     let mut found: HashMap<i64, Match> = HashMap::new();
     let mut statement =
         db.prepare("SELECT id, transcript, text FROM messages WHERE id >= ?1 AND id < ?2")?;
     let mut rows = statement.query([from, until])?;
+    let mut looked = 0_usize;
     while let Some(row) = rows.next()? {
-        if let Some((words, whole)) = terms.within(row.get_ref(2)?.as_str()?) {
+        if looked.is_multiple_of(TICK) && Instant::now() >= deadline {
+            return Ok((found, false));
+        }
+        looked += 1;
+        let text = row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?;
+        if let Some((words, whole)) = terms.within(text) {
             let message = row.get(0)?;
             found
                 .entry(row.get(1)?)
@@ -509,13 +603,9 @@ fn look(
                 .add(words, whole, message);
         }
     }
-    Ok(found)
+    Ok((found, true))
 }
 
 fn bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
-}
-
-fn failed(error: impl std::fmt::Display) -> String {
-    format!("What was said in chats: {error}")
 }

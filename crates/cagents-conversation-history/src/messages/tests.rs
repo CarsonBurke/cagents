@@ -63,13 +63,16 @@ fn read(store: &Path, accounts: &[chat::Launch], length: u64) -> usize {
     let mut store = Store::open(store).unwrap();
     let (left, _) = look_over(&mut store, accounts, &cancel).unwrap();
     for unread in &left {
-        while !read_on(&mut store, unread, length, &cancel).unwrap() {}
+        while read_on(&mut store, unread, length, &cancel).unwrap() == Reached::More {}
     }
     left.len()
 }
 
 fn heard(store: &Path, query: &str) -> Vec<Heard> {
-    store::search(store, &Query::new(query)).unwrap()
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let (heard, whole) = store::search(store, &Query::new(query), deadline).unwrap();
+    assert!(whole);
+    heard
 }
 
 /// What `heard` tells was said, and whether the person said it.
@@ -303,38 +306,91 @@ fn a_transcript_is_read_in_stretches_then_only_as_it_grows() {
     assert!(found(&store, "message").is_empty());
 }
 
+/// An editor puts another file in its place, which can be as long and end
+/// alike.
+#[test]
+fn a_transcript_edited_near_its_start_says_only_what_it_says_now() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let path = folder.join(format!("{}.jsonl", id(0)));
+    let text = |first: &str| lines(&[asks(first), asks(&"the same ending ".repeat(50))]);
+    std::fs::write(&path, text("secret-plan")).unwrap();
+    let accounts = [claude];
+    read(&store, &accounts, STRETCH);
+    assert_eq!(found(&store, "secret-plan"), [id(0)]);
+
+    let edited = folder.join("edited");
+    std::fs::write(&edited, text("public-plan")).unwrap();
+    std::fs::rename(&edited, &path).unwrap();
+    assert_eq!(read(&store, &accounts, STRETCH), 1);
+    assert!(found(&store, "secret-plan").is_empty());
+    assert_eq!(found(&store, "public-plan"), [id(0)]);
+    assert!(!holds(&store, "secret-plan"));
+}
+
+/// Whether `text` is anywhere in the file at `store`, or beside it.
+fn holds(store: &Path, text: &str) -> bool {
+    ["", "-wal"].into_iter().any(|suffix| {
+        let mut name = store.as_os_str().to_owned();
+        name.push(suffix);
+        std::fs::read(name).is_ok_and(|kept| memchr::memmem::find(&kept, text.as_bytes()).is_some())
+    })
+}
+
 #[test]
 fn a_deleted_conversation_is_forgotten_but_not_one_out_of_reach() {
     let root = tempfile::tempdir().unwrap();
     let store = root.path().join("messages.sqlite3");
     let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
-    for number in 0..2 {
+    let write = |number: usize| {
         let path = folder.join(format!("{}.jsonl", id(number)));
-        std::fs::write(path, lines(&[asks("secret-plan")])).unwrap();
-    }
+        std::fs::write(&path, lines(&[asks("secret-plan")])).unwrap();
+        path
+    };
+    let paths = [write(0), write(1), write(2)];
     let accounts = [claude];
+    read(&store, &accounts, STRETCH);
+    assert_eq!(found(&store, "secret-plan").len(), 3);
+
+    std::fs::remove_file(&paths[0]).unwrap();
     read(&store, &accounts, STRETCH);
     assert_eq!(found(&store, "secret-plan").len(), 2);
 
-    std::fs::remove_file(folder.join(format!("{}.jsonl", id(0)))).unwrap();
-    read(&store, &accounts, STRETCH);
-    assert_eq!(found(&store, "secret-plan"), [id(1)]);
+    // Its account was set aside, but it is there.
+    read(&store, &[], STRETCH);
+    assert_eq!(found(&store, "secret-plan").len(), 2);
 
-    // A disk that isn't mounted takes the whole history away.
-    let projects = folder.parent().unwrap();
-    let away = projects.with_file_name("away");
-    std::fs::rename(projects, &away).unwrap();
+    // What is left of the way to one on a disk that isn't mounted is on
+    // another file system than it was.
+    let on = |change: &str| {
+        rusqlite::Connection::open(&store)
+            .unwrap()
+            .execute(
+                &format!("UPDATE transcripts SET device = device {change}"),
+                [],
+            )
+            .unwrap();
+    };
+    on("+ 1");
+    let away = root.path().join("away");
+    std::fs::rename(root.path().join("claude"), &away).unwrap();
     read(&store, &accounts, STRETCH);
-    assert_eq!(found(&store, "secret-plan"), [id(1)]);
-    std::fs::rename(&away, projects).unwrap();
-    assert_eq!(read(&store, &accounts, STRETCH), 0);
+    assert_eq!(found(&store, "secret-plan").len(), 2);
+    std::fs::rename(&away, root.path().join("claude")).unwrap();
 
-    std::fs::remove_dir_all(&folder).unwrap();
+    // One still there tells the number its file system has now.
+    std::fs::remove_file(&paths[1]).unwrap();
+    read(&store, &accounts, STRETCH);
+    assert_eq!(found(&store, "secret-plan"), [id(2)]);
+
+    on("- 1");
+
+    // All of the history can go at once.
+    std::fs::remove_dir_all(root.path().join("claude")).unwrap();
     read(&store, &accounts, STRETCH);
     assert!(found(&store, "secret-plan").is_empty());
-    drop(Store::open(&store).unwrap());
-    let kept = std::fs::read(&store).unwrap();
-    assert!(memchr::memmem::find(&kept, b"secret-plan").is_none());
+    assert!(!holds(&store, "secret-plan"));
 }
 
 #[test]
@@ -376,25 +432,62 @@ fn a_search_says_whether_everything_was_looked_through() {
         let path = folder.join(format!("{}.jsonl", id(number)));
         std::fs::write(path, lines(&[asks("marmalade")])).unwrap();
     }
-    let keeper = Keeper(Mutex::new(Status {
-        due: true,
+    let keeper = Keeper::new(Status {
+        due: Some(vec![claude]),
         running: true,
         ..Status::new()
-    }));
-    let query = Query::new("marmalade");
-    let before = keeper.search(&store, &query).unwrap();
+    });
+    let search = |time| keeper.search(&store, &Query::new("marmalade"), time);
+    let long = Duration::from_secs(600);
+    let before = search(long).unwrap();
     assert!(before.reading && before.heard.is_empty());
-    keeper.run(&store, || Ok(vec![claude.clone()]));
-    let after = keeper.search(&store, &query).unwrap();
+    keeper.run(&store);
+    let after = search(long).unwrap();
     assert_eq!((after.read, after.total, after.heard.len()), (3, 3, 3));
     assert!(!after.reading && !after.failed);
 
+    // Out of time, it says that it didn't look through everything.
+    assert!(search(Duration::ZERO).unwrap().failed);
+    assert!(!search(long).unwrap().failed);
+
     // What was kept is still searched when reading on fails.
-    keeper.status().due = true;
-    keeper.run(&store, || Err("no accounts".into()));
-    let failed = keeper.search(&store, &query).unwrap();
+    keeper.failed(&Trouble::Other("no accounts".into()));
+    let failed = search(long).unwrap();
     assert_eq!(failed.heard.len(), 3);
-    assert!(failed.failed);
+    assert!(failed.failed && !failed.reading);
+}
+
+/// Damage can lie past what opening the file reads.
+#[test]
+fn a_store_found_damaged_while_searching_is_made_again() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let records: Vec<_> = (0..40).map(|_| asks(&"marmalade ".repeat(500))).collect();
+    let path = folder.join(format!("{}.jsonl", id(0)));
+    std::fs::write(path, lines(&records)).unwrap();
+    let accounts = [claude];
+    read(&store, &accounts, STRETCH);
+    let mut bytes = std::fs::read(&store).unwrap();
+    bytes[16_384..].fill(0xff);
+    std::fs::write(&store, bytes).unwrap();
+
+    let keeper = Keeper::new(Status::new());
+    let search = || {
+        let time = Duration::from_secs(600);
+        keeper.search(&store, &Query::new("marmalade"), time)
+    };
+    assert!(matches!(search(), Err(Trouble::Damaged(_))));
+    {
+        let mut status = keeper.status();
+        assert!(status.damaged && status.failed.is_some());
+        status.due = Some(accounts.to_vec());
+        status.running = true;
+    }
+    keeper.run(&store);
+    let mended = search().unwrap();
+    assert_eq!(mended.heard.len(), 1);
+    assert!(!mended.failed && !keeper.status().damaged);
 }
 
 /// What a long history costs to read and to search. Run it alone, optimized:

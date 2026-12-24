@@ -144,8 +144,10 @@ tool output, thinking and subagents' messages are left out, which leaves about
 a hundredth of the transcripts.
 
 - It is a cache. A file of another version, or a damaged one, is made again
-  from the transcripts. What was said in a transcript goes with it at the next
-  look, and is wiped from the file.
+  from the transcripts.
+- What was said in a deleted transcript is wiped from the file at the next look.
+  One only counts as deleted while the nearest folder left of its path is on the
+  file system it was on, so a disk that isn't mounted loses nothing.
 - The daemon's `cagents-messages` thread is its only writer. It runs only once
   a window asks (`Request::Messages`), at idle priority, the latest
   conversations first, in steps of about 16 MiB, and ends when nothing is left
@@ -153,7 +155,8 @@ a hundredth of the transcripts.
   reads take only what was added.
 - A search looks through every message rather than keeping an index of words,
   so any part of a word is found, as in the rest of the picker. It answers
-  with what has been read so far, and says how far that is.
+  with what has been read so far, and says how far that is. One search runs at a
+  time, for at most five seconds, and says when that wasn't enough.
 
 ## What conversations used
 

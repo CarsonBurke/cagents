@@ -20,7 +20,7 @@ const MAX_LINE_BYTES: usize = 256 * 1024;
 /// As [`MAX_LINE_BYTES`], for reading everything that was said: a prompt may
 /// hold a long paste, or carry pictures.
 #[cfg(feature = "host")]
-const MAX_SAID_BYTES: usize = 8 << 20;
+const MAX_SAID_BYTES: usize = 32 << 20;
 /// How much of one part of a message is read.
 const PART_BYTES: usize = 256 * 1024;
 /// Bytes compared before a scan's offset to confirm the file only grew.
@@ -33,6 +33,10 @@ const READ_CHUNK: usize = 1 << 20;
 /// Transcripts larger than this are dropped from the page cache once read,
 /// so indexing a large history does not push out what the desktop is using.
 const UNCACHE_BYTES: u64 = 16 << 20;
+/// As [`UNCACHE_BYTES`], for reading everything that was said: that goes
+/// through every transcript there is, most of them never read again.
+#[cfg(feature = "host")]
+const UNCACHE_SAID_BYTES: u64 = 1 << 20;
 
 /// What the picker shows of a conversation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,7 +216,7 @@ pub(crate) fn listen(
             ended: true,
         });
     }
-    if len >= UNCACHE_BYTES {
+    if len >= UNCACHE_SAID_BYTES {
         read_uncached(&file);
     }
     let from = scan.offset;
@@ -235,7 +239,7 @@ pub(crate) fn listen(
         ..Scan::default()
     };
     place.boundary = boundary(&mut file, &place)?;
-    if len >= UNCACHE_BYTES {
+    if len >= UNCACHE_SAID_BYTES {
         uncache(&file);
     }
     Some(Stretch {
