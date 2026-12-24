@@ -468,7 +468,7 @@ fn delivery(accepted: Accepted) -> FeedbackDelivery {
     }
 }
 
-fn choose_provider(
+pub(super) fn choose_provider(
     host: &SharedHost,
     candidate: &Candidate,
     provider: Option<Provider>,
