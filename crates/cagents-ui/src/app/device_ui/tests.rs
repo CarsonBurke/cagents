@@ -734,6 +734,13 @@ fn saved_device_reload_failure_keeps_selection_and_allows_retry() {
     );
 }
 
+/// What the window last reported. An update files its report among the
+/// notices as it ends.
+fn last_notice(app: &Cagents) -> Option<&str> {
+    let entry = app.notices.recent().next()?;
+    Some(entry.notice.message.as_str())
+}
+
 /// A device window's Files lists the device's checkout with its Git
 /// status, keeps it current on the device timer, and opens its rows on
 /// the device rather than on this computer.
@@ -843,7 +850,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
     );
     assert!(
         app.refresh_ui.source_reload.due().is_some(),
-        "with no watcher on the device, shown Files are read again on a timer"
+        "until the device reports changes, shown Files are read again on a timer"
     );
 
     // A file opens in a pane that reads it on the device, at the
@@ -919,7 +926,6 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
     settle(&mut app);
 
     // No editor here reaches the device.
-    app.status = None;
     drop(
         app.update(Message::Sidebar(SidebarAction::OpenFileInEditor {
             key: key.clone(),
@@ -928,7 +934,10 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         })),
     );
     assert!(!app.device_ui.open);
-    assert!(app.status.is_some());
+    assert_eq!(
+        last_notice(&app),
+        Some("The selected editor is no longer available.")
+    );
 
     // A folder project on the device is listed through the device too,
     // and a poll that finds it as it was leaves the rows alone.
@@ -1161,8 +1170,9 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     );
     assert_eq!(*app.sidebar_model.external_editors, [editor]);
     drop(app.update(Message::ProjectUi(project_ui::Action::Finished(Ok(())))));
-    assert!(
-        app.status.is_none(),
+    assert_eq!(
+        last_notice(&app),
+        None,
         "Background local completions must not warn in a device window"
     );
     drop(
@@ -1170,10 +1180,7 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
             "code exited".into(),
         )))),
     );
-    assert_eq!(
-        app.status.take().unwrap().message,
-        "Couldn't open that app."
-    );
+    assert_eq!(last_notice(&app), Some("Couldn't open that app."));
     let root = tempfile::tempdir().unwrap();
     let local_target = root.path().join("unrelated-local");
     std::fs::create_dir(&local_target).unwrap();

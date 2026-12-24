@@ -27,7 +27,7 @@ use url::Url;
 
 use crate::{
     design::{self, NavigationLayout, STATUS_ICON_SIZE, space},
-    github::{PullRequest, PullRequestCheck},
+    github::PullRequest,
     model::{CardId, ChannelId, ProjectId, ProjectKind, ProjectState, UnsentCommit, WorktreeId},
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
@@ -39,8 +39,9 @@ use crate::{
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
+    work::CheckOutcome,
 };
-use row_interaction::{RowInteraction, RowKeys};
+use row_interaction::{RowInteraction, RowKeys, RowSelect};
 
 mod attention;
 mod digest;
@@ -131,6 +132,10 @@ use worktree_panel::{
 pub(crate) use worktree_panel::{is_folded, toggle_folded};
 
 pub use crate::revision::{Revisioned, SharedRevisioned};
+
+mod change_selection;
+use change_selection::PickedChanges;
+pub use change_selection::{ChangeGesture, ChangeSelection, focus_picked_row};
 
 mod selection;
 pub use selection::{Intent as SelectionIntent, Row as SelectionRow};
@@ -1453,13 +1458,29 @@ impl SidebarProject {
     /// shows that, as any other project does: the window's banner names the
     /// outage once, and the listing comes up to date by itself once the
     /// device answers. Only one with nothing to show says it waits.
+    ///
+    /// Likewise a project that could not be read but still holds channels or
+    /// open panes lists them, under its [`Self::read_failure`]: they are the
+    /// person's work, whatever became of the folder. Its checkouts alone keep
+    /// nothing worth listing, since they are what could not be read.
     pub fn stand_in(&self) -> Option<StandIn<'_>> {
         if let Some(device) = self.awaiting.as_deref() {
             let listed =
                 !self.worktrees.is_empty() || !self.channels.is_empty() || !self.panes.is_empty();
             return (!listed).then_some(StandIn::Waiting(device));
         }
-        self.unreachable.as_deref().map(StandIn::Unreadable)
+        if !self.channels.is_empty() || !self.panes.is_empty() {
+            return None;
+        }
+        self.read_failure().map(StandIn::Unreadable)
+    }
+
+    /// Why the project's own read failed, which its row says with the way to
+    /// read it again. `None` during an outage the window's banner names.
+    pub fn read_failure(&self) -> Option<&str> {
+        self.unreachable
+            .as_deref()
+            .filter(|_| self.awaiting.is_none())
     }
 
     pub fn new(
@@ -2449,32 +2470,15 @@ pub enum CheckStatus {
 }
 
 impl CheckStatus {
-    pub fn from_checks(checks: &[PullRequestCheck]) -> Self {
-        if checks.is_empty() {
-            return Self::Unknown;
-        }
-
-        let mut pending = false;
-        let mut unknown = false;
-        for check in checks {
-            let bucket = check.bucket.0.to_ascii_lowercase();
-            let state = check.state.0.to_ascii_lowercase();
-            if is_check_failure(&bucket) || is_check_failure(&state) {
-                return Self::Failing;
-            }
-            if is_check_pending(&bucket) || is_check_pending(&state) {
-                pending = true;
-            } else if !is_check_success(&bucket) && !is_check_success(&state) {
-                unknown = true;
-            }
-        }
-
-        if pending {
-            Self::Pending
-        } else if unknown {
-            Self::Unknown
-        } else {
-            Self::Passing
+    /// What a pull request's checks come to, as the board counts them. A row
+    /// has no words for one that was cancelled, which has not passed, or for
+    /// checks that were all skipped, which hold nothing back.
+    pub fn of(pull_request: &PullRequest) -> Self {
+        match pull_request.check_outcome() {
+            Some(CheckOutcome::Failing | CheckOutcome::Cancelled) => Self::Failing,
+            Some(CheckOutcome::Pending) => Self::Pending,
+            Some(CheckOutcome::Passing | CheckOutcome::Skipped) => Self::Passing,
+            None => Self::Unknown,
         }
     }
 }
@@ -2663,11 +2667,7 @@ impl SidebarPullRequest {
         }
     }
 
-    pub fn from_github(
-        project_id: ProjectId,
-        pull_request: &PullRequest,
-        checks: &[PullRequestCheck],
-    ) -> Self {
+    pub fn from_github(project_id: ProjectId, pull_request: &PullRequest) -> Self {
         let mut row = Self::new(
             project_id,
             pull_request.number,
@@ -2679,11 +2679,7 @@ impl SidebarPullRequest {
                 .as_ref()
                 .map(|author| author.login.clone()),
             pull_request.is_draft,
-            if checks.is_empty() {
-                CheckStatus::from_checks(&pull_request.check_summaries())
-            } else {
-                CheckStatus::from_checks(checks)
-            },
+            CheckStatus::of(pull_request),
         );
         row.state = WorktreePullRequestState::from_github(pull_request);
         row.head_repository = pull_request.head_repository_key();
@@ -4311,6 +4307,9 @@ pub struct SidebarState {
     stashes: HashMap<ActiveWorktreeKey, Vec<Stash>>,
     git_confirmation: Option<GitConfirmation>,
     panel_selection: Option<PanelSelection>,
+    /// The changed files picked for one command on them all; read through
+    /// [`Self::picked_changes`].
+    change_selection: Option<ChangeSelection>,
 }
 
 /// File operations offered by hosts that enable file management.
@@ -4345,6 +4344,26 @@ pub enum SidebarAction {
     ChangeGroup {
         key: ActiveWorktreeKey,
         area: ChangeArea,
+        command: ChangeGroupCommand,
+    },
+    /// A click or a key on a changed file's row picks files; see
+    /// [`SidebarState::select_changes`].
+    SelectChanges {
+        key: ActiveWorktreeKey,
+        area: ChangeArea,
+        path: RepoPath,
+        gesture: ChangeGesture,
+        /// The file drawn as open when it was made, for
+        /// [`ChangeGesture::Join`].
+        open: Option<RepoPath>,
+    },
+    /// Picks none.
+    ClearPickedChanges {
+        key: ActiveWorktreeKey,
+    },
+    /// A command on every picked file the list shows.
+    ChangePicked {
+        key: ActiveWorktreeKey,
         command: ChangeGroupCommand,
     },
     ChangePage {

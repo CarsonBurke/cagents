@@ -578,6 +578,13 @@ pub enum Message {
         reference: cagents::chat::ImageReference,
         result: Result<PathBuf, chat_ui::images::StoredCopyFailure>,
     },
+    /// A page an agent showed was checked against its card before it opens:
+    /// its copy's path, or why it can't be opened.
+    PageChecked {
+        shown: crate::artifact::Shown,
+        destination: LinkOpenDestination,
+        result: Result<PathBuf, crate::artifact::kept::NotKept>,
+    },
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
     ExternalUrlOpened(Result<file_manager::Opened, String>),
@@ -717,6 +724,8 @@ pub enum Message {
     },
     ToggleWorktreeSetupSkip,
     TrustWorktreeSetup,
+    /// Opens the worktree that has the dialog's branch already.
+    OpenExistingWorktree(PathBuf),
     WorktreeSetupTrusted {
         dialog: uuid::Uuid,
         fingerprint: String,
@@ -860,6 +869,15 @@ pub enum Message {
         focused: Option<CardId>,
         quote: String,
         target: Box<pull_request_review::ReviewTarget>,
+        workers: Vec<TerminalId>,
+    },
+    /// The same for `quote`, lines of a comparison in `worktree` shown on
+    /// `card`: whose work that worktree's branch is.
+    DiffLinesAsked {
+        card: CardId,
+        focused: Option<CardId>,
+        quote: String,
+        worktree: PathBuf,
         workers: Vec<TerminalId>,
     },
     NativeWindowAction(cosmic::app::Action),

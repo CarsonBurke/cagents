@@ -399,6 +399,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::RetryWorktreeIssue
                 | Message::ToggleWorktreeSetupSkip
                 | Message::TrustWorktreeSetup
+                | Message::OpenExistingWorktree(_)
                 | Message::SubmitWorktree
                 | Message::PullRequestBaseChanged(_)
                 | Message::PullRequestHeadChanged(_)
@@ -598,6 +599,7 @@ pub(super) fn completion_navigates(message: &Message) -> bool {
         Message::PullRequestCheckoutReady { .. }
             | Message::AgentAsked { .. }
             | Message::LinesAsked { .. }
+            | Message::DiffLinesAsked { .. }
             | Message::RepositoryLoaded {
                 open_cards: true,
                 result: Ok(_),

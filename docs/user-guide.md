@@ -307,6 +307,9 @@ determine which models and permissions are available.
   one.
 - In the sidebar, **Left** on a channel or worktree goes to its heading. On a
   project's, another **Left** folds it.
+- Closing a file, a diff, a pull request or a page such as Settings goes back to
+  the pane you were in before it, as long as you haven't left the channel since.
+  Closing a chat or terminal goes to the one beside it.
 - **Ctrl+Tab** previews recently used panes. Release **Ctrl** to focus the
   highlighted pane, or press **Escape** to cancel.
 
@@ -763,7 +766,12 @@ reached, the dialog says so and the branch is the ID, with the title from a URL.
 The dialog says what it will create: a new branch and what that starts from, or
 a branch that exists already, here or on a remote. A base such as `main` means
 your local branch. If it is behind its remote copy, as last fetched, the dialog
-says by how many commits and offers the remote one.
+says by how many commits and offers the remote one. A branch that starts from a
+remote one, as a new branch does by default, starts from what the remote has at
+that moment, if your repository fetches that branch. If the remote can't be reached within ten seconds or would need you
+to sign in, it starts from the last fetch and the notice says so. If the branch
+has a worktree already, the dialog says where, and **Open worktree** takes you
+there.
 
 What the new branch started from is also what its changes are compared with
 afterwards. Once another branch shares a later commit with it, such as `main`
@@ -1006,8 +1014,11 @@ Its `holder` is the [session that holds it](#who-holds-a-card): `id`, `provider`
 `title` and `state`, `limit` and `cache` as `cagents ls --json` reports them,
 `last_action` (`created`, `pushed` or `edited`) with `last_at` and `first_at`,
 `by_subagent` where only its subagents did the work, and `moved_on`. Its
-`state` is `working`, `waiting` for the user, `background` while something it
-started still runs, `scheduled` when it goes on by itself later, `idle`,
+`state` is `working`, `stopping` on a turn it was told to stop, `starting` until
+its provider has come up, `waiting` for the user, `background` while something it
+started still runs, `left_running` when it finished and something it started goes on,
+`scheduled` when it goes on by itself later, `idle`, `failed`, `crashed` or `cut_off`
+when its last run went wrong and it was not tried again since,
 `limited`, `exited` when its agent has ended, `closed` when you closed it, its tab
 or its channel, or `unknown`. Its `sent_back` says what became of its pull request's
 [problems](#problems-go-back-to-the-agent): a `label` in words, and `needs_you`
@@ -2225,15 +2236,18 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   when a selection has both. **Open in editor** goes to the line in the file.
   An entry that can't be used says why beneath its name.
 - **Ask about these lines** puts the selected lines, and where they
-  are, in the message box of the chat you used last among the panes beside the
-  diff that work in the same folder. Lines of a pull request go to the chat that
-  made it, if one is open. With no such chat it opens a new one. They
-  stand folded above what you write, each quote as one chip: press it to see the
-  lines, and its **×** or Delete to take it off. Several can go in one message,
-  and so can lines without a question. Nothing is sent until you send it, and
-  the agent gets the lines in full. The sent message shows the same chips, which
-  open the same way. An opened quote's lines can be selected and copied, and
-  **Find in chat** opens the quote a match is in.
+  are, in the message box of the chat you opened the diff from. Otherwise they
+  go to an open chat known to have worked on that worktree's branch, or on the
+  pull request, wherever that chat was started. With none known, they go to
+  the chat you used last among the panes beside the diff that work in the same
+  folder, or to a new one. If you go to another pane before the chat is found,
+  nothing is added and a notice says so. They stand folded above what you
+  write, each quote as one chip: press it to see the lines, and its **×** or
+  Delete to take it off. Several can go in one message, and so can lines
+  without a question. Nothing is sent until you send it, and the agent gets
+  the lines in full. The sent message shows the same chips, which open the
+  same way. An opened quote's lines can be selected and copied, and **Find in
+  chat** opens the quote a match is in.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.
@@ -3104,10 +3118,14 @@ preserving the original line wrapping and column coordinates.
   row moves as you press it, and the bell counts what arrived meanwhile.
 - `Alt+Shift+A` goes through every agent to look at, in any project: those
   waiting for you first, then the failed ones, then the finished ones you
-  haven't read, and around again. `Alt+Shift+Z` goes back. The command palette
-  has both, as **Next agent to look at** and **Previous agent to look at**. To
-  return to where you were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same
-  channel.
+  haven't read, and around again. `Alt+Shift+Z` goes through them the other way.
+  Both keep their place while you read a diff, a file or a pull request in the
+  agent's channel and after you close it, and forget it once you go to another
+  agent, terminal or channel yourself. A finished chat you have read is no
+  longer one to look at, so `Alt+Shift+Z` passes it by: to return to where you
+  were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same channel. The command
+  palette has both, as **Next agent to look at** and **Previous agent to look
+  at**.
 - **Mark as read** in a channel's or worktree's menu clears what is unread
   there, and **Mark all as read** in the command palette clears all of it. A
   failure stays until you deal with it.
@@ -3162,6 +3180,10 @@ scripts/run-ceditor-development /path/to/project   # isolated development identi
 - Open tabs, their order, and the active tab restore on launch; explicit paths
   are also opened, and a new session with no paths browses the current
   directory. `ceditor FILE:LINE` or `FILE:LINE:COLUMN` puts the caret there.
+  When ceditor can't reopen the saved tabs safely, or can't use its settings
+  folder, it says why, leaves them saved, and asks about untitled notes when it
+  closes. A saved-tab list it can't make sense of is kept beside the settings
+  as `session.unreadable.json`.
 - While ceditor is open, running `ceditor` again, from a terminal or a file
   manager, opens its paths in that window and raises it instead of starting
   a second editor. A file or folder already open comes forward in its tab.

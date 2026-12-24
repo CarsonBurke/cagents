@@ -290,6 +290,23 @@ impl Shown {
             Self::Reported(activity) => activity.label(),
         }
     }
+
+    /// `known` where the reported activity says something false. The two are
+    /// read a moment apart, so where they can't both hold the activity is left
+    /// to speak for itself.
+    pub fn correcting(reported: ActivityState, known: Standing) -> Option<Self> {
+        let nothing_reported = matches!(reported, ActivityState::Idle | ActivityState::Unknown);
+        match known {
+            Standing::Limited => Some(Self::Limited),
+            Standing::Failed(failure) if nothing_reported => Some(Self::Failed(failure)),
+            Standing::Starting if nothing_reported => Some(Self::Starting),
+            Standing::Stopping if reported == ActivityState::Working => Some(Self::Stopping),
+            Standing::NotConnected if nothing_reported => {
+                Some(Self::Reported(ActivityState::Unknown))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Member {
@@ -302,7 +319,10 @@ impl Member {
             Some(Shown::Exited)
         } else if self.limit.is_some() {
             Some(Shown::Limited)
-        } else if let Some(shown) = self.standing.and_then(|known| self.corrected(known)) {
+        } else if let Some(shown) = self
+            .standing
+            .and_then(|known| Shown::correcting(self.session.state, known))
+        {
             Some(shown)
         } else {
             self.session
@@ -315,28 +335,6 @@ impl Member {
     /// The word for [`Self::shown`].
     pub fn state_label(&self) -> Option<&'static str> {
         self.shown().map(Shown::word)
-    }
-
-    /// `known` where the reported activity says something false. The two are
-    /// read a moment apart, so where they can't both hold the activity is left
-    /// to speak for itself.
-    fn corrected(&self, known: Standing) -> Option<Shown> {
-        let nothing_reported = matches!(
-            self.session.state,
-            ActivityState::Idle | ActivityState::Unknown
-        );
-        match known {
-            Standing::Limited => Some(Shown::Limited),
-            Standing::Failed(failure) if nothing_reported => Some(Shown::Failed(failure)),
-            Standing::Starting if nothing_reported => Some(Shown::Starting),
-            Standing::Stopping if self.session.state == ActivityState::Working => {
-                Some(Shown::Stopping)
-            }
-            Standing::NotConnected if nothing_reported => {
-                Some(Shown::Reported(ActivityState::Unknown))
-            }
-            _ => None,
-        }
     }
 
     /// The context, in tokens, that a message would make the provider read

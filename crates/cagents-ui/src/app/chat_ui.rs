@@ -3415,6 +3415,8 @@ enum HistoryNavigation {
     EarlierExplicit,
     NewerEdge,
     Latest,
+    /// The newest window, for as long as [`scroll::Memory::catch_up`] stands.
+    CatchUp,
     /// The reader moved into history outside the loaded window.
     Seek,
     /// The current request must finish before its next provider page.

@@ -773,6 +773,8 @@ struct ReadState {
     /// a base the daemon's changes can follow.
     resync: bool,
     ahead: Ahead,
+    /// Whether the chat was hidden since the last answer taken in sight.
+    behind: bool,
 }
 /// One read made while the chat is hidden, for when it is shown. The daemon
 /// is told the chat is visible for just that long, as it answers no other
@@ -826,6 +828,21 @@ impl Reads {
             state.ahead = Ahead::No;
         }
         ended
+    }
+    fn fall_behind(&self) {
+        self.state().behind = true;
+    }
+    /// An answer arrived for a chat that is `visible`: what is held is what
+    /// there is, unless the answer could not be used. Returns whether it may
+    /// not have been until now.
+    fn catch_up(&self, visible: &AtomicBool) -> bool {
+        let mut state = self.state();
+        visible.load(Ordering::Acquire) && !state.resync && std::mem::take(&mut state.behind)
+    }
+    /// Whether the chat fell behind and no read is to tell what it missed.
+    fn left_behind(&self) -> bool {
+        let state = self.state();
+        state.behind && !state.due && state.pending.is_none()
     }
     /// Ask for one read of a hidden chat.
     fn ask_ahead(&self) {
@@ -1434,6 +1451,14 @@ impl ClientHandle {
         self.inner
             .publication
             .replace(snapshot, &self.inner.body_requested, false, false);
+        self.deliver_unchanged_for_test();
+    }
+
+    /// Deliver the reply that says nothing changed since what is held.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn deliver_unchanged_for_test(&self) {
+        self.inner.reads.catch_up(&self.inner.visible);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2687,7 +2712,12 @@ impl ClientHandle {
                         // the visible frame. The daemon announces a change
                         // for that frame too, and the read this makes finds
                         // nothing newer.
-                        Some(true) if std::mem::take(&mut fell_behind) => {
+                        // One shown again before the daemon heard it was
+                        // hidden ignored what was announced meanwhile.
+                        Some(true)
+                            if std::mem::take(&mut fell_behind)
+                                || visibility_reads.left_behind() =>
+                        {
                             visibility_reads.mark_due();
                         }
                         _ => {}
@@ -2967,11 +2997,15 @@ impl ClientHandle {
                             if resident != Some(true) && body_requested.load(Ordering::Acquire) {
                                 reads.resync();
                             }
-                            if shown() { wake(Wake::Changed); }
+                            if shown() { reads.catch_up(&visible); wake(Wake::Changed); }
                         } else if body_requested.load(Ordering::Acquire) && !publication.current.load().resident {
                             // A conditional read was already in flight at hide.
                             // Its unchanged response cannot hydrate an evicted base.
                             reads.resync();
+                        } else if reads.catch_up(&visible) {
+                            // Nothing was missed, which the surface can't tell
+                            // from an answer that is still to come.
+                            wake(Wake::Changed);
                         }
                         answered(false);
                     },
@@ -3009,7 +3043,7 @@ impl ClientHandle {
                         let resident = publication.current.load().resident;
                         if !accepted || (body_requested.load(Ordering::Acquire) && !resident) {
                             reads.resync();
-                        } else if shown() { wake(Wake::Changed); }
+                        } else if shown() { reads.catch_up(&visible); wake(Wake::Changed); }
                         answered(false);
                         let state = publication.current.load();
                         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_client", chat_id = %id,
@@ -3146,6 +3180,11 @@ impl ClientHandle {
         self.inner.alive.load(Ordering::Acquire)
     }
 
+    /// Whether a chat shown again may still hold what it held when it was
+    /// hidden: the read made for showing it has not been answered.
+    pub fn is_behind(&self) -> bool {
+        self.inner.reads.state().behind
+    }
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.inner.publication.current.load().snapshot.clone()
     }
@@ -3773,6 +3812,9 @@ impl ClientHandle {
             return Err("Chat is disconnected".into());
         }
         let changed = self.inner.visible.swap(interested, Ordering::AcqRel) != interested;
+        if changed && !interested {
+            self.inner.reads.fall_behind();
+        }
         if interested || !retain_body {
             self.inner.reads.cancel_ahead();
         }

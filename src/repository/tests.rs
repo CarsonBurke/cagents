@@ -3892,18 +3892,24 @@ fn an_untracked_file_compares_against_an_absent_index_side() {
 }
 
 /// Both an object's recorded mode and a worktree file's own say whether it
-/// can be run.
+/// can be run, unless Git is told that files don't keep theirs.
 #[test]
 fn a_text_side_says_whether_its_file_can_be_run() {
     use std::os::unix::fs::PermissionsExt as _;
     let worktree = tempfile::tempdir().unwrap();
     let script = worktree.path().join("run.sh");
     fs::write(&script, b"echo\n").unwrap();
-    for (index, disk) in [(0o755, 0o644), (0o644, 0o755)] {
+    for (index, disk, kept, shown) in [
+        (0o755, 0o644, exit(0, b"true\n"), 0o644),
+        (0o644, 0o755, exit(1, b""), 0o755),
+        (0o755, 0o644, exit(0, b"false\n"), 0o755),
+        (0o644, 0o755, exit(0, b"false\n"), 0o644),
+    ] {
         fs::set_permissions(&script, fs::Permissions::from_mode(disk)).unwrap();
         let service = fake_service(vec![
             success(format!("100{index:o} {} 0\trun.sh\0", oid(1)).as_bytes()),
             success(format!("{} blob 5\necho\n\n", oid(1)).as_bytes()),
+            kept,
         ]);
         let content = service
             .diff(
@@ -3925,7 +3931,7 @@ fn a_text_side_says_whether_its_file_can_be_run() {
             content,
             DiffContent::Comparison {
                 old: side(index),
-                new: side(disk),
+                new: side(shown),
                 old_label: "Index".into(),
                 new_label: "Working tree".into(),
             }
