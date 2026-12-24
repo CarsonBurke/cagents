@@ -124,6 +124,9 @@ impl Version {
 pub enum ShownPart {
     SinceViewed,
     Whole,
+    /// All of a file that changed since, as what is new can't be shown by
+    /// itself, and why.
+    OnlyWhole(&'static str),
     /// Changes of a version since replaced, as going back can show.
     Earlier,
 }
@@ -240,6 +243,14 @@ pub struct Compared {
     base: BTreeSet<RepoPath>,
 }
 
+impl Compared {
+    fn base_changed(&self, entry: &DiffEntry) -> bool {
+        std::iter::once(&entry.path)
+            .chain(&entry.old_path)
+            .any(|path| self.base.contains(path))
+    }
+}
+
 /// How many earlier versions a head is compared with.
 const COMPARED_VERSIONS: usize = 8;
 /// How often one of them is tried. Git can have dropped it, as some time after
@@ -268,10 +279,7 @@ impl Comparisons {
     /// the file since.
     fn shows(&self, seen: &Version, entry: &DiffEntry) -> bool {
         self.known.get(seen).is_some_and(|compared| {
-            compared.head.contains(&entry.path)
-                && !std::iter::once(&entry.path)
-                    .chain(&entry.old_path)
-                    .any(|path| compared.base.contains(path))
+            compared.head.contains(&entry.path) && !compared.base_changed(entry)
         })
     }
 }
@@ -799,7 +807,7 @@ impl State {
     }
 
     /// Which part of the changes in `path` a viewer comparing `basis` shows,
-    /// where there is a choice.
+    /// where the file was viewed before or `basis` is an earlier one.
     pub fn shown_part(&self, path: &Path, basis: &DiffBasis) -> Option<ShownPart> {
         let (DiffBasis::PullRequest { number, .. } | DiffBasis::PullRequestSince { number, .. }) =
             basis
@@ -819,7 +827,39 @@ impl State {
         if matches!(basis, DiffBasis::PullRequestSince { .. }) {
             return Some(ShownPart::SinceViewed);
         }
-        self.viewed_head(file).map(|_| ShownPart::Whole)
+        if !self.updated_since_viewed(file) {
+            return None;
+        }
+        if self.viewed_head(file).is_some() {
+            return Some(ShownPart::Whole);
+        }
+        self.why_only_whole(file).map(ShownPart::OnlyWhole)
+    }
+
+    /// Why what is new in `file` can't be shown by itself, once that is known.
+    fn why_only_whole(&self, file: &ReviewFile) -> Option<&'static str> {
+        const UNKNOWN: &str = "Changed since you viewed it. These are all of its changes.";
+        let Some(seen) = self.seen.of(&file.entry.path) else {
+            return Some(UNKNOWN);
+        };
+        if let Some(compared) = self.comparisons.known.get(&**seen) {
+            return if compared.base_changed(&file.entry) {
+                Some(
+                    "Changed since you viewed it, by the base branch too. These are all of its changes.",
+                )
+            } else if compared.head.contains(&file.entry.path) {
+                // Only the comment being written on an old line is in the way.
+                None
+            } else {
+                Some(UNKNOWN)
+            };
+        }
+        if self.comparisons.failed.contains_key(&**seen) {
+            return Some(
+                "Changed since you viewed it. The version you viewed can’t be read, so these are all of its changes.",
+            );
+        }
+        (!self.comparisons.running.contains_key(&**seen)).then_some(UNKNOWN)
     }
 
     /// Whether `file` changed after it was marked viewed and hasn't been
@@ -1061,6 +1101,12 @@ mod tests {
             open_with(&mut state, at("a", &[("a.rs", Viewed)]));
             push(&mut state, &[("a.rs", Dismissed)], changed, based);
             assert_eq!(select(&mut state, "a.rs"), None, "{changed:?} {based:?}");
+            let whole = state.range.as_ref().unwrap().basis();
+            let Some(ShownPart::OnlyWhole(why)) = state.shown_part(Path::new("a.rs"), &whole)
+            else {
+                panic!("it says why");
+            };
+            assert_eq!(why.contains("base branch"), !based.is_empty(), "{why}");
         }
     }
 
@@ -1090,6 +1136,10 @@ mod tests {
         let mut state = opened();
         answer(&mut state, None);
         assert_eq!(opened_since(&mut state), None);
+        assert!(matches!(
+            state.shown_part(Path::new("a.rs"), &whole),
+            Some(ShownPart::OnlyWhole(why)) if why.contains("can’t be read")
+        ));
         for asked in [true, true, false] {
             finish_load(&mut state, at("d", &files));
             assert_eq!(!state.comparisons.running.is_empty(), asked);

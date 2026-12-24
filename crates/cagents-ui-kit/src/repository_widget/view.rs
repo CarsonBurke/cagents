@@ -1278,32 +1278,34 @@ fn shown_part_strip<'a>(
     let path = &runtime.selected.as_ref()?.path;
     let shown = review.shown_part(path, &runtime.diff_basis)?;
     let path = RepoPath::parse(path).ok()?;
-    let (said, offer, action) = match shown {
+    let (said, offer) = match shown {
         ShownPart::SinceViewed => (
             "Showing only what changed since you viewed this file.",
-            "Show all changes",
-            Action::ShowWhole { path, whole: true },
+            Some(("Show all changes", Action::ShowWhole { path, whole: true })),
         ),
         ShownPart::Whole => (
             "Changed since you viewed it.",
-            "Show only what changed",
-            Action::ShowWhole { path, whole: false },
+            Some((
+                "Show only what changed",
+                Action::ShowWhole { path, whole: false },
+            )),
         ),
+        ShownPart::OnlyWhole(why) => (why, None),
         ShownPart::Earlier => (
             "The pull request has changed since this version.",
-            "Show the current one",
-            Action::SelectFile(path),
+            Some(("Show the current one", Action::SelectFile(path))),
         ),
     };
     Some(
         widget::container(
-            widget::row::with_children([
-                crate::design::caption(said).into(),
-                crate::ui_controls::button::secondary(offer)
-                    .compact()
-                    .on_press(RepositoryAction::Review { card, action })
-                    .into(),
-            ])
+            widget::row::with_children(std::iter::once(crate::design::caption(said).into()).chain(
+                offer.map(|(offer, action)| {
+                    crate::ui_controls::button::secondary(offer)
+                        .compact()
+                        .on_press(RepositoryAction::Review { card, action })
+                        .into()
+                }),
+            ))
             .spacing(space::S)
             .align_y(Alignment::Center)
             .wrap(),

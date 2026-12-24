@@ -595,7 +595,7 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   through those and the ones you haven't seen. Opening one shows only what
   changed since you viewed it, with **Show all changes** above it; if the base
   branch changed the file as well, or Git no longer has the version you viewed,
-  you see all of its changes. Comments go on the new lines there.
+  it says so and shows all of its changes. Comments go on the new lines there.
 - **Alt+V** marks the open file viewed and goes to the next one that isn't; **Alt+Down** and
   **Alt+Up** step through files.
 - The file toolbar switches between tree and flat lists, hides viewed files,
