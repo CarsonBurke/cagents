@@ -502,6 +502,12 @@ fn a_codex_draft_shown_as_read_only_starts_so_after_its_project_is_trusted() {
         assert!(!runtime(&app, card).draft_mode_chosen);
         assert_eq!(app.settings.chat_permission_mode(provider), None);
 
+        // No device is selected here, and what follows is the same on one.
+        app.chat_ui
+            .draft_checkpoints
+            .get_mut(&card)
+            .unwrap()
+            .backend = None;
         // Its message comes back to a draft that still chose no mode, saved
         // as it is shown, so that the next Send finds the two alike.
         drop(app.draft_start_checkpointed(target, attempt, result));
