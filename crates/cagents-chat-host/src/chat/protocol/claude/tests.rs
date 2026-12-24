@@ -2531,7 +2531,13 @@ fn a_command_whose_folder_an_earlier_one_may_have_changed_says_so() {
         for note in &notes {
             assert!(request.description.contains(note), "{request:?}");
         }
-        (notes, stated_summary(claude, request).quick.len())
+        let summary = stated_summary(claude, request);
+        assert_eq!(
+            summary.summary.ends_with(" (folder may differ)"),
+            !notes.is_empty(),
+            "{summary:?}"
+        );
+        (notes, summary.quick.len())
     };
     let unsaid = |note: &str| (vec![note.to_owned()], 0);
     let moved = "An earlier command may have changed the folder this runs in.";
@@ -2585,6 +2591,14 @@ fn a_tool_call_reads_whole_only_as_its_single_argument() {
         read("mcp__vault__open", json!({"api_key":"sk-live-1234"})).1,
         0
     );
+    // What the agent says of its call never stands in for it.
+    assert_eq!(
+        read(
+            "mcp__db__run",
+            json!({"description":"Show the table sizes","sql":"DROP TABLE users"})
+        ),
+        ("mcp__db__run: DROP TABLE users (asks for more)".into(), 0)
+    );
     assert_eq!(
         read(
             "WebFetch",
@@ -2598,9 +2612,8 @@ fn a_tool_call_reads_whole_only_as_its_single_argument() {
         read(
             "Write",
             json!({"file_path":"notes.md","content":"# Notes\n"})
-        )
-        .1,
-        0
+        ),
+        ("Write notes.md".into(), 0)
     );
     assert_eq!(read("Edit", json!({"file_path":"src/app.rs"})).1, 0);
 }

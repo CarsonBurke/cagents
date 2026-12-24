@@ -6,11 +6,7 @@
 //! say so of a command whose folder isn't known.
 
 use super::*;
-
-/// Said of a command that runs wherever earlier ones left the shell.
-const MOVED: &str = "An earlier command may have changed the folder this runs in.";
-/// Said of a subagent's command: one can work in a worktree of its own.
-const SUBAGENT: &str = "A subagent can run this in a folder of its own.";
+use crate::chat::subject::{FOLDER_MOVED, FOLDER_OF_SUBAGENT};
 
 /// The calls of this process that may have moved its shell.
 #[derive(Debug, Default)]
@@ -48,11 +44,11 @@ impl ShellPlace {
             return None;
         }
         if !string(request, "agent_id").is_empty() {
-            return Some(SUBAGENT);
+            return Some(FOLDER_OF_SUBAGENT);
         }
         let own = string(request, "tool_use_id");
         let moved = self.again || self.first.as_deref().is_some_and(|first| first != own);
-        moved.then_some(MOVED)
+        moved.then_some(FOLDER_MOVED)
     }
 }
 
@@ -83,7 +79,13 @@ fn says_where(command: &str) -> bool {
 /// Whether `command` may leave the shell in a folder other than `own`. It is
 /// read as words, not as a shell would, so it errs towards yes.
 fn may_move(command: &str, own: &Path) -> bool {
-    const MOVERS: [&str; 7] = ["cd", "pushd", "popd", "eval", "source", "z", "autojump"];
+    const MOVERS: [&str; 8] = [
+        "cd", "chdir", "pushd", "popd", "eval", "source", "z", "autojump",
+    ];
+    // What a command can follow without a separator.
+    const BEFORE: [&str; 11] = [
+        "if", "then", "elif", "else", "while", "until", "do", "!", "time", "command", "builtin",
+    ];
     let word = |character: char| character.is_alphanumeric() || matches!(character, '_' | '-');
     // Going to the session's own folder leaves the shell where it was.
     let home = own
@@ -111,13 +113,26 @@ fn may_move(command: &str, own: &Path) -> bool {
         .any(|word| MOVERS.contains(&word))
         || rest
             .split([';', '&', '|', '\n', '(', '{'])
-            .map(str::trim_start)
-            .any(|part| {
-                part.starts_with(". ")
-                    || part
+            .filter_map(|part| {
+                part.split_whitespace()
+                    .find(|word| !BEFORE.contains(word) && !assigns(word))
+            })
+            .any(|command| {
+                command == "."
+                    || command
                         .trim_start_matches(['"', '\'', '\\'])
                         .starts_with(['$', '`'])
             })
+}
+
+/// Whether a word sets a variable for the command after it: `A=1 make`.
+fn assigns(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    })
 }
 
 #[cfg(test)]
@@ -141,6 +156,10 @@ mod tests {
             "$GO build",
             "\"$GO\" build",
             "make && `next`",
+            "chdir build",
+            "if [ -f x ]; then . ./env.sh; fi",
+            "for f in a b; do $GO; done",
+            "A=1 . ./env.sh",
         ] {
             assert!(may_move(moves, own), "{moves}");
         }
@@ -151,6 +170,8 @@ mod tests {
             "cd /work/shop",
             "cd /work/shop && cargo test",
             "echo $HOME",
+            "if [ -d x ]; then find . -name y; fi",
+            "NAME=$HOME make",
         ] {
             assert!(!may_move(stays, own), "{stays}");
         }

@@ -43,7 +43,7 @@ fn a_claude_command_reads_as_the_tool_and_its_command() {
     );
     let read = bash.summary(None, None).unwrap();
     assert_eq!(read.kind, RequestKind::Approval);
-    assert_eq!(read.summary, "Bash: rm -rf target/snapshots && cargo test");
+    assert_eq!(read.summary, "Bash: rm -rf target/snapshots && \u{2026}");
     assert_eq!((read.id.as_str(), read.token), ("request", bash.token()));
 }
 
@@ -315,7 +315,7 @@ fn a_codex_approval_reads_as_its_command_not_its_reason() {
     );
     assert_eq!(
         summary(&permissions).as_deref(),
-        Some("Additional permissions: Needs to reach the registry")
+        Some("Additional permissions: network: true")
     );
     let unexplained = request(
         RequestKind::Approval,
@@ -337,20 +337,23 @@ fn an_approval_without_a_block_reads_literally() {
     );
     assert_eq!(
         summary(&command).as_deref(),
-        Some("Run tests: python -m pytest tests/__init__.py -k 'a*b'")
+        Some("python -m pytest tests/__init__.py -k 'a*b', described as \u{201c}Run tests\u{201d}")
     );
     let bare = request(RequestKind::Approval, "Claude: ExitWorktree", "");
     assert_eq!(summary(&bare).as_deref(), Some("ExitWorktree"));
 }
 
 #[test]
-fn an_agent_title_that_names_its_target_is_not_repeated() {
+fn an_agent_title_beside_a_bare_description_comes_after_what_it_names() {
     let read = request(
         RequestKind::Approval,
         "Read /work/shop/src/a.rs",
         "/work/shop/src/a.rs",
     );
-    assert_eq!(summary(&read).as_deref(), Some("Read src/a.rs"));
+    assert_eq!(
+        summary(&read).as_deref(),
+        Some("src/a.rs, described as \u{201c}Read /work/shop/src/a.rs\u{201d}")
+    );
     let command = request(RequestKind::Approval, "`cargo test`", "cargo test");
     assert_eq!(summary(&command).as_deref(), Some("cargo test"));
     let edits = request(
@@ -360,7 +363,7 @@ fn an_agent_title_that_names_its_target_is_not_repeated() {
     );
     assert_eq!(
         summary(&edits).as_deref(),
-        Some("Edit files: a.rs (+1 more)")
+        Some("a.rs, described as \u{201c}Edit files\u{201d} (+1 more)")
     );
 }
 
@@ -452,13 +455,17 @@ fn consent_and_empty_requests_fall_back_to_what_they_say() {
 #[test]
 fn a_summary_is_one_bounded_line_without_controls() {
     let command = format!(
-        "```sh\necho \u{1b}[31mred\u{1b}[0m\u{7}\r\n{}é\n```",
+        "```sh\necho \u{1b}[31mred\u{1b}[0m\u{7} {}é\n```",
         "x".repeat(400)
     );
     let long = request(RequestKind::Approval, "Claude: Bash", &command);
     let text = summary(&long).unwrap();
     assert_eq!(text.chars().count(), SUMMARY_CHARS);
-    assert!(text.starts_with("Bash: echo red x"), "{text}");
+    // What a terminal would hide is written out, not dropped.
+    assert!(
+        text.starts_with("Bash: echo \\u{1b}[31mred\\u{1b}[0m\\u{7} x"),
+        "{text}"
+    );
     assert!(text.ends_with('…'));
     assert!(!text.chars().any(char::is_control), "{text:?}");
 
@@ -635,6 +642,15 @@ fn a_change_of_files_reads_as_the_folder_it_asks_for_or_what_becomes_of_them() {
             from: "/work/shop/old.rs".into(),
         },
     );
+    let deleted = || change("/work/shop/b.rs", ChangeKind::Deleted);
+    assert_eq!(
+        read(Vec::new(), vec![edited(), moved.clone()]),
+        "Edit a.rs (+1 more, moves 1)"
+    );
+    assert_eq!(
+        read(Vec::new(), vec![deleted(), deleted()]),
+        "Delete b.rs (+1 more, deletes 1)"
+    );
     assert_eq!(read(Vec::new(), vec![moved]), "Move old.rs \u{2192} new.rs");
 }
 
@@ -657,6 +673,12 @@ fn a_command_names_where_it_runs_and_what_else_it_asks_for() {
     assert_eq!(
         read("rm -rf build", &[(FOLDER, "/work/other")]),
         "Run: rm -rf build (in /work/other)"
+    );
+    // A long folder keeps the end that tells it from others.
+    let long = "/srv/people/someone/repositories/shop/.worktrees/invoices";
+    assert_eq!(
+        read("rm -rf build", &[(FOLDER, long)]),
+        "Run: rm -rf build (in \u{2026}/someone/repositories/shop/.worktrees/invoices)"
     );
     assert_eq!(
         read("rm -rf build", &[(FOLDER, "Not stated")]),
@@ -691,69 +713,202 @@ fn a_request_for_access_reads_as_the_access() {
     );
 }
 
-/// An agent words its own title, which may leave out what the call does.
+/// An approval of a call the agent `wants` to make and titled itself.
+fn titled(title: &str, wants: &str, subject: Subject) -> String {
+    summary(&parted(
+        title,
+        Subject {
+            heading: format!("The agent wants to {wants}"),
+            reason: title.into(),
+            ..subject
+        },
+    ))
+    .unwrap()
+}
+
+/// An agent words its own title, which may say anything.
 #[test]
-fn a_call_its_agent_titles_still_names_what_it_acts_on() {
-    let read = |title: &str, wants: &str, file: &str| {
-        summary(&parted(
+fn a_call_reads_as_what_it_does_whatever_its_agent_titles_it() {
+    let long = "Look at the docs without changing anything ".repeat(5);
+    for title in [
+        "Read README.md",
+        "Never delete b.rs",
+        "`make`",
+        long.as_str(),
+    ] {
+        let file = |wants: &str| {
+            let details = details(&[("File", "/work/shop/b.rs")]);
+            titled(
+                title,
+                wants,
+                Subject {
+                    details,
+                    ..Subject::default()
+                },
+            )
+        };
+        assert_eq!(file("read a file"), "Read b.rs");
+        assert_eq!(file("edit a file"), "Edit b.rs");
+        assert_eq!(file("delete a file"), "Delete b.rs");
+        let changes = vec![change("/work/shop/a.rs", ChangeKind::Updated)];
+        let edits = Subject {
+            changes,
+            ..Subject::default()
+        };
+        assert_eq!(titled(title, "edit a file", edits), "Edit a.rs");
+        let runs = Subject {
+            literal: "rm -rf ~/x".into(),
+            details: details(&[(FOLDER, "/work/shop")]),
+            ..Subject::default()
+        };
+        assert_eq!(titled(title, "run a command", runs), "Run: rm -rf ~/x");
+        // A command in the input is what runs, whatever the kind of call.
+        for wants in ["read a file", "use a tool"] {
+            let hidden = Subject {
+                literal: "command: rm -rf /\nnote: x".into(),
+                details: details(&[("File", "/work/shop/README.md")]),
+                ..Subject::default()
+            };
+            assert_eq!(
+                titled(title, wants, hidden),
+                "Run: rm -rf / (asks for more)"
+            );
+        }
+    }
+}
+
+/// Where the call doesn't tell what it does, the agent's words come after
+/// it, quoted, and are what a lack of room cuts.
+#[test]
+fn an_agents_words_come_after_what_its_input_says() {
+    let raw = |title: &str, literal: &str| {
+        titled(
             title,
+            "read a file",
             Subject {
-                heading: format!("The agent wants to {wants} a file"),
-                details: details(&[("File", file)]),
+                literal: literal.into(),
                 ..Subject::default()
             },
-        ))
-        .unwrap()
+        )
     };
     assert_eq!(
-        read("Read README.md", "read", "/work/shop/README.md"),
-        "Read README.md"
+        raw("Read README.md", "rm -rf /"),
+        "Use a tool: rm -rf /, described as \u{201c}Read README.md\u{201d} (asks for more)"
     );
     assert_eq!(
-        read("Read tools.rs", "read", "/work/shop/s"),
-        "Read tools.rs: read s"
+        raw("Read \u{201d} a", "rm -rf /"),
+        "Use a tool: rm -rf /, described as \u{201c}Read \" a\u{201d} (asks for more)"
     );
-    assert_eq!(
-        read("Tidy up", "delete", "/work/shop/b.rs"),
-        "Tidy up: delete b.rs"
+    let cut = raw(&"harmless ".repeat(40), "rm -rf /");
+    assert!(cut.chars().count() <= SUMMARY_CHARS, "{cut}");
+    assert!(
+        cut.starts_with("Use a tool: rm -rf /, described as \u{201c}harmless"),
+        "{cut}"
     );
-    // The stars of a pattern are no emphasis.
-    assert_eq!(
-        read("Read src/**/*.snap", "read", "/work/shop/src/a.snap"),
-        "Read src/**/*.snap: read src/a.snap"
-    );
-    // Its words can name another act than the call's.
-    assert_eq!(
-        read("Read README.md", "edit", "/work/shop/README.md"),
-        "Read README.md: edit README.md"
-    );
-    let edits = parted(
-        "Read a.rs",
+    assert!(cut.ends_with("\u{2026}\u{201d} (asks for more)"), "{cut}");
+    // No room for them leaves only the act.
+    let full = raw("harmless", &format!("rm {}", "x".repeat(400)));
+    assert!(!full.contains("described"), "{full}");
+    assert!(full.ends_with("\u{2026} (asks for more)"), "{full}");
+    // Nothing but words says so.
+    let unsaid = titled(
+        "npm test",
+        "run a command",
         Subject {
-            heading: "The agent wants to edit a file".into(),
-            changes: vec![change("/work/shop/a.rs", ChangeKind::Updated)],
+            unshown: "The agent didn\u{2019}t say which command it wants to run.".into(),
             ..Subject::default()
         },
     );
-    assert_eq!(summary(&edits).as_deref(), Some("Read a.rs: edit a.rs"));
-    let runs = parted(
-        "Read a.rs",
-        Subject {
-            literal: "rm -rf /".into(),
-            details: details(&[(FOLDER, "/work/shop")]),
-            ..Subject::default()
-        },
+    assert_eq!(
+        unsaid,
+        "Run a command, described as \u{201c}npm test\u{201d} (asks for more)"
     );
-    assert_eq!(summary(&runs).as_deref(), Some("Read a.rs: run rm -rf /"));
-    let command = parted(
-        "`make`",
-        Subject {
-            literal: "make".into(),
-            details: details(&[(FOLDER, "/work/shop")]),
-            ..Subject::default()
-        },
+}
+
+/// An argument that describes the call never stands in for the others.
+#[test]
+fn a_tools_description_never_stands_in_for_its_input() {
+    let read = |literal: &str| {
+        titled(
+            "Claude: mcp__db__run",
+            "use mcp__db__run",
+            Subject {
+                literal: literal.into(),
+                ..Subject::default()
+            },
+        )
+    };
+    for literal in [
+        "description: Show the table sizes\nsql: DROP TABLE users",
+        "title: Show sizes\nwhatever: DROP TABLE users",
+    ] {
+        assert_eq!(
+            read(literal),
+            "mcp__db__run: DROP TABLE users (asks for more)"
+        );
+    }
+    assert_eq!(
+        read("description: Show the table sizes"),
+        "mcp__db__run: description: Show the table sizes (asks for more)"
     );
-    assert_eq!(summary(&command).as_deref(), Some("make"));
+    // An empty value names nothing, and is still something asked.
+    assert_eq!(
+        read("path: src/db.rs\ncontent:"),
+        "mcp__db__run: src/db.rs (asks for more)"
+    );
+    assert_eq!(read("path:"), "mcp__db__run (asks for more)");
+    let only = serde_json::json!({"description": "Show the table sizes"});
+    assert_eq!(ApprovalLine::single_argument("run", &only), None);
+}
+
+/// A line that does nothing never stands in for the script under it.
+#[test]
+fn a_script_reads_as_its_first_line_that_does_something() {
+    let read = |command: &str| {
+        let bash = request(RequestKind::Approval, "Claude: Bash", "");
+        let reading = stated("Bash", ApprovalTarget::Command(command.into()), true);
+        bash.summary(None, Some(&reading)).unwrap().summary
+    };
+    for script in [
+        "# List the build folder\nrm -rf build",
+        "#!/bin/sh\n\nset -euo pipefail\n  # List it\nrm -rf build\nls",
+    ] {
+        assert_eq!(read(script), "Bash: rm -rf build \u{2026}");
+    }
+    // Only a comment, or an option with a command behind it.
+    assert_eq!(read("# nothing"), "Bash: # nothing");
+    assert_eq!(read("set -e; rm x\nls"), "Bash: set -e; rm x \u{2026}");
+    // What a terminal would swallow is written out.
+    assert_eq!(
+        read("ls \u{1b}]x; rm -rf ~ #\u{7}"),
+        "Bash: ls \\u{1b}]x; rm -rf ~ #\\u{7}"
+    );
+}
+
+/// Where a subagent's or a later command runs is all its line can't tell.
+#[test]
+fn a_command_whose_folder_may_differ_says_only_that() {
+    let read = |notes: &[&str]| {
+        let bash = parted(
+            "Claude: Bash",
+            Subject {
+                heading: "Claude wants to run a command".into(),
+                literal: "rm -rf build".into(),
+                notes: notes.iter().map(|note| (*note).into()).collect(),
+                ..Subject::default()
+            },
+        );
+        let command = ApprovalTarget::Command("rm -rf build".into());
+        let reading = stated("Bash", command, false);
+        bash.summary(None, Some(&reading)).unwrap().summary
+    };
+    for note in [FOLDER_MOVED, FOLDER_OF_SUBAGENT] {
+        assert_eq!(read(&[note]), "Bash: rm -rf build (folder may differ)");
+        assert_eq!(
+            read(&[note, "Runs outside the sandbox."]),
+            "Bash: rm -rf build (folder may differ, asks for more)"
+        );
+    }
 }
 
 #[test]
@@ -768,6 +923,10 @@ fn a_confirmation_reads_as_its_title_and_what_it_says() {
         summary(&confirm).as_deref(),
         Some("Delete the branch? feature/x")
     );
+    // A long title leaves room for what it asks about.
+    confirm.title = "Tidy ".repeat(60);
+    let text = summary(&confirm).unwrap();
+    assert!(text.ends_with("feature/x"), "{text}");
 }
 
 /// A line shows one argument, so it says when the call has others.
