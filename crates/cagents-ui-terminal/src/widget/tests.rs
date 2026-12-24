@@ -1251,7 +1251,11 @@ fn startup_leaves_the_font_database_only_faces_that_can_be_shaped() {
         "checked {} faces, dropped {dropped}, in {elapsed:?}",
         faces + dropped
     );
-    assert_eq!(drop_faces_without_advances(), 0);
+    assert_eq!(
+        drop_faces_without_advances(),
+        dropped,
+        "startup's second call reports the first one's work"
+    );
 }
 
 /// Every installed family whose faces `fontdb` flags as `monospaced` or
