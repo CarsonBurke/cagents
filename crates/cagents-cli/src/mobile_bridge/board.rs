@@ -792,6 +792,12 @@ impl<'a, R: Repository> Reader<'a, R> {
             .into_snapshot()
             .map_err(unexpected)?;
         match read {
+            // The phone commits everything, and would leave these out.
+            SnapshotRead::Changed { snapshot, .. } if snapshot.status.untracked_overflow => {
+                Err(unavailable(
+                    "This worktree has too many untracked files to list. Go on at the computer.",
+                ))
+            }
             SnapshotRead::Changed { snapshot, .. } => Ok(*snapshot),
             SnapshotRead::Unchanged => Err(unavailable("The worktree wasn't read.")),
         }

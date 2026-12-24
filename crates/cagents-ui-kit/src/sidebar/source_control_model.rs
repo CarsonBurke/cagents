@@ -743,6 +743,8 @@ pub struct SourceControlModel {
     pub staged_count: usize,
     /// The merge, rebase, cherry-pick or revert the worktree stopped in.
     pub operation: Option<InProgressOperation>,
+    /// Too many untracked files to list, so their group is empty.
+    pub(super) untracked_overflow: bool,
     /// See [`crate::repository::RepositorySnapshot::upstream_replaced`].
     pub upstream_replaced: u64,
     pub files: Vec<FileRow>,
