@@ -42,63 +42,67 @@ pub(super) fn asks_for_tool(meta: &Value) -> bool {
 /// Codex runs the person's connectors as one MCP server of its own.
 const CONNECTORS: &str = "codex_apps";
 
-/// `text` on one line, so no part of it can pass for a line of cagents' own.
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// A name or a sentence Codex passes on, on one line, so no part of it can
+/// pass for a line of cagents' own. `None` when it says nothing.
+fn passed_on(value: &Value) -> Option<String> {
+    let words: Vec<_> = value.as_str()?.split_whitespace().collect();
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
 /// What lists and notices call a form that asks to approve an MCP tool's call.
 pub(super) fn tool_title(params: &Value) -> String {
-    match params["_meta"]["tool_name"].as_str() {
-        Some(tool) => format!("MCP tool {}", one_line(tool)),
-        None => "MCP tool approval".into(),
-    }
+    passed_on(&params["_meta"]["tool_name"]).map_or_else(
+        || "MCP tool approval".into(),
+        |tool| format!("MCP tool {tool}"),
+    )
 }
 
-/// What a form that asks to approve an MCP tool's call asks, as `subject`'s
-/// parts and, returned, in one text: its own words, whose tool it is and what
-/// the tool would be given. Codex names the server, so that says whose request
-/// this is whatever the server's own words say.
-pub(super) fn tool_call(params: &Value, child: bool, subject: &mut chat::Subject) -> String {
+/// What a form by which `agent` asks to approve an MCP tool's call asks, as
+/// `subject`'s parts and, returned, in one text: its own words, whose tool it
+/// is and what the tool would be given. Codex names the server, so that says
+/// whose request this is whatever the server's own words say.
+pub(super) fn tool_call(params: &Value, agent: &str, subject: &mut chat::Subject) -> String {
     let meta = &params["_meta"];
-    let message = params["message"].as_str().unwrap_or_default().trim();
-    subject.heading = if child {
-        "Allow this MCP tool for a subagent?"
-    } else {
-        "Allow this MCP tool?"
+    subject.heading = format!("{agent} wants to use an MCP tool");
+    subject.reason = params["message"].as_str().unwrap_or_default().trim().into();
+    let mut description = passed_on(&params["message"]).unwrap_or_default();
+    let mut missing = Vec::new();
+    match passed_on(&meta["tool_name"]) {
+        Some(tool) => {
+            description.push_str(&format!("\nTool: {tool}"));
+            subject.detail("Tool", tool);
+        }
+        None => missing.push("which tool this is"),
     }
-    .into();
-    subject.reason = message.into();
-    let mut description = one_line(message);
-    if let Some(tool) = meta["tool_name"].as_str() {
-        let tool = one_line(tool);
-        description.push_str(&format!("\nTool: {tool}"));
-        subject.detail("Tool", tool);
-    }
-    match params["serverName"].as_str() {
-        Some(CONNECTORS) => {
-            if let Some(connector) = meta["connector_name"].as_str() {
-                let connector = one_line(connector);
+    if params["serverName"] == CONNECTORS {
+        match passed_on(&meta["connector_name"]) {
+            Some(connector) => {
                 description.push_str(&format!("\nConnector: {connector}"));
                 subject.detail("Connector", connector);
-            } else {
-                subject.unshown = "Codex didn\u{2019}t say which connector this is for.".into();
             }
+            None => missing.push("which connector this is for"),
         }
-        Some(server) => {
-            let server = one_line(server);
-            description.push_str(&format!("\nAsked for by the MCP server {server}."));
-            subject.detail("MCP server", server);
+    } else {
+        match passed_on(&params["serverName"]) {
+            Some(server) => {
+                description.push_str(&format!("\nAsked for by the MCP server {server}."));
+                subject.detail("MCP server", server);
+            }
+            None => missing.push("which MCP server this is for"),
         }
-        None => subject.unshown = "Codex didn\u{2019}t say which MCP server this is for.".into(),
     }
     let input = &meta["tool_params"];
     // It leaves the input out of a call without any, and so may a version
     // that doesn't send it.
-    if input.is_null() && subject.unshown.is_empty() {
-        subject.unshown = "Codex didn\u{2019}t say what the tool would be given.".into();
+    if input.is_null() {
+        missing.push("what the tool would be given");
     }
-    if !subject.unshown.is_empty() {
+    if !missing.is_empty() {
+        subject.unshown = missing
+            .iter()
+            .map(|what| format!("Codex didn\u{2019}t say {what}."))
+            .collect::<Vec<_>>()
+            .join(" ");
         description.push_str(&format!("\n{}", subject.unshown));
     }
     // A surface sets the text up to the first fence as prose and the rest as
@@ -107,11 +111,16 @@ pub(super) fn tool_call(params: &Value, child: bool, subject: &mut chat::Subject
     if input.is_null() {
         return description;
     }
-    if crate::chat::readable::is_empty(&input.to_string()) {
+    let json = input.to_string();
+    if crate::chat::readable::is_empty(&json) {
         subject.notes.push("The tool is given no input.".into());
         return description;
     }
     subject.literal = crate::chat::readable::value(input);
+    // A lone command reads as the command, which can be blank.
+    if subject.literal.trim().is_empty() {
+        subject.literal = json;
+    }
     description.push_str(&format!(
         "\n\n```text\n{}\n```",
         subject.literal.trim_end_matches('\n')

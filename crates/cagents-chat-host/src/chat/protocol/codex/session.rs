@@ -2417,7 +2417,7 @@ impl Codex {
                                     actions.extend(terms::lasting_tool_approvals(&params["_meta"]));
                                     if terms::asks_for_tool(&params["_meta"]) {
                                         tool_call = Some(terms::tool_title(params));
-                                        description = terms::tool_call(params, child, &mut subject);
+                                        description = terms::tool_call(params, agent, &mut subject);
                                     }
                                 }
                             }

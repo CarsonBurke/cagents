@@ -10254,6 +10254,7 @@ fn an_mcp_tool_can_be_allowed_for_as_long_as_codex_offers() {
     assert_eq!(
         offered(&step).unwrap().description,
         "Continue?\nAsked for by the MCP server fixture.\n\
+         Codex didn\u{2019}t say which tool this is. \
          Codex didn\u{2019}t say what the tool would be given."
     );
 
@@ -10315,6 +10316,7 @@ fn an_mcp_tool_approval_shows_what_the_tool_would_be_given() {
     assert_eq!(subject.literal, "berth: north quay\nvessels: 2");
     assert_eq!(request.kind, chat::RequestKind::Approval);
     assert_eq!(request.title, "MCP tool deploy");
+    assert_eq!(subject.heading, "Codex wants to use an MCP tool");
     assert_eq!(detail(&request, "MCP server").as_deref(), Some("fixture"));
     assert_eq!(detail(&request, "Tool").as_deref(), Some("deploy"));
     assert_eq!(request.main_answer().unwrap().id, "accept");
@@ -10365,8 +10367,13 @@ fn an_mcp_tool_approval_shows_what_the_tool_would_be_given() {
             whole.as_object_mut().unwrap().remove(key);
         }
     };
-    for key in ["tool_params", "serverName"] {
-        let request = asked(&without(key));
+    let blank = |key: &'static str| move |params: &mut Value| params["_meta"][key] = json!(" ");
+    for (key, request) in [
+        ("tool_params", asked(&without("tool_params"))),
+        ("serverName", asked(&without("serverName"))),
+        ("tool_name", asked(&without("tool_name"))),
+        ("a blank tool_name", asked(&blank("tool_name"))),
+    ] {
         assert!(request.main_answer().is_none(), "{key}");
         assert!(
             !request.subject.as_ref().unwrap().unshown.is_empty(),
@@ -10375,6 +10382,12 @@ fn an_mcp_tool_approval_shows_what_the_tool_would_be_given() {
     }
     let request = asked(&|params| params["_meta"]["tool_params"] = json!({}));
     assert!(request.main_answer().is_some());
+    // A blank command is still an input.
+    let request = asked(&|params| params["_meta"]["tool_params"] = json!({"command": ""}));
+    assert_eq!(
+        request.subject.as_ref().unwrap().literal,
+        r#"{"command":""}"#
+    );
 
     // Any other form is the server's own question.
     let request = asked(&|params| params["_meta"] = json!({"tool_params": {"a": 1}}));
