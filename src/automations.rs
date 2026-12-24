@@ -827,6 +827,20 @@ impl Definition {
             && self.precheck == other.precheck
     }
 
+    /// Whether `saved` is what the daemon kept of this one: it fills in what
+    /// a saved command is called and says.
+    pub fn saved_as(&self, saved: &Self) -> bool {
+        let (Some(command), Some(kept)) = (&self.command, &saved.command) else {
+            return self == saved;
+        };
+        command.same_run_as(kept)
+            && Self {
+                command: saved.command.clone(),
+                prompt: saved.prompt.clone(),
+                ..self.clone()
+            } == *saved
+    }
+
     /// A saved command's instructions are followed as they are when a run
     /// starts, so a copy of them taken at another time is no change.
     fn same_instructions_as(&self, other: &Self) -> bool {
@@ -1685,6 +1699,7 @@ mod tests {
         reworded.prompt = "Tidy up differently".into();
         reworded.command.as_mut().unwrap().name = "Tidy".into();
         assert!(reworded.same_execution_as(&runs));
+        assert!(reworded.saved_as(&runs) && !plain.saved_as(&runs));
         let saved = serde_json::to_value(&runs).unwrap();
         assert_eq!(serde_json::from_value::<Definition>(saved).unwrap(), runs);
 

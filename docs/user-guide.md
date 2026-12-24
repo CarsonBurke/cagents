@@ -1480,6 +1480,15 @@ hour, day, weekday or week, or on a cron expression. A time can be typed as `9`,
 city or region searches the known ones. The form shows when the schedule as
 entered runs next, in its timezone and, if that differs, in yours.
 
+Under **Instructions** you can choose a [saved command](#saved-commands) instead
+of writing them. Each run then follows the command as it is when the run starts,
+and the run's page names it. Only the instructions come from the command: the
+agent, its account and its permissions are the automation's own, so editing the
+command never lets the automation do more. A command that runs on a pull request
+or an issue, or whose instructions name `{{repo}}`, can't run this way. If the
+command is removed or starts asking for something the automation doesn't give it,
+the next run doesn't start, and the automation pauses and says why.
+
 **Permissions** lists what the chosen agent can be allowed, and says what
 becomes of a run that has to ask: nobody may be there, so it stops until you
 answer it, and later scheduled runs are skipped until then. Changing the agent
@@ -1999,7 +2008,9 @@ write a name such as `{{pr.url}}` or `{{input}}`; the editor lists the ones a
 command can use. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead.
-A command's page lists its recent runs; press one to open its agent.
+A command's page lists its recent runs; press one to open its agent. It also
+names the [automations](#scheduled-automations) that run it, as does the
+question before it is removed.
 Commands an agent asks to save wait under **Waiting for approval** until you
 approve or decline them.
 

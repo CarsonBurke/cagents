@@ -8014,3 +8014,61 @@ fn a_placeholder_goes_after_a_saved_prompt() {
         format!("{} {{branch}}", before.trim_end())
     );
 }
+
+/// A saved command takes the place of the instructions, asks for what it needs
+/// and names the automation; its own text is left to the daemon.
+#[test]
+fn an_automation_can_follow_a_saved_command() {
+    let command = |id: u128, name: &str, accepts, input_label: Option<&str>| commands::Summary {
+        id: Uuid::from_u128(id),
+        revision: 1,
+        name: name.into(),
+        description: String::new(),
+        accepts,
+        input_label: input_label.map(Into::into),
+        providers: Vec::new(),
+        created_by: commands::CreatedBy::User,
+        updated_at: 0,
+        last_run_at: None,
+    };
+    let (mut state, _) = editing(None, None);
+    state.set_commands(&[
+        command(1, "Weekly tidy", Accepts::Nothing, None),
+        command(2, "Look into", Accepts::Nothing, Some("Focus")),
+        command(3, "Review PR", Accepts::PullRequest, None),
+    ]);
+    state.draft.as_mut().unwrap().name.clear();
+    state.update(Action::Command(Some(Uuid::from_u128(2))));
+    assert!(state.draft_dirty());
+    assert!(state.update(Action::Save).is_none());
+    assert!(state.error.as_deref().unwrap().contains("Focus"));
+
+    state.update(Action::CommandInput("flaky tests".into()));
+    let Some(Effect::Request {
+        request: Request::Edit { definition, .. },
+        ..
+    }) = state.update(Action::Save)
+    else {
+        panic!("it is saved");
+    };
+    assert_eq!(definition.name, "Look into");
+    assert_eq!(definition.prompt, "");
+    let choice = definition.command.clone().unwrap();
+    assert_eq!(choice.id, Uuid::from_u128(2));
+    assert_eq!(choice.input.as_deref(), Some("flaky tests"));
+
+    // The daemon fills in what the command says, and it is the same save.
+    let mut kept = definition.clone();
+    kept.prompt = "Look into: flaky tests".into();
+    kept.command.as_mut().unwrap().name = "Look into it".into();
+    assert!(definition.saved_as(&kept));
+
+    // What starts it may need instructions of its own.
+    state.pending = None;
+    state.update(Action::Trigger(PERMISSION_PROMPT));
+    let draft = state.draft.as_ref().unwrap();
+    assert!(draft.runs_command().is_none());
+    // What was asked of one command isn't said to another.
+    state.update(Action::Command(Some(Uuid::from_u128(1))));
+    assert_eq!(state.draft.as_ref().unwrap().command_input, "");
+}

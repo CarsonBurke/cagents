@@ -489,7 +489,7 @@ fn names(state: &State) -> Vec<String> {
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
 
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut element = state.view();
+    let mut element = state.view(&[]);
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -644,7 +644,7 @@ fn texts(state: &State, width: f32) -> Vec<String> {
     }
 
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut element = state.view();
+    let mut element = state.view(&[]);
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,

@@ -52,6 +52,12 @@ impl State {
     fn run_facts(&self, run: &RunDetail, calendar: &Calendar) -> String {
         let firing = &run.firing;
         let mut facts = vec![run_origin(firing, calendar)];
+        facts.extend(
+            firing
+                .command
+                .as_ref()
+                .map(|command| format!("Command: {command}")),
+        );
         if let Some(started) = firing.started_ms {
             facts.push(format!("Started {}", moment(calendar, started)));
             if let Some(finished) = firing.finished_ms {

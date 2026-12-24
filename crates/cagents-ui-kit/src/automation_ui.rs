@@ -7,11 +7,13 @@ use crate::{
     agent::Provider,
     agent_execution::{Agent, Origin, Spec, Surface, Target},
     automations::{
-        Automation, Definition, Firing, HistoryCursor, PromptScope, Request, Response, RunDetail,
-        Schedule, SchedulePattern, SessionMode, Summary, Visibility, When, builtin,
+        Automation, CommandChoice, Definition, Firing, HistoryCursor, PromptScope, Request,
+        Response, RunDetail, Schedule, SchedulePattern, SessionMode, Summary, Visibility, When,
+        builtin,
         prompts::{Decision, Outcome},
     },
     candidates::steward::MAX_AT_ONCE,
+    commands::{self, Accepts},
     design::space,
     ui_controls::Calendar,
 };
@@ -227,6 +229,11 @@ pub enum Action {
     ToggleLaunchSettings,
     /// Shows or hides the prompt the open run's agent was sent.
     ToggleRunPrompt,
+    /// Has its runs follow this saved command, or the instructions written
+    /// in the form.
+    Command(Option<Uuid>),
+    /// Types what the saved command asks for.
+    CommandInput(String),
     Prompt(text_editor::Action),
     PromptCursor(text_editor::Cursor),
     Shell(text_editor::Action),
@@ -601,6 +608,8 @@ struct DraftValues {
     reuse_minutes: Option<u32>,
     precheck: bool,
     prompt: String,
+    command: Option<Uuid>,
+    command_input: String,
     shell: String,
 }
 
@@ -655,6 +664,13 @@ pub struct Draft {
     /// The built-in it began as, which saving keeps.
     builtin: Option<builtin::Reference>,
     prompt: text_editor::Content<cosmic::Renderer>,
+    /// The saved command its runs follow instead of `prompt`, while what
+    /// starts it lets one; see [`Draft::runs_command`].
+    command: Option<Uuid>,
+    /// What it is called, which names an automation nobody named.
+    command_name: String,
+    /// What that command asks for.
+    command_input: String,
     /// Whether the person has put the cursor somewhere in the prompt.
     cursor_placed: bool,
     shell: text_editor::Content<cosmic::Renderer>,
@@ -707,6 +723,9 @@ impl Draft {
             precheck: false,
             advanced: false,
             prompt: text_editor::Content::new(),
+            command: None,
+            command_name: String::new(),
+            command_input: String::new(),
             cursor_placed: false,
             shell: text_editor::Content::new(),
             targets: targets.to_vec(),
@@ -813,6 +832,17 @@ impl Draft {
         self.reuse = definition.session_mode == SessionMode::Reuse;
         self.reuse_minutes = definition.reuse_minutes;
         self.prompt = text_editor::Content::with_text(&definition.prompt);
+        self.command = definition.command.as_ref().map(|command| command.id);
+        self.command_name = definition
+            .command
+            .as_ref()
+            .map(|command| command.name.clone())
+            .unwrap_or_default();
+        self.command_input = definition
+            .command
+            .as_ref()
+            .and_then(|command| command.input.clone())
+            .unwrap_or_default();
         self.builtin = definition.builtin.clone();
         self.precheck = definition.precheck.is_some();
         if let Some(precheck) = &definition.precheck {
@@ -928,6 +958,8 @@ impl Draft {
             reuse_minutes: self.reuse_minutes,
             precheck: self.precheck,
             prompt: self.prompt.text(),
+            command: self.command,
+            command_input: self.command_input.clone(),
             shell: self.shell.text(),
         }
     }
@@ -993,6 +1025,55 @@ impl Draft {
     /// Whether items of the steward queue start its runs.
     fn stewards(&self) -> bool {
         self.trigger == STEWARD_QUEUE
+    }
+
+    /// Whether its runs may follow a saved command. What answers a permission
+    /// prompt or takes an item off the steward queue needs instructions
+    /// written for that.
+    fn takes_command(&self) -> bool {
+        !self.answers_prompts() && !self.stewards()
+    }
+
+    /// The saved command its runs follow, if they follow one.
+    fn runs_command(&self) -> Option<Uuid> {
+        self.command.filter(|_| self.takes_command())
+    }
+
+    /// The saved command `id` as its runs would follow it: on what is typed
+    /// here, where it asks for something. One no longer among `commands`
+    /// stays as it was saved.
+    fn command_choice(
+        &self,
+        id: Uuid,
+        commands: &[commands::Summary],
+    ) -> Result<CommandChoice, String> {
+        let Some(command) = commands.iter().find(|command| command.id == id) else {
+            return self
+                .saved_command(id)
+                .cloned()
+                .ok_or_else(|| "That command was removed. Choose another".into());
+        };
+        let input = match &command.input_label {
+            Some(label) if self.command_input.trim().is_empty() => {
+                return Err(format!("Fill in “{label}”, which the command asks for"));
+            }
+            Some(_) => Some(self.command_input.clone()),
+            None => None,
+        };
+        Ok(CommandChoice {
+            id,
+            name: command.name.clone(),
+            input,
+        })
+    }
+
+    /// The saved command `id` as the automation being edited has it.
+    fn saved_command(&self, id: Uuid) -> Option<&CommandChoice> {
+        self.saved
+            .as_deref()?
+            .command
+            .as_ref()
+            .filter(|command| command.id == id)
     }
 
     /// Whether its runs may go on in one agent. Each item of the steward
@@ -1069,9 +1150,12 @@ impl Draft {
         }
     }
 
-    /// A name made of how the instructions begin, so that one needn't be
-    /// typed; empty while they are.
+    /// A name made of how the instructions begin, or the saved command's, so
+    /// that one needn't be typed; empty while they are.
     fn suggested_name(&self) -> String {
+        if self.runs_command().is_some() {
+            return self.command_name.clone();
+        }
         self.prompt
             .lines()
             .map(|line| name_from(&line.text))
@@ -1181,7 +1265,7 @@ impl Draft {
     /// filled in.
     fn refused_for_hidden_setting(&self, models: &Models) -> bool {
         self.launch.check(self.models(models)).is_err()
-            || (!self.prompt.text().trim().is_empty()
+            || ((self.runs_command().is_some() || !self.prompt.text().trim().is_empty())
                 && self.target.is_some()
                 && (self.trigger != 0 || self.schedule().is_ok()))
     }
@@ -1252,7 +1336,11 @@ impl Draft {
         Ok(Schedule { pattern, timezone })
     }
 
-    fn definition(&self, models: &Models) -> Result<Definition, String> {
+    fn definition(
+        &self,
+        models: &Models,
+        commands: &[commands::Summary],
+    ) -> Result<Definition, String> {
         self.launch.check(self.models(models))?;
         let when = match self.trigger {
             PERMISSION_PROMPT => When::PermissionPrompt { scope: self.scope },
@@ -1277,12 +1365,20 @@ impl Draft {
             .target
             .and_then(|index| self.targets.get(index))
             .ok_or("Choose the project it works in")?;
-        if self.prompt.text().trim().is_empty() {
+        let command = self
+            .runs_command()
+            .map(|id| self.command_choice(id, commands))
+            .transpose()?;
+        if command.is_none() && self.prompt.text().trim().is_empty() {
             return Err("Say what the agent should do".into());
         }
         let value = Definition {
             name: self.effective_name(),
-            prompt: self.prompt.text(),
+            // The daemon fills in the command's own.
+            prompt: match &command {
+                Some(_) => String::new(),
+                None => self.prompt.text(),
+            },
             agent: Spec {
                 provider: provider(self.provider),
                 account: account.cloned(),
@@ -1308,6 +1404,7 @@ impl Draft {
             },
             reuse_minutes: self.reuse_minutes.filter(|_| self.reuses()),
             account_chosen: self.account_chosen,
+            command,
             precheck: if self.precheck && self.takes_precheck() {
                 Some(crate::automations::Precheck {
                     command: self.shell.text(),
@@ -1555,6 +1652,8 @@ pub struct State {
     targets: Vec<TargetChoice>,
     accounts: Vec<AccountChoice>,
     models: Models,
+    /// The saved commands an automation can run, as the window last read them.
+    commands: Vec<commands::Summary>,
     archived_accounts: Vec<AccountChoice>,
     /// The accounts runs named that were not among them, which were asked
     /// for once; see [`State::take_unlisted_account`].
@@ -1959,6 +2058,21 @@ impl State {
         self.models = models;
     }
 
+    /// The saved commands as the window has them now. An open editor offers
+    /// them too.
+    pub fn set_commands(&mut self, commands: &[commands::Summary]) {
+        self.commands = commands.to_vec();
+    }
+
+    /// What the automations that run the saved command `id` are called.
+    pub fn running_command(&self, id: Uuid) -> Vec<&str> {
+        self.rows
+            .iter()
+            .filter(|automation| automation.command == Some(id))
+            .map(|automation| automation.name.as_str())
+            .collect()
+    }
+
     /// Whether `action` opens a draft, which copies the targets, accounts and
     /// models of the last [`State::set_choices`]: they must be current then,
     /// and only then.
@@ -2042,6 +2156,8 @@ impl State {
             | Action::Effort(..)
             | Action::ShowAgent(..)
             | Action::Reuse(..)
+            | Action::Command(..)
+            | Action::CommandInput(..)
             | Action::Precheck(..) => self.draft.is_some(),
             Action::ReuseTime(index) => self
                 .draft
@@ -2111,7 +2227,7 @@ impl State {
     /// Sends the draft to be saved over the revision it is based on.
     fn save(&mut self) -> Option<Effect> {
         let draft = self.draft.as_mut()?;
-        match draft.definition(&self.models) {
+        match draft.definition(&self.models, &self.commands) {
             Ok(definition) => {
                 if draft.base.is_some() {
                     // As the daemon settles it before saving.
@@ -2151,8 +2267,13 @@ impl State {
             && draft
                 .sent
                 .last()
-                .filter(|sent| draft.saved.as_deref() != Some(*sent))
-                .is_some_and(|sent| *sent == current.definition)
+                .filter(|sent| {
+                    !draft
+                        .saved
+                        .as_ref()
+                        .is_some_and(|saved| sent.saved_as(saved))
+                })
+                .is_some_and(|sent| sent.saved_as(&current.definition))
     }
 
     /// An edit was refused, and `result` is the automation as it is now. One
@@ -2167,7 +2288,10 @@ impl State {
                 let changed = current.revision != *revision;
                 *revision = current.revision;
                 let edited = draft.saved.as_deref() != Some(&current.definition)
-                    && !draft.sent.contains(&current.definition);
+                    && !draft
+                        .sent
+                        .iter()
+                        .any(|sent| sent.saved_as(&current.definition));
                 draft.saved = Some(Box::new(current.definition.clone()));
                 self.selected = Some(*current);
                 changed.then_some(edited)
@@ -4009,6 +4133,26 @@ impl State {
                     draft.shell.move_to(cursor);
                 }
             }
+            Action::Command(command) => {
+                if let Some(draft) = &mut self.draft
+                    && draft.command != command
+                {
+                    draft.command = command;
+                    draft.command_name = command
+                        .and_then(|id| self.commands.iter().find(|listed| listed.id == id))
+                        .map(|listed| listed.name.clone())
+                        .unwrap_or_default();
+                    // What one command asks for says nothing to another.
+                    draft.command_input = command
+                        .and_then(|id| draft.saved_command(id)?.input.clone())
+                        .unwrap_or_default();
+                }
+            }
+            Action::CommandInput(input) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.command_input = input;
+                }
+            }
             Action::Prompt(action) => {
                 if let Some(draft) = &mut self.draft {
                     // Scrolling a prompt places no cursor in it.
@@ -4578,7 +4722,12 @@ impl State {
             if let Some(limit) = self.edit_limit() {
                 content = content.push(crate::design::caption(limit));
             }
-            content = content.push(draft.view(&self.models, &self.turned_off, self.steward_queue));
+            content = content.push(draft.view(
+                &self.models,
+                &self.commands,
+                &self.turned_off,
+                self.steward_queue,
+            ));
         } else {
             if self.run.is_none() {
                 if !self.is_all_history() {

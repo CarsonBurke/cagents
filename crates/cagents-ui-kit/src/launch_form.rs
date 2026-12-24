@@ -101,7 +101,7 @@ pub fn section<'a, Message: 'a>(
 /// One choice of a form: its name, and the control at the end of the line, or
 /// beneath the name where the line can't hold both.
 pub fn row<'a, Message: 'a>(
-    label: &'static str,
+    label: impl Into<std::borrow::Cow<'a, str>>,
     control: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     crate::ui_controls::labeled_controls(crate::design::body(label), [control.into()])

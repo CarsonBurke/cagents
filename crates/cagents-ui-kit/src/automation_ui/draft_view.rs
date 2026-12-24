@@ -60,16 +60,10 @@ impl Draft {
     pub(super) fn view<'a>(
         &'a self,
         models: &'a Models,
+        commands: &'a [commands::Summary],
         turned_off: &BTreeSet<Provider>,
         steward_queue: bool,
     ) -> Element<'a, Action> {
-        let what: Element<'a, Action> =
-            crate::ui_controls::field::editor("What the agent should do", &self.prompt)
-                .id(draft_editor_focus_id())
-                .on_action(Action::Prompt)
-                .on_cursor(Action::PromptCursor)
-                .height(120)
-                .into();
         // One saved on it still shows what starts it without the queue.
         let triggers = if steward_queue || self.stewards() {
             TRIGGERS.len()
@@ -196,7 +190,7 @@ impl Draft {
         fields = fields.extend([
             widget::column::with_children(vec![
                 crate::design::heading("What the agent should do").into(),
-                what,
+                self.instructions(commands),
             ])
             .spacing(space::S)
             .into(),
@@ -237,6 +231,86 @@ impl Draft {
             .max_width(FORM_WIDTH)
             .width(Length::Fill)
             .into()
+    }
+}
+
+impl Draft {
+    /// What its agent is told: written here, or a saved command's own
+    /// instructions.
+    fn instructions<'a>(&'a self, commands: &'a [commands::Summary]) -> Element<'a, Action> {
+        let chosen = self.runs_command();
+        let mut part = widget::column::with_capacity(3)
+            .spacing(space::S)
+            .width(Length::Fill)
+            .push_maybe(self.command_picker(commands));
+        let Some(id) = chosen else {
+            return part
+                .push(
+                    crate::ui_controls::field::editor("What the agent should do", &self.prompt)
+                        .id(draft_editor_focus_id())
+                        .on_action(Action::Prompt)
+                        .on_cursor(Action::PromptCursor)
+                        .height(120),
+                )
+                .into();
+        };
+        let listed = commands.iter().find(|command| command.id == id);
+        if let Some(label) = listed.and_then(|command| command.input_label.as_deref()) {
+            part = part.push(form_row(
+                label,
+                widget::container(
+                    crate::ui_controls::field::text("", &self.command_input)
+                        .name(label)
+                        .on_input(Action::CommandInput),
+                )
+                .width(ROW_FIELD_WIDTH),
+            ));
+        }
+        part.push(crate::design::caption(
+            "Each run follows the command's instructions as they are then. Its agent, account and permissions are the ones chosen here, not the command's.",
+        ))
+        .into()
+    }
+
+    /// Chooses between instructions written here and the saved commands that
+    /// can run by themselves; nothing while there are none.
+    fn command_picker<'a>(
+        &'a self,
+        commands: &'a [commands::Summary],
+    ) -> Option<Element<'a, Action>> {
+        if !self.takes_command() {
+            return None;
+        }
+        let mut names = vec!["Written here".to_owned()];
+        let mut ids = vec![None];
+        for command in commands {
+            if command.accepts == Accepts::Nothing {
+                names.push(command.name.clone());
+                ids.push(Some(command.id));
+            }
+        }
+        // The one it has stays listed, to be seen and changed.
+        if let Some(id) = self.command.filter(|id| !ids.contains(&Some(*id))) {
+            let listed = commands.iter().find(|command| command.id == id);
+            names.push(match listed {
+                Some(command) => format!("{} (can't run by itself now)", command.name),
+                // Not read yet.
+                None if commands.is_empty() => self.command_name.clone(),
+                None => format!("{} (removed)", self.command_name),
+            });
+            ids.push(Some(id));
+        }
+        if ids.len() == 1 {
+            return None;
+        }
+        let selected = ids.iter().position(|id| *id == self.command);
+        Some(form_row(
+            "Instructions",
+            crate::ui_controls::field::select(names, selected, move |index| {
+                Action::Command(ids.get(index).copied().flatten())
+            })
+            .name("Instructions"),
+        ))
     }
 }
 

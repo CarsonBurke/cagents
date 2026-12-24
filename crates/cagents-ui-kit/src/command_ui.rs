@@ -1084,6 +1084,45 @@ fn error_text<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a
         .into()
 }
 
+/// The automations that run a command, in words.
+struct Users {
+    names: String,
+    one: bool,
+}
+
+impl Users {
+    /// What saving an edit of the command's instructions does to them.
+    fn follow(&self) -> String {
+        format!(
+            "{} {} these instructions from the next run on.",
+            self.names,
+            if self.one { "follows" } else { "follow" }
+        )
+    }
+
+    /// What removing the command does to them.
+    fn stop(&self) -> String {
+        format!(
+            " {} {} it and will pause at the next run.",
+            self.names,
+            if self.one { "runs" } else { "run" }
+        )
+    }
+}
+
+fn users(automations: &[&str]) -> Option<Users> {
+    let names = match automations {
+        [] => return None,
+        [one] => (*one).to_owned(),
+        [one, other] => format!("{one} and {other}"),
+        [one, other, rest @ ..] => format!("{one}, {other} and {} more", rest.len()),
+    };
+    Some(Users {
+        names,
+        one: automations.len() == 1,
+    })
+}
+
 fn fact<'a>(label: &'static str, value: Element<'a, Action>) -> Element<'a, Action> {
     widget::column::with_children(vec![crate::design::caption(label).into(), value])
         .spacing(space::XXS)
@@ -1115,8 +1154,10 @@ fn row_button<'a>(
 }
 
 impl State {
-    pub fn view(&self) -> Element<'_, Action> {
-        crate::ui_controls::responsive(move |size| self.view_layout(size)).into()
+    /// The pane. `automations` are called what runs the open command.
+    pub fn view(&self, automations: &[&str]) -> Element<'_, Action> {
+        let users = users(automations);
+        crate::ui_controls::responsive(move |size| self.view_layout(size, users.as_ref())).into()
     }
 
     /// The pane's view switcher, with Commands selected. Leaving for another
@@ -1171,11 +1212,11 @@ impl State {
             .into()
     }
 
-    fn view_layout(&self, size: cosmic::iced::Size) -> Element<'_, Action> {
+    fn view_layout(&self, size: cosmic::iced::Size, users: Option<&Users>) -> Element<'_, Action> {
         let side_by_side = size.width >= SIDE_BY_SIDE_WIDTH;
         let body: Element<'_, Action> = if self.draft.is_some() {
             // The editor takes the whole pane: it has two columns of its own.
-            self.detail(size.width, false)
+            self.detail(size.width, false, users)
         } else if side_by_side {
             widget::row::with_children(vec![
                 widget::container(self.list())
@@ -1183,14 +1224,14 @@ impl State {
                     .height(Length::Fill)
                     .into(),
                 crate::design::vertical_rule(),
-                widget::container(self.detail(size.width - LIST_WIDTH, true))
+                widget::container(self.detail(size.width - LIST_WIDTH, true, users))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into(),
             ])
             .into()
         } else if self.is_open() {
-            self.detail(size.width, false)
+            self.detail(size.width, false, users)
         } else {
             // What came of the last request has no page to be told on.
             widget::column::with_capacity(2)
@@ -1324,12 +1365,12 @@ impl State {
     }
 
     /// The page of what is open, `beside` the list or in its place.
-    fn detail(&self, width: f32, beside: bool) -> Element<'_, Action> {
+    fn detail(&self, width: f32, beside: bool, users: Option<&Users>) -> Element<'_, Action> {
         let column = widget::column::with_capacity(2)
             .spacing(space::L)
             .push_maybe(self.told());
         let content: Element<'_, Action> = if let Some(draft) = &self.draft {
-            self.draft_view(draft, width)
+            self.draft_view(draft, width, users)
         } else {
             match &self.open {
                 Open::Nothing => crate::design::caption(if self.rows.is_empty() {
@@ -1339,7 +1380,7 @@ impl State {
                 })
                 .into(),
                 Open::Reading(_) => crate::design::caption("Loading…").into(),
-                Open::Command(command) => self.command_view(command, width),
+                Open::Command(command) => self.command_view(command, width, users),
             }
         };
         let mut page = column.push(content);
@@ -1434,7 +1475,12 @@ impl State {
             .into()
     }
 
-    fn command_view<'a>(&'a self, command: &'a Command, width: f32) -> Element<'a, Action> {
+    fn command_view<'a>(
+        &'a self,
+        command: &'a Command,
+        width: f32,
+        users: Option<&Users>,
+    ) -> Element<'a, Action> {
         let busy = self.busy();
         let definition = &command.definition;
         let mut column = widget::column::with_capacity(8).spacing(space::L);
@@ -1453,8 +1499,9 @@ impl State {
                 widget::container(
                     widget::column::with_children(vec![
                         crate::design::body(format!(
-                            "Remove {}? Runs already started keep going, and their history stays.",
-                            definition.name
+                            "Remove {}? Runs already started keep going, and their history stays.{}",
+                            definition.name,
+                            users.map(Users::stop).unwrap_or_default()
                         ))
                         .into(),
                         widget::row::with_children(vec![
@@ -1496,7 +1543,12 @@ impl State {
                 .wrap(),
             );
         }
-        let facts = self.definition_facts(definition);
+        let facts = widget::column::with_capacity(2)
+            .push(self.definition_facts(definition))
+            .push_maybe(
+                users.map(|users| fact("Used by", crate::design::body(users.names.clone()).into())),
+            )
+            .spacing(space::M);
         let history = self.history_view();
         column = if width >= 820.0 {
             column.push(
@@ -1570,7 +1622,12 @@ impl State {
         fact("Recent runs", rows)
     }
 
-    fn draft_view<'a>(&'a self, draft: &'a Draft, width: f32) -> Element<'a, Action> {
+    fn draft_view<'a>(
+        &'a self,
+        draft: &'a Draft,
+        width: f32,
+        users: Option<&Users>,
+    ) -> Element<'a, Action> {
         use crate::launch_form::section;
         let busy = self.busy();
         let mut command = widget::column::with_children(vec![
@@ -1611,7 +1668,12 @@ impl State {
                     .on_action(Action::Prompt)
                     .height(200),
             )
-            .push(crate::design::caption(draft.placeholders()));
+            .push(crate::design::caption(draft.placeholders()))
+            .push_maybe(
+                users
+                    .filter(|_| draft.base.is_some())
+                    .map(|users| crate::design::caption(users.follow())),
+            );
 
         let offered = |current: usize| {
             (0..PROVIDERS.len())

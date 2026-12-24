@@ -143,6 +143,7 @@ impl Cagents {
                     .commands
                     .pane
                     .set_catalog(&self.commands.rows, self.commands.catalog.clone());
+                self.automation_ui.set_commands(&self.commands.rows);
                 // An open palette lists the commands as they are now.
                 self.show_read_commands();
                 let reread = if std::mem::take(&mut self.commands.stale) {
@@ -265,6 +266,8 @@ impl Cagents {
     /// it is closed.
     pub(super) fn show_commands(&mut self) -> Task<Message> {
         self.automation_ui.show_commands();
+        // Which automations run a command is said on its page.
+        self.automation_ui.read_list_later();
         self.refresh_command_choices();
         let _ = self
             .commands
@@ -301,9 +304,12 @@ impl Cagents {
     }
 
     pub(super) fn command_pane_view(&self) -> Element<'_, Message> {
-        self.commands
-            .pane
-            .view()
+        let pane = &self.commands.pane;
+        let users = pane
+            .open_command()
+            .map(|command| self.automation_ui.running_command(command))
+            .unwrap_or_default();
+        pane.view(&users)
             .map(|action| Message::Commands(Action::Pane(action)))
     }
 }

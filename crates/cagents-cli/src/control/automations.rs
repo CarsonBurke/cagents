@@ -108,6 +108,10 @@ pub(super) fn execute_with_context(
                 automation.revision,
                 automation.definition.name
             );
+            if let Some(command) = &automation.definition.command {
+                human.push_str("\nruns the saved command ");
+                human.push_str(&command.name);
+            }
             if let Some(why) = automation
                 .paused_because
                 .as_ref()

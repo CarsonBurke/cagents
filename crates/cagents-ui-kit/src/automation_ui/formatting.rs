@@ -141,6 +141,20 @@ pub(super) fn launch_description<'a>(
             ),
         ));
     }
+    if let Some(command) = &definition.command {
+        facts.push((
+            "Command",
+            format!(
+                "{}{}\nEach run follows its instructions as they are then. Below is how they read when this was last saved.",
+                command.name,
+                command
+                    .input
+                    .as_ref()
+                    .map(|input| format!(" · {input}"))
+                    .unwrap_or_default()
+            ),
+        ));
+    }
     facts.push(("Instructions", definition.prompt.clone()));
     widget::column::with_children(facts.into_iter().map(|(name, value)| {
         widget::row::with_children(vec![
