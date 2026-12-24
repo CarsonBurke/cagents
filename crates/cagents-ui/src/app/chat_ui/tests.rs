@@ -41711,6 +41711,10 @@ fn held_prompts_wait_for_the_conversation_to_show_whether_it_has_them() {
     assert_eq!(runtime.followups.len(), 1, "held, in the queue");
     assert!(runtime.restored_wait.is_some());
     assert_eq!(
+        runtime.queue_title(1),
+        "Queued · 1 · checking whether the agent already has this"
+    );
+    assert_eq!(
         app.persistent_workspace().chat_update_held[&card],
         held,
         "still saved as it was"

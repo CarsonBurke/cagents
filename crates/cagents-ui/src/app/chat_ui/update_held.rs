@@ -310,6 +310,17 @@ impl Runtime {
         first
     }
 
+    /// Whether an idle conversation's queue stands still only until it is
+    /// known whether the prompts an update held were already sent.
+    pub(super) fn checks_restored_prompts(&self) -> bool {
+        self.restored_wait.is_some()
+            && !self.snapshot.busy
+            && self
+                .followups
+                .iter()
+                .any(|followup| followup.restored == Some(Restored::Unchecked))
+    }
+
     /// Lets go of the restored prompts `snapshot` shows already sent, or
     /// makes them this window's to send once it can show they are not, or
     /// never will. Called as they are about to go.
