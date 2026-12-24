@@ -6,12 +6,12 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::{
-        Arc, MutexGuard, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use rusqlite::{Connection, OpenFlags, hooks::Wal};
+use rusqlite::{Connection, hooks::Wal};
 
 use super::{HostWrites, Registry};
 
@@ -25,6 +25,12 @@ pub(super) struct Unsynced {
     committed: AtomicU64,
     /// The highest of those known to have reached the disk.
     synced: AtomicU64,
+    /// Whether a sync failed since the log was last emptied. Locked while
+    /// syncing, so that nobody takes the sync after a failed one for a good one.
+    failed: Mutex<bool>,
+    /// The log's length in pages at which a commit checkpoints it, as the
+    /// connection was opened with.
+    checkpoint_at: OnceLock<i64>,
 }
 
 impl Unsynced {
@@ -34,15 +40,21 @@ impl Unsynced {
             wal: OnceLock::new(),
             committed: AtomicU64::new(0),
             synced: AtomicU64::new(0),
+            failed: Mutex::new(false),
+            checkpoint_at: OnceLock::new(),
         }
     }
 
-    fn open_wal(&self) -> std::io::Result<()> {
+    fn open_log(&self) -> std::io::Result<File> {
+        let mut wal = self.database.as_os_str().to_owned();
+        wal.push("-wal");
+        File::open(wal)
+    }
+
+    /// Only for a thread that holds the registry.
+    fn keep_log_open(&self) -> std::io::Result<()> {
         if self.wal.get().is_none() {
-            let mut wal = self.database.as_os_str().to_owned();
-            wal.push("-wal");
-            // Only a thread that holds the registry gets here.
-            let _ = self.wal.set(File::open(wal)?);
+            let _ = self.wal.set(self.open_log()?);
         }
         Ok(())
     }
@@ -60,28 +72,56 @@ impl Unsynced {
         }
         #[cfg(test)]
         super::pause(super::Pause::BeforeSync);
-        self.wal
+        let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
+        if self.synced.load(Ordering::Acquire) >= committed {
+            // Whoever synced meanwhile did it for this one too.
+            return Ok(());
+        }
+        let committed = self.committed.load(Ordering::Acquire);
+        if *failed {
+            self.empty_log()?;
+        } else if let Err(error) = self
+            .wal
             .get()
             .ok_or("the registry's log is not open")?
             .sync_data()
-            .map_err(|error| error.to_string())?;
+        {
+            *failed = true;
+            return Err(error.to_string());
+        }
+        *failed = false;
         self.synced.fetch_max(committed, Ordering::AcqRel);
         Ok(())
+    }
+
+    /// Makes what the log holds durable once syncing it has failed. The kernel
+    /// reports a failed write once and may then take the lost pages for
+    /// written, so syncing again proves nothing. Moving everything into the
+    /// database writes it anew. The log has to go too: what the disk has of
+    /// it could otherwise put older pages back after a power loss.
+    ///
+    /// This one keeps other writers out, for as long as it takes.
+    fn empty_log(&self) -> Result<(), String> {
+        let busy: bool = super::schema::connect(&self.database, false)?
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        if busy {
+            return Err("the registry is in use, so its log could not be emptied".into());
+        }
+        self.open_log()
+            .and_then(|log| log.sync_all())
+            .map_err(|error| error.to_string())
     }
 
     /// Moves the log into the database from a connection of its own, which
     /// blocks neither readers nor writers. Another one at work, or a reader
     /// of an old snapshot, leaves the rest for the next.
-    fn checkpoint(&self) -> rusqlite::Result<()> {
+    fn checkpoint(&self) -> Result<(), String> {
         #[cfg(test)]
         super::pause(super::Pause::BeforeCheckpoint);
-        Connection::open_with_flags(
-            &self.database,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?
-        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+        super::schema::connect(&self.database, false)?
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -122,7 +162,7 @@ pub(in crate::host) struct LateSync<'a> {
 struct Relaxed {
     /// Its changed rows when it was locked.
     changes: u64,
-    /// The log's length in pages at which a commit checkpoints it.
+    /// See [`Unsynced::checkpoint_at`].
     checkpoint_at: i64,
 }
 
@@ -131,13 +171,21 @@ impl Relaxed {
         // Opened first: a commit that can't be synced later must wait itself.
         registry
             .unsynced
-            .open_wal()
+            .keep_log_open()
             .map_err(|error| error.to_string())?;
-        Self::relax(&registry.db).map_err(|error| error.to_string())
+        Self::relax(&registry.db, &registry.unsynced.checkpoint_at)
+            .map_err(|error| error.to_string())
     }
 
-    fn relax(db: &Connection) -> rusqlite::Result<Self> {
-        let checkpoint_at = db.pragma_query_value(None, "wal_autocheckpoint", |row| row.get(0))?;
+    fn relax(db: &Connection, checkpoint_at: &OnceLock<i64>) -> rusqlite::Result<Self> {
+        // Read once: the hook below reads as 0, should it ever fail to go.
+        let checkpoint_at = match checkpoint_at.get() {
+            Some(pages) => *pages,
+            None => {
+                let pages = db.pragma_query_value(None, "wal_autocheckpoint", |row| row.get(0))?;
+                *checkpoint_at.get_or_init(|| pages)
+            }
+        };
         db.pragma_update(None, "synchronous", "NORMAL")?;
         // Takes the place of SQLite's own checkpoints.
         LOG_PAGES.set(0);
@@ -234,7 +282,7 @@ impl HostWrites<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc, sync::Mutex};
+    use std::{cell::Cell, rc::Rc, sync::TryLockError};
 
     use super::super::{Pause, pause_at};
     use super::*;
@@ -253,13 +301,32 @@ mod tests {
         (Arc::new(Mutex::new(registry)), directory)
     }
 
-    fn edit(registry: &mut Registry) {
+    /// Opens a project, and returns where it is.
+    fn edit(registry: &mut Registry) -> String {
+        let repository = format!("/late-sync/{}", uuid::Uuid::new_v4());
         let edit = ModelEdit::OpenProject {
-            repository: format!("/late-sync/{}", uuid::Uuid::new_v4()).into(),
+            repository: repository.as_str().into(),
             name: "Edit".into(),
             kind: Default::default(),
         };
         assert!(registry.apply(&edit).unwrap().changed);
+        repository
+    }
+
+    /// Whether the database has the project without its log.
+    fn moved(directory: &tempfile::TempDir, repository: &str) -> bool {
+        let alone = tempfile::tempdir().unwrap();
+        let copy = alone.path().join("model.sqlite3");
+        std::fs::copy(directory.path().join("model.sqlite3"), &copy).unwrap();
+        // It may lack even the table.
+        Connection::open(&copy)
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE repository=?1)",
+                [repository],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
     }
 
     fn setting(registry: &Registry, pragma: &str) -> i64 {
@@ -274,7 +341,11 @@ mod tests {
     fn watch(at: Pause, registry: &Arc<Mutex<Registry>>, reached: &Rc<Cell<usize>>) {
         let (registry, reached) = (registry.clone(), reached.clone());
         pause_at(at, move || {
-            assert!(registry.try_lock().is_ok(), "the registry is still locked");
+            // A writer that panicked leaves it poisoned, though unlocked.
+            assert!(
+                !matches!(registry.try_lock(), Err(TryLockError::WouldBlock)),
+                "the registry is still locked"
+            );
             reached.set(reached.get() + 1);
         });
     }
@@ -306,8 +377,6 @@ mod tests {
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut writes = Registry::lock_syncing_late(&registry);
             edit(&mut writes);
-            drop(writes);
-            let _writes = Registry::lock_syncing_late(&registry);
             panic!("fixture");
         }));
         assert!(unwound.is_err());
@@ -319,7 +388,7 @@ mod tests {
     /// A checkpoint waits for the disk twice, so it too leaves the lock first.
     #[test]
     fn a_due_checkpoint_runs_once_the_registry_is_unlocked() {
-        let (registry, _directory) = registry();
+        let (registry, directory) = registry();
         registry
             .lock()
             .unwrap()
@@ -329,39 +398,34 @@ mod tests {
         let checkpointed = Rc::new(Cell::new(0));
         watch(Pause::BeforeCheckpoint, &registry, &checkpointed);
         let mut writes = Registry::lock_syncing_late(&registry);
-        edit(&mut writes);
+        let edited = edit(&mut writes);
         assert_eq!(checkpointed.get(), 0);
+        assert!(!moved(&directory, &edited));
         writes.settle().unwrap();
         assert_eq!(checkpointed.get(), 1);
+        assert!(moved(&directory, &edited));
 
-        // It moved everything, and SQLite checkpoints other commits as before.
+        // SQLite checkpoints other commits as before.
         let registry = registry.lock().unwrap();
         assert_eq!(setting(&registry, "wal_autocheckpoint"), 1);
-        let (log, moved): (i64, i64) = registry
-            .db
-            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
-                Ok((row.get(1)?, row.get(2)?))
-            })
-            .unwrap();
-        assert_eq!(log, moved);
     }
 
     /// An edit that could not be synced is not reported as saved by a retry
-    /// that finds it applied and writes nothing.
+    /// that finds it applied and writes nothing, until it is in the database.
     #[test]
     fn a_failed_sync_is_not_forgotten_by_the_next_lock() {
-        let (registry, _directory) = registry();
+        let (registry, directory) = registry();
         // No device to sync: this refuses as a failing disk does.
         let refuses = File::open("/dev/null").unwrap();
         assert!(refuses.sync_data().is_err());
         assert!(registry.lock().unwrap().unsynced.wal.set(refuses).is_ok());
 
         let mut writes = Registry::lock_syncing_late(&registry);
-        edit(&mut writes);
+        let edited = edit(&mut writes);
         writes.settle().unwrap_err();
-        Registry::lock_syncing_late(&registry).settle().unwrap_err();
-        Registry::lock_for_host_writes(&registry)
-            .settle()
-            .unwrap_err();
+        assert!(!moved(&directory, &edited));
+
+        Registry::lock_for_host_writes(&registry).settle().unwrap();
+        assert!(moved(&directory, &edited));
     }
 }
