@@ -335,7 +335,7 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
     ShortcutDescriptor {
         action: GlobalShortcut::OpenProject,
-        label: "New project",
+        label: "Open project folder",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },
@@ -619,13 +619,13 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
     ShortcutDescriptor {
         action: GlobalShortcut::CycleWorkspace(FocusDirection::Left),
-        label: "Previous workspace",
+        label: "Previous channel or worktree",
         repeatable: true,
         scope: ShortcutScope::Workspace,
     },
     ShortcutDescriptor {
         action: GlobalShortcut::CycleWorkspace(FocusDirection::Right),
-        label: "Next workspace",
+        label: "Next channel or worktree",
         repeatable: true,
         scope: ShortcutScope::Workspace,
     },

@@ -60,6 +60,13 @@ pub(super) fn prompt_failure_reason<'a>(
         .unwrap_or("Oh My Pi did not report why the prompt failed.")
 }
 
+/// `reason` for a prompt whose conversation the pane has since left. The notice
+/// carries the pane's name and opens it, so it says the failure isn't that of
+/// the chat now there.
+pub(super) fn earlier_chat_failure(reason: &str) -> String {
+    format!("An earlier chat in this pane failed: {reason}")
+}
+
 pub(super) fn publish_detached_failure(request: &str, reason: &str, step: &mut Step) {
     step.suppress_current_notification = true;
     step.detached_turn_content = Some(crate::notifications::Content {

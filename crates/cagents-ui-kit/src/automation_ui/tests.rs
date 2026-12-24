@@ -2844,6 +2844,54 @@ fn the_list_and_detail_show_paths_from_home_and_times_by_day() {
     new_york.text("Weekdays at 08:30 · ~/projects/acme-api");
 }
 
+/// A wrong click doesn't cost its whole wait: another automation can be chosen
+/// while one is read, and the late reply for the first changes nothing.
+#[test]
+fn another_automation_can_be_chosen_while_one_is_read() {
+    let first = automation();
+    let mut second = automation();
+    second.definition.name = "Weekly audit".into();
+    let mut state = State {
+        rows: vec![first.summary(None), second.summary(None)].into(),
+        list_status: ListStatus::Loaded,
+        ..Default::default()
+    };
+    let asked = |effect| match effect {
+        Some(Effect::Request {
+            sequence,
+            request: Request::Show { id },
+        }) => (sequence, id),
+        _ => panic!("expected a read of one automation"),
+    };
+    let (late, id) = asked(state.update(Action::Select(first.id)));
+    assert_eq!(id, first.id);
+    assert!(state.update(Action::Select(first.id)).is_none());
+    assert!(state.update(Action::New).is_none());
+    let (sequence, id) = asked(state.update(Action::Select(second.id)));
+    assert_eq!((id, state.current_row()), (second.id, Some(second.id)));
+
+    let reply = |sequence, automation: &Automation| Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::Automation(Box::new(automation.clone())))),
+    };
+    state.update(reply(late, &first));
+    assert!(state.selected.is_none());
+    let runs = state.update(reply(sequence, &second));
+    assert!(matches!(
+        runs,
+        Some(Effect::Request {
+            request: Request::History { .. },
+            ..
+        })
+    ));
+    assert_eq!(state.selected.as_ref().map(|it| it.id), Some(second.id));
+
+    // Nor does it cost the wait for its runs.
+    assert!(state.update(Action::Select(second.id)).is_none());
+    let (_, id) = asked(state.update(Action::Select(first.id)));
+    assert_eq!((id, state.current_row()), (first.id, Some(first.id)));
+}
+
 #[test]
 fn stale_response_cannot_replace_the_current_automation_view() {
     let mut state = State::default();
@@ -5960,7 +6008,7 @@ fn active_detached_chat_disables_cancellation_in_run_history() {
         ..Default::default()
     };
     assert!(buttons(&state, 900.0).contains(&("Cancel run".into(), false)));
-    Outline::of(&state, 900.0, 700.0).text("This chat is now managed from the workspace.");
+    Outline::of(&state, 900.0, 700.0).text("This chat is now managed from its own pane.");
     assert!(state.update(cancelled).is_none());
     assert!(state.pending.is_none());
 }

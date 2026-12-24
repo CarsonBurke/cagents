@@ -3215,14 +3215,16 @@ impl State {
             return None;
         }
         if let Some((_, pending)) = self.pending {
-            if !pending.background_read() || matches!(action, Action::Tick) {
+            let chooses_another = self.fills_page()
+                && matches!(&action, Action::Select(id) if self.current_row() != Some(*id));
+            if !(pending.background_read() || chooses_another) || matches!(action, Action::Tick) {
                 return None;
             }
             // User input owns the next request. Its sequence (or no pending
             // request) fences off the superseded read's eventual response;
-            // what that read was for is read once the input's own is done.
+            // what a refresh was for is read once the input's own is done.
             self.pending = None;
-            self.changed = true;
+            self.changed |= pending.background_read();
         }
         if matches!(action, Action::Tick) {
             if self.shows_commands() || self.draft.is_some() || self.confirmation.is_some() {
@@ -3810,6 +3812,17 @@ impl State {
         }
     }
 
+    /// Whether what is being read only fills the page of the automation just
+    /// chosen, first itself and then its runs. Another can be chosen
+    /// meanwhile, which leaves that page.
+    fn fills_page(&self) -> bool {
+        match self.pending {
+            Some((_, Pending::Show { .. })) => true,
+            Some((_, Pending::History { append: false })) => self.selected.is_some(),
+            _ => false,
+        }
+    }
+
     /// The automation whose row the list marks: the one shown, or being read
     /// to be shown.
     fn current_row(&self) -> Option<Uuid> {
@@ -4261,7 +4274,11 @@ impl State {
                     let proposal_entries = listing.len();
                     let rows = self.automation_rows(calendar);
                     if !rows.is_empty() {
-                        listing.push(rows::automations(rows, self.current_row(), busy));
+                        listing.push(rows::automations(
+                            rows,
+                            self.current_row(),
+                            busy && !self.fills_page(),
+                        ));
                     }
                     if listing.len() == proposal_entries
                         && (!self.rows.is_empty()
@@ -4789,7 +4806,7 @@ impl State {
                 );
                 if run.firing.state.is_active() && run.chat_detached {
                     content = content.push(crate::design::caption(
-                        "This chat is now managed from the workspace.",
+                        "This chat is now managed from its own pane.",
                     ));
                 }
                 if let Err(Some(reason)) = open_agent {

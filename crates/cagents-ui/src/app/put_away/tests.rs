@@ -89,6 +89,28 @@ fn closing_a_working_chats_tab_leaves_the_chat_and_undo_brings_it_back() {
     assert_eq!(app.workspace.focused(), Some(working));
 }
 
+/// A notice about a chat without a tab, in another channel, leads to it and
+/// puts its tab back.
+#[test]
+fn a_notice_leads_to_a_chat_whose_tab_was_closed() {
+    let mut app = context_inspector_test_app(false);
+    let working = working_chat(&mut app, "working");
+    let done = live_chat(&mut app, Some("done"));
+    let [tokens, orders] = in_channels(&mut app, &[working], &[done]);
+    drop(app.update(Message::CloseCard(working)));
+    drop(app.navigate_to_channel(orders));
+    assert!(!has_tab(&app, working));
+
+    let action = app
+        .open_pane_action(&NoticeKey::ChatAttach(working), "open".into())
+        .expect("the chat is still open");
+    assert_eq!(action.label, "Open chat");
+    drop(app.update(action.message));
+    assert_eq!(app.durable.active_channel, Some(tokens));
+    assert!(has_tab(&app, working));
+    assert_eq!(app.workspace.focused(), Some(working));
+}
+
 /// A finished chat that left a command running keeps going, even before the
 /// sidebar has heard of it.
 #[test]

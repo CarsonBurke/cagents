@@ -61,7 +61,7 @@ export const DOC_GROUPS = [
         title: "Projects, panes and windows",
         file: "user-guide.md",
         lead: true,
-        sections: ["Workspace", "Windows"],
+        sections: ["Projects, channels and panes", "Windows"],
         summary: "Open projects, arrange terminals, chats and editors side by side, group them in channels, and open more windows.",
         search: {
           title: "Projects, panes, channels and windows",
@@ -72,10 +72,10 @@ export const DOC_GROUPS = [
         title: "Keyboard shortcuts and moving around",
         file: "user-guide.md",
         sections: ["Navigation"],
-        summary: "Every default shortcut on Linux and macOS, the command palette, pane widths and switching workspaces.",
+        summary: "Every default shortcut on Linux and macOS, the command palette, pane widths and switching channels and worktrees.",
         search: {
           title: "Keyboard shortcuts on Linux and macOS",
-          description: "The default keyboard shortcuts in cagents on Linux and macOS, and how to switch panes and workspaces, set pane widths and use the command palette.",
+          description: "The default keyboard shortcuts in cagents on Linux and macOS, and how to switch panes, channels and worktrees, set pane widths and use the command palette.",
         },
       },
     },

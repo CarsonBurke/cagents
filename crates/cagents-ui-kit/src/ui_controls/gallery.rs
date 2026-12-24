@@ -38,10 +38,7 @@ const PERMISSION_MODES: [(&str, &str); 6] = [
         "Auto-accept edits",
         "Allow file edits; review other tool requests",
     ),
-    (
-        "Auto",
-        "Claude reviews actions; explicit intent can clear soft blocks",
-    ),
+    ("Auto", "Claude checks each action and blocks risky ones"),
     ("Plan", "Explore and plan before making changes"),
     ("Don't ask", "Block actions that are not already allowed"),
     ("YOLO", "Skip approval checks"),

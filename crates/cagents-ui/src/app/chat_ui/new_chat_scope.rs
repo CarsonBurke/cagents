@@ -123,6 +123,8 @@ pub(super) enum ScopeChoice {
 pub(super) struct ScopeRow {
     pub(super) choice: ScopeChoice,
     pub(super) label: String,
+    /// A project's own picture, where it has one.
+    pub(super) avatar: Option<widget::image::Handle>,
     pub(super) detail: Option<String>,
     pub(super) selected: bool,
     /// A project that can't be read takes no new chat.
@@ -134,8 +136,11 @@ pub(super) struct ScopeRow {
 pub(super) struct NewChatScope {
     /// `None` until one is chosen, where the project it was for isn't here.
     pub(super) project: Option<String>,
-    /// `None` where only the project can change, among those already open.
+    /// `None` where there is nothing to choose: over the window, and while
+    /// this computer is the only one and the status bar can connect others.
     pub(super) device: Option<String>,
+    /// Whether the choices also offer a folder or a device not listed yet.
+    pub(super) adds: bool,
     pub(super) local: bool,
     /// The open choice's rows; empty while neither is open.
     pub(super) rows: Vec<ScopeRow>,
@@ -241,9 +246,21 @@ impl Cagents {
         let device = current_device();
         // Over the window it is only written: the project is all it asks.
         let in_box = self.quick_chat.card(runtime.target.card).is_some();
+        // Naming the only computer there is says nothing. It stays where the
+        // status bar's device menu isn't there to connect another from, and
+        // while its choice is open, which reads the devices again.
+        let names_device = !in_box
+            && (device != "local"
+                || self.device_ui.devices.len() > 1
+                || !self.settings.show_status_bar
+                || runtime
+                    .scope_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.kind == ScopeKind::Device));
         Some(NewChatScope {
             project,
-            device: (!in_box).then(|| device_ui::device_label(device).to_owned()),
+            device: names_device.then(|| device_ui::device_label(device).to_owned()),
+            adds: !in_box,
             local: device == "local",
             rows: runtime
                 .scope_picker
@@ -269,6 +286,7 @@ impl Cagents {
                         ScopeRow {
                             choice: ScopeChoice::Project(project.id),
                             label: project.name.clone(),
+                            avatar: project.avatar.clone(),
                             detail: Some(if available {
                                 crate::ui_controls::display_path(&checkout).into_owned()
                             } else {
@@ -287,6 +305,7 @@ impl Cagents {
                 .map(|name| ScopeRow {
                     choice: ScopeChoice::Device(name.clone()),
                     label: device_ui::device_label(name).to_owned(),
+                    avatar: None,
                     detail: self.device_ui.host(name).map(str::to_owned),
                     selected: name == current_device(),
                     available: true,
@@ -984,7 +1003,7 @@ impl Cagents {
         let answer = iced::Task::future(async move {
             let answered = tokio::task::spawn_blocking(move || {
                 saved
-                    .ok_or("workspace storage is unavailable")?
+                    .ok_or("this window has nowhere to save")?
                     .map_err(|refusal| refusal.to_string())?
                     .recv_timeout(SAVE_WAIT)
                     .map_err(|error| error.to_string())?

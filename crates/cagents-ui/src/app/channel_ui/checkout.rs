@@ -2551,7 +2551,7 @@ mod tests {
     fn a_closed_pane_says_what_removed_its_channel() {
         for (removal, reason) in [
             (Removal::Elsewhere, "channel deleted by user"),
-            (Removal::Missing, "channel no longer in the workspace"),
+            (Removal::Missing, "channel no longer exists"),
         ] {
             let mut fixture = fixture();
             let pane = strip_pane(fixture.main.path());

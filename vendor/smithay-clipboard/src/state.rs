@@ -45,7 +45,7 @@ use wayland_backend::client::ObjectId;
 use crate::dnd::state::DndState;
 use crate::dnd::{DndEvent, DndSurface};
 use crate::mime::{AsMimeTypes, MimeType};
-use crate::read::{self, ReadReply, MAX_READ_BYTES};
+use crate::read::{self, ReadReply, MAX_READ_BYTES, MAX_TRANSFER_TIME, READ_TIMEOUT};
 use crate::text::Text;
 
 pub struct State<T> {
@@ -186,7 +186,15 @@ impl<T: 'static + Clone> State<T> {
 
         match self.receive_selection(ty, allowed_mime_types) {
             Ok((pipe, mime)) => {
-                read::register(&self.loop_handle, pipe, mime, deadline, MAX_READ_BYTES, reply);
+                read::register(
+                    &self.loop_handle,
+                    pipe,
+                    mime,
+                    READ_TIMEOUT,
+                    MAX_TRANSFER_TIME,
+                    MAX_READ_BYTES,
+                    reply,
+                );
             },
             Err(err) => reply.send(Err(err)),
         }
@@ -200,14 +208,14 @@ impl<T: 'static + Clone> State<T> {
         let latest = self
             .latest_seat
             .as_ref()
-            .ok_or_else(|| Error::new(ErrorKind::Other, "no events received on any seat"))?;
+            .ok_or_else(|| Error::new(ErrorKind::NotConnected, "no events received on any seat"))?;
         let seat = self
             .seats
             .get(latest)
             .ok_or_else(|| Error::new(ErrorKind::Other, "active seat lost"))?;
 
         if !seat.has_focus {
-            return Err(Error::new(ErrorKind::Other, "client doesn't have focus"));
+            return Err(Error::new(ErrorKind::NotConnected, "client doesn't have focus"));
         }
 
         match ty {

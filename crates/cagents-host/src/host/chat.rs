@@ -644,6 +644,7 @@ fn launch_account_error(failure: crate::account::registry::LaunchAccountError) -
             provider,
             key,
             restorable_home,
+            ..
         } => ProtocolError::new(
             ProtocolErrorCode::ManagedAccountRemoved(crate::terminal_ipc::RemovedAccount {
                 provider,

@@ -265,12 +265,19 @@ impl<E> ChatCloseError<E> {
     }
 }
 
+/// Whether a refusal is a stopping daemon's, which refuses nearly everything
+/// until its chats and terminals have closed.
+pub(crate) fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool {
+    code == ProtocolErrorCode::TerminalUnavailable
+        && message.starts_with(crate::terminal_ipc::DAEMON_STOPPING)
+}
+
 pub fn remote_display(code: ProtocolErrorCode, message: &str, retryable: bool) -> String {
     if Refusal::from_class(crate::terminal_ipc::FailureClass::new(code, retryable)).is_some()
         || crate::agent_execution::concurrency::LimitReached::recognize(message, retryable)
             .is_some()
-        || (code.legacy_code() == ProtocolErrorCode::TerminalUnavailable
-            && message.starts_with(crate::terminal_ipc::DAEMON_DRAINING))
+        || code == ProtocolErrorCode::DaemonShutdownCommitted
+        || is_daemon_stopping(code, message)
     {
         message.to_owned()
     } else {
@@ -357,7 +364,7 @@ impl From<ControlError> for RequestError {
     fn from(error: ControlError) -> Self {
         match error.refusal() {
             Some(refusal) => Self::Refused(refusal),
-            None => Self::Failed(error.to_string()),
+            None => Self::Failed(error.reason()),
         }
     }
 }

@@ -1159,6 +1159,13 @@ impl RemoteActor {
         actor
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn asking_fixture(requests: Vec<crate::chat::Request>) -> Self {
+        let actor = Self::open_waiting_fixture();
+        Arc::make_mut(&mut actor.0.state.lock().unwrap()).requests = requests;
+        actor
+    }
+
     pub fn waiting_resolution(
         &self,
         through: Option<u64>,

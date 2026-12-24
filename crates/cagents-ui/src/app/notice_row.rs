@@ -80,19 +80,27 @@ pub(super) struct NoticeContent<'a> {
 }
 
 impl<'a> NoticeContent<'a> {
-    /// Its controls, in the order Tab takes them.
-    pub(super) fn focus_ids(self) -> impl Iterator<Item = String> {
+    /// Its controls, in the order Tab takes them, `source` naming the notice
+    /// and `details_open` what the control for its details does, if it has one.
+    pub(super) fn focus_ids(
+        self,
+        source: Source,
+        details_open: Option<bool>,
+    ) -> impl Iterator<Item = String> {
         self.dismiss
             .into_iter()
-            .chain(self.actions)
             .map(|action| action.id)
+            .chain(details_open.map(|_| notice_details::control_id(source)))
+            .chain(self.actions.into_iter().map(|action| action.id))
     }
 
     /// The notice as Notices lists it.
-    pub(super) fn view(self) -> Element<'a, Message> {
+    pub(super) fn view(self, source: Source, details_open: Option<bool>) -> Element<'a, Message> {
         let mut lines = vec![notice_body(self.message)];
         lines.extend(self.note.map(notice_detail));
-        lines.extend(self.details.map(notice_surface_details));
+        if let Some(details) = self.details {
+            lines.extend(notice_details::view(source, details, details_open));
+        }
         lines.extend(actions_view(self.actions));
         notice_surface(
             self.severity,
@@ -193,6 +201,10 @@ pub enum Action {
     PutAway(Source),
     /// Dismiss everything in Notices that failed for this one's reason.
     DismissAlike(u64),
+    /// Show the whole of a notice's details in Notices, or cut them again.
+    ToggleDetails(Source),
+    /// Go to the pane a notice is about.
+    OpenPane(CardId),
 }
 
 /// What the row says.
@@ -313,6 +325,13 @@ impl Cagents {
                 }
                 return recorded;
             }
+            Action::ToggleDetails(source) => return self.toggle_notice_details(source),
+            Action::OpenPane(card) => {
+                if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
+                    self.chrome_ui.close();
+                }
+                return self.focus_attention_card(card);
+            }
             Action::DismissAlike(id) => {
                 // Exactly those listed as one with it.
                 let alike: Vec<_> = self
@@ -405,7 +424,12 @@ impl Cagents {
             )));
         }
         if let Some(details) = &first.notice.details {
-            lines.push(notice_surface_details(details.as_str()));
+            let source = Source::Logged(first.id);
+            lines.extend(notice_details::view(
+                source,
+                details.as_str(),
+                self.chrome_ui.notice_details.open(source),
+            ));
         }
         let severity = joined
             .iter()
@@ -431,7 +455,45 @@ impl Cagents {
         )
     }
 
-    /// What the logged notice `entry` offers beside Dismiss.
+    /// The way to the pane the notice under `key` is about, while it is open
+    /// and isn't the one in front.
+    pub(super) fn open_pane_action(&self, key: &NoticeKey, id: String) -> Option<NoticeAction> {
+        let card = key.pane()?;
+        let state = self
+            .card_state(card)
+            .filter(|state| state.existence.is_open() && !self.closes_out_of_sight(card))
+            .filter(|_| self.workspace.focused() != Some(card))?;
+        let label = match state.kind {
+            CardKind::Chat(_) => "Open chat",
+            CardKind::Terminal(_) => "Open terminal",
+            _ => "Open pane",
+        };
+        let name = match self.notice_pane_name(card) {
+            Some(name) => Cow::Owned(format!("{label} {name}")),
+            None => Cow::Borrowed(label),
+        };
+        Some(NoticeAction::new(
+            label,
+            name,
+            id,
+            Message::NoticeRow(Action::OpenPane(card)),
+        ))
+    }
+
+    /// What the logged notice `entry` offers where it stands by itself: what
+    /// can be done about it, then the way to its pane. A joined notice is
+    /// about several, so it offers neither.
+    pub(super) fn entry_actions(&self, entry: &LoggedNotice) -> Vec<NoticeAction> {
+        let mut actions = self.logged_actions(entry);
+        actions.extend(
+            entry.notice.key.as_ref().and_then(|key| {
+                self.open_pane_action(key, chrome_ui::notice_open_pane_id(entry.id))
+            }),
+        );
+        actions
+    }
+
+    /// What can be done about what the logged notice `entry` says.
     pub(super) fn logged_actions(&self, entry: &LoggedNotice) -> Vec<NoticeAction> {
         if entry.worktree_close_retry().is_some() {
             return vec![NoticeAction::new(
@@ -486,7 +548,7 @@ impl Cagents {
                     } else {
                         Cow::Owned(with_others(&entry.notice.message, alike))
                     },
-                    actions: self.logged_actions(entry),
+                    actions: self.entry_actions(entry),
                     // A failure's words may not fit the row either.
                     detailed: entry.notice.severity.is_failure() || entry.notice.details.is_some(),
                     more: answers.len() - 1 - alike,
@@ -901,6 +963,91 @@ mod tests {
                 0
             ))
         );
+    }
+
+    fn offers(app: &Cagents) -> Vec<String> {
+        app.notice_row_says()
+            .map_or_else(Vec::new, |(_, offers, _)| offers)
+    }
+
+    /// A notice about a pane leads to it, wherever it is, until it is in
+    /// front or closed.
+    #[test]
+    fn a_notice_about_an_open_pane_leads_to_it() {
+        let (mut app, channel) = super::super::tests::alt_tab_test_app();
+        app.settings.show_status_bar = true;
+        app.refresh_ui.focused = true;
+        let [_, feature, channeled] = app
+            .durable
+            .cards
+            .iter()
+            .map(|card| card.id)
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("three terminals");
+        };
+        for card in [channeled, feature] {
+            assert_ne!(app.workspace.focused(), Some(card));
+            app.notices.clear();
+            raise(
+                &mut app,
+                TransientNotice::error(Raised::Asked, "Couldn't reconnect.")
+                    .with_key(NoticeKey::TerminalStart(card)),
+            );
+            assert_eq!(offers(&app), ["Open terminal"]);
+            drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleNotices)));
+            let entry = app.notices.recent().next().unwrap();
+            let [open] = &app.entry_actions(entry)[..] else {
+                panic!("one way on");
+            };
+            let open = open.message.clone();
+            drop(app.update(open));
+            assert_eq!(app.chrome_ui.open_popup(), None, "Notices makes way for it");
+            assert_eq!(app.workspace.focused(), Some(card));
+            assert_eq!(offers(&app), [""; 0], "it is in front");
+            assert_eq!(app.notices.len(), 1, "going there dismisses nothing");
+        }
+        assert_ne!(app.durable.active_channel, Some(channel));
+
+        // Withdrawn as the pane closes, or offering nothing if it isn't.
+        Arc::make_mut(&mut app.durable)
+            .cards
+            .retain(|card| card.id != channeled);
+        let key = NoticeKey::PrCheckout(channeled);
+        assert!(app.open_pane_action(&key, String::new()).is_none());
+        assert!(
+            app.open_pane_action(&NoticeKey::ClipboardRead, String::new())
+                .is_none()
+        );
+    }
+
+    /// The way to a pane neither splits what failed together nor takes the
+    /// place of something to do about it.
+    #[test]
+    fn the_way_to_a_pane_comes_after_everything_else() {
+        let (mut app, _) = super::super::tests::alt_tab_test_app();
+        app.settings.show_status_bar = true;
+        let cards: Vec<_> = app.durable.cards.iter().map(|card| card.id).collect();
+        for card in &cards[1..] {
+            raise(
+                &mut app,
+                TransientNotice::failure(Raised::Asked, "Couldn't reconnect.", "no such host")
+                    .with_key(NoticeKey::TerminalStart(*card)),
+            );
+        }
+        assert_eq!(app.listed_notices().len(), 1, "still told as one");
+        raise(
+            &mut app,
+            TransientNotice::warning(Raised::Asked, "Couldn't close it in other windows")
+                .with_key(NoticeKey::SharedWorktreeClose(cards[1])),
+        );
+        let entry = app.notices.recent().next().unwrap();
+        let labels: Vec<_> = app
+            .entry_actions(entry)
+            .into_iter()
+            .map(|action| action.label)
+            .collect();
+        assert_eq!(labels, ["Close it there too", "Open terminal"]);
     }
 
     /// Work that takes minutes doesn't hide a failure for all of them.

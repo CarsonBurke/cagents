@@ -46,7 +46,7 @@ pub(super) fn terminal_switch_progress_view() -> Element<'static, Message> {
     .into()
 }
 
-pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for the shared workspace";
+pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for your projects to load";
 /// Why a Codex CLI running on its own in a terminal can't switch to chat, and
 /// what the person can do instead. The daemon gives the same reason when
 /// such a switch reaches it.
@@ -54,16 +54,17 @@ pub(super) const CODEX_TERMINAL_KEEPS_CONVERSATION: &str = "Chat can't take over
 /// What a conversation's controls say while the shared workspace holds
 /// what they start or change back.
 const WORKSPACE_HOLDS_START: &str =
-    "This chat can start once the shared workspace is ready. Try again then.";
+    "This chat can start once your projects have loaded. Try again then.";
 /// Why an automatic account switch refused at admission left the message
 /// unsent, in place of the daemon's internal reason.
 const SWITCH_WAITED_FOR_WORKSPACE: &str =
-    "The shared workspace was still reopening after an update. Send again once it's ready.";
+    "Your projects were still loading after an update. Send again once they have loaded.";
 const WORKSPACE_HOLDS_CHANGE: &str =
-    "This draft can change once the shared workspace is ready. Try again then.";
+    "This draft can change once your projects have loaded. Try again then.";
 /// What Enter and Send say while the shared workspace holds a first
 /// message back.
-const WORKSPACE_REFUSAL: &str = "The chat can start once the shared workspace is ready. Try sending then; your message is kept.";
+const WORKSPACE_REFUSAL: &str =
+    "The chat can start once your projects have loaded. Try sending then; your message is kept.";
 const STALE_COMPOSER: &str =
     "This draft changed before it could be sent. Check it and send it again.";
 pub(super) const DIALOG_OPEN_REFUSAL: &str =
@@ -221,6 +222,7 @@ pub(super) use pull_request_links::Board as PullRequestBoard;
 mod plan_text;
 mod reattach;
 mod refused;
+mod refused_draft;
 mod request_card;
 mod request_keys;
 pub(super) use closed_draft::closed_draft_source_matches;
@@ -886,8 +888,7 @@ const REPLACED_DRAFT: &str = "This draft changed in another window. Nothing was 
 const PANE_MOVING: &str = "This pane is still moving to another channel. Nothing was started; your draft is retained, so send it again once the pane has moved.";
 
 const ALREADY_STARTED: &str = "This chat has already started, so it can't start again here. Copy your draft into a new chat and send it there.";
-const FIRST_SEND_WORKSPACE_UNAVAILABLE: &str =
-    "The workspace was unavailable. Your draft is still here. Send it again after reconnecting.";
+const FIRST_SEND_WORKSPACE_UNAVAILABLE: &str = "cagents couldn't reach its background service. Your draft is still here. Send it again after reconnecting.";
 
 /// The save intent is private until this exact writer accepts it. Neither
 /// shared views nor a provider may borrow a candidate from a pending save.
@@ -2204,7 +2205,6 @@ struct CachedItem {
     /// A nonselectable loading caption, never conversation content.
     placeholder: bool,
     stamp: Option<(u64, String, String)>,
-    preview: tool_text::Preview,
     tool_input: Option<tool_text::ToolText>,
     prepared_tools: Option<Arc<tool_text::PreparedSources>>,
     tool_output: Option<tool_text::ToolText>,
@@ -2606,7 +2606,6 @@ impl CachedItem {
                 .reasoning
                 .as_ref()
                 .map_or(0, reasoning::Preview::retained_bytes)
-            + self.preview.retained_bytes()
             + self
                 .tool_input
                 .iter()
@@ -2806,15 +2805,11 @@ impl CachedItem {
                 .unwrap_or_else(|| edit_card::Slot::for_changes(changes.len())),
             _ => Arc::default(),
         };
-        let (input, output, preview, patches) = previous
+        let (input, output, patches) = previous
             .map(|mut cached| {
                 (
                     cached.tool_input.take(),
                     cached.tool_output.take(),
-                    Some(std::mem::replace(
-                        &mut cached.preview,
-                        tool_text::Preview::empty(theme),
-                    )),
                     std::mem::take(&mut cached.patches),
                 )
             })
@@ -2914,7 +2909,6 @@ impl CachedItem {
                 }
             )
             .then_some(expanded),
-            preview: tool_text::Preview::update(preview, content, title.as_ref(), theme),
             tool_input,
             prepared_tools,
             tool_output,
@@ -3145,7 +3139,6 @@ impl CachedItem {
 
     /// Discards the highlighting and does it again in `theme`.
     fn rehighlight(&mut self, theme: crate::settings::SyntaxTheme) {
-        self.preview.rehighlight(theme);
         self.highlight_fences(theme, syntax_fences::InlineEdit::Recolour);
     }
 
@@ -4462,6 +4455,9 @@ pub(super) struct Runtime {
     /// The launches [`Self::turns`] folds a report into, by their IDs, each
     /// with its own index and its report's.
     reports: HashMap<String, (usize, usize)>,
+    /// Steps in the reader's view whose results wait for them to move on, by
+    /// their items' IDs: see [`Self::hold_results_in_view`].
+    held_results: Revised<HashMap<String, Vec<Option<usize>>>>,
     selected_subagent: Option<String>,
     scroll_aliases: std::cell::RefCell<Option<view::ScrollAliases>>,
     transcript_memo: std::cell::RefCell<view::TranscriptMemo>,
@@ -4654,6 +4650,9 @@ pub(super) struct Runtime {
     /// message is still its error, so a later failure that replaces it is
     /// never guided as a refusal.
     capacity_refusal: Option<String>,
+    /// The message of a first save storage refused for this pane's identity,
+    /// kept as `capacity_refusal` is.
+    identity_refusal: Option<String>,
     /// A first message came back because the shared workspace refused to
     /// load this channel or project; Retry loads it and sends again.
     view_refused: Option<crate::workspace_model::views::Scope>,

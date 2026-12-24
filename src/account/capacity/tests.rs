@@ -287,3 +287,46 @@ fn only_the_risk_an_account_adds_counts_against_it() {
     assert!(!spent.safe(), "{spent:?}");
     assert_eq!(spent.binding().unwrap().remaining, 0.3);
 }
+
+#[test]
+fn work_at_its_present_pace_uses_a_window_up_only_before_its_reset() {
+    let behavior = Behavior::default();
+    let at = |window: Window, sessions: &[Session]| window.used_up_at(sessions, &behavior, NOW);
+    // Four hours of one conversation's work spend a whole session.
+    let half = window(0.5, 4 * HOUR, SESSION_SPAN);
+    let near = |found: Option<u64>, expected: u64| {
+        assert!(
+            found.is_some_and(|found| found.abs_diff(expected) < MINUTE),
+            "{found:?} rather than {expected}"
+        );
+    };
+    near(at(half, &[working()]), NOW + 2 * HOUR);
+    near(at(half, &[working(); 2]), NOW + HOUR);
+    // Subagents spend as well, each most of what a conversation does.
+    let delegating = Session {
+        subagents: 5,
+        ..working()
+    };
+    near(at(half, &[delegating]), NOW + HOUR / 2);
+    // So does use outside cagents, and work the reading doesn't show yet.
+    let shared = Window {
+        background_per_hour: half.rate.per_hour,
+        ..half
+    };
+    near(at(shared, &[working()]), NOW + HOUR);
+    let read_earlier = Window {
+        observed_at: NOW - HOUR,
+        ..half
+    };
+    near(at(read_earlier, &[working()]), NOW + HOUR);
+
+    assert_eq!(at(half, &[]), None);
+    assert_eq!(at(half, &[idle(MINUTE)]), None, "nothing is at work");
+    let lasts = window(0.5, HOUR, SESSION_SPAN);
+    assert_eq!(at(lasts, &[working()]), None, "it is back before then");
+    let unknown = Window {
+        reset_ms: None,
+        ..half
+    };
+    assert_eq!(at(unknown, &[working()]), None, "no reset to be before");
+}

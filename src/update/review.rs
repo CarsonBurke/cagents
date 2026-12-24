@@ -239,6 +239,7 @@ impl From<&Preview> for Review {
             ))
         }));
         let sessions = if let Some(daemon) = &preview.daemon {
+            notices.extend(daemon.task_wait_notice());
             notices.extend(daemon.review_notices());
             daemon
                 .sessions
@@ -1324,6 +1325,7 @@ mod tests {
             let review = render_review(&preview);
             assert!(review.contains(expected), "{review}");
             assert!(review.contains("then interrupts its turn"), "{review}");
+            assert!(review.contains("gives up"), "{review}");
         }
     }
 

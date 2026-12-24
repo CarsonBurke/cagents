@@ -1271,7 +1271,7 @@ impl Cagents {
             self.device_ui.entering = None;
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "The workspace changed. Open the project again.",
+                "Your projects changed meanwhile. Open the project again.",
             ));
             return Task::none();
         }
@@ -1363,7 +1363,7 @@ impl Cagents {
             let result = if held.registry == self.workspace_model.identity {
                 Ok(held.reply)
             } else {
-                Err("The workspace changed. Open the project again.".into())
+                Err("Your projects changed meanwhile. Open the project again.".into())
             };
             return self.update_device(Action::Loaded {
                 generation: held.generation,
@@ -2717,7 +2717,7 @@ impl Cagents {
                     .is_some_and(|registry| registry != self.workspace_model.identity);
                 let result = match result {
                     Ok(Reply::Project { .. }) if stale_discovery => {
-                        Err("The workspace changed. Open the project again.".into())
+                        Err("Your projects changed meanwhile. Open the project again.".into())
                     }
                     Ok(reply @ Reply::Project { .. }) if self.workspace_write_held() => {
                         self.device_ui.held_project_discovery = Some(HeldProjectDiscovery {
@@ -3061,7 +3061,9 @@ impl Cagents {
         {
             return Task::none();
         }
-        self.fail_device_project_pick("The workspace changed. Open the project again.".into())
+        self.fail_device_project_pick(
+            "Your projects changed meanwhile. Open the project again.".into(),
+        )
     }
 
     pub(super) fn fail_device_project_pick(&mut self, error: String) -> Task<Message> {
@@ -3095,7 +3097,7 @@ impl Cagents {
         let mut read = self.device_ui.directory_read.take().unwrap_or_default();
         let key = &pick.repository;
         let result = if registry != self.workspace_model.identity {
-            Err("The workspace changed. Open the project again.".into())
+            Err("Your projects changed meanwhile. Open the project again.".into())
         } else {
             result.and_then(|()| {
                 self.workspace_model
@@ -3720,10 +3722,10 @@ impl Cagents {
             widget::container(design::heading("Devices"))
                 .padding(Padding::from([space::XXS, design::list::INSET]))
                 .into(),
-            // How loaded the one this window works on is. A narrow window's
-            // status bar has room only for a figure that is high.
-            self.device_load_figures(),
         ];
+        // How loaded the one this window works on is, where a narrow
+        // window's status bar has room only for a figure that is high.
+        rows.extend(self.device_load_figures());
         if !enabled {
             rows.push(
                 widget::container(

@@ -1533,7 +1533,11 @@ mod startup_retryability_tests {
         let approvals = host.services().sandbox_approvals();
         let approval = begin_sandbox_approval(&host, target.source.id);
         let first = format!("sandbox:{approval}");
-        notifications.record(waiting_notice(&target.source, &first));
+        crate::host::sandbox_approvals::notify_chat_changed(
+            &host,
+            target.source.id,
+            Some(&approval),
+        );
         let request = waiting_notice(&target.source, "request");
         assert!(
             queue_attention(&host, &target, request.clone(), 3)
@@ -1555,6 +1559,84 @@ mod startup_retryability_tests {
         // Settling again announces nothing more.
         approvals.settle_provider_waiting(&target.source, &notifications);
         assert_eq!(queued(), [again]);
+    }
+
+    #[test]
+    fn a_question_is_announced_again_after_the_sandbox_approval_that_took_its_notice() {
+        use crate::chat::{Field, Request, RequestKind};
+        use crate::host::sandbox_approvals::notify_chat_changed;
+        use crate::notifications::RequestType;
+
+        let root = crate::fixture_tempdir().unwrap();
+        let field = |label: &str, secret| Field {
+            id: label.into(),
+            label: label.into(),
+            description: String::new(),
+            choices: Vec::new(),
+            multiple: false,
+            secret,
+            initial: String::new(),
+            choices_only: false,
+        };
+        let question = Request {
+            id: "question".into(),
+            title: "Which one?".into(),
+            description: crate::chat::QUESTION_WAITING[0].into(),
+            kind: RequestKind::Question,
+            fields: vec![field("Which region?", false), field("Access token", true)],
+            actions: Vec::new(),
+            subject: None,
+        };
+        let (host, target, queued) =
+            attention_target(root.path(), Handle::fixture_asking_remote(vec![question]));
+        let chat = target.source.id;
+        let approvals = host.services().sandbox_approvals();
+        let approval = begin_sandbox_approval(&host, chat);
+        notify_chat_changed(&host, chat, Some(&approval));
+        let asked = |event: &crate::notifications::Event| {
+            event.content.as_ref().and_then(|content| content.request)
+        };
+        let [taken] = <[_; 1]>::try_from(queued()).unwrap();
+        assert_eq!(asked(&taken), Some(RequestType::Approval));
+
+        approvals.finish_wait(chat, &approval);
+        notify_chat_changed(&host, chat, None);
+        let [again] = <[_; 1]>::try_from(queued()).unwrap();
+        assert_eq!(again.evidence.kind, crate::notifications::Kind::Waiting);
+        assert_eq!(asked(&again), Some(RequestType::Question));
+        assert_eq!(again.content.as_ref().unwrap().preview, "Which region?");
+
+        // Nothing more is said of it, however often the chat changes.
+        notify_chat_changed(&host, chat, None);
+        assert_eq!(queued(), [again]);
+    }
+
+    #[test]
+    fn a_sandbox_approval_is_announced_again_after_the_one_that_took_its_notice() {
+        use crate::host::sandbox_approvals::notify_chat_changed;
+
+        let root = crate::fixture_tempdir().unwrap();
+        let (host, target, queued) =
+            attention_target(root.path(), Handle::fixture_asking_remote(Vec::new()));
+        let chat = target.source.id;
+        let approvals = host.services().sandbox_approvals();
+        let [first, second] = [(); 2].map(|()| {
+            let approval = begin_sandbox_approval(&host, chat);
+            notify_chat_changed(&host, chat, Some(&approval));
+            approval
+        });
+
+        approvals.finish_wait(chat, &second);
+        // One that has yet to be announced is left to the thread that began it.
+        let third = begin_sandbox_approval(&host, chat);
+        notify_chat_changed(&host, chat, None);
+        approvals.finish_wait(chat, &third);
+        let [again] = <[_; 1]>::try_from(queued()).unwrap();
+        assert!(again.evidence.key.starts_with(&format!("sandbox:{first}:")));
+
+        approvals.finish_wait(chat, &first);
+        notify_chat_changed(&host, chat, None);
+        assert!(queued().is_empty());
     }
 
     #[test]

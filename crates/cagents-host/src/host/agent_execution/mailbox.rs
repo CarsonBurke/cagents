@@ -1969,6 +1969,7 @@ impl Handle {
         // Accounts are read once a scan, and only if a provider reported a
         // limit; the judgement reads no transcript.
         let mut accounts = None;
+        let mut news = false;
         let limits: BTreeMap<_, _> = chats
             .iter()
             .filter_map(|(id, provider, handle)| {
@@ -1993,7 +1994,8 @@ impl Handle {
                         .resets_at
                         .and_then(|at| u64::try_from(at).ok())
                         .map(|at| at.saturating_mul(1000));
-                    host.reported_limits()
+                    news |= host
+                        .reported_limits()
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .report(*provider, &account, &limit.summary, at, resets_at, || {
@@ -2006,6 +2008,9 @@ impl Handle {
                 Some((*id, limit))
             })
             .collect();
+        if news {
+            super::account_selection::keep_reported_limits(host);
+        }
         // Windows are told when the conversation goes on, which another account
         // can bring sooner. Delivery goes by the account it has.
         let until = if limits.is_empty() {

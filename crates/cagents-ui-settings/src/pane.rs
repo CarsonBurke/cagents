@@ -480,15 +480,11 @@ fn default_account_choice<'a>(
 ) -> Setting<'a, Action> {
     use agent::Provider;
 
-    let label = match provider {
-        Provider::Claude => "Claude",
-        Provider::Codex => "ChatGPT (Codex)",
-        _ => provider.label(),
-    };
+    // The group says how the choice works; only an exception is said here.
     let detail = if provider == Provider::Antigravity {
-        "Automatic picks by what each account has left. An account you choose comes first, and others stand in only while it is out. Open chats keep their account."
+        "Open chats keep their account when it runs out."
     } else {
-        "Automatic picks by what each account has left, and moves to another when one runs out. An account you choose comes first, and others stand in only while it is out. A project with its own account keeps to it."
+        ""
     };
     let selected = Some(
         choices
@@ -502,11 +498,20 @@ fn default_account_choice<'a>(
     let ids = std::iter::once(None)
         .chain(choices.iter().map(|choice| Some(choice.id.clone())))
         .collect::<Vec<_>>();
-    settings_widgets::choice(label, detail, labels, selected, move |index| {
-        match &ids[index] {
+    settings_widgets::choice(
+        provider.label(),
+        detail,
+        labels,
+        selected,
+        move |index| match &ids[index] {
             Some(id) => Action::SetDefaultAccount(id.clone()),
             None => Action::SetAutomaticAccount(provider),
-        }
+        },
+    )
+    .keywords(match provider {
+        Provider::Codex => "chatgpt openai",
+        Provider::Claude => "anthropic",
+        _ => "",
     })
 }
 
@@ -788,6 +793,11 @@ vec![settings_group("", "", fields),            settings_group(
                 .filter(|(_, choices)| !choices.is_empty())
                 .map(|(provider, choices)| default_account_choice(*provider, choices))
                 .collect();
+            let explanation = if settings.is_empty() {
+                ""
+            } else {
+                "Automatic picks by what each account has left, and moves to another when one runs out. An account you choose comes first, and others stand in only while it is out. A project can choose its own, and keeps to it."
+            };
             settings.push(
                 setting_field(
                     "All accounts",
@@ -819,7 +829,7 @@ vec![settings_group("", "", fields),            settings_group(
             vec![
                 settings_group(
                     "New chats use",
-                    "A project can choose its own.",
+                    explanation,
                     settings,
                 )
                 .keywords("default accounts"),
@@ -2347,6 +2357,9 @@ fn former_shortcut_words(field: SettingsField) -> &'static str {
         SettingsField::ShortcutNewThread => "thread conversation",
         SettingsField::ShortcutChatPermissions => "permission mode conversation",
         SettingsField::ShortcutToggleCheckouts => "checkouts",
+        SettingsField::ShortcutOpenProject => "new project add project",
+        SettingsField::ShortcutPreviousWorkspace => "previous workspace",
+        SettingsField::ShortcutNextWorkspace => "next workspace",
         _ => "",
     }
 }
@@ -2933,7 +2946,7 @@ mod keyboard_table_tests {
             found
                 .1
                 .iter()
-                .any(|(text, _)| text.contains("Open chats keep their account."))
+                .any(|(text, _)| text.contains("Open chats keep their account"))
         );
         assert!(!found.1.iter().any(|(text, _)| text.contains("terminals")));
     }
@@ -3672,9 +3685,9 @@ mod keyboard_table_tests {
     }
 
     /// Only Antigravity's open chats stay where they are when an account runs
-    /// out, so only its row says so and only the others' say they move.
+    /// out, so only its row says so.
     #[test]
-    fn automatic_says_what_it_does_for_each_agent() {
+    fn only_an_agent_whose_open_chats_stay_put_says_so() {
         for provider in agent::Provider::ALL {
             let found = laid_out_group(settings_group(
                 "",
@@ -3683,7 +3696,6 @@ mod keyboard_table_tests {
             ));
             let says = |words: &str| found.1.iter().any(|(text, _)| text.contains(words));
             let stays = provider == agent::Provider::Antigravity;
-            assert_eq!(says("moves to another when one runs out"), !stays);
             assert_eq!(says("Open chats keep their account"), stays);
         }
     }
