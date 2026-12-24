@@ -2950,7 +2950,10 @@ impl Cagents {
                 "Clear the name to use the one an agent gave it.",
                 Some("Rename"),
             ),
-            (Named, true, None, _) => ("Clear the name to use its chat's name.", Some("Rename")),
+            (Named, true, None, _) => (
+                "Clear the name to use its conversation's name.",
+                Some("Rename"),
+            ),
             (Named, false, Some(_), _) => (
                 "An agent named this channel. A name you give shows instead.",
                 Some("Rename"),
@@ -2965,20 +2968,20 @@ impl Cagents {
                 Some("Use agent's name"),
             ),
             (Blank, false, Some(_), Some(_)) => (
-                "The channel takes its chat's name. An agent can name it again.",
+                "The channel takes its conversation's name. An agent can name it again.",
                 Some("Remove agent's name"),
             ),
             (Blank, false, Some(_), None) => (
-                "The channel stays unnamed until its chat names it. An agent can name it again.",
+                "The channel takes its conversation's name once it has one. An agent can name it again.",
                 Some("Remove agent's name"),
             ),
             // Nothing to clear where nobody named the channel.
             (Blank, given, None, Some(_)) => (
-                "The channel takes its chat's name.",
+                "The channel takes its conversation's name.",
                 given.then_some("Use automatic name"),
             ),
             (Blank, given, None, None) => (
-                "The channel stays unnamed until its chat names it.",
+                "The channel takes its conversation's name once it has one.",
                 given.then_some("Use automatic name"),
             ),
         };

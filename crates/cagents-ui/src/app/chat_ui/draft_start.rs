@@ -218,6 +218,7 @@ impl Cagents {
                 && (channel.title_source == crate::model::ChannelTitleSource::Manual
                     && !channel.title.is_empty()
                     || channel.title == title && channel.title_source == source
+                    || !channel.title.is_empty() && self.agent_leads(channel, target.card)
                     // One that names no task is only for a channel with none.
                     || source == crate::model::ChannelTitleSource::Prompt
                         && !channel.title.is_empty()
@@ -247,12 +248,20 @@ impl Cagents {
     }
 
     /// The name channel `id`'s conversation has given it, as this window's
-    /// copy of that conversation knows it.
+    /// copy of that conversation knows it. None where an agent in a terminal
+    /// names the channel first: only the daemon knows what it is called.
     pub(in crate::app) fn automatic_channel_name(
         &self,
         id: crate::model::ChannelId,
     ) -> Option<&str> {
         let target = self.channel_naming_chat(id)?;
+        let channels = &self.durable.channels;
+        if channels
+            .iter()
+            .any(|channel| channel.id == id && self.agent_leads(channel, target.card))
+        {
+            return None;
+        }
         self.chat_ui
             .channel_names
             .get(&target)?
