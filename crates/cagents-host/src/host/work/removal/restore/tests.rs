@@ -196,18 +196,41 @@ fn undoing_a_restore_never_removes_what_someone_wrote() {
     std::fs::write(fixture.repository.join(".git/info/exclude"), "*.log\n").unwrap();
     git(&fixture.worktree, &["reset", "-q", "--hard"]);
     std::fs::remove_dir_all(fixture.worktree.join("new")).unwrap();
+    let head = || {
+        read(
+            &fixture.worktree,
+            &["rev-parse", "HEAD"],
+            &CancellationToken::new(),
+        )
+        .unwrap()
+    };
+    let origin = Origin {
+        path: fixture.worktree.clone(),
+        branch: None,
+        head: head(),
+    };
     for name in ["notes", "x.log", "kept"] {
         let path = fixture.worktree.join(name);
         let before = std::fs::read(&path).ok();
         std::fs::write(&path, "mine\n").unwrap();
-        assert!(undo(&fixture.repository, &fixture.worktree).is_err());
+        assert!(undo(&fixture.repository, &origin).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"mine\n");
         match before {
             Some(before) => std::fs::write(&path, before).unwrap(),
             None => std::fs::remove_file(&path).unwrap(),
         }
     }
-    undo(&fixture.repository, &fixture.worktree).unwrap();
+    git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+    git(
+        &fixture.worktree,
+        &["commit", "-q", "--allow-empty", "-m", "Mine"],
+    );
+    assert!(undo(&fixture.repository, &origin).is_err());
+    let committed = Origin {
+        head: head(),
+        ..origin
+    };
+    undo(&fixture.repository, &committed).unwrap();
     assert!(!fixture.worktree.exists());
 }
 

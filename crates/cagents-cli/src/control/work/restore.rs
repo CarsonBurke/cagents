@@ -20,13 +20,23 @@ pub(super) fn restore(
     }
     let mut daemon = Daemon::connect(context, false)?;
     // The name says which project it is in, wherever this runs.
-    let request = Request::Snapshots {
-        scope: match project {
-            Some(project) => daemon.scope(Some(project))?,
-            None => Scope::All,
-        },
+    let scope = match project {
+        Some(project) => daemon.scope(Some(project))?,
+        None => Scope::All,
     };
-    let Response::Snapshots(snapshots) = daemon.send(request, BOARD_TIMEOUT)? else {
+    let every = scope == Scope::All;
+    let listed = daemon.send_with(Request::Snapshots { scope }, BOARD_TIMEOUT, |error| {
+        // One project that can't be read fails the list of all of them.
+        let one = every && matches!(error, ControlError::Remote { .. });
+        let mut error = protocol_error(error);
+        if one {
+            error.message.push_str(
+                ". Name the project of the snapshot with --project to leave out the others",
+            );
+        }
+        error
+    })?;
+    let Response::Snapshots(snapshots) = listed else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
     let program = super::super::format::program();
