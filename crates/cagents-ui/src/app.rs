@@ -2626,6 +2626,10 @@ impl Application for Cagents {
             Some(focus) => Task::batch([task, focus]),
             None => task,
         };
+        let task = match self.held_edit_due() {
+            Some(open) => Task::batch([task, open]),
+            None => task,
+        };
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
         key_filter::publish(self.key_interest());

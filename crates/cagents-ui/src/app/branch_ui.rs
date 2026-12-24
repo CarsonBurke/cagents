@@ -97,6 +97,11 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Whether the branch checked out in `key` is being compared.
+    pub(super) fn is_comparing(&self, key: &ActiveWorktreeKey) -> bool {
+        (self.pending.as_ref()).is_some_and(|pending| pending.identity.key == *key)
+    }
+
     /// Which comparison is under way, for the projection check: rebinding
     /// the source control cancels it.
     #[cfg(any(test, feature = "development"))]

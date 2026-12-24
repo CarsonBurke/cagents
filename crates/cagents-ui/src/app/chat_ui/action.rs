@@ -405,6 +405,9 @@ pub enum Action {
     /// Captured by the rendered surface, independently of later focus changes.
     OpenDocumentFrom(Target, Option<PathBuf>, String),
     OpenChangedFile(Target, PathBuf),
+    /// Opens an edited file, at a line, once its worktree's changes have been
+    /// read; see [`Cagents::held_edit_due`].
+    OpenEditedFile(Target, PathBuf, Option<u32>),
     ChangedFileResolved(Target, u64, PathBuf, Result<PathBuf, String>),
     OpenImage(Target, RowTarget),
     LoadImage(Target, RowTarget),
@@ -1088,6 +1091,7 @@ impl Action {
             Self::OpenSharedUrl(..) => "OpenSharedUrl",
             Self::OpenDocumentFrom(..) => "OpenDocumentFrom",
             Self::OpenChangedFile(..) => "OpenChangedFile",
+            Self::OpenEditedFile(..) => "OpenEditedFile",
             Self::ChangedFileResolved(..) => "ChangedFileResolved",
             Self::OpenImage(..) => "OpenImage",
             Self::LoadImage(..) => "LoadImage",

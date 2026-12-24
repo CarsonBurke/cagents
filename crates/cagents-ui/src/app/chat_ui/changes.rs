@@ -1254,6 +1254,18 @@ impl Runtime {
     }
 }
 
+/// An edited file someone asked to open while its worktree's changes were
+/// being read, which decide whether there is a diff of it to show.
+#[derive(Debug)]
+pub(in crate::app) struct HeldEdit {
+    target: Target,
+    path: PathBuf,
+    line: Option<u32>,
+    /// The pane in front when it was asked for, and when that was.
+    focused: Option<CardId>,
+    since: Instant,
+}
+
 impl Cagents {
     /// Opens an edited file from a chat edit card directly in an editor/diff
     /// pane beside the chat, rather than the cramped inline "Files changed"
@@ -1293,13 +1305,93 @@ impl Cagents {
             let line = runtime.edit_first_line(&item, &key.path);
             (path, line)
         };
-        if self.refuse_in_deleting_worktree(&full_path) {
+        self.open_edited_file(target, full_path, line)
+    }
+
+    /// Opens the diff of `path`, or the file itself when it has none, once
+    /// its worktree's changes are read.
+    pub(in crate::app) fn open_edited_file(
+        &mut self,
+        target: Target,
+        path: PathBuf,
+        line: Option<u32>,
+    ) -> Task<Message> {
+        if self.refuse_in_deleting_worktree(&path) {
             return Task::none();
         }
-        if let Some(task) = self.try_open_worktree_diff(target.card, &full_path, line) {
+        if let Some(task) = self.open_or_hold_worktree_diff(target, &path, line) {
             return task;
         }
-        self.chat_open_changed_file_at(target, full_path, line)
+        self.chat_open_changed_file_at(target, path, line)
+    }
+
+    /// [`Self::try_open_worktree_diff`], holding the request while a read
+    /// that may list the file is under way.
+    fn open_or_hold_worktree_diff(
+        &mut self,
+        target: Target,
+        path: &Path,
+        line: Option<u32>,
+    ) -> Option<Task<Message>> {
+        self.input_focus.held_edit = None;
+        let open = self.try_open_worktree_diff(target.card, path, line);
+        if open.is_none() && self.reads_first_changes_of(path) {
+            self.input_focus.held_edit = Some(HeldEdit {
+                target,
+                path: path.to_path_buf(),
+                line,
+                focused: self.workspace.focused(),
+                since: Instant::now(),
+            });
+            return Some(Task::none());
+        }
+        open
+    }
+
+    /// Whether the changes of the worktree holding `path`, or its branch's,
+    /// are being read with none to show yet.
+    fn reads_first_changes_of(&self, path: &Path) -> bool {
+        let Some(key) = self.longest_matching_worktree(path) else {
+            return false;
+        };
+        let (source, reading) = if self.source_control_is_bound(&key) {
+            (
+                self.sidebar_model.source_control.as_ref(),
+                self.refresh_ui.source_cancel.is_some(),
+            )
+        } else {
+            let entry = self.inspector_sources.entries.get(&key);
+            (
+                entry.map(|entry| &entry.model),
+                entry.is_some_and(|entry| entry.cancel.is_some()),
+            )
+        };
+        let unread = source.is_some_and(|source| {
+            matches!(source.data_state, crate::sidebar::SidebarDataState::Loading)
+        });
+        (reading && unread) || self.branch_ui.is_comparing(&key)
+    }
+
+    /// Once the changes a held edit waits on are read, what opens it. Someone
+    /// who went on typing, pressing or to another pane is not brought back.
+    pub(in crate::app) fn held_edit_due(&mut self) -> Option<Task<Message>> {
+        let held = self.input_focus.held_edit.as_ref()?;
+        if self.workspace.focused() != held.focused
+            || self.workspace_inputs_blocked()
+            || self.input_focus.input_trace.pressed_since(held.since)
+        {
+            self.input_focus.held_edit = None;
+            return None;
+        }
+        if self.reads_first_changes_of(&held.path) {
+            return None;
+        }
+        let HeldEdit {
+            target, path, line, ..
+        } = self.input_focus.held_edit.take()?;
+        Some(cosmic::task::message(Message::ChatUi(
+            Action::OpenEditedFile(target, path, line),
+        )))
     }
 
     /// Finds the most specific listed worktree owning `full_path` and opens
@@ -1463,7 +1555,7 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.request_cards.note_opened(&reported);
                 }
-                if let Some(task) = self.try_open_worktree_diff(target.card, &path, line) {
+                if let Some(task) = self.open_or_hold_worktree_diff(target, &path, line) {
                     return task;
                 }
                 self.open_file_path_at(target.card, path, line.map(|number| format!("L{number}")))

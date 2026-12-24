@@ -3725,6 +3725,11 @@ impl Cagents {
             Action::OpenChangedFile(target, path) => {
                 return self.chat_open_changed_file(target, path);
             }
+            Action::OpenEditedFile(target, path, line) => {
+                if !self.workspace_inputs_blocked() {
+                    return self.open_edited_file(target, path, line);
+                }
+            }
             Action::ChangedFileResolved(target, id, reported, result) => {
                 return self.chat_changed_file_resolved(target, id, reported, result);
             }

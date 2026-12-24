@@ -36,6 +36,9 @@ pub(super) struct State {
     /// The pane whose commit box takes the keyboard once its changes are
     /// read, and since when; see [`Cagents::commit_box_due`].
     pub(super) commit_box: Option<(CardId, Instant)>,
+    /// The edited file opened once its worktree's changes are read; see
+    /// [`Cagents::held_edit_due`].
+    pub(super) held_edit: Option<chat_ui::HeldEdit>,
 }
 
 /// A file's comparison and the pane whose inspector it was opened from. It
