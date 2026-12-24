@@ -3821,6 +3821,9 @@ fn resetting_settings_restores_autosave_for_an_already_open_editor() {
                         }) => {
                             format!("Err(Recovery({message:?})), recovery_present=true")
                         }
+                        Err(crate::editor::retained_save::RetainedSaveError::WriteProtected) => {
+                            "Err(WriteProtected), recovery_present=false".into()
+                        }
                     };
                     Some(format!(
                         "RetainedSaveFinished card_matches={}, generation={}, ticket={ticket}, revision={revision}, saved_text={saved_text:?}, result={disposition}",
