@@ -89,6 +89,7 @@ pub(super) struct GlobalPaneEnv {
     terminal_padding: FloatBits,
     terminal_scroll_size: usize,
     terminal_scroll_speed: FloatBits,
+    terminal_scroll_on_input: bool,
     terminal_cursor_style: settings::TerminalCursorStyle,
 }
 
@@ -236,6 +237,7 @@ pub(super) fn build_terminal_content(
             .top_inset(top_inset)
             .scroll_size(env.terminal_scroll_size)
             .scroll_speed(env.terminal_scroll_speed.0)
+            .scroll_on_input(env.terminal_scroll_on_input)
             .cursor_style(env.terminal_cursor_style)
             .scale_factor(env.surface_scale.0)
             .model_focused(
@@ -498,6 +500,7 @@ impl Cagents {
             terminal_padding: FloatBits(self.settings.terminal_padding),
             terminal_scroll_size: self.settings.terminal_scroll_size,
             terminal_scroll_speed: FloatBits(self.settings.terminal_scroll_speed),
+            terminal_scroll_on_input: self.settings.terminal_scroll_on_input,
             terminal_cursor_style: self.settings.terminal_cursor_style,
         })
     }

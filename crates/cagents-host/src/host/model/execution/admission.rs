@@ -50,7 +50,7 @@ impl Registry {
         self.submit_agent_with_spec(origin, request, Selection::default(), None, now_ms)
     }
 
-    pub(crate) fn submit_agent_with_spec(
+    pub(in crate::host) fn submit_agent_with_spec(
         &mut self,
         origin: &Origin,
         request: &Submit,

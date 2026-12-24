@@ -840,7 +840,7 @@ mod tests {
             |heads: &[&str]| census.commits_beyond(root, &base, heads, &CancellationToken::new());
         let all = heads.each_ref().map(|(_, head)| head.as_str());
         let log = read(&all).unwrap();
-        assert_eq!(log.unread, [damaged.clone()]);
+        assert_eq!(log.unread, std::slice::from_ref(damaged));
         let found = log
             .commits
             .iter()
