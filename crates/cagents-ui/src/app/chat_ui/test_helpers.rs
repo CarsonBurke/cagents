@@ -85,6 +85,15 @@ pub(in crate::app) fn shown_for_test(app: &Cagents, card: CardId) -> bool {
         if runtime.visible.load(Ordering::Relaxed))
 }
 
+/// How far the transcript of the chat `card` is scrolled from its top.
+#[cfg(all(test, feature = "measurements"))]
+pub(in crate::app) fn reading_offset_for_test(app: &Cagents, card: CardId) -> f32 {
+    match app.cards.get(&card) {
+        Some(CardRuntime::Chat(runtime)) => runtime.active_scroll().offset_from_top(),
+        _ => panic!("the card is not a chat"),
+    }
+}
+
 /// What the composer of the chat `card` holds.
 #[cfg(all(test, feature = "measurements"))]
 pub(in crate::app) fn draft_for_test(app: &Cagents, card: CardId) -> String {

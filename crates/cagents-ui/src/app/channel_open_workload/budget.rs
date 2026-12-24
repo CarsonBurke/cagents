@@ -168,15 +168,12 @@ impl Window {
     }
 
     /// Handles `event` as the event loop does, the messages it causes
-    /// included, and returns how many those were.
-    fn event(&mut self, event: iced::Event) -> usize {
-        let messages = self.frame(&[event]);
-        let caused = messages.len();
-        for message in messages {
+    /// included.
+    fn event(&mut self, event: iced::Event) {
+        for message in self.frame(&[event]) {
             self.update(message);
         }
         self.settle();
-        caused
     }
 
     /// Opens a channel by its row, and returns how many messages were parsed
@@ -390,10 +387,11 @@ fn the_window_stays_within_its_budget() {
         |_, _| {},
         |window, round| {
             let chat = &chats[SIDE_BY_SIDE];
+            // The connection begins idle.
             let state = if round % 2 == 0 {
-                ActivityState::Idle
-            } else {
                 ActivityState::Working
+            } else {
+                ActivityState::Idle
             };
             assert!(chat.handle.observe_activity_for_test(state));
             window.update(chat.wake(chat::client::Wake::Activity));
@@ -467,7 +465,15 @@ fn the_window_stays_within_its_budget() {
             let y = if round % 2 == 0 { 120.0 } else { -120.0 };
             let delta = iced::mouse::ScrollDelta::Pixels { x: 0.0, y };
             let event = iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta });
-            assert!(window.event(event) > 0, "the transcript scrolled");
+            let places = |window: &Window| {
+                chats[..SIDE_BY_SIDE]
+                    .iter()
+                    .map(|chat| chat_ui::reading_offset_for_test(&window.app, chat.target.card))
+                    .collect::<Vec<_>>()
+            };
+            let before = places(window);
+            window.event(event);
+            assert_ne!(places(window), before, "the transcript scrolled");
         },
     ));
 
