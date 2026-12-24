@@ -1550,8 +1550,8 @@ impl Codex {
                             .then(|| self.effective_reasoning.clone())
                             .flatten();
                         self.bind_model_turn(turn_id);
-                        if self.submissions.turn_started() && self.listing_queue() {
-                            self.queue_stale = true;
+                        if self.submissions.turn_started() {
+                            self.read_queue(&mut step)?;
                         }
                     }
                 }

@@ -722,6 +722,32 @@ mod tests {
         assert_eq!(blocked(&mut codex).as_deref(), Some("two"));
     }
 
+    /// The queue is read as such a turn starts, so what leaves it later is
+    /// not put down to that turn.
+    #[test]
+    fn a_turn_of_codexs_own_takes_nothing_from_the_queue() {
+        let mut codex = adapter();
+        codex.queue_available = true;
+        list(&mut codex, json!([queued("one")]));
+        let step = codex
+            .receive(
+                json!({"method":"turn/started","params":{"threadId":"thread-exact",
+                "turn":{"id":"turn-1","status":"inProgress","items":[]}}}),
+            )
+            .unwrap();
+        assert!(
+            step.writes
+                .iter()
+                .any(|write| write["method"] == "thread/queue/list")
+        );
+        codex.pending.clear();
+        list(&mut codex, json!([queued("one")]));
+        codex.submissions.turn_ended();
+        list(&mut codex, json!([]));
+        codex.submissions.turn_started();
+        assert_eq!(blocked(&mut codex).as_deref(), Some("one"));
+    }
+
     /// A listing asked for before the turn may still hold what it took.
     #[test]
     fn a_listing_from_before_the_turn_does_not_settle_it() {
@@ -732,7 +758,6 @@ mod tests {
         turn(&mut codex, "turn/started");
         codex.pending.clear();
         assert!(list(&mut codex, json!([queued("one")])).is_empty());
-        assert!(codex.listing_queue(), "the queue is read again");
         held(&mut codex);
         assert_eq!(
             list(&mut codex, json!([])),
