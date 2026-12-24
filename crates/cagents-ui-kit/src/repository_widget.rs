@@ -3,7 +3,7 @@
 use std::{
     borrow::Cow,
     cell::Cell,
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -3020,6 +3020,21 @@ struct FileViewportAnchors {
     diff: [Option<DiffViewportAnchor>; 2],
 }
 
+/// The files of a pull request that have a discussion or an open draft.
+#[derive(Debug, Default)]
+pub(crate) struct DiscussedFiles {
+    pub(crate) paths: HashSet<String>,
+    /// A draft whose line is gone stands above every file.
+    pub(crate) everywhere: bool,
+}
+
+impl DiscussedFiles {
+    fn contains(&self, path: &Path) -> bool {
+        path.to_str()
+            .is_some_and(|path| self.everywhere || self.paths.contains(path))
+    }
+}
+
 const MAX_RETAINED_FILE_VIEWPORTS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3447,9 +3462,11 @@ pub struct RepositoryRuntime {
     /// Latest finite viewport height observed by `Responsive` or `DiffScrollObserver`,
     /// preserved across scroll resets so clamping always uses the real height.
     diff_viewport_height: Cell<f32>,
-    /// Whether a review's file was last drawn as a page saying that all its
-    /// changes are hidden, rather than as the lines its discussions are on.
-    diff_page_shown: Cell<bool>,
+    /// The files whose lines a review keeps on screen for their discussions.
+    discussed_files: DiscussedFiles,
+    /// The pull request and file whose lines were on screen for a discussion.
+    /// They stay there once it ends.
+    kept_lines: Option<(u64, PathBuf)>,
     /// The selection and caret in the comparison's text, which the text itself
     /// changes and draws without a message or a rebuilt view.
     diff_text: std::cell::RefCell<diff_selection::DiffTextState>,
