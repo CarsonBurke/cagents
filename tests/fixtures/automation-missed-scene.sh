@@ -21,9 +21,10 @@ notes=$CAGENTS_EVIDENCE_TASK/scene-${SIDE:-side}-automation-missed
 require_fixture_home CAGENTS_EVIDENCE_NOTES "$notes"
 mkdir -p "$notes"
 
-skipped() { # how many missed runs the history has
+skipped() { # how many missed runs the history has, several of them in one row
     "$ne" cli --json automation history |
-        jq '[.data | .. | objects | select(.skip? == "missed_deadline")] | length'
+        jq '[.data | .. | objects | select(.skip? == "missed_deadline")
+            | .skipped_occurrences.count // 1] | add // 0'
 }
 miss() { # automation ID: its next run was due two hours ago
     local before until=$((SECONDS + 90))
@@ -80,13 +81,13 @@ id=$(jq -r .id <<<"$automation")
 "$ne" drive wait 'Nightly review' --timeout 30 >/dev/null
 "$ne" drive click 'Select automation Nightly review' >/dev/null
 miss "$id" 0
-sleep 2
-if "$ne" notification wait --timeout 15 >"$notes/notification.txt" 2>&1; then
+# The notice may go out with the scheduler's next look.
+if "$ne" notification wait --timeout 75 >"$notes/notification.txt" 2>&1; then
     "$ne" shot automation-missed --notification
 else
     "$ne" shot automation-missed
 fi
 miss "$id" 1
-sleep 5
+sleep 65
 "$ne" notification list >&2 || :
 "$ne" drive observe >"$notes/missed.txt" 2>&1 || :
