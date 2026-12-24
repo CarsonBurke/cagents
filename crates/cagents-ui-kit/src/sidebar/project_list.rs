@@ -1446,7 +1446,7 @@ pub(super) fn empty(
             SidebarFilter::Attention => (
                 Icon::Check,
                 "Nothing needs your attention",
-                "Unread chats are in the full list.",
+                "Unread chats aren't listed here.",
                 "Show all",
                 SidebarAction::SetFilter(SidebarFilter::All),
             ),
