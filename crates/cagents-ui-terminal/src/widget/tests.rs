@@ -3045,7 +3045,15 @@ fn top_inset_clears_first_row_and_scrollbar_while_preserving_columns() {
 /// shape is drawn as itself, and carries on from one cell into the next.
 #[test]
 fn each_underline_shape_is_drawn_as_itself() {
-    for (width, scale) in [(8, 1.0), (10, 1.25), (17, 2.0), (1, 1.0)] {
+    for (width, scale) in [
+        (8, 1.0),
+        (10, 1.25),
+        (17, 2.0),
+        (24, 1.0),
+        (5, 1.0),
+        (3, 1.0),
+        (1, 1.0),
+    ] {
         let marks = |shape| underline_marks(shape, width, scale);
         for shape in [Underline::None, Underline::Single, Underline::Double] {
             assert!(marks(shape).is_empty(), "{shape:?} is an unbroken line");
@@ -3055,6 +3063,13 @@ fn each_underline_shape_is_drawn_as_itself() {
                 assert!(mark.x + mark.width <= width, "{shape:?}: {mark:?}");
                 assert!(mark.height <= mark.up, "{shape:?}: {mark:?}");
             }
+        }
+        // Dots stay apart, within a cell and between two.
+        let dots = marks(Underline::Dotted);
+        let next_cell = dots[0].x + width;
+        for (index, dot) in dots.iter().enumerate() {
+            let next = dots.get(index + 1).map_or(next_cell, |next| next.x);
+            assert!(width < 2 || dot.x + dot.width < next, "{width}: {dots:?}");
         }
         // A wave has no gap, within a cell or between two.
         let wave = marks(Underline::Curly);

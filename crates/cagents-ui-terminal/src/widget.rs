@@ -4225,7 +4225,6 @@ fn runs<Key: PartialEq, F: Fn(&CellSnapshot) -> Key>(
     })
 }
 
-/// Draws the rules for a span of cells that share a colour and decoration set.
 /// One mark of a cell's underline, in physical pixels from the cell's left
 /// edge and up from its bottom one, to the mark's top.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4243,7 +4242,8 @@ fn underline_marks(
     cell_width_px: u32,
     scale_factor: f32,
 ) -> Vec<UnderlineMark> {
-    let stroke = (scale_factor.round() as u32).max(1);
+    // As heavy as the display's lines, and heavier as the text grows.
+    let stroke = (scale_factor.round() as u32).max(cell_width_px / 8).max(1);
     let mark = |start: u32, end: u32, up, height| UnderlineMark {
         x: start,
         width: end.saturating_sub(start).max(1),
@@ -4269,10 +4269,13 @@ fn underline_marks(
         }
         Underline::Dotted => {
             let half = cell_width_px / 2;
-            let dot = cell_width_px.div_ceil(4);
-            [0, half]
-                .map(|start| mark(start, start + dot, 2 * stroke, 2 * stroke))
-                .to_vec()
+            // Never so wide that it meets the next one.
+            let dot = cell_width_px.div_ceil(4).min(half.saturating_sub(1)).max(1);
+            let starts: &[u32] = if half > 1 { &[0, half] } else { &[0] };
+            starts
+                .iter()
+                .map(|&start| mark(start, start + dot, 2 * stroke, 2 * stroke))
+                .collect()
         }
         Underline::Dashed => vec![mark(
             cell_width_px / 5,
@@ -4283,6 +4286,7 @@ fn underline_marks(
     }
 }
 
+/// Draws the rules for a span of cells that share a colour and decoration set.
 fn draw_decorations(
     renderer: &mut Renderer,
     geometry: &TerminalGeometry,
