@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -18,8 +18,8 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError};
 use cagents::model::{HostSessionProof, TerminalId, TerminalSession};
 
 use cagents::terminal::{
-    HostedTerminalStartError, KeyInput, MouseInput, PasteOrigin, RenderSnapshot, TerminalEvent,
-    TerminalSendError, TerminalSize, TerminalWake,
+    HostedTerminalStartError, KeyAction, KeyInput, MouseInput, PasteOrigin, RenderSnapshot,
+    TerminalEvent, TerminalSendError, TerminalSize, TerminalWake,
     client_session::{
         DeadlineReader, DeadlineWriter, HandshakeError, ReplyError, connect_until,
         validate_handshake,
@@ -202,10 +202,13 @@ impl std::fmt::Display for TerminalCommandRefusal {
 
 impl std::error::Error for TerminalCommandRefusal {}
 
-/// The operation of the [`TerminalEvent::InputNotice`] for typing that was
-/// under way when the connection dropped.
-pub const LOST_TYPING: &str = "lose terminal typing";
+/// The operations that go to the program as input and aren't typing: losing
+/// one leaves nothing on its command line.
 const MOUSE_INPUT: &str = "send terminal mouse input";
+const KEY_RELEASE: &str = "release terminal key";
+/// How long someone has stopped typing for before what they type next counts
+/// as typed in sight of what arrived before it.
+const TYPING_PAUSE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputRejectionReason {
@@ -276,6 +279,11 @@ struct HostedPublishedState {
     input_was_rejected: AtomicBool,
     /// Whether input was taken after a refusal, for the UI to read once.
     input_resumed: AtomicBool,
+    /// What was typed and accepted here, and that the terminal hasn't
+    /// answered yet.
+    typing_unanswered: AtomicUsize,
+    /// Whether something typed may not have arrived, for the UI to read once.
+    typing_lost: AtomicBool,
     scrollback_clear: Mutex<ScrollbackClearUpdates>,
     output_observation: Mutex<OutputObservation>,
     visibility: AtomicU8,
@@ -322,6 +330,8 @@ impl HostedPublishedState {
             input_rejection: Mutex::new(None),
             input_was_rejected: AtomicBool::new(false),
             input_resumed: AtomicBool::new(false),
+            typing_unanswered: AtomicUsize::new(0),
+            typing_lost: AtomicBool::new(false),
             scrollback_clear: Mutex::default(),
             output_observation: Mutex::new(OutputObservation::default()),
             visibility: AtomicU8::new(Self::visibility_code(if visible {
@@ -641,6 +651,18 @@ impl HostedPublishedState {
         self.request_semantic_wake();
     }
 
+    /// The terminal answered `count` things typed, or they were given up.
+    fn typing_settled(&self, count: usize) {
+        self.typing_unanswered.fetch_sub(count, Ordering::AcqRel);
+    }
+
+    /// Something typed may not have arrived, which the UI must hear of even
+    /// when its inbox is full.
+    fn lose_typing(&self) {
+        self.typing_lost.store(true, Ordering::Release);
+        self.request_semantic_wake();
+    }
+
     fn hibernate(&self) {
         self.hibernate_at(Instant::now());
     }
@@ -919,6 +941,7 @@ impl ClientCommand {
         match self {
             Self::Input(_) => "write terminal input",
             Self::Paste(..) => "paste into terminal",
+            Self::Key(input) if input.action == KeyAction::Release => KEY_RELEASE,
             Self::Key(_) => "send terminal key",
             Self::Mouse(_) => MOUSE_INPUT,
             Self::Focus(_) => "set terminal focus",
@@ -939,7 +962,11 @@ impl ClientCommand {
     }
 
     fn is_typed(&self) -> bool {
-        matches!(self, Self::Input(_) | Self::Paste(..) | Self::Key(_))
+        match self {
+            Self::Input(_) | Self::Paste(..) => true,
+            Self::Key(input) => input.action != KeyAction::Release,
+            _ => false,
+        }
     }
 
     fn belongs_to_connection(&self, connected_at: Instant) -> bool {
@@ -1369,6 +1396,16 @@ impl HostedTerminalHandle {
             .swap(false, Ordering::AcqRel)
     }
 
+    /// Whether something typed may not have reached the terminal, because its
+    /// connection dropped. Read it after the events: it is known before the
+    /// failure that ends this handle is told.
+    pub fn take_typing_lost(&self) -> bool {
+        self.inner
+            .published
+            .typing_lost
+            .swap(false, Ordering::AcqRel)
+    }
+
     /// Acknowledge the scope even if this terminal never became onscreen.
     pub fn acknowledge_updates(&self) -> Result<(), TerminalSendError> {
         let mut observation = self
@@ -1608,13 +1645,19 @@ impl HostedTerminalHandle {
         if self.inner.stop.is_requested() {
             return Err(TerminalCommandRefusal::Stopped);
         }
+        // Counted first: the worker may settle it before this returns.
+        let typed = usize::from(command.is_typed());
         self.inner
-            .commands
-            .try_send(command)
-            .map_err(|error| match error {
+            .published
+            .typing_unanswered
+            .fetch_add(typed, Ordering::AcqRel);
+        self.inner.commands.try_send(command).map_err(|error| {
+            self.inner.published.typing_settled(typed);
+            match error {
                 TrySendError::Full(_) => TerminalCommandRefusal::Busy,
                 TrySendError::Disconnected(_) => TerminalCommandRefusal::Stopped,
-            })
+            }
+        })
     }
 }
 
@@ -1689,7 +1732,7 @@ enum PendingRequest {
 
 impl PendingRequest {
     fn is_typed(&self) -> bool {
-        matches!(self, Self::Input(operation) if *operation != MOUSE_INPUT)
+        matches!(self, Self::Input(operation) if !matches!(*operation, MOUSE_INPUT | KEY_RELEASE))
     }
 }
 
@@ -1845,9 +1888,10 @@ fn client_loop(
     let mut carried = None;
     let mut reconnect_started = None;
     let mut pending = BTreeMap::new();
-    // Something typed may not have arrived. What was typed after it, before
-    // the reader could see that, must not run without it.
-    let mut typing_lost = false;
+    // Something typed may not have arrived, and what followed it was held
+    // back, last at this time. The rest of a command must not run without its
+    // beginning, so typing goes on only after a pause.
+    let mut typing_held = None;
     let mut verified_device_identity = false;
     let connection = ConnectionContext {
         socket,
@@ -1867,7 +1911,7 @@ fn client_loop(
             &connection,
             &mut carried,
             &mut pending,
-            &mut typing_lost,
+            &mut typing_held,
             &mut verified_device_identity,
             || {
                 reconnect_started = None;
@@ -1877,19 +1921,17 @@ fn client_loop(
         // Dropped now: a caller waiting on one of these learns that way.
         let typing_unanswered = std::mem::take(&mut pending)
             .values()
-            .any(PendingRequest::is_typed);
+            .filter(|request| request.is_typed())
+            .count();
         published.invalidate_activity();
         let _ = published.observe_agent_activity(&events, None);
         match end {
             ConnectionEnd::Stop => break,
             ConnectionEnd::Retry => {
-                if typing_unanswered && !typing_lost {
-                    typing_lost = true;
-                    let _ = events.try_send(TerminalEvent::InputNotice {
-                        operation: LOST_TYPING,
-                        message: String::new(),
-                    });
-                    published.request_semantic_wake();
+                if typing_unanswered > 0 {
+                    published.typing_settled(typing_unanswered);
+                    published.lose_typing();
+                    typing_held = Some(Instant::now());
                 }
                 let started = reconnect_started.get_or_insert_with(Instant::now);
                 if started.elapsed() >= ATTACHMENT_TIMEOUT {
@@ -2152,7 +2194,7 @@ fn serve_connection(
     context: &ConnectionContext<'_>,
     carried: &mut Option<ClientCommand>,
     pending: &mut BTreeMap<u64, PendingRequest>,
-    typing_lost: &mut bool,
+    typing_held: &mut Option<Instant>,
     verified_device_identity: &mut bool,
     mut did_attach: impl FnMut(),
 ) -> ConnectionEnd {
@@ -2699,6 +2741,11 @@ fn serve_connection(
     // restoring presentation or acknowledging a former output scope. Trusted
     // GUI callers retain their existing pre-reply restoration order.
     let mut presentation_restore_pending = true;
+    if let Some(last) = typing_held {
+        // What waits in the queue was typed without sight of the terminal,
+        // however long connecting took.
+        *last = Instant::now();
+    }
     let mut provisional_frames = VecDeque::new();
     let mut provisional_bytes = 0_usize;
     loop {
@@ -2771,11 +2818,7 @@ fn serve_connection(
             };
             let mut command = match command {
                 Ok(command) => command,
-                Err(TryRecvError::Empty) => {
-                    // From here on the reader sees what arrived.
-                    *typing_lost &= !attached;
-                    break;
-                }
+                Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => ClientCommand::Stop,
             };
             command = coalesce_client_scroll_command(command, commands, carried);
@@ -2789,9 +2832,18 @@ fn serve_connection(
                 connection.close();
                 return ConnectionEnd::Stop;
             }
-            if !command.belongs_to_connection(connected_at) || (*typing_lost && command.is_typed())
-            {
+            if !command.belongs_to_connection(connected_at) {
                 continue;
+            }
+            if command.is_typed()
+                && let Some(last) = typing_held
+            {
+                if !attached || last.elapsed() < TYPING_PAUSE {
+                    *last = Instant::now();
+                    published.typing_settled(1);
+                    continue;
+                }
+                *typing_held = None;
             }
             let operation = command.operation();
             let pending_kind = match &command {
@@ -2946,6 +2998,7 @@ fn serve_connection(
                 let Some(kind) = pending.remove(&request_id) else {
                     return ConnectionEnd::Retry;
                 };
+                published.typing_settled(usize::from(kind.is_typed()));
                 // Diagnostic correlation only; IDs are scoped to this connection.
                 if matches!(&kind, PendingRequest::Input("paste into terminal")) {
                     tracing::debug!(target: "cagents::terminal_input", %terminal_id, request_id,
@@ -3141,6 +3194,9 @@ fn serve_connection(
                     };
                 };
                 let request = pending.remove(&request_id);
+                published.typing_settled(usize::from(
+                    request.as_ref().is_some_and(PendingRequest::is_typed),
+                ));
                 if matches!(request, Some(PendingRequest::AttachOrSpawn))
                     && error.code == ProtocolErrorCode::TerminalNotFound
                 {
@@ -3460,6 +3516,10 @@ fn reject_handshake(
         return ConnectionEnd::Retry;
     }
 
+    // Nothing typed since can reach the terminal through this handle.
+    if published.typing_unanswered.load(Ordering::Acquire) > 0 {
+        published.lose_typing();
+    }
     published.fail_attachment(error.message.clone());
     // The terminal cannot recover after this worker exits. Preserve its final
     // failure even when earlier events fill the inbox, but let dropping the

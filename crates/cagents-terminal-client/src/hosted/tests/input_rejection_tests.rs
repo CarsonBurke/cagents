@@ -566,24 +566,74 @@ fn typing_after_a_dropped_connection_is_not_sent_without_its_beginning() {
     let kept = mock.request();
     assert!(matches!(kept.request, ClientRequest::Focus { .. }));
     mock.response(kept.request_id, ServerResponse::Accepted);
-    assert!(matches!(
-        mock.handle.events().recv_timeout(Duration::from_secs(2)),
-        Ok(TerminalEvent::InputNotice {
-            operation: LOST_TYPING,
-            ..
-        })
-    ));
+    assert!(mock.handle.take_typing_lost());
+    assert!(!mock.handle.take_typing_lost(), "told once");
     mock.attach();
-    // Handled only once everything queued before the attachment was.
     mock.event(1, WireTerminalEvent::Bell);
     assert_eq!(
         mock.handle.events().recv_timeout(Duration::from_secs(2)),
         Ok(TerminalEvent::Bell)
     );
+    // Typed on without a pause, it still belongs to what was lost.
+    mock.handle.input(b"; rm old\n".to_vec()).unwrap();
+    mock.handle.focus(false).unwrap();
+    let kept = mock.request();
+    assert!(matches!(
+        kept.request,
+        ClientRequest::Focus { focused: false, .. }
+    ));
+    mock.response(kept.request_id, ServerResponse::Accepted);
+    thread::sleep(TYPING_PAUSE + Duration::from_millis(100));
     mock.handle.input(b"seen again".to_vec()).unwrap();
     let typed = mock.request();
     assert!(matches!(typed.request, ClientRequest::Input { bytes, .. } if bytes == b"seen again"));
     mock.stop();
+}
+
+/// Clicks and key releases say nothing about a command line.
+#[test]
+fn only_typing_counts_as_lost() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    mock.handle
+        .key(KeyInput {
+            action: KeyAction::Release,
+            key: TerminalKey::Character('a'),
+            modifiers: KeyModifiers::default(),
+            text: None,
+            unshifted_codepoint: Some('a'),
+        })
+        .unwrap();
+    assert!(matches!(mock.request().request, ClientRequest::Key { .. }));
+    mock.drop_connection();
+    mock.resume();
+    mock.attach();
+    assert!(!mock.handle.take_typing_lost());
+    mock.stop();
+}
+
+/// The terminal can't be reached again through this handle, so what waited
+/// for it is told as lost, ahead of the failure that ends the handle.
+#[test]
+fn typing_that_waits_for_a_terminal_that_is_gone_is_told_as_lost() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    mock.drop_connection();
+    mock.handle.input(b"make deploy\n".to_vec()).unwrap();
+    let connect: ClientEnvelope = read_frame(&mut mock.stream).unwrap().unwrap();
+    mock.send(
+        Some(connect.request_id),
+        ServerMessage::Error(ProtocolError::new(
+            ProtocolErrorCode::ProofMismatch,
+            "another daemon",
+            false,
+        )),
+    );
+    assert!(matches!(
+        mock.handle.events().recv_timeout(Duration::from_secs(2)),
+        Ok(TerminalEvent::Error { .. })
+    ));
+    assert!(mock.handle.take_typing_lost());
 }
 
 /// Nothing was under way when the connection dropped, so what was typed
@@ -759,7 +809,7 @@ fn closed_input_admission_keeps_the_same_connection_for_actual_completion() {
         mock.send(Some(request.request_id), ServerMessage::Error(refusal));
         assert!(matches!(
             mock.handle.events().recv_timeout(Duration::from_secs(2)).unwrap(),
-            TerminalEvent::InputRejected { operation: "send terminal key", message }
+            TerminalEvent::InputRejected { operation: "release terminal key", message }
                 if message.contains("this input was not sent") && !message.contains("queue is full")
         ));
         mock.handle.wait_until_attached(Duration::ZERO).unwrap();

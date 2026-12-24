@@ -761,7 +761,7 @@ impl Cagents {
         if self.chat_start_pending(card) {
             return (Task::none(), Projection::Unchanged);
         }
-        let (proof, worker, collected, clear, resumed) = {
+        let (proof, worker, collected, clear, resumed, typing_lost) = {
             let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
                 return (Task::none(), Projection::Unchanged);
             };
@@ -774,8 +774,17 @@ impl Cagents {
                 collected,
                 handle.take_scrollback_clear_updates(),
                 handle.take_input_resumed(),
+                handle.take_typing_lost(),
             )
         };
+        if typing_lost && self.ended_terminal(card).is_none() && !self.terminal_close_pending(card)
+        {
+            // Recorded, not set as the status: the failure that lost it may
+            // be told in this same update.
+            let pane = self.terminal_notice_pane(card);
+            self.notices
+                .record(terminal_notices::typing_lost_notice(card, &pane));
+        }
         if clear.accepted {
             self.terminal_scrollback_clear_accepted(card);
         }
