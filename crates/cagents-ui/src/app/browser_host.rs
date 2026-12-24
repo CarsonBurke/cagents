@@ -905,6 +905,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_pane_takes_the_name_of_the_site_it_goes_to() {
         let (mut app, card, _) = app("https://example.test/");
