@@ -4,8 +4,8 @@
 use super::*;
 use cagents::agent_execution::mailbox::Message;
 use cagents::commands::{
-    Accepts, Change, Command, CreatedBy, HistoryCursor, ProposalState, Request, Response, Run,
-    RunError, RunOutcome, RunRequest, Subject, SubjectKind,
+    Accepts, Change, Command, CreatedBy, Definition, HistoryCursor, ProposalState, Request,
+    Response, Run, RunError, RunOutcome, RunRequest, Subject, SubjectKind,
 };
 use uuid::Uuid;
 
@@ -92,7 +92,7 @@ fn execute_with(
                 "command.create",
                 Request::Create {
                     request,
-                    definition: read_json_definition(&definition, "command_definition", "command")?,
+                    definition: definition_from(&definition)?,
                 },
                 None,
             )
@@ -104,7 +104,7 @@ fn execute_with(
             request_id,
         } => {
             let request = request_id.unwrap_or_else(Uuid::new_v4);
-            let definition = read_json_definition(&definition, "command_definition", "command")?;
+            let definition = definition_from(&definition)?;
             (
                 "command.edit",
                 Request::Edit {
@@ -266,6 +266,66 @@ fn execute_with(
         retry_error(error, &hint, details)
     })?;
     output(name, response, page.as_ref())
+}
+
+/// The command definition in the file at `path`, refusing a field commands
+/// don't have: a misspelled `permission_mode` would otherwise be dropped and
+/// the command would run in its default mode.
+fn definition_from(path: &Path) -> Result<Definition, AppError> {
+    let invalid = |error: serde_json::Error| AppError::new("command_definition", error);
+    let bytes = definition_bytes(path, "command_definition", "command")?;
+    let definition: Definition = serde_json::from_slice(&bytes).map_err(invalid)?;
+    let given: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+    let known = serde_json::to_value(&definition).map_err(invalid)?;
+    if let Some((unknown, fields)) = unknown_field(&given, &known) {
+        let place = match &unknown[..] {
+            [_] => String::new(),
+            // A variant is named by its place, counted from one.
+            [list, index, _] if index.bytes().all(|byte| byte.is_ascii_digit()) => format!(
+                " in {list}, entry {}",
+                index.parse::<usize>().map_or(1, |index| index + 1)
+            ),
+            [parents @ .., _] => format!(" in {}", parents.join(".")),
+            [] => unreachable!("an unknown field has a name"),
+        };
+        return Err(AppError::new(
+            "command_definition",
+            format!(
+                "Unknown field {:?}{place}. It takes {}",
+                unknown[unknown.len() - 1],
+                fields.join(", ")
+            ),
+        ));
+    }
+    Ok(definition)
+}
+
+/// The path of the first field of `given` that `known`, the same value as it
+/// was understood, lacks, and the fields allowed there. Every field of a
+/// definition serializes, whether or not it was given.
+fn unknown_field(given: &Value, known: &Value) -> Option<(Vec<String>, Vec<String>)> {
+    let within = |name: String, given: &Value, known: &Value| {
+        unknown_field(given, known).map(|(mut path, fields)| {
+            path.insert(0, name);
+            (path, fields)
+        })
+    };
+    match (given, known) {
+        (Value::Object(given), Value::Object(known)) => {
+            given
+                .iter()
+                .find_map(|(name, value)| match known.get(name) {
+                    Some(understood) => within(name.clone(), value, understood),
+                    None => Some((vec![name.clone()], known.keys().cloned().collect())),
+                })
+        }
+        (Value::Array(given), Value::Array(known)) => given
+            .iter()
+            .zip(known)
+            .enumerate()
+            .find_map(|(index, (given, known))| within(index.to_string(), given, known)),
+        _ => None,
+    }
 }
 
 /// A page of a listing: how many rows it asked for, and the command that
@@ -499,6 +559,12 @@ fn run(
             summary.id, summary.agent
         )
     };
+    // A pull request's or issue's URL can choose another project than the one
+    // given or the caller's.
+    human.push_str(&format!(
+        "\nProject {}",
+        format::project_location(&summary.project)
+    ));
     let mut data = json!({
         "run": summary,
         "disposition": disposition,
@@ -661,7 +727,10 @@ fn render(response: Response, page: Option<&Page>) -> Result<(Value, String), Ap
                     ));
                     command.id
                 });
-            (json!({ "commands": commands, "next": next }), human)
+            (
+                json!({ "commands": rows(&commands, command_words), "next": next }),
+                human,
+            )
         }
         Response::Command(command) => {
             let creator = match &command.created_by {
@@ -697,7 +766,7 @@ fn render(response: Response, page: Option<&Page>) -> Result<(Value, String), Ap
                             run.id.to_string(),
                             run.provenance.revision.to_string(),
                             super::agents::state_label(run.state).into(),
-                            format::location(&run.project, None),
+                            format::project_location(&run.project),
                             run.input.clone().unwrap_or_default(),
                         ]
                     })
@@ -720,7 +789,10 @@ fn render(response: Response, page: Option<&Page>) -> Result<(Value, String), Ap
                     run: last.id,
                 }
             });
-            (json!({ "runs": history, "next": next }), human)
+            (
+                json!({ "runs": rows(&history, run_words), "next": next }),
+                human,
+            )
         }
         Response::Proposals(proposals) => {
             let mut human = format::table(
@@ -749,7 +821,10 @@ fn render(response: Response, page: Option<&Page>) -> Result<(Value, String), Ap
                     ));
                     proposal.id
                 });
-            (json!({ "proposals": proposals, "next": next }), human)
+            (
+                json!({ "proposals": rows(&proposals, proposal_words), "next": next }),
+                human,
+            )
         }
         Response::Proposal(proposal) => {
             let change = match proposal.change {
@@ -790,6 +865,66 @@ fn render(response: Response, page: Option<&Page>) -> Result<(Value, String), Ap
     })
 }
 
+/// `items` as a listing's JSON rows, their enumerations respelled by `words`
+/// as other listings name them.
+fn rows<T: serde::Serialize>(items: &[T], words: fn(&mut Value)) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| {
+            let mut row = json!(item);
+            words(&mut row);
+            row
+        })
+        .collect()
+}
+
+fn command_words(row: &mut Value) {
+    respell(row, "/created_by");
+    if let Some(providers) = row["providers"].as_array_mut() {
+        providers.iter_mut().for_each(provider_word);
+    }
+}
+
+fn proposal_words(row: &mut Value) {
+    respell(row, "/change");
+    respell(row, "/state");
+}
+
+fn run_words(row: &mut Value) {
+    respell(row, "/state");
+    respell(row, "/origin");
+    let Some(routing) = row
+        .pointer_mut("/routing")
+        .filter(|value| value.is_object())
+    else {
+        return;
+    };
+    routing_words(routing);
+    if let Some(refused) = routing["refused"].as_array_mut() {
+        refused.iter_mut().for_each(routing_words);
+    }
+}
+
+/// The provider and reason of an account routing chose or refused.
+fn routing_words(choice: &mut Value) {
+    provider_word(&mut choice["provider"]);
+    respell(choice, "/reason");
+    respell(choice, "/reason/missing_usage/gap");
+    respell(choice, "/reason/usage_unconfirmed/gap");
+}
+
+fn respell(row: &mut Value, field: &str) {
+    if let Some(value) = row.pointer_mut(field) {
+        *value = super::fields::word(value.take());
+    }
+}
+
+fn provider_word(value: &mut Value) {
+    if let Ok(provider) = serde_json::from_value::<cagents::agent::Provider>(value.clone()) {
+        *value = json!(provider.executable());
+    }
+}
+
 fn proposal_state(state: ProposalState) -> &'static str {
     match state {
         ProposalState::Pending => "Awaiting user approval",
@@ -798,7 +933,7 @@ fn proposal_state(state: ProposalState) -> &'static str {
     }
 }
 
-fn json_definition(definition: &cagents::commands::Definition) -> Result<String, AppError> {
+fn json_definition(definition: &Definition) -> Result<String, AppError> {
     serde_json::to_string_pretty(definition)
         .map_err(|error| AppError::new("command_definition", error))
 }

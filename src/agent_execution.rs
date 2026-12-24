@@ -321,7 +321,9 @@ impl<'de> Deserialize<'de> for Origin {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Surface {
     #[default]
+    #[serde(alias = "chat")]
     Chat,
+    #[serde(alias = "terminal")]
     Terminal,
 }
 

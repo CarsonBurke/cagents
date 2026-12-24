@@ -491,7 +491,14 @@ fn submit(client: &mut ControlClient, request: ConsumeRequest) -> Result<Consume
 
 /// The reset's result, naming its account as `shown`.
 fn output(request: &ConsumeRequest, shown: &str, outcome: &ConsumeOutcome) -> CommandOutput {
-    let mut lines = vec![format!("{shown}: {:?}", outcome.status)];
+    let status = match outcome.status {
+        cagents::account::resets::ConsumeStatus::Reset => "Reset",
+        cagents::account::resets::ConsumeStatus::NoCredit => "No reset left",
+        cagents::account::resets::ConsumeStatus::NotLimited => "No limit to reset",
+        cagents::account::resets::ConsumeStatus::Unconfirmed => "Not confirmed",
+        cagents::account::resets::ConsumeStatus::Unavailable => "Not reset",
+    };
+    let mut lines = vec![format!("{shown}: {status}")];
     if let Some(message) = &outcome.message {
         lines.push(message.clone());
     }

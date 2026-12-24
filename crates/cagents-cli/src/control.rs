@@ -121,6 +121,12 @@ fn read_json_definition<T: serde::de::DeserializeOwned>(
     kind: &'static str,
     entity: &str,
 ) -> Result<T, AppError> {
+    serde_json::from_slice(&definition_bytes(path, kind, entity)?)
+        .map_err(|error| AppError::new(kind, error))
+}
+
+/// The bytes of the definition file at `path`, or of standard input.
+fn definition_bytes(path: &Path, kind: &'static str, entity: &str) -> Result<Vec<u8>, AppError> {
     let reader: Box<dyn Read> = if standard_input(path) {
         Box::new(io::stdin())
     } else {
@@ -137,7 +143,7 @@ fn read_json_definition<T: serde::de::DeserializeOwned>(
             format!("The {entity} definition exceeds 2 MiB"),
         ));
     }
-    serde_json::from_slice(&bytes).map_err(|error| AppError::new(kind, error))
+    Ok(bytes)
 }
 
 struct CommandOutput {
@@ -3045,11 +3051,19 @@ fn project_output(
             let model = client.read_workspace_model().map_err(protocol_error)?;
             // The order every window's sidebar lists them in.
             let projects = model.projects_in_order();
-            let human = projects
-                .iter()
-                .map(|project| project_line(project))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let human = format::table(
+                ["PROJECT", "NAME"],
+                projects
+                    .iter()
+                    .map(|project| {
+                        [
+                            format::project_location(&project.repository),
+                            project.name.clone(),
+                        ]
+                    })
+                    .collect(),
+                "No projects",
+            );
             Ok(CommandOutput {
                 command: "project.list",
                 data: json!({ "projects": projects, "sequence": model.sequence }),
@@ -3134,8 +3148,7 @@ fn close_project(
             Err(error) => return Err(protocol_error(error)),
         }
     };
-    // Exactly what was removed, in the spellings `project list` and
-    // `channel list` print: the project's own line, then one line per channel
+    // Exactly what was removed: the project's own line, then one line per channel
     // that went with it. A project the registry did not hold removed nothing
     // and prints nothing.
     let human = project
@@ -3161,13 +3174,13 @@ fn close_project(
     })
 }
 
-/// One project per line: repository, name.
-///
-/// The key comes first, following `channel_line`, so the `cut -f1` that names a
-/// channel names a project - and names it in the spelling `project close`
-/// takes.
+/// One project per line: its checkout, which `project close` takes, and name.
 fn project_line(project: &ModelProject) -> String {
-    format!("{}\t{}", project.repository.display(), project.name)
+    format!(
+        "{}\t{}",
+        cagents::workspace_model::primary_checkout(&project.repository).display(),
+        project.name
+    )
 }
 
 /// Runs a shared-channel verb against the daemon's registry.
@@ -3532,7 +3545,7 @@ fn channel_list_human(channels: &[&ModelChannel], width: usize) -> String {
     )
 }
 
-/// One channel per line: id, repository, title.
+/// One channel per line: id, its project's checkout, title.
 ///
 /// Tab separated and in that order, following `descriptor_line`, so the same
 /// `cut -f1` that names a terminal names a channel.
@@ -3540,7 +3553,7 @@ fn channel_line(channel: &ModelChannel) -> String {
     format!(
         "{}\t{}\t{}",
         channel.id,
-        channel.repository.display(),
+        cagents::workspace_model::primary_checkout(&channel.repository).display(),
         channel.title,
     )
 }

@@ -669,6 +669,8 @@ cagents ls --channel
 cagents transcript 7c0f
 cagents transcript 7c0f --before 8ff57ea212
 cagents transcript 7c0f --tools --full --json
+cagents transcript 7c0f --follow
+cagents transcript 7c0f --markdown > conversation.md
 ```
 
 ```text
@@ -687,6 +689,10 @@ hint: `cagents transcript 7c0f --before 8ff57ea212` reads the page before
 ```
 
 A page holds the last `--limit` messages (10 by default, at most 200): user messages, assistant text, messages delivered by other sessions and reports from subagents. Notices between them, including Claude's compaction summaries and Codex's compaction markers, come along. Each run of consecutive tool calls folds into one line with counts, failures and edited paths; `--tools` lists every call with clipped output instead. Messages are clipped to 2,000 bytes and notices to 600, with the omitted size shown; `--full` keeps them whole, except that a Codex command's output is kept to 64 KiB, and that a message or tool output too large for a page, which carries at most 512 KiB, is cut, with the omitted size shown. The page lists oldest first, so the newest message is last. Each entry's text is indented under its label, so text that quotes another transcript cannot read as an entry. A failure is summarized in one line. A listing of one channel, and a transcript's heading, show only a session's own title, never its channel's. Its last line, when older messages remain, gives the command for the previous page with the same options. Its `--before` cursor is the first ten hexadecimal digits of the SHA-256 of the oldest entry's ID, which stays valid as the conversation grows; the provider's IDs share long prefixes, so a prefix of them would not do. `--before` also takes an entry ID. `--json` returns the session as a listing's row, the entries oldest first and `earlier`, the cursor for `--before`, which `--fields` keeps beside the selected entries. Each entry is named by its cursor and has a `kind` (`user`, `assistant`, `message`, `report`, `notice`, `tool` or `tools`) with what that kind carries, and `at` when the daemon saw it or the provider recorded it; `omitted` counts the bytes clipped from its `text`. A forked Codex thread includes the history it replays from its parent; Codex's own instructions and environment context are left out. Reasoning never appears, and tool output appears only with `--tools`. A provider CLI in a terminal is read from the conversation it is resuming or was last seen in, which also names it. After the agent exits, its conversation stays readable, whether the terminal started the agent itself or someone typed it into a shell, until cagents recognizes another agent in that terminal, the terminal is retired or, for an agent typed into a shell, the daemon restarts. When a conversation has since gone on in another session, its ID names the running one. Antigravity's conversation is the one whose presence lock it holds. Before an agent has a conversation cagents can identify, such as before its first message, the refusal says so. When a refusal comes from a daemon of another build than the command's, it also says so. Omp conversations cannot be read yet.
+
+`--follow` (`-f`) prints the newest page and then each entry once the provider saves it, reading every two seconds, until the provider exits or the session is closed. While a turn runs, the calls that end the page are held back until they finish, or until a message follows them. With `--json`, or `--fields`, each entry is printed as a line of its own, and a last line in the usual envelope says how it ended (`data.ended`: `exited` or `closed`).
+
+`--markdown` prints the whole conversation as a Markdown document, with messages in full, or its last messages with `--limit`. `--tools` adds each call with its output. With `--json` the document is `data.markdown`.
 
 ## Messages between sessions
 
