@@ -11,6 +11,11 @@ each new chat.
    To add a login that already has its own folder, choose **Existing Claude
    home** or the one for your agent.
 
+If a new account's sign-in doesn't finish, its tab offers to try again; closing
+the tab cancels it. If cagents can't check who signed in, or can't save the
+account, its row in the list has **Try again**. You can also leave it, and
+cagents checks again the next time it starts.
+
 With more than one account for an agent, its new chats have an account menu under
 the message box.
 To sign in to an agent that **Add account** doesn't list, use its own command in a

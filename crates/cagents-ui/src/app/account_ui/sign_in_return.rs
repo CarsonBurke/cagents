@@ -49,6 +49,37 @@ pub(in crate::app) fn sign_in_name(provider: Provider) -> &'static str {
 }
 
 impl Cagents {
+    /// What the notice under `key` offers where a sign-in left something to
+    /// do, while that is still to be done.
+    pub(in crate::app) fn sign_in_notice_action(
+        &self,
+        key: &NoticeKey,
+        id: String,
+    ) -> Option<NoticeAction> {
+        match key {
+            NoticeKey::SignIn(login) => self
+                .account_ui
+                .logins
+                .iter()
+                .any(|pending| {
+                    pending.key == *login
+                        && matches!(
+                            pending.phase,
+                            LoginPhase::Unconfirmed | LoginPhase::SaveFailed
+                        )
+                })
+                .then(|| {
+                    NoticeAction::new(
+                        "Try again",
+                        "Check again which account signed in",
+                        id,
+                        Message::AccountUi(Action::CheckLogin(*login)),
+                    )
+                }),
+            _ => None,
+        }
+    }
+
     /// Opens `id`'s sign-in, prepared as `launch`, in a terminal of its own
     /// that leads back to the pane it was asked for in.
     pub(super) fn open_account_sign_in(

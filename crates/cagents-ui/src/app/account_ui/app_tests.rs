@@ -588,6 +588,7 @@ fn a_sign_in_off_the_strip_is_settled_on_the_daemons_word() {
         home,
         phase: LoginPhase::Waiting,
         attempts: 0,
+        asked_of: None,
         next_check: 0,
         started_at: now_ms(),
         recovered: false,
@@ -716,6 +717,7 @@ fn offstrip_close_fixture() -> (Cagents, CardId, TerminalSession) {
         home,
         phase: LoginPhase::Waiting,
         attempts: 0,
+        asked_of: None,
         next_check: 0,
         started_at: now_ms(),
         recovered: false,
@@ -976,6 +978,7 @@ fn cancelling_a_sign_in_off_the_strip_that_never_started_retires_it() {
         home,
         phase: LoginPhase::Waiting,
         attempts: 0,
+        asked_of: None,
         next_check: 0,
         started_at: now_ms(),
         recovered: false,
@@ -5464,6 +5467,7 @@ fn pending_login(app: &mut Cagents, key: u128) -> uuid::Uuid {
         home: PathBuf::from("/cagents-fixture/accounts/claude").join(key.to_string()),
         phase: LoginPhase::Waiting,
         attempts: 0,
+        asked_of: None,
         next_check: 0,
         started_at: now_ms(),
         recovered: false,
@@ -5929,8 +5933,9 @@ fn a_cached_identity_with_expired_credentials_keeps_its_home_pending() {
             assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Waiting);
         }
     }
-    assert!(
-        app.account_ui.logins.is_empty(),
+    assert_eq!(
+        app.account_ui.logins[0].phase,
+        LoginPhase::Unconfirmed,
         "stop retrying without discarding the pending home"
     );
 }
@@ -5976,7 +5981,7 @@ fn a_signed_in_home_settles_a_sign_in_the_daemon_cannot_be_asked_about() {
 }
 
 #[test]
-fn a_sign_in_that_cannot_be_confirmed_is_retried_then_left_pending() {
+fn a_sign_in_that_cannot_be_confirmed_is_retried_then_offers_to_try_again() {
     let mut app = context_inspector_test_app(false);
     let key = pending_login(&mut app, 14);
     for attempt in 1..=LOGIN_ATTEMPTS {
@@ -5995,14 +6000,260 @@ fn a_sign_in_that_cannot_be_confirmed_is_retried_then_left_pending() {
         }
     }
     // Never discarded: its home may hold a login that simply could not
-    // be confirmed, and the next start asks again.
+    // be confirmed. Nothing asks by itself any more, so its row and the
+    // notice both offer to.
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unconfirmed);
+    let _ = app.update(Message::AccountUi(Action::LoginTick));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unconfirmed);
+    let told = app.notices.recent().next().cloned().unwrap();
+    assert_eq!(
+        told.notice.message,
+        "Claude Code could not say which account signed in. Choose Try again to check once more."
+    );
+    assert_eq!(told.notice.details.as_deref(), Some("not now"));
+    let [again] = &app.logged_actions(&told)[..] else {
+        panic!("one way on");
+    };
+    assert_eq!(again.label, "Try again");
+    let _ = app.update(again.message.clone());
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Verifying);
+    assert_eq!(app.account_ui.logins[0].attempts, 1);
+    assert_eq!(
+        notice_messages(&app),
+        ["Checking which account signed in…"],
+        "the report gives way to the check"
+    );
+    let _ = app.update(Message::AccountUi(Action::LoginVerified {
+        key,
+        outcome: answered(Some("new@example.com"), UsageStatus::Ok),
+    }));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Settling);
+}
+
+/// Opens the terminal of a Claude account being added, returning its card.
+fn open_added_sign_in(app: &mut Cagents, key: uuid::Uuid) -> CardId {
+    let home = PathBuf::from("/cagents-fixture/accounts/claude").join(key.to_string());
+    let _ = app.open_account_login(
+        Provider::Claude,
+        false,
+        None,
+        Ok((key, home.clone(), "/opt/bin/claude".into(), None)),
+    );
+    app.sign_in_card(Provider::Claude, &home)
+        .expect("the sign-in opens a terminal")
+}
+
+/// Ends `card`'s program with `code` and has its home say that nobody is
+/// signed in.
+fn end_signed_out(app: &mut Cagents, key: uuid::Uuid, card: CardId, code: u32) {
+    app.retire_ended_terminal(card, code, None, false);
+    let _ = app.update(Message::AccountUi(Action::LoginTick));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Verifying);
+    let _ = app.update(Message::AccountUi(Action::LoginVerified {
+        key,
+        outcome: answered(None, UsageStatus::NeedsLogin),
+    }));
+}
+
+#[test]
+fn a_new_accounts_failed_sign_in_can_be_tried_again_from_its_tab() {
+    let mut app = app_in_repo();
+    let key = uuid::Uuid::from_u128(701);
+    let card = open_added_sign_in(&mut app, key);
+    end_signed_out(&mut app, key, card, 1);
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unfinished);
+    assert!(
+        app.card_state(card)
+            .is_some_and(|state| state.existence.is_open()),
+        "the tab stays to say what happened"
+    );
+    // It waits for the reader, however long that takes.
+    let _ = app.update(Message::AccountUi(Action::LoginTick));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unfinished);
+
+    let _ = app.retry_card(card);
+    assert_eq!(
+        app.sync_sign_ins().units(),
+        1,
+        "starting it over is noticed without a clock running for it"
+    );
+    let _ = app.update(Message::AccountUi(Action::LoginTick));
+    let login = &app.account_ui.logins[0];
+    assert_eq!((login.phase, login.attempts), (LoginPhase::Waiting, 0));
+
+    app.retire_ended_terminal(card, 0, None, false);
+    let _ = app.update(Message::AccountUi(Action::LoginTick));
+    let _ = app.update(Message::AccountUi(Action::LoginVerified {
+        key,
+        outcome: answered(Some("new@example.com"), UsageStatus::Ok),
+    }));
+    assert_eq!(
+        app.account_ui.logins[0].phase,
+        LoginPhase::Settling,
+        "the second try has its pending entry to save"
+    );
+}
+
+#[test]
+fn a_sign_in_started_over_while_its_home_is_asked_is_not_discarded() {
+    for outcome in [
+        answered(None, UsageStatus::NeedsLogin),
+        Outcome::Failed("not now".into()),
+    ] {
+        let mut app = app_in_repo();
+        let key = uuid::Uuid::from_u128(702);
+        let card = open_added_sign_in(&mut app, key);
+        app.retire_ended_terminal(card, 1, None, false);
+        let _ = app.update(Message::AccountUi(Action::LoginTick));
+        assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Verifying);
+        app.account_ui.logins[0].attempts = LOGIN_ATTEMPTS;
+        let _ = app.retry_card(card);
+        let _ = app.update(Message::AccountUi(Action::LoginVerified { key, outcome }));
+        let login = &app.account_ui.logins[0];
+        assert_eq!((login.phase, login.attempts), (LoginPhase::Waiting, 0));
+    }
+}
+
+#[test]
+fn closing_a_failed_sign_ins_tab_gives_up_the_account() {
+    let mut app = app_in_repo();
+    let key = uuid::Uuid::from_u128(703);
+    let card = open_added_sign_in(&mut app, key);
+    end_signed_out(&mut app, key, card, 1);
+    let _ = app.select_worktree("/elsewhere".into(), false);
+    let _ = app.update(Message::AccountUi(Action::CancelLogin(key)));
+    assert!(
+        app.card_state(card)
+            .is_none_or(|state| !state.existence.is_open())
+    );
+    // Its home is asked once more, in case it signed in after all.
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Verifying);
+    let _ = app.update(Message::AccountUi(Action::LoginVerified {
+        key,
+        outcome: answered(None, UsageStatus::NeedsLogin),
+    }));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
+    let _ = app.update(Message::AccountUi(Action::LoginSettled {
+        key,
+        result: Ok(Box::new(Settled::Abandoned(None))),
+    }));
     assert!(app.account_ui.logins.is_empty());
     assert!(
-        app.notices
-            .entries
+        notice_messages(&app)
             .iter()
-            .any(|entry| entry.notice.message.contains("check again"))
+            .all(|message| !message.contains("no account was added")),
+        "the reader closed it"
     );
+}
+
+#[test]
+fn a_failed_sign_in_restored_with_its_tab_can_still_be_tried_again() {
+    let mut app = app_in_repo();
+    app.account_ui.homes = Some(Homes::at("/cagents-fixture/accounts"));
+    let key = uuid::Uuid::from_u128(704);
+    let card = open_added_sign_in(&mut app, key);
+    let mut registry = app.account_ui.registry.clone();
+    registry.begin(Provider::Claude, key, now_ms() - 60_000);
+    app.account_ui.set_registry(registry);
+    // What a new window has: the pending entry and the tab, but no row.
+    app.account_ui.logins.clear();
+    app.recover_logins();
+    assert_eq!(app.account_ui.logins.len(), 1);
+    end_signed_out(&mut app, key, card, 1);
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unfinished);
+    let _ = app.retry_card(card);
+    let _ = app.update(Message::AccountUi(Action::LoginTick));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Waiting);
+}
+
+/// Its program says that it worked, so its tab offers nothing to try again
+/// and closes; without a word the account would be missing for no reason.
+#[test]
+fn a_sign_in_that_ends_well_but_signs_nobody_in_says_so() {
+    let mut app = app_in_repo();
+    let key = uuid::Uuid::from_u128(705);
+    let card = open_added_sign_in(&mut app, key);
+    end_signed_out(&mut app, key, card, 0);
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
+    let _ = app.update(Message::AccountUi(Action::LoginSettled {
+        key,
+        result: Ok(Box::new(Settled::Abandoned(None))),
+    }));
+    assert!(app.account_ui.logins.is_empty());
+    assert_eq!(
+        notice_messages(&app),
+        [
+            "Signing in to Claude didn't finish, so no account was added. Choose Add account to try again."
+        ]
+    );
+}
+
+#[test]
+fn an_account_that_cannot_be_saved_keeps_its_row_to_try_again() {
+    let mut app = context_inspector_test_app(false);
+    let key = pending_login(&mut app, 706);
+    app.account_ui.logins[0].phase = LoginPhase::Settling;
+    app.account_ui.logins[0].attempts = LOGIN_ATTEMPTS;
+    let _ = app.update(Message::AccountUi(Action::LoginSettled {
+        key,
+        result: Err(RequestError::Failed("disk full".into())),
+    }));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::SaveFailed);
+    assert_eq!(
+        notice_messages(&app),
+        ["The new Claude Code account could not be saved. Choose Try again to save it."]
+    );
+    let _ = app.update(Message::AccountUi(Action::CheckLogin(key)));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Verifying);
+    assert_eq!(app.account_ui.logins[0].attempts, 1);
+    // A second press while it is checked changes nothing.
+    let _ = app.update(Message::AccountUi(Action::CheckLogin(key)));
+    assert_eq!(app.account_ui.logins[0].attempts, 1);
+}
+
+#[test]
+fn an_unsettled_sign_in_can_be_left_for_the_next_start() {
+    let mut app = context_inspector_test_app(false);
+    let key = pending_login(&mut app, 708);
+    app.account_ui
+        .registry
+        .begin(Provider::Claude, key, now_ms());
+    app.account_ui.logins[0].phase = LoginPhase::Verifying;
+    app.account_ui.logins[0].attempts = LOGIN_ATTEMPTS;
+    let _ = app.update(Message::AccountUi(Action::LoginVerified {
+        key,
+        outcome: Outcome::Failed("not now".into()),
+    }));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unconfirmed);
+    let _ = app.update(Message::AccountUi(Action::CancelLogin(key)));
+    assert!(app.account_ui.logins.is_empty());
+    assert!(notice_messages(&app).is_empty());
+    assert!(
+        app.account_ui
+            .registry
+            .pending()
+            .iter()
+            .any(|pending| pending.key == key),
+        "someone may have signed in there"
+    );
+}
+
+/// A tab off the strip has yet to say how its program ended when its home
+/// says that nobody signed in.
+#[test]
+fn an_unfinished_sign_in_whose_tab_turns_out_done_is_settled() {
+    let mut app = app_in_repo();
+    let key = uuid::Uuid::from_u128(709);
+    let card = open_added_sign_in(&mut app, key);
+    app.account_ui.logins[0].asked_of = sign_in_terminal(app.card_state(card));
+    app.account_ui.logins[0].phase = LoginPhase::Verifying;
+    let _ = app.update(Message::AccountUi(Action::LoginVerified {
+        key,
+        outcome: answered(None, UsageStatus::NeedsLogin),
+    }));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unfinished);
+    end_signed_out(&mut app, key, card, 0);
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
 }
 
 #[test]
@@ -6553,7 +6804,8 @@ fn a_recovered_sign_in_given_up_replaces_its_retry_warning() {
             key,
             outcome: Outcome::Failed("not now".into()),
         }));
-        assert!(app.account_ui.logins.is_empty());
+        // One that was reported on stays, with a way to ask again.
+        assert_eq!(app.account_ui.logins.len(), usize::from(reported));
         let notices = app
             .notices
             .recent()
@@ -8666,6 +8918,7 @@ async fn pending_abandon_keeps_original_key_home_and_unrelated_parked_history() 
         home: home.clone(),
         phase: LoginPhase::Settling,
         attempts: 1,
+        asked_of: None,
         next_check: 0,
         started_at: 1,
         recovered: false,

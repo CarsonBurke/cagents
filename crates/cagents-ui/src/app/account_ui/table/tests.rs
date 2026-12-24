@@ -1,22 +1,13 @@
 use super::*;
 
-#[test]
-fn a_blocked_login_row_sends_use_code_for_its_own_login() {
+/// What pressing the button labelled `label` in `login`'s row sends.
+fn pressed_in_row(login: &Login, label: &str) -> Vec<Message> {
     use iced::advanced::{clipboard, mouse};
     use iced::runtime::{UserInterface, user_interface::Cache};
 
-    let key = uuid::Uuid::from_u128(622);
-    let login = Login {
-        phase: LoginPhase::CallbackBlocked,
-        ..Login::new(
-            Provider::Codex,
-            key,
-            "/cagents-fixture/accounts/codex".into(),
-        )
-    };
     let mut renderer = crate::app::tests::headless_renderer();
     let mut ui = UserInterface::build(
-        login_row(&login),
+        login_row(login),
         iced::Size::new(1_100.0, 100.0),
         Cache::new(),
         &mut renderer,
@@ -32,9 +23,9 @@ fn a_blocked_login_row_sends_use_code_for_its_own_login() {
         .root()
         .iter()
         .chain(tree.children())
-        .find(|node| node.node().label() == Some("Use code"))
+        .find(|node| node.node().label() == Some(label))
         .and_then(|node| node.node().bounds())
-        .expect("the blocked row offers Use code");
+        .expect("the row offers it");
     let point = iced::Point::new(
         ((bounds.x0 + bounds.x1) / 2.0) as f32,
         ((bounds.y0 + bounds.y1) / 2.0) as f32,
@@ -51,9 +42,57 @@ fn a_blocked_login_row_sends_use_code_for_its_own_login() {
         &mut clipboard::Null,
         &mut messages,
     );
+    messages
+}
+
+fn codex_login(phase: LoginPhase) -> Login {
+    Login {
+        phase,
+        ..Login::new(
+            Provider::Codex,
+            uuid::Uuid::from_u128(622),
+            "/cagents-fixture/accounts/codex".into(),
+        )
+    }
+}
+
+#[test]
+fn a_blocked_login_row_sends_use_code_for_its_own_login() {
+    let login = codex_login(LoginPhase::CallbackBlocked);
     assert!(matches!(
-        messages.as_slice(),
-        [Message::AccountUi(Action::UseCodeForBlockedLogin(login))] if *login == key
+        pressed_in_row(&login, "Use code").as_slice(),
+        [Message::AccountUi(Action::UseCodeForBlockedLogin(key))] if *key == login.key
+    ));
+}
+
+#[test]
+fn a_login_row_left_to_the_reader_says_what_to_do_next() {
+    for (phase, caption) in [
+        (
+            LoginPhase::Unconfirmed,
+            "Couldn't check which account signed in.",
+        ),
+        (LoginPhase::SaveFailed, "The account couldn't be saved."),
+    ] {
+        let login = codex_login(phase);
+        assert_eq!(login_caption(&login), caption);
+        assert!(matches!(
+            pressed_in_row(&login, "Try again").as_slice(),
+            [Message::AccountUi(Action::CheckLogin(key))] if *key == login.key
+        ));
+        assert!(matches!(
+            pressed_in_row(&login, "Leave it for the next start").as_slice(),
+            [Message::AccountUi(Action::CancelLogin(key))] if *key == login.key
+        ));
+    }
+    let login = codex_login(LoginPhase::Unfinished);
+    assert_eq!(
+        login_caption(&login),
+        "The sign-in didn't finish. Try again from its tab."
+    );
+    assert!(matches!(
+        pressed_in_row(&login, "Cancel sign-in").as_slice(),
+        [Message::AccountUi(Action::CancelLogin(key))] if *key == login.key
     ));
 }
 
@@ -65,6 +104,7 @@ fn a_sign_in_waiting_to_be_asked_again_no_longer_points_at_its_terminal() {
         home: "/cagents-fixture/accounts/codex/1".into(),
         phase: LoginPhase::Waiting,
         attempts: 0,
+        asked_of: None,
         next_check: 0,
         started_at: 0,
         recovered: false,

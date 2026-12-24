@@ -2027,6 +2027,9 @@ struct Login {
     phase: LoginPhase,
     /// How many times the home has been asked who it is signed in as.
     attempts: u32,
+    /// The terminal whose end the home was last asked about, if it ran. A
+    /// tab that runs another since was started over.
+    asked_of: Option<TerminalId>,
     /// Not before this is the home asked again.
     next_check: Millis,
     /// When the sign-in began, as the registry's pending entry records it.
@@ -2054,7 +2057,7 @@ struct Login {
 }
 
 /// How many times a sign-in's home is asked who it is signed in as before
-/// the question is left for the next start.
+/// the person is asked whether to try again.
 const LOGIN_ATTEMPTS: u32 = 3;
 /// How long after a failed question the home is asked again, per attempt.
 const LOGIN_RETRY: Millis = 5_000;
@@ -2075,6 +2078,15 @@ enum LoginPhase {
     Verifying,
     /// The answer is in; the home is being registered.
     Settling,
+    /// The terminal ended with nothing signed in, and its tab still offers to
+    /// try again. The pending entry stays for that until the tab closes:
+    /// without it, a second try that works would have nothing to save.
+    Unfinished,
+    /// The home could not say who signed in; it is asked again on request.
+    Unconfirmed,
+    /// The home is signed in, but saving the account failed; it is tried
+    /// again on request.
+    SaveFailed,
     /// Nothing signed in; the home's pending entry is being abandoned.
     Discarding,
     /// The home is signed in, and the daemon refused to save it before doing
@@ -2112,6 +2124,7 @@ impl Login {
             home,
             phase: LoginPhase::Waiting,
             attempts: 0,
+            asked_of: None,
             next_check: 0,
             started_at: now_ms(),
             recovered: false,
@@ -2121,6 +2134,15 @@ impl Login {
             discard_failures: 0,
             discard_cancelled_code: false,
         }
+    }
+
+    /// Follows the sign-in from the start again, with every attempt ahead.
+    fn wait_again(&mut self) {
+        self.phase = LoginPhase::Waiting;
+        self.attempts = 0;
+        self.next_check = 0;
+        self.after_busy = false;
+        self.refusal_noticed = false;
     }
 
     fn account(&self) -> Account {
@@ -2320,6 +2342,8 @@ pub enum Action {
         result: Result<(uuid::Uuid, PathBuf, PathBuf, Option<std::ffi::OsString>), String>,
     },
     LoginTick,
+    /// Asks once more who a sign-in signed in, and saves the account.
+    CheckLogin(uuid::Uuid),
     LoginCallbackBlocked(uuid::Uuid),
     /// A busy daemon refused to say who a sign-in's home is signed in as;
     /// nothing was asked of the home.
@@ -2423,6 +2447,7 @@ impl Action {
                 | Self::SignIn(_)
                 | Self::SignInWithCode(_)
                 | Self::CancelLogin(_)
+                | Self::CheckLogin(_)
                 | Self::UseReportedLogin { .. }
                 | Self::ResetStart(..)
                 | Self::ResetConfirm(_)
@@ -2452,6 +2477,7 @@ impl Action {
                 | Self::RelinkAntigravityHome(_)
                 | Self::LinkCommit
                 | Self::CancelLogin(_)
+                | Self::CheckLogin(_)
                 | Self::SetDefault(_)
                 | Self::SetAutomatic(_)
                 | Self::SetProjectDefault(_, _)
@@ -4093,6 +4119,17 @@ fn browser_login_available() -> Result<(), String> {
     account::login::check_callback_port()
 }
 
+/// Whether another sign-in, or another program, holds what Codex's browser
+/// sign-in needs, so that only a code can sign in now.
+fn browser_login_blocked() -> Result<bool, String> {
+    let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+    match check_browser_login_host(&path) {
+        Ok(()) => Ok(account::login::check_callback_port().is_err()),
+        Err(error) if error == account::login::BUSY => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 fn check_browser_login_host(path: &Path) -> Result<(), String> {
     // The daemon may not have started yet. Its atomic spawn reservation is
     // authoritative; this earlier check avoids creating a needless home.
@@ -4141,17 +4178,6 @@ fn with_callback_unread(unread: Option<String>, outcome: Outcome) -> Outcome {
             Outcome::Failed(error.into())
         }
         _ => outcome,
-    }
-}
-
-/// Whether another sign-in, or another program, holds what Codex's browser
-/// sign-in needs, so that only a code can sign in now.
-fn browser_login_blocked() -> Result<bool, String> {
-    let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
-    match check_browser_login_host(&path) {
-        Ok(()) => Ok(account::login::check_callback_port().is_err()),
-        Err(error) if error == account::login::BUSY => Ok(true),
-        Err(error) => Err(error),
     }
 }
 

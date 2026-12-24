@@ -530,6 +530,10 @@ impl Cagents {
                 .worktree_restore_action(*offer, chrome_ui::notice_restore_id(entry.id))
                 .into_iter()
                 .collect(),
+            Some(key @ NoticeKey::SignIn(_)) => self
+                .sign_in_notice_action(key, chrome_ui::notice_sign_in_id(entry.id))
+                .into_iter()
+                .collect(),
             Some(NoticeKey::DiskNearlyFull) if self.offers_finished_worktrees() => {
                 vec![NoticeAction::new(
                     "Open settings",

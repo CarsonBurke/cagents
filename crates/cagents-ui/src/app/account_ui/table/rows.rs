@@ -1693,6 +1693,9 @@ pub(super) fn login_caption(login: &Login) -> &'static str {
         LoginPhase::Waiting => "Finish signing in in the terminal. Closing it cancels.",
         LoginPhase::Verifying => "Checking which account signed in…",
         LoginPhase::Settling | LoginPhase::SaveWaiting => "Saving…",
+        LoginPhase::Unfinished => "The sign-in didn't finish. Try again from its tab.",
+        LoginPhase::Unconfirmed => "Couldn't check which account signed in.",
+        LoginPhase::SaveFailed => "The account couldn't be saved.",
         LoginPhase::Discarding | LoginPhase::DiscardWaiting => "Discarding…",
         LoginPhase::CallbackBlocked => account::login::PORT_BUSY,
         LoginPhase::PreparingCode(_) => "Preparing a code sign-in…",
@@ -1708,7 +1711,12 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
     let phase = login_caption(login);
     let glyph: Element<'a, Message> = if matches!(
         login.phase,
-        LoginPhase::CallbackBlocked | LoginPhase::CodeStarted | LoginPhase::DiscardFailed
+        LoginPhase::Unfinished
+            | LoginPhase::Unconfirmed
+            | LoginPhase::SaveFailed
+            | LoginPhase::CallbackBlocked
+            | LoginPhase::CodeStarted
+            | LoginPhase::DiscardFailed
     ) {
         widget::icon(Icon::Warning.handle())
             .size(design::ROW_ICON_SIZE)
@@ -1751,7 +1759,21 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
             .compact()
             .on_press(cancel())
             .into()
-    } else if login.phase == LoginPhase::Waiting {
+    } else if matches!(
+        login.phase,
+        LoginPhase::Unconfirmed | LoginPhase::SaveFailed
+    ) {
+        widget::row::with_children(vec![
+            crate::ui_controls::button::quiet("Try again")
+                .on_press(Message::AccountUi(Action::CheckLogin(login.key)))
+                .into(),
+            crate::ui_controls::icon_button(Icon::Close, "Leave it for the next start")
+                .compact()
+                .on_press(cancel())
+                .into(),
+        ])
+        .into()
+    } else if matches!(login.phase, LoginPhase::Waiting | LoginPhase::Unfinished) {
         crate::ui_controls::icon_button(Icon::Close, "Cancel sign-in")
             .compact()
             .on_press(cancel())
