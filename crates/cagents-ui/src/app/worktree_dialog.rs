@@ -123,9 +123,21 @@ impl WorktreeInputError {
                 WorktreeField::Branch,
                 invalid_value(detail, &draft.branch, "branch name"),
             ),
-            ValidationError::BranchCheckedOut { path, missing, .. } => Self {
+            ValidationError::BranchCheckedOut {
+                branch,
+                path,
+                missing,
+            } => Self {
                 existing: (!missing).then(|| path.clone()),
-                ..Self::at(WorktreeField::Branch, punctuated(&error.to_string()))
+                ..Self::at(
+                    WorktreeField::Branch,
+                    punctuated(&ValidationError::branch_checked_out(
+                        branch,
+                        &super::display_path(path),
+                        path,
+                        *missing,
+                    )),
+                )
             },
             ValidationError::InvalidBase(detail) => Self::at(
                 WorktreeField::Base,
@@ -1149,12 +1161,15 @@ impl Cagents {
                     || {
                         design::caption(format!(
                             "Default parent: {}. Relative paths start at the repository root.",
-                            dialog
-                                .default_parent
-                                .as_deref()
-                                .or((!crate::device::is_remote())
-                                    .then_some(self.settings.managed_worktree_directory.as_str()))
-                                .unwrap_or("the device's own setting")
+                            super::display_path(Path::new(
+                                dialog
+                                    .default_parent
+                                    .as_deref()
+                                    .or((!crate::device::is_remote()).then_some(
+                                        self.settings.managed_worktree_directory.as_str()
+                                    ))
+                                    .unwrap_or("the device's own setting")
+                            ))
                         ))
                         .into()
                     },
@@ -2385,6 +2400,24 @@ mod tests {
             read(quoted, &typed)
                 .message
                 .ends_with(r"`git worktree remove '/my work/it'\''s'` frees the branch.")
+        );
+        // The place is written as elsewhere in the app, but a command is to be
+        // pasted, where a quoted ~ would mean nothing.
+        let home = crate::ui_controls::home_folder().expect("tests run with a home directory");
+        let path = home.join("my work");
+        let at_home = ValidationError::BranchCheckedOut {
+            branch: "main".into(),
+            path: path.clone(),
+            missing: true,
+        };
+        let message = read(at_home, &typed).message;
+        assert!(
+            message.starts_with("main is already checked out at ~/my work, but"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("remove '{}'`", path.display())),
+            "{message}"
         );
         assert_eq!(checked_out.existing, None);
         let occupied = read(ValidationError::DestinationOccupied, &typed);

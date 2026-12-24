@@ -736,7 +736,7 @@ pub(super) fn created_worktree_notice(
     path: &Path,
     warnings: &[crate::process::ProcessFailure],
 ) -> TransientNotice {
-    let created = format!("Created worktree {}", path.display());
+    let created = format!("Created worktree {}", super::display_path(path));
     let mut lines = warnings
         .iter()
         .map(|warning| match warning.stderr_reason() {
@@ -764,7 +764,9 @@ fn unowned_operation_notice(report: &WorktreeOperationReport) -> String {
             format!(
                 "Worktree {} in {}",
                 request.branch.as_str(),
-                crate::workspace_model::primary_checkout(&request.repository).display()
+                super::display_path(crate::workspace_model::primary_checkout(
+                    &request.repository
+                ))
             )
         },
     );
@@ -941,6 +943,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![other]
         );
+    }
+
+    #[test]
+    fn created_worktree_notice_writes_the_home_folder_as_the_app_does() {
+        let home = crate::ui_controls::home_folder().expect("tests run with a home directory");
+        let notice = created_worktree_notice(&home.join("app/.worktrees/topic"), &[]);
+        assert_eq!(notice.message, "Created worktree ~/app/.worktrees/topic");
     }
 
     #[test]

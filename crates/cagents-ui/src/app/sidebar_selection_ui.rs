@@ -1122,7 +1122,7 @@ impl Cagents {
                     row,
                     directory: project.repository.clone(),
                     label: project.name.clone(),
-                    detail: project.folder().display().to_string(),
+                    detail: super::display_path(project.folder()).into_owned(),
                     blocker: self.selected_project_removal_blocker(id),
                     consent: None,
                 })
@@ -1137,7 +1137,7 @@ impl Cagents {
                     row,
                     directory: worktree.path.clone(),
                     label: worktree.label().to_owned(),
-                    detail: worktree.path.display().to_string(),
+                    detail: super::display_path(&worktree.path).into_owned(),
                     blocker: self.group_deletion_blocker(project, id),
                     consent: None,
                 })

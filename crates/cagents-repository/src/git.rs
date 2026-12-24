@@ -16,19 +16,6 @@ pub struct RemoteRecord {
     pub gh_resolved: Option<String>,
 }
 
-/// Names the one worktree: `git worktree prune` would also forget others whose
-/// folders are missing, such as those on a drive that isn't mounted.
-fn folder_note(path: &Path, missing: &bool) -> String {
-    if *missing {
-        format!(
-            ", but that folder is gone. `git worktree remove {}` frees the branch",
-            shell_word(&path.to_string_lossy())
-        )
-    } else {
-        String::new()
-    }
-}
-
 /// `word` as a shell reads it back, quoted only if it has to be.
 fn shell_word(word: &str) -> String {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_./:=@+,%".contains(&byte);
@@ -43,7 +30,7 @@ fn shell_word(word: &str) -> String {
 pub enum ValidationError {
     #[error("branch name is invalid: {0}")]
     InvalidBranch(String),
-    #[error("{branch} is already checked out at {}{}", .path.display(), folder_note(.path, .missing))]
+    #[error("{}", Self::branch_checked_out(.branch, &.path.to_string_lossy(), .path, *.missing))]
     BranchCheckedOut {
         branch: String,
         path: PathBuf,
@@ -88,6 +75,24 @@ pub enum ValidationError {
     ForeignTrackingRef { remote: String, reference: String },
     #[error("{0} names no ref on a remote")]
     NotARemoteSideRef(String),
+}
+
+impl ValidationError {
+    /// What [`Self::BranchCheckedOut`] says, with the worktree at `path` written
+    /// as `shown`. A command to run names it in full.
+    pub fn branch_checked_out(branch: &str, shown: &str, path: &Path, missing: bool) -> String {
+        let place = format!("{branch} is already checked out at {shown}");
+        if !missing {
+            return place;
+        }
+        // Names the one worktree: `git worktree prune` would also forget others
+        // whose folders are missing, such as those on a drive that isn't
+        // mounted.
+        format!(
+            "{place}, but that folder is gone. `git worktree remove {}` frees the branch",
+            shell_word(&path.to_string_lossy())
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -3340,11 +3340,9 @@ impl Cagents {
             let mut rows = vec![
                 design::title("Remove project from cagents?").into(),
                 super::notice_body(&removal.name),
-                super::notice_detail(
-                    crate::workspace_model::primary_checkout(&removal.repository)
-                        .display()
-                        .to_string(),
-                ),
+                super::notice_detail(super::display_path(
+                    crate::workspace_model::primary_checkout(&removal.repository),
+                )),
                 super::notice_body(removal_note(1, count)),
                 super::notice_detail(self.project_removal_kept(removal)),
             ];
@@ -3376,7 +3374,7 @@ impl Cagents {
         let mut rows: Vec<Element<'_, Message>> = vec![
             design::title("Delete worktree?").into(),
             super::notice_body(&target.label),
-            super::notice_detail(target.path.display().to_string()),
+            super::notice_detail(super::display_path(&target.path)),
         ];
         let answer = target
             .worktree
