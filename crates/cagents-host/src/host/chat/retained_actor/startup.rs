@@ -398,11 +398,25 @@ pub(in crate::host) fn release_ended_startups(
     source: &Session,
     reserved: bool,
 ) -> Result<(), String> {
+    if let Some(closed) = settle_ended_startups(host, source, reserved)? {
+        forget_startup(host, &closed.startup.source, &closed.startup.context);
+    }
+    Ok(())
+}
+
+/// [`release_ended_startups`] for a Close of `source`. Its own start that was
+/// never installed is returned, still registered: nothing else proves that
+/// this conversation ended, so the Close forgets it only once it is done.
+pub(in crate::host::chat) fn settle_ended_startups(
+    host: &SharedHost,
+    source: &Session,
+    reserved: bool,
+) -> Result<Option<ClosedStartup>, String> {
     let starts: Vec<_> = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down() {
             // The exit settles every start itself.
-            return Ok(());
+            return Ok(None);
         }
         state
             .native_actor_startups
@@ -417,6 +431,7 @@ pub(in crate::host) fn release_ended_startups(
             .map(|(_, pending)| pending.clone())
             .collect()
     };
+    let mut own = None;
     for pending in starts {
         let id = pending.source.id;
         let _claim = if reserved && id == source.id {
@@ -431,14 +446,15 @@ pub(in crate::host) fn release_ended_startups(
                     .map_err(|error| error.message)?,
             )
         };
-        let ended = match settle_killed_startup(host, &pending.context)? {
+        let uninstalled = match settle_killed_startup(host, &pending.context)? {
             KilledStartup::Uninstalled => true,
             KilledStartup::Installed => {
                 // No chat took it over, so nothing else retires its record.
                 if let Some(identity) = pending.context.retained_startup_identity() {
                     chat::native_holder::retire_abandoned(&identity.record)?;
                 }
-                true
+                forget_startup(host, &pending.source, &pending.context);
+                false
             }
             KilledStartup::Reports => clear_uninstalled_startup(host, &pending.context)?,
             KilledStartup::Running => {
@@ -448,11 +464,16 @@ pub(in crate::host) fn release_ended_startups(
                 ));
             }
         };
-        if ended {
+        if uninstalled && id == source.id && pending.matches(source) {
+            own = Some(ClosedStartup {
+                startup: pending,
+                outcome: chat::protocol::LaunchOutcome::TeardownProved,
+            });
+        } else if uninstalled {
             forget_startup(host, &pending.source, &pending.context);
         }
     }
-    Ok(())
+    Ok(own)
 }
 
 pub(in crate::host) fn reconcile_startup_cleanup(

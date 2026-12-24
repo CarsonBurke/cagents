@@ -125,7 +125,8 @@ fn close_retained_inner(
             .map_err(|error| error.message)?;
     }
     super::super::agent_execution::preflight_retirement(host, source)?;
-    super::retained_actor::release_ended_startups(host, source, closing.is_some())?;
+    let ended_startup =
+        super::retained_actor::settle_ended_startups(host, source, closing.is_some())?;
     if chat::runtime::supports_retained_json_lines(source.launch.provider) {
         if source
             .native_continuity
@@ -156,6 +157,10 @@ fn close_retained_inner(
                     })
             })
         {
+            // An earlier owner of this conversation proves its end instead.
+            if let Some(super::retained_actor::ClosedStartup { startup, .. }) = ended_startup {
+                super::retained_actor::forget_startup(host, &startup.source, &startup.context);
+            }
             return if let Some(expected) = expected {
                 super::retained_actor::close_captured(host, source, expected, closing, detached)
             } else {
@@ -265,7 +270,8 @@ fn close_retained_inner(
             actor.require_current(host).map_err(|error| error.message)?;
             super::super::agent_execution::flush_observations(host, source.id, actor.instance)?;
         }
-        local_startup = super::retained_actor::prove_local_startup_closed(host, source, &named)?;
+        local_startup = super::retained_actor::prove_local_startup_closed(host, source, &named)?
+            .or(ended_startup);
         let socket = registry::socket(&registry::directory(Kind::Native)?, source.id);
         let mut receipt = match &pending {
             Some(pending) => chat::native_holder::closed_source_for_owner(
