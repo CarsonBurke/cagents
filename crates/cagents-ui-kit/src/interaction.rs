@@ -3081,6 +3081,45 @@ struct ListRowTag;
 struct FadeTag;
 struct TooltipTag;
 
+/// Whether the pointer is over a control under `element` that has a tooltip.
+/// An unavailable control counts, though it has no pointer cursor of its own
+/// and its tip may stay closed.
+pub(crate) fn over_tooltip_control<Message>(
+    element: &mut Element<'_, Message>,
+    tree: &mut Tree,
+    layout: Layout<'_>,
+    cursor: mouse::Cursor,
+    renderer: &Renderer,
+) -> bool {
+    struct At {
+        point: Point,
+        found: bool,
+    }
+    impl Operation for At {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            if !self.found {
+                operate(self);
+            }
+        }
+        fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+            // Only a tooltip offers this state.
+            self.found |= state.is::<State>() && bounds.contains(self.point);
+        }
+    }
+    let Some(point) = cursor.position() else {
+        return false;
+    };
+    let mut at = At {
+        // Tooltips report where they are drawn, not where they are laid out.
+        point: point - layout.virtual_offset(),
+        found: false,
+    };
+    element
+        .as_widget_mut()
+        .operate(tree, layout, renderer, &mut at);
+    at.found
+}
+
 #[cfg(test)]
 pub(crate) fn has_tooltip(tree: &tree::Tree) -> bool {
     tree.tag == tree::Tag::of::<TooltipTag>() || tree.children.iter().any(has_tooltip)
