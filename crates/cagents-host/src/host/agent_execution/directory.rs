@@ -841,9 +841,11 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
                         .is_some();
                     let known = recorded.as_ref().map_or_else(
                         // With no record kept, what its provider said is all
-                        // that is known of a failure.
+                        // that is known of a failure. Losing touch with it
+                        // is none.
                         || Known {
-                            failure: entry.failure.is_some().then_some(Failure::Failed),
+                            failure: (entry.failure.is_some() && !handle.is_out_of_reach())
+                                .then_some(Failure::Failed),
                             stopped: None,
                         },
                         |recorded| recorded.get(&entry.id).copied().unwrap_or_default(),

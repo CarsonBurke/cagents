@@ -698,7 +698,10 @@ impl Handle {
         let mut known: BTreeMap<TerminalId, Known> = BTreeMap::new();
         for (id, entry) in &inner.record.entries {
             if !inner.going_on.contains(id)
-                && let Some(failure) = entry.fact().as_ref().and_then(Failure::of)
+                && let Some(failure) = entry
+                    .fact(inner.record.booted_at)
+                    .as_ref()
+                    .and_then(Failure::of)
             {
                 known.entry(*id).or_default().failure = Some(failure);
             }
