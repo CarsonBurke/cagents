@@ -766,29 +766,28 @@ pub fn introduce_all<D: AccessRecord>(
     })
 }
 
-/// Removes a phone from this computer, and notes that the devices it was
-/// introduced to, or that were asked to let it in, are to remove it too:
+/// Does `work`, which removes this phone here, and notes that the devices it
+/// was introduced to, or that were asked to let it in, are to remove it too:
 /// [`withdraw_left`] has them do it.
-pub fn remove(
+pub fn remove<D: AccessRecord>(
     path: Option<&Path>,
-    mut daemon: Result<impl AccessRecord, String>,
-    keys: &AuthorizedKeys,
-    key: &PublicKey,
+    mut daemon: Result<D, String>,
+    phone: &str,
+    work: impl FnOnce(Result<D, String>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let phone = key.fingerprint();
-    // An agent changes nothing here. Without a daemon to ask, the line goes
-    // all the same, and so does what followed from it.
+    // An agent changes nothing here. Without a daemon to ask, the phone's
+    // line goes all the same, and so does what followed from it.
     let refused = daemon
         .as_mut()
         .is_ok_and(|daemon| phones::recorded(daemon).is_err());
     let Some(path) = path.filter(|_| !refused) else {
-        return phones::unpair(daemon, keys, key);
+        return work(daemon);
     };
     let _changing = changing_phones(path).ok();
     let withdrawn = || {
         Introductions::update(path, |introductions| {
-            introductions.received.remove(&phone);
-            if let Some(given) = introductions.given.get_mut(&phone) {
+            introductions.received.remove(phone);
+            if let Some(given) = introductions.given.get_mut(phone) {
                 for to in given.devices.values_mut() {
                     to.state = State::Withdrawing;
                 }
@@ -799,7 +798,7 @@ pub fn remove(
     // Before, so that being cut off here loses none; and after, for one asked
     // meanwhile, which stops once the phone isn't allowed here.
     let _ = withdrawn();
-    phones::unpair(daemon, keys, key)?;
+    work(daemon)?;
     withdrawn().map_err(|error| {
         format!(
             "The phone can no longer connect here, but it may still be allowed elsewhere. {error}"

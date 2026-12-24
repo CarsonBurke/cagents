@@ -609,7 +609,13 @@ fn removing_a_phone_withdraws_it_wherever_it_was_asked_for() {
     desktop.introduce_to(&key, &known, 1, &cut_off).unwrap_err();
 
     let (path, keys) = (desktop.path(), desktop.keys());
-    remove(Some(&path), Ok(&mut desktop.daemon), &keys, &key).unwrap();
+    remove(
+        Some(&path),
+        Ok(&mut desktop.daemon),
+        &key.fingerprint(),
+        |daemon| phones::unpair(daemon, &keys, &key),
+    )
+    .unwrap();
     assert_eq!(desktop.lines(), 0);
     assert!(desktop.daemon.allowed.is_empty());
     assert!(desktop.computers(&key).is_empty());
@@ -662,7 +668,13 @@ fn a_phone_removed_while_a_device_is_asked_is_withdrawn_from_it() {
     let (path, keys) = (desktop.path(), desktop.keys());
     let run = |_: &Device, _: &'static str, _: Vec<u8>| {
         // Another window's connection to the same daemon.
-        remove(Some(&path), Ok(&mut Daemon::default()), &keys, &key).unwrap();
+        remove(
+            Some(&path),
+            Ok(&mut Daemon::default()),
+            &key.fingerprint(),
+            |daemon| phones::unpair(daemon, &keys, &key),
+        )
+        .unwrap();
         answered(reach_of(host_key(8)))
     };
     desktop.introduce(&key, &run).unwrap();
@@ -707,7 +719,13 @@ fn an_agent_introduces_and_removes_nothing() {
         "Agents can't change phones."
     );
     let (path, keys) = (desktop.path(), desktop.keys());
-    remove(Some(&path), Ok(&mut desktop.daemon), &keys, &key).unwrap_err();
+    remove(
+        Some(&path),
+        Ok(&mut desktop.daemon),
+        &key.fingerprint(),
+        |daemon| phones::unpair(daemon, &keys, &key),
+    )
+    .unwrap_err();
     assert_eq!(desktop.contents(), before);
     assert_eq!(desktop.daemon.allowed.len(), 1);
 }
@@ -733,7 +751,13 @@ fn a_damaged_file_gives_nothing_and_is_left_as_it_is() {
     desktop.introduce(&key, &run).unwrap_err();
     // Removing works too, and says what it couldn't see to.
     let keys = desktop.keys();
-    let error = remove(Some(&path), Ok(&mut desktop.daemon), &keys, &key).unwrap_err();
+    let error = remove(
+        Some(&path),
+        Ok(&mut desktop.daemon),
+        &key.fingerprint(),
+        |daemon| phones::unpair(daemon, &keys, &key),
+    )
+    .unwrap_err();
     assert!(
         error.starts_with("The phone can no longer connect here"),
         "{error}"

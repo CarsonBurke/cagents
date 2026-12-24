@@ -1,7 +1,8 @@
 //! The person's changes to which phones may act for them here: what the
 //! daemon records ([`super::access`]) and the phone's line in
-//! `authorized_keys` ([`super::pairing`]), kept in step. Only the desktop
-//! and the CLI in the person's own terminal make them.
+//! `authorized_keys` ([`super::pairing`]), kept in step. Only the desktop,
+//! the CLI in the person's own terminal and, over the person's SSH, another
+//! of their computers ([`super::introductions`]) make them.
 //!
 //! The record is the one that allows a phone anything, so it changes first:
 //! a line without it lets nobody in, and a phone the daemon no longer allows
@@ -145,8 +146,8 @@ pub fn remove(
     removed
 }
 
-/// Deletes the push subscription of a phone just removed. The daemon stops
-/// waking it in any case.
+/// Deletes a removed phone's push subscription at once. The daemon stops
+/// waking a phone that is no longer paired in any case.
 pub fn forget_pushes(key: &PublicKey) {
     if let Some(path) = super::push::enrolments_path() {
         let _ = super::push::forget(&path, &key.fingerprint());
