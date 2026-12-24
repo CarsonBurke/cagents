@@ -132,7 +132,7 @@ fn known(tool: &str, asks: &str, subject: &mut Subject) -> Option<String> {
     let does = match tool {
         "bash" => {
             subject.literal = asks.strip_prefix("Command: ")?.into();
-            subject.detail("Folder", "Not stated");
+            subject.detail(chat::subject::FOLDER, "Not stated");
             // A call may set any of these, and its prompt reads the same
             // whether or not it does.
             subject.unshown = if subject.literal.trim().is_empty() {
