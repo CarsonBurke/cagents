@@ -496,22 +496,16 @@ impl Cagents {
             let worktree = item?.worktree.as_ref()?;
             Some(Destination::Worktree(worktree.path.clone()))
         });
-        // Opened with a key, a pull request leaves the keyboard on its row, so
-        // the next one is an arrow away.
-        let list = self
-            .workspace
-            .focused()
-            .filter(|list| self.candidates_row_for_keys(*list).is_some());
-        if let (Some(list), Some(Destination::PullRequest { number, .. })) = (list, &destination)
-            && let Some(project) = self
-                .sidebar_model
-                .projects
-                .iter()
-                .find(|project| project.repository == card.project)
-                .map(|project| project.id)
-            && self.reviews_pull_request(project, *number)
+        if let Some(Destination::PullRequest { number, .. }) = destination
+            && let Some(project) = self.reviewed_here(&card.project, number)
         {
-            return self.review_pull_request_from(Some(list), project, *number, false);
+            // Opened with a key, a pull request leaves the keyboard on its
+            // row, so the next one is an arrow away.
+            let list = self
+                .workspace
+                .focused()
+                .filter(|list| self.candidates_row_for_keys(*list).is_some());
+            return self.review_candidate(list, project, card, number);
         }
         match destination {
             Some(destination) => {
@@ -519,6 +513,65 @@ impl Cagents {
             }
             None => Task::none(),
         }
+    }
+
+    /// The open project at `repository`, where its pull request `number`
+    /// opens in a review pane.
+    fn reviewed_here(&self, repository: &Path, number: u64) -> Option<ProjectId> {
+        (self.sidebar_model.projects.iter())
+            .find(|project| project.repository == repository)
+            .map(|project| project.id)
+            .filter(|project| self.reviews_pull_request(*project, number))
+    }
+
+    /// Reviews a row's pull request, with the keyboard staying in `list` if
+    /// given, and has steps from it go through the candidates.
+    fn review_candidate(
+        &mut self,
+        list: Option<CardId>,
+        project: ProjectId,
+        card: CardRef,
+        number: u64,
+    ) -> Task<Message> {
+        let opened = self.review_pull_request_from(list, project, number, false);
+        // It stays on another whose comment is being sent.
+        if let Some(pane) = self.pull_requests_card(&card.project)
+            && let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&pane)
+            && pane.review.is_on(number)
+        {
+            pane.from_candidates = Some(number);
+            self.candidates_ui.go_on_from(card);
+        }
+        opened
+    }
+
+    /// [`Self::step_pull_request`] through the candidates, for a pull request
+    /// that was opened from there. None for any other.
+    pub(super) fn step_candidate(&mut self, card: CardId, forward: bool) -> Option<Task<Message>> {
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+            return None;
+        };
+        let shown = (pane.from_candidates)
+            .filter(|number| pane.review.is_on(*number) && self.candidates_enabled())?;
+        let next = self
+            .candidates_ui
+            .pull_requests_beside(&pane.repository, shown, forward)
+            .into_iter()
+            .find_map(|(card, number)| {
+                Some((self.reviewed_here(&card.project, number)?, card, number))
+            });
+        if let Some((project, card, number)) = next {
+            return Some(self.review_candidate(None, project, card, number));
+        }
+        self.status = Some(TransientNotice::success(
+            Raised::Asked,
+            if forward {
+                "That’s the last pull request in Candidates."
+            } else {
+                "That’s the first pull request in Candidates."
+            },
+        ));
+        Some(Task::none())
     }
 
     /// Has the daemon remember the commit a pull request pane shows, once for

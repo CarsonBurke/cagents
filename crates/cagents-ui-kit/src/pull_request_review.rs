@@ -418,14 +418,16 @@ impl Action {
 }
 
 /// Where a step through the list goes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    /// To this pull request, which the action opens.
-    Open(u64, Action),
+    /// To this pull request.
+    Open(u64),
     /// Past the last one loaded, with more to come.
     More,
     /// Past the first or the last.
     End,
+    /// Nowhere: nothing is listed.
+    Empty,
 }
 
 /// Work the shell carries out on the state's behalf.
@@ -1789,6 +1791,8 @@ impl State {
                 }
                 // A failed open belongs to the number it was asked for.
                 self.open_error = None;
+                // Another list has no place to go on from yet.
+                self.last_opened = None;
                 self.browser_viewport.reset();
                 // A search for older text is obsolete, and so is its error.
                 // The open list it filters locally is unaffected.
@@ -1827,6 +1831,9 @@ impl State {
             }
             Action::BrowserFilterIndex(index) => {
                 if let Some(filter) = BrowserFilter::ALL.get(index) {
+                    if self.browser_filter != *filter {
+                        self.last_opened = None;
+                    }
                     self.browser_filter = *filter;
                     self.browser_viewport.reset();
                 }
@@ -4111,16 +4118,33 @@ impl State {
             },
         };
         match index.and_then(|index| numbers.get(index)) {
-            Some(&number) => Step::Open(
-                number,
-                if self.listed_pull_request(number).is_some() {
-                    Action::Select(number)
-                } else {
-                    Action::OpenNumber(number)
-                },
-            ),
+            Some(&number) => Step::Open(number),
             None if forward && self.lists_more() => Step::More,
+            None if numbers.is_empty() => Step::Empty,
             None => Step::End,
+        }
+    }
+
+    /// What a step says that opened nothing, once [`Self::read_ahead`] has
+    /// asked for what it can.
+    pub fn stopped(&self, step: Step, forward: bool) -> String {
+        if step == Step::End {
+            let end = if forward { "last" } else { "first" };
+            return format!("That’s the {end} pull request in the list.");
+        }
+        if self.list_request.loading || self.search_request.loading {
+            return "Loading pull requests. Try again in a moment.".into();
+        }
+        let why = (self.source.as_ref())
+            .and_then(|source| browser_paused(self.api.as_ref(), source))
+            .or_else(|| match &self.list {
+                ListState::Failed(error) => Some(error.clone()),
+                _ => self.list_request.error.clone(),
+            })
+            .or_else(|| self.search_request.error.clone());
+        match why {
+            Some(why) => format!("Couldn’t list more pull requests. {why}"),
+            None => "The list has no other pull request.".into(),
         }
     }
 

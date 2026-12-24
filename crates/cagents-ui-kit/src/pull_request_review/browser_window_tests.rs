@@ -22,7 +22,7 @@ fn a_step_opens_the_neighbor_in_the_list_as_it_is_filtered() {
     let (mut state, _) = test_support::state();
     test_support::list(&mut state, &[90, 70, 50, 30]);
     let to = |state: &State, forward| match state.step(forward) {
-        Step::Open(number, Action::Select(_)) => Some(number),
+        Step::Open(number) => Some(number),
         Step::End => None,
         other => panic!("{other:?}"),
     };
@@ -47,8 +47,42 @@ fn a_step_opens_the_neighbor_in_the_list_as_it_is_filtered() {
 
     // A search narrows what it steps through.
     state.last_opened = Some(90);
-    state.browser_query = "#30".into();
+    drop(state.update(Action::BrowserQuery("#30".into())));
     assert_eq!(to(&state, true), Some(30));
+    drop(state.update(Action::BrowserQuery("#4".into())));
+    assert_eq!(state.step(true), Step::Empty);
+}
+
+/// What a step says that opens nothing is so.
+#[test]
+fn a_step_that_opens_nothing_says_why() {
+    let (mut state, _) = test_support::state();
+    test_support::list(&mut state, &[90]);
+    state.last_opened = Some(90);
+    let says = |state: &State, forward| state.stopped(state.step(forward), forward);
+    assert_eq!(
+        says(&state, true),
+        "That’s the last pull request in the list."
+    );
+    assert_eq!(
+        says(&state, false),
+        "That’s the first pull request in the list."
+    );
+
+    state.list = ListState::Ready(Vec::new());
+    assert_eq!(says(&state, true), "The list has no other pull request.");
+    state.list_request.loading = true;
+    let loading = "Loading pull requests. Try again in a moment.";
+    assert_eq!(says(&state, false), loading);
+    test_support::list(&mut state, &[90]);
+    state.list_cursor = Some("next".into());
+    assert_eq!(says(&state, true), loading);
+    state.list_request.loading = false;
+    state.list_request.error = Some("GitHub didn’t answer.".into());
+    assert_eq!(
+        says(&state, true),
+        "Couldn’t list more pull requests. GitHub didn’t answer."
+    );
 }
 
 /// Closing a pull request, or failing to open one, goes back to its row.
@@ -73,6 +107,11 @@ fn the_list_comes_back_at_the_pull_request_that_was_open() {
     drop(state.update(Action::Close));
     assert_eq!(state.browser_viewport.current(), offset);
 
+    let target = test_support::target(21);
+    state.source = Some(ReviewSource {
+        repository: target.repository,
+        worktree: target.worktree,
+    });
     drop(state.open_number(60));
     drop(state.update(Action::TargetLoaded {
         generation: state.generation,

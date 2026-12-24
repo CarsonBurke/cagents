@@ -1818,10 +1818,15 @@ impl State {
         self.arrange(standing);
         self.find_stewarded();
         self.find_unread();
-        // The keyboard stays where it was when its row leaves the board.
+        // The keyboard stays where it was when its row leaves the board: on
+        // what took its place, or on the last row.
         if self.cursor.is_some() && self.cursor_line().is_none() {
             self.cursor = was_at
-                .and_then(|line| self.stops().take_while(|stop| *stop <= line).last())
+                .and_then(|line| {
+                    self.stops()
+                        .find(|stop| *stop >= line)
+                        .or_else(|| self.stops().last())
+                })
                 .and_then(|line| self.cursor_at(line));
         }
     }
@@ -2043,6 +2048,50 @@ impl State {
             effects.push(Effect::Opened(read));
         }
         effects
+    }
+
+    /// The open pull requests after `project`'s `number` in the list as it is
+    /// filtered now, or before it, nearest first. Where that one has left the
+    /// list, as by merging, they are those around where the keyboard was left.
+    pub fn pull_requests_beside(
+        &self,
+        project: &Path,
+        number: u64,
+        forward: bool,
+    ) -> Vec<(CardRef, u64)> {
+        let pull_request = |line: &Line| {
+            let Line::Row(row) = line else { return None };
+            let row = &self.rows[*row];
+            let open = self.item(row)?.pull_request.as_ref()?;
+            row.pull_request.then(|| (row.card.clone(), open.number))
+        };
+        let shown = self.lines.iter().position(|line| {
+            pull_request(line)
+                .is_some_and(|(card, listed)| listed == number && card.project.as_path() == project)
+        });
+        let (before, after) = match shown {
+            Some(line) => (line, line + 1),
+            None => {
+                let line = self.cursor_line().unwrap_or(0);
+                (line, line)
+            }
+        };
+        if forward {
+            self.lines[after..]
+                .iter()
+                .filter_map(pull_request)
+                .collect()
+        } else {
+            let before = self.lines[..before].iter().rev();
+            before.filter_map(pull_request).collect()
+        }
+    }
+
+    /// Has the keyboard go on from a row whose work was opened elsewhere.
+    pub fn go_on_from(&mut self, card: CardRef) {
+        self.touched = Some(Instant::now());
+        self.selection.anchor_at(&card);
+        self.cursor = Some(Cursor::Card(card));
     }
 
     /// Leaves the keyboard on the row a press just acted on, so that no key

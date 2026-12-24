@@ -125,6 +125,45 @@ fn shown(state: &State) -> Vec<String> {
         .collect()
 }
 
+/// What a step from an open pull request goes through: the ones listed, as
+/// they are filtered, around it or around where it was before it landed.
+#[test]
+fn pull_requests_are_listed_around_an_open_one() {
+    let with = |project: &str, name: &str, number, hours| {
+        let mut item = branch(project, name, name, hours);
+        let mut open = pull_request(number, name);
+        open.updated_at = String::new();
+        item.pull_request = Some(open);
+        item
+    };
+    let items = vec![
+        with("atlas", "a", 4, 1),
+        branch("atlas", "b", "No pull request", 2),
+        with("atlas", "c", 9, 3),
+        with("comet", "d", 4, 1),
+    ];
+    let mut state = viewing(board(&["atlas", "comet"], items.clone()), Vec::new());
+    state.set_pull_request_filter(PullRequestFilter::Any);
+    let beside = |state: &State, project: &str, number, forward| -> Vec<u64> {
+        let project = format!("/{project}/.git");
+        (state
+            .pull_requests_beside(Path::new(&project), number, forward)
+            .into_iter())
+        .map(|(_, number)| number)
+        .collect()
+    };
+    assert_eq!(beside(&state, "atlas", 4, true), [9, 4]);
+    assert!(beside(&state, "comet", 4, true).is_empty());
+    assert_eq!(beside(&state, "comet", 4, false), [9, 4]);
+
+    // The one in the middle lands while it is read: the next is still next.
+    state.go_on_from(CardRef::of(&items[2]));
+    let left = [&items[0], &items[1], &items[3]].map(Clone::clone);
+    state.show_board(Some(&Arc::new(board(&["atlas", "comet"], left.into()))));
+    assert_eq!(beside(&state, "atlas", 9, true), [4]);
+    assert_eq!(beside(&state, "atlas", 9, false), [4]);
+}
+
 /// The line the keyboard is on.
 fn current(state: &State) -> Option<String> {
     state

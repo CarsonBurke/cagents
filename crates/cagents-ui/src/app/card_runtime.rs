@@ -399,6 +399,9 @@ pub(super) struct PullRequestPane {
     /// The person opened or acted on what is shown since it was last noted.
     /// What a refresh brings under a pane left open waits for that.
     pub(super) attended: bool,
+    /// The pull request that was opened from the candidates, whose list a
+    /// step from it then goes through.
+    pub(super) from_candidates: Option<u64>,
 }
 
 impl PullRequestPane {
