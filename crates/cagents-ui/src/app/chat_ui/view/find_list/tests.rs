@@ -179,14 +179,15 @@ fn the_list_never_covers_the_transcript_and_leaves_it_room() {
     }
 }
 
-/// A pane that grows makes the list longer, over the match the reader is at,
-/// and they are brought to it again without searching for anything.
+/// A transcript drawn at another size, as in a smaller window or under a
+/// longer list, has the reader brought to their match again, once, unless they
+/// moved on from it.
 #[test]
-fn a_list_that_a_taller_pane_makes_longer_leaves_the_match_in_view() {
+fn a_transcript_of_another_size_keeps_the_match_in_view() {
     let renderer = crate::app::tests::headless_renderer();
     let (mut app, target, _handle) = searched(12);
-    let mut drawn = |height: f32| {
-        let size = iced::Size::new(900.0, height);
+    let drawn = |app: &mut Cagents, width: f32, height: f32| {
+        let size = iced::Size::new(width, height);
         let mut messages = vec![];
         let mut element = view_in(app.chat_runtime(target).unwrap(), size);
         let (mut tree, node) = laid_out(&mut element, &renderer, size);
@@ -201,27 +202,48 @@ fn a_list_that_a_taller_pane_makes_longer_leaves_the_match_in_view() {
             &iced::Rectangle::with_size(size),
         );
         drop(element);
-        let was = app
-            .chat_runtime(target)
-            .unwrap()
-            .find_navigation
-            .intent_epoch();
+        let runtime = app.chat_runtime(target).unwrap();
+        let was = runtime.find_navigation.intent_epoch();
+        let at = runtime.find_count();
         let mut told = 0;
         for message in messages {
-            if let Message::ChatUi(shown @ Action::FindListShown(_)) = message {
+            if let Message::ChatUi(changed @ Action::FindRoomChanged(..)) = message {
                 told += 1;
-                drop(app.handle_chat_ui(shown));
+                drop(app.handle_chat_ui(changed));
             }
         }
-        assert_eq!(told, 1, "the list says it is drawn at another height");
+        assert_eq!(told, 1, "the transcript says how large it is");
+        let navigation = &app.chat_runtime(target).unwrap().find_navigation;
+        assert_eq!(navigation.intent_epoch(), was, "a drag asks for nothing");
+        if navigation.settling() {
+            drop(app.handle_chat_ui(Action::FindRoomSettled(target)));
+        }
         let runtime = app.chat_runtime(target).unwrap();
-        assert_eq!(runtime.find_count(), "1 of 24");
-        assert!(find_navigation::lands_on_for_test(runtime, "answer-11"));
-        runtime.find_navigation.intent_epoch() != was
+        assert_eq!(runtime.find_count(), at);
+        let item = &runtime.find_navigation.whole.current().unwrap().item;
+        let went = runtime.find_navigation.intent_epoch() != was;
+        assert!(!went || find_navigation::lands_on_for_test(runtime, item));
+        went
     };
-    assert!(!drawn(300.0), "a short list covers nothing more");
-    assert!(drawn(900.0), "a longer one does");
-    assert!(!drawn(900.0), "they are brought to it once");
+    assert!(!drawn(&mut app, 900.0, 900.0), "it was drawn at no other");
+    assert!(drawn(&mut app, 900.0, 420.0), "a shorter one");
+    assert!(
+        !drawn(&mut app, 900.0, 420.0),
+        "they are brought to it once"
+    );
+    assert!(drawn(&mut app, 420.0, 420.0), "a narrower one");
+    assert!(drawn(&mut app, 900.0, 900.0), "one under a longer list");
+
+    // A window that is resized takes nobody from their match.
+    let guard = |app: &Cagents| app.chat_runtime(target).unwrap().find_navigation.guard();
+    guard(&app).outdate();
+    assert!(drawn(&mut app, 900.0, 420.0));
+
+    // The wheel does, until they step to another.
+    guard(&app).cancel();
+    assert!(!drawn(&mut app, 900.0, 900.0), "they read elsewhere");
+    drop(app.find_step(target, false));
+    assert!(drawn(&mut app, 900.0, 420.0));
 }
 
 /// A screen reader hears what each row is, which one the reader is at and of

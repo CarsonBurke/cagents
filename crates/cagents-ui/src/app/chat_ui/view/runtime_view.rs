@@ -2894,11 +2894,27 @@ impl Runtime {
         // than taking a row of its own, so neither the transcript nor the
         // strip below it moves when it comes and goes. Its slot is always
         // there, empty while it is not, so the transcript's tree never moves.
-        let transcript_layer = crate::interaction::layer(
-            transcript_layer,
-            self.latest_jump(selected.is_some())
-                .unwrap_or_else(|| widget::Space::new().into()),
-        );
+        let jump = self
+            .latest_jump(selected.is_some())
+            .unwrap_or_else(|| widget::Space::new().into());
+        // Only drawing the transcript tells how much of it the window, the
+        // list of matches and the message box leave, and Find keeps its match
+        // within that.
+        let front = if self.find.is_some() {
+            crate::interaction::layer(
+                iced::widget::sensor(
+                    widget::Space::new()
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .on_resize(move |room| action(Action::FindRoomChanged(target, room)))
+                .into(),
+                jump,
+            )
+        } else {
+            jump
+        };
+        let transcript_layer = crate::interaction::layer(transcript_layer, front);
         // Keep the transcript mounted in its original layer slot while the
         // image viewer covers it, preserving its native scroll and selection
         // state, and what arrives meanwhile, such as a message sent while

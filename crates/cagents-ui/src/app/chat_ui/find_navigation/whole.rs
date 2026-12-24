@@ -386,8 +386,8 @@ impl Whole {
     pub(super) fn awaits_first(&self) -> bool {
         self.current.is_none() && (self.want.is_some() || !self.settled())
     }
-    /// Has the current match brought in view where the list has come to
-    /// cover it, unless the reader left it themselves.
+    /// Has the current match brought in view where the list or a smaller pane
+    /// has come to hide it, unless the reader left it themselves.
     pub(super) fn uncover(&mut self) {
         if self.current.is_some()
             && self.want.is_none()

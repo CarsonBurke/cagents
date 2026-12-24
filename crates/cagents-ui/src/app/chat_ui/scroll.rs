@@ -3057,7 +3057,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 Event::Touch(_) | Event::Window(iced::window::Event::Resized(_))
             ) || cursor.is_over(layout.bounds().intersection(viewport).unwrap()))
         {
-            intent.cancel();
+            // A resize leaves the reader at their match, as does a touch
+            // elsewhere.
+            if !matches!(event, Event::Window(_)) && cursor.is_over(layout.bounds()) {
+                intent.cancel();
+            } else {
+                intent.outdate();
+            }
         }
         // A returning native tree can still be at its default end. Apply a
         // wheel relative to the saved reader, never that provisional offset.

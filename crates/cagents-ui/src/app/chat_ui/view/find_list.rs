@@ -131,13 +131,6 @@ impl Runtime {
             }
             list.push(self.find_last_line(more));
         }
-        // Only drawing it tells how tall the pane has it be.
-        list.push(
-            iced::widget::sensor(widget::Space::new())
-                .key(height.to_bits())
-                .on_show(move |_| action(Action::FindListShown(target)))
-                .into(),
-        );
         let list = iced::widget::mouse_area(widget::column::with_children(list))
             .on_scroll(move |delta| action(Action::FindListScrolled(target, delta)));
         let list = widget::container(list)

@@ -16,6 +16,7 @@ pub struct Intent {
     clock: Arc<AtomicU64>,
     epoch: IntentEpoch,
     document: Arc<AtomicU64>,
+    moved: Arc<AtomicBool>,
 }
 impl Intent {
     pub(super) fn current(&self) -> bool {
@@ -24,7 +25,14 @@ impl Intent {
     pub(super) fn document_current(&self, epoch: DocumentEpoch) -> bool {
         self.current() && self.document.load(Ordering::Acquire) == epoch.0
     }
+    /// The reader has moved on from where Find brought them.
     pub(super) fn cancel(&self) {
+        self.moved.store(true, Ordering::Release);
+        self.outdate();
+    }
+    /// What was measured for this no longer holds, and the reader is still
+    /// where Find is.
+    pub(super) fn outdate(&self) {
         let _ = self.clock.compare_exchange(
             self.epoch.0,
             self.epoch.0.wrapping_add(1),
@@ -33,6 +41,9 @@ impl Intent {
         );
     }
 }
+/// How long the transcript keeps its size before the match is brought in view
+/// in it, so that a window being dragged asks for that once.
+const ROOM_SETTLES: Duration = Duration::from_millis(100);
 #[derive(Default)]
 pub(super) struct State {
     clock: Arc<AtomicU64>,
@@ -50,6 +61,12 @@ pub(super) struct State {
     /// How much of the transcript's height the list of matches took when it
     /// was last seen to it that the match the reader is at is clear of it.
     covers: f32,
+    /// Whether the reader moved on from the match they were last brought to.
+    moved: Arc<AtomicBool>,
+    /// How large the transcript was when last drawn with Find open.
+    room: Option<iced::Size>,
+    /// The wait for it to stop changing.
+    settling: Option<iced::task::Handle>,
     /// How far the wheel turned over the list towards its next row.
     wheel: f32,
 }
@@ -124,6 +141,17 @@ impl State {
         self.cancel_navigation();
         self.whole.fell_short();
     }
+    /// Has the match the reader is at brought in view again, unless they moved
+    /// on from it.
+    fn uncover(&mut self) {
+        if !self.moved.load(Ordering::Acquire) {
+            self.whole.uncover();
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn settling(&self) -> bool {
+        self.settling.is_some()
+    }
     /// Has the match the reader is at painted apart from the others.
     fn mark(&self) {
         let current = self.whole.current().map_or(0, |hit| owner(&hit.item));
@@ -163,6 +191,7 @@ impl State {
         Intent {
             clock: self.clock.clone(),
             document: self.document.clone(),
+            moved: self.moved.clone(),
             epoch: IntentEpoch(self.clock.load(Ordering::Acquire)),
         }
     }
@@ -396,6 +425,7 @@ impl Cagents {
         };
         runtime.scroll_memory.cancel_history_wheel();
         runtime.find_navigation.cancel_navigation();
+        (runtime.find_navigation.moved).store(false, Ordering::Release);
         let intent = runtime.find_navigation.guard();
         let expiry = intent.clone();
         let (deadline, handle) = cosmic::task::future(async move {
@@ -807,7 +837,7 @@ impl Cagents {
             });
             let navigation = &mut runtime.find_navigation;
             if std::mem::replace(&mut navigation.covers, covers) < covers {
-                navigation.whole.uncover();
+                navigation.uncover();
             }
         }
         let go = self.go_to_match(target);
@@ -817,9 +847,40 @@ impl Cagents {
         }
         Task::batch([ask, go])
     }
-    /// Has the match the reader is at brought clear of the list, which a pane
-    /// that changed its height has made longer.
-    pub(super) fn find_list_shown(&mut self, target: Target) -> Task<Message> {
+    /// The transcript is drawn at another size, as when its window, the list
+    /// or the message box is resized, which can leave the match the reader is
+    /// at out of view. It is seen to once the size has held for a moment.
+    pub(super) fn find_room_changed(&mut self, target: Target, room: iced::Size) -> Task<Message> {
+        let Some(runtime) = self
+            .chat_runtime_mut(target)
+            .filter(|runtime| runtime.find.is_some())
+        else {
+            return Task::none();
+        };
+        let navigation = &mut runtime.find_navigation;
+        // Nothing was brought in view in a transcript not drawn before.
+        if navigation.room.replace(room).is_none_or(|was| was == room) {
+            return Task::none();
+        }
+        let (settled, handle) = cosmic::task::future(async move {
+            tokio::time::sleep(ROOM_SETTLES).await;
+            action(Action::FindRoomSettled(target))
+        })
+        .abortable();
+        navigation.settling = Some(handle.abort_on_drop());
+        settled
+    }
+    /// Has the match the reader is at brought in view at the size the
+    /// transcript has come to.
+    pub(super) fn find_room_settled(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self
+            .chat_runtime_mut(target)
+            .filter(|runtime| runtime.find.is_some())
+        else {
+            return Task::none();
+        };
+        runtime.find_navigation.settling = None;
+        runtime.find_navigation.uncover();
         self.follow_whole_find(target)
     }
     fn ask_whole_find(&mut self, target: Target) -> Task<Message> {
@@ -1797,6 +1858,8 @@ impl Runtime {
         self.mark_ticks();
         self.find_navigation.list = List::Away;
         self.find_navigation.covers = 0.0;
+        self.find_navigation.room = None;
+        self.find_navigation.settling = None;
         self.restore_find_disclosures();
         if let Some(query) = self.find.take().filter(|query| !query.is_empty()) {
             self.find_navigation.last = query;

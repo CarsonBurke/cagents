@@ -589,8 +589,10 @@ pub enum Action {
     /// Lists the matches in commands and their output too.
     FindSteps(Target),
     FindListScrolled(Target, iced::mouse::ScrollDelta),
-    /// The list of matches is drawn as tall as it wasn't before.
-    FindListShown(Target),
+    /// The transcript under Find is drawn at another size.
+    FindRoomChanged(Target, iced::Size),
+    /// It has kept that size for a moment.
+    FindRoomSettled(Target),
     FindAvailable,
     FindRetry(Target),
     FindGroups(Target, u64, u64, u64, Option<find_navigation::RawResult>),
@@ -862,7 +864,8 @@ impl Action {
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
             | Self::FindFrom(target, ..)
-            | Self::FindListShown(target)
+            | Self::FindRoomChanged(target, ..)
+            | Self::FindRoomSettled(target)
             | Self::FindHighlight(target, ..)
             | Self::FindHighlighted(target, ..)
             | Self::SelectionRequested(target, ..)
@@ -1150,7 +1153,8 @@ impl Action {
             Self::FindChoose(..) => "FindChoose",
             Self::FindSteps(..) => "FindSteps",
             Self::FindListScrolled(..) => "FindListScrolled",
-            Self::FindListShown(..) => "FindListShown",
+            Self::FindRoomChanged(..) => "FindRoomChanged",
+            Self::FindRoomSettled(..) => "FindRoomSettled",
             Self::FindAvailable => "FindAvailable",
             Self::FindRetry(..) => "FindRetry",
             Self::FindGroups(..) => "FindGroups",
@@ -1266,6 +1270,9 @@ impl Action {
                 | Self::FindGroups(..)
                 | Self::FindWhole(..)
                 | Self::FindFrom(..)
+                // The sensor reports a size once.
+                | Self::FindRoomChanged(..)
+                | Self::FindRoomSettled(..)
                 | Self::FindHighlight(..)
                 | Self::FindHighlighted(..)
                 | Self::FindResume(..)
