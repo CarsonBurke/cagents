@@ -246,7 +246,9 @@ fn insert_dictated_utterance(
     remember_names(&mut session.names, text);
     let mut end = session.end;
     if !end.valid {
-        // The place was edited away: the text goes at the end.
+        // The place was edited away: the text goes at the end. What lies
+        // between isn't all dictated, so Discard no longer takes it back.
+        session.start.valid = false;
         end = attachment_draft::Bookmark::new(text_editor::Cursor {
             position: last_position(content),
             selection: None,
