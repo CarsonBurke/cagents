@@ -167,11 +167,18 @@ impl Snapshot {
         let Some(job) = &self.job else {
             return "Couldn't read how far the update is. This window keeps checking. You can also go to a cagents window that is already open.".into();
         };
+        if self.helper_lock == LockState::Unknown || self.installation_lock == LockState::Unknown {
+            return "Couldn't check whether an update is still running. This window keeps checking and starts nothing itself.".into();
+        }
         if self.helper_lock != LockState::Held {
             return "Something still holds the installation, such as another update. This window keeps checking and starts nothing itself.".into();
         }
         if job.phase.is_terminal() && job.phase != UpdatePhase::Complete {
-            return "The updater is still finishing. You can open cagents once it has.".into();
+            return if self.can_open() {
+                "The updater is still finishing.".into()
+            } else {
+                "The updater is still finishing. You can open cagents once it has.".into()
+            };
         }
         if job.blocked > 0 {
             return "Something needs your attention before the update can go on. A cagents window that is already open shows what.".into();
