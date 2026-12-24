@@ -358,6 +358,13 @@ impl Omp {
             let row = self.result(id, name, output, &Value::Null, ToolStatus::Running);
             return self.jobs.start(job, id, row);
         }
+        if let Some(Called::Write(write)) = self.calls.get_mut(id) {
+            let Some(write) = write.take() else {
+                return Vec::new();
+            };
+            let content = write.finished(output, details, status);
+            return self.tool_items(id, content, &result["content"]);
+        }
         let content = self.result(id, name, output, details, status);
         let mut items = self.tool_items(id, content, &result["content"]);
         items.extend(self.jobs.reported(details));

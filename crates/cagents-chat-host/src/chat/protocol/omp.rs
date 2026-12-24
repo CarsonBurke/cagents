@@ -268,7 +268,7 @@ struct Omp {
     history_opening: Option<Option<chat::OpeningTitle>>,
     requests: HashMap<String, Request>,
     chunks: chunks::Reader,
-    calls: HashMap<String, Call>,
+    calls: HashMap<String, Called>,
     call_order: VecDeque<String>,
     jobs: background::Jobs,
     usage: chat::Usage,
@@ -705,6 +705,72 @@ enum PromptYield {
     ActiveParent,
     EndedParent { failure_reported: bool },
 }
+/// A call this adapter knows the arguments of, until its result.
+enum Called {
+    Command(Call),
+    /// A file being written, or one whose result was shown. The result comes
+    /// twice, and what the file holds isn't kept for the second.
+    Write(Option<Write>),
+}
+
+/// What a `write` call puts in a file, which its result doesn't repeat.
+struct Write {
+    path: String,
+    content: String,
+}
+impl Write {
+    /// The write `args` ask for, unless they may not name a plain file. OMP
+    /// writes through the same tool to its own URLs and to an entry of an
+    /// archive or a database, all named with a colon, and takes the heading
+    /// of a file it read for its path.
+    fn read(args: &Value) -> Option<Self> {
+        let path = args["path"]
+            .as_str()
+            .filter(|path| !path.is_empty() && !path.contains(':') && !path.starts_with('['))?;
+        Some(Self {
+            path: path.into(),
+            content: args["content"].as_str()?.into(),
+        })
+    }
+
+    fn change(&self, path: &str, status: ToolStatus) -> ItemContent {
+        ItemContent::Changes {
+            changes: vec![FileChange {
+                path: path.into(),
+                // OMP doesn't say whether it replaced a file.
+                kind: ChangeKind::Added,
+                diff: super::claude_edits::unified("", &self.content, ""),
+                lines: chat::LineOrigin::File,
+                patch_too_large: false,
+            }],
+            status,
+        }
+    }
+
+    /// The step as its result leaves it: a call that failed changed nothing,
+    /// and says why.
+    fn finished(self, output: String, details: &Value, status: ToolStatus) -> ItemContent {
+        let name = |path: &str| {
+            std::path::Path::new(path)
+                .file_name()
+                .map(std::ffi::OsStr::to_owned)
+        };
+        let written = details["resolvedPath"].as_str().unwrap_or(&self.path);
+        if status == ToolStatus::Succeeded
+            && details["xdev"].is_null()
+            && name(written) == name(&self.path)
+        {
+            return self.change(written, status);
+        }
+        ItemContent::Tool {
+            name: "write".into(),
+            input: json!({"path":self.path,"content":self.content}).to_string(),
+            output,
+            status,
+        }
+    }
+}
+
 /// What OMP classified a tool call as, together with the arguments it ran with.
 ///
 /// OMP splits a call across frames: the arguments come with its start and the
@@ -1937,9 +2003,22 @@ impl Omp {
     /// it again would replace the command the call started with by an empty
     /// one, which is exactly what the recorded call exists to prevent.
     fn running(&mut self, id: &str, name: &str, args: &Value, output: String) -> ItemContent {
-        if let Some(call) = self.calls.get(id) {
+        match self.calls.get(id) {
             // A running command has neither an exit status nor a duration.
-            return call.item(ToolStatus::Running, output, &Value::Null);
+            Some(Called::Command(call)) => {
+                return call.item(ToolStatus::Running, output, &Value::Null);
+            }
+            Some(Called::Write(Some(write))) => {
+                return write.change(&write.path, ToolStatus::Running);
+            }
+            Some(Called::Write(None)) | None => {}
+        }
+        if name == "write"
+            && let Some(write) = Write::read(args)
+        {
+            let content = write.change(&write.path, ToolStatus::Running);
+            self.record(id, Called::Write(Some(write)));
+            return content;
         }
         match call(name, args) {
             Some(call) => {
@@ -1949,7 +2028,7 @@ impl Omp {
                 // leaving it unrecorded lets a later frame that does carry
                 // them record the call instead.
                 if !call.command.is_empty() {
-                    self.record(id, call);
+                    self.record(id, Called::Command(call));
                 }
                 content
             }
@@ -1966,7 +2045,7 @@ impl Omp {
     /// A finished call cannot be dropped when it finishes, because its result
     /// arrives twice, so a day-long session would otherwise keep every command
     /// it ever ran inside a daemon the user cannot restart.
-    fn record(&mut self, id: &str, call: Call) {
+    fn record(&mut self, id: &str, call: Called) {
         if !self.calls.contains_key(id) {
             self.call_order.push_back(id.to_owned());
         }
@@ -1989,7 +2068,7 @@ impl Omp {
         details: &Value,
         status: ToolStatus,
     ) -> ItemContent {
-        if let Some(call) = self.calls.get(id) {
+        if let Some(Called::Command(call)) = self.calls.get(id) {
             return call.item(status, output, details);
         }
         let changes = changes(details);

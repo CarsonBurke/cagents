@@ -7504,6 +7504,74 @@ fn a_long_session_stops_carrying_the_commands_of_its_oldest_calls() {
         if command == &format!("echo {MAX_CALLS}")));
 }
 
+fn written(adapter: &mut Omp, path: &str, content: &str, result: &Value) -> [Step; 3] {
+    let start = json!({"type":"tool_execution_start","toolCallId":"call","toolName":"write",
+        "args":{"path":path,"content":content}});
+    let end = json!({"type":"tool_execution_end","toolCallId":"call","toolName":"write",
+        "isError":result["isError"],"result":{"content":result["content"],"details":result["details"]}});
+    let mut message = result.clone();
+    message["role"] = "toolResult".into();
+    message["toolCallId"] = "call".into();
+    message["toolName"] = "write".into();
+    [start, end, json!({"type":"message_end","message":message})]
+        .map(|frame| adapter.receive(frame).unwrap())
+}
+
+#[test]
+fn a_written_file_shows_as_a_change_with_its_contents() {
+    let mut adapter = Omp::default();
+    let result = json!({"isError":false,
+        "content":[{"type":"text","text":"Successfully wrote 8 bytes to src/new.rs"}],
+        "details":{"resolvedPath":"/repo/src/new.rs"}});
+    let steps = written(&mut adapter, "src/new.rs", "one\ntwo\n", &result);
+    for (step, path, shown) in [
+        (&steps[0], "src/new.rs", ToolStatus::Running),
+        (&steps[1], "/repo/src/new.rs", ToolStatus::Succeeded),
+    ] {
+        let [
+            Event::Item(Item {
+                id,
+                content: ItemContent::Changes { changes, status },
+                ..
+            }),
+        ] = step.events.as_slice()
+        else {
+            panic!("{:?}", step.events)
+        };
+        assert_eq!((id.as_str(), *status), ("tool:call", shown));
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, path);
+        assert_eq!(changes[0].kind, ChangeKind::Added);
+        assert_eq!(changes[0].diff, "@@ -0,0 +1,2 @@\n+one\n+two\n");
+    }
+    // The result comes again as a message, which has nothing to add.
+    assert!(steps[2].events.is_empty(), "{:?}", steps[2].events);
+}
+
+#[test]
+fn a_write_that_failed_or_went_to_no_plain_file_stays_a_tool_call() {
+    let refused = json!({"isError":true,
+        "content":[{"type":"text","text":"Refusing to overwrite 'src/new.rs'"}],"details":{}});
+    let entry = json!({"isError":false,
+        "content":[{"type":"text","text":"Successfully wrote 3 bytes to notes.zip:a.txt"}],
+        "details":{"resolvedPath":"/repo/notes.zip"}});
+    let device = json!({"isError":false,"content":[{"type":"text","text":"Reported"}],
+        "details":{"xdev":{"tool":"report_issue"}}});
+    for (path, result, shown) in [
+        ("src/new.rs", refused, ToolStatus::Failed),
+        ("notes.zip:a.txt", entry, ToolStatus::Succeeded),
+        ("xd://report_issue", device, ToolStatus::Succeeded),
+    ] {
+        let steps = written(&mut Omp::default(), path, "one", &result);
+        assert!(
+            matches!(&steps[1].events[0], Event::Item(Item { content: ItemContent::Tool { name, status, output, .. }, .. })
+                if name == "write" && *status == shown && *output == content_text(&result["content"])),
+            "{path}: {:?}",
+            steps[1].events
+        );
+    }
+}
+
 #[test]
 fn a_moved_file_reports_the_path_it_came_from_rather_than_an_edit() {
     let adapter = Omp::default();
