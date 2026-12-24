@@ -786,10 +786,10 @@ class StartWorkTest {
     fun anOlderComputerOffersEachAgentOnItsDefault() {
         val older = WorkOptions(listOf(claude, StartProvider("codex", "Codex", listOf(Surface.Chat))), defaultProvider = "claude")
         val groups = StartChoices().modelGroups(older)
-        assertEquals(listOf("Claude Code", "Codex"), groups.map { it.shown.modelLabel })
+        assertEquals(listOf("Default model", "Default model"), groups.map { it.shown.modelLabel })
         assertEquals(listOf(true, false), groups.map { it.selected })
         val shown = groups[1].choices.resolve(older)
-        assertEquals("Codex", shown.modelLabel)
+        assertEquals("Codex", shown.provider?.label)
         val request = assertNotNull(shown.request(PROJECT, null, "", "", "Fix it."))
         assertEquals(listOf("codex", null, null), listOf(request.provider, request.model, request.reasoning))
     }
@@ -897,6 +897,7 @@ class StartWorkTest {
         // The provider's default is a choice of its own, over what the computer remembers.
         val default = StartChoices().withModel(shown.offer.modelRows(shown.model).first(), shown).resolve(choosable)
         assertEquals("Default (Opus 5.5) · Low", modelLabel(default))
+        assertEquals("Opus 5.5 · Low", default.modelLabel)
         assertEquals("Default (High)", default.modelRow.defaultReasoningLabel)
         val request = assertNotNull(default.request(PROJECT, "c1", "", "", "Fix it."))
         assertEquals("default" to "low", request.model to request.reasoning)

@@ -3951,12 +3951,6 @@ fn changes_footer<'a>(
             .padding([space::S, 10.0])
             .style(commit_description_style)
             .key_binding(move |press| {
-                if !matches!(
-                    press.status,
-                    cosmic::iced::widget::text_editor::Status::Focused { .. }
-                ) {
-                    return None;
-                }
                 if matches!(
                     press.key,
                     cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Enter)
@@ -4006,12 +4000,6 @@ fn changes_footer<'a>(
             .size(design::TEXT_BODY)
             .padding([space::XS, space::S])
             .key_binding(move |press| {
-                if !matches!(
-                    press.status,
-                    cosmic::iced::widget::text_editor::Status::Focused { .. }
-                ) {
-                    return None;
-                }
                 if press.modifiers.command()
                     && matches!(
                         press.key,

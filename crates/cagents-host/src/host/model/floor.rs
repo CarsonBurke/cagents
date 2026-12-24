@@ -164,6 +164,7 @@ fn capture_presentations_at(path: &Path, record: &mut Record) -> Result<(), Stri
         )),
         mail_posted: Default::default(),
         write_turn: super::super::lock::WriteTurn::for_database(path),
+        unsynced: std::sync::Arc::new(super::late_sync::Unsynced::new(path)),
     };
     let snapshot = registry
         .db
@@ -484,6 +485,9 @@ mod tests {
                 ),
                 mail_posted: Default::default(),
                 write_turn: Default::default(),
+                unsynced: std::sync::Arc::new(super::super::late_sync::Unsynced::new(
+                    &PathBuf::new(),
+                )),
             },
             Record::new(proof, vec![session], vec![]),
             agent,

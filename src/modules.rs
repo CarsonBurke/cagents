@@ -89,6 +89,7 @@ pub use cagents_os::heap;
 // daemon's Git; their tests run in the lanes that run Git themselves.
 #[cfg(any(feature = "ui", feature = "host", not(test)))]
 pub mod github;
+pub use cagents_repository::git_requirement;
 pub use cagents_repository::github_identity;
 pub use cagents_repository::github_status;
 #[doc(hidden)]

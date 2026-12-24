@@ -2,6 +2,7 @@
 
 use crate::digest::{DigestWriter, hex};
 use crate::{
+    git_requirement::{MINIMUM_GIT, at_least},
     process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
     },
@@ -38,8 +39,6 @@ pub(super) enum ContentError {
     Cancelled,
 }
 
-/// What cagents itself needs; see `docs/installation.md`.
-const MINIMUM_GIT: (u32, u32) = (2, 36);
 /// `merge-tree --merge-base` and `check-attr --source` arrived in 2.40.
 /// Before it no merge proves that content landed, so only ancestry, a clean
 /// worktree and an exact merged head do; what else landed counts as unsaved.
@@ -423,18 +422,6 @@ fn display(path: &[u8]) -> String {
 
 fn oid(output: Vec<u8>) -> String {
     display(output.trim_ascii_end())
-}
-
-fn at_least(version: &str, minimum: (u32, u32)) -> bool {
-    let mut numbers = version
-        .strip_prefix("git version ")
-        .unwrap_or(version)
-        .split(|character: char| !character.is_ascii_digit())
-        .map(str::parse::<u32>);
-    match (numbers.next(), numbers.next()) {
-        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= minimum,
-        _ => false,
-    }
 }
 
 fn blocked(path: &Path, blocker: Blocker) -> Analysis {

@@ -80,6 +80,7 @@ pub enum Capability {
     CheckoutChannel,
     ChatContinueOn,
     ChatClaudeSettings,
+    HostedChat,
     WorktreeCreation,
     WatchFiles,
     SearchFiles,
@@ -154,6 +155,7 @@ impl Capability {
         Self::CheckoutChannel,
         Self::ChatContinueOn,
         Self::ChatClaudeSettings,
+        Self::HostedChat,
         Self::WorktreeCreation,
         Self::WatchFiles,
         Self::SearchFiles,
@@ -230,6 +232,7 @@ impl Capability {
             // No request: the daemon takes a chat whose execution environment
             // names one of `agent_recovery::documented_claude_setting`.
             Self::ChatClaudeSettings => "chat.claude_settings.v1",
+            Self::HostedChat => "chat.hosted.v1",
             Self::WorktreeCreation => "device.worktree.creation.v1",
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",

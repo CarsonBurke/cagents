@@ -2493,8 +2493,10 @@ pub(super) fn editable_document_view<'a>(
                     return text_editor::default_bindings(press);
                 }
                 let action = match &press.key {
+                    // Control on a Mac too, as in Xcode: Spotlight takes
+                    // Command+Space.
                     Key::Character(character)
-                        if character.as_str() == " " && press.modifiers.command() =>
+                        if character.as_str() == " " && press.modifiers.control() =>
                     {
                         Some(EditorLspAction::Complete)
                     }

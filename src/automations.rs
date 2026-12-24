@@ -1183,6 +1183,11 @@ pub struct Firing {
     /// place for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<RunAccount>,
+    /// How what its run said reads on a line, for a page of runs. Read from
+    /// the run for each page rather than saved, and carried as
+    /// [`Self::account`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 /// The account a run went to, and why it was that one.
