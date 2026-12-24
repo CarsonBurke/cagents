@@ -389,6 +389,7 @@ EXHAUSTED = re.compile(r"^(?!\s*\d*\s*[|~+-]).*(?:signal:? 9\b|No space left on 
 STARTED = re.compile(r"^ +Running .*\((?:\S*/)?(\S+?)(?:-[0-9a-f]{16})?\)$", re.MULTILINE)
 SLOW = re.compile(r"^test (\S.*) has been running for over \d+ seconds$", re.MULTILINE)
 ENDED = re.compile(r"^test (\S.*?) \.\.\. (ok|FAILED|ignored)\b", re.MULTILINE)
+RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;", re.MULTILINE)
 # How much of the log of a part that was stopped the job's own log ends with.
 TAIL_LINES = 40
 
@@ -464,7 +465,10 @@ def interrupted(log):
     """The harness that was running when LOG ends, if one was, with its tests that
     had failed and those that had run for over a minute without ending."""
     started = STARTED.split(log)
-    if len(started) == 1 or OTHER_PART in started[-1] or re.search(r"^test result: ", started[-1], re.MULTILINE):
+    # A test may run its own harness again for one test, and that prints a result too.
+    count = re.search(r"^running (\d+) tests?$", started[-1], re.MULTILINE)
+    if len(started) == 1 or OTHER_PART in started[-1] or count and any(
+            sum(map(int, result)) == int(count[1]) for result in RESULT.findall(started[-1])):
         return None, [], []
     results = dict(ENDED.findall(started[-1]))
     return (started[-2], [test for test, result in results.items() if result == "FAILED"],

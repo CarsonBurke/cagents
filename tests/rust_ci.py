@@ -556,11 +556,12 @@ class Verdicts(unittest.TestCase):
             self.assertEqual(len(found["failed_targets"]), 4)
 
     def test_tests_that_were_stopped_say_where_and_hide_no_failure(self):
+        again = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n"
         ended = "     Running unittests src/lib.rs (target/debug/deps/cagents_os-0a1b2c3d4e5f6071)\n" \
-                "test o::one ... ok\n\ntest result: ok. 1 passed; 0 failed\n\n"
+                "running 1 test\ntest o::one ... ok\n\n" + again
         hung = (ended + "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\nrunning 4 tests\n"
                 "test a::slow has been running for over 60 seconds\ntest a::hangs has been running for over 60 seconds\n"
-                "test a::slow ... ok\n")
+                "test a::slow ... ok\nrunning 1 test\ntest a::again ... ok\n\n" + again)
         before_it_ended = "was stopped before it ended, as at the step's time limit"
         for status, log, says in (
                 (None, hung, f"{before_it_ended}, in `cagents`, with these tests running for over a minute: `a::hangs`"),
