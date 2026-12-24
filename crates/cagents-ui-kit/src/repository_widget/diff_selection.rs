@@ -283,13 +283,15 @@ fn relaid(model: &DiffModel, from: DiffMode, selection: Selection) -> Option<Sel
 
 impl RepositoryRuntime {
     /// Moves the selection to the rows of `model`, which replaces the
-    /// comparison on screen.
+    /// comparison on screen. While the keyboard is in the text its caret stays
+    /// there, and goes on to the next change once its own is staged or
+    /// reverted.
     pub(super) fn carry_diff_selection(&self, previous: &DiffModel, model: &DiffModel) {
         let mut state = self.diff_text.borrow_mut();
         let Some(held) = &state.held else {
             return;
         };
-        let mode = held.mode;
+        let (mode, selection) = (held.mode, held.selection);
         if !held.is_of(previous, mode) || held.is_of(model, mode) {
             return;
         }
@@ -581,16 +583,7 @@ impl RepositoryRuntime {
     /// The change that has the caret's line.
     fn hunk_at_caret(&self) -> Option<HunkRef> {
         let (model, selection) = (self.diff_model()?, self.selection()?);
-        let (old, new) = diff_row_lines(model, self.diff_mode, selection.head.row);
-        // A row's lines count from 1, and a hunk's from 0.
-        let has = |lines: &Range<u32>, line: Option<u32>| {
-            line.is_some_and(|line| lines.start < line && line <= lines.end)
-        };
-        let hunk = model
-            .hunks
-            .iter()
-            .position(|hunk| has(&hunk.before, old) || has(&hunk.after, new))?;
-        model.hunk_ref(hunk)
+        model.hunk_ref(change_at(model, self.diff_mode, selection.head.row)?)
     }
 
     /// What the menu does with the change that has the caret's line, where
@@ -710,12 +703,10 @@ impl RepositoryRuntime {
         if !self.has_keyboard() {
             return;
         }
-        let side = match self.diff_mode {
-            DiffMode::Inline => UNIFIED,
-            DiffMode::Split if self.line(NEW, row).is_some() => NEW,
-            DiffMode::Split => OLD,
-        };
-        self.select(Some(Selection::caret(side, At { row, byte: 0 })));
+        let caret = self
+            .diff_model()
+            .map(|model| caret_on(model, self.diff_mode, row));
+        self.select(caret);
     }
 
     /// The keyboard target of the comparison's text while it is on screen.
