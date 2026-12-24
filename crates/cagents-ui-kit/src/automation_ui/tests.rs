@@ -555,6 +555,31 @@ fn a_time_skipped_for_a_run_does_not_hide_how_the_run_stands() {
     }
 }
 
+/// Which of several runs under way needs the person, only the list knows.
+#[test]
+fn a_newer_run_does_not_hide_that_another_of_the_steward_queue_needs_you() {
+    use crate::automations::{FiringState, PromptScope, When};
+    let mut automation = test_support::automation();
+    automation.definition.when = When::StewardQueue {
+        scope: PromptScope::Project,
+        at_once: 2,
+    };
+    automation.active_firing = Some(Uuid::new_v4());
+    let mut state = State {
+        rows: vec![automation.summary(Some(FiringState::Waiting))].into(),
+        ..Default::default()
+    };
+    let mut run = history_firing(100, FiringState::Running);
+    run.automation = automation.id;
+    state.refresh_last_outcome(&run, true);
+    assert_eq!(state.rows[0].last_state, Some(FiringState::Waiting));
+
+    state.rows[0].active_firing = None;
+    run.state = FiringState::Failed;
+    state.refresh_last_outcome(&run, true);
+    assert_eq!(state.rows[0].last_state, Some(FiringState::Failed));
+}
+
 #[test]
 fn coalesced_skips_keep_one_history_identity_and_show_the_range_in_detail() {
     use crate::automations::{

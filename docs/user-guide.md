@@ -1802,12 +1802,15 @@ An item's row shows whether it is queued, running, finished, failed or needs you
 because its run asks something, or was cut off and may have left work half done.
 One marked **Steward and merge** whose run finished without merging its pull
 request says **Finished · not merged**. Once it merges, its work leaves the list,
-and its pull request says **Merged**.
+and its pull request says **Merged**. Hovering over a finished row shows the
+last thing its agent said, and what it had left running in the background, which
+stops when the run's chat closes.
 A run that waits for your answer doesn't count towards **At once**, so one
 question doesn't hold up the items after it; an automation still has at most 8
 runs open. Answer the question in its chat, or with `cagents agent requests` and
 `cagents agent answer`. An item also waits while another agent is working in its
-worktree, or needs you there. A row that waits for more than its turn says
+worktree, or needs you there, and while subagents of the run before it are still
+at work. A row that waits for more than its turn says
 **held up**, or **no automation on**, and hovering over it says why. While an
 item waits you can move it or take it off the queue; while an agent works on it,
 choose **Stop its run** first. The queue is kept when cagents restarts, and no item is

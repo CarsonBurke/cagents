@@ -1549,6 +1549,9 @@ impl Registry {
             automation.release(firing.id);
             automation.updated_ms = now_ms;
             write_firing(tx, &firing)?;
+            if accepted.run.started_ms.is_none() {
+                super::steward_queue::give_back(tx, firing.id, diagnostic)?;
+            }
             write_automation(tx, &automation)?;
             tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
                 .map_err(|error| error.to_string())?;
@@ -2046,15 +2049,15 @@ impl Registry {
             .collect()
     }
 
-    /// The summary saved as `record`, with what its active run waits for.
+    /// The summary saved as `record`, with how the run it tells of stands now.
     fn listed(&self, record: &str) -> Result<Summary, String> {
         let mut summary: Summary = decode(record)?;
-        if summary.last_state == Some(FiringState::Accepted)
-            && let Some(active) = summary.active_firing
-        {
-            summary.waiting = read_firing(&self.db, active)?
-                .waits_for()
-                .map(str::to_owned);
+        if summary.active_firing.is_some() {
+            let automation = read_automation(&self.db, summary.id)?;
+            if let Some(firing) = told_of(&self.db, &automation)? {
+                summary.waiting = firing.waits_for().map(str::to_owned);
+                summary.last_state = Some(firing.state);
+            }
         }
         Ok(summary)
     }
@@ -2699,13 +2702,43 @@ fn write_automation_alone(tx: &Connection, automation: &Automation) -> Result<()
     Ok(())
 }
 
-/// How the run the list tells of stands: the newest under way, or else the
-/// newest there was. A time skipped because a run was under way says nothing
-/// that run doesn't, and would hide how it ends.
-fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringState>, String> {
+/// The run under way that the list tells of: one that needs the person, or else
+/// one kept from going on, or else the newest.
+fn told_of(db: &Connection, automation: &Automation) -> Result<Option<Firing>, String> {
     let held = encode(&automation.held().collect::<Vec<_>>())?;
+    let records: Vec<String> = db
+        .prepare_cached(
+            "SELECT record FROM automation_firings
+             WHERE id IN (SELECT value FROM json_each(?1)) AND automation=?2",
+        )
+        .and_then(|mut query| {
+            query
+                .query_map([held, automation.id.to_string()], |row| row.get(0))?
+                .collect()
+        })
+        .map_err(|error| error.to_string())?;
+    let held: Vec<Firing> = records
+        .iter()
+        .map(|record| decode(record))
+        .collect::<Result<_, _>>()?;
+    Ok(held.into_iter().max_by_key(|firing| {
+        (
+            firing.state == FiringState::Waiting,
+            firing.waits_for().is_some(),
+            firing.created_ms,
+            firing.id,
+        )
+    }))
+}
+
+/// How the run the list tells of stands: one under way, or else the newest
+/// there was. A time skipped because a run was under way says nothing that run
+/// doesn't, and would hide how it ends.
+fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringState>, String> {
+    if let Some(firing) = told_of(tx, automation)? {
+        return Ok(Some(firing.state));
+    }
     for which in [
-        "id IN (SELECT value FROM json_each(?2))",
         "json_extract(record,'$.skip') IS NOT 'overlap'",
         // Only the times skipped for a run are left once that is pruned.
         "1",
@@ -2713,11 +2746,11 @@ fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringS
         let record: Option<String> = tx
             .prepare_cached(&format!(
                 "SELECT record FROM automation_firings WHERE automation=?1 AND {which}
-                 AND ?2 IS NOT NULL ORDER BY created_ms DESC,id DESC LIMIT 1"
+                 ORDER BY created_ms DESC,id DESC LIMIT 1"
             ))
             .and_then(|mut query| {
                 query
-                    .query_row(params![automation.id.to_string(), held], |row| row.get(0))
+                    .query_row([automation.id.to_string()], |row| row.get(0))
                     .optional()
             })
             .map_err(|error| error.to_string())?;

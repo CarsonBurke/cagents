@@ -2239,6 +2239,99 @@ fn reconcile_settled(host: &SharedHost, run: &Run, retire: bool) -> Reconciliati
     }
 }
 
+/// A run's turn can end with a subagent still at work. That is no agent that
+/// couldn't be closed: the run is let go of once the subagent ends.
+#[test]
+fn a_fresh_run_is_let_go_of_once_its_subagents_end() {
+    if isolated("a_fresh_run_is_let_go_of_once_its_subagents_end").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("courier-release"), "").unwrap();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let automation = crate::host::automations::service::create(
+        &host,
+        crate::automations::Definition {
+            name: "Subagent fixture".into(),
+            prompt: "COURIER_BACKGROUND".into(),
+            agent: spec,
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
+                pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
+                timezone: "UTC".into(),
+            }),
+            builtin: None,
+            visibility: Some(crate::automations::Visibility::Headless),
+            session_mode: crate::automations::SessionMode::Fresh,
+            reuse_minutes: None,
+            account_chosen: false,
+            precheck: None,
+        },
+    )
+    .unwrap();
+    let accepted = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: uuid::Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            now(),
+        )
+        .unwrap()
+        .accepted
+        .unwrap();
+    dispatch_accepted(&host, accepted.clone()).unwrap();
+    let agent = accepted.agent.id;
+    let run = settled(&host, accepted.run.id);
+    let session = chat_of(&host, agent);
+    let handle = host.lock().unwrap().chats[&session].handle();
+    eventually(
+        || !handle.background_stops().turn,
+        "the turn never came to rest",
+    );
+    let release = || {
+        let control = host.lock().unwrap().control_gate.clone();
+        let _control = control.shared();
+        reconcile_agent_run_under_control(&host, &run, AutomationRelease::Fresh)
+    };
+    for _ in 0..3 {
+        assert_eq!(release(), Ok(Reconciliation::Busy));
+    }
+
+    process(
+        &host,
+        Authority::default(),
+        Operation::Control {
+            agent,
+            command: Control::Interrupt {
+                including_subagents: true,
+            },
+        },
+    )
+    .unwrap();
+    let hang_guard = Instant::now() + Duration::from_secs(60);
+    let released = loop {
+        match release().unwrap() {
+            Reconciliation::Busy => {
+                assert!(Instant::now() < hang_guard, "the run was never let go of");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            released => break released,
+        }
+    };
+    assert_eq!(released, Reconciliation::Idle);
+}
+
 /// A reused agent idle past its automation's reuse time is stopped as a
 /// fresh run's is, and the automation's next run starts a new agent.
 #[test]

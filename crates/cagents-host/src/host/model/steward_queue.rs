@@ -346,6 +346,28 @@ pub(super) fn settle(tx: &Connection, automation: &Automation) -> Result<(), Str
     Ok(())
 }
 
+/// Gives the item `firing` took back to the queue, its prompt known never to
+/// have been sent. [`settle`] can't tell that from how the firing ended.
+pub(super) fn give_back(tx: &Connection, firing: Uuid, why: &str) -> Result<(), String> {
+    let item: Option<String> = tx
+        .prepare_cached(
+            "SELECT id FROM automation_steward_queue WHERE firing = ?1 AND finished_ms IS NULL",
+        )
+        .and_then(|mut query| {
+            query
+                .query_row([firing.to_string()], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|error| error.to_string())?;
+    let Some(item) = item else {
+        return Ok(());
+    };
+    Standing::Back {
+        note: Some(why.into()),
+    }
+    .save(tx, &item)
+}
+
 /// What a run leaves its item as.
 enum Standing {
     /// The run goes on.
