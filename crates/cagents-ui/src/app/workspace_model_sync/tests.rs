@@ -4685,6 +4685,76 @@ fn unloaded_chat_label_fixture() -> (
     (app, agent, pane, destination)
 }
 
+/// Nothing publishes a pane for an agent started from a shell. Every window
+/// gives it a row in its channel once the daemon lists it, so one that waits
+/// for the person is found from the sidebar.
+#[test]
+fn an_agent_started_from_a_shell_has_a_row_that_next_decision_opens() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    use crate::agent_execution::Origin;
+    use crate::chat::{Request, RequestKind, Snapshot};
+
+    let (mut app, agent, pane, destination) = unloaded_chat_label_fixture();
+    assert_eq!(agent.origin, Origin::User);
+    let elsewhere = agent.spec.target.channel().unwrap();
+    app.workspace = Workspace::default();
+    app.workspace.resize_viewport(1100.0);
+    Arc::make_mut(&mut app.durable).active_channel = Some(elsewhere);
+    let _published = intercept_publishes(&mut app);
+    let mut model = std::mem::take(&mut app.workspace_model).into_model();
+    model.agents.clear();
+    drop(app.apply_workspace_model_update(connected(model.clone())));
+    assert!(app.card_state(pane.id).is_none());
+
+    model.sequence += 1;
+    model.agents.push(agent.clone());
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::AgentLabels(vec![(
+            agent.id,
+            pane.title.clone(),
+        )])),
+    );
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+    let row = app
+        .durable
+        .channels
+        .iter()
+        .find(|channel| channel.id == destination)
+        .unwrap();
+    assert_eq!(row.cards, [pane.id]);
+    assert_eq!(app.durable.active_channel, Some(elsewhere));
+
+    let ready = super::super::chat_ui::ready_message_for_pending_switch(
+        &app,
+        pane.id,
+        Snapshot {
+            ready: true,
+            requests: vec![Request {
+                kind: RequestKind::Question,
+                id: "which".into(),
+                title: "Which one?".into(),
+                description: String::new(),
+                fields: Vec::new(),
+                actions: Vec::new(),
+                subject: None,
+            }],
+            ..Default::default()
+        },
+    );
+    drop(app.update(ready));
+    app.observe_agent_activity_for_card(
+        pane.id,
+        Some(Activity::new(Provider::Claude, ActivityState::Question)),
+    );
+    app.sync_decision_inbox_summary();
+    assert_eq!(app.sidebar_state.decisions().pending, 1);
+    assert!(app.sidebar_state.card_attention(pane.id).waits_on_user());
+
+    drop(app.open_next_decision());
+    assert_eq!(app.durable.active_channel, Some(destination));
+    assert_eq!(app.workspace.focused(), Some(pane.id));
+}
+
 #[test]
 fn an_automation_pane_in_the_shared_view_appears_once_without_changing_focus() {
     use crate::agent_execution::Origin;
