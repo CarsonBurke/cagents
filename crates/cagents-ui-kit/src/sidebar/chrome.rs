@@ -57,9 +57,9 @@ pub fn sidebar_button_style(selected: bool) -> theme::Button {
     row_button_style::<true, false, SIDEBAR_FILL>(selected)
 }
 
-/// A row of a list whose headers pin to its top, header or not, so that all
-/// are ringed alike: as [`sidebar_button_style`], with the keyboard's ring
-/// inside the row.
+/// A header that pins to the top of its list: as [`sidebar_button_style`],
+/// with the keyboard's ring inside the row. Not for a row that shows its
+/// commands over its own end, which would cover the ring there.
 pub fn pinning_row_style(selected: bool) -> theme::Button {
     row_button_style::<true, false, PINNING_FILL>(selected)
 }

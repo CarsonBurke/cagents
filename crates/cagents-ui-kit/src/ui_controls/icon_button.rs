@@ -830,6 +830,64 @@ mod tests {
         }
     }
 
+    /// A ring drawn inside a control, as a pinned header's is, stays while the
+    /// control is disabled, as one outside it does.
+    #[test]
+    fn a_ring_inside_a_control_stays_while_it_is_disabled() {
+        use cosmic::iced::advanced::{
+            Layout, Renderer as _, layout, mouse,
+            renderer::{Headless, Style},
+            widget::{Tree, operation::focusable},
+        };
+        use cosmic::iced::{Color, Rectangle, Size};
+
+        const WINDOW: Size<u32> = Size::new(60, 30);
+        let window = Size::new(WINDOW.width as f32, WINDOW.height as f32);
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let id = widget::Id::new("header");
+        let mut edge = |enabled: bool, focused: bool| {
+            let mut header: Element<'_, ()> = widget::button::custom(widget::Space::new())
+                .class(crate::sidebar::pinning_row_style(false))
+                .id(id.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .on_press_maybe(enabled.then_some(()))
+                .into();
+            let mut tree = Tree::new(header.as_widget());
+            let node = header.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, window),
+            );
+            let layout = Layout::new(&node);
+            if focused {
+                header.as_widget_mut().operate(
+                    &mut tree,
+                    layout,
+                    &renderer,
+                    &mut focusable::focus::<()>(id.clone()),
+                );
+            }
+            renderer.reset(Rectangle::with_size(window));
+            header.as_widget().draw(
+                &tree,
+                &mut renderer,
+                &cosmic::Theme::dark(),
+                &Style::default(),
+                layout,
+                mouse::Cursor::Unavailable,
+                &Rectangle::with_size(window),
+            );
+            let pixels = renderer.screenshot(WINDOW, 1.0, Color::BLACK);
+            let at = 4 * (WINDOW.height / 2 * WINDOW.width) as usize;
+            [pixels[at], pixels[at + 1], pixels[at + 2]]
+        };
+        let ring = edge(true, true);
+        assert_ne!(ring, [0, 0, 0]);
+        assert_eq!(edge(false, true), ring);
+        assert_eq!(edge(false, false), [0, 0, 0]);
+    }
+
     /// Disabled between a press and its release, a control forgets the
     /// press: a later release over it, of a press elsewhere, isn't its own.
     #[test]

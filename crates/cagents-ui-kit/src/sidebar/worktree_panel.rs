@@ -2833,7 +2833,7 @@ fn branch_changes_section<'a>(
                 depth: file.depth,
                 directory: true,
                 element: RowInteraction::listed(
-                    panel_row(
+                    panel_folder_row(
                         format!(
                             "{} folder {}",
                             if folded { "Expand" } else { "Collapse" },
@@ -2848,13 +2848,12 @@ fn branch_changes_section<'a>(
                         ])
                         .spacing(space::XS)
                         .align_y(Alignment::Center),
-                        Some(SidebarAction::ToggleChangeDirectory {
+                        SidebarAction::ToggleChangeDirectory {
                             key: source.key.clone(),
                             scope,
                             path: file.path.clone(),
                             innermost: file.innermost.clone(),
-                        }),
-                        false,
+                        },
                         modal_open,
                     ),
                     review_row_mark(
@@ -2965,7 +2964,7 @@ fn change_group_view<'a>(
                 depth: file.depth,
                 directory: true,
                 element: RowInteraction::listed(
-                    panel_row(
+                    panel_folder_row(
                         format!(
                             "{} folder {}",
                             if folded { "Expand" } else { "Collapse" },
@@ -2980,13 +2979,12 @@ fn change_group_view<'a>(
                         ])
                         .spacing(space::XS)
                         .align_y(Alignment::Center),
-                        Some(SidebarAction::ToggleChangeDirectory {
+                        SidebarAction::ToggleChangeDirectory {
                             key: source.key.clone(),
                             scope,
                             path: file.path.clone(),
                             innermost: file.innermost.clone(),
-                        }),
-                        false,
+                        },
                         modal_open,
                     ),
                     change_row_mark(
@@ -4669,8 +4667,48 @@ fn panel_row<'a>(
     name: impl Into<Cow<'a, str>>,
     depth: usize,
     content: impl Into<Element<'a, SidebarAction>>,
+    action: Option<SidebarAction>,
+    selected: bool,
+    modal_open: bool,
+) -> Element<'a, SidebarAction> {
+    styled_panel_row(
+        name,
+        depth,
+        content,
+        action,
+        sidebar_button_style(selected),
+        selected,
+        modal_open,
+    )
+}
+
+/// A folder's [`panel_row`] in a tree that pins the folders it is scrolled
+/// into to its top.
+fn panel_folder_row<'a>(
+    name: impl Into<Cow<'a, str>>,
+    depth: usize,
+    content: impl Into<Element<'a, SidebarAction>>,
+    action: SidebarAction,
+    modal_open: bool,
+) -> Element<'a, SidebarAction> {
+    styled_panel_row(
+        name,
+        depth,
+        content,
+        Some(action),
+        pinning_row_style(false),
+        false,
+        modal_open,
+    )
+}
+
+fn styled_panel_row<'a>(
+    name: impl Into<Cow<'a, str>>,
+    depth: usize,
+    content: impl Into<Element<'a, SidebarAction>>,
     // `None` renders an inert hierarchy label.
     action: Option<SidebarAction>,
+    style: theme::Button,
     selected: bool,
     modal_open: bool,
 ) -> Element<'a, SidebarAction> {
@@ -4686,7 +4724,7 @@ fn panel_row<'a>(
             .align_y(Alignment::Center)
             .height(Length::Fill),
         )
-        .class(pinning_row_style(selected))
+        .class(style)
         .name(name)
         .selected(selected)
         .padding([0.0, space::XS])
