@@ -32,6 +32,7 @@ use std::{
 use std::{os::unix::process::CommandExt, process::Command as Process};
 mod change_file;
 mod child_diagnostics;
+mod child_excerpt;
 mod child_text_copy;
 #[cfg(any(test, feature = "test-support"))]
 pub mod courier_tests;

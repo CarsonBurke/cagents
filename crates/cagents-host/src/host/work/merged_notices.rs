@@ -625,6 +625,7 @@ mod tests {
     fn status(branch: &str, oid: &str, dirty: bool) -> StatusSnapshot {
         StatusSnapshot {
             untracked_omitted: false,
+            untracked_overflow: false,
             head: HeadState::Branch {
                 name: branch.into(),
                 oid: oid.into(),

@@ -1,6 +1,5 @@
 use super::*;
 use crate::text_selection::document::Document as _;
-use std::borrow::Cow;
 
 pub fn view(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
     view_with_review(card, runtime, None, TabFocus::default())
@@ -1805,20 +1804,36 @@ fn disk_notice<'a>(
             .as_deref()
             .filter(|error| !document.error_from_document_watch && *error != SAVE_CONFLICT);
         // Autosave is only worth mentioning to someone who has it on.
-        let (heading, detail) = match (version.undone, runtime.auto_save) {
-            (true, true) => (
+        let (heading, detail) = match (version.origin, runtime.auto_save) {
+            (DiskVersionOrigin::Recovered, _) if document.superseded.is_some() => (
+                if document.error.as_deref() == Some(SAVE_CONFLICT) {
+                    "Not saved: choose which version to keep"
+                } else {
+                    "Recovered unsaved edits"
+                },
+                "The editor closed before these edits were saved, and the file has changed since. Compare shows how they differ. Keep mine replaces the newer file; Reload takes it, and you can undo that.",
+            ),
+            (DiskVersionOrigin::Recovered, true) => (
+                "Recovered unsaved edits",
+                "The editor closed before these edits were saved. Keep mine saves them; Reload takes the file on disk, and you can undo it.",
+            ),
+            (DiskVersionOrigin::Recovered, false) => (
+                "Recovered unsaved edits",
+                "The editor closed before these edits were saved. Keep mine leaves them for your next save; Reload takes the file on disk, and you can undo it.",
+            ),
+            (DiskVersionOrigin::Undone, true) => (
                 "Undid a change from disk",
                 "Your text no longer matches the file on disk, and autosave is paused until you choose. Reload takes the file on disk; Keep mine saves this text over it.",
             ),
-            (true, false) => (
+            (DiskVersionOrigin::Undone, false) => (
                 "Undid a change from disk",
                 "Your text no longer matches the file on disk. Reload takes the file on disk; Keep mine lets your next save replace it.",
             ),
-            (false, true) => (
+            (DiskVersionOrigin::Changed, true) => (
                 "Changed on disk",
                 "Your unsaved edits are kept, and autosave is paused until you choose. Reload takes the new version, and you can undo it.",
             ),
-            (false, false) => (
+            (DiskVersionOrigin::Changed, false) => (
                 "Changed on disk",
                 "Your unsaved edits are kept. Reload takes the new version, and you can undo it.",
             ),
@@ -1972,9 +1987,39 @@ fn disk_notice<'a>(
                     }))
                     .into(),
             );
+        } else if document.write_protection == super::WriteProtection::Refused {
+            return Some(notice(
+                Some("Read-only file"),
+                format!(
+                    "{} has permissions that let nobody write it. Your text is kept here.",
+                    super::file_name(&document.source)
+                )
+                .into(),
+                None,
+                vec![
+                    button::primary("Save anyway")
+                        .description("Save your text; the file keeps its permissions")
+                        .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
+                            card,
+                            overwrite: true,
+                        }))
+                        .into(),
+                ],
+            ));
         }
         (None, error.into(), actions)
     };
+    Some(notice(heading, detail, cause, actions))
+}
+
+/// What happened to the file in the editor, above it, beside what the reader
+/// can do.
+fn notice<'a>(
+    heading: Option<&'a str>,
+    detail: Cow<'a, str>,
+    cause: Option<&'a str>,
+    actions: Vec<Element<'a, RepositoryAction>>,
+) -> Element<'a, RepositoryAction> {
     let text = widget::column::with_children(
         heading
             .map(|heading| crate::design::heading(heading).into())
@@ -1994,23 +2039,21 @@ fn disk_notice<'a>(
     )
     .spacing(space::XXS)
     .width(Length::Fill);
-    Some(
-        widget::container(
-            widget::row::with_children([
-                text.into(),
-                widget::row::with_children(actions)
-                    .spacing(space::S)
-                    .align_y(Alignment::Center)
-                    .into(),
-            ])
-            .spacing(space::M)
-            .align_y(Alignment::Center),
-        )
-        .class(cosmic::theme::Container::Secondary)
-        .padding([space::S, space::M])
-        .width(Length::Fill)
-        .into(),
+    widget::container(
+        widget::row::with_children([
+            text.into(),
+            widget::row::with_children(actions)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+        ])
+        .spacing(space::M)
+        .align_y(Alignment::Center),
     )
+    .class(cosmic::theme::Container::Secondary)
+    .padding([space::S, space::M])
+    .width(Length::Fill)
+    .into()
 }
 
 /// The buffer against the newer file on disk, read-only, in the comparison
@@ -2498,9 +2541,18 @@ pub(super) fn editable_document_view<'a>(
                 }
                 let action = match &press.key {
                     // Control on a Mac too, as in Xcode: Spotlight takes
-                    // Command+Space.
+                    // Command+Space. Option+Escape below is for whoever
+                    // switches input sources with Control+Space.
                     Key::Character(character)
                         if character.as_str() == " " && press.modifiers.control() =>
+                    {
+                        Some(EditorLspAction::Complete)
+                    }
+                    Key::Named(Named::Escape)
+                        if cfg!(target_os = "macos")
+                            && press.modifiers.alt()
+                            && !press.modifiers.control()
+                            && !press.modifiers.logo() =>
                     {
                         Some(EditorLspAction::Complete)
                     }

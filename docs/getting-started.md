@@ -114,10 +114,11 @@ If the agent you want isn't offered, see [If something goes wrong](#if-something
    `Alt+I`, or `Cmd+Option+I` on a Mac.
 2. Click that line to list the files, then click a file to see what changed in it.
    If something isn't right, tell the agent in the chat.
-3. Point at **Unstaged** and click the **+** that appears, to stage those files for
-   the commit. Do the same at **Untracked** if the agent made new ones. Pointing at
-   one file gives it a **+** of its own.
-4. Write a line in **Commit subject** and choose **Commit**.
+3. Write a line in **Commit subject** and choose the button under it,
+   such as **Commit 1 file**.
+
+To commit only some of the files, point at each one and click the **+** that appears.
+The button then says **Commit** and takes just those.
 
 That is a finished piece of work. If the project has a remote, such as GitHub, the
 same place offers to push it.
@@ -126,7 +127,9 @@ same place offers to push it.
 
 - **Work on several things at once.** Give each its own worktree, a second copy of
   the project on its own branch, so agents don't edit the same files. Right-click
-  the project and choose **New worktree**. See [Worktrees](user-guide.md#worktrees).
+  the project and choose **New worktree**. When the work is good, open a pull
+  request, or ask the agent to merge it into your main branch if you don't use GitHub.
+  See [Worktrees](user-guide.md#worktrees).
 - **Bring in a chat you already had** in a terminal, from
   [Resume a saved chat](user-guide.md#resume-a-saved-chat).
 - **Open and review pull requests.** Install [GitHub's `gh`](https://cli.github.com/)
