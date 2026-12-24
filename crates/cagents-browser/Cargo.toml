@@ -60,6 +60,10 @@ name = "dialogs"
 required-features = ["engine"]
 
 [[test]]
+name = "primary_selection"
+required-features = ["engine"]
+
+[[test]]
 name = "agent_pdfs"
 required-features = ["engine"]
 [dependencies]

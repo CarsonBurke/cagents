@@ -618,47 +618,53 @@ const CLOSE_CASES: [(&str, bool, bool); 4] = [
     ("terminal in a worktree", true, true),
 ];
 
+/// Files `pane`, the only one of `channel`, in a worktree's own view instead,
+/// as the registry and this window both then hold it.
+fn move_to_worktree_view(app: &mut Cagents, channel: ChannelId, pane: &mut Pane) {
+    let scope = Scope::Worktree {
+        repository: PathBuf::from("/repo/.git"),
+        path: PathBuf::from("/repo/worktree"),
+    };
+    pane.scope = Some(PathBuf::from("/repo/worktree"));
+    let view = app
+        .workspace_model
+        .views
+        .iter_mut()
+        .find(|view| view.scope == Scope::Channel(channel))
+        .unwrap();
+    view.scope = scope.clone();
+    view.panes[0] = pane.clone();
+    // The registry and this window agree: the pane is the worktree's,
+    // and its old channel is empty.
+    let mut emptied = View::empty(channel);
+    emptied.revision = 17;
+    app.workspace_model.views.push(emptied);
+    app.shared_views.initialize(scope, vec![pane.clone()]);
+    app.shared_views.initialize(Scope::Channel(channel), vec![]);
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "repo".into(),
+        PathBuf::from("/repo/.git"),
+        vec![],
+        vec![],
+    ));
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.active_channel = None;
+    for channel in &mut durable.channels {
+        channel.cards.retain(|card| *card != pane.id);
+    }
+    durable
+        .card_scopes
+        .insert(pane.id, PathBuf::from("/repo/worktree"));
+    drop(app.reconcile_shared_views());
+}
+
 fn close_fixture(directory: &std::path::Path, terminal: bool, worktree: bool) -> (Cagents, Pane) {
     let kind = terminal.then(moving_terminal_kind);
     let (mut app, channel, _, mut pane) = channel_move_fixture_with_kind(kind);
     if worktree {
-        let scope = Scope::Worktree {
-            repository: PathBuf::from("/repo/.git"),
-            path: PathBuf::from("/repo/worktree"),
-        };
-        pane.scope = Some(PathBuf::from("/repo/worktree"));
-        let view = app
-            .workspace_model
-            .views
-            .iter_mut()
-            .find(|view| view.scope == Scope::Channel(channel))
-            .unwrap();
-        view.scope = scope.clone();
-        view.panes[0] = pane.clone();
-        // The registry and this window agree: the pane is the worktree's,
-        // and its old channel is empty.
-        let mut emptied = View::empty(channel);
-        emptied.revision = 17;
-        app.workspace_model.views.push(emptied);
-        app.shared_views.initialize(scope, vec![pane.clone()]);
-        app.shared_views.initialize(Scope::Channel(channel), vec![]);
-        app.sidebar_model.projects.push(SidebarProject::new(
-            ProjectId::new(),
-            RepositoryId::new(),
-            "repo".into(),
-            PathBuf::from("/repo/.git"),
-            vec![],
-            vec![],
-        ));
-        let durable = Arc::make_mut(&mut app.durable);
-        durable.active_channel = None;
-        for channel in &mut durable.channels {
-            channel.cards.retain(|card| *card != pane.id);
-        }
-        durable
-            .card_scopes
-            .insert(pane.id, PathBuf::from("/repo/worktree"));
-        drop(app.reconcile_shared_views());
+        move_to_worktree_view(&mut app, channel, &mut pane);
     }
     if let CardKind::Terminal(session) = &pane.kind {
         // A live terminal's Close captures the worker it closes.
@@ -1453,6 +1459,110 @@ fn a_stopped_shared_chat_retries_removal_once_and_reports_only_the_final_refusal
                 .count(),
             2,
             "the original removal and one retry are the only requests"
+        );
+    }
+}
+
+/// A closed pane is named in its notice by what its tab showed: the person's
+/// name for it, the name of the channel it led, or, in a worktree's view,
+/// its conversation's own.
+#[test]
+fn a_closed_chat_is_named_as_its_tab_was() {
+    use crate::{app::chat_ui::Action, model::ChannelTitleSource};
+
+    for (case, person, worktree, name) in [
+        (
+            "named by the person",
+            Some("Ship checklist"),
+            false,
+            "Ship checklist",
+        ),
+        ("leading a renamed channel", None, false, "Release week"),
+        ("in a worktree", None, true, "Fix the login form"),
+        (
+            "named in a worktree",
+            Some("Ship checklist"),
+            true,
+            "Ship checklist",
+        ),
+    ] {
+        let (mut app, channel, _, mut pane) = retained_chat_move_fixture();
+        // Every name is saved with the workspace, whose answer to the close
+        // brings it back to this window.
+        pane.title = "Fix the login form".into();
+        pane.user_title = person.map(str::to_owned);
+        if worktree {
+            move_to_worktree_view(&mut app, channel, &mut pane);
+        } else {
+            let scope = Scope::Channel(channel);
+            let views = &mut app.workspace_model.views;
+            let view = views.iter_mut().find(|view| view.scope == scope).unwrap();
+            view.panes[0] = pane.clone();
+            app.shared_views.initialize(scope, vec![pane.clone()]);
+        }
+        let channels = &mut app.workspace_model.channels;
+        let shared = channels.iter_mut().find(|held| held.id == channel).unwrap();
+        shared.title = "Release week".into();
+        shared.title_source = ChannelTitleSource::Manual;
+        let durable = Arc::make_mut(&mut app.durable);
+        let renamed = durable
+            .channels
+            .iter_mut()
+            .find(|candidate| candidate.id == channel)
+            .unwrap();
+        renamed.title = "Release week".into();
+        renamed.title_source = ChannelTitleSource::Manual;
+        app.card_state_mut(pane.id).unwrap().title = "Fix the login form".into();
+        if let Some(person) = person {
+            app.chrome_ui.user_titles.insert(pane.id, person.into());
+        }
+        app.status = None;
+        app.notices.entries.clear();
+        assert_eq!(
+            app.pane_notice_title(pane.id).as_deref(),
+            Some(name),
+            "{case}: its tab"
+        );
+
+        let (tx, _requests) = test_model_channel();
+        app.workspace_model_tx = tx;
+        drop(app.begin_chat_close(pane.id));
+        let stopping = app.background_close_for_test(pane.id).unwrap();
+        let (first, scope, change) = app
+            .shared_views
+            .pending
+            .iter()
+            .find(|(_, _, change)| {
+                matches!(change, Change::RemoveSource { before, .. } if before.id == pane.id)
+            })
+            .cloned()
+            .expect("the Close is published");
+        assert_eq!(matches!(scope, Scope::Worktree { .. }), worktree, "{case}");
+        assert_eq!(
+            app.closed_pane_notice_title(pane.id, &scope).as_deref(),
+            Some(name),
+            "{case}: once closed"
+        );
+        // A worktree Close carries its own operation, so its pane is never
+        // taken back and no second removal follows (#9577). Only a channel's
+        // goes on to be refused twice and reported.
+        if worktree {
+            continue;
+        }
+        let view = view_holding(&app, &scope);
+        registry_refuses(&mut app, first, change, view);
+        drop(app.update(Message::ChatUi(Action::Retired(stopping, Ok(())))));
+        let (retry, change) = resent_close(&app, pane.id, first)
+            .unwrap_or_else(|| panic!("{case}: its removal is sent once more"));
+        let view = view_holding(&app, &scope);
+        registry_refuses(&mut app, retry, change, view);
+
+        assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+        let said = notices(&app);
+        assert_eq!(said.len(), 1, "{case}: {said:?}");
+        assert!(
+            said[0].contains(&format!("\u{201c}{name}\u{201d} closed here")),
+            "{case}: {said:?}"
         );
     }
 }

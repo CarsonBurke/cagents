@@ -2263,7 +2263,7 @@ impl Client {
                         }
                     })));
             }
-            Event::ClipboardWrite { text, .. } => {
+            Event::ClipboardWrite { text, primary, .. } => {
                 let text = match fds.first() {
                     Some(fd) if text.is_empty() => {
                         match cagents_browser::transport::attached_text(
@@ -2282,15 +2282,17 @@ impl Client {
                 card.events
                     .semantic(BrowserEvent::Delegate(DelegateRequest::ClipboardWrite {
                         text,
+                        primary,
                     }));
             }
-            Event::ClipboardRead { pane, id } => {
+            Event::ClipboardRead { pane, id, primary } => {
                 let request = DelegateRequestId::clipboard();
                 card.requests.insert(request, (pane, id));
                 if !card
                     .events
                     .semantic(BrowserEvent::Delegate(DelegateRequest::ClipboardRead {
                         id: request,
+                        primary,
                     }))
                 {
                     paste = Some(request);

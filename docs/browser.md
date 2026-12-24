@@ -200,12 +200,20 @@ Chromium's subprocesses.
     text, and pastes that with a paste event and `insertText`. Input after
     the paste key, typing and clicks alike, waits for the paste, up to
     250 ms for it to start and a second more for it to finish, so it lands
-    after the pasted text.
-  - A middle click pastes nothing. Chromium's own selection buffer would
-    be the whole browser's, so in frames that run the script, the script
-    refuses that paste. Frames that run no script rely on the buffer
-    staying empty: offscreen panes never write a selection to it, and the
-    host has no window that could get the desktop's primary selection.
+    after the pasted text. Input after a middle click waits the same way,
+    until the script says that the click pastes nothing.
+  - What the person selects in a page becomes the desktop's primary
+    selection once they let go of the button or of Shift, unless it is in a
+    password field, and their middle click in a field pastes it, the way a paste
+    key pastes the clipboard. Chromium's own selection buffer would be the
+    whole browser's, so the script stops that paste and asks the UI for the
+    primary selection's text instead. A middle click pastes nothing in a
+    frame that runs no script: offscreen panes never write a selection to
+    the buffer, and the host has no window that could get the desktop's.
+    What an agent selects stays in the page, as does what a page selects
+    more than a second after the person's last key or left click in it;
+    Chromium doesn't say who made a selection. An agent's middle click
+    pastes nothing.
   - A drag stays in the pane it started in. A site's drag-and-drop, such
     as a sortable list built on `draggable`, works, and so does dragging
     selected text into a field of the same page. A drag carries Chromium's

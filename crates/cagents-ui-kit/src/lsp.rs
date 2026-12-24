@@ -2974,7 +2974,7 @@ impl LspManager {
         // a different bounded workspace for a second editor of the same file.
         // Refuse before starting a backend or changing the original stream.
         if self.snapshots.bound_to_other_session(&uri, &key) {
-            let reason = "This file is already open under another language-server workspace. Close its original editor before retrying.".to_owned();
+            let reason = "This file is already open in another editor that started from a different folder. Close that editor, then try again.".to_owned();
             // Keep this registration independently retryable without joining
             // the original URI stream. A new ticket also rejects any queued
             // duplicate of the discovery that just refused admission.

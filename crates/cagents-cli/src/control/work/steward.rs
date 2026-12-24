@@ -2,7 +2,7 @@
 //! work through; see [`cagents::candidates::steward`].
 
 use super::{
-    super::format::{abbreviation, plain, prefix, relative_time},
+    super::format::{abbreviation, hint, plain, prefix, program, relative_time},
     comments::{item_name, named},
     *,
 };
@@ -175,7 +175,38 @@ fn human(queue: &Queue, now_ms: u64) -> String {
         }
     }
     out.truncate(out.trim_end().len());
+    if let Some(steps) = answer_steps(queue) {
+        out.push('\n');
+        out.push_str(&steps);
+    }
     out
+}
+
+/// How to answer each run that waits for the person. A run that ended needing
+/// something has nothing left to answer.
+fn answer_steps(queue: &Queue) -> Option<String> {
+    let steps: Vec<_> = queue
+        .entries
+        .iter()
+        .filter(|entry| entry.state == State::NeedsMe && entry.is_held())
+        .filter_map(|entry| {
+            let command = format!("{} agent requests {}", program(), entry.agent?);
+            Some((command, format!("lists what {} asks", work_name(entry))))
+        })
+        .collect();
+    let steps: Vec<_> = steps
+        .iter()
+        .map(|(command, does)| (command, does.as_str()))
+        .collect();
+    (!steps.is_empty()).then(|| hint(&steps))
+}
+
+/// The branch or worktree an entry is about, without where it is.
+fn work_name(entry: &Entry) -> String {
+    plain(&match &entry.item.key {
+        ItemKey::Branch(identity) => branch_display(&branch_name(identity)),
+        ItemKey::Worktree(path) => path.display().to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -244,5 +275,33 @@ mod tests {
         assert!(lines[4].contains("Failed"), "{shown}");
         assert_eq!(lines[5], "    Its branch was gone before its turn");
         assert_eq!(human(&Queue::default(), 0), "The steward queue is empty");
+    }
+
+    #[test]
+    fn the_queue_says_how_to_answer_a_run_that_waits() {
+        let mut queue = queue();
+        let agent = Uuid::from_u128(7);
+        let entry = &mut queue.entries[0];
+        entry.state = State::NeedsMe;
+        entry.firing = Some(Uuid::nil());
+        entry.agent = Some(agent.into());
+        let shown = human(&queue, 60_000);
+        assert!(
+            shown.ends_with(&format!(
+                "\nhint: `cagents agent requests {agent}` lists what fix asks"
+            )),
+            "{shown}"
+        );
+        let other = Uuid::from_u128(8);
+        let mut second = queue.entries[0].clone();
+        second.agent = Some(other.into());
+        queue.entries.push(second);
+        let shown = human(&queue, 60_000);
+        assert!(shown.contains(&format!("requests {agent}`")), "{shown}");
+        assert!(shown.contains(&format!("requests {other}`")), "{shown}");
+        queue.entries.truncate(1);
+        queue.entries[0].finished_at_unix_ms = Some(1);
+        let shown = human(&queue, 60_000);
+        assert!(!shown.contains("hint:"), "{shown}");
     }
 }

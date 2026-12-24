@@ -148,7 +148,16 @@ impl Clipboard {
 
 fn selection_result<T>(result: io::Result<T>) -> ReadResult<T> {
     match result {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        // Nothing to read, or a window without the keyboard, which the
+        // compositor offers nothing.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotConnected
+            ) =>
+        {
+            Ok(None)
+        }
         result => report_error(result.map(Some)),
     }
 }

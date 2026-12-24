@@ -926,9 +926,13 @@ impl Draft {
             builtin::chose_reuse_time(&reference, target, self.reuse, self.reuse_minutes)
                 .then_some(self.reuse_minutes);
         let (account, chosen, visibility) = (self.account, self.account_chosen, self.visibility);
+        let provider = self.provider;
         self.fill(&default);
-        self.account = account;
-        self.account_chosen = chosen;
+        // An account belongs to one provider.
+        if self.provider == provider {
+            self.account = account;
+            self.account_chosen = chosen;
+        }
         self.visibility = visibility;
         if let Some(minutes) = reuse_minutes
             && self.reuse
@@ -999,11 +1003,27 @@ impl Draft {
         let DraftAccount::Listed(account) = self.account else {
             return false;
         };
-        let default = self
-            .target
-            .and_then(|index| self.targets.get(index))
-            .and_then(|target| target.defaults.get(&provider(self.provider)));
-        self.account_chosen || self.accounts.get(account).map(|account| &account.id) != default
+        self.account_chosen
+            || self.accounts.get(account).map(|account| &account.id) != self.default_account()
+    }
+
+    /// The account its target starts the chosen provider's work on.
+    fn default_account(&self) -> Option<&AccountId> {
+        self.targets
+            .get(self.target?)?
+            .defaults
+            .get(&provider(self.provider))
+    }
+
+    /// The models its runs can choose from: those of the account it names, or
+    /// of its target's own under Auto.
+    fn models<'a>(&self, models: &'a Models) -> &'a [crate::chat::Model] {
+        let account = match self.account {
+            DraftAccount::Listed(index) => self.accounts.get(index).map(|account| &account.id),
+            DraftAccount::Auto => self.default_account(),
+            DraftAccount::Gone => None,
+        };
+        models.of(provider(self.provider), account)
     }
 
     /// The accounts offered for the chosen provider, after Auto.
@@ -1043,7 +1063,7 @@ impl Draft {
     /// settings": a model's effort, or anything once what, when and where are
     /// filled in.
     fn refused_for_hidden_setting(&self, models: &Models) -> bool {
-        self.launch.check(provider(self.provider), models).is_err()
+        self.launch.check(self.models(models)).is_err()
             || (!self.prompt.text().trim().is_empty()
                 && self.target.is_some()
                 && (self.trigger != 0 || self.schedule().is_ok()))
@@ -1051,16 +1071,17 @@ impl Draft {
 
     #[cfg(test)]
     fn custom(&self, models: &Models) -> bool {
-        self.launch.is_custom(provider(self.provider), models)
+        self.launch.is_custom(self.models(models))
     }
 
     #[cfg(test)]
     fn efforts(&self, models: &Models) -> Vec<String> {
-        self.launch.efforts(provider(self.provider), models)
+        self.launch.efforts(self.models(models))
     }
 
     fn choose_model(&mut self, choice: ModelChoice, models: &Models) {
-        self.launch.choose(choice, provider(self.provider), models);
+        let models = self.models(models);
+        self.launch.choose(choice, models);
     }
 
     /// The schedule as entered, with a timezone the database knows. The daemon
@@ -1115,7 +1136,7 @@ impl Draft {
     }
 
     fn definition(&self, models: &Models) -> Result<Definition, String> {
-        self.launch.check(provider(self.provider), models)?;
+        self.launch.check(self.models(models))?;
         let when = match self.trigger {
             PERMISSION_PROMPT => When::PermissionPrompt { scope: self.scope },
             PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },
@@ -3215,14 +3236,16 @@ impl State {
             return None;
         }
         if let Some((_, pending)) = self.pending {
-            if !pending.background_read() || matches!(action, Action::Tick) {
+            let chooses_another = self.fills_page()
+                && matches!(&action, Action::Select(id) if self.current_row() != Some(*id));
+            if !(pending.background_read() || chooses_another) || matches!(action, Action::Tick) {
                 return None;
             }
             // User input owns the next request. Its sequence (or no pending
             // request) fences off the superseded read's eventual response;
-            // what that read was for is read once the input's own is done.
+            // what a refresh was for is read once the input's own is done.
             self.pending = None;
-            self.changed = true;
+            self.changed |= pending.background_read();
         }
         if matches!(action, Action::Tick) {
             if self.shows_commands() || self.draft.is_some() || self.confirmation.is_some() {
@@ -3521,6 +3544,10 @@ impl State {
                         Field::Cron => &mut draft.cron,
                         Field::Timeout => &mut draft.timeout,
                     } = value;
+                    if matches!(field, Field::Model) {
+                        // It stays typed while it is cleared for another.
+                        draft.launch.custom = true;
+                    }
                     if matches!(field, Field::Timezone) {
                         draft.refresh_timezone_matches();
                     }
@@ -3807,6 +3834,17 @@ impl State {
         match self.pending {
             Some((_, Pending::Show { id })) => Some(id),
             _ => None,
+        }
+    }
+
+    /// Whether what is being read only fills the page of the automation just
+    /// chosen, first itself and then its runs. Another can be chosen
+    /// meanwhile, which leaves that page.
+    fn fills_page(&self) -> bool {
+        match self.pending {
+            Some((_, Pending::Show { .. })) => true,
+            Some((_, Pending::History { append: false })) => self.selected.is_some(),
+            _ => false,
         }
     }
 
@@ -4261,7 +4299,11 @@ impl State {
                     let proposal_entries = listing.len();
                     let rows = self.automation_rows(calendar);
                     if !rows.is_empty() {
-                        listing.push(rows::automations(rows, self.current_row(), busy));
+                        listing.push(rows::automations(
+                            rows,
+                            self.current_row(),
+                            busy && !self.fills_page(),
+                        ));
                     }
                     if listing.len() == proposal_entries
                         && (!self.rows.is_empty()

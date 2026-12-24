@@ -1,7 +1,7 @@
 //! Window custody of the producer's existing recovery authority. No new
 //! reservation, reconstructed filesystem operation, or Drop I/O occurs here.
 use crate::recovery_authority::RecoveryAuthority;
-use cosmic::{Element, iced::Task, widget};
+use cosmic::iced::Task;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -20,8 +20,28 @@ pub struct State {
     scopes: BTreeSet<PathBuf>,
     unknown_scope: bool,
     pending: Option<RetryReceipt>,
-    message: String,
+    message: &'static str,
+    /// The failing step's own words, beneath the message.
+    detail: String,
     close_blocked: bool,
+}
+
+const UNFINISHED: &str = "A file change didn't finish.";
+
+/// What the window has to say about its file changes; see [`State::notice`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// A change left files behind that only another try puts right.
+    Recovery {
+        message: &'static str,
+        detail: String,
+        authority: RecoveryAuthority,
+        retrying: bool,
+    },
+    /// A change under `checkout` ended without saying how.
+    Unknown { checkout: PathBuf },
+    /// A change still being made holds up a close.
+    Finishing,
 }
 
 struct PendingOperation {
@@ -262,10 +282,8 @@ impl State {
             }
             _ => self.unknown_scope = true,
         }
-        self.message = format!(
-            "A file operation needs recovery. {}",
-            self.authority.as_ref().unwrap().description()
-        );
+        self.message = UNFINISHED;
+        self.detail = self.authority.as_ref().unwrap().description().to_owned();
     }
     fn authority_pending(&self) -> bool {
         self.authority
@@ -333,74 +351,52 @@ impl State {
                     self.authority = None;
                     self.scopes.clear();
                     self.unknown_scope = false;
-                    self.message.clear();
+                    self.detail.clear();
                     if self.operations.is_empty() {
                         self.close_blocked = false;
                     }
                 } else {
-                    self.message = match result {
-                        Ok(()) => "Another retained operation still needs recovery.".into(),
-                        Err(error) => {
-                            format!("Recovery is still pending; original files were kept. {error}")
-                                .chars()
-                                .take(4096)
-                                .collect()
-                        }
+                    (self.message, self.detail) = match result {
+                        Ok(()) => (
+                            "Another file change didn't finish.",
+                            self.authority
+                                .as_ref()
+                                .map(|authority| authority.description().to_owned())
+                                .unwrap_or_default(),
+                        ),
+                        Err(error) => (
+                            "That file change still can't be finished. The original files were kept.",
+                            error.chars().take(4096).collect(),
+                        ),
                     };
                 }
                 Task::none()
             }
         }
     }
-    /// Whether the recovery strip has anything actionable to show the user:
-    /// pending recovery authority, an interrupted operation whose disk state is
-    /// unknown, or an in-flight operation after a close was attempted. Routine
-    /// saves that finish normally stay invisible so they never reflow the body.
-    pub fn strip_visible(&self) -> bool {
-        self.authority_pending()
-            || self
-                .operations
-                .values()
-                .any(|operation| operation.interrupted)
-            || (!self.operations.is_empty() && self.close_blocked)
-    }
-
-    pub fn view(&self) -> Element<'static, Action> {
-        let authority = self.authority.as_ref().filter(|_| self.authority_pending());
-        if !self.strip_visible() {
-            return widget::Space::new()
-                .height(cosmic::iced::Length::Shrink)
-                .into();
+    /// What the window says while file changes keep it open: recovery that
+    /// waits on the person, an interrupted change whose result is unknown, or
+    /// one still being made after a close was attempted. Routine saves that
+    /// finish normally say nothing, so they never reflow the window.
+    pub fn notice(&self) -> Option<Notice> {
+        if self.authority_pending() {
+            return Some(Notice::Recovery {
+                message: self.message,
+                detail: self.detail.clone(),
+                authority: self.authority.clone()?,
+                retrying: self.retry_running(),
+            });
         }
-        let message = if authority.is_some() {
-            self.message.clone()
-        } else if self
+        if let Some(operation) = self
             .operations
             .values()
-            .any(|operation| operation.interrupted)
+            .find(|operation| operation.interrupted)
         {
-            "A file operation did not report a result. Closing is blocked because its disk state is unknown.".into()
-        } else {
-            "Finishing file operations…".into()
-        };
-        let mut controls = vec![
-            crate::design::body(message)
-                .width(cosmic::iced::Length::Fill)
-                .into(),
-        ];
-        if let Some(authority) = authority {
-            controls.push(
-                crate::ui_controls::button::secondary("Retry file recovery")
-                    .on_press_maybe(
-                        (!self.retry_running()).then(|| Action::Retry(authority.clone())),
-                    )
-                    .into(),
-            );
+            return Some(Notice::Unknown {
+                checkout: operation.scope.clone(),
+            });
         }
-        widget::container(widget::row::with_children(controls).spacing(crate::design::space::S))
-            .padding(crate::design::space::M)
-            .width(cosmic::iced::Length::Fill)
-            .into()
+        (!self.operations.is_empty() && self.close_blocked).then_some(Notice::Finishing)
     }
 }
 
@@ -498,6 +494,17 @@ mod tests {
         finish(&mut state, task).await;
         assert!(state.blocks(Path::new("/unrelated")));
         assert!(!authority.is_resolved());
+        let Some(Notice::Recovery {
+            message,
+            detail,
+            retrying: false,
+            ..
+        }) = state.notice()
+        else {
+            panic!("a failed try still offers another: {:?}", state.notice());
+        };
+        assert!(message.contains("original files were kept"), "{message}");
+        assert_eq!(detail, "original artifact remains");
         ready.store(true, Ordering::Release);
         let task = state.update(Action::Retry(authority.clone()));
         finish(&mut state, task).await;
@@ -545,25 +552,30 @@ mod tests {
         ticket.start();
         assert!(is_pending_shared(&shared));
         assert!(
-            !shared.lock().unwrap().strip_visible(),
+            shared.lock().unwrap().notice().is_none(),
             "routine in-flight save must not flash the recovery strip"
         );
 
         // Attempting to close while a save is running reveals the strip.
         assert!(note_close_blocked_shared(&shared));
-        assert!(shared.lock().unwrap().strip_visible());
+        assert_eq!(shared.lock().unwrap().notice(), Some(Notice::Finishing));
 
         // Finishing cleanly hides the strip and clears close_blocked so a later
         // routine save stays quiet again.
         ticket.finish(None);
-        assert!(!shared.lock().unwrap().strip_visible());
+        assert!(shared.lock().unwrap().notice().is_none());
         let next = begin_operation(&shared, "/repo/a".into(), root.clone()).unwrap();
         next.start();
-        assert!(!shared.lock().unwrap().strip_visible());
+        assert!(shared.lock().unwrap().notice().is_none());
 
         // Dropping a started operation without finishing shows the interrupted strip
         // immediately, without requiring a close attempt.
         drop(next);
-        assert!(shared.lock().unwrap().strip_visible());
+        assert_eq!(
+            shared.lock().unwrap().notice(),
+            Some(Notice::Unknown {
+                checkout: "/repo/a".into()
+            })
+        );
     }
 }

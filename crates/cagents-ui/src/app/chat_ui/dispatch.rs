@@ -752,6 +752,9 @@ impl Cagents {
             Action::NewChatOnAvailableAccount(target) => {
                 return self.new_chat_on_available_account(target);
             }
+            Action::MoveDraftToNewChat(target) => {
+                return self.move_draft_to_new_chat(target);
+            }
             Action::RecoverAccount(card, id) => return self.recover_chat_account(card, id),
             Action::RestoreAccount(card) => return self.restore_chat_account(card),
             Action::AccountRestored(card, request, result) => {
@@ -4735,6 +4738,11 @@ impl Cagents {
                     .is_some_and(Runtime::awaits_history_viewport)
                 {
                     return self.resume_history_navigation(target);
+                }
+            }
+            Action::ReadingMoved(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.hold_results_in_view();
                 }
             }
             Action::Scrolled(target, subagent, scroll, direction) => {

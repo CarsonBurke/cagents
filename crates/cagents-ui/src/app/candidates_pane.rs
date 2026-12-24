@@ -6,6 +6,7 @@
 //! sidebar.
 use super::work_ui::transport;
 use super::*;
+use crate::agent::Provider;
 use crate::agent_execution::{Operation, Reply, directory::Scope};
 use crate::candidates::{
     self as wire, CandidateId, Request, Response,
@@ -97,6 +98,7 @@ impl Cagents {
         let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
         // A click with Ctrl or Shift held selects rather than opens.
         self.candidates_ui.set_modifiers(self.keyboard_modifiers);
+        self.candidates_ui.set_unusable(self.unusable_providers());
         let had_row = self.candidates_ui.keyboard_focus().is_some();
         effects.extend(self.candidates_ui.update(action));
         if answered {
@@ -207,6 +209,17 @@ impl Cagents {
         (!self.window_comes_back)
             .then(|| self.candidates_ui.unsent_blocker())
             .flatten()
+    }
+
+    /// The agents known to lead nowhere, were a chat started on them.
+    fn unusable_providers(&self) -> Vec<Provider> {
+        Provider::ALL
+            .into_iter()
+            .filter(|provider| {
+                !self.account_ui.uses(*provider)
+                    || self.account_ui.readiness(*provider).is_unusable()
+            })
+            .collect()
     }
 
     /// Shows the unsent feedback where it was written.
@@ -1126,6 +1139,21 @@ const GIT_FAILED: &str = "Git stopped unexpectedly";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feedback's menu leaves out an agent that isn't installed, and keeps
+    /// every one the accounts have yet to answer for.
+    #[test]
+    fn only_an_agent_known_to_be_missing_is_unusable_for_feedback() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.account_ui.set_cli_for_test(Provider::Claude, true);
+        app.account_ui.set_cli_for_test(Provider::Codex, false);
+        let unusable = app.unusable_providers();
+        assert!(unusable.contains(&Provider::Codex));
+        assert!(!unusable.contains(&Provider::Claude));
+
+        app.account_ui.set_provisional_for_test();
+        assert!(!app.unusable_providers().contains(&Provider::Codex));
+    }
 
     /// Work filed for review has a page to read, which its row opens and
     /// leaving gives the keyboard back to.

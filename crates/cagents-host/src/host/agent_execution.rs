@@ -614,7 +614,9 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     let accounts = account_selection::AccountSelection::current(host).map_err(invalid)?;
     let mut routing = account_selection::Routing::lock(&reservations);
     let accounts = accounts.with_load(host, &mut routing);
-    let routed = accounts.select_scored(&selected).map_err(invalid)?;
+    let routed = accounts
+        .decide(&account_selection::Work::Start(&selected))
+        .map_err(invalid)?;
     let (routed, routing) = if let Some(refresh) =
         accounts.prepare_routing_refresh(host, &selected, &routed.account)
     {
@@ -652,7 +654,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         let mut routing = account_selection::Routing::lock(&reservations);
         let routed = installation
             .with_load(host, &mut routing)
-            .select_scored(&selected)
+            .decide(&account_selection::Work::Start(&selected))
             .map_err(invalid)?;
         (routed, routing)
     } else {
@@ -953,8 +955,13 @@ fn provider(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         // The provider of a held agent still runs, so its work waits for the
         // console to reconnect rather than open the conversation again.
+        // One whose helper died is settled first, once nothing of it runs.
         if state.chat_availability(session.id) == super::chat::Availability::Retiring
             || state.held_agent(session.id).is_some()
+            || state
+                .chats
+                .get(&session.id)
+                .is_some_and(|record| record.handle().lost_helper())
         {
             let target = interrupt.then_some(FollowUpInterrupt::Nothing(
                 "the agent's chat can't be reached now",
@@ -2652,6 +2659,47 @@ pub(super) fn status(
     Ok((agent, run))
 }
 
+/// Who asks how an agent stands, or answers what it asks.
+struct Answerer {
+    origin: Origin,
+    /// The person, from outside cagents or in a shell they opened in it.
+    person: bool,
+}
+
+impl Answerer {
+    fn of(host: &SharedHost, authority: &Authority) -> Result<Self, String> {
+        let (origin, session) = caller(host, authority)?;
+        let person = origin == Origin::User
+            || session.is_some_and(|session| presenter::person_in(authority, session));
+        Ok(Self { origin, person })
+    }
+
+    /// An agent's owner may, and the person for what an automation started.
+    /// Nobody else is there to answer that one, and a window offers the person
+    /// the same.
+    fn may_answer(&self, agent: &Agent) -> bool {
+        agent.origin == self.origin
+            || (self.person && matches!(agent.origin, Origin::Automation { .. }))
+    }
+}
+
+/// [`status`], also for the person reading an automation's agent.
+fn answerable_status(
+    host: &SharedHost,
+    authority: &Authority,
+    id: AgentId,
+) -> Result<(Agent, Run), String> {
+    let answerer = Answerer::of(host, authority)?;
+    let registry = registry(host)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let agent = registry.agent(id)?;
+    if !answerer.may_answer(&agent) {
+        return Err(unowned_status(id));
+    }
+    let run = registry.standing_agent_run(id)?;
+    Ok((agent, run))
+}
+
 /// A live parent turn can be working ahead of the standing run. Preserve
 /// a blocking interruption so an owner can still resolve it.
 pub(super) fn agent_state(host: &SharedHost, agent: &Agent, recorded: State) -> State {
@@ -2758,6 +2806,31 @@ pub(super) fn stopped(host: &SharedHost, session: &chat::Session) -> Result<(), 
         announce(host, &registry);
     }
     Ok(())
+}
+
+/// The helper that ran this exact provider died while this daemon kept
+/// running, and nothing of either is left. What its agent was doing goes on
+/// once the conversation is open again, as after a daemon that was lost, or
+/// ends without word of its outcome. The rest is as for [`stopped`].
+pub(super) fn lost(host: &SharedHost, session: &chat::Session) -> Result<(), String> {
+    let instance = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&session.id)
+            .map(|record| record.execution_instance())
+    };
+    // What the provider reported before it died still counts.
+    if let Some(instance) = instance {
+        flush_observations(host, session.id, instance)?;
+    }
+    if let Ok(registry) = registry(host) {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .settle_lost_agent_runs(&HostedSession::Chat(session.clone()), now())?;
+    }
+    stopped(host, session)
 }
 
 /// Whether `chat` was given work, before its conversation was reserved, that
@@ -3798,15 +3871,15 @@ pub(super) fn process(
             process_request(host, authority, operation).map_err(String::from)
         }
         Operation::Status(id) => {
-            status(host, &authority, id).map(|(agent, run)| Reply::Status { agent, run })
+            answerable_status(host, &authority, id).map(|(agent, run)| Reply::Status { agent, run })
         }
         Operation::Run(id) => {
-            let origin = origin(host, &authority)?;
+            let answerer = Answerer::of(host, &authority)?;
             let registry = registry(host)?;
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let run = registry.agent_run(id)?;
             let agent = registry.agent(run.agent)?;
-            if agent.origin != origin {
+            if !answerer.may_answer(&agent) {
                 return Err(unowned_status(agent.id));
             }
             Ok(Reply::Status { agent, run })
@@ -3856,7 +3929,7 @@ pub(super) fn process(
             account_info::read(host, &authority, query).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
-            let (_, _, handle) = owned_provider(host, &authority, id)?;
+            let (_, _, handle) = answerable_provider(host, &authority, id)?;
             refresh_retained_requests(&handle);
             Ok(Reply::Requests(displayed_requests(&handle)))
         }
@@ -3998,14 +4071,14 @@ fn suspend_for_update(
 
 const NO_LIVE_PROVIDER: &str = "The agent's provider is no longer live";
 
-/// The live provider of an open agent the caller owns, and the agent's
-/// latest run.
-fn owned_provider(
+/// The live provider of an open agent whose requests the caller may answer,
+/// and the agent's latest run.
+fn answerable_provider(
     host: &SharedHost,
     authority: &Authority,
     id: AgentId,
 ) -> Result<(Agent, Run, chat::runtime::Handle), String> {
-    let (agent, run) = status(host, authority, id)?;
+    let (agent, run) = answerable_status(host, authority, id)?;
     if agent.closed {
         return Err("The agent is closed".into());
     }
@@ -4179,8 +4252,14 @@ fn control(
     use crate::agent_execution::Control;
     let mut interrupted = Interrupted::default();
     // Ownership first, so a caller cannot make the daemon keep a gate for an
-    // agent it does not own.
-    status(host, authority, id)?;
+    // agent it does not own. An automation's run is stopped through its
+    // automation, which then says so; the person answers it as its owner would.
+    let (agent, _) = answerable_status(host, authority, id)?;
+    if matches!(command, Control::Interrupt { .. }) && agent.origin != origin(host, authority)? {
+        return Err(
+            "An automation started this agent. `cagents automation cancel` stops its run".into(),
+        );
+    }
     let gate = agent_gate(host, id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     if registry(host)?
@@ -4206,7 +4285,7 @@ fn control(
     };
     // With no provider live to interrupt, the interrupt still withdraws
     // what the owner queued behind the run it ended.
-    let (agent, run, handle) = match owned_provider(host, authority, id) {
+    let (agent, run, handle) = match answerable_provider(host, authority, id) {
         Ok((agent, run, handle)) => (agent, run, Some(handle)),
         Err(_) if forgone => {
             let (agent, run) = status(host, authority, id)?;

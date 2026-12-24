@@ -807,6 +807,85 @@ pub(super) fn working_diff_runtime(
     (runtime, identity)
 }
 
+/// #5824: a file with nothing uncommitted has no comparison from Git, yet the
+/// text read from disk is what the index holds, so its typed lines are marked
+/// as they are typed and stay marked until Git compares the saved file.
+#[test]
+fn lines_typed_into_a_clean_file_are_marked_before_it_is_saved() {
+    let card = CardId::new();
+    for listed in [true, false] {
+        let (mut runtime, _) = RepositoryRuntime::lsp_open_fixture(card, "one\ntwo\n");
+        let clean = RepositoryFile {
+            path: "notes.txt".into(),
+            ..RepositoryFile::default()
+        };
+        runtime.selected = Some(clean.clone());
+        runtime.files = FileListState::Ready(if listed { vec![clean] } else { Vec::new() });
+        runtime.diff_basis = DiffBasis::HeadToIndex;
+        runtime.source_surface = SourceSurface::Editor;
+        drop(runtime.working_diff_task(card));
+        assert_eq!(runtime.wanted_working_diff(), None, "nothing is typed yet");
+
+        let edit = |runtime: &mut RepositoryRuntime, edit| {
+            drop(runtime.update(RepositoryAction::EditorAction {
+                card,
+                action: text_editor::Action::Edit(edit),
+            }));
+            drop(runtime.working_diff_task(card));
+        };
+        edit(&mut runtime, text_editor::Edit::Insert('x'));
+        let wanted = runtime.wanted_working_diff();
+        assert_eq!(wanted.is_some(), listed, "an ignored file is not marked");
+        let Some((_, _, baseline)) = wanted else {
+            continue;
+        };
+        assert_eq!(&*baseline, "one\ntwo\n");
+
+        runtime.working_diff.deadline = Some(Instant::now());
+        let ticket = runtime.working_diff.timer.expect("the marks are due");
+        let task = runtime.start_working_diff(card, ticket);
+        let completion = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                use cosmic::iced::futures::StreamExt;
+                let mut stream = iced::runtime::task::into_stream(task).unwrap();
+                loop {
+                    if let Some(iced::runtime::Action::Output(action)) = stream.next().await {
+                        break action;
+                    }
+                }
+            });
+        drop(runtime.update(completion));
+        assert!(runtime.working_annotations_current());
+        assert_eq!(runtime.working_diff.additions, vec![0]);
+
+        // A save marks the file changed before Git has compared it again.
+        if let DocumentState::Editable(document) = &mut runtime.document {
+            document.saved_text = document.content.text();
+            document.dirty = false;
+        }
+        runtime.selected.as_mut().unwrap().unstaged = true;
+        runtime.diff_basis = DiffBasis::IndexToWorktree;
+        drop(runtime.working_diff_task(card));
+        assert!(
+            runtime.working_annotations_current(),
+            "the marks stay while Git reads"
+        );
+        runtime.set_diff_state(
+            DiffBasis::IndexToWorktree,
+            DiffState::ready(staged_text_diff(crate::diff_view::build_diff(
+                "one\ntwo\n",
+                "xone\ntwo\n",
+            ))),
+        );
+        drop(runtime.working_diff_task(card));
+        assert!(runtime.working_diff.clean_baseline.is_none());
+        assert!(runtime.working_annotations_current());
+        assert_eq!(runtime.working_diff.additions, vec![0]);
+    }
+}
+
 /// The added-line tint only tells the truth while the comparison it came
 /// from still describes the buffer, so an edit has to retire it until the
 /// next working diff lands.

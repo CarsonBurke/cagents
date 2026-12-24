@@ -1269,7 +1269,7 @@ wrap_client! {
                 }
                 render::PASTE_MESSAGE if arguments.get_type(0) == ValueType::INT => {
                     let frame_id = CefString::from(&frame.identifier()).to_string();
-                    host::paste_requested(pane, frame_id, arguments.int(0));
+                    host::paste_requested(pane, frame_id, arguments.int(0), arguments.bool(1) == 1);
                 }
                 render::READ_MESSAGE if arguments.get_type(0) == ValueType::INT => {
                     host::read_requested(pane, frame, arguments.int(0));

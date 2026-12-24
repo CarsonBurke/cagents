@@ -2042,7 +2042,7 @@ impl ClientHandle {
             upgrade_recovery = Some((session, expected.clone()));
             AttachRequest::baseline(ClientRequest::ChatAttach { session: expected })
         } else if let Some((source, automatic)) = account_recovery {
-            let execution_environment = native_environment(&session, true);
+            let execution_environment = native_environment(&session, true, capabilities);
             AttachRequest::baseline(ClientRequest::ChatRecoverAccount {
                 source,
                 replacement: session,
@@ -2067,6 +2067,7 @@ impl ClientHandle {
                 &proof,
                 source,
                 wake.as_ref(),
+                capabilities,
             )?)
         } else if intent == Intent::Resume {
             // Only this daemon's own proof names the ended actor it still
@@ -2082,7 +2083,7 @@ impl ClientHandle {
                     &mut upgrade_recovery,
                     &mut resumed_from,
                     Intent::Restore,
-                    can_resolve_existing,
+                    capabilities,
                     resume_origin,
                     wake.as_ref(),
                 )?
@@ -2097,6 +2098,7 @@ impl ClientHandle {
                     None,
                     resume_origin,
                     wake.as_ref(),
+                    capabilities,
                 )?
             })
         } else if intent == Intent::Start
@@ -2136,7 +2138,7 @@ impl ClientHandle {
                 ),
             };
             resumed_from = Some(session);
-            let execution_environment = native_environment(&prepared, true);
+            let execution_environment = native_environment(&prepared, true, capabilities);
             AttachRequest::baseline(ClientRequest::ChatStart {
                 session: prepared,
                 source: None,
@@ -2162,7 +2164,8 @@ impl ClientHandle {
                     wake.as_ref(),
                 )?;
             }
-            let execution_environment = native_environment(&session, source.is_none());
+            let execution_environment =
+                native_environment(&session, source.is_none(), capabilities);
             AttachRequest::baseline(match pane {
                 Some(pane) => ClientRequest::ChatStartInPane {
                     pane,
@@ -2186,7 +2189,7 @@ impl ClientHandle {
                 &mut upgrade_recovery,
                 &mut resumed_from,
                 intent,
-                can_resolve_existing,
+                capabilities,
                 resume_origin,
                 wake.as_ref(),
             )?)
