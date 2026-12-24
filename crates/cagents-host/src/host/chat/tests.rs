@@ -194,6 +194,42 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
     handle.close().unwrap();
 }
 
+/// The person's Stop stands until a message of theirs is taken.
+#[test]
+fn only_what_the_person_writes_lifts_their_stop() {
+    use crate::host::unfinished;
+
+    let directory = tempfile::tempdir().unwrap();
+    let host = completion_wake_host();
+    let chat = TerminalId::new();
+    let (handle, launch) = direct_completion_actor("exec /bin/cat", directory.path(), |_| {});
+    completion_wake_record(&host, chat, uuid::Uuid::new_v4(), handle.clone(), launch);
+    let (chats, _writer) = unfinished::Handle::at(&directory.path().join("chats.sqlite3")).unwrap();
+    host.services().set_unfinished(Some(chats));
+    let registry =
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap();
+    let halted = || unfinished::is_halted(&host, &registry, chat).unwrap();
+
+    let _ = attached_command(&host, 1, chat, Command::Interrupt);
+    assert_eq!(halted(), Some(true));
+    unfinished::turn_started(&host, chat, 1);
+    assert_eq!(halted(), Some(true));
+    let prompt = Command::Prompt {
+        text: "Go on".into(),
+        mode: crate::chat::PromptMode::Send,
+        attachments: Vec::new(),
+    };
+    attached_command(&host, 1, chat, prompt).unwrap();
+    assert_eq!(halted(), Some(false));
+
+    // Send now lets go what a Stop held back, so it is their word too.
+    let _ = attached_command(&host, 1, chat, Command::Interrupt);
+    assert_eq!(halted(), Some(true));
+    attached_command(&host, 1, chat, Command::SendQueuedNow).unwrap();
+    assert_eq!(halted(), Some(false));
+    handle.close().unwrap();
+}
+
 fn completion_wait_until(mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !ready() {

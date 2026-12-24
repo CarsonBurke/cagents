@@ -11089,6 +11089,91 @@ fn reopening_a_renamed_pane_keeps_its_title_override() {
 }
 
 #[test]
+fn reopening_an_agent_terminal_returns_to_its_conversation() {
+    use crate::model::agent_recovery::{
+        hint_from_launch, observed_hint_from_launch, picker_recipe,
+    };
+    let conversation = "a1b2c3d4-1111-4111-8111-123456789abc";
+    let agent = |arguments: &[&str]| {
+        let mut recipe = launch_recipe("/var/tmp");
+        recipe.program = "claude".into();
+        recipe.arguments = arguments.iter().map(|value| (*value).to_owned()).collect();
+        recipe
+    };
+    let named = agent(&["--resume", conversation]);
+    let prompted = agent(&["Fix the build"]);
+    let unnamed = agent(&["--model", "opus"]);
+    let shell = launch_recipe("/var/tmp");
+    for (launch, hint, expected, kept) in [
+        // Started afresh with a prompt, then observed in a conversation.
+        (&prompted, hint_from_launch(&named), named.clone(), true),
+        // The same, inside a shell.
+        (&shell, hint_from_launch(&named), named.clone(), true),
+        // Never observed in one: the person chooses.
+        (
+            &unnamed,
+            observed_hint_from_launch(&unnamed),
+            picker_recipe(&unnamed).unwrap(),
+            false,
+        ),
+        (&shell, None, shell.clone(), false),
+    ] {
+        let mut app = context_inspector_test_app(true);
+        let source = app.workspace.focused().unwrap();
+        // Where the shell had got to, which isn't where a conversation began.
+        if hint.is_some() {
+            app.terminal_ui
+                .working_directories
+                .insert(source, "/usr".into());
+        }
+        let CardKind::Terminal(session) = &mut app.card_state_mut(source).unwrap().kind else {
+            panic!("the fixture is a terminal");
+        };
+        session.launch = launch.clone();
+        session.resume_hint = hint.clone();
+        let closed = session.id;
+        app.recently_closed.push((
+            app.card_state(source).unwrap().clone(),
+            app.active_workspace_destination(),
+        ));
+        let _ = app.run_workspace_command(
+            workspace_widget::GlobalShortcut::ReopenPane,
+            keyboard::Modifiers::empty(),
+        );
+        let reopened = app.workspace.focused().unwrap();
+        assert_ne!(reopened, source);
+        let CardKind::Terminal(session) = &app.card_state(reopened).unwrap().kind else {
+            panic!("a terminal reopens as one");
+        };
+        assert_ne!(session.id, closed);
+        assert_eq!(session.launch, expected);
+        assert_eq!(session.resume_hint, hint.filter(|_| kept));
+    }
+
+    // A prompt whose conversation was never observed isn't sent again.
+    let mut app = context_inspector_test_app(true);
+    let source = app.workspace.focused().unwrap();
+    let CardKind::Terminal(session) = &mut app.card_state_mut(source).unwrap().kind else {
+        panic!("the fixture is a terminal");
+    };
+    session.launch = prompted;
+    app.recently_closed.push((
+        app.card_state(source).unwrap().clone(),
+        app.active_workspace_destination(),
+    ));
+    let _ = app.run_workspace_command(
+        workspace_widget::GlobalShortcut::ReopenPane,
+        keyboard::Modifiers::empty(),
+    );
+    assert_eq!(app.workspace.focused(), Some(source));
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|notice| notice.message.starts_with("Can't reopen this agent"))
+    );
+}
+
+#[test]
 fn saved_title_overrides_keep_durable_and_recent_panes_without_orphans() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = context_inspector_test_app(true);

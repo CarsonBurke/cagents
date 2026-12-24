@@ -58,6 +58,8 @@ pub(in crate::app::chat_ui) struct RequestCard<'a> {
     pub(in crate::app::chat_ui) prompt_answering: Option<crate::prompt_answering_ui::PromptNote>,
     /// The conversation's directory, which paths are shown relative to.
     pub(in crate::app::chat_ui) directory: &'a std::path::Path,
+    /// Where the files are that a patch copied from the card changes.
+    pub(in crate::app::chat_ui) files: patch_view::Place,
     pub(in crate::app::chat_ui) width: f32,
     /// How tall the card may grow before what it asks about scrolls.
     pub(in crate::app::chat_ui) ceiling: f32,
@@ -89,6 +91,7 @@ impl<'a> RequestCard<'a> {
             keys: CardKeys::None,
             prompt_answering: None,
             directory: std::path::Path::new(""),
+            files: patch_view::Place::default(),
             width: 600.0,
             ceiling: request_ceiling(f32::INFINITY),
             theme: crate::settings::SyntaxTheme::default(),
@@ -442,6 +445,8 @@ impl<'a> RequestCard<'a> {
                     wrap: true,
                     theme: self.theme,
                     sides: patch_view::Sides::Change,
+                    asks: false,
+                    place: self.files.clone(),
                 },
                 move |change| event(FileEvent::Patch(change)),
             ),
@@ -1036,6 +1041,7 @@ impl Runtime {
                     keys,
                     prompt_answering: prompt_answering.and_then(|review| review.note(&request.id)),
                     directory: self.working_directory(),
+                    files: self.patch_place(),
                     width,
                     ceiling,
                     theme: self.syntax_theme,

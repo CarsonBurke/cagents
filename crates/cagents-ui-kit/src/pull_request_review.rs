@@ -1074,6 +1074,7 @@ impl State {
             return ActionTask::none();
         };
         let write_order = cache::WriteOrder::capture();
+        self.forget_discarded_draft();
         let draft_version = self
             .drafts_need_save()
             .then(|| uuid::Uuid::new_v4().to_string());
@@ -1662,7 +1663,12 @@ impl State {
                             self.cache_save_error = None;
                             self.drafts_cache_saved(draft_version);
                         }
-                        Err(error) => self.cache_save_error = Some(error),
+                        Err(error) => {
+                            self.cache_save_error = Some(error);
+                            if !self.waits_for_draft() {
+                                self.drop_unsaved_notice();
+                            }
+                        }
                     }
                 }
                 ActionTask::none()
