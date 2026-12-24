@@ -15164,6 +15164,27 @@ fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
     }
 }
 
+/// The first folder a person picks has no row to carry its failure, and
+/// `Refresh` with no project opens the folder picker.
+#[test]
+fn a_first_folder_that_fails_offers_to_choose_one() {
+    let renderer = headless_renderer();
+    let state = SidebarState::default();
+    let model = SidebarModel::error(SidebarMode::Expanded, "/mnt/notes is not a folder");
+    for (compact, label) in [
+        (false, "Choose a folder"),
+        (
+            true,
+            "Couldn’t open the folder. /mnt/notes is not a folder. Choose a folder",
+        ),
+    ] {
+        let names = accessible_names(&renderer, body(&model, &state, compact, false));
+        assert!(names.iter().any(|name| name == label), "{names:?}");
+        let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
+        assert!(actions.contains(&SidebarAction::Refresh), "{actions:?}");
+    }
+}
+
 /// A shared project this computer has not read yet is drawn as an
 /// unreadable project is (#6523): the same name, reason, Try again and
 /// Remove, rather than a dim row with no way out of it.

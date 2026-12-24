@@ -199,6 +199,16 @@ pub(super) fn discover_checkout_error(
     use crate::project_location::DiscoverError;
     let cause = error.to_string();
     let shown = display_path(crate::workspace_model::primary_checkout(path));
+    if let DiscoverError::GitDiscoveryFailed { diagnostic, .. } = &error
+        && let Some(command) = trusting_command(diagnostic)
+    {
+        return RepositoryLoadError::with_cause(
+            format!(
+                "Another user owns {shown}, so Git won't read it. If you trust it, run {command} in a terminal, then try again."
+            ),
+            cause,
+        );
+    }
     match error {
         DiscoverError::ResolveFolder { path, error } => {
             RepositoryLoadError::with_cause(project_path_error(&path, None, error), cause)
@@ -214,10 +224,9 @@ pub(super) fn discover_checkout_error(
         }
         DiscoverError::InvalidGitPath(_)
         | DiscoverError::ResolveGitDirectory { .. }
-        | DiscoverError::GitDiscoveryFailed { .. } => RepositoryLoadError::with_cause(
-            format!("Could not read Git metadata for the checkout at {shown}"),
-            cause,
-        ),
+        | DiscoverError::GitDiscoveryFailed { .. } => {
+            RepositoryLoadError::with_cause(unread_repository(&shown), cause)
+        }
         DiscoverError::ReadFolder { path, error } => RepositoryLoadError::with_cause(
             project_path_error(&path, Some(ProjectKind::Folder), error),
             cause,
@@ -227,13 +236,31 @@ pub(super) fn discover_checkout_error(
             // in `cause`, reporting the user's selected checkout in the summary.
             let summary = match error.kind() {
                 std::io::ErrorKind::PermissionDenied => {
-                    format!("Permission denied inspecting Git metadata for {shown}")
+                    format!(
+                        "Your account isn't allowed to read all of {shown}. Change its permissions, then try again."
+                    )
                 }
-                _ => format!("Could not read Git metadata for the checkout at {shown}"),
+                _ => unread_repository(&shown),
             };
             RepositoryLoadError::with_cause(summary, cause)
         }
     }
+}
+
+/// The command Git gives, quoted for a shell, to read a folder another user
+/// owns.
+fn trusting_command(diagnostic: &str) -> Option<&str> {
+    diagnostic
+        .strip_prefix("fatal: detected dubious ownership")?
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("git config --global --add safe.directory "))
+}
+
+fn unread_repository(shown: &str) -> String {
+    format!(
+        "Git couldn't read the project at {shown}. Run git status there in a terminal to see why."
+    )
 }
 
 pub(super) fn project_path_error(
@@ -241,18 +268,29 @@ pub(super) fn project_path_error(
     kind: Option<ProjectKind>,
     error: std::io::Error,
 ) -> String {
-    let (location, subject) = project_read_location(path, kind);
+    let (location, _) = project_read_location(path, kind);
     let shown = display_path(location);
     tracing::debug!(path = %path.display(), %error, "Project path could not be read");
     match error.kind() {
         std::io::ErrorKind::NotFound if location != path && location.is_dir() => {
-            format!("Could not read Git metadata for the checkout at {shown}")
+            unread_repository(&shown)
         }
-        std::io::ErrorKind::NotFound => format!("No folder found at {shown}"),
+        std::io::ErrorKind::NotFound => format!(
+            "{shown} isn't there. If it's on another drive, connect the drive, then try again."
+        ),
+        // What macOS answers for a folder its privacy settings protect, where
+        // changing the folder's permissions wouldn't help.
+        _ if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM) => format!(
+            "Your Mac may be keeping cagents out of {shown}. Allow it in System Settings, under Privacy & Security, Files and Folders, then try again."
+        ),
         std::io::ErrorKind::PermissionDenied => {
-            format!("Permission denied reading the {subject} at {shown}")
+            format!(
+                "Your account isn't allowed to read {shown}. Change its permissions, then try again."
+            )
         }
-        _ => format!("Could not read the {subject} at {shown}"),
+        _ => format!(
+            "Couldn't read {shown}. If it's on a network drive, check the connection, then try again."
+        ),
     }
 }
 
@@ -292,7 +330,7 @@ pub(super) fn load_repository_checkout(
         .discover(&directory, cancellation)
         .map_err(|error| {
             tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
-            format!("Could not read Git metadata for the checkout at {shown}")
+            unread_repository(&shown)
         })?;
     let worktrees = service
         .list_worktrees(&repository.common_dir, cancellation)
