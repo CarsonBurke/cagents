@@ -848,8 +848,6 @@ impl SettingsDraft {
             SettingsField::TerminalPadding => &typed.terminal_padding,
             SettingsField::TerminalScrollSize => &typed.terminal_scroll_size,
             SettingsField::TerminalScrollSpeed => &typed.terminal_scroll_speed,
-            SettingsField::MaxHotCards => &typed.max_hot_cards,
-            SettingsField::HibernationDelayMs => &typed.hibernation_delay_ms,
             SettingsField::WorkStaleAfterDays => &typed.work_stale_after_days,
             SettingsField::TerminalFontSize => &typed.terminal_font_size,
             SettingsField::TerminalFontFamily => &typed.terminal_font_family,
