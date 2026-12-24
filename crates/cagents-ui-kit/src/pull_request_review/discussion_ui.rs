@@ -273,6 +273,8 @@ pub(super) struct DiscussionState {
     write: Write,
     unknown: Option<String>,
     loading: bool,
+    /// A write may have changed the pending comments since they were read.
+    rewritten: bool,
     drafts_saved: bool,
     /// Fences asynchronous anchor mapping to the draft and destination it read.
     composer_revision: u64,
@@ -309,6 +311,7 @@ impl Default for DiscussionState {
             write: Write::default(),
             unknown: None,
             loading: false,
+            rewritten: false,
             drafts_saved: true,
             composer_revision: 0,
             cache_version: None,
@@ -720,6 +723,10 @@ impl State {
             self.discussion.receipt = snapshot.drafts_version.clone();
             self.next_cache_order();
         }
+        self.discussion.rewritten |= !matches!(
+            mutation,
+            Mutation::OnPullRequest { .. } | Mutation::Resolve { .. }
+        );
         self.discussion.discarding = matches!(mutation, Mutation::Discard { .. });
         self.discussion.write = Write::from(&mutation);
         // A load started before this write must not install an older pending count.
@@ -819,6 +826,7 @@ impl State {
                 match result {
                     Ok(conversation) => {
                         self.force_conversation = false;
+                        self.discussion.rewritten = false;
                         self.discussion.threads.clear();
                         for (index, thread) in conversation.threads.iter().enumerate() {
                             let file = self
@@ -1399,6 +1407,9 @@ impl State {
                 }
             }
             Action::PrepareSubmit => {
+                if self.reading_pending() {
+                    return ActionTask::none();
+                }
                 self.discussion.submit_error = None;
                 if self.discussion.composer.is_some() {
                     self.notice = Some(
@@ -1440,7 +1451,7 @@ impl State {
                             | Outcome::Unsent(message)
                             | Outcome::Unknown(message),
                         ) => {
-                            self.notice = Some(message);
+                            self.discussion.submit_error = Some(message);
                             return self.reload_keeping_notice();
                         }
                         Err(Outcome::Applied) => unreachable!(),
@@ -1562,6 +1573,21 @@ impl State {
                 pending.commit_oid.as_deref() != Some(context.head_oid.as_str())
             })
         })
+    }
+
+    /// Whether the pending comments a submission would carry are still being
+    /// read. A read that finds them as they were holds nothing up.
+    fn reading_pending(&self) -> bool {
+        let empty = PullRequestConversation::default();
+        (self.refreshing || self.discussion.loading)
+            && (self.discussion.rewritten
+                || discussion::pending_snapshot(
+                    self.discussion.conversation.as_deref().unwrap_or(&empty),
+                    self.context
+                        .as_ref()
+                        .and_then(|context| context.pending.as_ref()),
+                )
+                .is_err())
     }
 
     pub(super) fn pending_count(&self) -> u64 {
@@ -1696,6 +1722,7 @@ impl State {
         } else {
             rows.push(design::heading("Finish your review").into());
             let old_head = self.pending_on_old_head();
+            let reading = self.reading_pending();
             if let Some(pending) = self
                 .context
                 .as_ref()
@@ -1715,6 +1742,7 @@ impl State {
             if !old_head {
                 rows.push(
                 design::caption(match pending {
+                    _ if reading => "Reading your pending comments…".to_owned(),
                     0 => "No pending comments. Comment on a line from the diff gutter, or on a whole file from its toolbar.".to_owned(),
                     1 => "1 pending comment will be published with this review.".to_owned(),
                     count => format!("{count} pending comments will be published with this review."),
@@ -1727,8 +1755,9 @@ impl State {
             let drafting = self.discussion.composer.is_some();
             let empty_comment = self.discussion.event == ReviewEvent::Comment
                 && self.discussion.summary.text().trim().is_empty()
-                && pending == 0;
-            let submit = (enabled && !drafting && !empty_comment && !old_head)
+                && pending == 0
+                && !reading;
+            let submit = (enabled && !drafting && !empty_comment && !old_head && !reading)
                 .then_some(Action::PrepareSubmit);
             // None of these can be used until the old review is discarded,
             // which leaves Discard as the way forward.

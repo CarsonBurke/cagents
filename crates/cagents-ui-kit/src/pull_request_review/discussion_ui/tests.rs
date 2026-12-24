@@ -69,6 +69,69 @@ fn a_discussion_that_was_not_read_is_read_with_the_next_refresh() {
     assert!(!refresh(&mut state));
 }
 
+/// A comment just added isn't among the pending ones until they are read
+/// again, so a review waits for them rather than being refused.
+#[test]
+fn submitting_waits_for_the_pending_comments_to_be_read() {
+    let says = |state: &State, text: &str| {
+        crate::pull_request_review::tests::element_texts(state.review_popup_for_test())
+            .iter()
+            .any(|shown| shown == text)
+    };
+    const READING: &str = "Reading your pending comments…";
+    let mut state = ready();
+    drop(state.update_discussion(Action::ToggleReview));
+    drop(state.update_discussion(Action::Event(ReviewEvent::Approve)));
+    state.refreshing = true;
+    assert!(
+        !says(&state, READING),
+        "an ordinary refresh holds nothing up"
+    );
+    state.refreshing = false;
+
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Rename this");
+    drop(state.update_discussion(Action::Save));
+    drop(state.update_discussion(Action::Finished {
+        generation: state.generation,
+        outcome: Outcome::Applied,
+    }));
+    assert!(state.refreshing);
+    assert!(says(&state, READING));
+    drop(state.update_discussion(Action::PrepareSubmit));
+    assert!(state.discussion.confirmation.is_none());
+
+    let mut next = loaded(vec![entry("file.rs", ChangeKind::Modified)], vec![]);
+    next.context.pending = Some(crate::github::PendingReview {
+        id: "REVIEW".into(),
+        comment_count: 1,
+        commit_oid: Some(next.context.head_oid.clone()),
+    });
+    drop(state.update_inner(super::super::Action::Loaded {
+        generation: state.generation,
+        load: state.load_generation,
+        result: Ok(Arc::new(next)),
+    }));
+    assert!(state.discussion.loading);
+    assert!(says(&state, READING));
+
+    // One that can't be read says so where the review is submitted.
+    drop(state.update_discussion(Action::Loaded {
+        generation: state.generation,
+        load: state.load_generation,
+        result: Err("The connection was lost.".into()),
+    }));
+    state.notice = None;
+    drop(state.update_discussion(Action::PrepareSubmit));
+    assert!(state.discussion.submit_error.is_some());
+    assert_eq!(state.notice, None);
+
+    read_discussion(&mut state, pending_comment());
+    assert!(!says(&state, READING));
+    drop(state.update_discussion(Action::PrepareSubmit));
+    assert!(state.discussion.confirmation.is_some());
+}
+
 fn anchor() -> Anchor {
     Anchor {
         path: "file.rs".into(),
