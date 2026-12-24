@@ -829,7 +829,7 @@ impl Removal {
     /// Learns which directory of Git's belongs to the worktree being made, now
     /// that there may be one.
     fn adopt(&mut self, path: &Path) -> io::Result<()> {
-        for folder in [&self.aside(), path] {
+        for folder in [self.aside().as_path(), path] {
             let Some(directories) = crate::project_location::git_directories(folder) else {
                 continue;
             };
