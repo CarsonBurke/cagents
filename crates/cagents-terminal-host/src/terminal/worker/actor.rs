@@ -214,6 +214,7 @@ impl Worker {
         let (child_exit_tx, child_exit_rx) = crossbeam_channel::bounded(1);
         let mut applied_parser_size = current_size;
         let mut recorder = None;
+        let mut unrecorded = None;
         let (mut held, output, redraw_on_promotion) = match &config.adoption {
             Some(socket) => {
                 let mut adopted = if parked {
@@ -449,6 +450,22 @@ impl Worker {
                     config.launch_directory.clone(),
                 )?;
                 tracing::debug!(target: "cagents::pane_open", stage = "holder_ready", terminal = %session.id);
+                let prior = prior_output::PriorOutput::read(
+                    &session,
+                    TerminalOptions {
+                        cols: current_size.columns,
+                        rows: current_size.rows,
+                        max_scrollback: config.max_scrollback_bytes,
+                    },
+                );
+                if let Some(prior) = prior {
+                    terminal.vt_write(&prior.drawn);
+                    if let Some(history) = &held.history {
+                        // It starts from a blank screen until a checkpoint.
+                        history.invalidate();
+                    }
+                    unrecorded = prior.unrecorded.then_some(prior.drawn);
+                }
                 (held, Vec::new(), false)
             }
         };
@@ -531,6 +548,9 @@ impl Worker {
                 None,
             )
         };
+        if let (Some(transcript), Some(prior)) = (&transcript, unrecorded) {
+            let _ = transcript.send(prior);
+        }
         let visibility = if config.initially_visible {
             Visibility::Visible
         } else {
@@ -671,6 +691,15 @@ impl Worker {
             test_startup_queue: Some(reader.test_queue),
         };
         Ok(worker)
+    }
+
+    fn record(&mut self, bytes: Vec<u8>) {
+        if let Some(transcript) = &self.transcript
+            && transcript.send(bytes).is_err()
+        {
+            self.error("write transcript", "transcript writer closed".into());
+            self.transcript = None;
+        }
     }
 
     /// Called only with the entire original Worker owned OUTSIDE the caller's
@@ -1460,14 +1489,7 @@ impl Worker {
         }
         self.observe_synchronized_output(&bytes);
 
-        // Nothing is copied for a transcript past its cap.
-        if let Some(transcript) = &self.transcript
-            && transcript.accepts()
-            && transcript.send(bytes).is_err()
-        {
-            self.error("write transcript", "transcript writer closed".into());
-            self.transcript = None;
-        }
+        self.record(bytes);
 
         self.drain_effects();
         self.mark_capture_dirty(false);
@@ -1951,6 +1973,7 @@ impl Worker {
                     recorder.clear();
                 }
                 self.terminal.vt_write(b"\x1b[3J");
+                self.record(b"\x1b[3J".to_vec());
                 self.publish_snapshot(true);
             }
             Command::CopySelection { request, selection } => {

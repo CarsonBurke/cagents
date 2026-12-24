@@ -65,6 +65,11 @@ pub(super) fn screen(terminal: &mut Terminal<'_>, budget: usize) -> Result<Vec<u
     Ok(screen)
 }
 
+/// The newest scrollback of `terminal` that fits in `budget` bytes, as lines.
+pub(super) fn scrolled_out(terminal: &Terminal<'_>, budget: usize) -> Result<Vec<u8>, String> {
+    history(terminal, budget).map_err(|error| format!("format terminal scrollback: {error}"))
+}
+
 const RESET: &[u8] = b"\x1b[0m";
 const HOME: &[u8] = b"\x1b[H";
 const NEWLINE: &[u8] = b"\r\n";
