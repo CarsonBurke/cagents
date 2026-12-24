@@ -4434,6 +4434,7 @@ fn inspector_projection_tracks_loading_conflict_and_active_diff_facts() {
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
+            ignored_whitespace: None,
             inline_rows: Vec::new(),
             split_rows: Vec::new(),
             inline_change_starts: vec![0, 2],
@@ -6030,6 +6031,7 @@ fn diff_viewport_height_and_horizontal_survive_apply_and_realize_change() {
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
+            ignored_whitespace: None,
             inline_rows: vec![row; 200],
             split_rows: Vec::new(),
             inline_change_starts: vec![5, 100],
@@ -6156,6 +6158,7 @@ fn actual_widget_trees_stay_bounded_at_top_middle_and_end_of_100k_rows() {
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
+            ignored_whitespace: None,
             inline_rows: vec![inline; 100_000],
             split_rows: vec![split; 100_000],
             inline_change_starts: vec![0, 50_000, 99_999],
@@ -7229,6 +7232,7 @@ fn change_navigation_realizes_far_rows_before_programmatic_scroll() {
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
+            ignored_whitespace: None,
             inline_rows: vec![
                 InlineDiffRow {
                     old_line: Some(1),
@@ -10068,6 +10072,7 @@ fn model_with(additions: u32) -> DiffModel {
         hunks: Vec::new(),
         absent: [false; 2],
         executable: [false; 2],
+        ignored_whitespace: None,
         inline_rows: Vec::new(),
         split_rows: Vec::new(),
         inline_change_starts: Vec::new(),
@@ -14732,6 +14737,192 @@ fn each_working_hunk_stages_as_its_own_index_patch() {
     assert!(!runtime.index_mutation_in_flight);
 }
 
+/// `before` and `after` compared without their whitespace.
+pub(super) fn unspaced_diff(before: impl Into<Arc<str>>, after: impl Into<Arc<str>>) -> DiffModel {
+    build_working_diff(
+        before.into(),
+        after.into(),
+        Path::new("notes.txt"),
+        crate::settings::SyntaxTheme::Auto,
+        Font::MONOSPACE,
+        true,
+        &CancellationToken::new(),
+    )
+    .expect("not cancelled")
+}
+
+/// Shows `runtime`'s file compared without its whitespace, as the choice in
+/// the header has it once the comparison was built again.
+fn ignore_whitespace(runtime: &mut RepositoryRuntime, card: CardId) {
+    let model = runtime.diff_model().unwrap();
+    let (before, after) = (Arc::clone(&model.before), Arc::clone(&model.after));
+    drop(runtime.update(RepositoryAction::SetDiffIgnoreWhitespace { card, ignore: true }));
+    assert!(
+        runtime.diff_model().is_some(),
+        "the old rows stay until then"
+    );
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(unspaced_diff(before, after))),
+    );
+}
+
+/// A hunk or patch taken while changes are hidden would leave them behind,
+/// so one change waits until they are shown. The whole file can be staged.
+#[test]
+fn hidden_whitespace_withholds_one_change_and_not_the_file() {
+    let card = CardId::new();
+    let before = "a\nb\nc\nd\ne\nf\ng\nh\n";
+    for (after, withheld) in [
+        ("  a\nb\nc\nd\ne\nf\ng\nH\n", true),
+        ("a\nb\nc\nd\ne\nf\ng\nH\n", false),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, before, after);
+        assert!(runtime.can_stage_hunks() && runtime.can_revert_hunks());
+        ignore_whitespace(&mut runtime, card);
+        let hunk = runtime.diff_model().unwrap().hunk_ref(0).unwrap();
+        assert_eq!(runtime.hides_whitespace(), withheld);
+        assert_eq!(runtime.can_stage_hunks(), !withheld, "{after:?}");
+        assert_eq!(runtime.can_revert_hunks(), !withheld, "{after:?}");
+        assert_eq!(runtime.hunk_staging(&hunk, true).is_none(), withheld);
+        assert_eq!(
+            runtime.hunk_offers(),
+            HunkOffers {
+                stage: Some(true),
+                revert: true
+            },
+            "the buttons stay, and say why"
+        );
+        assert!(runtime.selected_staging_selection(true).is_some());
+    }
+}
+
+/// The editor marks the lines that were re-indented whatever the comparison
+/// shows of them.
+#[test]
+fn ignoring_whitespace_leaves_the_editors_marks_alone() {
+    let (before, after) = ("a\nb\nc\n", "a\n  b\nC\n");
+    let exact = crate::diff_view::build_diff(before, after);
+    let unspaced = unspaced_diff(before, after);
+    assert_eq!((exact.additions, unspaced.additions), (2, 1));
+    assert_eq!(added_source_lines(&exact), [1, 2]);
+    assert_eq!(added_source_lines(&unspaced), [1, 2]);
+}
+
+/// The choice drops changes above the reader, and gives them back, without
+/// moving the line they are on or the change they stepped to.
+#[test]
+fn toggling_whitespace_keeps_the_readers_line_and_change() {
+    let before: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+    let after = before
+        .replace("line 20\n", "    line 20\n")
+        .replace("line 21\n", "    line 21\n")
+        .replace("line 100\n", "one hundred\n")
+        .replace("line 180\n", "    line 180\n");
+    for mode in [DiffMode::Inline, DiffMode::Split] {
+        let card = CardId::new();
+        let (mut runtime, _) = working_diff_runtime(card, &before, &after);
+        runtime.diff_mode = mode;
+        runtime.diff_viewport.height = 200.0;
+        drop(runtime.set_diff_hide_unchanged(false));
+        let row = runtime
+            .diff_model()
+            .unwrap()
+            .row_at_new_line(mode, 98)
+            .unwrap();
+        runtime.apply_diff_viewport(DiffViewportAnchor {
+            first_change: false,
+            row: Some(diff_layout::Anchor::Row { row, fraction: 0.0 }),
+            change: 1,
+            ..DiffViewportAnchor::FIRST_CHANGE
+        });
+        assert_eq!(diff_source_line(&runtime), Some(98), "{mode:?}");
+
+        ignore_whitespace(&mut runtime, card);
+        assert_eq!(runtime.change_count(), 1);
+        assert_eq!(runtime.diff_change, 0, "{mode:?}");
+        assert_eq!(diff_source_line(&runtime), Some(98), "{mode:?}");
+
+        drop(runtime.update(RepositoryAction::SetDiffIgnoreWhitespace {
+            card,
+            ignore: false,
+        }));
+        runtime.set_diff_state(
+            DiffBasis::IndexToWorktree,
+            DiffState::ready(staged_text_diff(crate::diff_view::build_diff(
+                &before, &after,
+            ))),
+        );
+        assert_eq!(runtime.change_count(), 3);
+        assert_eq!(runtime.diff_change, 1, "{mode:?}");
+        assert_eq!(diff_source_line(&runtime), Some(98), "{mode:?}");
+    }
+}
+
+/// The buffer on screen is compared again under the new choice, and an answer
+/// to the old one that was still on its way is not taken.
+#[tokio::test]
+async fn the_live_comparison_is_built_again_when_whitespace_is_ignored() {
+    let card = CardId::new();
+    let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", "  a\nb\n");
+    for (ignore, additions) in [(true, 0), (false, 1)] {
+        drop(runtime.update(RepositoryAction::SetDiffIgnoreWhitespace { card, ignore }));
+        assert_eq!(runtime.diff_ignore_whitespace(), ignore);
+        assert!(runtime.requests_shown_diff());
+        assert!(!runtime.can_stage_hunks(), "the rows are the old choice's");
+        runtime.working_diff.deadline = Some(Instant::now());
+        let ticket = runtime.working_diff.timer.unwrap();
+        let task = runtime.start_working_diff(card, ticket);
+        finish_navigation_task(&mut runtime, task).await;
+        let model = runtime.current_diff_model().unwrap();
+        assert_eq!(model.additions, additions);
+        assert_eq!(model.hidden_whitespace(), 1 - additions);
+        assert_eq!(runtime.working_diff.additions, [0]);
+    }
+    let unchanged = runtime.diff_presentation;
+    drop(runtime.update(RepositoryAction::SetDiffIgnoreWhitespace {
+        card,
+        ignore: false,
+    }));
+    assert_eq!(runtime.diff_presentation, unchanged);
+}
+
+/// A file whose changes are all hidden is not called unchanged: its pane
+/// offers to show them, and a pull request, which shows the file, counts them.
+#[test]
+fn a_file_with_only_hidden_changes_says_so() {
+    use crate::ui_controls::accessibility_probe::control_bounds;
+    let card = CardId::new();
+    let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", "  a\n\tb\n");
+    assert!(super::view::diff_notes(&runtime).is_empty());
+    ignore_whitespace(&mut runtime, card);
+    assert!(runtime.diff_model().unwrap().is_empty());
+    let offers = |runtime: &RepositoryRuntime| {
+        control_bounds(diff_surface(card, runtime, None), 900.0)
+            .iter()
+            .any(|(name, _)| name == "Show whitespace")
+    };
+    assert!(offers(&runtime));
+    assert!(super::view::diff_notes(&runtime).is_empty());
+    assert!(!runtime.diff_text_visible());
+
+    let mut model = runtime.diff_model().unwrap().clone();
+    model.executable = [false, true];
+    runtime.diff_basis = DiffBasis::PullRequest {
+        number: 1,
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(1),
+        merge_base: fixture_oid(2),
+    };
+    let basis = runtime.diff_basis.clone();
+    runtime.set_diff_state(basis, DiffState::ready(staged_text_diff(model)));
+    assert_eq!(
+        super::view::diff_notes(&runtime),
+        ["2 whitespace changes hidden", "Now executable"]
+    );
+    assert!(runtime.diff_text_visible(), "Find searches the rows shown");
+}
+
 /// Reverting one hunk edits the buffer, CR and missing final newline
 /// included, and one Undo in the editor brings the change back.
 #[test]
@@ -15335,7 +15526,7 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
     let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
     runtime.source_surface = SourceSurface::Diff;
     let renderer = headless_renderer();
-    for width in [320.0_f32, 400.0, 879.0, 880.0, 1200.0] {
+    for width in [320.0_f32, 400.0, 909.0, 910.0, 1200.0] {
         let review = DiffReview {
             stepper: Some(FileStepper {
                 position: "1024 of 2048 conflicts".into(),
@@ -15397,6 +15588,7 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
             "Last commit changes",
             "Side-by-side diff",
             "Wrap long lines",
+            "Ignore whitespace",
             "Next change",
         ] {
             assert!(names.iter().any(|name| name == expected), "{names:?}");

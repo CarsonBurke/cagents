@@ -51,8 +51,8 @@ pub use view::{
     view_with_review,
 };
 use view::{
-    DiffTypography, corresponding_row, diff_row_lines, local_file_error_detail, read_only_detail,
-    review_begin_anchor,
+    DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
+    local_file_error_detail, read_only_detail, review_begin_anchor,
 };
 #[cfg(test)]
 mod live_tests;
@@ -87,7 +87,8 @@ use crate::{
     diff_view::{
         DIFF_FONT_SIZE, DIFF_LINE_HEIGHT, DiffMode, DiffModel, DiffPalette, DiffRowKind, HunkRef,
         InlineDiffRow, PatchTarget, RenderedDiff, SplitDiffRow, SyntaxSpan, build_document_diff,
-        diff_added_source_lines, diff_fold_background, diff_gutter_text, styled_line_spans,
+        build_working_diff, diff_added_source_lines, diff_fold_background, diff_gutter_text,
+        styled_line_spans,
     },
     editor::{
         FileContent, FileIoError, LinkRefusal, LoadedFile, OversizeKind, ReadOnlyReason,
@@ -1002,6 +1003,12 @@ pub enum RepositoryAction {
     ToggleDiffWrap {
         card: CardId,
     },
+    /// Hides changes in whitespace alone, or shows them. The embedding view
+    /// saves the choice and gives it to the other panes.
+    SetDiffIgnoreWhitespace {
+        card: CardId,
+        ignore: bool,
+    },
     /// The comparison is shown with `available` pixels for its code, which
     /// its lines aren't broken for yet.
     MeasureDiffWrap {
@@ -1279,6 +1286,7 @@ impl RepositoryAction {
             | Self::ApplyMarkdownMode { card, .. }
             | Self::ApplyDiffMode { card, .. }
             | Self::ToggleDiffWrap { card }
+            | Self::SetDiffIgnoreWhitespace { card, .. }
             | Self::MeasureDiffWrap { card, .. }
             | Self::DiffWrapMeasured { card, .. }
             | Self::SelectCommittedBasis { card, .. }
@@ -2771,7 +2779,11 @@ fn same_diff_revision(
 ///
 /// Deleted lines are not in the buffer at all, so they have no source line to
 /// name: the comparison surface is where a reader sees them, with their text.
+/// The tint is the same whether or not the comparison ignores whitespace.
 fn added_source_lines(model: &DiffModel) -> Vec<usize> {
+    if let Some(ignored) = &model.ignored_whitespace {
+        return ignored.added.clone();
+    }
     let mut additions = Vec::new();
     for row in &model.inline_rows {
         if let Some(line) = row.new_line
@@ -3131,10 +3143,11 @@ pub struct RepositoryRuntime {
     /// The buffer compared with the newer file on disk, while the reader
     /// decides whether to keep their edits. Shown in the editor's place.
     disk_comparison: Option<DiskComparison>,
-    /// Advances whenever comparisons must be styled or measured again: a
-    /// syntax palette or editor font family change.
+    /// Advances whenever comparisons must be built again from the same texts:
+    /// a syntax palette, editor font family or whitespace choice change.
     diff_presentation: u64,
     diff_hide_unchanged: bool,
+    diff_ignore_whitespace: bool,
     files: FileListState,
     selected: Option<RepositoryFile>,
     document: DocumentState,
@@ -3590,6 +3603,7 @@ fn diff_task(
     pathspec: PathBuf,
     syntax_theme: crate::settings::SyntaxTheme,
     font: Font,
+    ignore_whitespace: bool,
     plain_first: bool,
     cancellation: CancellationToken,
 ) -> Task<RepositoryAction> {
@@ -3610,7 +3624,13 @@ fn diff_task(
                     old_path.as_deref(),
                     &cancellation,
                 ) {
-                    Ok(content) => RenderedDiff::plain(content, syntax_theme, font, &cancellation),
+                    Ok(content) => RenderedDiff::plain(
+                        content,
+                        syntax_theme,
+                        font,
+                        ignore_whitespace,
+                        &cancellation,
+                    ),
                     Err(error) => RenderedDiff::Error(error),
                 }
             })
