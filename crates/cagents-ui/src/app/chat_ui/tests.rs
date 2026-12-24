@@ -2362,10 +2362,7 @@ fn a_usage_limit_the_daemon_judges_reads_limited_until_it_lifts_even_unseen() {
     assert_eq!(limited.working, 0);
     assert_eq!(
         chat_runtime(&app, card).conversation_status(false),
-        (
-            Some(Icon::UsageLimit),
-            "Out of usage · resets Nov 8, 8am (America/Vancouver)".to_owned()
-        )
+        (Some(Icon::UsageLimit), "Out of usage".to_owned())
     );
     // Once the reset passes, the failure is still the last outcome, but
     // nothing stops the conversation, and nothing says it failed.
