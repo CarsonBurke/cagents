@@ -143,6 +143,21 @@ printf 'open existing %s\\n' "$1" >>"$CALLS"
         self.assertEqual(self.launch("9.10.0").returncode, 1)
         self.assertRegex(self.log.read_text(), "zenity --error .*cannot use the folder .*data with spaces")
 
+    def test_a_file_system_without_locks_still_installs_and_updates(self):
+        self.desktop()
+        self.executable(self.root / "stubs/flock", "#!/bin/sh\nexit 65\n")
+        for version in ("9.9.10", "9.10.0"):
+            result = self.launch(version)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # The stub install leaves no review support, which real ones have.
+            binary = self.prefix / "current/bin/cagents"
+            binary.write_text(binary.read_text().replace(
+                "set -eu\n", "set -eu\n[ \"${2:-}\" != --help ] || { echo ' --stage-only '; exit; }\n", 1))
+        self.assertEqual(
+            [line for line in self.log.read_text().splitlines() if line.startswith("stage")],
+            ["stage 9.9.10 from -", "stage 9.10.0 from versions/9.9.10"],
+        )
+
     def test_opening_an_update_twice_adds_it_once_and_reports_no_failure(self):
         self.desktop("zenity")
         self.installed("9.9.10")

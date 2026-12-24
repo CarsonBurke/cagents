@@ -60,20 +60,24 @@ owned() {
 unset APPIMAGE APPDIR OWD ARGV0
 expected=-
 open_after_stage=1
-# Holds descriptor 9 while this image installs. A system without flock goes on
-# without it.
+# Holds descriptor 9 while this image installs, and fails only if another one
+# does. Where there is no flock, or the file system refuses it, go on without.
 lock_install() {
+    local status=0
     mkdir -p -- "$data_home" 2>/dev/null && [[ -r $data_home ]] ||
         fail "cannot use the folder $data_home"
     exec 9<"$data_home"
-    ! command -v flock >/dev/null || flock "$@" 9
+    flock -n 9 2>/dev/null || status=$?
+    [[ $status != 1 ]]
 }
 if [[ (! -e $current && ! -L $current) || -e $current/.cagents-retained-candidate-v1.json ]]; then
     # A second double-click waits here for the first one's install, then opens
     # what it installed.
-    if ! lock_install -n; then
-        ! on_desktop || notify cagents 'cagents is still installing. It opens when that is done.'
-        flock 9
+    if ! lock_install; then
+        waiting='cagents is still installing. It opens when that is done.'
+        printf '%s\n' "$waiting" >&2
+        ! on_desktop || notify cagents "$waiting"
+        flock 9 || :
     fi
 fi
 if [[ -e $current || -L $current ]]; then
@@ -112,11 +116,11 @@ if [[ -e $current || -L $current ]]; then
             fail 'the installed version cannot review a staged update. Follow the cold installation steps at https://github.com/CarsonBurke/cagents/blob/main/docs/installation.md#cold-installation-for-older-linux-installs'
         fi
         # Keep the existing UI open so it can offer the staged update.
-        "$existing/bin/cagents" ui "$@"
+        "$existing/bin/cagents" ui "$@" 9<&-
         open_after_stage=0
         # Another double-click is adding this update, or just did. The app is
         # open either way.
-        lock_install -n || exit 0
+        lock_install || exit 0
         [[ $(readlink -- "$current") == "$expected" ]] || exit 0
     fi
 fi
