@@ -14,7 +14,7 @@ use cagents::{
     control::{ControlClient, grammar::mobile_notify::MobileCommand},
     mobile::{
         access::{self, Ability, Allowed, AllowedPhone},
-        introductions::{self, Introductions},
+        introductions::{self, Introductions, Withdrawal},
         pairing::{self, AuthorizedKeys, Phone},
         phones::{self, Paired},
         reach,
@@ -84,6 +84,8 @@ pub(super) fn execute(command: MobileCommand) -> Result<CommandOutput, AppError>
                 data: serde_json::to_value(withdrawn).map_err(error)?,
                 human: if withdrawn.removed {
                     "The phone can no longer connect."
+                } else if withdrawn.allowed {
+                    "The phone was paired here separately, so it is still allowed."
                 } else {
                     "The phone wasn't introduced here, so nothing changed."
                 }
@@ -256,9 +258,26 @@ fn allow(
             keys.path().display()
         ));
     }
+    // A device goes on allowing what it was asked to when it let the phone in.
+    let kept = match introduced.filter(|_| follow_only).map(Introductions::load) {
+        Some(Ok(kept)) => kept,
+        Some(Err(unreadable)) => {
+            human.push_str(&format!("\n{unreadable}"));
+            Introductions::default()
+        }
+        None => Introductions::default(),
+    };
+    let unchanged_on = kept.devices(&phone);
+    if !unchanged_on.is_empty() {
+        human.push_str(&format!(
+            "\nWhat it may do on {} stays the same.",
+            unchanged_on.join(", ")
+        ));
+    }
     Ok(CommandOutput {
         command: "mobile.allow",
         data: json!({
+            "unchanged_on": unchanged_on,
             "name": name,
             "phone": phone,
             "allowed": allowed,
@@ -299,19 +318,23 @@ fn remove(
             (before.map(|(name, _)| name), phone)
         }
     };
-    let left = match introduced {
+    let withdrawal = match introduced {
         Some(path) => {
             let known = cagents::device::known().unwrap_or_default();
             introductions::withdraw_left(path, Some(&phone), &known, &cagents::device::run_cli)
                 .map_err(error)?
         }
-        None => Vec::new(),
+        None => Withdrawal::default(),
     };
+    let left = &withdrawal.left;
     let mut human = format!(
         "{} can no longer connect.",
         name.as_deref().unwrap_or(&phone)
     );
-    for (left, reason) in &left {
+    for separate in &withdrawal.separate {
+        human.push_str(&format!("\n{}", separate.paired_separately()));
+    }
+    for (left, reason) in left {
         human.push_str(&format!("\nStill allowed on {}. {reason}", left.device));
     }
     if !left.is_empty() {
@@ -320,9 +343,19 @@ fn remove(
         ));
     }
     let still_allowed: Vec<_> = left.iter().map(|(left, _)| &left.device).collect();
+    let paired_separately: Vec<_> = withdrawal
+        .separate
+        .iter()
+        .map(|left| &left.device)
+        .collect();
     Ok(CommandOutput {
         command: "mobile.remove",
-        data: json!({ "name": name, "phone": phone, "still_allowed": still_allowed }),
+        data: json!({
+            "name": name,
+            "phone": phone,
+            "still_allowed": still_allowed,
+            "paired_separately": paired_separately,
+        }),
         human,
     })
 }

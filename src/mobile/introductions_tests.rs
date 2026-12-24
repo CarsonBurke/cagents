@@ -250,7 +250,9 @@ fn asked_twice_a_device_lets_a_phone_in_once_and_removes_it_once() {
     assert!(laptop.give_up(&key).unwrap().removed);
     assert!(laptop.daemon.allowed.is_empty());
     assert_eq!(laptop.lines(), 0);
-    assert!(!laptop.give_up(&key).unwrap().removed);
+    // It doesn't know the phone any more.
+    let unknown = laptop.give_up(&key).unwrap();
+    assert_eq!((unknown.removed, unknown.allowed), (false, false));
 }
 
 #[test]
@@ -294,7 +296,8 @@ fn a_phone_paired_with_the_device_itself_keeps_what_it_has() {
         .unwrap();
     assert!(answer.known);
     assert_eq!(laptop.daemon.allowed[&key.fingerprint()], Allowed::follow());
-    assert!(!laptop.give_up(&key).unwrap().removed);
+    let kept = laptop.give_up(&key).unwrap();
+    assert_eq!((kept.removed, kept.allowed), (false, true));
     assert_eq!((laptop.daemon.allowed.len(), laptop.lines()), (1, 1));
 
     // Pairing there later makes an introduced phone the device's own.
@@ -326,6 +329,17 @@ fn a_device_gives_no_more_than_it_was_asked_nor_than_pairing_does() {
         laptop.daemon.allowed[&other.fingerprint()],
         [Ability::Merge].into_iter().collect()
     );
+
+    // One recorded here with no line, whose record says more, or less.
+    for (recorded, asked) in [
+        (Allowed::asked(), Allowed::follow()),
+        (Allowed::follow(), Allowed::asked()),
+    ] {
+        let mut laptop = Computer::new();
+        laptop.daemon.allowed.insert(key.fingerprint(), recorded);
+        laptop.receive(&introduction(&key, &asked)).unwrap();
+        assert_eq!(laptop.daemon.allowed[&key.fingerprint()], Allowed::follow());
+    }
 }
 
 #[test]
@@ -584,8 +598,18 @@ fn a_device_that_did_not_let_the_phone_in_is_named_with_the_reason() {
         ("cagents isn't on laptop.".into(), 0)
     );
     assert_eq!(
-        failed(&|| exited(255, String::new(), "Connection refused")),
+        failed(&|| exited(
+            255,
+            String::new(),
+            "client_loop: send disconnect: Broken pipe"
+        )),
         ("laptop couldn't be reached.".into(), 1)
+    );
+    // SSH never connected, so there is nothing to undo either.
+    let refused_connection = "Warning\nssh: connect to host laptop port 22: Connection refused\r\n";
+    assert_eq!(
+        failed(&|| exited(255, String::new(), refused_connection)),
+        ("laptop couldn't be reached.".into(), 0)
     );
     assert_eq!(
         failed(&|| Err(io::Error::other("timed out"))),
@@ -629,10 +653,12 @@ fn removing_a_phone_withdraws_it_wherever_it_was_asked_for() {
             if device.name == "server" {
                 return Err(io::Error::other("unreachable"));
             }
-            answered(serde_json::json!({ "removed": true }))
+            answered(serde_json::json!({ "removed": true, "allowed": false }))
         },
     )
     .unwrap();
+    assert!(left.separate.is_empty());
+    let left = left.left;
     assert_eq!(left.len(), 1);
     assert_eq!(
         (left[0].0.phone_name.as_str(), left[0].1.as_str()),
@@ -650,10 +676,16 @@ fn removing_a_phone_withdraws_it_wherever_it_was_asked_for() {
         &[],
         &|device: &Device, _: &'static str, _: Vec<u8>| {
             assert_eq!(device.host, "me@server");
-            answered(serde_json::json!({ "removed": false }))
+            answered(serde_json::json!({ "removed": false, "allowed": true }))
         },
+    )
+    .unwrap();
+    // Paired there separately, which is said once.
+    assert!(again.left.is_empty());
+    assert_eq!(
+        again.separate[0].paired_separately(),
+        "Still allowed on server, where it was paired separately. Remove it there."
     );
-    assert!(again.unwrap().is_empty());
     assert_eq!(
         Introductions::load(&path).unwrap(),
         Introductions::default()
@@ -677,9 +709,110 @@ fn a_phone_removed_while_a_device_is_asked_is_withdrawn_from_it() {
         .unwrap();
         answered(reach_of(host_key(8)))
     };
-    desktop.introduce(&key, &run).unwrap();
+    assert_eq!(
+        desktop.introduce(&key, &run).unwrap_err(),
+        "The phone was removed before laptop answered."
+    );
     assert!(desktop.computers(&key).is_empty());
+    let left = Introductions::load(&path).unwrap().left();
+    assert_eq!(left.len(), 1);
+
+    // The person can stop asking about it.
+    forget(&path, &left[0]).unwrap();
+    assert!(Introductions::load(&path).unwrap().left().is_empty());
+}
+
+/// A record whose phone is removed right after it was first read, as while
+/// waiting for a device another window is asking.
+struct RemovedMeanwhile<'a> {
+    desktop: &'a mut Computer,
+    key: &'a PublicKey,
+    read: bool,
+}
+
+impl AccessRecord for RemovedMeanwhile<'_> {
+    fn phone_access(&mut self, request: Request) -> Result<Option<Reply>, String> {
+        let answer = self.desktop.daemon.phone_access(request);
+        if !std::mem::replace(&mut self.read, true) {
+            let (path, keys) = (self.desktop.path(), self.desktop.keys());
+            remove(
+                Some(&path),
+                Ok(&mut self.desktop.daemon),
+                &self.key.fingerprint(),
+                |daemon| phones::unpair(daemon, &keys, self.key),
+            )
+            .unwrap();
+        }
+        answer
+    }
+}
+
+#[test]
+fn a_phone_removed_before_a_device_is_asked_again_is_still_withdrawn_from_it() {
+    let mut desktop = Computer::new();
+    let key = phone(1);
+    desktop.pair(&key, &Allowed::asked());
+    let cut_off = |_: &Device, _: &'static str, _: Vec<u8>| Err(io::Error::other("timed out"));
+    desktop.introduce(&key, &cut_off).unwrap_err();
+
+    let (path, keys) = (desktop.path(), desktop.keys());
+    let known = [saved(1, "laptop")];
+    let here = Here {
+        path: &path,
+        keys: &keys,
+        known: &known,
+        host_key: None,
+    };
+    let offer = Offer {
+        id: known[0].0,
+        device: known[0].1.clone(),
+    };
+    let mut daemon = RemovedMeanwhile {
+        desktop: &mut desktop,
+        key: &key,
+        read: false,
+    };
+    let run = |_: &Device, _: &'static str, _: Vec<u8>| -> io::Result<ProcessOutput> {
+        panic!("nothing is asked")
+    };
+    assert_eq!(
+        introduce(here, &mut daemon, &key.fingerprint(), &offer, &run).unwrap_err(),
+        "The phone is no longer allowed on this computer."
+    );
     assert_eq!(Introductions::load(&path).unwrap().left().len(), 1);
+}
+
+#[test]
+fn computers_are_read_again_only_once_a_file_changed() {
+    let mut desktop = Computer::new();
+    let key = phone(1);
+    desktop.pair(&key, &Allowed::asked());
+    let path = desktop.path();
+    let devices = desktop.home.path().join("devices.json");
+    let known = || Ok(vec![saved(1, "laptop")]);
+    let mut computers = Computers::of(&Claim::Phone(key.fingerprint()));
+    assert_eq!(
+        computers.changed_in(&path, &devices, known),
+        Some(Vec::new())
+    );
+    let unread = || -> io::Result<Vec<(DeviceId, Device)>> { panic!("nothing changed") };
+    assert_eq!(computers.changed_in(&path, &devices, unread), None);
+
+    let run = |_: &Device, _: &'static str, _: Vec<u8>| answered(reach_of(host_key(8)));
+    desktop.introduce(&key, &run).unwrap();
+    let told = computers.changed_in(&path, &devices, known).unwrap();
+    assert_eq!(told, desktop.computers(&key));
+    assert_eq!(told.len(), 1);
+    // A device saved, renamed or removed may change them too.
+    std::fs::write(&devices, "[]").unwrap();
+    assert_eq!(
+        computers.changed_in(&path, &devices, || Ok(Vec::new())),
+        Some(Vec::new())
+    );
+
+    // A phone its line doesn't name is told of none.
+    let mut unnamed = Computers::of(&Claim::Unnamed(Allowed::asked()));
+    assert_eq!(unnamed.changed_in(&path, &devices, unread), None);
 }
 
 #[test]

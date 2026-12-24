@@ -1353,6 +1353,10 @@ pub enum Event {
     Work(Work),
     TerminalScreen(TerminalScreen),
     TerminalEnded(TerminalEnded),
+    /// All of [`Welcome::computers`] as they now are, once that changed.
+    Computers {
+        computers: Vec<IntroducedComputer>,
+    },
     /// The bridge is about to exit, such as when the daemon stops or is
     /// updated. Reconnecting starts a bridge of the new version.
     Closing {

@@ -15,7 +15,7 @@ use super::*;
 use cagents::device::DeviceId;
 use cagents::mobile::{
     access::{Ability, Allowed, Claim},
-    introductions::{self, Introductions, Left, Offer},
+    introductions::{self, Introductions, Left, Offer, Withdrawal},
     pairing::{self, Added, AuthorizedKeys, Outcome, Progress},
     phones,
 };
@@ -95,8 +95,11 @@ pub enum Action {
     /// The devices were asked to let a phone in, with what to say of those
     /// that didn't.
     Reached(Reaching, Vec<String>),
-    /// Devices were asked to remove phones; these haven't, and why.
-    Withdrawn(Vec<(Left, String)>),
+    /// Devices were asked to remove phones.
+    Withdrawn(Withdrawal),
+    /// Stops asking a device to remove a phone.
+    Forget(Left),
+    Forgotten(Result<(), String>),
     /// Asks about a paired phone, by its key's fingerprint.
     Ask(String, Question),
     /// Does what the phone's question asks.
@@ -398,7 +401,9 @@ impl Cagents {
         }
         state.withdrawing = true;
         state.withdrawn_at = Some(Instant::now());
-        blocking(devices::withdraw, Action::Withdrawn, |_| Vec::new())
+        blocking(devices::withdraw, Action::Withdrawn, |_| {
+            Withdrawal::default()
+        })
     }
 
     pub(super) fn update_phone(&mut self, action: Action) -> Task<Message> {
@@ -792,14 +797,29 @@ impl Cagents {
                 }
                 self.phone_probe(true)
             }
-            Action::Withdrawn(withheld) => {
+            Action::Withdrawn(Withdrawal { left, separate }) => {
                 let state = &mut self.phone_ui;
-                state.withheld = withheld;
+                state.withheld = left;
                 state.withdrawing = false;
+                if !separate.is_empty() {
+                    state.notice = Some(Err(paired_separately(state.notice.take(), &separate)));
+                }
                 if state.withdrawn_at.is_none() {
                     return self.withdraw_from_devices();
                 }
                 state.withdrawn_at = Some(Instant::now());
+                self.phone_probe(true)
+            }
+            Action::Forget(left) => {
+                if let Some(status) = &mut self.phone_ui.status {
+                    status.devices.left.retain(|other| *other != left);
+                }
+                blocking(move || devices::forget(&left), Action::Forgotten, Err)
+            }
+            Action::Forgotten(result) => {
+                if let Err(error) = result {
+                    self.phone_ui.notice = Some(Err(error));
+                }
                 self.phone_probe(true)
             }
             Action::Ask(fingerprint, question) => {
@@ -1218,6 +1238,23 @@ fn remove_phone(phone: &pairing::Phone) -> Result<String, String> {
     })
 }
 
+/// What to say, after a failure already shown, of devices that keep a phone
+/// removed here.
+fn paired_separately(notice: Option<Result<String, String>>, separate: &[Left]) -> String {
+    let mut lines: Vec<String> = notice.and_then(Result::err).into_iter().collect();
+    for left in separate {
+        let removed = format!(
+            "{} can no longer connect to this computer.",
+            left.phone_name
+        );
+        if !lines.contains(&removed) {
+            lines.push(removed);
+        }
+        lines.push(left.paired_separately());
+    }
+    lines.join("\n")
+}
+
 /// The devices a question offers, to tick.
 fn device_ticks(
     offered: &[(Offer, bool)],
@@ -1235,39 +1272,45 @@ fn device_ticks(
     })
 }
 
-/// The devices that may still let in a phone removed here.
+/// The devices that may still let in a phone removed here, after why that
+/// isn't known.
 fn still_allowed<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element<'a, Message>> {
-    status
-        .devices
-        .left
-        .iter()
-        .map(|left| {
-            let why = state
-                .withheld
-                .iter()
-                .find(|(other, _)| other.phone == left.phone && other.id == left.id)
-                .map(|(_, why)| why);
-            inset(
-                widget::row::with_children(vec![
-                    toned(Icon::Phone, design::muted_icon_color),
-                    widget::column::with_children(vec![
-                        design::body(format!("Still allowed on {}", left.device))
-                            .class(cosmic::theme::Text::Custom(design::warning_text))
-                            .into(),
-                        muted(match why {
-                            Some(why) => format!("{} · {why}", left.phone_name),
-                            None => left.phone_name.clone(),
-                        }),
-                    ])
-                    .width(Length::Fill)
-                    .into(),
+    let unreadable = status.devices.unreadable.iter().map(|error| {
+        Element::from(inset(
+            design::caption(error.as_str())
+                .class(cosmic::theme::Text::Custom(design::warning_text)),
+        ))
+    });
+    let left = status.devices.left.iter().map(|left| {
+        let why = state
+            .withheld
+            .iter()
+            .find(|(other, _)| other.phone == left.phone && other.id == left.id)
+            .map(|(_, why)| why);
+        Element::from(inset(
+            widget::row::with_children(vec![
+                toned(Icon::Phone, design::muted_icon_color),
+                widget::column::with_children(vec![
+                    design::body(format!("Still allowed on {}", left.device))
+                        .class(cosmic::theme::Text::Custom(design::warning_text))
+                        .into(),
+                    muted(match why {
+                        Some(why) => format!("{} · {why}", left.phone_name),
+                        None => left.phone_name.clone(),
+                    }),
                 ])
-                .spacing(space::S)
-                .align_y(Alignment::Center),
-            )
-            .into()
-        })
-        .collect()
+                .width(Length::Fill)
+                .into(),
+                crate::ui_controls::button::secondary("Forget")
+                    .compact()
+                    .on_press(Message::Phone(Action::Forget(left.clone())))
+                    .into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center),
+        ))
+    });
+    unreadable.chain(left).collect()
 }
 
 /// Why a phone can't pair now, if it can't.
@@ -2119,14 +2162,33 @@ mod tests {
             app.phone_ui.withdrawing
         };
         assert!(probed(&mut app));
-        drop(app.update_phone(Action::Withdrawn(Vec::new())));
+        drop(app.update_phone(Action::Withdrawn(Withdrawal::default())));
         assert!(!probed(&mut app));
         app.phone_ui.withdrawn_at = Instant::now().checked_sub(WITHDRAW_AGAIN);
         assert!(probed(&mut app));
         // One removed meanwhile is asked about right after.
         drop(app.update_phone(Action::Removed(None)));
-        drop(app.update_phone(Action::Withdrawn(Vec::new())));
+        drop(app.update_phone(Action::Withdrawn(Withdrawal::default())));
         assert!(app.phone_ui.withdrawing);
+
+        // One that has the phone paired with itself is said once, and the
+        // person can stop asking another.
+        let left = status.devices.left[0].clone();
+        drop(app.update_phone(Action::Withdrawn(Withdrawal {
+            left: Vec::new(),
+            separate: vec![left.clone()],
+        })));
+        assert_eq!(
+            app.phone_ui.notice,
+            Some(Err(
+                "Pixel 9 can no longer connect to this computer.\nStill allowed on laptop, \
+                 where it was paired separately. Remove it there."
+                    .into()
+            ))
+        );
+        drop(app.update_phone(Action::Forget(left)));
+        let status = app.phone_ui.status.as_ref().unwrap();
+        assert!(status.devices.left.is_empty());
     }
 
     /// Two devices the phone with `key`, which is paired here, isn't let in

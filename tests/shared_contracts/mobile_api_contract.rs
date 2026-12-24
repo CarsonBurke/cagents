@@ -3567,6 +3567,18 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             })),
         ),
         (
+            "event computers",
+            event(Event::Computers {
+                computers: vec![IntroducedComputer {
+                    name: "laptop".into(),
+                    user: "person".into(),
+                    port: 22,
+                    host_key: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                    hosts: vec!["laptop.example.ts.net".into(), "192.0.2.7".into()],
+                }],
+            }),
+        ),
+        (
             "event closing",
             event(Event::Closing {
                 message: "The computer's cagents daemon is stopping.".into(),

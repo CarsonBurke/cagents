@@ -67,7 +67,9 @@ cagents mobile remove PHONE
 
 Removing a phone also removes it from the devices it was let in on
 [from here](#other-computers). One that can't be reached is named, and the
-desktop asks it again until it has.
+desktop asks it again until it has, or the person has it forget the device. A
+device the phone was also paired with separately keeps it, and is named too.
+Allowing a phone less here doesn't change what it may do on those devices.
 
 A phone nobody allowed gets a `not_allowed` error (without an `id`) in answer
 to its `hello`, and the bridge exits. So does one whose line in
@@ -254,8 +256,13 @@ computer that doesn't hold to it. It uses the key it paired with, which must be
 `computers` is left out when there are none. It isn't a list of every computer
 the phone may reach, so one missing from it is no reason to forget it: a
 computer that no longer allows the phone says so itself. Devices usually answer
-after the phone has connected, so the computer ends the connection with
-`closing` once another has let the phone in, and the next welcome lists it.
+after the phone has connected. Whenever the list changes, the computer sends a
+`computers` [event](#events) with all of it, which takes the place of the
+welcome's:
+
+```json
+{"type":"event","event":"computers","data":{"computers":[…]}}
+```
 
 A phone let in this way is known only to the devices the person ticked. None
 of them offers it further or lists `computers` for it, until the person pairs
@@ -471,6 +478,7 @@ or what to do instead. A note with any other action is refused with
 | `terminal_screen` | The current viewport and observed activity of a watched terminal agent. |
 | `terminal_ended` | `session`, `message` describe why a terminal watch ended. |
 | `work` | Every branch and pull request in progress. See [Work in progress](#work-in-progress). |
+| `computers` | `computers`: every [other computer](#other-computers) that let the phone in, whenever that changes. |
 | `closing` | `message`: the bridge is about to exit, such as when the daemon stops. |
 
 ### Notifications

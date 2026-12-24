@@ -4,7 +4,7 @@
 use cagents::{
     device::{Device, DeviceId},
     mobile::{
-        introductions::{self, Here, Introductions, Left, Offer},
+        introductions::{self, Here, Introductions, Left, Offer, Withdrawal},
         pairing::{AuthorizedKeys, PublicKey},
         reach,
     },
@@ -19,24 +19,36 @@ pub struct Devices {
     pub introductions: Introductions,
     /// Where a phone removed here may still be let in.
     pub left: Vec<Left>,
+    /// Why some of this couldn't be read, if it couldn't.
+    pub unreadable: Option<String>,
 }
 
 impl Devices {
-    /// None at all if what this computer keeps of them can't be read.
     pub(super) fn read() -> Self {
-        let read = || -> Result<Self, String> {
-            let path = introductions::path().ok_or("There is no data directory.")?;
-            let introductions = Introductions::load(&path)?;
-            Ok(Self {
-                left: introductions.left(),
-                introductions,
-                known: cagents::device::known().map_err(|error| error.to_string())?,
-            })
+        let introductions = introductions::path().map(|path| Introductions::load(&path));
+        // Without them nothing can be offered: it would be refused.
+        let introductions = match introductions.unwrap_or_else(|| Ok(Introductions::default())) {
+            Ok(introductions) => introductions,
+            Err(error) => {
+                return Self {
+                    unreadable: Some(error),
+                    ..Self::default()
+                };
+            }
         };
-        read().unwrap_or_else(|error| {
-            tracing::debug!("not offering devices to phones: {error}");
-            Self::default()
-        })
+        let (known, unreadable) = match cagents::device::known() {
+            Ok(known) => (known, None),
+            Err(error) => (
+                Vec::new(),
+                Some(format!("Couldn't read your saved devices: {error}")),
+            ),
+        };
+        Self {
+            left: introductions.left(),
+            introductions,
+            known,
+            unreadable,
+        }
     }
 
     /// Those that the phone with this key can be let in on.
@@ -96,16 +108,20 @@ pub(super) fn introduce(reaching: &Reaching) -> Vec<String> {
 }
 
 /// Has the devices that may still let in a phone removed here remove it.
-/// Returns those left, and why.
-pub(super) fn withdraw() -> Vec<(Left, String)> {
+pub(super) fn withdraw() -> Withdrawal {
     let Some(path) = introductions::path() else {
-        return Vec::new();
+        return Withdrawal::default();
     };
     let known = cagents::device::known().unwrap_or_default();
     introductions::withdraw_left(&path, None, &known, &cagents::device::run_cli).unwrap_or_else(
         |error| {
             tracing::warn!("{error}");
-            Vec::new()
+            Withdrawal::default()
         },
     )
+}
+
+/// Stops asking a device to remove a phone.
+pub(super) fn forget(left: &Left) -> Result<(), String> {
+    introductions::path().map_or(Ok(()), |path| introductions::forget(&path, left))
 }

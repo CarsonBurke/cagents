@@ -97,9 +97,9 @@ const MAX_BACKLOG: usize = 8;
 /// read or not.
 const CLOSING: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How often to look whether another computer has let the phone in since it
-/// connected.
-const COMPUTERS_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
+/// How often to look whether the computers that let the phone in changed.
+const COMPUTERS_CHECK: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 20 } else { 3_000 });
 
 /// Who is at the other end.
 struct Caller<'a> {
@@ -230,14 +230,15 @@ pub fn serve_bridge(claim: Claim) -> io::Result<()> {
         std::process::exit(0)
     };
     let ssh = std::env::var("SSH_CONNECTION").ok();
+    let mut computers = introductions::Computers::of(&claim);
     let caller = Caller {
-        claim: claim.clone(),
+        claim,
         ssh: ssh.as_deref(),
     };
     match serve(
         &socket,
         caller,
-        move || introductions::computers(&claim),
+        move || computers.changed(),
         &mut input,
         &outbox,
         files,
@@ -254,17 +255,17 @@ pub fn serve_bridge(claim: Claim) -> io::Result<()> {
 
 /// The phone's side of the session: negotiate, then answer each request.
 /// Returns the reason the bridge stops, when the phone isn't what ended it.
-/// `computers` reads which others let the phone in, and `files` holds what it
-/// sends to go with a message. `end` runs once the phone was told to connect
-/// again, as what it may do or which computers it can reach has changed.
+/// `computers` reads which others let the phone in, if that may have changed,
+/// and `files` holds what it sends to go with a message. `end` runs once what
+/// the phone may do has changed and it was told so.
 fn serve(
     socket: &Path,
     caller: Caller<'_>,
-    computers: impl Fn() -> Vec<api::IntroducedComputer> + Send + 'static,
+    mut computers: impl FnMut() -> Option<Vec<api::IntroducedComputer>> + Send + 'static,
     input: &mut impl BufRead,
     outbox: &Outbox,
     files: Arc<files::Ledger>,
-    end: impl FnOnce() + Clone + Send + 'static,
+    end: impl FnOnce() + Send + 'static,
 ) -> Result<(), String> {
     let Some(hello) = read_hello(input, outbox)? else {
         return Ok(());
@@ -302,7 +303,6 @@ fn serve(
     };
     if let Some(lease) = lease {
         let outbox = outbox.clone();
-        let end = end.clone();
         thread::Builder::new()
             .name("mobile-lease".into())
             .spawn(move || {
@@ -331,19 +331,27 @@ fn serve(
         welcome.service = sent::service(control.proof());
     }
     if introducible {
-        welcome.computers = computers();
-        let told = welcome.computers.clone();
+        welcome.computers = computers().unwrap_or_default();
+    }
+    let mut told = welcome.computers.clone();
+    outbox.send(api::ServerLine::Welcome(welcome));
+    if introducible {
         let outbox = outbox.clone();
         thread::Builder::new()
             .name("mobile-computers".into())
             .spawn(move || {
-                wait_for_another(&told, computers, COMPUTERS_CHECK);
-                outbox.close("The computer's cagents ended the connection.".into());
-                end();
+                loop {
+                    thread::sleep(COMPUTERS_CHECK);
+                    if let Some(now) = computers()
+                        && now != told
+                    {
+                        told.clone_from(&now);
+                        outbox.event(api::Event::Computers { computers: now });
+                    }
+                }
             })
             .map_err(|error| format!("Could not watch the phone's computers: {error}"))?;
     }
-    outbox.send(api::ServerLine::Welcome(welcome));
     let mut bridge = Bridge::new(socket.to_owned(), scope, control, outbox.clone(), offer);
     bridge.files = files::Files::new(files);
     loop {
@@ -358,29 +366,6 @@ fn serve(
         if let Some(stop) = bridge.handle(&line) {
             return Err(stop);
         }
-    }
-}
-
-/// Waits until `computers` holds one that isn't among those `told`, and is
-/// no longer changing. The phone hears of computers only as it connects, and
-/// the others are asked to let it in once it is paired, so it is usually
-/// connected before they have.
-fn wait_for_another(
-    told: &[api::IntroducedComputer],
-    computers: impl Fn() -> Vec<api::IntroducedComputer>,
-    every: std::time::Duration,
-) {
-    let mut before = told.to_vec();
-    loop {
-        thread::sleep(every);
-        let now = computers();
-        let another = now
-            .iter()
-            .any(|computer| told.iter().all(|told| told.host_key != computer.host_key));
-        if another && now == before {
-            return;
-        }
-        before = now;
     }
 }
 

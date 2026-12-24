@@ -97,13 +97,13 @@ struct Phone {
 
 impl Phone {
     fn connects(claim: Claim) -> Self {
-        Self::connects_with(claim, Vec::new)
+        Self::connects_with(claim, || None)
     }
 
     /// Connects while `computers` are those that let it in.
     fn connects_with(
         claim: Claim,
-        computers: impl Fn() -> Vec<api::IntroducedComputer> + Send + 'static,
+        computers: impl FnMut() -> Option<Vec<api::IntroducedComputer>> + Send + 'static,
     ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("daemon");
@@ -253,7 +253,7 @@ fn only_a_phone_its_line_names_is_told_of_other_computers() {
         (named(), vec![laptop("one")]),
         (Claim::Unnamed(Allowed::asked()), Vec::new()),
     ] {
-        let phone = Phone::connects_with(claim, || vec![laptop("one")]);
+        let phone = Phone::connects_with(claim, || Some(vec![laptop("one")]));
         let mut lease = connected(&phone.listener, Capabilities::supported());
         answer(&mut lease, Ok(access::Reply::Connected(Allowed::asked())));
         let _control = connected(&phone.listener, Capabilities::supported());
@@ -266,27 +266,29 @@ fn only_a_phone_its_line_names_is_told_of_other_computers() {
 }
 
 #[test]
-fn a_connected_phone_connects_again_once_the_computers_that_let_it_in_settle() {
-    let read = std::cell::Cell::new(0);
-    let reads = [
-        // None is new: one is renamed, and then no longer saved.
-        vec![laptop("one")],
-        vec![laptop("one")],
-        vec![],
-        vec![],
-        // Two let it in, one after the other.
-        vec![laptop("one"), laptop("two")],
-        vec![laptop("one"), laptop("two"), laptop("three")],
-        vec![laptop("one"), laptop("two"), laptop("three")],
-    ];
-    let told = [api::IntroducedComputer {
-        name: "old laptop".into(),
-        ..laptop("one")
-    }];
-    let next = || {
-        read.set(read.get() + 1);
-        reads[read.get() - 1].clone()
+fn a_connected_phone_is_told_all_its_computers_whenever_they_change() {
+    let mut reads = [
+        Some(vec![laptop("one")]),
+        None,
+        // Read again, and the same.
+        Some(vec![laptop("one")]),
+        Some(vec![laptop("one"), laptop("two")]),
+        Some(Vec::new()),
+    ]
+    .into_iter();
+    let phone = Phone::connects_with(named(), move || reads.next().flatten());
+    let mut lease = connected(&phone.listener, Capabilities::supported());
+    answer(&mut lease, Ok(access::Reply::Connected(Allowed::asked())));
+    let _control = connected(&phone.listener, Capabilities::supported());
+    let api::ServerLine::Welcome(welcome) = phone.told() else {
+        panic!("expected a welcome");
     };
-    wait_for_another(&told, next, Duration::ZERO);
-    assert_eq!(read.get(), reads.len());
+    assert_eq!(welcome.computers, [laptop("one")]);
+    for computers in [vec![laptop("one"), laptop("two")], Vec::new()] {
+        assert_eq!(
+            phone.told(),
+            api::ServerLine::Event(api::Event::Computers { computers })
+        );
+    }
+    assert_eq!(phone.hangs_up(), Ok(()));
 }
