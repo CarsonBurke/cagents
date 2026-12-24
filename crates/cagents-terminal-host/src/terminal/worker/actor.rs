@@ -583,6 +583,7 @@ impl Worker {
             } else {
                 None
             },
+            resume_hint_process: None,
             conversation_reports,
             reported_session: None,
             resume_foreground: None,
@@ -3500,6 +3501,21 @@ impl Worker {
         // this terminal ran. Read after the walk: a root that wasn't exiting
         // here was still whole when the walk read it.
         let ended = self.agent_exited || self.root_exiting();
+        let left = source.is_some_and(|source| {
+            super::last_agent::names_a_conversation_it_left(
+                self.resume_hint
+                    .as_deref()
+                    .zip(self.resume_hint_process.as_ref()),
+                hint.as_deref(),
+                source,
+            )
+        });
+        if left {
+            return;
+        }
+        if let Some(source) = source {
+            self.resume_hint_process = Some(source.process);
+        }
         if hint != self.resume_hint && !(ended && hint.is_none()) {
             self.resume_hint = hint.clone();
             self.emit(TerminalEvent::ResumeHintChanged(hint));

@@ -4913,6 +4913,8 @@ fn bypasses_approvals(recipe: &LaunchRecipe) -> bool {
         .is_some_and(|mode| mode == "bypassPermissions")
 }
 
+const UNCONFIRMED_CONVERSION: &str = "Can't switch to chat yet: cagents couldn't confirm which chat this terminal is in now. Send Claude a message here, then switch again.";
+
 pub(super) fn conversion(session: &TerminalSession) -> Result<chat::Session, String> {
     let recipe = session
         .agent_resume_recipe()
@@ -4925,6 +4927,17 @@ pub(super) fn conversion(session: &TerminalSession) -> Result<chat::Session, Str
         .ok_or("This terminal isn't running an agent that chat supports.")?;
     if !provider.has_native_chat() {
         return Err(provider.native_chat_refusal());
+    }
+    // The chat this command names is one the agent may have left, as by
+    // `/clear`, and Claude is in no other that cagents knows of. Once it has
+    // stopped, a new chat is all that is left to open.
+    if provider == Provider::Claude
+        && session.continuity.live_proof().is_some()
+        && session.resume_hint.as_deref().is_some_and(|hint| {
+            crate::model::agent_recovery::reopens_unconfirmed_conversation(hint, &recipe)
+        })
+    {
+        return Err(UNCONFIRMED_CONVERSION.into());
     }
     let identity_flag = provider.resume_flag();
     let session_id = session.agent_resume_recipe().and_then(|recipe| {
