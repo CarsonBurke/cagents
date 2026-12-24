@@ -516,10 +516,7 @@ fn only_the_daemons_busy_refusal_reads_as_busy() {
         ),
         (
             denied(),
-            crate::control::RequestError::Failed(
-                "daemon rejected the request (PermissionDenied): The fixture refused this scope"
-                    .into(),
-            ),
+            crate::control::RequestError::Failed("The fixture refused this scope".into()),
         ),
     ] {
         let (_directory, socket, worker) = server(move |peer| {
