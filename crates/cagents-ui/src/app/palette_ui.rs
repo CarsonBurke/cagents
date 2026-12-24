@@ -3620,7 +3620,7 @@ impl Cagents {
                         return self.step_pull_request(card, false);
                     }
                     Command::ReviewToggleViewed => {
-                        pull_request_review::Action::ToggleViewedAndAdvance
+                        pull_request_review::Action::MarkViewedAndAdvance
                     }
                     Command::ReviewNextFile => pull_request_review::Action::NextFile,
                     Command::ReviewNextUnviewed => pull_request_review::Action::NextUnviewed,

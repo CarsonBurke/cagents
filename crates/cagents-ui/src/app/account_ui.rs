@@ -3058,7 +3058,11 @@ fn chip_with_window(
             tooltip: RichTip::new(format!("{name} is signed out. Sign in to see its usage.")),
         },
         UsageStatus::Unavailable => Chip {
-            text: "Unavailable".into(),
+            text: if account.usage().identity.is_some() {
+                "No usage reported".into()
+            } else {
+                "Unavailable".into()
+            },
             when: None,
             usage_fraction: None,
             tone: ChipTone::Stale,

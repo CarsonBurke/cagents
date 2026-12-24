@@ -3873,7 +3873,7 @@ pub(super) fn family_label(provider: Provider) -> &'static str {
 /// Where a conversation runs, as its footer names it.
 #[derive(Clone, Default)]
 struct Place {
-    /// "Works in api · main", for a pane shown in another project's channel.
+    /// "Works in api · main", for a pane shown in another project.
     works_in: Option<String>,
     /// Current worktree branch, shown when enabled in composer status bar settings.
     branch: Option<String>,

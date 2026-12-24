@@ -127,19 +127,28 @@ fn repository(
         Ok(selected) => selected,
         Err(error) => return preflight_failed(error.to_string()),
     };
-    // A pane's save also waits for Device files' save of the same file,
-    // which holds only the file. The worktree is always taken first.
-    let file = match &request {
+    // A pane's save waits only for another save of the same file, as Device
+    // files' does, and not for a commit's hooks or a push: it compares what
+    // the file holds before it replaces it.
+    let lock = match &request {
         RepositoryRequest::WriteFile(write) => Some(mutation_lock(worktree.join(&write.path))),
-        _ => None,
+        _ => selected.as_ref().map(|_| mutation_lock(worktree)),
     };
-    let lock = selected.as_ref().map(|_| mutation_lock(worktree));
+    // The window's wait began before this one's, so its limits do too.
+    let limits = DeadlineExecutor::for_request(&request);
     let _guard = lock
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
-    let _file_guard = file
-        .as_ref()
-        .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
+    if lock.is_some()
+        && limits
+            .as_ref()
+            .is_some_and(DeadlineExecutor::waited_too_long)
+    {
+        return preflight_failed(
+            "Another change in this worktree took too long, so this one wasn't started. Try again."
+                .into(),
+        );
+    }
     if let Some(selected) = &selected
         && let Err(error) = cagents::repository::check_checkout_location(selected)
     {
@@ -149,7 +158,7 @@ fn repository(
     let reply = if let Some(peer) = output_peer.filter(|_| mention) {
         let service = RepositoryService::new("git", std::sync::Arc::new(MentionExecutor(peer)));
         run(request, &service, selected.as_ref(), &cancellation)
-    } else if let Some(executor) = DeadlineExecutor::for_request(&request) {
+    } else if let Some(executor) = limits {
         let service = RepositoryService::new("git", std::sync::Arc::new(executor));
         run(request, &service, selected.as_ref(), &cancellation)
     } else {
@@ -194,6 +203,8 @@ impl cagents::process::ProcessExecutor for MentionExecutor<'_> {
 /// window's wait and pile up behind each other on the device.
 struct DeadlineExecutor {
     deadline: std::time::Instant,
+    /// A change that starts later than this would likely be cut off half way.
+    latest_start: std::time::Instant,
     /// The longest any one command may run.
     per_command: std::time::Duration,
     /// A review's: its output is capped to fit in the answer, and its Git
@@ -286,8 +297,14 @@ impl DeadlineExecutor {
         // A command is capped below the whole budget to leave room for a
         // follow-up check after one times out.
         let (budget, per_command) = match request {
+            // A pre-push hook or a large push takes a while. What is left
+            // settles what became of one cut off.
             RepositoryRequest::Push(_) | RepositoryRequest::PushCommit { .. } => {
-                (Duration::from_secs(45), Duration::from_secs(30))
+                (Duration::from_secs(110), Duration::from_secs(90))
+            }
+            // A checkout that can't be read in time is left out.
+            RepositoryRequest::Statuses { .. } => {
+                (Duration::from_secs(60), Duration::from_secs(20))
             }
             RepositoryRequest::Commit { .. }
             | RepositoryRequest::Continue { .. }
@@ -308,11 +325,17 @@ impl DeadlineExecutor {
             RepositoryRequest::Review { .. } => (Duration::from_secs(100), Duration::from_secs(60)),
             _ => return None,
         };
+        let deadline = std::time::Instant::now() + budget;
         Some(Self {
-            deadline: std::time::Instant::now() + budget,
+            deadline,
+            latest_start: deadline - per_command / 2,
             per_command,
             review: matches!(request, RepositoryRequest::Review { .. }),
         })
+    }
+
+    fn waited_too_long(&self) -> bool {
+        std::time::Instant::now() > self.latest_start
     }
 }
 
