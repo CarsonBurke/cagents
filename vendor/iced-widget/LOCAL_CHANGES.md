@@ -200,6 +200,12 @@ other Linux text fields. libcosmic's `text_input` does the same.
 Coverage: `ui_controls::editable::tests` in `crates/cagents-ui-kit`. Remove this
 when upstream's `TextEditor` handles the primary selection.
 
+## A container with no content layout raises no overlay
+
+`Container::overlay` returns `None` instead of panicking when its layout has no
+child. The known cause of one is fixed in `vendor/iced-runtime/README.cagents.md`,
+"An overlay is drawn with its own layout". Remove this with that change.
+
 ## Accessible bounds follow the scroll (cagents #9599)
 
 Pictures, sliders, checkboxes, togglers and a scrollable itself take the virtual

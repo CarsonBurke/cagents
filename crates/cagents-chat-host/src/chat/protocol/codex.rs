@@ -334,10 +334,11 @@ fn is_default_home(spec: &ProcessSpec, home: &Path) -> bool {
 /// The account's shared daemon endpoint, when `launch` would join it.
 ///
 /// A bare `unix://` remote, without a socket named after it, selects the
-/// shared daemon of the account home the launch runs under. Any named
+/// shared daemon of the account home the launch runs under. So does a begun
+/// thread that names no remote, as one run by hand in a terminal. Any named
 /// endpoint is a request for that exact server, so none is reported.
 pub fn shared_daemon_socket(launch: &Launch) -> Option<PathBuf> {
-    let mut shared = false;
+    let mut shared = launch.session_id.is_some();
     let mut named = false;
     let mut args = launch.recipe.arguments.iter();
     while let Some(arg) = args.next() {
