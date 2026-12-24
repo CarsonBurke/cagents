@@ -137,11 +137,15 @@ impl RepositoryRuntime {
     pub(super) fn land_pending_match(&mut self, card: CardId) -> Option<Task<RepositoryAction>> {
         let (path, target, focus) = self.pending_match.take()?;
         if !self.has_open_file(&path) {
-            // Moving through the matches passes over it without a word.
+            // Moving through the matches passes over it without a word, and
+            // a file that couldn't be read says why in its place.
             let shown = focus
                 && self.committed_selection.is_none()
                 && self.selected_path() == Some(path.as_path())
-                && !matches!(self.document, DocumentState::Loading { .. });
+                && !matches!(
+                    self.document,
+                    DocumentState::Loading { .. } | DocumentState::Failed { .. }
+                );
             return shown.then(|| {
                 cosmic::Task::done(RepositoryAction::MatchMissed {
                     card,

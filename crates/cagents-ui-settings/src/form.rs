@@ -226,11 +226,13 @@ pub enum SettingsField {
     ShortcutGoForward,
     ShortcutGoToLine,
     ShortcutSearchFiles,
+    ShortcutReviewNextPullRequest,
+    ShortcutReviewPreviousPullRequest,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 67] = [
+    pub const SHORTCUTS: [Self; 69] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -298,6 +300,8 @@ impl SettingsField {
         Self::ShortcutGoForward,
         Self::ShortcutGoToLine,
         Self::ShortcutSearchFiles,
+        Self::ShortcutReviewNextPullRequest,
+        Self::ShortcutReviewPreviousPullRequest,
     ];
 
     /// The shortcut table in the order the settings pane lists it: as
@@ -323,7 +327,15 @@ impl SettingsField {
 
     /// Newer actions listed right after an older one they belong with,
     /// rather than at the end of the table.
-    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 9] = [
+    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 11] = [
+        (
+            Self::ShortcutReviewPreviousChange,
+            Self::ShortcutReviewNextPullRequest,
+        ),
+        (
+            Self::ShortcutReviewPreviousChange,
+            Self::ShortcutReviewPreviousPullRequest,
+        ),
         (Self::ShortcutSearchProjects, Self::ShortcutSearchFiles),
         (Self::ShortcutCloseFocusedColumn, Self::ShortcutEndChat),
         (Self::ShortcutFilterAttention, Self::ShortcutNextDecision),
@@ -422,6 +434,8 @@ impl SettingsField {
             Self::ShortcutGoForward => "Go forward",
             Self::ShortcutGoToLine => "Go to line",
             Self::ShortcutSearchFiles => "Search the text of files",
+            Self::ShortcutReviewNextPullRequest => "Next pull request",
+            Self::ShortcutReviewPreviousPullRequest => "Previous pull request",
             Self::ShortcutMovePaneLeft => "Move pane left",
             Self::ShortcutMovePaneRight => "Move pane right",
             Self::ShortcutReopenPane => "Reopen closed pane",
@@ -596,6 +610,8 @@ impl SettingsField {
             | Self::ShortcutGoForward
             | Self::ShortcutGoToLine
             | Self::ShortcutSearchFiles
+            | Self::ShortcutReviewNextPullRequest
+            | Self::ShortcutReviewPreviousPullRequest
             | Self::ShortcutMovePaneLeft
             | Self::ShortcutMovePaneRight
             | Self::ShortcutReopenPane
@@ -684,6 +700,8 @@ pub(crate) struct ShortcutDraft {
     go_forward: String,
     go_to_line: String,
     search_files: String,
+    review_next_pull_request: String,
+    review_previous_pull_request: String,
     move_pane_left: String,
     move_pane_right: String,
     reopen_pane: String,
@@ -756,6 +774,10 @@ impl ShortcutDraft {
             go_forward: settings::format_chords(&shortcuts.go_forward),
             go_to_line: settings::format_chords(&shortcuts.go_to_line),
             search_files: settings::format_chords(&shortcuts.search_files),
+            review_next_pull_request: settings::format_chords(&shortcuts.review_next_pull_request),
+            review_previous_pull_request: settings::format_chords(
+                &shortcuts.review_previous_pull_request,
+            ),
             move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
             move_pane_right: settings::format_chords(&shortcuts.move_pane_right),
             reopen_pane: settings::format_chords(&shortcuts.reopen_pane),
@@ -1238,6 +1260,12 @@ impl SettingsDraft {
             SettingsField::ShortcutGoForward => self.keyboard_shortcuts.go_forward = value,
             SettingsField::ShortcutGoToLine => self.keyboard_shortcuts.go_to_line = value,
             SettingsField::ShortcutSearchFiles => self.keyboard_shortcuts.search_files = value,
+            SettingsField::ShortcutReviewNextPullRequest => {
+                self.keyboard_shortcuts.review_next_pull_request = value
+            }
+            SettingsField::ShortcutReviewPreviousPullRequest => {
+                self.keyboard_shortcuts.review_previous_pull_request = value
+            }
             SettingsField::ShortcutMovePaneLeft => self.keyboard_shortcuts.move_pane_left = value,
             SettingsField::ShortcutMovePaneRight => self.keyboard_shortcuts.move_pane_right = value,
             SettingsField::ShortcutReopenPane => self.keyboard_shortcuts.reopen_pane = value,
@@ -1474,6 +1502,14 @@ pub fn settings_update(
         }
         SettingsField::ShortcutSearchFiles => {
             next.keyboard_shortcuts.search_files = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutReviewNextPullRequest => {
+            next.keyboard_shortcuts.review_next_pull_request = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutReviewPreviousPullRequest => {
+            next.keyboard_shortcuts.review_previous_pull_request = settings::parse_chords(value);
             Ok(())
         }
         SettingsField::ShortcutMovePaneLeft => {
@@ -2140,6 +2176,8 @@ impl SettingsField {
             Self::ShortcutGoForward => Some(Command::GoForward),
             Self::ShortcutGoToLine => Some(Command::GoToLine),
             Self::ShortcutSearchFiles => Some(Command::SearchFiles),
+            Self::ShortcutReviewNextPullRequest => Some(Command::ReviewNextPullRequest),
+            Self::ShortcutReviewPreviousPullRequest => Some(Command::ReviewPreviousPullRequest),
             Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
             Self::ShortcutMovePaneRight => Some(Command::MovePaneRight),
             Self::ShortcutReopenPane => Some(Command::ReopenPane),
@@ -2244,6 +2282,14 @@ impl ShortcutDraft {
             (Command::GoForward, self.go_forward.as_str()),
             (Command::GoToLine, self.go_to_line.as_str()),
             (Command::SearchFiles, self.search_files.as_str()),
+            (
+                Command::ReviewNextPullRequest,
+                self.review_next_pull_request.as_str(),
+            ),
+            (
+                Command::ReviewPreviousPullRequest,
+                self.review_previous_pull_request.as_str(),
+            ),
             (Command::MovePaneLeft, self.move_pane_left.as_str()),
             (Command::MovePaneRight, self.move_pane_right.as_str()),
             (Command::ReopenPane, self.reopen_pane.as_str()),

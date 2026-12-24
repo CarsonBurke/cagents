@@ -163,6 +163,10 @@ pub enum GlobalShortcut {
     GoToLine,
     /// Searches the text of the worktree's files.
     SearchFiles,
+    /// Opens the pull request after the open one in the focused review
+    /// pane's list.
+    ReviewNextPullRequest,
+    ReviewPreviousPullRequest,
 }
 
 /// Where a shortcut applies, which decides when its chord is withheld from
@@ -703,6 +707,18 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },
+    ShortcutDescriptor {
+        action: GlobalShortcut::ReviewNextPullRequest,
+        label: "Next pull request",
+        repeatable: false,
+        scope: ShortcutScope::Review,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::ReviewPreviousPullRequest,
+        label: "Previous pull request",
+        repeatable: false,
+        scope: ShortcutScope::Review,
+    },
 ];
 
 /// A set of global shortcuts, such as those the owner does not offer now:
@@ -817,6 +833,8 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::GoForward => &shortcuts.go_forward,
         GlobalShortcut::GoToLine => &shortcuts.go_to_line,
         GlobalShortcut::SearchFiles => &shortcuts.search_files,
+        GlobalShortcut::ReviewNextPullRequest => &shortcuts.review_next_pull_request,
+        GlobalShortcut::ReviewPreviousPullRequest => &shortcuts.review_previous_pull_request,
         GlobalShortcut::NewChannel => &shortcuts.new_channel,
         GlobalShortcut::ClonePane => &shortcuts.clone_pane,
         GlobalShortcut::CloseFocusedCard => &shortcuts.close_focused_column,

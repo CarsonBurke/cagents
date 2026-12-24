@@ -685,6 +685,14 @@ mod tests {
             std::fs::read_to_string(root.join("two.txt")).unwrap(),
             "first\ntide two\n"
         );
+
+        // A file deleted since says so where it would be shown, and nothing
+        // else speaks for it.
+        app.notices.clear();
+        std::fs::remove_file(root.join("one.txt")).unwrap();
+        let task = show(&mut app, from, 0, true);
+        settle(&mut app, task).await;
+        assert!(app.notices.recent().next().is_none());
     }
 
     /// The new chat a channel opens with gives way to other panes until it

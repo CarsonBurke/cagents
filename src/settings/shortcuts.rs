@@ -136,6 +136,9 @@ pub struct KeyboardShortcuts {
     /// Searches the text of the worktree's files. `Ctrl+Shift+F`, the usual
     /// chord for it, was already the project search's.
     pub search_files: Vec<String>,
+    /// Opens the pull request after the open one, in the list it was opened from.
+    pub review_next_pull_request: Vec<String>,
+    pub review_previous_pull_request: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -237,6 +240,8 @@ impl KeyboardShortcuts {
                 go_forward: chords(&["Alt+Right"]),
                 go_to_line: chords(&["Ctrl+G"]),
                 search_files: chords(&["Ctrl+Alt+F"]),
+                review_next_pull_request: chords(&["Alt+PageDown"]),
+                review_previous_pull_request: chords(&["Alt+PageUp"]),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -316,6 +321,8 @@ impl KeyboardShortcuts {
                 go_forward: chords(&["Cmd+Ctrl+Right"]),
                 go_to_line: chords(&["Cmd+L"]),
                 search_files: chords(&["Cmd+Option+F"]),
+                review_next_pull_request: chords(&["Cmd+Option+Shift+PageDown"]),
+                review_previous_pull_request: chords(&["Cmd+Option+Shift+PageUp"]),
             },
         }
     }
@@ -469,7 +476,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 67] {
+    pub fn actions(&self) -> [&Vec<String>; 69] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -538,6 +545,8 @@ impl KeyboardShortcuts {
             &self.go_forward,
             &self.go_to_line,
             &self.search_files,
+            &self.review_next_pull_request,
+            &self.review_previous_pull_request,
         ]
     }
 
@@ -611,6 +620,8 @@ impl KeyboardShortcuts {
             64 => self.go_forward = chords,
             65 => self.go_to_line = chords,
             66 => self.search_files = chords,
+            67 => self.review_next_pull_request = chords,
+            68 => self.review_previous_pull_request = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -718,7 +729,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-pub(super) const SHORTCUT_ACTIONS: [&str; 67] = [
+pub(super) const SHORTCUT_ACTIONS: [&str; 69] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -786,6 +797,8 @@ pub(super) const SHORTCUT_ACTIONS: [&str; 67] = [
     "go_forward",
     "go_to_line",
     "search_files",
+    "review_next_pull_request",
+    "review_previous_pull_request",
 ];
 
 /// The shortcut action that opens the Candidates view, which
