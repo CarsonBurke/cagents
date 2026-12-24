@@ -1678,6 +1678,46 @@ async fn dirty_buffer_survives_change_deletion_and_explicit_reload() {
     std::fs::write(&path, "live after recovery").unwrap();
     text(card, &mut runtime, "live after recovery").await;
 }
+/// The read let through after others were dropped must not be one that began
+/// before the reader's own save.
+#[tokio::test]
+async fn a_read_from_before_a_save_never_replaces_what_was_saved() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.txt"), "before").unwrap();
+    let (card, mut runtime) = opened(root.path(), "a.txt").await;
+    let identity = runtime.current_identity(card, "a.txt".into());
+    let read = crate::editor::read_file_at(
+        root.path(),
+        Path::new("a.txt"),
+        crate::editor::PdfTone::Original,
+        runtime.original_editor_root.clone(),
+    )
+    .unwrap();
+    let stale = |runtime: &mut RepositoryRuntime| {
+        let mut read = read.clone();
+        let watch = runtime.document_watch.as_ref().unwrap();
+        read.watch_revision = Some(watch.revision().wrapping_sub(1));
+        drop(runtime.update(RepositoryAction::FileLoadedAt {
+            identity: identity.clone(),
+            result: Ok(Box::new(read)),
+        }));
+    };
+    for _ in 0..3 {
+        stale(&mut runtime);
+    }
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.replace_text("mine");
+    }
+    drop(runtime.update(RepositoryAction::Save {
+        card,
+        overwrite: false,
+    }));
+    let saved = runtime.durable_active_save_completion();
+    drop(runtime.update(saved));
+    assert!(!runtime.is_dirty());
+    stale(&mut runtime);
+    assert_eq!(runtime.editor_text().as_deref(), Some("mine"));
+}
 /// A file written faster than it is read is still shown, a little behind.
 #[tokio::test]
 async fn a_file_that_never_stops_changing_is_read_all_the_same() {

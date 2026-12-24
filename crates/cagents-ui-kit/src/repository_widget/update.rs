@@ -1478,6 +1478,9 @@ impl RepositoryRuntime {
                             // original root, which attests them as a read
                             // would.
                             self.original_read_attested = true;
+                            // A read under way may hold the text from before
+                            // this save, so it must not be the one let through.
+                            self.document_discards = 0;
                             document.saved_text = saved_text;
                             document.disk_hash = content_hash;
                             document.saved_history_revision = ticket.history_revision;

@@ -630,8 +630,8 @@ impl RepositoryRuntime {
     /// background tabs. Its identity is the document lifetime, not its path.
     ///
     /// The first change is told at once and later ones at most every 200 ms,
-    /// so a file written without pause isn't read without pause. The channel
-    /// holds one change, which stands for all that came meanwhile.
+    /// so a file written without pause starts a bounded number of reads. The
+    /// channel holds one change, which stands for all that came meanwhile.
     pub fn document_subscription(&self, card: CardId) -> iced::Subscription<RepositoryAction> {
         let Some(watch) = &self.document_watch else {
             return iced::Subscription::none();
