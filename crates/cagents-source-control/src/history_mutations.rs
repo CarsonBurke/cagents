@@ -220,12 +220,14 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         if operation != OperationKind::Rebase {
             return Ok(false);
         }
+        let [no_ext_diff, no_textconv] = cagents::repository::git_read::PLAIN_DIFF;
         let command = self.repository.git_read(
             worktree,
             [
                 "diff",
+                no_ext_diff,
+                no_textconv,
                 "--quiet",
-                "--no-ext-diff",
                 // A reset leaves what a submodule has checked out.
                 "--ignore-submodules=all",
             ],
