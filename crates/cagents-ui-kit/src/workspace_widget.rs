@@ -22,7 +22,7 @@ use cosmic::iced::{
 use cosmic::{Element, Renderer, Task, Theme};
 
 use crate::{
-    input_trace::InputTrace,
+    input_trace::{InputTrace, KeyboardPlace},
     interaction::latin_key,
     model::CardId,
     settings::{KeyboardShortcuts, ShortcutBinding, ShortcutKey, format_chords, parse_shortcut},
@@ -842,6 +842,20 @@ pub fn menu_keybind(raw: &str) -> Option<cosmic::widget::menu::KeyBind> {
         }),
     };
     Some(KeyBind { modifiers, key })
+}
+
+impl FocusedPane {
+    /// The pane as shortcuts see it with the keyboard at `keyboard`: a
+    /// terminal keeps no key while something beside it has them.
+    #[must_use]
+    pub fn with_keyboard(self, keyboard: KeyboardPlace) -> Self {
+        match self {
+            Self::Terminal { keeps_shell_keys } => Self::Terminal {
+                keeps_shell_keys: keeps_shell_keys && keyboard == KeyboardPlace::Pane,
+            },
+            other => other,
+        }
+    }
 }
 
 /// The chords that run `action` while `focused` has the keyboard: every
@@ -1717,7 +1731,8 @@ pub fn recordable_shortcut_character(
 }
 
 /// Whether a chord is one a text editor owns, pressed in a pane that can hold
-/// one: undo or redo (primary+Z, primary+Shift+Z, primary+Y) or Select All
+/// one, or while a control beside the panes has the keyboard: undo or redo
+/// (primary+Z, primary+Shift+Z, primary+Y) or Select All
 /// (primary+A), the primary modifier being Ctrl on Linux and Cmd on macOS, in
 /// a chat's message editor, a review comment, a file being edited.
 ///
@@ -1725,19 +1740,22 @@ pub fn recordable_shortcut_character(
 /// focused editor takes it, and the workspace's action bound to the same
 /// chord, such as reopening a closed pane on primary+Shift+Z or one the user
 /// put on primary+A, runs only when nothing there took it
-/// ([`deferred_shortcut_taken`]). A terminal and a browser page are left out:
-/// each takes every key for its program, so the chord would never reach the
-/// workspace.
+/// ([`deferred_shortcut_taken`]). A terminal and a browser page are left out
+/// unless `keyboard` is elsewhere: each takes every key for its program, so
+/// the chord would never reach the workspace.
 pub(crate) fn defers_to_focused_editor(
     key: &keyboard::Key,
     physical_key: keyboard::key::Physical,
     modifiers: keyboard::Modifiers,
     focused: FocusedPane,
+    keyboard: KeyboardPlace,
 ) -> bool {
-    !matches!(
-        focused,
-        FocusedPane::Terminal { .. } | FocusedPane::Browser { .. } | FocusedPane::None
-    ) && crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo())
+    (keyboard != KeyboardPlace::Pane
+        || !matches!(
+            focused,
+            FocusedPane::Terminal { .. } | FocusedPane::Browser { .. } | FocusedPane::None
+        ))
+        && crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo())
         && match latin_key(key, physical_key) {
             Some('z') => true,
             Some('y' | 'a') => !modifiers.shift(),
@@ -1747,11 +1765,13 @@ pub(crate) fn defers_to_focused_editor(
 
 /// Whether the pane's content took a chord the workspace left to it first
 /// ([`defers_to_focused_editor`]), so the workspace's own action for that
-/// chord does not also run.
+/// chord does not also run. A text field in the sidebar or an inspector keeps
+/// such a chord even when it has nothing to do for it.
 pub fn deferred_shortcut_taken(
     event: &keyboard::Event,
     captured: bool,
     focused: FocusedPane,
+    keyboard: KeyboardPlace,
 ) -> bool {
     match event {
         keyboard::Event::KeyPressed {
@@ -1759,7 +1779,10 @@ pub fn deferred_shortcut_taken(
             physical_key,
             modifiers,
             ..
-        } => captured && defers_to_focused_editor(key, *physical_key, *modifiers, focused),
+        } => {
+            (captured || keyboard.in_field())
+                && defers_to_focused_editor(key, *physical_key, *modifiers, focused, keyboard)
+        }
         _ => false,
     }
 }
@@ -2057,6 +2080,7 @@ where
         viewport_width,
         move |width: f32| on_viewport(WorkspaceViewportEvent::Resized(width)),
     )
+    .traced_by(input)
     .with_scroll_input(scroll_input)
     .with_initial_scroll(scroll_id, workspace.camera().offset())
     .with_withheld(withheld)
@@ -3068,6 +3092,8 @@ struct WorkspaceSurface<'a, Message> {
     withheld: ShortcutSet,
     /// The focused card determines which shortcut scopes apply.
     focused_pane: FocusedPane,
+    /// The window's record of where the keyboard is.
+    input: InputTrace,
     /// The strip viewport width the owner already holds, which is what the
     /// enclosing `view` laid this surface's content out against.
     ///
@@ -3174,6 +3200,7 @@ impl<'a, Message> WorkspaceSurface<'a, Message> {
             shortcuts,
             withheld: ShortcutSet::EMPTY,
             focused_pane,
+            input: InputTrace::default(),
             reported_width,
             on_resize: Box::new(on_resize),
             initial_scroll: None,
@@ -3183,6 +3210,13 @@ impl<'a, Message> WorkspaceSurface<'a, Message> {
 
     fn with_initial_scroll(mut self, id: widget::Id, offset: f32) -> Self {
         self.initial_scroll = Some((id, offset));
+        self
+    }
+
+    /// The window's record of its input, which says whether the sidebar or an
+    /// inspector has the keyboard instead of the focused pane.
+    fn traced_by(mut self, input: &InputTrace) -> Self {
+        self.input = input.clone();
         self
     }
 
@@ -3294,6 +3328,11 @@ impl<Message> Widget<Message, Theme, Renderer> for WorkspaceSurface<'_, Message>
         let content_layout = Self::child_layout(layout);
 
         let state = tree.state.downcast_mut::<WorkspaceSurfaceState>();
+        let keyboard = match event {
+            Event::Keyboard(event) => self.input.keyboard(event),
+            _ => KeyboardPlace::Pane,
+        };
+        let focused = self.focused_pane.with_keyboard(keyboard);
         let reserved = match event {
             Event::Keyboard(
                 press @ keyboard::Event::KeyPressed {
@@ -3303,13 +3342,19 @@ impl<Message> Widget<Message, Theme, Renderer> for WorkspaceSurface<'_, Message>
                     ..
                 },
             ) => {
-                is_offered_shortcut_press(press, self.shortcuts, self.focused_pane, self.withheld)
-                    && !defers_to_focused_editor(key, *physical_key, *modifiers, self.focused_pane)
+                is_offered_shortcut_press(press, self.shortcuts, focused, self.withheld)
+                    && !defers_to_focused_editor(key, *physical_key, *modifiers, focused, keyboard)
             }
             _ => false,
         };
-        if state.reserved_keys.routes(event, reserved) {
-            shell.capture_event();
+        // A chord typed in a sidebar field stays out of the pane, even one the
+        // field does nothing with. An inspector keeps its own from the pane.
+        let beside = keyboard == KeyboardPlace::SidebarField
+            && matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { .. }));
+        if state.reserved_keys.routes(event, reserved || beside) {
+            if reserved || !beside {
+                shell.capture_event();
+            }
             return;
         }
         if !should_forward_to_raw_children(shell.is_event_captured()) {

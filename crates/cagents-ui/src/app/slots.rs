@@ -603,6 +603,7 @@ impl Cagents {
         // The terminal's find field answers to what the terminal does, so
         // the chord that opened it finds there again, and to all the rest.
         let in_find = (self.settings.terminal_keeps_shell_keys
+            && !self.input_focus.input_trace.keyboard(event).in_field()
             && self
                 .workspace
                 .focused()
@@ -613,7 +614,7 @@ impl Cagents {
         in_find
             .and_then(|pane| workspace_widget::global_shortcut(event, shortcuts, pane))
             .or_else(|| {
-                workspace_widget::global_shortcut(event, shortcuts, self.focused_pane())
+                workspace_widget::global_shortcut(event, shortcuts, self.pressed_pane(event))
             })
             .filter(|command| !self.withheld_shortcuts().contains(*command))
     }

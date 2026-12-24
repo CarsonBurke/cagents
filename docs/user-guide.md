@@ -234,7 +234,8 @@ determine which models and permissions are available.
 - All other shortcuts act in a terminal too, such as **Alt+Q** for the previous
   pane, **Alt+W** for its width and **Alt+I** for its inspector.
 - **Ctrl+F** finds in the focused chat transcript, editor or web page, in
-  settings, and on a board. In any other pane it searches projects. The
+  settings, and on a board. In any other pane, and in a text field in the
+  sidebar or an inspector, it searches projects. The
   review chords act in pull request and local diff panes.
 - Settings from an older version move to the current defaults wherever they
   still hold an old default; shortcuts you changed are kept. See

@@ -2013,6 +2013,7 @@ fn press_of(chord: &str) -> keyboard::Event {
         "I" => Code::KeyI,
         "S" => Code::KeyS,
         "X" => Code::KeyX,
+        "Z" => Code::KeyZ,
         "1" => Code::Digit1,
         "9" => Code::Digit9,
         other => panic!("{other}"),
@@ -4547,14 +4548,17 @@ fn a_panes_editor_takes_undo_and_redo_before_the_workspace_reopens_a_pane() {
         );
         assert_eq!(messages.contains(&Some(card)), delivered, "{focused:?}");
     }
+    let taken = |event: &keyboard::Event, captured, focused| {
+        deferred_shortcut_taken(event, captured, focused, KeyboardPlace::Pane)
+    };
     // The workspace's action runs only when nothing in the pane took it: in
     // a chat pane whose message editor does not hold the keyboard, Ctrl+Shift+Z
     // still reopens the last closed pane.
-    assert!(deferred_shortcut_taken(&redo, true, FocusedPane::Chat));
-    assert!(!deferred_shortcut_taken(&redo, false, FocusedPane::Chat));
-    assert!(deferred_shortcut_taken(&redo, true, FocusedPane::Other));
-    assert!(!deferred_shortcut_taken(&redo, true, TERMINAL));
-    assert!(!deferred_shortcut_taken(
+    assert!(taken(&redo, true, FocusedPane::Chat));
+    assert!(!taken(&redo, false, FocusedPane::Chat));
+    assert!(taken(&redo, true, FocusedPane::Other));
+    assert!(!taken(&redo, true, TERMINAL));
+    assert!(!taken(
         &redo,
         true,
         FocusedPane::Browser { inspector: false }
@@ -4575,12 +4579,109 @@ fn a_panes_editor_takes_undo_and_redo_before_the_workspace_reopens_a_pane() {
         (chord("a", Code::KeyA, control), true),
         (chord("e", Code::KeyE, control), false),
     ] {
+        assert_eq!(taken(&event, true, FocusedPane::Chat), defers, "{event:?}");
+    }
+}
+
+/// While a field beside the pane has the keyboard, editing chords are its
+/// own, whatever the pane is, and no chord typed there reaches the pane.
+#[cfg(target_os = "linux")] // The default table is the platform's
+#[test]
+fn a_field_beside_the_pane_keeps_editing_chords_and_the_pane_gets_none() {
+    use KeyboardPlace::{InspectorControl, InspectorField, Pane, SidebarField};
+    use cosmic::iced::advanced::clipboard;
+
+    let shortcuts = KeyboardShortcuts::default();
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let viewport = Rectangle::with_size(Size::new(400.0, 300.0));
+    let card = CardId::new();
+    // Whether the pane's side of the window sees the press, and whether the
+    // workspace captures it.
+    for (chord, focused, place, seen, captured) in [
+        ("Ctrl+W", SHELL, Pane, true, false),
+        ("Ctrl+W", SHELL, SidebarField, false, true),
+        ("Ctrl+W", SHELL, InspectorField, false, true),
+        ("Ctrl+W", SHELL, InspectorControl, false, true),
+        ("Ctrl+Shift+Z", SHELL, Pane, false, true),
+        ("Ctrl+Shift+Z", SHELL, SidebarField, false, false),
+        // The inspector is on the pane's side, and keeps its keys from it.
+        ("Ctrl+Shift+Z", SHELL, InspectorField, true, false),
+        (
+            "Ctrl+Shift+Z",
+            FocusedPane::Chat,
+            SidebarField,
+            false,
+            false,
+        ),
+        ("Ctrl+Z", SHELL, SidebarField, false, false),
+        ("Ctrl+Z", SHELL, Pane, true, false),
+    ] {
+        let input = InputTrace::default();
+        input.set_keyboard(place);
+        let mut element: Element<'_, Option<CardId>> = WorkspaceSurface::new(
+            Element::new(KeyProbe(card)),
+            &shortcuts,
+            focused,
+            400.0,
+            |_| None,
+        )
+        .traced_by(&input)
+        .into();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(viewport.size(), viewport.size()),
+        );
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Keyboard(press_of(chord)),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        let was_captured = shell.is_event_captured();
         assert_eq!(
-            deferred_shortcut_taken(&event, true, FocusedPane::Chat),
-            defers,
-            "{event:?}"
+            (messages.contains(&Some(card)), was_captured),
+            (seen, captured),
+            "{chord} with {focused:?} and the keyboard in {place:?}"
         );
     }
+
+    let redo = press_of("Ctrl+Shift+Z");
+    for focused in [SHELL, FocusedPane::Chat, FocusedPane::None] {
+        for field in [SidebarField, InspectorField] {
+            assert!(
+                deferred_shortcut_taken(&redo, false, focused, field),
+                "{focused:?} {field:?}"
+            );
+        }
+        // Any other control there, such as a button, has nothing to redo.
+        assert!(!deferred_shortcut_taken(
+            &redo,
+            false,
+            focused,
+            InspectorControl
+        ));
+        assert!(deferred_shortcut_taken(
+            &redo,
+            true,
+            focused,
+            InspectorControl
+        ));
+    }
+    // Any other shortcut acts from a field too.
+    assert!(!deferred_shortcut_taken(
+        &press_of("Ctrl+W"),
+        false,
+        SHELL,
+        SidebarField
+    ));
 }
 
 /// Alt+Tab and Alt+Shift+Tab step through the workspace switcher from a

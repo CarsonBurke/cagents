@@ -322,7 +322,9 @@ modifiers, joined by `+`. Names are case-insensitive.
 - **Ctrl+A**, **Ctrl+Z**, **Ctrl+Shift+Z** and **Ctrl+Y** go to a focused
   text field or editor first, as Select All, undo and redo, even when an
   action is bound to them; the action runs only when nothing there takes the
-  chord.
+  chord. A text field in the sidebar or an inspector always keeps them.
+- In a text field in the sidebar or an inspector, `find_in_pane` searches
+  projects rather than the pane.
 - `new_terminal`, `close_focused_column`, `search_projects`,
   `previous_column`, and `next_column` need at least one chord. The rest
   including the command palette, pane actions and the six `review_*` actions

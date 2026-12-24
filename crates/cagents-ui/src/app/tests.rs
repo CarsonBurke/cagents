@@ -14189,6 +14189,100 @@ pub(super) fn focused_element(
     run_over(element, task).0
 }
 
+/// Presses a key with `id` holding the keyboard in what `app` draws, as the
+/// window does: the widgets see it first, and then the application.
+fn press_at(app: &mut Cagents, id: widget::Id, event: keyboard::Event) -> Task<Message> {
+    use cosmic::iced::advanced::widget::{Tree, operation::focusable};
+    use cosmic::iced::advanced::{Layout, Shell, clipboard, layout};
+
+    let captured = {
+        let renderer = headless_renderer();
+        let viewport = iced::Rectangle::with_size(iced::Size::new(1600.0, 1200.0));
+        let mut window = cosmic::Application::view(app);
+        let mut tree = Tree::new(&window);
+        let node = window.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        window.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut focusable::focus::<()>(id),
+        );
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        window.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Keyboard(event.clone()),
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        shell.is_event_captured()
+    };
+    app.update(Message::KeyEvent { event, captured })
+}
+
+/// In the sidebar's search, Ctrl+Shift+Z reopens no pane and Ctrl+F leaves
+/// the terminal behind it alone; from the terminal both still act on panes.
+#[test]
+fn shortcuts_in_the_sidebar_search_leave_the_pane_behind_it_alone() {
+    use workspace_widget::GlobalShortcut;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(true);
+    app.sidebar_model.projects.push(restored_sidebar_project(
+        ProjectId::new(),
+        "Fixture",
+        Path::new("/fixture"),
+    ));
+    let card = app.workspace.focused().unwrap();
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(unconnected_surface(directory.path(), TerminalId::new())),
+    );
+    app.settings.terminal_keeps_shell_keys = false;
+    let mut closed = app.card_state(card).unwrap().clone();
+    closed.id = CardId::new();
+    app.recently_closed.push((closed, None));
+    drop(app.update(Message::FocusProjectSearch));
+
+    let press = |character: &str, code, shift: bool| {
+        let mut modifiers = keyboard::Modifiers::COMMAND;
+        if shift {
+            modifiers |= keyboard::Modifiers::SHIFT;
+        }
+        KeyPress::character(character)
+            .code(code)
+            .modifiers(modifiers)
+            .event()
+    };
+    let redo = press("z", keyboard::key::Code::KeyZ, true);
+    let find = press("f", keyboard::key::Code::KeyF, false);
+    let search = sidebar::search_focus_id();
+    assert_eq!(
+        app.offered_global_shortcut(&redo),
+        Some(GlobalShortcut::ReopenPane)
+    );
+
+    drop(press_at(&mut app, search.clone(), redo.clone()));
+    assert_eq!(app.recently_closed.len(), 1, "redo is the field's");
+    let task = press_at(&mut app, search.clone(), find.clone());
+    assert!(!app.terminal_ui.find.contains_key(&card));
+    assert_eq!(focused(&app, task), Some(search));
+
+    let terminal = workspace_widget::card_focus_id(card);
+    drop(press_at(&mut app, terminal.clone(), find));
+    assert!(app.terminal_ui.find[&card].open);
+    drop(app.update(Message::TerminalFind(terminal_ui::Action::Close(card))));
+    drop(press_at(&mut app, terminal, redo));
+    assert!(app.recently_closed.is_empty(), "the closed pane is back");
+}
+
 /// The messages `task` sends once its widget operations have run over what
 /// `app` draws.
 fn messages_over(app: &Cagents, task: Task<Message>) -> Vec<Message> {
