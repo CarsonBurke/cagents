@@ -135,8 +135,9 @@ struct Pane {
     asked_address: Option<String>,
     /// Files from outside the pane are being dragged over the page.
     files_over: bool,
-    /// Files let go of over the page, which it is hearing of first.
-    dropping: Option<Dropping>,
+    /// Files let go of over the page, which it is hearing of first: where,
+    /// and how many more moves it hears there.
+    dropping: Option<(MouseEvent, u8)>,
     /// The person dropped files on the page and hasn't pressed anything since.
     files_dropped: bool,
     /// Download retries requested before CEF created `browser`, drained in
@@ -5071,11 +5072,7 @@ pub fn start_drag(
 pub fn drag_operation(pane: PaneId, operation: DragOperationsMask) {
     let operation = drag_mask(operation);
     let shown = with_host(|host| {
-        let state = host.panes.get_mut(&pane)?;
-        if let Some(dropping) = &mut state.dropping {
-            dropping.accepted = operation != drag::NONE;
-        }
-        let dragging = state.drag.as_mut()?;
+        let dragging = host.panes.get_mut(&pane)?.drag.as_mut()?;
         dragging.drag.set_operation(operation);
         Some(dragging.drag.operation())
     });
@@ -5296,21 +5293,11 @@ fn drag_files(pane: PaneId, at: Option<(f32, f32)>) {
     browser.drag_target_drag_over(Some(&event), copies());
 }
 
-/// Files let go of over a page, which hears of them before it gets them.
-struct Dropping {
-    at: MouseEvent,
-    /// How many moves it has heard of there.
-    moves: u8,
-    /// It takes files there, as it said last.
-    accepted: bool,
-}
-
-/// How long the page has between the moves it hears of before a drop, and how
-/// many it hears of at least: a few frames, for a page that draws where it
-/// takes files once it hears of them. A page that is busy, or takes none
-/// there, has up to half a second.
+/// How long the page has between the moves it hears of before a drop: a few
+/// frames, for a page that draws where it takes files once it hears of them.
+/// Chromium's answer to a move doesn't tell whether the page takes files
+/// there: where none does, it answers that it would open them.
 const DROP_MOVE_MS: i64 = 40;
-const DROP_MOVES: std::ops::Range<u8> = 3..12;
 
 /// Drops files of the person's on their page at `x`, `y` physical pixels,
 /// which gets them as from any drag: with their contents, once it takes the
@@ -5341,19 +5328,15 @@ fn drop_files(pane: PaneId, x: f32, y: f32, paths: &str) {
     browser.drag_target_drag_enter(Some(&mut data), Some(&event), copies());
     with_host(|host| {
         if let Some(state) = host.panes.get_mut(&pane) {
-            state.dropping = Some(Dropping {
-                at: event,
-                moves: 0,
-                accepted: false,
-            });
+            state.dropping = Some((event, 3));
         }
     });
     go_on_dropping(pane);
 }
 
-/// Moves the files being dropped on the page once more, or drops them once it
-/// takes them. A page shown where it takes files only by a move hears the next
-/// one there; the renderer drops nothing where the page takes none.
+/// Moves the files being dropped on the page once more, or drops them. A page
+/// that shows where it takes files only once it hears of some hears the next
+/// move there.
 pub fn go_on_dropping(pane: PaneId) {
     // A page that waits for an answer hears nothing until it has one.
     if with_host(|host| Some(host.panes.get(&pane)?.dialog.is_some())) == Some(true) {
@@ -5362,14 +5345,14 @@ pub fn go_on_dropping(pane: PaneId) {
     }
     let Some((at, last)) = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
-        let dropping = state.dropping.as_mut()?;
-        let last = dropping.moves >= DROP_MOVES.end
-            || dropping.accepted && dropping.moves >= DROP_MOVES.start;
-        dropping.moves += 1;
-        let at = dropping.at.clone();
+        let (at, moves) = state.dropping.as_mut()?;
+        let at = at.clone();
+        let last = *moves == 0;
         if last {
             state.dropping = None;
             state.files_dropped = true;
+        } else {
+            *moves -= 1;
         }
         Some((at, last))
     }) else {
@@ -5385,6 +5368,11 @@ pub fn go_on_dropping(pane: PaneId) {
         let mut task = client::drop_task(pane);
         post_delayed_task(ThreadId::UI, Some(&mut task), DROP_MOVE_MS);
     }
+}
+
+/// The page's process is gone, and with it the files it was hearing of.
+pub fn drop_gone(pane: PaneId) {
+    with_host(|host| host.panes.get_mut(&pane)?.dropping.take());
 }
 
 /// Takes back files the page hasn't got yet: it is hidden, closing or behind

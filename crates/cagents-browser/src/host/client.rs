@@ -833,6 +833,7 @@ wrap_request_handler! {
             error_string: Option<&CefString>,
         ) {
             host::dialog_gone(self.pane.0);
+            host::drop_gone(self.pane.0);
             let detail = text(error_string).unwrap_or_default();
             let reason = format!("the page's process ended ({:?}, code {error_code}) {detail}", status.as_ref());
             host::send(Event::Terminated { pane: self.pane.0, reason: reason.trim_end().to_owned() }, Vec::new());

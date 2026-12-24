@@ -228,9 +228,8 @@ Chromium's subprocesses.
     into the person's own. While they are over the pane, the page hears that
     a file is, so it can show where it takes one; on the drop the UI hands
     the host their paths, the files enter the page anew, with their kinds,
-    which lets its renderer read them, and drop once the page says it takes
-    them there. A page has half a second to say so: one that shows where it
-    takes files only when it hears of some needs a few frames. The page gets
+    which lets its renderer read them, and drop a few frames later, as a page
+    may show where it takes files only once it hears of some. The page gets
     their contents as in any browser, unless it was hidden, left or asked
     something meanwhile. Dropped where the page takes none, they don't open in its
     place, as Chromium would have them do. An agent's page takes none, even
