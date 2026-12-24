@@ -517,17 +517,15 @@ impl Operation for ListFocus {
     }
 }
 
-/// Whether `event` is a key that moves focus between controls. A tooltip
-/// that follows focus watches for them while it has none, to tell a key's
-/// focus from a click's. With Ctrl, Alt or Super held such a key is a
+/// Whether `event` presses a key that moves focus between controls. A
+/// tooltip that follows focus watches for them while it has none, to tell a
+/// key's focus from a click's. With Ctrl, Alt or Super held such a key is a
 /// shortcut: it can open or switch to a pane, which then gives focus to a
-/// control the person didn't move to.
+/// control the person didn't move to. A release doesn't count: the shortcut's
+/// key can be let go after its modifier.
 pub(crate) fn moves_focus(event: &Event) -> bool {
     use cosmic::iced::keyboard::{Event as Keyboard, Key, key::Named};
-    let Event::Keyboard(
-        Keyboard::KeyPressed { key, modifiers, .. } | Keyboard::KeyReleased { key, modifiers, .. },
-    ) = event
-    else {
+    let Event::Keyboard(Keyboard::KeyPressed { key, modifiers, .. }) = event else {
         return false;
     };
     !(modifiers.control() || modifiers.alt() || modifiers.logo())

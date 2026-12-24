@@ -4851,6 +4851,21 @@ fn a_row_without_focus_pointer_or_menu_leaves_keys_alone() {
     }
     assert_eq!(walks(), before, "an idle row walked its controls for a key");
 
+    // Nor does a shortcut, which moves focus to no control of a row's.
+    let mut shortcut = press(
+        keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+        keyboard::key::Code::ArrowDown,
+    );
+    if let Event::Keyboard(keyboard::Event::KeyPressed { modifiers, .. }) = &mut shortcut {
+        *modifiers = keyboard::Modifiers::ALT;
+    }
+    dispatch(&mut element, &mut tree, shortcut, away);
+    assert_eq!(
+        walks(),
+        before,
+        "an idle row walked its controls for Alt+Down"
+    );
+
     // A key that moves focus still reaches its controls: the tooltip of the
     // one it moves focus to watches for it, to open for a key's focus.
     let down = press(

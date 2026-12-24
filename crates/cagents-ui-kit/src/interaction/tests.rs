@@ -677,7 +677,7 @@ enum Step {
     Focus(bool),
     /// A key is pressed and released, after focus has moved.
     Key(cosmic::iced::keyboard::key::Named),
-    /// The same with modifiers held, before focus moves.
+    /// The same with modifiers held for the press and let go before the key.
     Chord(
         cosmic::iced::keyboard::Modifiers,
         cosmic::iced::keyboard::key::Named,
@@ -763,7 +763,7 @@ fn focus_tip_on(mut element: Element<'_, u8>, steps: &[Step]) -> bool {
                             keyboard::key::NativeCode::Unidentified,
                         ),
                         location: Location::Standard,
-                        modifiers,
+                        modifiers: Modifiers::empty(),
                     }),
                 ]
             }
