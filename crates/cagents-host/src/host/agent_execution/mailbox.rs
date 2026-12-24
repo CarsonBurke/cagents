@@ -2097,6 +2097,11 @@ impl Handle {
             let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
             state.delivery_retry_at.take_if(|at| *at <= super::now());
         }
+        // Before the queued prompts, as an agent it cuts off goes on with them.
+        let lost_helper = with_control(host, || {
+            crate::host::chat::retained_actor::settle_lost_helpers(host)
+        })
+        .unwrap_or(false);
         // From the first pass on, something starts what was cut off.
         crate::host::unfinished::runs_changed(host);
         let (queued_failed, deferred) = self.start_queued(host);
@@ -2116,6 +2121,7 @@ impl Handle {
         };
         // A held update fence wakes the courier when it releases.
         let retry = (queued_failed
+            || lost_helper
             || (delivery_failed && update != UpdateWait::Held)
             || update == UpdateWait::Retry
             || !watching_accounts && !limits.is_empty())

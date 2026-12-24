@@ -953,8 +953,13 @@ fn provider(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         // The provider of a held agent still runs, so its work waits for the
         // console to reconnect rather than open the conversation again.
+        // One whose helper died is settled first, once nothing of it runs.
         if state.chat_availability(session.id) == super::chat::Availability::Retiring
             || state.held_agent(session.id).is_some()
+            || state
+                .chats
+                .get(&session.id)
+                .is_some_and(|record| record.handle().lost_helper())
         {
             let target = interrupt.then_some(FollowUpInterrupt::Nothing(
                 "the agent's chat can't be reached now",
@@ -2758,6 +2763,31 @@ pub(super) fn stopped(host: &SharedHost, session: &chat::Session) -> Result<(), 
         announce(host, &registry);
     }
     Ok(())
+}
+
+/// The helper that ran this exact provider died while this daemon kept
+/// running, and nothing of either is left. What its agent was doing goes on
+/// once the conversation is open again, as after a daemon that was lost, or
+/// ends without word of its outcome. The rest is as for [`stopped`].
+pub(super) fn lost(host: &SharedHost, session: &chat::Session) -> Result<(), String> {
+    let instance = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&session.id)
+            .map(|record| record.execution_instance())
+    };
+    // What the provider reported before it died still counts.
+    if let Some(instance) = instance {
+        flush_observations(host, session.id, instance)?;
+    }
+    if let Ok(registry) = registry(host) {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .settle_lost_agent_runs(&HostedSession::Chat(session.clone()), now())?;
+    }
+    stopped(host, session)
 }
 
 /// Whether `chat` was given work, before its conversation was reserved, that
