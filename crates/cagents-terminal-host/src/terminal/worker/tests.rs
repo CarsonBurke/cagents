@@ -7817,6 +7817,39 @@ fn only_a_provider_terminal_credits_cagents_in_its_commits() {
     );
 }
 
+/// Codex refuses a `CODEX_HOME` that doesn't exist, so without this the first
+/// sign-in on a computer fails.
+#[test]
+fn only_a_codex_terminal_creates_the_default_codex_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let user = tempfile::tempdir().unwrap();
+    let default = user.path().join(".codex");
+    let linked = user.path().join("disk/codex");
+    let start = |program: &str, home: &std::path::Path| {
+        let mut command = CommandBuilder::new(program);
+        command.env("HOME", user.path());
+        command.env("CODEX_HOME", home);
+        let launch = LaunchRecipe {
+            program: program.to_owned(),
+            ..env_recipe(BTreeMap::new())
+        };
+        create_default_codex_home(&command, &launch);
+    };
+
+    start("/bin/bash", &default);
+    assert!(!default.exists());
+    start("/usr/bin/codex", &linked);
+    start("/usr/bin/codex", &user.path().join("codex-work"));
+    assert_eq!(std::fs::read_dir(user.path()).unwrap().count(), 0);
+
+    start("/usr/bin/codex", &default);
+    let mode = std::fs::metadata(&default).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    std::fs::write(default.join("auth.json"), "{}").unwrap();
+    start("/usr/bin/codex", &default);
+    assert!(default.join("auth.json").exists());
+}
+
 /// A worker that ends with a request still queued, as one whose program just
 /// died can, answers it by dropping it. An update would wait on it forever.
 #[test]

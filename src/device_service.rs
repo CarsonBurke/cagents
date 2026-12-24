@@ -870,7 +870,7 @@ fn navigation(directory: PathBuf, kind: crate::model::ProjectKind) -> Result<Nav
         .execute(&command, &cancellation)
         .map_err(|error| error.to_string())?;
     if !output.success {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        return Err(crate::repository::git_failure(&command, output).to_string());
     }
     let mut worktrees = parse_navigation(&output.stdout)?;
     if let Some(primary) = worktrees.first_mut().filter(|row| !row.bare)
@@ -1192,7 +1192,7 @@ fn recreate_worktree_command(
         .execute(&list, &CancellationToken::new())
         .map_err(|error| error.to_string())?;
     if !output.success {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        return Err(crate::repository::git_failure(&list, output).to_string());
     }
     let listed = parse_navigation(&output.stdout)?;
     let recorded = listed.iter().find(|worktree| worktree.path == path);

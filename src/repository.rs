@@ -2700,7 +2700,15 @@ pub fn git_failure(command: &CommandSpec, output: ProcessOutput) -> ProcessFailu
         .require_success(&command.program)
         .expect_err("a command that did not succeed is a failure");
     log_git_failure(command, &failure);
-    failure
+    // An older Git's own words are its usage, which names no remedy.
+    match crate::git_requirement::explains(&failure.program, failure.exit_code) {
+        Some(message) => ProcessFailure {
+            kind: ProcessFailureKind::Refused,
+            message,
+            ..failure
+        },
+        None => failure,
+    }
 }
 
 /// Records one failed Git invocation.
