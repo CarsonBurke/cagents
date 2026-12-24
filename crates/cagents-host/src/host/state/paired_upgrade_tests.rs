@@ -711,6 +711,9 @@ fn run_pair(mode: &str) {
             .unwrap();
             let prepared = Store::open(&store_path).unwrap().load().unwrap().unwrap();
             assert!(prepared.chats[0].previous_sources.is_empty());
+            // The view was restarted without its permission options; the
+            // checkpoint still names its launch as recorded.
+            assert_eq!(prepared.terminals[0].recipe, expected_execution);
             finish_upgrade(&replacement).unwrap();
             assert!(current_terminal.is_completed());
             assert!(current_actor.is_completed());

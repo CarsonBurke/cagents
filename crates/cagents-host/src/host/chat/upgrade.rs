@@ -94,7 +94,7 @@ pub(in crate::host) fn paired_upgrade_recipe(
         return Err("The confirmed Codex source account or launch changed before upgrade".into());
     }
     // A checkpoint names the launch as recorded, the form every version reads.
-    // Restoring it leaves out the permission options.
+    // This version leaves the permission options out as it restores it.
     launch
         .terminal_recipe()
         .ok_or_else(|| "The confirmed Codex source has no exact recipe".into())
