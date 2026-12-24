@@ -1169,7 +1169,7 @@ impl Cagents {
         text: String,
         input: Option<&PendingInput>,
     ) -> Task<Message> {
-        if self.ended_terminal(card).is_some() || self.terminal_close_pending(card) {
+        if !self.terminal_takes_input(card) {
             return Task::none();
         }
         let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
@@ -1218,9 +1218,7 @@ impl Cagents {
             if let Some((target, text)) = pending {
                 let current = self.cards.get(card).and_then(|runtime| match runtime {
                     CardRuntime::Terminal(handle)
-                        if target == *card
-                            && self.ended_terminal(*card).is_none()
-                            && !self.terminal_close_pending(*card) =>
+                        if target == *card && self.terminal_takes_input(*card) =>
                     {
                         Some(handle)
                     }

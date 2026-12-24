@@ -1472,16 +1472,14 @@ fn a_terminal_completes_once_what_its_program_left_running_ends() {
     });
     assert!(!shell.terminal.is_completed());
     job.0.signal(libc::SIGKILL).unwrap();
-    shell.wait_for("the terminal to complete by itself", || {
-        shell.terminal.is_completed()
-    });
-    assert!(
+    shell.wait_for("the terminal to report its own end", || {
         shell
             .terminal
             .events()
             .try_iter()
             .any(|event| matches!(event, TerminalEvent::Completed { exit_code: 3, .. }))
-    );
+    });
+    assert!(shell.terminal.is_completed());
 }
 
 #[test]

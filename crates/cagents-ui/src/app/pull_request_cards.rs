@@ -251,9 +251,7 @@ impl Cagents {
             return workspace_widget::FocusedPane::None;
         };
         match self.cards.get(&card) {
-            Some(CardRuntime::Terminal(_))
-                if self.ended_terminal(card).is_none() && !self.terminal_close_pending(card) =>
-            {
+            Some(CardRuntime::Terminal(_)) if self.terminal_takes_input(card) => {
                 workspace_widget::FocusedPane::Terminal {
                     keeps_shell_keys: self.settings.terminal_keeps_shell_keys
                         && !self.finding_in_terminal(card),

@@ -2320,6 +2320,7 @@ fn a_program_that_leaves_a_process_running_keeps_its_output_on_screen() {
     // The pane says it, and nothing else does.
     assert!(app.notices.entries.is_empty());
     assert!(app.ended_terminal(card).is_none());
+    assert!(!app.terminal_takes_input(card));
     let Some(crate::app::pane_retention::TerminalFooterProps::LeftRunning(headline)) =
         app.terminal_footer_props(card, false, false)
     else {
@@ -2343,6 +2344,48 @@ fn a_program_that_leaves_a_process_running_keeps_its_output_on_screen() {
         app.terminal_footer_props(card, false, false),
         Some(crate::app::pane_retention::TerminalFooterProps::Ended(_))
     ));
+}
+
+/// The end of a program that failed is recorded before the terminal knows that
+/// something it started still runs.
+#[test]
+fn a_failed_program_that_leaves_a_process_running_says_so_until_it_ends() {
+    let (mut app, card, mut peer) = fixture();
+    let left_running = |app: &Cagents| match app.terminal_footer_props(card, false, false) {
+        Some(crate::app::pane_retention::TerminalFooterProps::Ended(footer)) => footer.left_running,
+        _ => panic!("the footer says how the program ended"),
+    };
+    let end = |exited: bool| {
+        let (exit_code, signal, intentional) = (3, None, false);
+        Some(if exited {
+            WireTerminalEvent::Exited {
+                exit_code,
+                signal,
+                intentional,
+            }
+        } else {
+            WireTerminalEvent::Completed {
+                exit_code,
+                signal,
+                intentional,
+            }
+        })
+    };
+    apply(&mut app, card, &mut peer, end(true));
+    assert!(!left_running(&app));
+    apply(
+        &mut app,
+        card,
+        &mut peer,
+        Some(WireTerminalEvent::Error {
+            operation: "wait for processes left running".into(),
+            message: "Terminal process cleanup remains unconfirmed".into(),
+        }),
+    );
+    assert!(left_running(&app));
+    assert!(!app.terminal_takes_input(card));
+    apply(&mut app, card, &mut peer, end(false));
+    assert!(!left_running(&app));
 }
 
 #[test]

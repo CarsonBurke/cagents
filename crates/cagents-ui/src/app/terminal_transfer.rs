@@ -173,11 +173,7 @@ fn read_clipboard(remote: bool, explicit: bool) -> iced::Task<ReadResult<Clipboa
 impl Cagents {
     fn live_transfer_terminal(&self, card: CardId) -> Option<&TerminalSurface> {
         match self.cards.get(&card) {
-            Some(CardRuntime::Terminal(handle))
-                if self.ended_terminal(card).is_none() && !self.terminal_close_pending(card) =>
-            {
-                Some(handle)
-            }
+            Some(CardRuntime::Terminal(handle)) if self.terminal_takes_input(card) => Some(handle),
             _ => None,
         }
     }

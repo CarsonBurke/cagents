@@ -572,7 +572,7 @@ impl Cagents {
     ) -> TerminalContentProps {
         let find_entry = self.terminal_ui.find.get(&id);
         let ended = self.ended_terminal(id).is_some();
-        let takes_nothing = ended || self.terminal_left_running(id).is_some();
+        let takes_input = self.terminal_takes_input(id);
         let close_pending = self.terminal_close_pending(id);
         let focus_id = chrome.map_or_else(
             || workspace_widget::card_focus_id(id),
@@ -615,13 +615,9 @@ impl Cagents {
             in_review: self.terminal_ui.review_card == Some(id),
             width_settled: self.workspace.width_is_settled(id),
             working_directory,
-            read_only: takes_nothing
-                || close_pending
-                || (card_focused && self.automation_pane_needs_open(id)),
+            read_only: !takes_input || (card_focused && self.automation_pane_needs_open(id)),
             relaunch_on_submit: ended && !close_pending,
-            accepts_file_drop: !takes_nothing
-                && !close_pending
-                && !self.pane_content_inputs_blocked(id),
+            accepts_file_drop: takes_input && !self.pane_content_inputs_blocked(id),
             selection_reset: find_entry.map_or(0, |find| find.selection_reset),
             select_all_request: find_entry.map_or(0, |find| find.select_all_request),
             find: self.terminal_find_props(id),
