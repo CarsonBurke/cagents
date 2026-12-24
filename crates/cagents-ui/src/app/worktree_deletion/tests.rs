@@ -150,17 +150,18 @@ fn the_notice_says_what_became_of_the_branch() {
         .unwrap()
         .branch
     };
-    let said = |branch| report(&[], &branch).message.to_string();
+    let said = |branch| report(&[], &gone("feature", branch), &[]).message;
     assert_eq!(
         said(delete(Some("feature"), None)),
-        "Worktree and branch deleted."
+        "Deleted worktree feature and its branch."
     );
     assert_eq!(
         said(delete(
             None,
             Some("Branch feature is checked out at /other")
         )),
-        "Worktree deleted, but its branch was kept: Branch feature is checked out at /other."
+        "Deleted worktree feature, but its branch was kept: \
+         Branch feature is checked out at /other."
     );
     let lost = delete_reviewed(
         &subject(),
@@ -169,7 +170,59 @@ fn the_notice_says_what_became_of_the_branch() {
         |_| Err(WorktreeDeletionError::Unanswered("connection lost".into())),
         || Ok(false),
     );
-    assert_eq!(lost.unwrap().branch, BranchOutcome::Unknown);
+    let lost = lost.unwrap().branch;
+    assert_eq!(lost, BranchOutcome::Unknown);
+    assert_eq!(
+        said(lost),
+        "Deleted worktree feature, but cagents couldn't confirm that its branch was too."
+    );
+}
+
+fn gone(label: &str, branch: BranchOutcome) -> Gone {
+    Gone {
+        project: ProjectId::new(),
+        label: label.into(),
+        branch,
+    }
+}
+
+/// Each report is of every deletion that finished so far, by name.
+#[test]
+fn the_notice_names_every_worktree_deleted_together() {
+    use BranchOutcome::{Deleted, Kept, Unknown};
+    let said = |deleted: &[(&str, BranchOutcome)]| {
+        let deleted: Vec<_> = deleted
+            .iter()
+            .map(|(label, branch)| gone(label, branch.clone()))
+            .collect();
+        let (latest, earlier) = deleted.split_last().unwrap();
+        let notice = report(earlier, latest, &[]);
+        assert_eq!(notice.key, Some(NoticeKey::WorktreesDeleted));
+        notice.message
+    };
+    assert_eq!(said(&[("a", Kept)]), "Deleted worktree a; branch kept.");
+    assert_eq!(
+        said(&[("a", Kept), ("b", Kept), ("c", Kept)]),
+        "Deleted 3 worktrees: a, b and c; branches kept."
+    );
+    assert_eq!(
+        said(&[("a", Deleted), ("b", Deleted)]),
+        "Deleted 2 worktrees and their branches: a and b."
+    );
+    assert_eq!(
+        said(&[("a", Kept), ("b", Deleted)]),
+        "Deleted 2 worktrees: a and b. 1 branch was deleted too."
+    );
+    // Its own warning says that nobody knows.
+    assert_eq!(
+        said(&[("a", Unknown), ("b", Kept)]),
+        "Deleted 2 worktrees: a and b."
+    );
+    let several = ["a", "b", "c", "d", "e"].map(|label| (label, Kept));
+    assert_eq!(
+        said(&several),
+        "Deleted 5 worktrees: a, b, c and 2 more; branches kept."
+    );
 }
 
 #[test]
@@ -315,17 +368,24 @@ fn the_notice_names_the_worktree_whose_work_was_saved() {
         let saved = Saved::from_review(&review, Some("refs/snapshot".into()));
         (label.to_owned(), saved.unwrap())
     };
-    assert_eq!(
-        report(&[saved("feature")], &BranchOutcome::Kept)
-            .message
-            .to_string(),
-        "Worktree deleted. Unsaved changes from feature are in a Git snapshot."
+    let (feature, other) = (
+        gone("feature", BranchOutcome::Kept),
+        gone("other", BranchOutcome::Kept),
     );
     assert_eq!(
-        report(&[saved("feature"), saved("other")], &BranchOutcome::Deleted)
-            .message
-            .to_string(),
-        "Worktree and branch deleted. Unsaved work from 2 worktrees is in Git snapshots."
+        report(&[], &feature, &[saved("feature")]).message,
+        "Deleted worktree feature. Unsaved changes are in a Git snapshot."
+    );
+    let earlier = std::slice::from_ref(&feature);
+    assert_eq!(
+        report(earlier, &other, &[saved("feature")]).message,
+        "Deleted 2 worktrees: feature and other. \
+         Unsaved changes from feature are in a Git snapshot."
+    );
+    assert_eq!(
+        report(earlier, &other, &[saved("feature"), saved("other")]).message,
+        "Deleted 2 worktrees: feature and other. \
+         Unsaved work from 2 of them is in Git snapshots."
     );
 }
 
@@ -392,7 +452,11 @@ fn a_lost_answer_is_settled_by_what_git_lists() {
     let done = settle(Ok(false)).unwrap();
     let saved = done.saved.unwrap();
     assert_eq!(saved.refname, None);
-    let notice = report(&[("feature".into(), saved)], &done.branch);
+    let notice = report(
+        &[],
+        &gone("feature", done.branch),
+        &[("feature".into(), saved)],
+    );
     assert!(
         notice
             .details
@@ -461,14 +525,15 @@ fn a_service_from_before_reviews_is_asked_what_it_understands() {
 fn the_notice_says_how_to_get_back_what_was_saved() {
     let saved = |review: Review| Saved::from_review(&review, Some("refs/snapshot".into()));
     // A branch that wasn't deleted is worth a warning, not worth losing these.
-    let kept = BranchOutcome::DeletionFailed("it moved".into());
+    let kept = gone("feature", BranchOutcome::DeletionFailed("it moved".into()));
     let details = |saved: Saved| {
         // It is the only place that says so, so it waits to be read.
         assert!(stays(report(
+            &[],
+            &gone("feature", BranchOutcome::Kept),
             &[("feature".into(), saved.clone())],
-            &BranchOutcome::Kept
         )));
-        let notice = report(&[("feature".into(), saved)], &kept);
+        let notice = report(&[], &kept, &[("feature".into(), saved)]);
         assert!(notice.message.contains("its branch was kept"), "{notice:?}");
         notice.details.unwrap()
     };
@@ -498,7 +563,11 @@ fn the_notice_says_how_to_get_back_what_was_saved() {
         inspection.nested = vec!["vendor/".into()];
     });
     assert_eq!(saved(discarded), None);
-    assert!(!stays(report(&[], &BranchOutcome::Kept)));
+    assert!(!stays(report(
+        &[],
+        &gone("feature", BranchOutcome::Kept),
+        &[]
+    )));
 }
 
 /// Whether the notice is still there however long nobody dismisses it.

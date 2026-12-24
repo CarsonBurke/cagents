@@ -49,8 +49,16 @@ fn offered(app: &Cagents) -> Vec<String> {
 }
 
 fn offer(app: &mut Cagents, deleted: Vec<Deleted>) -> Option<uuid::Uuid> {
-    let notice =
-        worktree_deletion::report(&saved(&deleted), &worktree_deletion::BranchOutcome::Kept);
+    let gone: Vec<_> = deleted
+        .iter()
+        .map(|deleted| worktree_deletion::Gone {
+            project: deleted.project,
+            label: deleted.label.clone(),
+            branch: worktree_deletion::BranchOutcome::Kept,
+        })
+        .collect();
+    let (latest, earlier) = gone.split_last().unwrap();
+    let notice = worktree_deletion::report(earlier, latest, &saved(&deleted));
     let notice = app.offer_worktree_restore(notice, deleted);
     let key = notice.key.clone();
     app.report_notice(notice);

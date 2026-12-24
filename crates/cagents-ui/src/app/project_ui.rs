@@ -119,8 +119,10 @@ pub struct State {
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<WorktreeId, String>,
     /// What the daemon says deleting each worktree would lose.
     deletion_checks: Checks,
-    /// Where finished deletions saved unsaved work, for the notice that
-    /// reports them, since the last time none was running.
+    /// The finished deletions, for the notice that reports them, since the
+    /// last time none was running.
+    pub(super) deleted: Vec<worktree_deletion::Gone>,
+    /// Where they saved unsaved work.
     pub(super) saved_work: Vec<worktree_restore::Deleted>,
     pub(super) restorable: worktree_restore::Offers,
     editors: Vec<crate::external_editor::Editor>,
@@ -2346,12 +2348,22 @@ impl Cagents {
                                 saved,
                             }
                         }));
-                        let deleted = self.project_ui.saved_work.clone();
+                        let latest = worktree_deletion::Gone {
+                            project: target.project,
+                            label: target.label.clone(),
+                            branch: done.branch,
+                        };
+                        let saved = self.project_ui.saved_work.clone();
                         let notice = worktree_deletion::report(
-                            &worktree_restore::saved(&deleted),
-                            &done.branch,
+                            &self.project_ui.deleted,
+                            &latest,
+                            &worktree_restore::saved(&saved),
                         );
-                        self.status = Some(self.offer_worktree_restore(notice, deleted));
+                        self.project_ui.deleted.push(latest);
+                        if notice.severity == NoticeSeverity::Success {
+                            self.resolve_notice(NoticeKey::WorktreesDeleted);
+                        }
+                        self.status = Some(self.offer_worktree_restore(notice, saved));
                         if kept {
                             self.report_kept_chat_work();
                         }
@@ -2453,6 +2465,7 @@ impl Cagents {
         self.resolve_notice(NoticeKey::WorktreeDelete(id));
         let capture = self.capture_worktree_removal(&target);
         if !self.project_ui.deletion_running() {
+            self.project_ui.deleted.clear();
             self.project_ui.saved_work.clear();
         }
         self.project_ui.deletions.insert(

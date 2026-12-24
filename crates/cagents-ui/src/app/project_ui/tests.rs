@@ -4087,6 +4087,51 @@ fn the_notice_keeps_naming_the_snapshots_of_a_groups_earlier_deletions() {
     }
 }
 
+/// Worktrees deleted together are reported by name in one notice, however
+/// many finish one after another.
+#[test]
+fn worktrees_deleted_together_are_named_in_one_notice() {
+    let (mut app, _directory, project, [first, second]) = two_worktrees();
+    let delete = |app: &mut Cagents, ids: &[WorktreeId]| {
+        for id in ids {
+            let consent = Answer::clean().consent(false).unwrap();
+            drop(app.delete_selected_worktree(project, *id, consent));
+        }
+        let mut said = Vec::new();
+        for id in ids {
+            let target = app.project_ui.deletions[id].target.clone();
+            let _ = app.update(Message::ProjectUi(Action::Deleted {
+                capture: Box::new(app.capture_worktree_removal(&target)),
+                target,
+                result: Ok(Box::default()),
+            }));
+            let mut standing = app
+                .notices
+                .recent()
+                .filter(|entry| entry.notice.key == Some(NoticeKey::WorktreesDeleted));
+            said.push(standing.next().unwrap().notice.message.clone());
+            assert!(
+                standing.next().is_none(),
+                "one report takes the other's place"
+            );
+        }
+        said
+    };
+    assert_eq!(
+        delete(&mut app, &[first.id, second.id]),
+        [
+            "Deleted worktree first; branch kept.",
+            "Deleted 2 worktrees: first and second; branches kept."
+        ]
+    );
+    // What was reported before is no part of the next one.
+    app.sidebar_model.projects[0].worktrees.push(first.clone());
+    assert_eq!(
+        delete(&mut app, &[first.id]),
+        ["Deleted worktree first; branch kept."]
+    );
+}
+
 /// What pressing Enter would press: the keyboard is on `held` when an answer
 /// arrives and `task` runs in `dialog`.
 fn enter_lands_on(

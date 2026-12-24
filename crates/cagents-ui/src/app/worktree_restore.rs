@@ -192,6 +192,11 @@ impl Cagents {
                 self.project_ui
                     .saved_work
                     .retain(|saved| !deleted.contains(saved));
+                self.project_ui.deleted.retain(|gone| {
+                    !deleted.iter().any(|deleted| {
+                        deleted.project == gone.project && deleted.label == gone.label
+                    })
+                });
                 self.status = Some(TransientNotice::progress(
                     Raised::Asked,
                     NoticeKey::WorktreeRestore(offer),

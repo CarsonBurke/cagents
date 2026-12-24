@@ -790,49 +790,93 @@ pub(super) fn older_device_note(several: bool) -> String {
     )
 }
 
-/// How the window reports a finished deletion and what became of its
-/// `branch`, with the unsaved work every recent one `saved`. Several can
-/// finish together, so it names whose work that is.
-pub(super) fn report(saved: &[(String, Saved)], branch: &BranchOutcome) -> TransientNotice {
-    let deleted = match branch {
-        BranchOutcome::DeletionFailed(error) => {
-            return with_retrieval(
-                TransientNotice::warning(
-                    Raised::Asked,
-                    format!(
-                        "Worktree deleted, but its branch was kept: {}.",
-                        error.trim_end_matches('.')
-                    ),
-                ),
-                saved,
-            );
+/// A worktree a finished deletion removed, as its notice names it.
+#[derive(Debug, Clone)]
+pub(super) struct Gone {
+    pub(super) project: ProjectId,
+    /// Its name in the sidebar.
+    pub(super) label: String,
+    pub(super) branch: BranchOutcome,
+}
+
+/// How the window reports that `latest` is gone, together with the `earlier`
+/// ones deleted alongside it and the unsaved work any of them `saved`. Several
+/// finish one after another, so each report is of all of them so far. What
+/// went wrong is of the latest alone.
+pub(super) fn report(
+    earlier: &[Gone],
+    latest: &Gone,
+    saved: &[(String, Saved)],
+) -> TransientNotice {
+    let label = &latest.label;
+    let problem = match &latest.branch {
+        BranchOutcome::DeletionFailed(error) => Some(format!(
+            "Deleted worktree {label}, but its branch was kept: {}.",
+            error.trim_end_matches('.')
+        )),
+        BranchOutcome::Unknown => Some(format!(
+            "Deleted worktree {label}, but cagents couldn't confirm that its branch was too."
+        )),
+        BranchOutcome::Kept | BranchOutcome::Deleted => None,
+    };
+    if let Some(problem) = problem {
+        return with_retrieval(TransientNotice::warning(Raised::Asked, problem), saved);
+    }
+    let deleted = if earlier.is_empty() {
+        match latest.branch {
+            BranchOutcome::Deleted => format!("Deleted worktree {label} and its branch."),
+            _ if saved.is_empty() => format!("Deleted worktree {label}; branch kept."),
+            _ => format!("Deleted worktree {label}."),
         }
-        BranchOutcome::Unknown => {
-            return with_retrieval(
-                TransientNotice::warning(
-                    Raised::Asked,
-                    "Worktree deleted, but cagents couldn't confirm that its branch was too.",
-                ),
-                saved,
-            );
+    } else {
+        let all = || earlier.iter().chain([latest]);
+        let labels: Vec<_> = all().map(|gone| gone.label.as_str()).collect();
+        let (n, names) = (labels.len(), named(&labels, 0));
+        let branches = all()
+            .filter(|gone| gone.branch == BranchOutcome::Deleted)
+            .count();
+        let unknown = all().any(|gone| gone.branch == BranchOutcome::Unknown);
+        if branches == n {
+            format!("Deleted {n} worktrees and their branches: {names}.")
+        } else if branches > 0 {
+            format!(
+                "Deleted {n} worktrees: {names}. {} deleted too.",
+                count(branches, "branch was", "branches were")
+            )
+        } else if saved.is_empty() && !unknown {
+            format!("Deleted {n} worktrees: {names}; branches kept.")
+        } else {
+            format!("Deleted {n} worktrees: {names}.")
         }
-        BranchOutcome::Kept => "Worktree deleted",
-        BranchOutcome::Deleted => "Worktree and branch deleted",
     };
     let message = match saved {
-        [] if *branch == BranchOutcome::Kept => format!("{deleted}; branch kept."),
-        [] => format!("{deleted}."),
-        [(label, one)] => format!(
-            "{deleted}. Unsaved {} from {label} {} in a Git snapshot.",
-            if one.commits { "work" } else { "changes" },
-            if one.commits { "is" } else { "are" },
-        ),
+        [] => deleted,
+        [(label, one)] => {
+            let (what, are) = if one.commits {
+                ("work", "is")
+            } else {
+                ("changes", "are")
+            };
+            // Named already when it is the only one.
+            let from = if earlier.is_empty() && *label == latest.label {
+                String::new()
+            } else {
+                format!(" from {label}")
+            };
+            format!("{deleted} Unsaved {what}{from} {are} in a Git snapshot.")
+        }
         several => format!(
-            "{deleted}. Unsaved work from {} worktrees is in Git snapshots.",
+            "{deleted} Unsaved work from {} of them is in Git snapshots.",
             several.len()
         ),
     };
-    with_retrieval(TransientNotice::success(Raised::Asked, message), saved)
+    let notice = TransientNotice::success(Raised::Asked, message);
+    if saved.is_empty() {
+        // The next report names these too, so it takes this one's place.
+        notice.with_key(NoticeKey::WorktreesDeleted)
+    } else {
+        with_retrieval(notice, saved)
+    }
 }
 
 /// Adds how to get back what finished deletions saved, which no later notice
