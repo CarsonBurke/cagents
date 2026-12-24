@@ -322,6 +322,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
             shell.request_redraw();
         }
         if dismissing {
+            // Now, not at the next event: a second Escape is asked about
+            // before it reaches this widget.
+            tree.state.downcast_mut::<MenuItems>().open = false;
             shell.capture_event();
             shell.request_redraw();
         }
