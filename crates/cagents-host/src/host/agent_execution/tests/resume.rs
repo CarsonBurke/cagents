@@ -1024,8 +1024,8 @@ fn assert_boot_leaves_automation_chat_stopped(workspace_visible: bool) {
     assert_eq!(stopped_ids(&host).is_empty(), !workspace_visible);
 }
 
-/// An agent in a terminal, shown in a pane, whose computer restarted: what it
-/// ran in, its console, and the daemon of the next boot.
+/// An agent in a terminal whose computer restarted: what it ran in, its
+/// console, and the daemon of the next boot.
 #[cfg(target_os = "linux")]
 struct EndedConsole {
     root: std::path::PathBuf,
@@ -1036,7 +1036,7 @@ struct EndedConsole {
 }
 
 #[cfg(target_os = "linux")]
-fn console_ended_with_the_computer() -> EndedConsole {
+fn console_ended_with_the_computer(in_a_pane: bool) -> EndedConsole {
     use crate::{model::CardId, workspace_model::views::Pane};
 
     let (host, mut request, path) = fixture();
@@ -1064,22 +1064,24 @@ fn console_ended_with_the_computer() -> EndedConsole {
                 HostedSession::Chat(session.clone()),
             )
             .unwrap();
-        store
-            .apply(&ModelEdit::SeedView {
-                scope: agent.placement,
-                closed: Vec::new(),
-                panes: vec![Pane {
-                    id: pane_id,
-                    title: "Saved agent console".into(),
-                    user_title: None,
-                    agent_title: None,
-                    pending_terminal_start: false,
-                    width_fraction: 1.0,
-                    kind: CardKind::Terminal(console.clone()),
-                    scope: None,
-                }],
-            })
-            .unwrap();
+        if in_a_pane {
+            store
+                .apply(&ModelEdit::SeedView {
+                    scope: agent.placement,
+                    closed: Vec::new(),
+                    panes: vec![Pane {
+                        id: pane_id,
+                        title: "Saved agent console".into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 1.0,
+                        kind: CardKind::Terminal(console.clone()),
+                        scope: None,
+                    }],
+                })
+                .unwrap();
+        }
         console
     };
     let terminal = host.lock().unwrap().terminals[&console.id].handle.clone();
@@ -1113,7 +1115,7 @@ fn an_agent_whose_console_ended_with_the_computer_reopens_with_another() {
         session,
         console,
         host,
-    } = console_ended_with_the_computer();
+    } = console_ended_with_the_computer(true);
     let pane_id = crate::model::CardId::from_uuid(agent_id.as_uuid());
     opt_in(true);
     let pass = ran(after_boot(&host));
@@ -1188,7 +1190,7 @@ fn after_a_reboot_the_pane_of_an_agent_in_a_terminal_shows_its_conversation() {
     {
         return;
     }
-    let ended = console_ended_with_the_computer();
+    let ended = console_ended_with_the_computer(true);
     let host = &ended.host;
     let shown = || {
         let store = registry(host).unwrap();
@@ -1260,6 +1262,58 @@ fn after_a_reboot_the_pane_of_an_agent_in_a_terminal_shows_its_conversation() {
         std::fs::read_to_string(ended.root.join("spawns")).unwrap(),
         "spawn\nspawn\n"
     );
+}
+
+/// A window finds an agent in a terminal by its console until a pane shows it.
+#[cfg(target_os = "linux")]
+#[test]
+fn after_a_reboot_an_agent_no_pane_shows_keeps_its_console() {
+    if isolated_with_console_cli(
+        "host::agent_execution::tests::resume::after_a_reboot_an_agent_no_pane_shows_keeps_its_console",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let ended = console_ended_with_the_computer(false);
+    crate::host::agent_execution::resume_after_boot(Arc::downgrade(&ended.host));
+    let store = registry(&ended.host).unwrap();
+    let agent = store.lock().unwrap().agent(ended.agent).unwrap();
+    assert!(
+        agent
+            .console
+            .is_some_and(|kept| kept.id == ended.console.id)
+    );
+}
+
+/// With the setting on, a conversation whose terminal ended with the computer
+/// goes on in its pane, as one that had none does.
+#[cfg(target_os = "linux")]
+#[test]
+fn after_a_reboot_an_agent_whose_terminal_ended_resumes_when_asked_to() {
+    if isolated_with_console_cli(
+        "host::agent_execution::tests::resume::after_a_reboot_an_agent_whose_terminal_ended_resumes_when_asked_to",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let ended = console_ended_with_the_computer(true);
+    opt_in(true);
+    crate::host::agent_execution::resume_after_boot(Arc::downgrade(&ended.host));
+    let resumed = session_of(&ended.host, ended.agent);
+    assert_eq!(
+        resumed.proof.as_ref(),
+        Some(ended.host.lock().unwrap().proof())
+    );
+    assert_eq!(
+        std::fs::read_to_string(ended.root.join("spawns")).unwrap(),
+        "spawn\nspawn\n"
+    );
+    let store = registry(&ended.host).unwrap();
+    let pane = crate::model::CardId::from_uuid(ended.agent.as_uuid());
+    let view = store.lock().unwrap().pane_view(pane).unwrap().unwrap();
+    assert!(matches!(&view.panes[0].kind, CardKind::Chat(chat) if chat.id == resumed.id));
 }
 
 /// The first daemon of a boot cannot tell whether a conversation this boot
