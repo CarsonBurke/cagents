@@ -5529,8 +5529,8 @@ fn wheel_key_tap_does_not_release_a_physical_arrow_key() {
 }
 
 #[test]
-fn wheel_key_repeat_keeps_the_physical_release_obligation_after_a_mode_change() {
-    let (mut worker, _) = capture_worker();
+fn a_key_held_through_a_mode_change_ends_with_its_one_release() {
+    let (mut worker, events) = capture_worker();
     worker.test_write_budget = Some(0);
     worker.terminal.vt_write(b"\x1b[?1049h");
 
@@ -5544,17 +5544,57 @@ fn wheel_key_repeat_keeps_the_physical_release_obligation_after_a_mode_change() 
     assert_eq!(worker.pending_input.front(), b"\x1b[1;1:2B");
     worker.pending_input.consume(b"\x1b[1;1:2B".len());
 
-    // Legacy encoding can no longer express the release owed by the repeat.
+    // Legacy encoding has no release, so the one the view sends is the last
+    // of the hold, and the child is told nothing.
     worker.terminal.vt_write(b"\x1b[<u");
     worker.handle_command(arrow(KeyAction::Release));
-    assert!(worker.pending_input.has_held_input());
-    assert!(worker.input_drained_for_handoff().is_err());
-
-    worker.terminal.vt_write(b"\x1b[>2u");
-    worker.handle_command(arrow(KeyAction::Release));
-    assert_eq!(worker.pending_input.front(), b"\x1b[1;1:3B");
-    worker.pending_input.consume(b"\x1b[1;1:3B".len());
+    assert!(worker.pending_input.is_empty());
+    assert!(!worker.pending_input.has_held_input());
     assert!(worker.input_drained_for_handoff().is_ok());
+    assert!(
+        !events
+            .try_iter()
+            .any(|event| matches!(event, TerminalEvent::Error { .. }))
+    );
+    worker.run();
+}
+
+/// As when a click on a full-screen program's own Quit button ends it: the
+/// button comes up after the program stopped asking for the mouse.
+#[test]
+fn a_mouse_button_released_after_reporting_ends_is_no_failure() {
+    let (mut worker, events) = capture_worker();
+    worker.test_write_budget = Some(0);
+    worker.terminal.vt_write(b"\x1b[?1000h\x1b[?1006h");
+    let click = |action| {
+        Command::Mouse(MouseInput {
+            action,
+            button: Some(MouseButton::Left),
+            modifiers: KeyModifiers::default(),
+            x: 25.0,
+            y: 45.0,
+            screen_width: 800,
+            screen_height: 600,
+            cell_width: 10,
+            cell_height: 20,
+            any_button_pressed: action != MouseAction::Release,
+        })
+    };
+    worker.handle_command(click(MouseAction::Press));
+    let sent = worker.pending_input.len();
+    assert_ne!(sent, 0);
+    worker.pending_input.consume(sent);
+    assert!(worker.pending_input.owes_release());
+
+    worker.terminal.vt_write(b"\x1b[?1006l\x1b[?1000l");
+    worker.handle_command(click(MouseAction::Release));
+    assert!(worker.pending_input.is_empty());
+    assert!(!worker.pending_input.has_held_input());
+    assert!(
+        !events
+            .try_iter()
+            .any(|event| matches!(event, TerminalEvent::Error { .. }))
+    );
     worker.run();
 }
 
