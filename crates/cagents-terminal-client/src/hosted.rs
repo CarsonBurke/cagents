@@ -202,6 +202,11 @@ impl std::fmt::Display for TerminalCommandRefusal {
 
 impl std::error::Error for TerminalCommandRefusal {}
 
+/// The operation of the [`TerminalEvent::InputNotice`] for typing that was
+/// under way when the connection dropped.
+pub const LOST_TYPING: &str = "lose terminal typing";
+const MOUSE_INPUT: &str = "send terminal mouse input";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputRejectionReason {
     Refused(TerminalCommandRefusal),
@@ -915,7 +920,7 @@ impl ClientCommand {
             Self::Input(_) => "write terminal input",
             Self::Paste(..) => "paste into terminal",
             Self::Key(_) => "send terminal key",
-            Self::Mouse(_) => "send terminal mouse input",
+            Self::Mouse(_) => MOUSE_INPUT,
             Self::Focus(_) => "set terminal focus",
             Self::Resize(_) => "resize terminal",
             Self::Scroll(_) => "scroll terminal",
@@ -931,6 +936,10 @@ impl ClientCommand {
             Self::ShutdownTerminal(_) => "shutdown terminal",
             Self::Stop => "detach terminal",
         }
+    }
+
+    fn is_typed(&self) -> bool {
+        matches!(self, Self::Input(_) | Self::Paste(..) | Self::Key(_))
     }
 
     fn belongs_to_connection(&self, connected_at: Instant) -> bool {
@@ -1678,6 +1687,12 @@ enum PendingRequest {
     Shutdown(Sender<()>),
 }
 
+impl PendingRequest {
+    fn is_typed(&self) -> bool {
+        matches!(self, Self::Input(operation) if *operation != MOUSE_INPUT)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConnectionEnd {
     Retry,
@@ -1829,6 +1844,10 @@ fn client_loop(
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
     let mut carried = None;
     let mut reconnect_started = None;
+    let mut pending = BTreeMap::new();
+    // Something typed may not have arrived. What was typed after it, before
+    // the reader could see that, must not run without it.
+    let mut typing_lost = false;
     let mut verified_device_identity = false;
     let connection = ConnectionContext {
         socket,
@@ -1847,17 +1866,31 @@ fn client_loop(
         let end = serve_connection(
             &connection,
             &mut carried,
+            &mut pending,
+            &mut typing_lost,
             &mut verified_device_identity,
             || {
                 reconnect_started = None;
                 reconnect_delay = INITIAL_RECONNECT_DELAY;
             },
         );
+        // Dropped now: a caller waiting on one of these learns that way.
+        let typing_unanswered = std::mem::take(&mut pending)
+            .values()
+            .any(PendingRequest::is_typed);
         published.invalidate_activity();
         let _ = published.observe_agent_activity(&events, None);
         match end {
             ConnectionEnd::Stop => break,
             ConnectionEnd::Retry => {
+                if typing_unanswered && !typing_lost {
+                    typing_lost = true;
+                    let _ = events.try_send(TerminalEvent::InputNotice {
+                        operation: LOST_TYPING,
+                        message: String::new(),
+                    });
+                    published.request_semantic_wake();
+                }
                 let started = reconnect_started.get_or_insert_with(Instant::now);
                 if started.elapsed() >= ATTACHMENT_TIMEOUT {
                     reject_handshake(
@@ -2118,6 +2151,8 @@ fn publish_attached_terminal(
 fn serve_connection(
     context: &ConnectionContext<'_>,
     carried: &mut Option<ClientCommand>,
+    pending: &mut BTreeMap<u64, PendingRequest>,
+    typing_lost: &mut bool,
     verified_device_identity: &mut bool,
     mut did_attach: impl FnMut(),
 ) -> ConnectionEnd {
@@ -2594,7 +2629,6 @@ fn serve_connection(
     // its reader. EOF/retry must retire currentness before that join can wait.
     let _connected_attachment = CurrentAttachment(published);
 
-    let mut pending = BTreeMap::new();
     let mut snapshot_pending = false;
     let mut last_acknowledgement = 0;
 
@@ -2645,7 +2679,7 @@ fn serve_connection(
             connection.writer(),
             &proof,
             &mut next_request_id,
-            &mut pending,
+            pending,
             kind,
             request,
         )
@@ -2684,7 +2718,7 @@ fn serve_connection(
                 connection.writer(),
                 &proof,
                 &mut next_request_id,
-                &mut pending,
+                pending,
                 PendingRequest::Command("restore hosted terminal visibility"),
                 ClientRequest::SetVisibility {
                     terminal_id,
@@ -2700,7 +2734,7 @@ fn serve_connection(
                     connection.writer(),
                     &proof,
                     &mut next_request_id,
-                    &mut pending,
+                    pending,
                     PendingRequest::Command("restore terminal output observation"),
                     request,
                 )
@@ -2737,7 +2771,11 @@ fn serve_connection(
             };
             let mut command = match command {
                 Ok(command) => command,
-                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Empty) => {
+                    // From here on the reader sees what arrived.
+                    *typing_lost &= !attached;
+                    break;
+                }
                 Err(TryRecvError::Disconnected) => ClientCommand::Stop,
             };
             command = coalesce_client_scroll_command(command, commands, carried);
@@ -2751,7 +2789,8 @@ fn serve_connection(
                 connection.close();
                 return ConnectionEnd::Stop;
             }
-            if !command.belongs_to_connection(connected_at) {
+            if !command.belongs_to_connection(connected_at) || (*typing_lost && command.is_typed())
+            {
                 continue;
             }
             let operation = command.operation();
@@ -2775,7 +2814,7 @@ fn serve_connection(
                 connection.writer(),
                 &proof,
                 &mut next_request_id,
-                &mut pending,
+                pending,
                 pending_kind,
                 command.into_request(terminal_id),
             )
@@ -2792,7 +2831,7 @@ fn serve_connection(
                     connection.writer(),
                     &proof,
                     &mut next_request_id,
-                    &mut pending,
+                    pending,
                     PendingRequest::Acknowledge,
                     ClientRequest::AcknowledgeRedraw {
                         terminal_id,
@@ -3002,7 +3041,7 @@ fn serve_connection(
                                 connection.writer(),
                                 &proof,
                                 &mut next_request_id,
-                                &mut pending,
+                                pending,
                                 PendingRequest::Snapshot,
                                 ClientRequest::Snapshot {
                                     terminal_id,
@@ -3120,7 +3159,7 @@ fn serve_connection(
                         connection.writer(),
                         &proof,
                         &mut next_request_id,
-                        &mut pending,
+                        pending,
                         PendingRequest::Spawn,
                         spawn.request(published.is_visible()),
                     )
@@ -3232,7 +3271,7 @@ fn serve_connection(
                         connection.writer(),
                         &proof,
                         &mut next_request_id,
-                        &mut pending,
+                        pending,
                         PendingRequest::Snapshot,
                         ClientRequest::Snapshot {
                             terminal_id,
@@ -3255,7 +3294,7 @@ fn serve_connection(
                         connection.writer(),
                         &proof,
                         &mut next_request_id,
-                        &mut pending,
+                        pending,
                         PendingRequest::Snapshot,
                         ClientRequest::Snapshot {
                             terminal_id,
@@ -3293,7 +3332,7 @@ fn serve_connection(
                         connection.writer(),
                         &proof,
                         &mut next_request_id,
-                        &mut pending,
+                        pending,
                         PendingRequest::Snapshot,
                         ClientRequest::Snapshot {
                             terminal_id,
@@ -3357,9 +3396,9 @@ fn send_request(
         tracing::debug!(target: "cagents::terminal_input", %terminal_id, request_id,
             stage = "rpc_write", origin, bytes, outcome = if result.is_ok() { "written" } else { "failed" });
     }
-    result?;
+    // Some of it may have been written even so.
     pending.insert(request_id, kind);
-    Ok(())
+    result
 }
 
 fn is_timeout(error: &io::Error) -> bool {

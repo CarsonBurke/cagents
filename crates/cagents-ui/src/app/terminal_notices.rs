@@ -121,6 +121,9 @@ pub(super) fn input_notice(
             "Couldn't interrupt the program in {pane}. Try again."
         ))
         .with_details(message),
+        cagents_terminal_client::LOST_TYPING => TransientNotice::warning(Raised::Asked, format!(
+            "The connection dropped while you were typing in {pane}. Check what arrived: nothing after the drop was sent."
+        )),
         // How much is waiting.
         _ => TransientNotice::warning(Raised::Asked, format!(
             "{pane} isn't reading input, so what was sent to it is waiting. Interrupting it discards what hasn't been sent."
@@ -371,6 +374,15 @@ mod tests {
         assert_eq!(canceled.details, None, "the worker's words only repeat it");
         assert_eq!(canceled.raised, Raised::Asked);
         assert_eq!(canceled.key, Some(key(card, TerminalTopic::Input)));
+
+        let lost = input_notice(
+            card,
+            PANE,
+            cagents_terminal_client::LOST_TYPING,
+            String::new(),
+        );
+        assert!(lost.message.contains("while you were typing in “zsh 1”"));
+        assert_eq!(lost.details, None);
 
         let waiting = input_notice(
             card,
