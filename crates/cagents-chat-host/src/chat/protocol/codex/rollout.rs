@@ -33,8 +33,8 @@ use crate::chat::{
     ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role, ToolStatus,
 };
 
-/// About how much of a rollout one page of a saved conversation covers. Turns
-/// stay whole, so one can cover more.
+/// About how much of a rollout is read at a time for a page of a saved
+/// conversation. Turns stay whole, so one read can cover more.
 const PAGE_BYTES: u64 = 1024 * 1024;
 /// How many items a page holds before it stops taking in earlier turns.
 const PAGE_ITEMS: usize = 100;
