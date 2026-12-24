@@ -279,15 +279,23 @@ fn disk(path: &std::ffi::CStr) -> Option<Disk> {
     (total > 0).then_some(Disk { used, total })
 }
 
-/// The total a disk reaches at the present size of its files, when the room
-/// for its file records, of which `records` says what is used and there is,
-/// runs out before the room for their content does. Many small files, such as
-/// the checkouts of a hundred worktrees, fill it first, and then nothing more
-/// can be written although `df` still counts space.
+/// The total a disk reaches at the present size of its files, once the room
+/// for its file records, of which `records` says what is used and there is, is
+/// within a twentieth of running out before the room for their content does.
+/// Many small files, such as the checkouts of a hundred worktrees, fill it
+/// first, and then nothing more can be written. Btrfs itself says so only at
+/// the very end, by counting no space as available.
+///
+/// It gives records more room only when some four fifths of what they have is
+/// used, so until then a high share says nothing about the disk.
 #[cfg(all(feature = "host", target_os = "linux"))]
 fn total_with_records(used: u64, total: u64, records: (u64, u64)) -> u64 {
     let (records_used, records_total) = (u128::from(records.0), u128::from(records.1));
-    if records_used == 0 || records_used * u128::from(total) <= u128::from(used) * records_total {
+    let running_out = records_used * 20 >= records_total * 19;
+    if records_used == 0
+        || !running_out
+        || records_used * u128::from(total) <= u128::from(used) * records_total
+    {
         return total;
     }
     u64::try_from(u128::from(used) * records_total / records_used)
@@ -726,7 +734,11 @@ mod tests {
         const GB: u64 = 1_000_000_000;
         // Room for records runs out at the size the files have now.
         assert_eq!(total_with_records(600, 1000, (100, 100)), 600);
-        assert_eq!(total_with_records(600, 1000, (90, 100)), 666);
+        assert_eq!(total_with_records(600, 1000, (96, 100)), 625);
+        // Btrfs lets the room it gave records fill this far before it gives
+        // them more, on a disk that is nowhere near full.
+        assert_eq!(total_with_records(250, 500, (90, 100)), 500);
+        assert_eq!(total_with_records(318, 1000, (38, 100)), 1000);
         // The room for content is the tighter one, or there are no records.
         assert_eq!(total_with_records(600, 1000, (60, 100)), 1000);
         assert_eq!(total_with_records(600, 1000, (10, 100)), 1000);
