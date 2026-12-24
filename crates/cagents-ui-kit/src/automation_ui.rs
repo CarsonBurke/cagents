@@ -1576,7 +1576,8 @@ impl State {
             self.list_unconfirmed = true;
         }
         self.changed = true;
-        self.returned = true;
+        // An open run covers them.
+        self.returned = self.run.is_none();
     }
 
     /// Whether the open automation is only shown until it is read again.
@@ -2511,9 +2512,9 @@ impl State {
         self.opened.take()
     }
 
-    /// The runs that failed or were cut off among those a page the user opened,
-    /// or came back to, has just listed. Those that only join it while it is open are left out: nobody need be
-    /// looking then.
+    /// The runs that failed or were cut off among those a page the user
+    /// opened, or came back to, has just listed. Those that only join it while
+    /// it is open are left out: nobody need be looking then.
     pub fn take_listed_runs(&mut self) -> Vec<crate::model::RunId> {
         std::mem::take(&mut self.listed_runs)
     }
