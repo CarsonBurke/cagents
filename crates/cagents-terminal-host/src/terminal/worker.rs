@@ -1749,6 +1749,8 @@ struct Worker {
     terminal_id: crate::model::TerminalId,
     launch: LaunchRecipe,
     resume_hint: Option<String>,
+    /// The agent `resume_hint` was observed for.
+    resume_hint_process: Option<crate::model::agent_recovery::AgentProcessIdentity>,
     conversation_reports: Option<conversation_reports::Reports>,
     reported_session: Option<reports::ReportedSession>,
     resume_foreground: Option<libc::pid_t>,
