@@ -276,7 +276,7 @@ fn a_codex_approval_reads_as_its_command_not_its_reason() {
     let files = request(
         RequestKind::Approval,
         "File change approval",
-        "\nRequested root: (not supplied)",
+        "\nAsks to write in: (not supplied)",
     );
     assert_eq!(summary(&files).as_deref(), Some("File change approval"));
     let patch = request(
