@@ -1465,7 +1465,7 @@ pub fn create_history_for_start(
     match launch.provider {
         crate::agent::Provider::Claude => claude::create_history_for_start(launch),
         crate::agent::Provider::Codex => {
-            codex::create_history_for_start(launch, chat::ReadOnlyReason::NOT_STARTED)
+            codex::create_history_for_start(launch, crate::chat::ReadOnlyReason::NOT_STARTED)
         }
         // An ACP agent replays a conversation only to the process serving it,
         // and keeps no history cagents could read without starting one.

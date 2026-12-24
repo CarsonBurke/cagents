@@ -20091,7 +20091,7 @@ fn non_floor_read_only_snapshot_renders_without_index_reads_or_writer_permission
         let snapshot = Snapshot {
             session_id: runtime.session.launch.session_id.clone(),
             exited: true,
-            read_only_reason: Some("Saved history; no provider was started".into()),
+            read_only_reason: Some(chat::ReadOnlyReason::FolderMissing("/work/shed".into()).into()),
             ..Default::default()
         };
         // No floor record exists for this fixture's new allocation. The
@@ -20400,6 +20400,10 @@ fn sending_to_a_saved_chat_resumes_it_and_delivers() {
     assert_eq!(attempt.intent, chat::Intent::Start);
     let started = attempt.target;
     assert_eq!(sent(&app, card), None);
+    assert_eq!(
+        chat_runtime(&app, card).stopped(true, false).guidance,
+        "Starting Claude Code again on this chat…"
+    );
 
     answer_start(&mut app, started, Ok(ready_provider(&source)));
     assert_eq!(

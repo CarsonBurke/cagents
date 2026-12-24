@@ -226,7 +226,9 @@ impl Runtime {
         if saved_history {
             return Stopped {
                 guidance: match snapshot.read_only_reason.as_deref() {
-                    _ if resuming => format!("Starting {provider} again on this chat…"),
+                    _ if resuming || self.idle_resume.is_some() => {
+                        format!("Starting {provider} again on this chat…")
+                    }
                     // Only that nothing runs it, which sending answers.
                     Some(chat::ReadOnlyReason::NOT_STARTED) | None
                         if self.sends_by_resuming_saved() =>

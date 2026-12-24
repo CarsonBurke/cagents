@@ -1058,7 +1058,9 @@ mod tests {
                                 session_id: expected.launch.session_id.clone(),
                                 exited: true,
                                 history_loading: true,
-                                read_only_reason: Some(chat::ReadOnlyReason::NOT_STARTED.into()),
+                                read_only_reason: Some(
+                                    crate::chat::ReadOnlyReason::NOT_STARTED.into(),
+                                ),
                                 ..Default::default()
                             },
                         }
@@ -1081,7 +1083,7 @@ mod tests {
                         snapshot: Some(crate::chat::Snapshot {
                             session_id: expected.launch.session_id.clone(),
                             exited: true,
-                            read_only_reason: Some(chat::ReadOnlyReason::NOT_STARTED.into()),
+                            read_only_reason: Some(crate::chat::ReadOnlyReason::NOT_STARTED.into()),
                             // A saved edit, which the source encodes in its own layout.
                             items: vec![std::sync::Arc::new(crate::chat::Item {
                                 started_at: None,
