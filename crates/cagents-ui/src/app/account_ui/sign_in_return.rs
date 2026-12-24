@@ -11,6 +11,18 @@ pub(in crate::app) enum SignInEnd {
     Worked { to_chat: bool },
     /// It failed or was called off, so the account is still signed out.
     Unfinished,
+    /// It failed or was called off, and another sign-in to its account has
+    /// worked since. `to_chat` is as for [`Self::Worked`].
+    Settled { to_chat: bool },
+}
+
+/// A sign-in that didn't finish, whose account another one has signed in to.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Settled {
+    /// The terminal it ran in: started over, its tab runs another.
+    terminal: TerminalId,
+    /// Whether its tab still has to be closed, once no other is closing.
+    tidy: bool,
 }
 
 /// How long the keyboard waits in a conversation for what sends its message
@@ -109,10 +121,16 @@ impl Cagents {
         session: &TerminalSession,
     ) -> Option<SignInEnd> {
         (is_sign_in(&session.launch) && terminal_ended(session)).then(|| {
+            let to_chat = || self.sign_in_origin_chat(card).is_some();
             if signed_in(session) {
-                SignInEnd::Worked {
-                    to_chat: self.sign_in_origin_chat(card).is_some(),
-                }
+                SignInEnd::Worked { to_chat: to_chat() }
+            } else if self
+                .sign_ins
+                .settled
+                .get(&card)
+                .is_some_and(|settled| settled.terminal == session.id)
+            {
+                SignInEnd::Settled { to_chat: to_chat() }
             } else {
                 SignInEnd::Unfinished
             }
@@ -170,6 +188,7 @@ impl Cagents {
         if accounts.is_empty() {
             return Task::none();
         }
+        self.settle_failed_sign_ins(card, &accounts);
         let now = now_ms();
         let mut tasks = Vec::new();
         for id in accounts {
@@ -177,7 +196,7 @@ impl Cagents {
             // account was told of.
             if let Some(state) = self.account_ui.account_mut(&id) {
                 state.sign_in_terminal = Some(terminal);
-                state.reading_sign_in = Some(now);
+                state.reading_sign_in = Some(SignInReading::new(now));
                 // Also where a reading made meanwhile was taken for its end.
                 state.sign_in_unread = true;
                 state.probe.sign_in_finished();
@@ -188,7 +207,7 @@ impl Cagents {
                 }
             }
             self.refresh_login_watch(&id, now);
-            tasks.extend(self.probe_account(&id, Trigger::Manual, now));
+            tasks.push(self.read_sign_in(&id, now));
         }
         if self.remembered_focus() == Some(card) && !self.workspace_inputs_blocked() {
             let origin = self.sign_in_origin(card);
@@ -200,6 +219,102 @@ impl Cagents {
             }
         }
         Task::batch(tasks)
+    }
+
+    /// Reads the account `id`, which a sign-in that worked is waiting for.
+    fn read_sign_in(&mut self, id: &AccountId, now: Millis) -> Task<Message> {
+        if let Some(task) = self.probe_account(id, Trigger::Manual, now) {
+            return task;
+        }
+        // Nothing is asking, or about to: there is no answer to wait for.
+        if let Some(state) = self.account_ui.account_mut(id)
+            && state.queued.is_none()
+            && !state.schedule().in_flight(now)
+            && let Some(reading) = &mut state.reading_sign_in
+        {
+            reading.unanswered = true;
+        }
+        Task::none()
+    }
+
+    /// Asks the account `id` once more what a sign-in signed it in as, unless
+    /// it has said so meanwhile or is being asked.
+    pub(super) fn read_sign_in_again(&mut self, id: &AccountId, owner: u64) -> Task<Message> {
+        let now = now_ms();
+        let Some(state) = self.account_ui.account_mut(id).filter(|state| {
+            state.owner == owner
+                && state.reading_sign_in.is_some()
+                && !state.schedule().in_flight(now)
+        }) else {
+            return Task::none();
+        };
+        // The last reading counts as an explicit check and as a failure,
+        // which would both hold this one back.
+        state.probe.sign_in_finished();
+        self.read_sign_in(id, now)
+    }
+
+    /// Marks the sign-ins to `accounts` that ended without working as settled
+    /// by the one in `worked`: starting them over has nothing left to do.
+    fn settle_failed_sign_ins(&mut self, worked: CardId, accounts: &[AccountId]) {
+        let in_front = self.remembered_focus();
+        let settled: Vec<_> = self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.id != worked && card.existence.is_open())
+            .filter_map(|card| match &card.kind {
+                CardKind::Terminal(session)
+                    if is_sign_in(&session.launch)
+                        && terminal_ended(session)
+                        && !signed_in(session)
+                        && self.account_ui.accounts.iter().any(|state| {
+                            accounts.contains(&state.id)
+                                && signs_in(&state.account, &session.launch)
+                        }) =>
+                {
+                    let settled = Settled {
+                        terminal: session.id,
+                        // One being looked at isn't taken away; it says that
+                        // it is settled.
+                        tidy: in_front != Some(card.id),
+                    };
+                    Some((card.id, settled))
+                }
+                _ => None,
+            })
+            .collect();
+        for (card, settled) in settled {
+            self.withdraw_sign_in_notice(card);
+            self.sign_ins.settled.insert(card, settled);
+        }
+    }
+
+    /// Closes the tabs of settled sign-ins, one at a time and each asked for
+    /// once: one the daemon can't say is idle stays, and says it is settled.
+    pub(in crate::app) fn tidy_settled_sign_ins(&mut self) -> Task<Message> {
+        if self.sign_ins.settled.is_empty() {
+            return Task::none();
+        }
+        let mut settled = std::mem::take(&mut self.sign_ins.settled);
+        settled.retain(|card, settled| {
+            self.ended_terminal(*card)
+                .is_some_and(|session| session.id == settled.terminal)
+        });
+        let next = settled
+            .iter_mut()
+            .find(|(card, settled)| settled.tidy && !self.tidying_waits(**card))
+            .map(|(card, settled)| {
+                settled.tidy = false;
+                *card
+            });
+        self.sign_ins.settled = settled;
+        match next {
+            // Its reader went to it since.
+            Some(card) if self.remembered_focus() == Some(card) => Task::none(),
+            Some(card) => self.tidy_ended_terminal(card),
+            None => Task::none(),
+        }
     }
 
     /// Closes a finished sign-in's tab at the reader's word, and goes back

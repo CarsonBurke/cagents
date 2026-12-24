@@ -231,7 +231,12 @@ fn process_user(
             if value {
                 handle()?;
             }
-            Response::Automation(Box::new(enabled(host, id, revision, value, confirmed)?))
+            let automation = enabled(host, id, revision, value, confirmed)?;
+            if !value {
+                // A run of it that waits to go on no longer does.
+                agent_execution::mailbox::wake(host);
+            }
+            Response::Automation(Box::new(automation))
         }
         Request::Remove { id, revision } => {
             remove(host, id, revision)?;

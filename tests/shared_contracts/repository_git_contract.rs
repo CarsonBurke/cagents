@@ -612,6 +612,7 @@ fn a_work_range_is_what_a_branch_adds_since_it_left_its_base() {
     assert_eq!(commits, [&second, &first]);
     assert_eq!(range.commits[1].body, "Why it is there.");
     assert!(!range.more_commits);
+    assert_eq!(range.earlier_commits, None);
 
     // The same range by the commits it names, as a pull request's is.
     let named = |oid: &Oid| HistoryRevision::Object { oid: oid.clone() };

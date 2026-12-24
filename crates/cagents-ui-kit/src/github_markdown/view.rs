@@ -1,8 +1,9 @@
 //! Draws an [`Article`]: how it opens, then a line for each section.
 
-use super::{Action, Article, Section};
+use super::{Action, Article, Section, arrange::is_pictured, read::plain};
 use crate::{
     design::{self, space},
+    picture_grid,
     table_layout::Columns,
     text_selection::{self, markdown_blocks},
     ui_controls::{self, FadeText, Icon},
@@ -10,7 +11,7 @@ use crate::{
 use cosmic::{
     Element,
     iced::{
-        Alignment, Length, Padding,
+        self, Alignment, Length, Padding,
         alignment::Horizontal,
         widget::{
             Stack, scrollable,
@@ -30,6 +31,10 @@ use std::ops::Range;
 const HEADINGS: f32 = 128.0;
 const NARROW_HEADINGS: f32 = 112.0;
 const WIDE: f32 = 560.0;
+/// The widest pictures are drawn, two beside each other or one alone, and
+/// the tallest one is.
+const PICTURES: f32 = 2.0 * design::READABLE_MEASURE;
+const TALLEST_PICTURE: f32 = 720.0;
 /// Above and below a section.
 const SECTION_AIR: f32 = 5.0;
 
@@ -54,11 +59,8 @@ impl Article {
         let outline = &self.outline;
         let mut parts = widget::column::with_capacity(2).spacing(space::M);
         if !outline.opening.is_empty() {
-            let opening = page.items(&outline.opening);
-            parts = parts.push(match &outline.label {
-                Some(label) => page.under(heading(label, true), opening),
-                None => widget::container(opening).padding([0.0, space::S]).into(),
-            });
+            let label = outline.label.as_deref().map(|label| heading(label, true));
+            parts = parts.push(page.said(label, &outline.opening));
         }
         if !outline.sections.is_empty() {
             parts = parts.push(widget::column::with_children(
@@ -70,11 +72,7 @@ impl Article {
                     .collect::<Vec<_>>(),
             ));
         }
-        text_selection::scope(
-            widget::container(parts)
-                .width(Length::Fill)
-                .max_width(design::READABLE_MEASURE + 2.0 * space::S),
-        )
+        text_selection::scope(widget::container(parts).width(Length::Fill))
     }
 }
 
@@ -88,24 +86,24 @@ struct Page<'a> {
 impl<'a> Page<'a> {
     fn section(&self, index: usize, section: &'a Section) -> Element<'a, Action> {
         let open = section.whole || self.article.shows(index);
-        let said = if open {
-            self.items(&section.items)
+        let heading = heading(&section.label, open);
+        if section.whole {
+            return self.said(Some(heading), &section.items);
+        }
+        // The control over them is named by the heading.
+        let heading = ui_controls::decorative(heading);
+        let row = if open {
+            self.said(Some(heading), &section.items)
         } else {
             // Set on the line it stands on once the section is open, letter
             // for letter as that is.
-            FadeText::transcript(section.line.as_str())
+            let line = FadeText::transcript(section.line.as_str())
                 .line_height(LineHeight::default())
                 .font(self.settings.style.font)
                 .shaping(Shaping::Advanced)
-                .width(Length::Fill)
-                .into()
+                .width(Length::Fill);
+            self.under(heading, line.into())
         };
-        let heading = heading(&section.label, open);
-        if section.whole {
-            return self.under(heading, said);
-        }
-        // The control over them is named by the heading.
-        let row = self.under(ui_controls::decorative(heading), said);
         // The text lies over the control, so that a press on it selects and a
         // press beside it turns the section. The control stays in its place
         // when the section turns, and so keeps the keyboard.
@@ -126,7 +124,128 @@ impl<'a> Page<'a> {
             Length::Fill
         })
         .on_press(Action::Turn(index));
-        Stack::with_children([row]).push_under(turn).into()
+        Stack::with_children([row])
+            .push_under(measured(turn))
+            .into()
+    }
+
+    /// The items at `range` under `heading`: words in the column beside it,
+    /// and pictures beneath both, across the page.
+    fn said(
+        &self,
+        mut heading: Option<Element<'a, Action>>,
+        range: &Range<usize>,
+    ) -> Element<'a, Action> {
+        let items = &self.article.items[range.clone()];
+        let labelled = heading.is_some();
+        let mut parts = widget::column::with_capacity(1);
+        let mut rest = items;
+        // A heading stands on a line of its own over a picture.
+        let mut starts = labelled;
+        while starts || !rest.is_empty() {
+            starts = false;
+            let words = rest
+                .iter()
+                .position(|item| self.stands_alone(item))
+                .unwrap_or(rest.len());
+            let (said, after) = rest.split_at(words);
+            if !said.is_empty() || heading.is_some() {
+                parts = parts.push(if labelled {
+                    let heading = heading.take().unwrap_or_else(|| Space::new().into());
+                    self.under(heading, self.items(said))
+                } else {
+                    measured(widget::container(self.items(said)).padding([0.0, space::S]))
+                });
+            }
+            let pictures = after
+                .iter()
+                .take_while(|item| matches!(item, Item::Image { .. }))
+                .count()
+                // A table stands alone.
+                .max(usize::from(!after.is_empty()));
+            let (pictures, after) = after.split_at(pictures);
+            if let Some(first) = pictures.first() {
+                let shown = match first {
+                    Item::Table { columns, rows } => self.pictured_table(columns, rows),
+                    _ => picture_grid::grid(
+                        pictures
+                            .iter()
+                            .map(|item| markdown::item(self, self.settings, item, 0))
+                            .collect(),
+                        Some(picture_grid::least_width(None)),
+                        space::M,
+                    ),
+                };
+                parts = parts.push(
+                    widget::container(shown)
+                        .width(Length::Fill)
+                        .max_width(PICTURES + 2.0 * space::S)
+                        .padding([SECTION_AIR, space::S]),
+                );
+            }
+            rest = after;
+        }
+        parts.into()
+    }
+
+    /// Whether `item` is given the page's width: a picture, or a table that
+    /// sets some beside each other.
+    fn stands_alone(&self, item: &Item) -> bool {
+        matches!(item, Item::Image { .. } | Item::Table { .. })
+            && is_pictured(item, &self.article.outline.tables)
+    }
+
+    /// A table that sets pictures beside each other, a column too narrow to
+    /// judge them in: what each row says, then its pictures, each under the
+    /// name of its column.
+    fn pictured_table(&self, columns: &'a [Column], rows: &'a [Row]) -> Element<'a, Action> {
+        let tables = &self.article.outline.tables;
+        let pictured = |cell: &[Item]| cell.iter().any(|item| is_pictured(item, tables));
+        // Pictures may stand in the row that would name the columns.
+        let unnamed = columns.iter().any(|column| pictured(&column.header));
+        let first = unnamed.then(|| {
+            columns
+                .iter()
+                .map(|column| &column.header)
+                .collect::<Vec<_>>()
+        });
+        let rows = first
+            .into_iter()
+            .chain(rows.iter().map(|row| row.cells.iter().collect()));
+        let mut parts = widget::column::with_capacity(rows.size_hint().0).spacing(space::S);
+        for cells in rows {
+            let mut pictures = Vec::new();
+            for (column, cell) in columns.iter().zip(cells) {
+                if cell.is_empty() {
+                    continue;
+                }
+                // A picture's own words may be its column's.
+                let told = matches!(
+                    (&cell[..], &column.header[..]),
+                    ([Item::Image { alt, .. }], [Item::Paragraph(name)])
+                        if plain(alt).eq_ignore_ascii_case(plain(name).trim())
+                );
+                let name = (!unnamed && !told && !column.header.is_empty())
+                    .then(|| markdown::view_with(&column.header, self.settings, self));
+                let said = widget::column::with_capacity(2)
+                    .push_maybe(name)
+                    .push(markdown::view_with(cell, self.settings, self))
+                    .spacing(space::XS);
+                if pictured(cell) {
+                    pictures.push(said.into());
+                } else {
+                    parts = parts.push(measured(said));
+                }
+            }
+            if !pictures.is_empty() {
+                parts = parts.push(picture_grid::grid(
+                    pictures,
+                    Some(picture_grid::least_width(None)),
+                    space::M,
+                ));
+            }
+        }
+        parts.into()
     }
 
     /// `said` beside the `heading` it stands under.
@@ -135,7 +254,7 @@ impl<'a> Page<'a> {
         heading: Element<'a, Action>,
         said: Element<'a, Action>,
     ) -> Element<'a, Action> {
-        widget::row::with_capacity(3)
+        let row = widget::row::with_capacity(3)
             .push(
                 widget::container(heading)
                     .width(self.headings)
@@ -143,13 +262,13 @@ impl<'a> Page<'a> {
             )
             .push(widget::container(said).width(Length::Fill))
             .push(Space::new().width(space::XS + f32::from(design::COMPACT_ICON_SIZE)))
-            .padding([SECTION_AIR, space::S])
-            .into()
+            .padding([SECTION_AIR, space::S]);
+        measured(row)
     }
 
-    fn items(&self, range: &Range<usize>) -> Element<'a, Action> {
+    fn items(&self, items: &'a [Item]) -> Element<'a, Action> {
         widget::column::with_children(
-            self.article.items[range.clone()]
+            items
                 .iter()
                 .enumerate()
                 .map(|(index, item)| markdown::item(self, self.settings, item, index))
@@ -195,6 +314,43 @@ impl<'a> Page<'a> {
 impl<'a> markdown::Viewer<'a, Action, cosmic::Theme, cosmic::Renderer> for Page<'a> {
     fn on_link_click(url: Uri) -> Action {
         Action::Open(url)
+    }
+
+    /// A picture as large as there is room for, beneath its name, which opens
+    /// where it is from.
+    fn image(
+        &self,
+        settings: Settings,
+        url: &'a Uri,
+        _title: &'a str,
+        alt: &Text,
+    ) -> Element<'a, Action> {
+        let said = plain(alt);
+        let Some(picture) = self.article.picture(url) else {
+            return self.paragraph(settings, alt);
+        };
+        let picture = widget::container(
+            iced::widget::image(picture.clone())
+                .width(Length::Shrink)
+                .height(Length::Shrink)
+                .content_fit(iced::ContentFit::Contain),
+        )
+        .max_height(TALLEST_PICTURE);
+        let name = if said.is_empty() {
+            "Picture"
+        } else {
+            said.as_str()
+        };
+        let picture = button::custom(picture)
+            .class(ui_controls::control_style(false, None))
+            .padding(0)
+            .name(name.to_owned())
+            .on_press(Action::Open(url.clone()));
+        widget::column::with_capacity(2)
+            .push_maybe((!said.is_empty()).then(|| design::caption(said)))
+            .push(picture)
+            .spacing(space::XS)
+            .into()
     }
 
     fn heading(
@@ -266,6 +422,14 @@ impl<'a> markdown::Viewer<'a, Action, cosmic::Theme, cosmic::Renderer> for Page<
                 .spacing(settings.spacing.0 / 2.0),
         )
     }
+}
+
+/// `content` no wider than text is read at, on a page that may be.
+fn measured<'a>(content: impl Into<Element<'a, Action>>) -> Element<'a, Action> {
+    widget::container(content)
+        .width(Length::Fill)
+        .max_width(design::READABLE_MEASURE + 2.0 * space::S)
+        .into()
 }
 
 /// A section's heading, on the line of the text beside it and whole over an
@@ -349,6 +513,7 @@ mod tests {
             renderer::{Headless as _, Style},
         },
         runtime::{UserInterface, user_interface::Cache},
+        widget::image::Handle,
     };
 
     const PAGE: Size = Size::new(640.0, 160.0);
@@ -394,6 +559,52 @@ mod tests {
             .flat_map(|row| &row[pixel(area.x)..pixel(area.x + area.width)])
             .copied()
             .collect()
+    }
+
+    /// Where each of the controls named `names` is, `article` being `width`
+    /// wide.
+    fn places(article: &Article, width: f32, names: &[&str]) -> Vec<Rectangle> {
+        let controls = control_bounds(article.view(width), width);
+        names
+            .iter()
+            .map(|name| {
+                controls
+                    .iter()
+                    .find(|(control, _)| control == name)
+                    .unwrap_or_else(|| panic!("{name} among {controls:?}"))
+                    .1
+            })
+            .collect()
+    }
+
+    /// Two pictures as reviews are given them: in a table's cells, one with
+    /// words of its own and one named by its column.
+    #[test]
+    fn a_pair_is_beside_each_other_only_where_each_is_large() {
+        let addresses = ["https://example.com/a.png", "https://example.com/b.png"];
+        let mut article = Article::new(SyntaxTheme::default(), false);
+        article.show_pictured_now(
+            &format!(
+                "Opens it.\n\n## Screenshots\n\n| Before | After |\n| --- | --- |\n| <img alt=\"The old list\" src=\"{}\" width=\"300\"> | <img alt=\"After\" src=\"{}\"> |\n\nThe list.",
+                addresses[0], addresses[1]
+            ),
+            None,
+            addresses
+                .map(|address| {
+                    let picture = Handle::from_rgba(1200, 800, vec![0; 1200 * 800 * 4]);
+                    (address.to_owned(), picture)
+                })
+                .into(),
+        );
+        let names = ["The old list", "After"];
+        let wide = places(&article, 1000.0, &names);
+        assert!(wide[0].width > 400.0 && wide[1].width > 400.0, "{wide:?}");
+        assert!(wide[1].x > wide[0].x + wide[0].width, "{wide:?}");
+
+        let narrow = places(&article, 600.0, &names);
+        assert!(narrow[0].width > 500.0, "{narrow:?}");
+        assert_eq!(narrow[1].x, narrow[0].x);
+        assert!(narrow[1].y > narrow[0].y + narrow[0].height, "{narrow:?}");
     }
 
     /// Opening a section shows more of it and moves nothing that was there,

@@ -137,12 +137,13 @@ macro_rules! application_atomic {
 pub(super) use cagents_ui_transcript::chat_ui::patch_view;
 use cagents_ui_transcript::chat_ui::{
     artifacts, attachment_draft, attachment_tile, clipboard_image, draft_choice, draft_images,
-    edit_card, find, fold, hover, layout, markdown, markdown_source, math, prose_document,
-    pull_request_links, quotes, reader_source, reasoning, retained, revised, row_owners,
-    syntax_fences, table_layout, tool_title, unloaded, virtualized,
+    edit_card, find, fold, hover, layout, markdown, markdown_source, math, picture_grid,
+    prose_document, pull_request_links, quotes, reader_source, reasoning, retained, revised,
+    row_owners, syntax_fences, table_layout, tool_title, unloaded, virtualized,
 };
 use draft_images::TrayPlace;
 mod ask_about_lines;
+mod ask_about_pull_request;
 mod asked_steps;
 mod attachment_inserts;
 mod auth_recovery;
@@ -176,6 +177,7 @@ use draft_permissions::*;
 use pull_request_labels::LabelSources;
 #[cfg(test)]
 pub(super) use test_helpers::*;
+mod continue_on;
 mod disclosure;
 mod edits;
 mod failed_reply;
@@ -188,6 +190,7 @@ mod frozen_source_tests;
 pub(super) mod images;
 mod kept_draft;
 pub(in crate::app) mod limit_wait;
+mod reported_reset;
 use kept_draft::ConfirmedLoss;
 use revised::Revised;
 mod held_first_send;
@@ -197,7 +200,6 @@ mod logical_prose;
 mod make_default;
 pub use make_default::DefaultPart;
 mod new_chat_scope;
-mod new_chats_settings;
 mod new_defaults;
 use new_chat_scope::carry_project_unchosen;
 pub use new_chat_scope::{DeviceWindow, ScopeKind};
@@ -218,6 +220,7 @@ mod pull_request_card;
 pub(super) use pull_request_links::Board as PullRequestBoard;
 mod plan_text;
 mod reattach;
+mod refused;
 mod request_card;
 mod request_keys;
 pub(super) use closed_draft::closed_draft_source_matches;
@@ -1122,6 +1125,11 @@ pub(super) struct State {
     reopening_deadline: Option<Instant>,
     draft_checkpoints: HashMap<CardId, DraftStartCheckpoint>,
     routing_sends: HashMap<Target, RoutingSend>,
+    /// The account each stopped chat is being continued on, as the person
+    /// asked, until the daemon answers.
+    pub(super) continuing_on: HashMap<CardId, AccountId>,
+    /// The stopped chats whose list of accounts to continue on is open.
+    choosing_continue: HashSet<CardId>,
     /// Drafts whose Send waits for the daemon to choose their account.
     capacity_routes: HashMap<Target, CapacityRoute>,
     /// Cards whose first message waits for its scope's admission. Each one's
@@ -1295,6 +1303,8 @@ impl Default for State {
             reopening_deadline: None,
             draft_checkpoints: HashMap::new(),
             routing_sends: HashMap::new(),
+            continuing_on: HashMap::new(),
+            choosing_continue: HashSet::new(),
             capacity_routes: HashMap::new(),
             admission_holds: HashSet::new(),
             view_refusals: HashSet::new(),
@@ -1423,12 +1433,15 @@ impl State {
             folded_queues,
             removed_accounts,
             restorable_accounts,
+            choosing_continue,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
             phases: _,
             reopening_checkpoints: _,
             draft_checkpoints: _,
             routing_sends: _,
+            // Ends with the daemon's answer, whatever the card shows by then.
+            continuing_on: _,
             capacity_routes: _,
             explicit_starts: _,
             first_send_rollbacks: _,
@@ -1497,6 +1510,7 @@ impl State {
         blocked_details.remove(&card);
         removed_accounts.remove(&card);
         restorable_accounts.remove(&card);
+        choosing_continue.remove(&card);
     }
 
     #[cfg(test)]
@@ -3461,6 +3475,7 @@ fn run_chat_command(
         id,
         command,
         delivery,
+        saw,
         ..
     } = dispatch;
     let handle = handle.map(|handle| (handle.place(), handle));
@@ -3478,7 +3493,10 @@ fn run_chat_command(
                     if let Some(saved) = saved {
                         saved.landed()?;
                     }
-                    handle.send_from(place, command, delivery)
+                    match saw {
+                        Some(seen) => handle.stop_from(place, seen),
+                        None => handle.send_from(place, command, delivery).map(|()| false),
+                    }
                 })
                 .await
                 .unwrap_or_else(|error| {
@@ -3499,8 +3517,11 @@ fn run_chat_command(
                     && failure.message == chat::failure::PARKED_BEFORE_INPUT
             }) {
             Action::ProviderParkedBeforeSend(target, id)
+        } else if matches!(result, Ok(true)) {
+            Action::StopCameLate(target, id)
         } else {
-            Action::CommandFinished(target, id, result.map_err(|failure| failure.message))
+            let result = result.map(|_| ()).map_err(|failure| failure.message);
+            Action::CommandFinished(target, id, result)
         };
         Message::ChatUi(action)
     })
@@ -3716,9 +3737,15 @@ struct Followup {
     /// Where the conversation stood when it was written, or, for one an
     /// earlier window saved, where it stood when that window held it.
     anchor: Option<crate::model::HeldPromptAnchor>,
-    /// For a prompt an earlier window saved for an update, whether this
-    /// window has looked for it in the conversation.
+    /// For a prompt an earlier window saved, whether this window has looked
+    /// for it in the conversation.
     restored: Option<update_held::Restored>,
+    /// Whether that window knew that none had sent it: see
+    /// [`crate::model::UpdateHeldPrompt::unsent`].
+    unsent: bool,
+    /// Whether an earlier window saved it for an update, which stopped the
+    /// turn before it by itself.
+    held_for_update: bool,
     /// Whether this is an update's message to resume the work it stopped.
     resumes_work: bool,
 }
@@ -3737,6 +3764,8 @@ impl Followup {
             attachments,
             anchor,
             restored: None,
+            unsent: false,
+            held_for_update: false,
             resumes_work: false,
         }
     }
@@ -3883,6 +3912,17 @@ impl Recall {
             }
             None => format!("{label} couldn't {asked}, so it will still be sent."),
         }
+    }
+
+    /// What the composer says when this version of the provider can't let go
+    /// of any waiting message, which asking again wouldn't change.
+    fn unsupported(&self, label: &str) -> String {
+        let asked = if self.returns {
+            "give queued messages back"
+        } else {
+            "remove queued messages"
+        };
+        format!("This version of {label} can't {asked}, so that one will still be sent.")
     }
 }
 
@@ -4196,8 +4236,6 @@ pub(super) struct Runtime {
     /// Whether the person picked this draft's permission mode, rather than
     /// new chats starting in it.
     draft_mode_chosen: bool,
-    /// What the open menu's "Make default" took the place of, for its Undo.
-    replaced_default: Option<make_default::Replaced>,
     /// The remembered model and effort this unchosen draft would start on, if
     /// its account listed the model. Kept so that a list that arrives later,
     /// or the account it came from, brings the choice back.
@@ -4241,6 +4279,9 @@ pub(super) struct Runtime {
     usage_limit: Option<crate::agent_execution::directory::UsageLimit>,
     /// What the conversation waits for since one stopped it.
     limit_wait: limit_wait::Waits,
+    /// Where the conversation can go on while its account is out, as it was
+    /// when the pane was last drawn.
+    limit_ways: std::cell::RefCell<limit_wait::Ways>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
     sign_in_check: Option<auth_recovery::Check>,
@@ -4257,6 +4298,10 @@ pub(super) struct Runtime {
     /// beside its transcript, as it was when the transcript was last drawn:
     /// the transcript's closing line then leaves counting them to that list.
     agents_beside: std::cell::Cell<bool>,
+    /// The worktree that holds the folder, and whether lines can be asked
+    /// about, as [`Runtime::show_patches_of`] last had them.
+    worktree: std::cell::RefCell<Option<PathBuf>>,
+    quotable: std::cell::Cell<bool>,
     /// Whether each subagent status counts has a row in the transcript, for
     /// the snapshot and grouping it was read from.
     helper_rows: std::cell::RefCell<Option<(std::sync::Weak<Snapshot>, revised::Stamp, bool)>>,
@@ -4285,6 +4330,12 @@ pub(super) struct Runtime {
     /// The turn whose end sends what is held here even if it is stopped: the
     /// reader stopped it here, or wrote what is held after it was stopped.
     pub(super) followups_go: Option<u64>,
+    /// The turn on screen as the last Stop said what it was for, and whether
+    /// that Stop came late: see [`Self::name_seen_turn`].
+    pub(super) stop_named: Option<(u64, bool)>,
+    /// Whether what is held here has started this conversation's parked
+    /// provider again, which it asks for once.
+    woken_for_followups: bool,
     /// The identity the daemon last reserved an account for, for this
     /// draft's conversation. A Send that didn't start it routes again under
     /// the same identity, which moves that reservation rather than adding
@@ -4338,6 +4389,9 @@ pub(super) struct Runtime {
     /// the wakeup: its row says it is stopping while it is still scheduled
     /// and the turn that is to stop it has yet to end.
     schedule_stops: Vec<view::ScheduleStop>,
+    /// The turn a Stop pressed here was for, by its generation: it reads as
+    /// stopping until it ends, whatever its provider still says of it.
+    stopped_turn: Option<u64>,
     /// The scheduled run whose details the inspector shows beneath its row.
     schedule_shown: Option<view::ScheduleStop>,
     changes: changes::State,
@@ -4496,6 +4550,10 @@ pub(super) struct Runtime {
     /// Images whose `[Image N]` reference an edit took out of the draft,
     /// which the edit that puts it back returns; see [`draft_images`].
     detached_attachments: Vec<draft_images::Detached>,
+    /// Whether the draft's images stand above its text, as they do in the
+    /// new-chat box, rather than where the text names them. The text then
+    /// names none.
+    pictures_above: bool,
     /// Occurrences of inline image tokens in the current draft.
     reference_counts: Option<draft_images::ReferenceCounts>,
     /// Undo and redo for the composer's text, and with it the images its
@@ -4528,7 +4586,7 @@ pub(super) struct Runtime {
     /// Each child's own disclosures, stamped separately so pruning departed
     /// children never disturbs the selected child's.
     child_expanded: HashMap<String, Revised<HashSet<String>>>,
-    child_unfolded: HashMap<String, HashSet<String>>,
+    child_unfolded: HashMap<String, Revised<HashSet<String>>>,
     /// Coordination card parts shown in full, as `{item id}#{part}`.
     unfolded: Revised<HashSet<String>>,
     answers: view::Answers,
@@ -4872,6 +4930,8 @@ fn bypasses_approvals(recipe: &LaunchRecipe) -> bool {
         .is_some_and(|mode| mode == "bypassPermissions")
 }
 
+const UNCONFIRMED_CONVERSION: &str = "Can't switch to chat yet: cagents couldn't confirm which chat this terminal is in now. Send Claude a message here, then switch again.";
+
 pub(super) fn conversion(session: &TerminalSession) -> Result<chat::Session, String> {
     let recipe = session
         .agent_resume_recipe()
@@ -4884,6 +4944,17 @@ pub(super) fn conversion(session: &TerminalSession) -> Result<chat::Session, Str
         .ok_or("This terminal isn't running an agent that chat supports.")?;
     if !provider.has_native_chat() {
         return Err(provider.native_chat_refusal());
+    }
+    // The chat this command names is one the agent may have left, as by
+    // `/clear`, and Claude is in no other that cagents knows of. Once it has
+    // stopped, a new chat is all that is left to open.
+    if provider == Provider::Claude
+        && session.continuity.live_proof().is_some()
+        && session.resume_hint.as_deref().is_some_and(|hint| {
+            crate::model::agent_recovery::reopens_unconfirmed_conversation(hint, &recipe)
+        })
+    {
+        return Err(UNCONFIRMED_CONVERSION.into());
     }
     let identity_flag = provider.resume_flag();
     let session_id = session.agent_resume_recipe().and_then(|recipe| {

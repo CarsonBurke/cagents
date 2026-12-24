@@ -4,6 +4,7 @@ mod automation_removal;
 mod browser_panes;
 mod file_opens;
 mod full_access;
+mod late_stop;
 mod new_chat_defaults;
 mod observation_retry;
 #[cfg(target_os = "linux")]
@@ -189,6 +190,7 @@ printf '%s\n' "$@" > "$HOME/../claude-arguments"
 [ ! -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/refuse-start" ] || exit 4
 n=0
 held=0
+lifecycles=0
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 # Confirms the mode it was launched in, as Claude's initialize reply does.
 confirmed='{}'
@@ -202,6 +204,17 @@ while [ "$#" -gt 0 ]; do
 done
 if [ -e "$HOME/../runtime-settings" ]; then
   confirmed='{"current_permission_mode":"manual","model":"launch-model","models":[{"value":"updated-model","supportedEffortLevels":["high"]}],"fast_mode_state":"off"}'
+fi
+# A version that takes messages during a turn.
+if [ -e "$HOME/../takes-steers" ]; then
+  confirmed='{"claude_code_version":"2.1.325"}'
+  lifecycles=1
+fi
+# Keeps the history a test gives each new conversation, where Claude does.
+if [ -e "$HOME/../new-history" ]; then
+  history="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(pwd -P | sed 's/[^[:alnum:]]/-/g')"
+  mkdir -p "$history"
+  [ -e "$history/$session.jsonl" ] || cp "$HOME/../new-history" "$history/$session.jsonl"
 fi
 while IFS= read -r frame; do
   case "$frame" in
@@ -309,6 +322,10 @@ while IFS= read -r frame; do
       if [ -e "$HOME/../capture-user-frames" ]; then
         printf '%s\n' "$frame" >> "$HOME/../user-frames"
       fi
+      if [ "$lifecycles" = 1 ]; then
+        id=${frame#*'"uuid":"'}
+        printf '{"type":"command_lifecycle","command_uuid":"%s","state":"started","session_id":"%s"}\n' "${id%%'"'*}" "$session"
+      fi
       # Refuses whatever it is asked, as an account that is out does.
       [ ! -e "$HOME/../out-of-usage" ] || frame="$frame USAGE_LIMIT"
       # Read the prompt, then exit cleanly without a result.
@@ -396,6 +413,17 @@ while IFS= read -r frame; do
           continue
           ;;
       esac
+      # Refuses the turn as a provider does for a sign-in that ended, or
+      # a model with no capacity.
+      for refusal in 'SIGNED_OUT Invalid API key · Please run /login' 'NO_CAPACITY Selected model is at capacity. Please try a different model.'; do
+        name=${refusal%% *}
+        case "$frame" in
+          *"$name"*) ;;
+          *) continue ;;
+        esac
+        printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":true,"result":"%s","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$n" "${refusal#* }" "$session"
+        continue 2
+      done
       case "$frame" in
         # Leaves the turn open until it is interrupted.
         *HOLD_UNTIL_INTERRUPT*)
@@ -447,6 +475,21 @@ while IFS= read -r frame; do
       printf '{"type":"assistant","uuid":"message-%s","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"SERVICE_RESULT_%s"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n" "$n"
       printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
       case "$frame" in
+        # Adds to the transcript once the turn is over, starting no other.
+        *TRAILING_OUTPUT*)
+          (
+            attempts=0
+            while [ ! -e "$HOME/../trailing-output" ]; do
+              attempts=$((attempts + 1))
+              [ "$attempts" -lt 1000 ] || exit 1
+              sleep 0.01
+            done
+            for part in 1 2 3 4; do
+              printf '{"type":"system","subtype":"local_command_output","uuid":"trailing-%s","content":"Trailing output"}\n' "$part"
+              sleep 0.1
+            done
+          ) &
+          ;;
         *SELF_RESUMED_TURN*)
           attempts=0
           while [ ! -e "$HOME/../resume-turn" ]; do
@@ -1891,6 +1934,12 @@ fn exercise_automation_takeover(deferred: bool) {
             .unwrap();
         assert_eq!(next.agent.id, accepted.agent.id);
         dispatch_accepted(&host, next.clone()).unwrap();
+        let why = taken_back(&host, &next.run);
+        assert!(why.contains("automatic dispatch was cancelled"), "{why}");
+        super::super::chat::reconcile_reopened_authority(&host).unwrap();
+        // Its scheduler tries it again, which ends it now that the takeover
+        // is recorded.
+        dispatch_accepted(&host, next.clone()).unwrap();
         let refused = settled(&host, next.run.id);
         assert_eq!(refused.state, State::Failed);
         assert!(
@@ -1901,7 +1950,6 @@ fn exercise_automation_takeover(deferred: bool) {
                 .is_some_and(|diagnostic| diagnostic.contains("automatic dispatch was cancelled")),
             "{refused:?}"
         );
-        super::super::chat::reconcile_reopened_authority(&host).unwrap();
     }
     assert_eq!(
         reconcile_agent_run(&host, &done, true).unwrap(),
@@ -1999,16 +2047,12 @@ fn removed_selected_account_refuses_a_queued_prompt_on_an_existing_actor() {
         })
         .unwrap();
     dispatch_accepted(&host, next.clone()).unwrap();
+    let why = taken_back(&host, &next.run);
+    assert!(why.contains("removed"), "{why}");
+    // As its scheduler does once it has tried often enough.
+    give_up_unsent(&host, &next.run, why).unwrap();
     let refused = settled(&host, next.run.id);
     assert_eq!(refused.state, State::Failed);
-    assert!(
-        refused
-            .result
-            .diagnostic
-            .as_deref()
-            .unwrap()
-            .contains("removed")
-    );
     assert_eq!(
         std::fs::read_to_string(path.parent().unwrap().join("prompts")).unwrap(),
         "prompt\n"
@@ -2018,6 +2062,27 @@ fn removed_selected_account_refuses_a_queued_prompt_on_an_existing_actor() {
         Reconciliation::Closed,
         "removal never blocks exact cleanup"
     );
+}
+
+/// Why the run of an automation that was dispatched went back to its scheduler,
+/// with nothing sent.
+fn taken_back(host: &SharedHost, run: &Run) -> String {
+    let mut why = None;
+    eventually(
+        || {
+            let registry = registry(host).unwrap();
+            let registry = registry.lock().unwrap();
+            why = registry
+                .active_automation_firings()
+                .unwrap()
+                .into_iter()
+                .find(|firing| firing.run == Some(run.id))
+                .and_then(|firing| firing.retry_cause().map(str::to_owned));
+            why.is_some()
+        },
+        "the run was not taken back",
+    );
+    why.unwrap()
 }
 
 fn automation_fixture(host: &SharedHost, request: &Submit) -> crate::automations::Automation {
@@ -3142,6 +3207,54 @@ fn only_a_sessions_own_follow_up_is_kept_as_its_message() {
     assert_eq!(owner_run_session(&kept), Some(session));
     assert_eq!(kept, follow_up_key(Some(session), false, long));
     assert_ne!(kept, follow_up_key(Some(session), false, "k".repeat(255)));
+}
+
+#[test]
+fn a_new_agents_first_message_goes_with_the_files_it_was_accepted_with() {
+    if isolated("a_new_agents_first_message_goes_with_the_files_it_was_accepted_with").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("capture-user-frames"), "").unwrap();
+    let file = root.join("attached-notes.txt");
+    std::fs::write(&file, "THE_ATTACHED_WORDS").unwrap();
+    let start = |request: &Submit, attachments: &[chat::Attachment]| {
+        spawn(
+            &host,
+            &Authority::default(),
+            request,
+            attachments,
+            request.destination.launch().unwrap(),
+            Unnamed::Provider,
+            |refresh| {
+                refresh
+                    .run(&host)
+                    .map_err(|error| crate::agent_execution::AcceptanceError::from(error.message))
+            },
+        )
+    };
+    // Only a chat takes them, and only by an absolute path.
+    let mut terminal = request.clone();
+    let Destination::New(spec) = &mut terminal.destination else {
+        unreachable!()
+    };
+    spec.surface = Surface::Terminal;
+    let attached = [chat::Attachment::file(&file)];
+    assert!(start(&terminal, &attached).is_err());
+    assert!(start(&request, &[chat::Attachment::file("notes.txt")]).is_err());
+
+    let Ok(started) = start(&request, &attached) else {
+        panic!("the start is accepted");
+    };
+    let result = settled(&host, started.accepted.run.id);
+    assert_eq!(result.state, State::Succeeded, "{result:?}");
+    let frames = std::fs::read_to_string(root.join("user-frames")).unwrap();
+    assert!(frames.contains("Read the owned fixture"), "{frames}");
+    assert!(
+        frames.contains("THE_ATTACHED_WORDS") || frames.contains("attached-notes.txt"),
+        "{frames}"
+    );
 }
 
 #[test]
@@ -4900,7 +5013,7 @@ fn a_worktree_callers_child_lands_in_a_channel_for_its_checkout() {
     assert_eq!(channel.checkout, None);
     assert_eq!(
         Some(channel.title.clone()),
-        crate::workspace_model::channel_title_from_prompt(&prompt)
+        crate::workspace_model::request_title(&prompt)
     );
     assert_eq!(
         child.agent.spec.target.placement,
@@ -7646,6 +7759,26 @@ fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
     // The fixture has no usage reading to date the reset by.
     assert_eq!(limit.resets_at, None);
     assert_eq!(member.state_label(), Some("limited"));
+    // A phone's listing, which reads no accounts, tells a limit from a failure too.
+    let Reply::Context(context) = process(
+        &host,
+        Authority::default(),
+        Operation::Context {
+            scope: crate::agent_execution::directory::Scope::All,
+            standing: false,
+        },
+    )
+    .unwrap() else {
+        panic!("context reply");
+    };
+    let plain = context
+        .sessions
+        .sessions
+        .iter()
+        .find(|member| member.session.id == session)
+        .expect("the limited session is listed");
+    assert_eq!(plain.limit.as_ref(), Some(limit));
+    assert_eq!(plain.account, None);
     // The read older CLIs make keeps its layout and reports no limit.
     let Reply::Directory(directory) = process(
         &host,
@@ -10140,6 +10273,223 @@ fn a_prompt_for_a_busy_agent_waits_unsent_and_runs_when_the_run_settles() {
     let next = settled(&host, queued.run.id);
     assert_eq!(next.state, State::Succeeded, "{next:?}");
     assert_eq!(prompts(root), 2);
+    drop(courier);
+}
+
+/// The agent reads a prompt that interrupts it first, then what waited, in
+/// its order.
+#[test]
+fn an_interrupting_prompt_is_what_the_agent_reads_next() {
+    if isolated("an_interrupting_prompt_is_what_the_agent_reads_next").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let waiting = queue_in_order(&host, &request, agent, &[2, 3, 4]);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let (next, start) = super::prompt(
+        &host,
+        &Authority::default(),
+        Submit {
+            destination: Destination::Existing(agent),
+            prompt: "QUEUE_ORDER_9".into(),
+            idempotency_key: "correction".into(),
+            ..request
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        start,
+        Start::Queued {
+            behind: Some(first.run.id)
+        }
+    );
+    assert_eq!(settled(&host, first.run.id).state, State::Cancelled);
+    for run in waiting.into_iter().chain([next.run.id]) {
+        assert_eq!(settled(&host, run).state, State::Succeeded);
+    }
+    assert_eq!(provider_order(root), [9, 2, 3, 4]);
+    drop(courier);
+}
+
+/// A prompt that interrupts a turn no run started stops that turn, and says
+/// so where it can't, keeping its run.
+#[test]
+fn an_interrupting_prompt_stops_a_turn_no_run_started_or_says_it_did_not() {
+    if isolated("an_interrupting_prompt_stops_a_turn_no_run_started_or_says_it_did_not").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("takes-steers"), "").unwrap();
+    let (first, handle) = settled_agent_before_resume(&host, request.clone());
+    resume_provider_turn(root, &handle);
+    let prompt = |key: &str| {
+        super::prompt(
+            &host,
+            &Authority::default(),
+            Submit {
+                destination: Destination::Existing(first.agent),
+                prompt: format!("Go another way, {key}"),
+                idempotency_key: key.into(),
+                ..request.clone()
+            },
+            true,
+        )
+    };
+    let (next, start) = prompt("stops").unwrap();
+    assert_eq!(start, Start::Queued { behind: None });
+
+    // What the person queued goes first, and stopping now could reach it.
+    handle
+        .command(Command::Prompt {
+            text: "And then".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
+    let error = prompt("refused").unwrap_err().to_string();
+    let queue = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .unfinished_agent_runs(first.agent)
+        .unwrap();
+    assert_eq!(queue.len(), 2, "{queue:?}");
+    assert_eq!(queue[1].id, next.run.id);
+    assert_eq!(
+        error,
+        format!(
+            "Nothing was stopped: {}. Run {} {}",
+            chat::protocol::PERSON_QUEUED,
+            queue[0].id,
+            crate::agent_execution::WAITS_NEXT
+        )
+    );
+
+    std::fs::write(root.join("resume-result"), "").unwrap();
+    eventually(
+        || root.join("interrupts").exists(),
+        "the provider never got the interrupt",
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("interrupts")).unwrap(),
+        "interrupt\n"
+    );
+}
+
+#[test]
+fn an_interrupting_prompt_leaves_the_turn_of_whoever_took_the_agent_over() {
+    if isolated("an_interrupting_prompt_leaves_the_turn_of_whoever_took_the_agent_over").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let parent = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
+    let owner = agent_authority(&host, parent.agent.id);
+    let child = submit(
+        &host,
+        &owner,
+        Submit {
+            prompt: "SELF_RESUMED_TURN".into(),
+            idempotency_key: "child".into(),
+            ..request.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let agent = child.agent.id;
+    let (record, _) = status(&host, &owner, agent).unwrap();
+    let Some(HostedSession::Chat(session)) = record.session else {
+        panic!("expected the agent's chat");
+    };
+    let handle = live_chat(&host, &session).unwrap();
+    eventually(|| handle.is_idle(), "the first turn stayed busy");
+    resume_provider_turn(root, &handle);
+    super::super::chat::process(
+        &host,
+        17,
+        ClientRequest::ChatAttach {
+            session: session.clone(),
+        },
+    )
+    .unwrap();
+    super::interactive(
+        &host,
+        17,
+        ClientRequest::ChatCommand {
+            chat_id: session.id,
+            command: Command::Prompt {
+                text: "I'll take it from here".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            },
+        },
+        |_| Ok(ServerResponse::Accepted),
+    )
+    .unwrap();
+
+    let error = super::prompt(
+        &host,
+        &owner,
+        Submit {
+            destination: Destination::Existing(agent),
+            prompt: "Go another way".into(),
+            idempotency_key: "correction".into(),
+            ..request
+        },
+        true,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.starts_with(&format!("Nothing was stopped: {}. Run ", super::TAKEN_OVER)),
+        "{error}"
+    );
+    assert_eq!(handle.parent_activity(), Some(State::Running));
+    std::fs::write(root.join("resume-result"), "").unwrap();
+    eventually(|| handle.is_idle(), "the person's turn never ended");
+    assert!(!root.join("interrupts").exists(), "their turn was stopped");
+}
+
+#[test]
+fn an_interrupt_names_what_it_withdrew_and_what_runs_next() {
+    if isolated("an_interrupt_names_what_it_withdrew_and_what_runs_next").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let queued = queue_in_order(&host, &request, agent, &[1, 2, 3, 4]);
+    let interrupted = super::interrupt(&host, &Authority::default(), agent, false).unwrap();
+    assert_eq!(
+        interrupted,
+        Interrupted {
+            withdrawn: vec![queued[0], queued[2]],
+            next: Some(queued[1]),
+        }
+    );
+    assert_eq!(settled(&host, first.run.id).state, State::Cancelled);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    for run in [queued[1], queued[3]] {
+        assert_eq!(settled(&host, run).state, State::Succeeded);
+    }
+    assert_eq!(provider_order(root), [2, 4]);
     drop(courier);
 }
 

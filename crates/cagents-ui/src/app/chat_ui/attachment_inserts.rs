@@ -543,6 +543,29 @@ fn drop_note(insertion: &file_drop::Insertion, more: Option<String>) -> Option<S
     (!notes.is_empty()).then(|| notes.join(" "))
 }
 
+/// `text` without the references to `images` in it, for a draft whose images
+/// stand above its text. The space or line break that set each one apart goes
+/// with it.
+pub(super) fn without_references(text: &str, images: &[Attachment]) -> String {
+    let mut text = text.to_owned();
+    for token in images
+        .iter()
+        .filter_map(|image| image.reference.as_ref())
+        .map(chat::ImageReference::token)
+    {
+        while let Some(at) = text.find(&token) {
+            let mut named = at..at + token.len();
+            if text[named.end..].starts_with([' ', '\n']) {
+                named.end += 1;
+            } else if text[..named.start].ends_with([' ', '\n']) {
+                named.start -= 1;
+            }
+            text.replace_range(named, "");
+        }
+    }
+    text
+}
+
 /// An error's words as a sentence, for another to follow.
 fn sentence(mut error: String) -> String {
     if !error.ends_with(['.', '!', '?', '…']) {
@@ -848,8 +871,14 @@ impl Runtime {
         let mut restored = false;
         let current = self.composer.selection_span();
         attachment_draft::move_to(&mut self.composer, caret);
-        let mut insertion = text.to_owned();
-        if !attachments.is_empty()
+        let named = !self.pictures_above;
+        let mut insertion = if named {
+            text.to_owned()
+        } else {
+            without_references(text, &carried.images)
+        };
+        if named
+            && !attachments.is_empty()
             && self
                 .composer
                 .line(caret.position.line)
@@ -858,7 +887,7 @@ impl Runtime {
         {
             insertion.push(' ');
         }
-        for attachment in &attachments {
+        for attachment in attachments.iter().filter(|_| named) {
             if let Some(reference) = &attachment.reference {
                 if !insertion.is_empty() && !insertion.ends_with(char::is_whitespace) {
                     insertion.push(' ');
@@ -893,6 +922,9 @@ impl Runtime {
                 applied = Some(change);
             }
             restored = self.reconcile_references(inline, TrayPlace::BesideReferences);
+        } else if !named {
+            // Nothing was written, so the caret stays where it is.
+            attachment_draft::move_to(&mut self.composer, current);
         }
         let first_added = self.attachments.len();
         self.merge_attachments(attachments);
@@ -1067,6 +1099,12 @@ impl Cagents {
         let on = self.card_elsewhere_device(target.card).map(computer_name);
         let elsewhere = on.is_some();
         let Some(runtime) = self.chat_runtime_mut(target) else {
+            // The chat dropped on gave way to another as the drop landed, or
+            // its pane is gone.
+            self.say_in_chat(
+                target.card,
+                "That chat closed before the drop landed, so nothing was attached.",
+            );
             return Task::none();
         };
         let focus = cosmic::task::message(Message::FocusCard(target.card));
@@ -1465,7 +1503,7 @@ impl Cagents {
         ready: Option<draft_input::Ready>,
     ) -> Task<Message> {
         let Some(ready) = ready else {
-            return Task::none();
+            return self.show_newest_picture(target);
         };
         let Some(mode) = self
             .chat_runtime_mut(target)

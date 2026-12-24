@@ -37,6 +37,8 @@ pub(crate) struct VisualResources {
     /// memcpy into `CellText` instead of an allocate-and-free pair.
     grapheme_scratch: String,
     hyperlink_scratch: Vec<u8>,
+    /// Rows the history has dropped, which the terminal itself doesn't count.
+    pruned: u64,
 }
 
 impl VisualResources {
@@ -50,7 +52,12 @@ impl VisualResources {
             published_minimum_contrast: TerminalMinimumContrast::default(),
             grapheme_scratch: String::new(),
             hyperlink_scratch: vec![0; 4096],
+            pruned: 0,
         })
+    }
+
+    pub(super) fn set_pruned(&mut self, pruned: u64) {
+        self.pruned = pruned;
     }
 
     /// Converts Ghostty's thread-confined view into fully owned, immutable data.
@@ -71,6 +78,7 @@ impl VisualResources {
             alternate_screen: terminal.active_screen()? == ghostty_vt::screen::Screen::Alternate,
             mouse_tracking: terminal.is_mouse_tracking()?,
             bracketed_paste: terminal.mode(ghostty_vt::terminal::Mode::BRACKETED_PASTE)?,
+            pruned: self.pruned,
         };
         let snapshot = self.render_state.update(terminal)?;
         let damage = snapshot.dirty()?;

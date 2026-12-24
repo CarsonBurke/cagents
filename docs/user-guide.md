@@ -537,8 +537,10 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   discussion counts; the viewed progress stays visible above the list.
 - One pane serves each repository, and a restored pane reopens its pull request,
   at the file you left it on, once GitHub has been read.
-- Settings → Browser & links → **Open pull requests in** switches rows back to plain
-  links.
+- **Open pull request** in a worktree's menu opens that worktree's pull request
+  here.
+- Settings → Browser & links → **Open pull requests in** switches rows and that
+  menu back to plain links.
 
 The header names the pull request and holds its whole-PR controls; the title,
 author, and branches read in full beneath it, with the viewed progress beside
@@ -603,6 +605,11 @@ GitHub.
 
 Only you can merge this way. cagents never merges by itself, and it refuses
 agents, whatever their permissions, on this computer and on linked ones.
+
+From your phone, open the pull request under **Work** and press **Merge…**. It
+asks the same question and follows the same rules. A phone you paired before it
+could merge has to be allowed first: press **Allow…** beside it in the phone
+menu.
 
 ### Work on a pull request's code
 
@@ -969,6 +976,24 @@ sessions did, and `forge_error` says why GitHub could not be asked. When GitHub
 never said which pull request it is, sessions that worked on it can be missing,
 which `holders_incomplete` marks.
 
+### A chat goes on when its agents finish
+
+A chat that started agents with cagents can end its turn and carries on by itself
+when they finish, fail or ask it something. You don't have to tell it. Ends that
+come close together come as one message from cagents, which also says how many
+agents haven't finished. This works after an update or a restart too, and uses
+your allowance as any turn does.
+
+A Codex chat goes on the same way when its own subagents or a command it left
+running end. Claude already does that by itself.
+
+A chat you stopped stays stopped until you write to it, press **Send now** or have
+it go on after a usage limit, and is then told what ended in the last seven days.
+One you closed stays closed, and opening it again just to read it sets nothing off:
+it too waits until you write. A chat whose last turn failed isn't told either, until
+you take it up again. While a chat asks you something, or a message of yours waits
+in it, the news waits as well. At a usage limit it comes once the chat can go on.
+
 ### Problems go back to the agent
 
 When a pull request you handed over conflicts with its base branch, fails a check
@@ -994,16 +1019,16 @@ turn:
   who can push to the repository.
 
 An agent hears of a problem once at each commit. After two tries at the same
-problem, or six messages about one pull request within 24 hours, it needs you.
-A message of yours waiting for the agent goes first, and so does a question it
+problem, or six messages about one pull request within 24 hours, it needs you. A
+message of yours waiting for the agent goes first, and so does a question it
 asked you. An agent at its usage limit is told once the limit is over. One you
-closed is left as it is, and one that runs in a terminal is never told. One you
-stopped is left until it works again, as when you write to it, and so are the
-agents it started. A message cagents left it that it had not begun on when you
-stopped it is never given to it, and still counts as sent. When cagents
-can't tell for certain which agent a pull request belongs to, it tells nobody.
-Each computer counts its own messages, so two computers with agents on the same
-pull request can each send that many.
+closed is left as it is, also once you open it again, until you write to it, and
+one that runs in a terminal is never told. One you stopped is left until it works
+again, as when you write to it, and so are the agents it started. A message
+cagents left it that it had not begun on when you stopped it is never given to
+it, and still counts as sent. When cagents can't tell for certain which agent a
+pull request belongs to, it tells nobody. Each computer counts its own messages,
+so two computers with agents on the same pull request can each send that many.
 
 The Work board and `cagents work` say with the pull request how it stands, such as
 "Sent back to its agent" or "Needs you: `test` still fails after two tries". Where
@@ -1013,6 +1038,47 @@ Nothing starts until you send it, and as a chat started in the window, it is not
 told of later problems.
 
 To stop all of it, turn off **Settings → Projects → Pull requests → Send problems back to the agent**.
+
+### Check which issues are finished
+
+```sh
+cagents gh issue-status 12 15 18 -R OWNER/REPO         # one line each
+cagents gh issue-status 12 15 18 -R OWNER/REPO --json  # the same, for a script or an agent
+```
+
+This reads up to 500 issues of one GitHub repository and says where each
+stands:
+
+- **finished**: a merged pull request closed it, or a commit on the default
+  branch did; the line names which. A pull request counts whatever branch it was
+  merged into, and the line names any but the default one, as in `into release`:
+  the change may not have reached the default branch yet. The last closing
+  counts, so an issue that was reopened and then closed with no change named
+  isn't finished.
+- **open**, with the open pull requests that would close it. One into another
+  branch than the default closes nothing when it is merged, so the line only says
+  that it is linked, as in `linked to it: pull request #42 into release`.
+- **closed**, where GitHub names no merged change that closed it. The work may
+  have landed all the same, so check the issue before doing it again. The line
+  names the merged pull requests linked to the issue, which may be what finished
+  it, and says if it was closed as not planned or as a duplicate.
+- **not found**: the repository shows your account nothing by that number.
+- **unknown**: GitHub gave no whole answer. It says why, and what was last known.
+
+A pull request's number works too: it is finished once merged.
+
+The command needs a signed-in `gh` and no running daemon. Agents that ask about
+the same issues share one answer for two minutes. In `--json`, `data.items` has
+each number's `state` (`finished`, `open`, `closed`, `not_found` or `unknown`),
+`finished_by`, `open_pull_requests`, `linked_merged_pull_requests` and
+`age_seconds`. Each pull request in them has its `base` branch, and
+`base_is_default` says whether that is the default one; it is false too when
+GitHub doesn't say which branch is the default. A `last_read` beside an
+`unknown` state is out of date; ask again after `data.retry_at`. If
+`open_pull_requests_complete` is false, more pull requests are linked to the
+issue than were read. The exit status is 0 when every number was answered,
+finished or not, 4 when any is unknown, and 1 when nothing could be read, as for
+a wrong repository name's form.
 
 ### How the board stays current
 
@@ -1319,6 +1385,38 @@ waiting; pausing or resuming the automation, or closing its project, skips it.
 A precheck that passed before the wait is not run again. Once started, the
 run's history notes that it waited, unless it ends with an error of its own.
 
+A run whose account can't take its work waits as well, before it starts or
+wherever it was stopped, and says what for:
+
+- **Waiting for usage**: the account is at its limit. The run continues once the
+  limit resets, or sooner on another account that has room.
+- **Waiting for a sign-in**: the account is signed out. Sign in to it under
+  **Accounts** and the run continues by itself, within a minute or so. If you
+  sign in elsewhere, it can take about five minutes. You get one notification
+  for the account, however many automations wait for it, and it goes away once
+  none does.
+- **Waiting for the model**: there is no capacity for the chosen model now. The
+  run is tried again after a minute, then after longer waits. If there is still
+  none after several tries, the run fails and says so.
+
+A run that could not start at all, with nothing sent to its agent, reads
+**Trying again** with the reason. It is tried again after 15 seconds, then after
+1, 5 and 15 minutes, and fails if none of those works. A run whose chat is
+busy with other work asks once a minute until it is free.
+
+The automation's directory and account are checked before anything is created
+for a run. If the directory or the account is gone, the run fails without a new
+agent or channel, and the automation is paused until you fix it.
+
+A run moves to another account only where the automation is saved with your
+default one. An account chosen for the automation or its project is kept, and so
+is every account when you have no default. The next run starts on the saved
+account again. A run that was stopped continues in the same chat with a short
+prompt saying what happened; its own prompt is never sent twice. A stopped
+run holds no agent slot while it waits, so it may wait for one before it
+continues. All of this holds when the background service restarts in
+between.
+
 ### Keep one conversation across runs
 
 A fresh conversation closes the automation's idle provider after its result is
@@ -1508,8 +1606,8 @@ restarts are decided afterwards. Each decision appears in the session's
 transcript, such as "Approved by Permission reviewer: …", and under
 **Decisions** on the automation's page, where selecting one opens its session. A
 waiting prompt says whether an automation is deciding it, will decide it, will
-try it again or has left it for you, and offers **Turn off for this session**,
-which holds for the sessions that resume it; the session's permissions menu has
+try it again or has left it for you, and offers **Turn off for this chat**,
+which holds for the chats that resume it; the chat's permissions menu has
 the same switch. Only you can change these settings; an agent's request is
 refused.
 
@@ -1807,7 +1905,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   lines, and its **×** or Delete to take it off. Several can go in one message,
   and so can lines without a question. Nothing is sent until you send it, and
   the agent gets the lines in full. The sent message shows the same chips, which
-  open the same way.
+  open the same way. An opened quote's lines can be selected and copied, and
+  **Find in chat** opens the quote a match is in.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.
@@ -1883,12 +1982,12 @@ appear once they connect.
 ### Resume from the command line
 
 Without a window, as on a headless machine after a reboot, resume them from the
-CLI. `cagents resume` on its own lists the stopped sessions that can be
-resumed, with the reason each one stopped, such as a provider whose sign-in
+CLI. `cagents resume` on its own lists the stopped chats that can be
+resumed, with the reason each one stopped, such as an agent whose sign-in
 needs attention, and how many more only their panes in the app can reopen. It
-resumes nothing. Then resume sessions by session, lineage or agent ID, or a
+resumes nothing. Then resume chats by session, lineage or agent ID, or a
 prefix of at least four characters, as `cagents send` takes them, or every
-stopped session in a scope:
+stopped chat in a scope:
 
 ```sh
 cagents resume                      # list what can be resumed
@@ -2075,10 +2174,12 @@ removed but not taken back.
 **Stop** also takes back everything waiting, so nothing you wrote before it
 starts work by itself: the messages return to the composer in the order you
 wrote them, above anything typed since, with their attachments. What you write
-after pressing it goes once the turn has stopped. When the turn is stopped from
-another window, your phone or the command line, the messages stay in the queue
-and read **Waiting for you**. **Send now** sends them, and so does the next
-message you send. A turn that ends by itself sends the queue as usual.
+after pressing it goes once the turn has stopped: the composer then says **Send
+once it has stopped**. When the turn is stopped from another window, your phone
+or the command line, the messages stay in the queue. They read **Waits for you
+after the stop** while it stops and **Waiting for you** once it has. **Send
+now** sends them then, and so does the next message you send, also one written
+while the turn is stopping. A turn that ends by itself sends the queue as usual.
 
 ### Branches and child agents
 
@@ -2498,18 +2599,16 @@ the window.
 
 Closing a tab never stops a chat. One that is working, waiting for you,
 scheduled, or has something you haven't seen only loses its tab: it stays in
-the sidebar and carries on, and nothing of it is deleted. While its channel has
-other tabs, the button after them, such as **2 more chats**, lists the chats
-without one and opens them again. When it has none, click its row in the
-sidebar. From wherever you are, **Ctrl+Shift+Z** brings the tab back, as does
-going to the chat from a notification or search. A chat that is done and that
-you have seen closes with its
-tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
+the sidebar and carries on, and nothing of it is deleted. Click its row there to
+bring the tab back; when you closed several tabs of one channel, each click
+brings back one, first a chat that waits for you. From wherever you are,
+**Ctrl+Shift+Z** brings the tab back, as does going to the chat from a
+notification or search. A chat that is done and that you have seen closes with
+its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
 
-**End chat**, in a tab's menu, the command palette and that list, stops a chat
-that is still working. It asks first; **Stop it** in the notice after closing
-a tab doesn't. A terminal that runs an agent follows the same rule while the
-agent is known to be working or waiting for you.
+**End chat**, in a tab's menu and the command palette, stops a chat that is
+still working. It asks first. A terminal that runs an agent follows the same
+rule while the agent is known to be working or waiting for you.
 
 A chat that loses its connection, as when the
 daemon restarts, keeps its draft and reconnects by itself: the chats on screen
@@ -2627,7 +2726,9 @@ preserving the original line wrapping and column coordinates.
 - `Alt+Shift+A` goes through every agent to look at, in any project: those
   waiting for you first, then the failed ones, then the finished ones you
   haven't read, and around again. `Alt+Shift+Z` goes back. The command palette
-  has both, as **Next agent to look at** and **Previous agent to look at**.
+  has both, as **Next agent to look at** and **Previous agent to look at**. To
+  return to where you were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same
+  channel.
 - **Mark as read** in a channel's or worktree's menu clears what is unread
   there, and **Mark all as read** in the command palette clears all of it. A
   failure stays until you deal with it.

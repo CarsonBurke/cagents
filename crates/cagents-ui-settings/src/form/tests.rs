@@ -240,11 +240,6 @@ fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
             "Enter a folder for worktrees.",
         ),
         (
-            SettingsField::MaxHotCards,
-            "0",
-            "Panes kept ready must be a whole number, at least 1.",
-        ),
-        (
             SettingsField::PanesSideBySide,
             "9",
             "Most panes side by side must be 2–8.",
@@ -273,14 +268,9 @@ fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
         assert_eq!(refusal(field, value), explanation, "{value:?}");
     }
     assert!(refusal(SettingsField::DefaultColumnFraction, "not a number").contains("number"));
-    for message in [
-        refusal(SettingsField::MaxHotCards, "0"),
-        refusal(SettingsField::HibernationDelayMs, "-1"),
-        refusal(SettingsField::ShortcutNewTerminal, "Ctrl+"),
-    ] {
-        assert!(!message.contains('_'), "{message} quotes a settings key");
-        assert!(message.ends_with('.'), "{message} is not a sentence");
-    }
+    let message = refusal(SettingsField::ShortcutNewTerminal, "Ctrl+");
+    assert!(!message.contains('_'), "{message} quotes a settings key");
+    assert!(message.ends_with('.'), "{message} is not a sentence");
 }
 
 #[test]
@@ -430,10 +420,13 @@ fn every_choice_saved_by_0_2_19_keeps_its_value() {
 
     let (loaded, saved) = settings_from_0_2_19();
     assert_eq!(loaded, saved, "saving again changes nothing");
+    // Set only in the file, so no control of Settings reads them back.
+    assert_eq!(
+        (saved.max_hot_cards, saved.hibernation_delay_ms),
+        (72, 12345)
+    );
     let defaults = AppSettings::default();
     for (field, value) in [
-        (SettingsField::MaxHotCards, "72"),
-        (SettingsField::HibernationDelayMs, "12345"),
         (SettingsField::FocusFollowsMouse, "false"),
         (SettingsField::AppTheme, "nord"),
         (SettingsField::UiScale, "1.125"),
@@ -552,4 +545,24 @@ fn only_a_lower_inspector_width_narrows_dragged_ones() {
         };
         assert_eq!(updated.inspector_fit.medium_width, Some(kept), "{chosen}");
     }
+}
+
+#[test]
+fn long_sidebar_titles_are_chosen_by_name() {
+    let settings = AppSettings::default();
+    let field = SettingsField::SidebarTitles;
+    assert_eq!(field.label(), "Long titles in the sidebar");
+    assert_eq!(field.category(), SettingsCategory::Appearance);
+    assert_eq!(
+        settings_update(&settings, field, "two_lines"),
+        SettingsDecision::Unchanged
+    );
+    let SettingsDecision::Persist(updated) = settings_update(&settings, field, "one_line") else {
+        panic!("one line is a choice");
+    };
+    assert_eq!(updated.sidebar_titles, settings::SidebarTitles::OneLine);
+    assert!(!matches!(
+        settings_update(&settings, field, "three_lines"),
+        SettingsDecision::Persist(_)
+    ));
 }

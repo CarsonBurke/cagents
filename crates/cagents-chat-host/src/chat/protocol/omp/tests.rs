@@ -7650,6 +7650,27 @@ fn omp_places_a_queued_message_it_takes_into_the_run_as_beginning_an_exchange() 
     );
 }
 
+/// A follow-up that interrupts aborts a turn no run started, but not while a
+/// message the person queued could be what the abort reaches.
+#[test]
+fn omp_stops_the_turn_for_a_follow_up_unless_the_person_queued_a_message() {
+    let mut adapter = Omp {
+        ready: true,
+        session_id: Some("session".into()),
+        ..Omp::default()
+    };
+    assert!(adapter.interrupt_interactive_turn().is_err());
+    adapter.receive(json!({"type":"agent_start"})).unwrap();
+    adapter.follow_ups.push_back("then this".into());
+    assert_eq!(
+        adapter.interrupt_interactive_turn().unwrap_err(),
+        crate::chat::protocol::PERSON_QUEUED
+    );
+    adapter.follow_ups.clear();
+    let stop = adapter.interrupt_interactive_turn().unwrap();
+    assert_eq!(stop.writes[0]["type"], "abort");
+}
+
 /// OMP takes its follow-ups in the order they were queued: once it takes
 /// one, any queued before it is no longer coming, and a steer that says the
 /// same is a steer.

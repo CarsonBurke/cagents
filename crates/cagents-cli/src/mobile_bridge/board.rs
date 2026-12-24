@@ -571,6 +571,28 @@ pub(super) fn unexpected(message: String) -> api::Error {
     unavailable(&message)
 }
 
+/// The item of `board` that the phone knows as `id`.
+fn listed<'a>(board: &'a Board, id: &str) -> Result<&'a Item, api::Error> {
+    board
+        .items
+        .iter()
+        .find(|item| item_id(item) == id)
+        .ok_or_else(|| not_found("This work is no longer on the computer."))
+}
+
+/// The pull request of the item of `board` that the phone knows as `id`.
+pub(super) fn pull_request_of(board: &Board, id: &str) -> Result<PullRequestKey, api::Error> {
+    pull_request_key(listed(board, id)?)
+}
+
+fn pull_request_key(item: &Item) -> Result<PullRequestKey, api::Error> {
+    let pull_request = item
+        .pull_request
+        .as_ref()
+        .ok_or_else(|| not_found("This branch has no pull request."))?;
+    PullRequestKey::from_url(&pull_request.url).map_err(|error| unavailable(&error))
+}
+
 pub(super) struct Reader<'a, R> {
     pub(super) item: &'a Item,
     pub(super) project: Option<&'a Project>,
@@ -584,11 +606,7 @@ impl<'a, R: Repository> Reader<'a, R> {
         id: &str,
         repository: &'a mut R,
     ) -> Result<Self, api::Error> {
-        let item = board
-            .items
-            .iter()
-            .find(|item| item_id(item) == id)
-            .ok_or_else(|| not_found("This work is no longer on the computer."))?;
+        let item = listed(board, id)?;
         let project = board
             .projects
             .iter()
@@ -607,16 +625,7 @@ impl<'a, R: Repository> Reader<'a, R> {
             .as_ref()
             .map(|worktree| worktree.path.clone())
             .or_else(|| self.project.and_then(|project| project.root.clone()))
-            .ok_or_else(|| unavailable("The project has no checkout on the computer to read."))
-    }
-
-    fn key(&self) -> Result<PullRequestKey, api::Error> {
-        let pull_request = self
-            .item
-            .pull_request
-            .as_ref()
-            .ok_or_else(|| not_found("This branch has no pull request."))?;
-        PullRequestKey::from_url(&pull_request.url).map_err(|error| unavailable(&error))
+            .ok_or_else(|| unavailable("The project has no folder on the computer to read."))
     }
 
     fn review(&mut self, operation: ReviewOperation) -> Result<ReviewAnswer, api::Error> {
@@ -635,7 +644,7 @@ impl<'a, R: Repository> Reader<'a, R> {
     }
 
     fn pull_request(&mut self) -> Result<Box<PullRequest>, api::Error> {
-        let key = self.key()?;
+        let key = pull_request_key(self.item)?;
         match self.review(ReviewOperation::PullRequest(key))? {
             ReviewAnswer::PullRequest(pull_request) => Ok(pull_request),
             _ => Err(unavailable("GitHub's answer isn't a pull request.")),
@@ -718,7 +727,7 @@ impl<'a, R: Repository> Reader<'a, R> {
     /// them: into refs of its own, leaving every branch and checkout alone.
     /// They end at `newer` instead when the computer has that beyond them.
     fn fetched_range(&mut self, newer: Option<Oid>) -> Result<WorkRange, api::Error> {
-        let repository = self.key()?.repository;
+        let repository = pull_request_key(self.item)?.repository;
         let pull_request = self.pull_request()?;
         let remote = match self.review(ReviewOperation::MatchRemote(repository))? {
             ReviewAnswer::MatchedRemote(Some(remote)) => remote,
@@ -775,7 +784,7 @@ impl<'a, R: Repository> Reader<'a, R> {
             .map_err(unexpected)?;
         match read {
             SnapshotRead::Changed { snapshot, .. } => Ok(*snapshot),
-            SnapshotRead::Unchanged => Err(unavailable("The checkout wasn't read.")),
+            SnapshotRead::Unchanged => Err(unavailable("The worktree wasn't read.")),
         }
     }
 
@@ -923,13 +932,16 @@ fn work_changes(
             })
             .collect();
     }
+    let count = |files: usize| u32::try_from(files).unwrap_or(u32::MAX);
     let listed = changes.files.len() + uncommitted.len();
+    let more_uncommitted = uncommitted.len().saturating_sub(MAX_FILES);
     // What is only in the checkout exists nowhere else, so it is kept first.
     uncommitted.truncate(MAX_FILES);
     changes.files.truncate(MAX_FILES - uncommitted.len());
     changes.uncommitted = uncommitted;
     let left = listed - changes.files.len() - changes.uncommitted.len();
-    changes.more_files = u32::try_from(left).unwrap_or(u32::MAX);
+    changes.more_files = count(left);
+    changes.more_uncommitted = (left > 0).then(|| count(more_uncommitted));
     changes
 }
 

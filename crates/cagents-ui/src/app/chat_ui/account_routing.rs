@@ -153,10 +153,11 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return Task::none();
         };
+        let target = runtime.target;
         if runtime.awaiting_admission() {
+            self.say_chat_takes_nothing(card, &Action::ModelPicker(target, true));
             return Task::none();
         }
-        let target = runtime.target;
         // A shortcut for a picker the pane can't open says why there, as a
         // press on it would.
         if let Some(note) = self.chat_settings_unavailable(card) {
@@ -186,14 +187,22 @@ impl Cagents {
                         }
                         format!("This is your only {provider} account. Accounts adds another.")
                     }
-                    None => "This chat's account can't be changed from here.".into(),
+                    None => match self.accounts_to_continue_on(runtime) {
+                        Some(offer) if runtime.limit_wait_shown() => {
+                            format!("To move this chat, press “{}” above.", offer.label())
+                        }
+                        _ => refused::ACCOUNT_STAYS.into(),
+                    },
                 };
                 self.say_in_chat(card, note);
                 return Task::none();
             }
             GlobalShortcut::ChatModel => {
-                let note = if runtime.snapshot.capabilities.model_selection {
-                    format!("{provider} hasn't listed its models yet.")
+                let note = if !runtime.snapshot.ready && runtime.connected() {
+                    // What it can choose from comes with its start.
+                    format!("{provider} was still starting. Choose the model once it's ready.")
+                } else if runtime.snapshot.capabilities.model_selection {
+                    format!("{provider} hasn't listed its models yet. Try again in a moment.")
                 } else {
                     format!("{provider} can't change this chat's model.")
                 };
@@ -390,6 +399,11 @@ impl Cagents {
 
     pub(in crate::app) fn open_chat_find(&mut self) -> Option<Task<Message>> {
         let card = self.workspace.focused()?;
+        if self.chat_awaiting_admission(card) {
+            // Nothing of the chat is shown yet, so there is nothing to find.
+            self.say_chat_not_searched(card);
+            return Some(Task::none());
+        }
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return None;
         };
@@ -572,8 +586,8 @@ impl Cagents {
     }
 
     /// Starts the next conversation of `provider` on `model` at `reasoning`,
-    /// or on the provider's default where no model is named, unless new ones
-    /// start with defaults set for them.
+    /// or on the provider's default where no model is named, unless the
+    /// person made a default.
     pub(super) fn remember_chat_model(
         &mut self,
         provider: Provider,
@@ -581,7 +595,7 @@ impl Cagents {
         reasoning: Option<String>,
     ) -> Task<Message> {
         self.chat_ui.rejected_draft_models.remove(&provider);
-        if !self.remembers_chat_choices() {
+        if self.new_chat_defaults().sets_model(provider) {
             return Task::none();
         }
         self.settings
@@ -590,18 +604,17 @@ impl Cagents {
     }
 
     /// Starts new conversations of `provider` in `mode`, which the reader
-    /// chose for one of its conversations, unless they start with defaults
-    /// set for them. Plan mode is a stance taken for
-    /// one task, and leaving it returns to the mode it replaced, so a new
-    /// conversation never starts in it. Nor does an approval and sandbox
-    /// pair a Codex thread was already running in, which a draft doesn't
-    /// offer, so the mode remembered before stays.
+    /// chose for one of its conversations, unless they made a default. Plan
+    /// mode is a stance taken for one task, and leaving it returns to the
+    /// mode it replaced, so a new conversation never starts in it. Nor does
+    /// an approval and sandbox pair a Codex thread was already running in,
+    /// which a draft doesn't offer, so the mode remembered before stays.
     pub(super) fn remember_chat_permission_mode(
         &mut self,
         provider: Provider,
         mode: &str,
     ) -> Task<Message> {
-        if !self.remembers_chat_choices()
+        if self.new_chat_defaults().sets_permission_mode(provider)
             || mode == PLAN_MODE
             || provider == Provider::Codex
                 && !draft_permission_modes(provider)
@@ -692,7 +705,7 @@ impl Cagents {
             return Task::none();
         };
         let refusal = if !runtime.is_draft() {
-            Some("This chat's account can't be changed from here.".into())
+            Some(refused::ACCOUNT_STAYS.into())
         } else if account
             .as_ref()
             .is_none_or(|account| account.provider != runtime.session.launch.provider)
@@ -1165,6 +1178,34 @@ impl Cagents {
         .then_some((current, runtime))
     }
 
+    /// Where `runtime`'s conversation can go on while its account is out.
+    pub(super) fn limit_ways(&self, runtime: &Runtime) -> limit_wait::Ways {
+        if !runtime.failure_ui.active_account_limit() && !runtime.limit_wait_shown() {
+            return limit_wait::Ways::default();
+        }
+        limit_wait::Ways {
+            next_message_moves: !runtime.is_draft()
+                && runtime.session.launch.provider != Provider::Antigravity
+                && self.card_device(runtime.target.card) == crate::device::DeviceKey::Primary
+                && self.account_to_leave(runtime).is_some_and(|current| {
+                    self.available_routing_account(
+                        &current,
+                        self.chat_account_limited_to(runtime).as_ref(),
+                        runtime.chosen_model().id,
+                    )
+                    .is_some()
+                }),
+            another_account: self
+                .chat_account(
+                    runtime.session.launch.provider,
+                    &runtime.session.launch.recipe,
+                )
+                .and_then(|id| self.known_account(&id))
+                .is_some_and(|current| self.another_account(&current)),
+            offer: self.accounts_to_continue_on(runtime),
+        }
+    }
+
     /// The account `runtime`'s conversation leaves with its next message once
     /// that one is out. `None` where it stays, or has nowhere to go.
     fn account_to_leave(&self, runtime: &Runtime) -> Option<Account> {
@@ -1282,11 +1323,13 @@ impl Cagents {
         self.reread_signed_out_account(&id)
     }
 
+    /// Reads the other accounts again where none is known to have room, for
+    /// what the conversation does next or what the person can choose for it.
     pub(super) fn refresh_alternates_for_limit(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
         };
-        if !runtime.reported_account_limit() || self.chat_holds_account(runtime) {
+        if !runtime.reported_account_limit() {
             return Task::none();
         }
         let launch = &runtime.session.launch;
@@ -1716,7 +1759,7 @@ impl Cagents {
 
     /// Whether `runtime`'s conversation stays on its account while that
     /// account is out.
-    fn chat_holds_account(&self, runtime: &Runtime) -> bool {
+    pub(super) fn chat_holds_account(&self, runtime: &Runtime) -> bool {
         let launch = &runtime.session.launch;
         self.account_reach(launch.provider, &launch.recipe) == Reach::Stays
     }
@@ -2230,7 +2273,7 @@ impl Cagents {
         let session = runtime.session.clone();
         if disconnected {
             self.decision_inbox
-                .note_disconnected(card, session.id, pending_before_disconnect);
+                .note_disconnected(session.id, pending_before_disconnect);
         }
         self.commit_chat_session(card, session);
         self.observe_agent_activity_for_card(card, None);

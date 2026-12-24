@@ -3116,7 +3116,7 @@ pub fn accounts(release_admission: impl FnOnce()) -> Result<Reply, String> {
         crate::instance::settings_path().and_then(|path| crate::settings::load(path).ok())
     {
         snapshot.turned_off = turned_off(&settings);
-        snapshot.new_agents = Some(crate::new_agents::Defaults::of(&settings));
+        snapshot.new_agents = Some(crate::new_agents::Defaults::elsewhere(&settings));
     }
     snapshot.antigravity_bypass_accounts = accounts
         .iter()

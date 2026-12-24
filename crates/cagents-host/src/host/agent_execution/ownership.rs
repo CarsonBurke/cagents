@@ -18,10 +18,26 @@ pub(in crate::host) enum Reconciliation {
     UserOwned,
 }
 
+#[cfg(test)]
 pub(in crate::host) fn interactive<R: From<ServerResponse>>(
     host: &SharedHost,
     client: ClientId,
     request: ClientRequest,
+    apply: impl FnOnce(ClientRequest) -> Result<R, ProtocolError>,
+) -> Result<R, ProtocolError> {
+    interactive_unless(host, client, request, |_| Ok(false), apply)
+}
+
+/// Runs `apply`, a person's `request`, once they direct the agent it operates,
+/// unless `came_late` says, when nothing else can give the agent work, that
+/// the request was for what is over by now. It is then done, and leaves the
+/// agent, its owner and what waits as they are. `came_late` is told whether a
+/// run waits for its provider to take a prompt.
+pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
+    host: &SharedHost,
+    client: ClientId,
+    request: ClientRequest,
+    came_late: impl FnOnce(bool) -> Result<bool, ProtocolError>,
     apply: impl FnOnce(ClientRequest) -> Result<R, ProtocolError>,
 ) -> Result<R, ProtocolError> {
     if client == EXECUTION_CLIENT {
@@ -89,6 +105,13 @@ pub(in crate::host) fn interactive<R: From<ServerResponse>>(
     }
     let gate = agent_gate(host, agent.id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    // The gate can be held while the agent's next turn is given.
+    let next_waiting = dispatch
+        .as_ref()
+        .is_some_and(|claim| claim.admission.is_some());
+    if came_late(next_waiting)? {
+        return Ok(ServerResponse::Accepted.into());
+    }
     // A setting that is refused doesn't take the agent over, which would end
     // the run its conversation moves with.
     if claims
@@ -562,6 +585,27 @@ pub(in crate::host) fn cancel_agent_run_under_control(
         agent
     };
     if withdraw_undelivered(host, &mut dispatch, Some(expected.id))? {
+        return Ok(());
+    }
+    let waits = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_run_is_queued(expected.id)?;
+    if waits {
+        // No provider has it: it waits to start, or to go on. It ends before
+        // the courier hears of it, which would end it as what stopped it did.
+        if !finish_failure_registry(
+            &registry,
+            expected.id,
+            State::Cancelled,
+            "Cancelled while it waited".into(),
+        ) {
+            return Err("The requested active run changed before cancellation".into());
+        }
+        if let Some(HostedSession::Chat(source)) = &agent.session {
+            super::continuation::interrupted(host, source.id);
+        }
+        announce(host, &registry);
         return Ok(());
     }
     let Some(HostedSession::Chat(source)) = agent.session else {

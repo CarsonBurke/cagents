@@ -4,9 +4,10 @@ mod admission;
 pub(super) mod limits;
 pub(super) mod saved_conversation;
 
+pub(in crate::host) use admission::Selection;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
-pub(in crate::host) use limits::HeldRun;
+pub(in crate::host) use limits::{Cause, HeldRun};
 
 use super::{Registry, repository_key};
 use crate::{
@@ -20,6 +21,10 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Prefixes the key of the run that sends an agent's first prompt again after
+/// its provider asked it to sign in; the first run's ID follows.
+pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
 
 // Archived automation agents keep their records and session IDs for Run
 // history. The view excludes them before any live inventory or limit is read.
@@ -500,6 +505,17 @@ pub(crate) const NOT_CONTINUED_AFTER_UPDATE: &str =
 /// The rest of [`NOT_CONTINUED_AFTER_UPDATE`], after the reason.
 const QUEUE_GOES_ON: &str = "Prompts queued behind it are sent after the update, in order";
 
+/// Whether a cagents update alone cut `run` short, or left unrecorded how it
+/// ended, rather than anyone who meant to stop it.
+pub(in crate::host) fn ended_by_update(run: &Run) -> bool {
+    run.state == State::Cancelled
+        && run.result.diagnostic.as_deref().is_some_and(|diagnostic| {
+            diagnostic == CARRIED_THROUGH_UPDATE
+                || diagnostic != STOPPED_FOR_UPDATE_BRIEF
+                    && diagnostic.starts_with(STOPPED_FOR_UPDATE_BRIEF)
+        })
+}
+
 /// Runs that go on with the turn a confirmed update stopped: each was taken
 /// back into its agent's queue, at its head, so whichever daemon serves next
 /// asks its conversation to carry on rather than sending its prompt again.
@@ -636,15 +652,16 @@ fn continues_after_update(db: &Connection, run: &Run) -> Result<bool, ExecutionE
 /// Takes `run`, whose turn a confirmed update stopped, back into its agent's
 /// queue under the same ID, ahead of everything queued behind it, to carry
 /// on with that turn once the update ends. It keeps its start and provider
-/// key, as the provider had its prompt; what the stopped turn produced gives
-/// way to what carrying on produces. The update's mark ends here, so a daemon
-/// lost while the run carries on leaves it as any run under way.
-fn take_back_for_continuation_in(tx: &Transaction<'_>, run: Run) -> Result<Run, ExecutionError> {
-    // One already past a usage limit now carries on from the update instead.
-    tx.execute(
-        "DELETE FROM agent_run_limits WHERE run = ?1",
-        [run.id.to_string()],
-    )?;
+/// key, as the provider had its prompt. What it reported of the stopped turn,
+/// `result`, joins what carrying on produces once the run ends. The update's
+/// mark ends here, so a daemon lost while the run carries on leaves it as any
+/// run under way.
+fn take_back_for_continuation_in(
+    tx: &Transaction<'_>,
+    run: Run,
+    result: ResultSummary,
+) -> Result<Run, ExecutionError> {
+    limits::keep_over_update(tx, &run, result)?;
     take_back_in(tx, run, true)
 }
 
@@ -1011,7 +1028,8 @@ impl Registry {
     /// successor daemon's courier delivers it once the resumed conversation
     /// is idle, as after any restart. Holding the update for it would wait on
     /// a busy conversation under either policy, and a lead whose team keeps
-    /// messaging it might never let the update start.
+    /// messaging it might never let the update start. Nor does an automation's
+    /// run that is tried again, which its scheduler does after the update.
     pub(crate) fn agent_update_holds(
         &self,
         session: Option<TerminalId>,
@@ -1029,7 +1047,8 @@ impl Registry {
              FROM live_agents a WHERE (
                  EXISTS(SELECT 1 FROM agent_launches p WHERE p.agent = a.id)
                  OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
-                     ((r.state = 'accepted' AND (a.session_id IS NULL OR NOT ({UNSENT})))
+                     ((r.state = 'accepted' AND (NOT ({UNSENT})
+                         OR (a.session_id IS NULL AND NOT ({SCHEDULED}))))
                       OR (a.session_id IS NULL AND r.state IN ('running', 'waiting'))))
              ) {target} ORDER BY a.id LIMIT ?1"
             ))
@@ -2457,8 +2476,10 @@ impl Registry {
         Ok(Authority::session(token))
     }
 
-    /// The earliest unfinished run of the agent that was accepted before
-    /// `run`, which `run` waits behind.
+    /// The earliest unfinished run of the agent ahead of `run`, which `run`
+    /// waits behind: one accepted before it, unless `run` interrupted the
+    /// agent's work and so went ahead of what still waited unsent
+    /// ([`Self::submit_agent_next`]).
     pub(crate) fn run_ahead_of(&self, run: RunId) -> Result<Option<RunId>, String> {
         self.db
             .query_row(
@@ -2477,13 +2498,13 @@ impl Registry {
 
     /// Each open agent's next queued prompt that nothing waits ahead of: an
     /// unsent accepted run, the agent's earliest unfinished one, unless it
-    /// is held at a usage limit.
+    /// is held at a usage limit or its automation's scheduler starts it.
     pub(crate) fn queued_agent_runs(&self) -> Result<Vec<Accepted>, String> {
         let mut query = self
             .db
             .prepare(&format!(
                 "SELECT r.record, a.record FROM agent_runs r JOIN live_agents a ON a.id = r.agent
-                 WHERE {UNSENT} AND NOT ({held})
+                 WHERE {UNSENT} AND NOT ({SCHEDULED}) AND NOT ({held})
                    AND NOT EXISTS(SELECT 1 FROM agent_runs e WHERE e.agent = r.agent
                        AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
                  ORDER BY r.rowid",
@@ -2664,6 +2685,24 @@ impl Registry {
             )
             .map_err(|error| error.to_string())?;
         decode(&request)
+    }
+
+    /// The images and files `run`'s prompt carries. They are kept beside the
+    /// request rather than in it: a repeat, whose files are kept at other
+    /// paths, is the same request. A daemon from before them ignores them.
+    pub(crate) fn agent_request_attachments(
+        &self,
+        run: RunId,
+    ) -> Result<Vec<crate::chat::Attachment>, String> {
+        let attachments: Option<String> = self
+            .db
+            .query_row(
+                "SELECT json_extract(request, '$.attachments') FROM agent_runs WHERE id = ?1",
+                [run.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        attachments.map_or_else(|| Ok(Vec::new()), |attachments| decode(&attachments))
     }
 
     /// How firmly `agent` holds to its account, by whether the request that
@@ -3505,7 +3544,7 @@ impl Registry {
                         && suspended == Some(UpdateSuspension::Stopped)
                         && continues_after_update(&tx, &run)?
                     {
-                        take_back_for_continuation_in(&tx, run)?;
+                        take_back_for_continuation_in(&tx, run, ResultSummary::default())?;
                         changed = true;
                         continue;
                     }
@@ -4414,8 +4453,9 @@ fn apply_run_update(
             let suspension = update_suspension(tx, id)?;
             // A run that was to go on past a usage limit ends as that stopped
             // it, not as an update did.
-            let mut left = limits::stopped(tx, id)?;
-            let limited = run.state == State::Accepted && left.is_some();
+            let mut left = limits::left(tx, id)?;
+            let limited = run.state == State::Accepted
+                && left.as_ref().is_some_and(limits::Stopped::is_limited);
             let carrying_on =
                 run.state == State::Accepted && !limited && resumes_after_update(tx, id)?;
             let forgone = continuation_forgone(tx, id)?;
@@ -4428,7 +4468,7 @@ fn apply_run_update(
                     && continues_after_update(tx, &run)?
                     || state == State::Interrupted && carrying_on && !forgone)
             {
-                return take_back_for_continuation_in(tx, run);
+                return take_back_for_continuation_in(tx, run, result);
             }
             // One an update stopped after its dispatcher claimed it but
             // before its provider started it, whose daemon was lost before
@@ -4562,8 +4602,13 @@ fn state_key(state: State) -> &'static str {
 
 /// [`Registry::agent_hold`], inside the caller's transaction.
 fn agent_hold(db: &Connection, agent: &Agent) -> Result<Option<Hold>, String> {
-    if matches!(agent.origin, Origin::Automation { .. }) {
-        return Ok(None);
+    if let Origin::Automation { id } = agent.origin {
+        // It names the account it was saved with. An agent started on another
+        // was sent there because that one had no room.
+        let Some(saved) = super::automations::saved_account(db, id)? else {
+            return Ok(None);
+        };
+        return Ok((agent.spec.account != saved).then_some(Hold::Preferred));
     }
     let first: Option<String> = db
         .query_row(
@@ -4701,12 +4746,27 @@ pub(super) fn process_ended(tx: &Connection, agent: AgentId) -> Result<bool, Str
 
 /// An accepted run no dispatcher has claimed: its prompt is proved unsent, so
 /// it waits in its agent's queue, survives a restart, and a stop or a
-/// resumption leaves it waiting. An automation's runs are its scheduler's to
-/// dispatch and keep their own recovery. Expects the run's table alias `r`.
+/// resumption leaves it waiting. Expects the run's table alias `r`.
 const UNSENT: &str = "r.state = 'accepted'
-    AND NOT EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id)
-    AND NOT EXISTS(SELECT 1 FROM agents q WHERE q.id = r.agent
-        AND json_extract(q.origin, '$.Automation') IS NOT NULL)";
+    AND NOT EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id)";
+
+/// A run its automation's scheduler dispatches, rather than the courier: any
+/// of an automation's, until what stopped one leaves it to go on. From then on
+/// it waits in its agent's queue like any other. Expects the run's table alias
+/// `r`.
+const SCHEDULED: &str = "EXISTS(SELECT 1 FROM agents q WHERE q.id = r.agent
+        AND json_extract(q.origin, '$.Automation') IS NOT NULL)
+    AND NOT EXISTS(SELECT 1 FROM agent_run_limits l WHERE l.run = r.id)";
+
+/// Whether something its account or model did once stopped `run`.
+pub(super) fn run_was_held(db: &Connection, run: RunId) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_run_limits WHERE run = ?1)",
+        [run.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
 
 fn run_is_unsent(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
     Ok(db.query_row(

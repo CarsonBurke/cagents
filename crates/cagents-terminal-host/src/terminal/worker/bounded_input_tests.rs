@@ -1128,6 +1128,57 @@ fn stop_fence_refuses_even_a_pre_reserved_physical_release() {
 }
 
 #[test]
+fn keypad_and_modifier_keys_are_told_apart_only_where_the_program_asked() {
+    let mut terminal = Terminal::new(TerminalOptions {
+        cols: 80,
+        rows: 24,
+        max_scrollback: 0,
+    })
+    .unwrap();
+    let mut encoder = KeyEncoder::new().unwrap();
+    let mut encode = |terminal: &Terminal<'_>, key, text: Option<&str>, shift| {
+        let mut input = key_input(KeyAction::Press, key, None, None);
+        input.text = text.map(str::to_owned);
+        input.modifiers.shift = shift;
+        String::from_utf8(encode_key_input(terminal, &mut encoder, input).unwrap()).unwrap()
+    };
+    let one = TerminalKey::Keypad(KeypadKey::Digit(1));
+    let end = TerminalKey::Keypad(KeypadKey::End);
+    let comma = TerminalKey::Keypad(KeypadKey::Separator);
+    let enter = TerminalKey::Keypad(KeypadKey::Enter);
+    let shift = TerminalKey::Modifier(ModifierKey::ShiftRight);
+
+    assert_eq!(encode(&terminal, one, Some("1"), false), "1");
+    assert_eq!(encode(&terminal, comma, Some(","), false), ",");
+    assert_eq!(encode(&terminal, end, None, false), "\x1b[F");
+    assert_eq!(encode(&terminal, enter, None, false), "\r");
+    assert_eq!(
+        encode(&terminal, enter, None, true),
+        encode(&terminal, TerminalKey::Enter, None, true)
+    );
+    assert_eq!(encode(&terminal, shift, None, false), "");
+    // As on the main keyboard, Alt prefixes what the key types.
+    let mut alt = key_input(KeyAction::Press, one, None, None);
+    alt.text = Some("1".into());
+    alt.modifiers.alt = true;
+    assert_eq!(
+        encode_key_input(&terminal, &mut KeyEncoder::new().unwrap(), alt).unwrap(),
+        b"\x1b1"
+    );
+
+    // Disambiguate: text stays text, and the keypad's other keys have names.
+    terminal.vt_write(b"\x1b[>1u");
+    assert_eq!(encode(&terminal, one, Some("1"), false), "1");
+    assert_eq!(encode(&terminal, end, None, false), "\x1b[57424u");
+    assert_eq!(encode(&terminal, enter, None, false), "\x1b[57414u");
+    assert_eq!(encode(&terminal, shift, None, false), "");
+    // Report every key.
+    terminal.vt_write(b"\x1b[>9u");
+    assert_eq!(encode(&terminal, one, Some("1"), false), "\x1b[57400u");
+    assert!(encode(&terminal, shift, None, false).starts_with("\x1b[57447"));
+}
+
+#[test]
 fn large_associated_text_fits_the_bound_reserved_before_handle_ack() {
     let mut terminal = Terminal::new(TerminalOptions {
         cols: 80,

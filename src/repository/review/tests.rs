@@ -183,6 +183,11 @@ fn each_operation_runs_the_services_own_commands() {
             comment_id: "C_1".into(),
             body: HOSTILE.into(),
         },
+        ReviewOperation::AddComment {
+            repository: repository(),
+            pull_request_id: "PR_1".into(),
+            body: HOSTILE.into(),
+        },
         ReviewOperation::Submit {
             repository: repository(),
             request: SubmitReviewRequest {

@@ -205,7 +205,6 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SettingsSearchChanged(_)
         | Message::SelectConflictLayout(_)
         | Message::SettingsChanged { .. }
-        | Message::NewChats(_)
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
@@ -395,7 +394,6 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SettingsSearchChanged(_)
                 | Message::SelectConflictLayout(_)
                 | Message::SettingsChanged { .. }
-                | Message::NewChats(_)
                 | Message::SettingsDraftChanged { .. }
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings
@@ -506,11 +504,20 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::NextFailed
             )
             | Message::AgentsUi(crate::agents_ui::Action::Open)
-            | Message::DecisionInbox(
-                decision_inbox::Action::Next
-                    | decision_inbox::Action::Go(_)
-                    | decision_inbox::Action::Return
-            )
+            | Message::DecisionInbox(_)
+    )
+}
+
+/// Whether a message held off by [`workspace_navigation_blocked_during_save`]
+/// is a command whose refusal has to be said, rather than focus following the
+/// pointer or the keyboard, which simply stays where it is.
+pub(super) fn command_answers_save_refusal(message: &Message) -> bool {
+    !matches!(
+        message,
+        Message::FocusCard(_)
+            | Message::PaneWidgetFocused(_)
+            | Message::FocusAdjacent(_)
+            | Message::Viewport { .. }
     )
 }
 
@@ -542,6 +549,7 @@ pub(super) fn completion_navigates(message: &Message) -> bool {
     matches!(
         message,
         Message::PullRequestCheckoutReady { .. }
+            | Message::AgentAsked { .. }
             | Message::RepositoryLoaded {
                 open_cards: true,
                 result: Ok(_),

@@ -97,6 +97,10 @@ pub const OUTCOME_UNKNOWN: &str = "Outcome unknown: ";
 /// How the daemon begins reporting a follow-up whose run the agent took and
 /// that has since ended. Retrying its key reports the same run.
 pub const ENDED: &str = "Ended: ";
+/// How the daemon ends reporting that an interrupting follow-up stopped
+/// nothing, or can't tell whether it did. Its run is accepted, so there is
+/// nothing to retry.
+pub const WAITS_NEXT: &str = "waits, unsent, and goes ahead of the other waiting prompts once the agent's current work ends; don't send it again";
 pub const AUTHORITY_ENV: &str = "CAGENTS_AGENT_AUTHORITY";
 /// Ephemeral launcher proof for a console waiting for daemon startup. It is
 /// never a capability, durable launch recipe, or permission to send a prompt.
@@ -469,6 +473,25 @@ impl Submit {
         .filter(|title| !title.trim().is_empty())
         .unwrap_or(&self.prompt)
     }
+}
+
+/// The most images and files a new agent's first message carries.
+pub const MAX_START_ATTACHMENTS: usize = 32;
+
+/// Why `attachments` can't go with a new agent's first message.
+pub fn check_start_attachments(attachments: &[chat::Attachment]) -> Result<(), String> {
+    if attachments.len() > MAX_START_ATTACHMENTS {
+        return Err(format!(
+            "A first message carries at most {MAX_START_ATTACHMENTS} images and files"
+        ));
+    }
+    if attachments
+        .iter()
+        .any(|attachment| !attachment.path.is_absolute())
+    {
+        return Err("Name each attached file by its absolute path".into());
+    }
+    Ok(())
 }
 
 /// Prefixes the idempotency key of the run an agent takes a message as, so
@@ -1113,6 +1136,17 @@ pub struct AppliedSettings {
     pub busy: bool,
 }
 
+/// What [`crate::terminal_ipc::named::InterruptAgent`] did to the runs that
+/// waited behind the one it stopped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Interrupted {
+    /// The owner's own waiting prompts, withdrawn unsent.
+    pub withdrawn: Vec<RunId>,
+    /// The earliest message another session sent that still waits; it runs
+    /// next.
+    pub next: Option<RunId>,
+}
+
 /// What became of a prompt accepted for an existing agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Start {
@@ -1397,7 +1431,7 @@ mod tests {
             "check-expiry · Check expiry alerts"
         );
         let label = agent_label(&"界".repeat(100), Some(&"界".repeat(300)));
-        assert_eq!(label.chars().count(), 60 + 1 + 3 + 80);
+        assert_eq!(label.chars().count(), 60 + 1 + 3 + 36 + 1);
         assert!(!label.chars().any(char::is_control));
     }
 

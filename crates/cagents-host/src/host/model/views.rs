@@ -1701,6 +1701,14 @@ pub(super) fn rebind_agent_pane(
             Ok(false)
         };
     }
+    // Windows keep what is typed in the pane only where this names the same
+    // conversation's next process.
+    if let (HostedSession::Chat(source), HostedSession::Chat(next)) = (predecessor, successor)
+        && source.id != next.id
+        && resumed_pane::shows_resumed(source, next)
+    {
+        resumed_pane::record_succession(db, id, source.id, next.id, true)?;
+    }
     Ok(true)
 }
 

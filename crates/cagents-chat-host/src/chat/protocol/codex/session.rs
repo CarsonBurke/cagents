@@ -85,6 +85,7 @@ impl Codex {
         if !self.turn_boundary.confirm_start(id) {
             return false;
         }
+        self.reports_taken(step);
         TurnBoundary::Started.publish(&mut step.events);
         TurnBoundary::StartConfirmed.publish(&mut step.events);
         true
@@ -1371,7 +1372,9 @@ impl Codex {
             },
             skill_reach: SkillReach::Anywhere,
             branch: self.direct_input,
-            queue_remove: self.queue_available && self.direct_input,
+            queue_remove: self.queue_available
+                && !self.queue_delete_unsupported
+                && self.direct_input,
             queue_start: self.queue_available && self.direct_input,
             stop_subagent: self.ready,
             side_questions: self.ready
@@ -1795,7 +1798,11 @@ impl Codex {
                 }
             }
             if turn["status"] == "interrupted" {
-                items.push(stopped_marker(turn_id));
+                let mut marker = stopped_marker(turn_id);
+                if self.stopped_by_updates.contains(turn_id) {
+                    chat::explain_stop(&mut marker, chat::STOPPED_BY_UPDATE_NOTICE);
+                }
+                items.push(marker);
             }
         }
         if !earlier {

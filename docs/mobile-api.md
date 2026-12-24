@@ -52,8 +52,10 @@ running.
 
 That line lets the key run the bridge; it doesn't allow the phone anything.
 The daemon keeps which phones the person allowed, by key fingerprint, and how
-much: to follow and answer agents, or also to [start work](#starting-work)
-and to [commit, push and open pull requests](#committing-pushing-and-pull-requests). It changes that only for the person: when
+much: to follow and answer agents, or also to [start work](#starting-work),
+to [commit, push and open pull requests](#committing-pushing-and-pull-requests)
+and to [merge them](#merging). A phone gets no more than the person was asked
+about: one allowed before phones could merge can't until they allow it again. It changes that only for the person: when
 they pair a phone, answer for one in the desktop's phone menu, or run one of
 these in their own terminal:
 
@@ -66,7 +68,7 @@ cagents mobile remove PHONE
 A phone nobody allowed gets a `not_allowed` error (without an `id`) in answer
 to its `hello`, and the bridge exits. So does one whose line in
 `authorized_keys` names another phone. A phone that may not start work is served without it: its welcome lists
-`start_work` and `publish` in `withheld` (see [Features](#features)). When the person allows
+`start_work`, `publish`, `merge` and `pictures` in `withheld` (see [Features](#features)); one allowed all but merging has only `merge` there. When the person allows
 a phone more or less, or removes it, the bridges it has open say goodbye and
 exit; the next connection is served what the person allows by then.
 
@@ -256,12 +258,15 @@ clock, so count how long until one from it: the phone's own may be off.
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
 | `work` | The `work` event, and `work.watch`, `work.unwatch`, `work.pull_request`, `work.changes` and `work.file`: the branches and pull requests in progress, and what each says and changes. See [Work in progress](#work-in-progress). |
 | `publish` | `work.next`, `work.commit`, `work.push` and `work.open_pull_request`: committing a branch's changes, pushing them and opening its pull request, each shown before it is done. Only for a phone paired to allow it. See [Committing, pushing and pull requests](#committing-pushing-and-pull-requests). |
+| `merge` | `work.merge_question` and `work.merge`: merging a pull request, with all that stands against it shown first. Only for a phone allowed to, and only while the computer's background service can merge. See [Merging](#merging). |
 | `attach_files` | `file.stage`, `file.discard` and `conversation.send_files`: up to 5 files that aren't images, such as a log or a PDF, with one message. See [Files](#files). |
 | `resume_uploads` | `file.resume`: a file whose connection dropped goes on from what the computer has. See [Files](#files). |
 | `message_keys` | The welcome's `service`, a message's `key`, and `message.outcome`: finding out what became of a message whose answer was lost. See [Messages whose answer was lost](#messages-whose-answer-was-lost). |
+| `start_attachments` | With `start_work`, `session.start_attached`: images and files with a new agent's first message. See [Files with a first message](#files-with-a-first-message). |
 | `history` | `history.search`, and, for a phone paired to start work, `history.reopen` and `history.resume`: finding the conversations the computer's providers keep and going on with one. See [Saved conversations](#saved-conversations). |
 | `usage` | `accounts.read`, for a phone paired to start work, and each session's `limit`: what the computer's accounts have left and when it resets, and which agents ran out. See [Accounts and usage limits](#accounts-and-usage-limits). |
 | `account_default` | `accounts.set_default`, for a phone paired to start work, with the accounts' `revision` and `id` and a provider's `shells`: choosing the account new agents start on. See [Accounts and usage limits](#accounts-and-usage-limits). |
+| `pictures` | For a phone paired to start work, an item's `pictures`, and `conversation.image`'s `picture`: the pictures an answer shows and those an agent's tools returned, with their sizes. See [Pictures in an answer](#pictures-in-an-answer). |
 | `limit_waits` | `limit.read`, and, for a phone paired to start work, `limit.change`: how a conversation that ran out of usage goes on. See [Accounts and usage limits](#accounts-and-usage-limits). |
 
 - An absent `features` means the computer predates the list and has no
@@ -282,9 +287,10 @@ clock, so count how long until one from it: the phone's own may be off.
   before `features`. It is true exactly when `features` lists
   `conversation_details`. Later features are only in `features`.
 - `withheld` lists features this computer serves but this phone's pairing
-  doesn't allow, so they aren't in `features`: today `start_work` and
-  `publish`, each for a phone paired before the person was asked about it. Their ops
-  are refused with `not_allowed`. Where the person would look for the
+  doesn't allow, so they aren't in `features`: today `start_work`,
+  `publish` and `merge`, each for a phone paired before the person was asked
+  about it, and `pictures`, which comes with `start_work`. The ops of the first
+  three are refused with `not_allowed`. Where the person would look for the
   control, say that the computer's phone menu allows it, as does pairing the
   phone again. An absent `withheld` withholds nothing.
 
@@ -349,7 +355,7 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.send` | `session`, `text`, `mode` | Sends a message. `mode` is `send` (default), `steer` (into the running turn) or `queue` (after it). |
 | `conversation.output` | `session`, `item`, `cursor` | Reads saved command or tool output. |
 | `conversation.diff` | `session`, `item`, `path`, `cursor` | Reads the conversation's saved patches for a file listed in that edit item. |
-| `conversation.image` | `session`, `item`, `cursor` | Reads a stored image when the item has `available` set. |
+| `conversation.image` | `session`, `item`, `picture`, `cursor` | Reads the image an item is when it has `available` set, or with `picture`, one of the item's `pictures`. |
 | `conversation.send_image` | `session`, `text`, `mode`, `name`, `png_base64` | Sends one PNG with a message when the conversation has `can_attach_image` set. |
 | `conversation.send_images` | `session`, `text`, `mode`, `images` | Sends 1 to 5 PNGs, each `{name, png_base64}`, with a message when the conversation has `can_attach_image` set. Needs `multiple_images`. |
 | `conversation.interrupt` | `session` | Stops the running turn. |
@@ -372,6 +378,7 @@ Detail requests return one page in the request's `ok` reply.
 | `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
 | `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
 | `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `account`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
+| `session.start_attached` | as `session.start` without `surface`, and `images`, `files` | Starts a chat agent whose first message carries up to 5 PNGs and 5 staged files, and answers as `session.start` does. Needs `start_attachments`. See [Files with a first message](#files-with-a-first-message). |
 | `work.watch` | | Sends `work` now and whenever what it lists changes. |
 | `work.unwatch` | | Stops those events. |
 | `work.pull_request` | `item` | Reads a listed item's pull request from GitHub, and answers with it in `pull_request`. See [Work in progress](#work-in-progress). |
@@ -381,6 +388,8 @@ Detail requests return one page in the request's `ok` reply.
 | `work.commit` | `item`, `seen`, `message`, `staged_only` | Commits what `next.commit` listed, and answers with `done`. |
 | `work.push` | `item`, `seen` | Pushes what `next.push` listed, and answers with `done`. |
 | `work.open_pull_request` | `item`, `seen`, `title`, `body`, `draft` | Opens the pull request `next.pull_request` described, and answers with `done`. |
+| `work.merge_question` | `item`, `shown` | Asks GitHub what merging the item's pull request would do and what stands against it, and answers with that in `merge`. See [Merging](#merging). |
+| `work.merge` | `item`, `seen`, `message`, `anyway` | Merges what `merge` described, and answers with `done`. |
 | `history.search` | `query`, `project`, `from` | Answers with `saved`: the conversations in the computer's open projects, or in `project`, that match. See [Saved conversations](#saved-conversations). |
 | `history.reopen` | `session` | Opens the session a saved conversation is open in, reopening it if its provider stopped, and answers with `session`. |
 | `history.resume` | `conversation`, `prompt`, `idempotency_key` | Starts an agent that goes on with a saved conversation from `prompt`, and answers as `session.start` does. |
@@ -869,9 +878,44 @@ per connection. Item IDs, paths and cursors may be at most 64 KiB, 4 KiB and
   starts another reported patch. Other offsets continue the preceding patch.
 - An `image` page carries up to 192 KiB of raw bytes encoded in `base64`.
   Decode each page separately and concatenate its bytes. Images up to 8 MiB
-  can be read from the computer's owned image receipts. Other image rows
-  show a description. Each connection holds one image transfer at a time.
-  Requesting a different image starts a new transfer.
+  can be read: those the computer stored for the conversation, and those an
+  agent's tools returned. Other image rows show a description. Each
+  connection holds one image transfer at a time. Requesting a different image
+  starts a new transfer.
+
+#### Pictures in an answer
+
+On a computer with the `pictures` feature, an item carries `pictures`: for an
+agent's text, the files on the computer its Markdown images name, and for an
+`image` item, the image it is.
+
+```json
+{"id":"3f1c9a7be0d24c58","address":"/tmp/before.png","width":1080,"height":2400,"version":"18a2-5f"}
+```
+
+- `address` is the image's address in the text, by which to find the picture
+  for each `![…](…)`. It is absent for an image item.
+- `width` and `height` are the size it shows at, so its place can be held
+  before it loads. They are absent when the computer couldn't tell.
+- `version` changes when the file does. Keep a loaded picture under it.
+- `changed` says the file was written again after the text that shows it, so
+  it may not be what the text meant.
+- `unavailable` says, for the person, why there is nothing to load.
+
+To load one, send `conversation.image` with the item and the picture's `id` as
+`picture`, and page through it as above. The computer finds the file itself,
+from the text it holds: an address or path names nothing here. It sends only
+PNG, JPEG, GIF and WebP files, whatever the text names, up to 8 MiB. Images in
+the person's own text have no `pictures`, and neither have those on the web:
+nobody fetches them, since that would tell their host about the conversation.
+Files are looked at when the text first names them, and again when a watch begins
+and when a turn ends.
+
+An agent can be led to name a file, by a page it read for one, so a phone that
+may only read is shown none: `pictures` is in its welcome's `withheld`, and it
+opens the images the computer stored, as before.
+
+#### Sending images
 
 For `conversation.send_image`, encode a non-animated PNG up to 512 KiB and
 2048 pixels per side in standard padded base64. `name` is a display name of
@@ -1128,7 +1172,9 @@ compare the commits with. `commits` are
 newest first, at most 100, with `more_commits` when there are older ones.
 `files` is what the commits change and `uncommitted` what is changed in the
 checkout besides, as one change per file whether or not it is staged. They
-list 1,000 files between them, and `more_files` says how many are left out.
+list 1,000 files between them, those of `uncommitted` first. `more_files` says
+how many are left out, and `more_uncommitted` how many of those aren't
+committed; a computer from before that field doesn't say.
 
 `work.file` reads the patch of a listed file. Send its `path` and `from` as
 listed, with the answer's own `range` for one of `files`, and without `range`
@@ -1171,7 +1217,9 @@ when there is nothing to do or it can't be done yet:
   name, the `address` Git sends them to, without credentials, and the
   `remote_branch`, which `creates` says isn't there yet. A branch that Git is
   configured to push elsewhere than it follows, as to a fork, goes there.
-  `more_commits` says older ones go too.
+  `more_commits` says older ones go too, or may where nothing says what the
+  remote has. `earlier_commits` says how many, and is absent when that isn't
+  known or there are more than 10,000 commits.
 - `pull_request` is offered once the branch is pushed and has no open one. It
   has the `repository` it is opened in, its `base` and `head`, and a `title`
   and `body` to begin with from the commits.
@@ -1187,10 +1235,52 @@ has changed another file. So a repeated op does nothing twice. Nothing is
 ever forced, and no hook is skipped. `unavailable` means it wasn't done, with
 what Git, a hook or GitHub said. What was staged for a commit a hook refused is
 unstaged again, except what an agent staged since; the message says what stays
-staged, and what was staged before and isn't any more. `outcome_unknown` means
+staged, names what else was staged meanwhile, and says what was staged before
+and isn't any more. `outcome_unknown` means
 it may have been done: read `work.next` again.
 `done` has a `text` for the person and the `url` of a new pull request. The
 `work` event follows by itself. One step runs at a time on a connection.
+
+### Merging
+
+On a computer with the `merge` feature, the person can merge a listed pull
+request, with the same question and by the same rules as in the desktop's
+window. `work.merge_question` reads it from GitHub as it is now. `shown` is the
+commit of it the person was looking at, the end of `pull_request`'s `range`:
+commits since then stand against the merge.
+
+```json
+{"type":"ok","id":85,"merge":{
+  "seen":"…","number":12,"title":"Total invoices by currency",
+  "repository":"acme/shop","head":"invoice-totals","base":"main",
+  "commit":"bbbb…","verb":"Squash and merge",
+  "message":{"title":"Total invoices by currency (#12)",
+    "body":"Adding them as one was wrong."},
+  "left_out":["Assisted-by: GPT-5"],
+  "against":["1 check is still running: test"]}}
+```
+
+- `verb` names the way of merging the repository offers first, and `commit` is
+  the only commit of the pull request that will be merged.
+- `message` is what the commit it makes would say, for the person to edit.
+  Without one, the pull request's own commits go in as they are. `left_out` are
+  the lines crediting an AI it goes without, for them to put back.
+- `against` is all that stands against it: reviews that ask for changes, checks
+  that failed, are still running or weren't read, and commits newer than
+  `shown`. Show every line, and send `anyway` only once the person chose to
+  merge despite them.
+- `held` says why it can't be merged at all, and then there is no `seen`. With
+  `again`, asking again may change that; with `merged`, it was merged already.
+
+Show the person all of it before sending `work.merge` with its `seen`. The
+computer asks GitHub once more and merges nothing if the commit, the base
+branch or the way of merging is another by then, or if anything stands against
+it that wasn't in `against`: `unavailable` says what. A merge without `anyway`
+despite something in `against`, or without a title for the commit it makes, is
+a `bad_request`. After either, read the question again. `outcome_unknown`, or a
+connection lost before the answer, means it may have merged: read the question
+again before another merge can be sent. `merged` says that it did. A merge still
+under way can finish after an answer without it, so keep saying it may have.
 
 ### Starting work
 
@@ -1240,8 +1330,9 @@ themselves:
 
 A mode that lets the agent edit or run commands without asking is a
 `default_permission_mode` only where the person set it as their default for new
-chats. One they only used last on the computer is left out, with nothing said
-to stand in for it, and the agent then starts in the provider's own default.
+chats. One they only used last on the computer is left out, and so is one that
+skips approvals and was made the default in a chat there. Nothing is said to
+stand in for it, and the agent then starts in the provider's own default.
 
 With the `start_choices` feature, a provider also says what the person can
 choose for the agent, as the desktop's new conversation offers it:
@@ -1359,6 +1450,21 @@ U+200E, U+200F, U+202A–U+202E and U+2066–U+2069); a line or paragraph
 separator (U+2028, U+2029); or an invisible space (U+200B, U+2060, U+FEFF),
 any of which could make a name read otherwise than it is. Branch names take
 only ASCII letters, digits, `.`, `_`, `-` and `/`.
+
+#### Files with a first message
+
+On a computer with `start_attachments`, `session.start_attached` starts a chat
+agent whose first message carries `images`, up to 5 PNGs as in
+`conversation.send_images`, and `files`, up to 5 [staged](#files) on this
+connection, at least one of them in all. Its other parameters are those of
+`session.start`, without `surface`. `prompt` is at most 64 KiB and never blank:
+where the person wrote nothing, name what they attached.
+
+The computer accepts the start and its files together or not at all. Repeat a
+request whose answer was lost with the same `idempotency_key`, without staging
+its files again: one that had started answers with its agent, and one that
+hadn't is `not_found`, after which stage them and repeat it once more. A
+refused start leaves its files staged.
 
 ### Saved conversations
 
@@ -1480,7 +1586,9 @@ signed in there without naming them. A CLI's own login keeps its `id` when
 someone else signs in, and the change is then refused in the same way. After
 `outcome_unknown` it may have been made: read `accounts` to see.
 
-Say what the change does before asking for it. New chats and agents of the
+Say what the change did, and offer to undo it: that is the same request for
+what was chosen before, with the `revision` of the accounts as they are by
+then. New chats and agents of the
 provider on this computer start on that account, and where the provider has
 `shells`, so do new shell terminals. While the account is out of usage or
 signed out, new work starts on another. Agents that are open stay on the

@@ -300,6 +300,7 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
+        let reviewing = pane.review.is_open();
         let described = pane.review.shows_description();
         let asked = matches!(&action, pull_request_review::Action::ShowDescription(_));
         // Explicit selection or dismissal supersedes deferred restoration.
@@ -322,7 +323,11 @@ impl Cagents {
             && pane.review.is_open()
             && (asked || described != pane.review.shows_description())
             && pane.file_panel_collapsed == Some(false);
-        if chosen {
+        // Hiding a review's files says nothing of the pull requests the panel
+        // goes back to when that review closes.
+        let closed = (reviewing || dismissed_pending) && !pane.review.is_open();
+        let forget_panel = chosen || (closed && pane.file_panel_collapsed.is_some());
+        if forget_panel {
             pane.file_panel_collapsed = None;
         }
         let mut tasks = vec![
@@ -344,6 +349,9 @@ impl Cagents {
         if let Some(asked) = applied.merge {
             tasks.push(self.ask_merge(asked));
         }
+        if let Some(ask) = applied.ask_agent {
+            tasks.push(self.ask_agent_about(card, ask));
+        }
         if !observed_reads.is_empty() {
             self.observe_pull_requests(|seen| {
                 seen.take_listed(observed_reads.iter().map(|(pr, read)| (pr.as_ref(), *read)))
@@ -360,7 +368,7 @@ impl Cagents {
             // deferred save would put the previous pull request back.
             self.persist();
         }
-        if chosen
+        if forget_panel
             && let Some(state) = self.card_state_mut(card)
             && let CardKind::PullRequests(view) = &mut state.kind
         {
@@ -645,6 +653,32 @@ impl Cagents {
             }
         });
         Task::batch([self.focus_after_dialog(), creation])
+    }
+}
+
+/// The picture a pull request's description shows, from the commit in the
+/// repository `checkout` is in. Called off the UI thread.
+pub(super) fn read_picture(
+    checkout: &Path,
+    picture: &crate::chat_pictures::CommittedPicture,
+) -> Option<iced::widget::image::Handle> {
+    use chat_ui::images::{Budget, DecodeAdmission, Loaded, decode_handle};
+    /// Twice what the page draws, and no more than its few pictures need.
+    const BOUND: (u32, u32) = (1440, 1440);
+    const ENCODED: usize = 64 * 1024 * 1024;
+    const PIXELS: usize = 128 * 1024 * 1024;
+    /// Its own, so a description can't take the memory chats show pictures in.
+    static BUDGET: std::sync::LazyLock<Budget> =
+        std::sync::LazyLock::new(|| Budget::new(ENCODED, PIXELS));
+    // A device window's checkout is on the device.
+    if crate::device::is_remote() {
+        return None;
+    }
+    let limit = crate::chat::MAX_INLINE_IMAGE_BYTES;
+    let bytes = picture.read(checkout, limit).ok()?;
+    match decode_handle(&bytes, &BUDGET, Some(BOUND), limit, DecodeAdmission::Wait) {
+        Loaded::Ready(handle) => Some(handle),
+        Loaded::Unavailable | Loaded::Failed(_) | Loaded::Deferred(_) => None,
     }
 }
 

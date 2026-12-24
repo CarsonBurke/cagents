@@ -201,6 +201,31 @@ struct Renderer {
     dark: bool,
 }
 
+/// The most pictures a table shows as pictures rather than as cells, each of
+/// which is built whether or not it is in view.
+const TABLE_PICTURES: usize = 24;
+
+/// Whether a table is only a way to put pictures beside each other: a heading
+/// over each, and one picture in every cell that isn't empty. A picture with a
+/// title has text of its own, whose place among the headings is a table's.
+fn holds_pictures(columns: &[markdown::Column], rows: &[markdown::Row]) -> bool {
+    use markdown::Item;
+    let is_picture = |cell: &Vec<Item>| matches!(cell.as_slice(), [Item::Image { title, .. }] if title.is_empty());
+    columns.len() > 1
+        && columns.len().saturating_mul(rows.len()) <= TABLE_PICTURES
+        && !columns
+            .iter()
+            .any(|column| column.header.iter().any(markdown::shows_image))
+        && rows.iter().all(|row| {
+            row.cells.len() == columns.len()
+                && row
+                    .cells
+                    .iter()
+                    .all(|cell| cell.is_empty() || is_picture(cell))
+        })
+        && rows.iter().flat_map(|row| &row.cells).any(is_picture)
+}
+
 impl Renderer {
     fn logical_descendants(&self, _items: &[markdown::Item]) -> virtualized::LogicalRanges {
         self.descendants(false)
@@ -323,14 +348,30 @@ impl Renderer {
         settings: markdown::Settings,
     ) -> Element<'static, Message> {
         if items.len() <= 4 && self.stats().inline() {
-            return widget::column::with_children(
-                items
-                    .enumerate()
-                    .map(|(index, item)| self.child(index as u32).item(item, index, settings))
-                    .collect::<Vec<_>>(),
-            )
-            .spacing(settings.spacing.0)
-            .into();
+            let mut children = Vec::with_capacity(items.len());
+            let mut drawn = 0;
+            for (index, item) in items.enumerate() {
+                if index < drawn {
+                    continue;
+                }
+                let together = self.pictures_from(index);
+                drawn = index + together;
+                let withheld = self.withheld(index, together);
+                let block = if together > 1 {
+                    self.pictures(index, together, settings)
+                } else {
+                    self.child(index as u32).item(item, index, settings)
+                };
+                // What draws nothing leaves no gap.
+                if withheld && let Some(above) = children.pop() {
+                    children.push(widget::column::with_children(vec![above, block]).into());
+                } else {
+                    children.push(block);
+                }
+            }
+            return widget::column::with_children(children)
+                .spacing(settings.spacing.0)
+                .into();
         }
         let style = self.style_revision(&settings);
         // One builder for every row, which makes a block's renderer only when
@@ -340,10 +381,17 @@ impl Renderer {
         let build: virtualized::Shared<'static, Message> = {
             let parent = self.clone();
             std::rc::Rc::new(move |index, revision| {
-                let renderer = parent.child(index as u32);
+                let parent = parent.clone();
                 retained::kept(revision, move || {
-                    widget::container(renderer.item_at(index, settings))
-                        .padding(iced::Padding::ZERO.top(if index == 0 {
+                    let together = parent.pictures_from(index);
+                    let block = if together > 1 {
+                        parent.pictures(index, together, settings)
+                    } else {
+                        parent.child(index as u32).item_at(index, settings)
+                    };
+                    let withheld = parent.withheld(index, together);
+                    widget::container(block)
+                        .padding(iced::Padding::ZERO.top(if index == 0 || withheld {
                             0.0
                         } else {
                             settings.spacing.0
@@ -354,45 +402,212 @@ impl Renderer {
         };
         let mut path = self.path.clone();
         path.push(0);
-        let rows = items
-            .enumerate()
-            .map(|(index, item)| {
-                use std::hash::{Hash, Hasher};
-                *path.last_mut().expect("the block's index") = index as u32;
-                let key = selection::logical_identity(&self.item, &path);
-                let mut revision = self.node_revision_at(&path, &style);
-                // A block showing an image draws again once its preview is
-                // decoded, released or found missing.
-                if markdown::shows_image(item) {
-                    self.figures.version().hash(&mut revision);
+        let mut rows: Vec<virtualized::Row<'static, Message>> = Vec::with_capacity(items.len());
+        let mut after_picture = false;
+        for (index, item) in items.enumerate() {
+            use std::hash::{Hash, Hasher};
+            *path.last_mut().expect("the block's index") = index as u32;
+            let key = selection::logical_identity(&self.item, &path);
+            let mut revision = self.node_revision_at(&path, &style);
+            // A block showing an image draws again once its preview is
+            // decoded, released or found missing.
+            if markdown::shows_image(item) {
+                self.figures.version().hash(&mut revision);
+            }
+            let revision = revision.finish();
+            let estimate = self
+                .document
+                .stats(&path[self.root_path..])
+                .estimate(settings)
+                + if index == 0 { 0.0 } else { settings.spacing.0 };
+            // Pictures drawn together are one row, the first one's.
+            let picture = item.is_image();
+            if std::mem::replace(&mut after_picture, picture)
+                && picture
+                && let Some(row) = rows.last_mut()
+            {
+                let mut together = crate::fingerprint::hasher();
+                (row.revision, revision).hash(&mut together);
+                row.revision = together.finish();
+                row.estimate = row.estimate.max(estimate);
+                row.descendants =
+                    std::mem::take(&mut row.descendants).and(self.descendants_at(&path, false));
+                continue;
+            }
+            let logical_len = match item {
+                markdown::Item::Paragraph(text) | markdown::Item::Heading(_, text) => {
+                    Some(text.len())
                 }
-                let revision = revision.finish();
-                let estimate = self
-                    .document
-                    .stats(&path[self.root_path..])
-                    .estimate(settings)
-                    + if index == 0 { 0.0 } else { settings.spacing.0 };
-                let logical_len = match item {
-                    markdown::Item::Paragraph(text) | markdown::Item::Heading(_, text) => {
-                        Some(text.len())
-                    }
-                    markdown::Item::CodeBlock { code, .. } => Some(code.len()),
-                    _ => None,
-                };
-                let mut row = virtualized::Row::shared(key, revision, estimate, &build, index);
-                row.anchor = true;
-                if logical_len.is_none() {
-                    row.descendants = self.descendants_at(&path, false);
-                }
-                row.logical = logical_len.map(|len| virtualized::LogicalRange {
-                    identity: key,
-                    bytes: 0..len,
-                    chunk: false,
-                });
-                row
-            })
-            .collect();
+                markdown::Item::CodeBlock { code, .. } => Some(code.len()),
+                _ => None,
+            };
+            let mut row = virtualized::Row::shared(key, revision, estimate, &build, index);
+            row.anchor = true;
+            if logical_len.is_none() {
+                row.descendants = self.descendants_at(&path, false);
+            }
+            row.logical = logical_len.map(|len| virtualized::LogicalRange {
+                identity: key,
+                bytes: 0..len,
+                chunk: false,
+            });
+            rows.push(row);
+        }
         virtualized::column(rows, Default::default())
+    }
+
+    /// How many of this renderer's items from `index` on are pictures drawn
+    /// together: the ones that follow each other with no text between.
+    fn pictures_from(&self, index: usize) -> usize {
+        let mut path = self.path[self.root_path..].to_vec();
+        path.push(0);
+        (index..)
+            .take_while(|&index| {
+                *path.last_mut().expect("the item's index") = index as u32;
+                matches!(
+                    self.document.node(&path),
+                    Some(prose_document::Node::Item(item)) if item.is_image()
+                )
+            })
+            .count()
+    }
+
+    /// Whether the `count` pictures from `first` on all draw nothing.
+    fn withheld(&self, first: usize, count: usize) -> bool {
+        count > 0
+            && (first..first + count).all(|index| {
+                matches!(
+                    self.child(index as u32).node(),
+                    prose_document::Node::Item(markdown::Item::Image {
+                        url,
+                        place: markdown::Place::Beneath,
+                        ..
+                    }) if !matches!(self.figures.look(url), images::figure::Look::Picture(_))
+                )
+            })
+    }
+
+    /// The `count` pictures from `first` on, beside each other where there is
+    /// room, each named above, as a table's heading names its column. While one of them has no preview, its line
+    /// and the others go one above the other, so those stay large.
+    fn pictures(
+        &self,
+        first: usize,
+        count: usize,
+        settings: markdown::Settings,
+    ) -> Element<'static, Message> {
+        let mut least = Some(0.0_f32);
+        let mut places = Vec::new();
+        let mut pictures = Vec::with_capacity(count);
+        for index in first..first + count {
+            let renderer = self.child(index as u32);
+            let prose_document::Node::Item(item) = renderer.node() else {
+                unreachable!("picture path")
+            };
+            let markdown::Item::Image { url, place, .. } = item else {
+                unreachable!("picture path")
+            };
+            let drawn = renderer.image(item, true, settings);
+            let look = self.figures.look(url);
+            let size = match (place, look) {
+                (_, images::figure::Look::Picture(size)) => size,
+                (markdown::Place::Beneath, _) => {
+                    places.push(drawn);
+                    continue;
+                }
+                (markdown::Place::Written, images::figure::Look::Coming) => None,
+                (markdown::Place::Written | markdown::Place::Instead, _) => {
+                    least = None;
+                    pictures.push(drawn);
+                    continue;
+                }
+            };
+            least = least.map(|least| least.max(picture_grid::least_width(size)));
+            pictures.push(drawn);
+        }
+        if places.is_empty() {
+            return picture_grid::grid(pictures, least, step::GAP_M);
+        }
+        if !pictures.is_empty() {
+            places.push(picture_grid::grid(pictures, least, step::GAP_M));
+        }
+        widget::column::with_children(places).into()
+    }
+
+    /// The image `item` at this renderer's path, `together` with others or
+    /// not, with its caption above, which is selectable and found as the
+    /// answer's other text. One a link or a path names is drawn only once
+    /// there is a picture.
+    fn image(
+        &self,
+        item: &markdown::Item,
+        together: bool,
+        settings: markdown::Settings,
+    ) -> Element<'static, Message> {
+        let markdown::Item::Image {
+            url,
+            title,
+            alt,
+            place,
+            ..
+        } = item
+        else {
+            unreachable!("image path")
+        };
+        if *place == markdown::Place::Written {
+            self.figures.written(url);
+        }
+        let caption = item.caption(together);
+        let text = |text: &markdown::Text, settings: markdown::Settings| {
+            paragraph(
+                settings,
+                text,
+                self.target,
+                self.find.map(|_| ""),
+                Some(self.child(1).logical_identity(0)),
+                Some(&self.flow_cache),
+            )
+        };
+        let shown = matches!(self.figures.look(url), images::figure::Look::Picture(_));
+        if !shown && *place != markdown::Place::Written {
+            let mark = self.figures.place(self.target, url);
+            return match caption {
+                Some(link) => {
+                    widget::column::with_children(vec![text(link, settings), mark]).into()
+                }
+                None => mark,
+            };
+        }
+        let name = alt.plain();
+        // The line for an image not shown names its file where the caption
+        // above already has its name.
+        let named = if !shown && title.is_empty() && caption.is_some() {
+            images::preview::file_name(url)
+        } else {
+            &*name
+        };
+        let figure = self.figures.view(self.target, url, named);
+        let caption = match caption {
+            Some(caption) => text(
+                caption,
+                markdown::Settings {
+                    text_size: design::TEXT_CAPTION.into(),
+                    style: markdown::Style {
+                        font: iced::Font::default(),
+                        ..settings.style
+                    },
+                    ..settings
+                },
+            ),
+            // The text above names it, but not which of several it is.
+            None if together && !name.trim().is_empty() => {
+                design::caption(name.trim().to_owned()).into()
+            }
+            None => return figure,
+        };
+        widget::column::with_children(vec![caption, figure])
+            .spacing(step::GAP_XS)
+            .into()
     }
 
     fn item(
@@ -438,37 +653,7 @@ impl Renderer {
             .into(),
             Item::Rule => iced::widget::rule::horizontal(2).into(),
             Item::Table { columns, rows } => self.table(settings, columns, rows),
-            Item::Image {
-                url,
-                title,
-                title_text,
-                alt,
-            } => {
-                let figure = self.figures.view(self.target, url, &alt.plain());
-                if title.is_empty() {
-                    return figure;
-                }
-                // The title is the image's caption, beneath its preview or
-                // link, and selectable and found as the answer's other text.
-                let caption = paragraph(
-                    markdown::Settings {
-                        text_size: design::TEXT_CAPTION.into(),
-                        style: markdown::Style {
-                            font: iced::Font::default(),
-                            ..settings.style
-                        },
-                        ..settings
-                    },
-                    title_text,
-                    self.target,
-                    self.find.map(|_| ""),
-                    Some(self.child(1).logical_identity(0)),
-                    Some(&self.flow_cache),
-                );
-                widget::column::with_children(vec![figure, caption])
-                    .spacing(step::GAP_XS)
-                    .into()
-            }
+            Item::Image { .. } => self.image(item, false, settings),
         }
     }
 
@@ -595,6 +780,16 @@ impl Renderer {
         columns: &[markdown::Column],
         rows: &[markdown::Row],
     ) -> Element<'static, Message> {
+        // One whose pictures all stay on the web is links, and stays compact.
+        let shows = |item: &markdown::Item| {
+            matches!(item, markdown::Item::Image { url, .. }
+                if self.figures.look(url) != images::figure::Look::Absent)
+        };
+        if holds_pictures(columns, rows)
+            && rows.iter().flat_map(|row| &row.cells).flatten().any(shows)
+        {
+            return self.picture_table(settings, columns, rows);
+        }
         // Columns are sized from their text, measured with the document, so
         // independently mounted rows agree without shaping every hidden cell,
         // and fitted to the table's width as it is laid out.
@@ -703,6 +898,73 @@ impl Renderer {
             false,
         );
         widths.fitted(table)
+    }
+
+    /// A table [`holds_pictures`] is of: each row's pictures beside each other
+    /// where there is room, else one above the other, each beneath its
+    /// column's heading. It is selected and copied as the table it is.
+    fn picture_table(
+        &self,
+        settings: markdown::Settings,
+        columns: &[markdown::Column],
+        rows: &[markdown::Row],
+    ) -> Element<'static, Message> {
+        let grids = rows.iter().enumerate().map(|(row, cells)| {
+            let mut least = Some(0.0_f32);
+            let pictures = cells
+                .cells
+                .iter()
+                .zip(columns)
+                .enumerate()
+                .map(|(column, (cell, heading))| {
+                    let heading = if row == 0 {
+                        // The one the reader selects and finds.
+                        selection::wrap(
+                            self.child(0).child(column as u32).items_at(settings),
+                            selection::Kind::Cell { row: 0, column },
+                        )
+                    } else {
+                        let name = heading.header.iter().find_map(|item| match item {
+                            markdown::Item::Paragraph(text) => Some(text.plain()),
+                            _ => None,
+                        });
+                        design::caption(name.as_deref().unwrap_or_default().to_owned()).into()
+                    };
+                    let mut place = widget::column::with_capacity(2)
+                        .push(heading)
+                        .spacing(step::GAP_XS);
+                    if let [item @ markdown::Item::Image { url, .. }] = cell.as_slice() {
+                        let picture = self.child(row as u32 + 1).child(column as u32).child(0);
+                        // One not shown has a line that needs the whole width.
+                        least = match self.figures.look(url) {
+                            images::figure::Look::Picture(size) => {
+                                least.map(|least| least.max(picture_grid::least_width(size)))
+                            }
+                            images::figure::Look::Coming => {
+                                least.map(|least| least.max(picture_grid::least_width(None)))
+                            }
+                            images::figure::Look::Absent => None,
+                        };
+                        place = place.push(selection::wrap(
+                            picture.image(item, false, settings),
+                            selection::Kind::Cell {
+                                row: row + 1,
+                                column,
+                            },
+                        ));
+                    }
+                    place.into()
+                })
+                .collect();
+            picture_grid::grid(pictures, least, step::GAP_M)
+        });
+        selection::wrap(
+            widget::column::with_children(grids.collect::<Vec<_>>()).spacing(step::GAP_M),
+            selection::Kind::Table {
+                columns: columns.len(),
+                rows: rows.len() + 1,
+            },
+        )
     }
 
     /// A fenced block on the sunken surface commands and outputs use, drawn
@@ -2430,6 +2692,113 @@ mod tests {
                 if found == target && path == Path::new("/producing/worktree/.chat") && raw == uri),
                 "the native source action must retain its rendered origin across later selection changes"
             );
+        }
+    }
+
+    #[test]
+    fn pictures_that_follow_each_other_go_beside_each_other_where_there_is_room() {
+        use cosmic::iced::advanced::{Layout, layout, widget::Tree};
+        use cosmic::iced::{Size, mouse};
+        let pair = "![Before](/b.png)\n\n![After](/a.png)";
+        let table = "| Before | After |\n| --- | --- |\n| ![Old](/b.png) | ![New](/a.png) |";
+        let web = table.replace("(/", "(https://example.test/");
+        let long = "A paragraph before the pictures.\n\n".repeat(6);
+        let phone = Some((390, 844));
+        for (source, size, width, beside) in [
+            (
+                format!("Done.\n\n{pair}\n\nNot checked."),
+                None,
+                900.0,
+                true,
+            ),
+            (format!("{long}{pair}\n\nNot checked."), None, 900.0, true),
+            (
+                "![Before](/b.png) ![After](/a.png)".to_owned(),
+                None,
+                900.0,
+                true,
+            ),
+            (
+                "![Before](/b.png \"Before\")\n\n![After](/a.png \"After\")".to_owned(),
+                None,
+                900.0,
+                true,
+            ),
+            // A phone's screenshots are legible narrower than a desktop's.
+            (format!("Done.\n\n{pair}"), phone, 720.0, true),
+            (
+                "[Before](/b.png) | [After](/a.png)".to_owned(),
+                phone,
+                720.0,
+                true,
+            ),
+            (format!("Done.\n\n{pair}"), Some((1440, 900)), 720.0, true),
+            (format!("Done.\n\n{pair}"), Some((1440, 900)), 700.0, false),
+            (format!("{long}{pair}"), None, 700.0, false),
+            // A table of pictures is there to put them beside each other.
+            (format!("Done.\n\n{table}"), Some((1440, 900)), 900.0, true),
+            (format!("Done.\n\n{table}"), Some((1440, 900)), 700.0, false),
+            (format!("{long}{table}"), None, 700.0, false),
+            (format!("Done.\n\n{table}"), phone, 700.0, true),
+            // Nothing is downloaded, so these are links in a table.
+            (format!("Done.\n\n{web}"), None, 400.0, true),
+            (
+                "![Before](/b.png)\n\nThen:\n\n![After](/a.png)".to_owned(),
+                None,
+                900.0,
+                false,
+            ),
+        ] {
+            let cached = CachedItem::new(
+                &ItemContent::Text {
+                    text: source.clone(),
+                    thinking: false,
+                    phase: chat::Phase::Final,
+                },
+                crate::settings::SyntaxTheme::Auto,
+            );
+            if let Some(size) = size {
+                cached.figures.show_for_test("/b.png", size);
+                cached.figures.show_for_test("/a.png", size);
+            }
+            let settings =
+                design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+            let target = Target {
+                card: CardId::new(),
+                generation: 5,
+            };
+            let mut element = view(&cached, settings, target, None);
+            let renderer = crate::app::tests::headless_renderer();
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 2000.0)),
+            );
+            let accessible = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let place = |name: &str| {
+                accessible
+                    .root()
+                    .iter()
+                    .chain(accessible.children())
+                    .find(|node| {
+                        node.node().label() == Some(name) || node.node().value() == Some(name)
+                    })
+                    .and_then(|node| node.node().bounds())
+                    .unwrap_or_else(|| panic!("{name} in {source:?}"))
+            };
+            let (before, after) = (place("Before"), place("After"));
+            let apart = if source.contains(&web) { 50.0 } else { 300.0 };
+            assert_eq!(
+                (before.y0 - after.y0).abs() < 1.0 && after.x0 > before.x0 + apart,
+                beside,
+                "{source:?} at {width}: {before:?}, {after:?}"
+            );
+            assert!(beside || after.y0 > before.y0 + 1.0);
         }
     }
 

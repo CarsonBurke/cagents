@@ -36,6 +36,11 @@ pub struct Entry {
     pub number: u64,
     pub title: String,
     pub url: Url,
+    /// Absent for a deleted account, and from a scan kept before it was read.
+    #[serde(default)]
+    pub author: Option<GitHubActor>,
+    #[serde(default)]
+    pub is_draft: bool,
     pub viewer_latest_review_request: Option<Current>,
 }
 
@@ -73,7 +78,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
     ) -> Result<Page, GitHubError> {
         repository.validate()?;
         let query = format!(
-            "query CagentsReviewRequests($owner:String!,$name:String!,$cursor:String){{rateLimit{{cost}} viewer{{id login}} repository(owner:$owner,name:$name){{pullRequests(first:50,after:$cursor,states:OPEN,orderBy:{{field:CREATED_AT,direction:DESC}}){{nodes{{number title url {CURRENT}}} pageInfo{{hasNextPage endCursor}}}}}}}}"
+            "query CagentsReviewRequests($owner:String!,$name:String!,$cursor:String){{rateLimit{{cost}} viewer{{id login}} repository(owner:$owner,name:$name){{pullRequests(first:50,after:$cursor,states:OPEN,orderBy:{{field:CREATED_AT,direction:DESC}}){{nodes{{number title url isDraft author{{login}} {CURRENT}}} pageInfo{{hasNextPage endCursor}}}}}}}}"
         );
         let mut variables = vec![
             ("owner", repository.owner.as_str().into()),

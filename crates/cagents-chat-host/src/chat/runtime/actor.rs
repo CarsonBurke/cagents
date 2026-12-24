@@ -1309,10 +1309,15 @@ impl Actor {
                         }
                         ActorCommand::InterruptTurn { generation } => {
                             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                            if active_parent_turn(&state) != Some(generation)
-                                || self.execution.active().is_some()
-                            {
-                                let _ = reply.send(Ok(()));
+                            let turn = active_parent_turn(&state);
+                            if turn != Some(generation) || self.execution.active().is_some() {
+                                // With no turn under way there is nothing left
+                                // to stop. Another one isn't the caller's.
+                                let _ = if turn.is_none() {
+                                    reply.send(Ok(()))
+                                } else {
+                                    refuse(ANOTHER_TURN.into())
+                                };
                                 continue;
                             }
                             false
@@ -1599,6 +1604,10 @@ impl Actor {
                             .unwrap_or_else(|p| p.into_inner())
                             .history_failed();
                         self.apply(Event::HistoryError(message.clone()));
+                    } else if scoped_interrupt {
+                        // Whoever asked is told that nothing was stopped; the
+                        // conversation goes on as it was.
+                        tracing::debug!(%message, "the provider stopped no turn for a follow-up");
                     } else if courier_steer {
                         // The courier delivers the messages after the turn
                         // instead; the conversation has nothing to show.
@@ -2397,11 +2406,11 @@ impl Actor {
             if matches!(event, Event::TurnStartConfirmed) {
                 if !suppress_current_notification {
                     self.resident_dirty = true;
-                    let generation = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .turn_generation;
+                    let generation = {
+                        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        state.turn_confirmed = true;
+                        state.turn_generation
+                    };
                     (self.notify)(Update::TurnStarted { generation });
                 }
                 continue;
@@ -2773,6 +2782,11 @@ impl Actor {
                 self.pending_scheduled_turn = false;
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 state.parent_turn_active = false;
+                // An outcome can come late, for a turn before this one, so
+                // only the turn settling says that it ended.
+                if matches!(event, Event::TurnSettled) {
+                    end_confirmed_turn(&mut state);
+                }
                 if let Event::TurnFinished { outcome, .. } = &event
                     && record_turn_outcome(&mut state, *outcome)
                 {
@@ -3038,11 +3052,14 @@ impl Actor {
             self.published_schedule = state.schedule.clone();
             state.schedule.outline()
         });
-        let commands = (state.background_commands != self.published_commands).then(|| {
-            self.published_commands
-                .clone_from(&state.background_commands);
-            state.background_commands.clone()
-        });
+        let commands = (state.background_commands != self.published_commands
+            || state.background_ends != self.published_ends)
+            .then(|| {
+                self.published_commands
+                    .clone_from(&state.background_commands);
+                self.published_ends.clone_from(&state.background_ends);
+                state.background_commands.clone()
+            });
         let latest = state
             .observe_latest(observed_at())
             .then(|| state.latest.clone());

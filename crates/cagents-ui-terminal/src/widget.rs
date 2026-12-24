@@ -1,8 +1,10 @@
 mod accessibility;
 #[cfg(test)]
 mod accessibility_tests;
+mod held_keys;
 #[cfg(test)]
 mod key_repeat_tests;
+mod link_destination;
 mod links;
 mod preview;
 pub use accessibility::ReviewInputBarrier;
@@ -37,9 +39,9 @@ use cosmic::{
 };
 
 use cagents::terminal::{
-    CellSnapshot, CursorShape, KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton,
-    MouseInput, PasteOrigin, RenderSnapshot, Rgb, RowSnapshot, ScrollSnapshot, SearchMatch,
-    TerminalKey, TerminalSendError, TerminalSize, Underline,
+    CellSnapshot, CursorShape, KeyAction, KeyInput, KeyModifiers, KeypadKey, ModifierKey,
+    MouseAction, MouseButton, MouseInput, PasteOrigin, RenderSnapshot, Rgb, RowSnapshot,
+    ScrollSnapshot, SearchMatch, TerminalKey, TerminalSendError, TerminalSize, Underline,
 };
 use cagents_terminal_client::TerminalSurface;
 
@@ -722,8 +724,8 @@ impl TerminalScrollbar {
     }
 }
 
-/// One cell in scrollback coordinates: an absolute row of the child's history
-/// and a grid column.
+/// One cell in scrollback coordinates: an absolute row of the child's history,
+/// counting those it has dropped, and a grid column.
 ///
 /// The viewport moves under a selection - a drag past the edge scrolls it, and
 /// so does the child's own output - so a viewport row would silently come to
@@ -757,6 +759,20 @@ impl Selection {
             head: cell,
             mode,
         }
+    }
+
+    /// What is left of the selection once the first `pruned` rows of the
+    /// history are gone, or `None` when all of it is.
+    fn among_kept(self, pruned: u64) -> Option<Self> {
+        let first = SelectionCell {
+            row: pruned,
+            column: 0,
+        };
+        (self.anchor.row.max(self.head.row) >= pruned).then(|| Self {
+            anchor: self.anchor.max(first),
+            head: self.head.max(first),
+            mode: self.mode,
+        })
     }
 
     /// The first and last cell the selection covers, inclusive, in reading
@@ -1119,7 +1135,8 @@ struct WidgetState {
     link_hover_spans: Vec<(usize, u16, u16)>,
     observed_review_revision: Option<u64>,
     observed_review_identity: Option<cagents::model::TerminalId>,
-    history_total: u64,
+    history_pruned: u64,
+    history_end: u64,
     completed_read_only: bool,
     shortcut_keys: Vec<keyboard::key::Physical>,
     select_all_request: u64,
@@ -1172,7 +1189,7 @@ struct WidgetState {
     escape_cleared: bool,
     /// Keys still down whose press this widget sent the child, which are the
     /// ones whose repeats are the child's too.
-    child_keys: Vec<keyboard::key::Physical>,
+    child_keys: held_keys::HeldKeys,
     /// Ctrl+V presses held back for an image paste. Their owner sends one on
     /// as a whole keystroke when there is no image, so the release is
     /// swallowed here rather than reaching the child ahead of its press.
@@ -1623,6 +1640,7 @@ pub struct TerminalWidget<Message> {
     top_inset: f32,
     scroll_size: isize,
     scroll_speed: f32,
+    scroll_on_input: bool,
     cursor_style: TerminalCursorStyle,
     scale_factor: f32,
     model_focused: bool,
@@ -1679,6 +1697,7 @@ impl<Message> TerminalWidget<Message> {
             top_inset: 0.0,
             scroll_size: DEFAULT_ROWS_PER_WHEEL_NOTCH,
             scroll_speed: 1.0,
+            scroll_on_input: true,
             cursor_style: TerminalCursorStyle::default(),
             scale_factor: 1.0,
             model_focused: false,
@@ -1925,6 +1944,13 @@ impl<Message> TerminalWidget<Message> {
         self
     }
 
+    /// Whether typing brings a view scrolled into the history back to the
+    /// prompt.
+    pub fn scroll_on_input(mut self, scroll_on_input: bool) -> Self {
+        self.scroll_on_input = scroll_on_input;
+        self
+    }
+
     /// Overrides the application's cursor shape without changing visibility.
     pub fn cursor_style(mut self, cursor_style: TerminalCursorStyle) -> Self {
         self.cursor_style = cursor_style;
@@ -2023,6 +2049,20 @@ impl<Message> TerminalWidget<Message> {
         // The flush rides the frame requested here, so nothing owed is
         // stranded by deferring it.
         shell.request_redraw();
+    }
+
+    /// Brings the view back to where typing lands, when it is scrolled up into
+    /// the history. An alternate screen has no history to return from.
+    fn return_to_prompt(
+        &self,
+        state: &mut WidgetState,
+        scroll: ScrollSnapshot,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let away = scroll.offset < scroll.max_offset() || state.owed_scroll.is_some();
+        if scroll.scrollable() && away {
+            self.defer_scroll(state, ViewportScroll::Bottom, shell);
+        }
     }
 
     fn apply_scroll(&self, scroll: ViewportScroll, shell: &mut Shell<'_, Message>) {
@@ -2174,7 +2214,7 @@ impl<Message> TerminalWidget<Message> {
     fn selection_grid(snapshot: &RenderSnapshot) -> SelectionGrid<'_> {
         SelectionGrid {
             rows: &snapshot.lines,
-            offset: snapshot.scroll.offset,
+            offset: snapshot.scroll.top(),
             columns: snapshot.columns,
         }
     }
@@ -2183,7 +2223,7 @@ impl<Message> TerminalWidget<Message> {
     /// keeps meaning the same text once the viewport moves under it.
     fn selection_cell(snapshot: &RenderSnapshot, (column, row): (u16, u16)) -> SelectionCell {
         SelectionCell {
-            row: snapshot.scroll.offset + u64::from(row),
+            row: snapshot.scroll.top() + u64::from(row),
             column,
         }
     }
@@ -2378,7 +2418,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             a11y.grid_selection(
                 (start.row, start.column),
                 (end.row, end.column),
-                snapshot.scroll.offset,
+                snapshot.scroll.top(),
             )
         });
         if let Some(selection) = a11y
@@ -2631,7 +2671,11 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         {
             state.pending_paste = None;
         }
-        if snapshot.scroll.total < state.history_total
+        // Rows keep their names while the history only grows and drops its
+        // oldest. Anything else is another grid, whose rows the selection
+        // doesn't name.
+        if snapshot.scroll.pruned < state.history_pruned
+            || snapshot.scroll.end() < state.history_end
             || (self.read_only && !state.completed_read_only)
             || self.selection_reset != state.selection_reset
         {
@@ -2640,19 +2684,36 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             state.selection_click = None;
         }
         state.selection_reset = self.selection_reset;
-        state.history_total = snapshot.scroll.total;
+        state.history_pruned = snapshot.scroll.pruned;
+        state.history_end = snapshot.scroll.end();
         state.completed_read_only = self.read_only;
+        if let Some(selection) = state.selection {
+            state.selection = selection.among_kept(snapshot.scroll.pruned);
+            if state.selection.is_none() {
+                state.selecting = false;
+                state.selection_click = None;
+            }
+        }
         self.synchronize_size(state, geometry, shell);
         if state.select_all_request != self.select_all_request {
             state.select_all_request = self.select_all_request;
             state.selection = Some(Selection {
-                anchor: SelectionCell { row: 0, column: 0 },
+                anchor: SelectionCell {
+                    row: snapshot.scroll.pruned,
+                    column: 0,
+                },
                 head: SelectionCell {
-                    row: snapshot.scroll.total.saturating_sub(1),
+                    row: snapshot.scroll.end().saturating_sub(1),
                     column: snapshot.columns.saturating_sub(1),
                 },
                 mode: SelectionMode::Line,
             });
+        }
+        if (!self.model_focused || matches!(event, Event::Window(window::Event::Unfocused)))
+            && !state.child_keys.release()
+        {
+            // The terminal is momentarily busy; the next frame tries again.
+            shell.request_redraw();
         }
         self.synchronize_focus(state, shell);
         // Switching to or from the alternate screen replaces the whole grid,
@@ -2832,11 +2893,11 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // an overlay that has since closed, as Escape closes the
                 // context menu, or a chord or a selection here, the child
                 // holds no press for it and would take the repeat as one.
-                if *repeat && !state.child_keys.contains(physical_key) {
+                if *repeat && !state.child_keys.contains(*physical_key) {
                     shell.capture_event();
                     return;
                 }
-                let input = key_press(
+                let mut input = key_press(
                     key,
                     modified_key,
                     *physical_key,
@@ -2844,6 +2905,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     text.as_deref(),
                     *repeat,
                 );
+                // A repeat is of the key that was pressed, whatever a Shift or
+                // Num Lock pressed since makes of it.
+                if *repeat && let Some(press) = state.child_keys.held(*physical_key) {
+                    input.key = press.key;
+                    input.unshifted_codepoint = press.unshifted_codepoint;
+                }
                 if self.key_pastes_images
                     && holds_for_an_image(key, *physical_key, *modifiers, *repeat, snapshot.scroll)
                     && let Some(callback) = &self.on_clipboard_paste
@@ -2875,13 +2942,20 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 {
                     shell.publish(callback(ClipboardPaste::Interrupted));
                 }
+                let release = KeyInput {
+                    action: KeyAction::Release,
+                    text: None,
+                    ..input
+                };
+                let returns_to_prompt = self.scroll_on_input && produces_input(&input);
                 match self.handle.key(input) {
                     Ok(()) => {
                         // A hold whose release went elsewhere, as when the
                         // pane lost focus, ends when the child gets the key.
                         state.image_keys.retain(|held| held != physical_key);
-                        if !state.child_keys.contains(physical_key) {
-                            state.child_keys.push(*physical_key);
+                        state.child_keys.press(*physical_key, release, &self.handle);
+                        if returns_to_prompt {
+                            self.return_to_prompt(state, snapshot.scroll, shell);
                         }
                         if state.restart_blink() {
                             shell.request_redraw();
@@ -2893,15 +2967,25 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             }
             Event::Keyboard(keyboard::Event::KeyReleased {
                 key,
+                modified_key,
                 physical_key,
                 modifiers,
                 ..
             }) if self.model_focused => {
                 state.modifiers = map_iced_modifiers(*modifiers);
-                // A release whose press never went to the child is still
-                // sent below: the worker drops it, and knows better than this
-                // state which presses it wrote.
-                state.child_keys.retain(|held| held != physical_key);
+                // The child is owed the release of what it was sent, whatever
+                // the chord or the pane has become since.
+                if let Some(sent) = state.child_keys.release_key(*physical_key, state.modifiers) {
+                    match sent {
+                        Ok(()) => shell.capture_event(),
+                        Err(error) => {
+                            self.publish_error(TerminalWidgetCommand::Input, error, shell);
+                        }
+                    }
+                    return;
+                }
+                // Any other is still sent below: the worker drops it, and knows
+                // better than this state which presses it wrote.
                 // Kept before any other early return, so a hold can't
                 // outlive its own release and swallow a later one.
                 if let Some(index) = state.image_keys.iter().position(|key| key == physical_key) {
@@ -2942,7 +3026,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 if !reaches_the_child(*modifiers) {
                     return;
                 }
-                let input = key_release(key, *physical_key, *modifiers);
+                let input = key_release(key, modified_key, *physical_key, *modifiers);
                 match self.handle.key(input) {
                     Ok(()) => shell.capture_event(),
                     Err(error) => self.publish_error(TerminalWidgetCommand::Input, error, shell),
@@ -3304,10 +3388,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     // bytes a keyboard able to type this would have sent. It
                     // deliberately bypasses key encoding: composed text has no
                     // key of its own to encode.
-                    if !text.is_empty()
-                        && let Err(error) = self.handle.input(text.clone().into_bytes())
-                    {
-                        self.publish_error(TerminalWidgetCommand::Input, error, shell);
+                    if !text.is_empty() {
+                        match self.handle.input(text.clone().into_bytes()) {
+                            Ok(()) if self.scroll_on_input => {
+                                self.return_to_prompt(state, snapshot.scroll, shell);
+                            }
+                            Ok(()) => {}
+                            Err(error) => {
+                                self.publish_error(TerminalWidgetCommand::Input, error, shell);
+                            }
+                        }
                     }
                     state.restart_blink();
                     shell.capture_event();
@@ -3357,6 +3447,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             let Some(content_clip) = geometry.content_bounds.intersection(&widget_clip) else {
                 return;
             };
+            let mut hovered_link = None;
             renderer.with_layer(content_clip, |renderer| {
                 let state = tree.state.downcast_ref::<WidgetState>();
                 let row_limit = usize::from(snapshot.rows.min(geometry.rows));
@@ -3377,7 +3468,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // glyphs, so selected text keeps every colour it had and only
                 // gains the accent behind it.
                 if let Some((matches, selected)) = &self.find_matches {
-                    let offset = snapshot.scroll.offset;
+                    let offset = snapshot.scroll.top();
                     let first = matches.partition_point(|hit| hit.end_row < offset);
                     for (index, hit) in matches
                         .iter()
@@ -3425,7 +3516,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         Color::from(*theme.cosmic().accent_color()).scale_alpha(SELECTION_ALPHA);
                     for row_index in 0..rows.len() {
                         let row = row_index as u16;
-                        let absolute = snapshot.scroll.offset + u64::from(row);
+                        let absolute = snapshot.scroll.top() + u64::from(row);
                         let Some((first, last)) = grid
                             .selected_columns(span, absolute)
                             .map(|(first, last)| (first, last.min(columns.saturating_sub(1))))
@@ -3451,7 +3542,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // Reuse glyph buffers for overlapping content after scrolling;
                 // only newly exposed or rewritten rows need shaping.
                 let mut shaped = state.shaped.borrow_mut();
-                shaped.scroll_to(snapshot.scroll.offset);
+                shaped.scroll_to(snapshot.scroll.top());
                 shaped.refresh(&geometry, self.font_size, rows, column_limit);
                 let default_foreground = color(snapshot.foreground);
                 for (row_index, cached) in shaped.rows.iter().enumerate() {
@@ -3483,6 +3574,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         column,
                         &self.working_directory,
                     ) {
+                        hovered_link = link.labelled.then(|| link.clone());
                         for (row, start, end) in link.spans {
                             if let Some(bounds) =
                                 geometry.run_bounds(start, end.saturating_sub(start), row as u16)
@@ -3597,6 +3689,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         0.2
                     }),
                 );
+            }
+            // A layer of its own: glyphs of a layer draw over its quads.
+            if let Some(link) = hovered_link {
+                renderer.with_layer(content_clip, |renderer| {
+                    link_destination::draw(renderer, theme, &geometry, &link);
+                });
             }
         });
         if let Some(started) = draw_started {
@@ -3998,7 +4096,7 @@ fn key_press(
         } else {
             KeyAction::Press
         },
-        key: map_iced_key(key, physical_key),
+        key: map_iced_key(key, modified_key, physical_key),
         modifiers: map_iced_modifiers(modifiers),
         text: key_text(text, modified_key),
         unshifted_codepoint: character_from_key(key),
@@ -4008,12 +4106,13 @@ fn key_press(
 /// The release iced reported, naming the key its press named.
 fn key_release(
     key: &keyboard::Key,
+    modified_key: &keyboard::Key,
     physical_key: keyboard::key::Physical,
     modifiers: keyboard::Modifiers,
 ) -> KeyInput {
     KeyInput {
         action: KeyAction::Release,
-        key: map_iced_key(key, physical_key),
+        key: map_iced_key(key, modified_key, physical_key),
         modifiers: map_iced_modifiers(modifiers),
         text: None,
         unshifted_codepoint: character_from_key(key),
@@ -4066,7 +4165,20 @@ fn character_from_key(key: &keyboard::Key) -> Option<char> {
 /// carries the layout's own text and unshifted character, so a child reading
 /// the kitty protocol sees `с`, and `c` as its base-layout key when it asks for
 /// alternates.
-fn map_iced_key(key: &keyboard::Key, physical_key: keyboard::key::Physical) -> TerminalKey {
+///
+/// `key` is what the key types with no modifier at all, Num Lock included, so
+/// what a keypad key does now is in `modified_key`.
+fn map_iced_key(
+    key: &keyboard::Key,
+    modified_key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+) -> TerminalKey {
+    if let Some(keypad) = keypad_key(modified_key, physical_key) {
+        return TerminalKey::Keypad(keypad);
+    }
+    if let Some(modifier) = modifier_key(key, physical_key) {
+        return TerminalKey::Modifier(modifier);
+    }
     match key.as_ref() {
         keyboard::Key::Character(text) => key
             .to_latin(physical_key)
@@ -4117,6 +4229,104 @@ fn map_iced_key(key: &keyboard::Key, physical_key: keyboard::key::Physical) -> T
         },
         keyboard::Key::Unidentified => TerminalKey::Unidentified,
     }
+}
+
+/// The keypad key at this place on the keyboard, if it is one. A key the layout
+/// gives another use, as some do the whole keypad, is left to what it types.
+fn keypad_key(
+    modified_key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+) -> Option<KeypadKey> {
+    use keyboard::key::{Code, Named};
+
+    let keyboard::key::Physical::Code(code) = physical_key else {
+        return None;
+    };
+    if !matches!(
+        code,
+        Code::Numpad0
+            | Code::Numpad1
+            | Code::Numpad2
+            | Code::Numpad3
+            | Code::Numpad4
+            | Code::Numpad5
+            | Code::Numpad6
+            | Code::Numpad7
+            | Code::Numpad8
+            | Code::Numpad9
+            | Code::NumpadAdd
+            | Code::NumpadComma
+            | Code::NumpadDecimal
+            | Code::NumpadDivide
+            | Code::NumpadEnter
+            | Code::NumpadEqual
+            | Code::NumpadMultiply
+            | Code::NumpadStar
+            | Code::NumpadSubtract
+    ) {
+        return None;
+    }
+    Some(match modified_key.as_ref() {
+        keyboard::Key::Character(text) => {
+            let mut characters = text.chars();
+            let character = characters.next().filter(|_| characters.next().is_none())?;
+            match character {
+                '0'..='9' => KeypadKey::Digit(character as u8 - b'0'),
+                '.' => KeypadKey::Decimal,
+                ',' => KeypadKey::Separator,
+                '/' => KeypadKey::Divide,
+                '*' => KeypadKey::Multiply,
+                '-' => KeypadKey::Subtract,
+                '+' => KeypadKey::Add,
+                '=' => KeypadKey::Equal,
+                _ => return None,
+            }
+        }
+        keyboard::Key::Named(named) => match named {
+            Named::Enter => KeypadKey::Enter,
+            Named::Insert => KeypadKey::Insert,
+            Named::Delete => KeypadKey::Delete,
+            Named::Home => KeypadKey::Home,
+            Named::End => KeypadKey::End,
+            Named::PageUp => KeypadKey::PageUp,
+            Named::PageDown => KeypadKey::PageDown,
+            Named::ArrowUp => KeypadKey::ArrowUp,
+            Named::ArrowDown => KeypadKey::ArrowDown,
+            Named::ArrowLeft => KeypadKey::ArrowLeft,
+            Named::ArrowRight => KeypadKey::ArrowRight,
+            _ => return None,
+        },
+        // No toolkit name exists for what the middle key does without Num Lock.
+        keyboard::Key::Unidentified => (code == Code::Numpad5).then_some(KeypadKey::Begin)?,
+    })
+}
+
+/// The modifier a key is. The layout decides which modifier, as when it makes
+/// Caps Lock a Control, and the key's place which of the pair.
+fn modifier_key(key: &keyboard::Key, physical_key: keyboard::key::Physical) -> Option<ModifierKey> {
+    use keyboard::key::{Code, Named, Physical};
+
+    let keyboard::Key::Named(named) = key else {
+        return None;
+    };
+    let right = matches!(
+        physical_key,
+        Physical::Code(Code::ShiftRight | Code::ControlRight | Code::AltRight | Code::SuperRight)
+    );
+    Some(match (named, right) {
+        (Named::Shift, false) => ModifierKey::ShiftLeft,
+        (Named::Shift, true) => ModifierKey::ShiftRight,
+        (Named::Control, false) => ModifierKey::ControlLeft,
+        (Named::Control, true) => ModifierKey::ControlRight,
+        (Named::Alt, false) => ModifierKey::AltLeft,
+        (Named::Alt, true) => ModifierKey::AltRight,
+        (Named::Super | Named::Meta, false) => ModifierKey::SuperLeft,
+        (Named::Super | Named::Meta, true) => ModifierKey::SuperRight,
+        (Named::CapsLock, _) => ModifierKey::CapsLock,
+        (Named::NumLock, _) => ModifierKey::NumLock,
+        (Named::ScrollLock, _) => ModifierKey::ScrollLock,
+        _ => return None,
+    })
 }
 
 /// What a US layout's punctuation key types unshifted, the part of the
@@ -4324,6 +4534,16 @@ fn opens_links(modifiers: &KeyModifiers) -> bool {
     } else {
         modifiers.control
     }
+}
+
+/// Whether a key press types or does something in the program, as opposed to a
+/// modifier or a media key, which leaves the view where the reader put it.
+fn produces_input(input: &KeyInput) -> bool {
+    input.text.is_some()
+        || !matches!(
+            input.key,
+            TerminalKey::Unidentified | TerminalKey::Modifier(_)
+        )
 }
 
 /// Whether a key event with these modifiers goes to the program in the

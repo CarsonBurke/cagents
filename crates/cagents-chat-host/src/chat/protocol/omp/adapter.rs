@@ -23,6 +23,18 @@ impl Adapter for Omp {
         Ok(step)
     }
 
+    fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
+        // OMP's abort reaches whichever turn it runs when it reads it, and
+        // it starts what the person queued by itself.
+        if !self.follow_ups.is_empty() {
+            return Err(crate::chat::protocol::PERSON_QUEUED.into());
+        }
+        if !self.activity.turn_started() {
+            return Err("Oh My Pi has no turn under way to stop".into());
+        }
+        self.command(Command::Interrupt)
+    }
+
     fn maintain_turn_outcome(&mut self, unknown: Option<chat::UnknownTurnOutcome>) {
         if let Some(saved) = &mut self.saved_outcome {
             saved.maintain(self.session_id.as_deref(), unknown, Instant::now());

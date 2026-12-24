@@ -14,19 +14,18 @@ impl Runtime {
 
     pub(in crate::app) fn restore_find_disclosures(&mut self) {
         self.restore_failure_find();
-        let mut collapsed = self.find_disclosure.restore(
-            &mut self.expanded,
-            self.unfolded.edit(),
-            &mut self.opened,
-        );
+        let mut collapsed =
+            self.find_disclosure
+                .restore(&mut self.expanded, &mut self.unfolded, &mut self.opened);
         // Restoring reads a child's disclosures before it writes them; an
         // absent child has nothing to restore, so give it no entry.
         let mut no_items = Revised::default();
+        let mut no_parts = Revised::default();
         let mut child_collapsed = Vec::new();
         for (child, mut disclosure) in self.child_find_disclosure.drain() {
             let restored = disclosure.restore(
                 self.child_expanded.get_mut(&child).unwrap_or(&mut no_items),
-                self.child_unfolded.entry(child.clone()).or_default(),
+                self.child_unfolded.get_mut(&child).unwrap_or(&mut no_parts),
                 &mut Revised::default(),
             );
             if self.selected_subagent.as_ref() == Some(&child) {
@@ -543,7 +542,6 @@ impl Runtime {
     pub(in crate::app) fn close_footer_menus(&mut self) {
         self.composer_actions = false;
         self.branch_picker = false;
-        self.replaced_default = None;
     }
 
     /// How a picker opened from its own `control` closes: Escape returns
@@ -629,13 +627,11 @@ impl Runtime {
     pub(in crate::app) fn connected(&self) -> bool {
         self.handle().is_some() && !self.disconnected
     }
-    /// Whether a message of this window's has yet to reach the provider, so
-    /// that ending the conversation now would lose it.
+    /// Whether a message of this window's is on its way to the provider, so
+    /// that ending the conversation now would lose it. One that waits here
+    /// for its turn is not: it is kept with the chat.
     pub(in crate::app) fn message_on_its_way(&self) -> bool {
-        self.queued.is_some()
-            || !self.followups.is_empty()
-            || self.commands.unsent().next().is_some()
-            || self.followups_sending()
+        self.queued.is_some() || self.commands.unsent().next().is_some() || self.followups_sending()
     }
     /// Ownership can become durable after the initial attachment, including
     /// while the pane is hidden. Preserve that confirmed capability before
@@ -659,8 +655,9 @@ impl Runtime {
     /// An unsent draft is deliberately absent: `Cagents::chat_forget` stashes
     /// it and a returning runtime restores it, so typing a single character no
     /// longer makes the card impossible to leave. Attached files and managed
-    /// image receipts are stashed alongside it. An image with a malformed
-    /// receipt and half-entered request answers still need this runtime.
+    /// image receipts are stashed alongside it, and so are the messages that
+    /// wait here for their turn. An image with a malformed receipt and
+    /// half-entered request answers still need this runtime.
     pub(in crate::app) fn transition_blocker(&self) -> Option<&'static str> {
         if self.choosing_attachments() {
             Some("Finish or cancel the file chooser before leaving the chat.")
@@ -670,12 +667,15 @@ impl Runtime {
             Some("Wait for the pending chat command to finish before leaving the chat.")
         } else if self.queued.is_some() {
             Some(QUEUED_BLOCKER)
-        } else if !self.followups.is_empty() {
-            Some("Send or take back the queued follow-up before leaving the chat.")
         } else if self
             .attachments
             .iter()
             .chain(self.unsent_attachments())
+            .chain(
+                self.followups
+                    .iter()
+                    .flat_map(|followup| followup.attachments.iter()),
+            )
             .any(|attachment| {
                 attachment
                     .reference
@@ -699,13 +699,14 @@ impl Runtime {
     ///
     /// A Codex thread keeps running across the handoff, with whatever command
     /// it was answering, so only a first message still waiting for its
-    /// conversation holds it back; the terminal would never send it.
+    /// conversation, or a queued one on its way, holds it back; the terminal
+    /// would never send it.
     pub(in crate::app) fn handoff_blocker(&self) -> Option<&'static str> {
         if self.session.launch.provider == Provider::Codex {
             if self.queued.is_some() {
                 Some(QUEUED_BLOCKER)
-            } else if !self.followups.is_empty() {
-                Some("Send or take back the queued follow-up before leaving the chat.")
+            } else if self.followups_sending() {
+                Some("Wait for the queued message to be sent before leaving the chat.")
             } else {
                 None
             }
@@ -715,8 +716,9 @@ impl Runtime {
     }
     /// Why this chat cannot survive the process restarting.
     ///
-    /// Composer text, attached files and managed image receipts are included
-    /// in the workspace snapshot flushed before an update. An image whose
+    /// Composer text, attached files, managed image receipts and the messages
+    /// waiting for their turn are included in the workspace snapshot flushed
+    /// before the window goes. An image whose
     /// receipt is malformed, answers and in-flight work still need a live UI.
     pub(in crate::app) fn restart_blocker(&self) -> Option<&'static str> {
         self.transition_blocker()

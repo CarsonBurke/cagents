@@ -88,7 +88,7 @@ pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
 pub use discard_checkout::check_checkout_location;
 mod push_preview;
-pub use push_preview::{PushPreview, RemoteBranch};
+pub use push_preview::{PushPreview, RemoteBranch, submodules_unpushed};
 mod mention_files;
 pub use mention_files::{
     MAX_MENTION_FILES_BYTES, MENTION_FILES_ARGUMENTS, MentionFilesDigest, MentionFilesRead,
@@ -767,6 +767,9 @@ pub struct BranchComparison {
 /// The most commits a [`WorkRange`] lists.
 pub const WORK_RANGE_COMMITS: usize = 100;
 
+/// The most commits counted of a [`WorkRange`] that has more than it lists.
+const WORK_RANGE_COUNTED: usize = 10_000;
+
 /// What one commit adds to another, read by
 /// [`RepositoryService::work_range`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -779,6 +782,9 @@ pub struct WorkRange {
     pub commits: Vec<CommitSummary>,
     /// There are more commits than `commits` lists.
     pub more_commits: bool,
+    /// How many more, unless there are too many to count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_commits: Option<u32>,
 }
 
 /// The endpoints of a pull request to fetch from `remote`, as the forge
@@ -1599,6 +1605,9 @@ pub enum DiffSide {
     Text {
         text: String,
         bytes: u64,
+        /// Its mode lets it be run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        executable: bool,
     },
     Binary {
         bytes: u64,

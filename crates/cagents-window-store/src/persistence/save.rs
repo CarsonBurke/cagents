@@ -142,28 +142,29 @@ pub(super) fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:agent_updates"),
         &to_json(&state.agent_updates)?,
     )?;
+    // Only an open chat can come back to show what its provider held.
+    let open_chats = open_chat_sessions(&state.cards);
+    let folded = held_queue::Folded::of(state, |id| open_chats.contains_key(id));
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_drafts"),
-        &ordered_map_json(&state.chat_drafts)?,
+        &ordered_map_json(folded.drafts.as_ref())?,
     )?;
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_draft_attachments"),
-        &ordered_map_json(&state.chat_draft_attachments)?,
+        &ordered_map_json(folded.attachments.as_ref())?,
     )?;
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_draft_deliveries"),
-        &ordered_map_json(&state.chat_draft_deliveries)?,
+        &ordered_map_json(folded.deliveries.as_ref())?,
     )?;
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_drafts_sending"),
-        &ordered_map_json(&state.chat_drafts_sending)?,
+        &ordered_map_json(folded.sending.as_ref())?,
     )?;
-    // Only an open chat can come back to show what its provider held.
-    let open_chats = open_chat_sessions(&state.cards);
     let models = state
         .chat_draft_models
         .iter()
@@ -195,16 +196,15 @@ pub(super) fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:chat_waiting_messages"),
         &ordered_map_json(&waiting)?,
     )?;
-    let update_held = state
-        .chat_update_held
-        .iter()
-        .filter(|(id, held)| open_chats.contains_key(*id) && !held.is_empty())
-        .map(|(id, held)| (*id, held.clone()))
-        .collect::<HashMap<_, _>>();
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_update_held"),
-        &ordered_map_json(&update_held)?,
+        &ordered_map_json(&folded.held)?,
+    )?;
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:chat_reader_held"),
+        &ordered_map_json(&folded.reader_held)?,
     )?;
     let unconfirmed = state
         .chat_unconfirmed

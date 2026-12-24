@@ -23,7 +23,8 @@
 # goes between the long chats, opens the large change and opens the command
 # palette, eight times each; `comparison` does only the large change.
 # `quick-chat` opens the box for a new chat over a long chat eight times and
-# types in it: its parts time the shortcut and the letter after it. `idle`
+# types in it, then as often with a picture on the clipboard: its parts time
+# the shortcut and the letter after it. `idle`
 # needs the chats at rest: it counts what the daemon does by itself. `memory`
 # samples the window and the daemon once a minute for that many minutes while
 # it goes from channel to channel.
@@ -235,23 +236,36 @@ cmd_comparison() {
     mark "$side" end
 }
 
-# Opens the new-chat box over a long chat, types a letter and closes it.
+# Opens the new-chat box over a long chat, types a letter and closes it: with
+# nothing on the clipboard, then with a new picture there each time.
 cmd_quick_chat() {
-    local side=$1 n
+    local side=$1 part n
     show_projects
     open_channel "Plan the ${names[0]}"
     rest 3
-    for n in $(seq 8); do
-        mark "$side" quick-chat-shown
-        evidence drive key ctrl+shift+a >/dev/null
-        mark "$side" quick-chat-letter
-        evidence drive type x >/dev/null
-        sleep 1
-        mark "$side" end
-        [ "$n" != 1 ] || evidence shot quick-chat >/dev/null
-        evidence drive key BackSpace Escape >/dev/null
-        sleep 1
+    evidence nested wl-copy --clear || true
+    for part in quick-chat quick-chat-picture; do
+        for n in $(seq 8); do
+            [ "$part" = quick-chat ] || copy_picture "$n"
+            mark "$side" "$part-shown"
+            evidence drive key ctrl+shift+a >/dev/null
+            mark "$side" "$part-letter"
+            evidence drive type x >/dev/null
+            sleep 1
+            mark "$side" end
+            [ "$n" != 2 ] || evidence shot "$part" >/dev/null
+            evidence drive key BackSpace Escape >/dev/null
+            sleep 1
+        done
     done
+}
+
+# Puts a screenshot-sized picture on the clipboard, another for each number.
+copy_picture() {
+    evidence nested sh -c '
+        magick -size 1920x1080 "gradient:hsl($(($1 * 40)),60%,45%)-white" "$XDG_RUNTIME_DIR/picture.png"
+        wl-copy --type image/png <"$XDG_RUNTIME_DIR/picture.png" >/dev/null 2>&1
+    ' sh "$1"
 }
 
 # What the daemon does by itself: threads' wakeups, then every read, file

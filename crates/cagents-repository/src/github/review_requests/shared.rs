@@ -395,7 +395,7 @@ pub fn poll(
 }
 
 /// The child retains the lease if its window dies while gh is still running.
-struct FlightExecutor(Arc<File>);
+pub(in crate::github) struct FlightExecutor(pub(in crate::github) Arc<File>);
 
 impl ProcessExecutor for FlightExecutor {
     fn execute(
@@ -618,6 +618,8 @@ pub mod fixture {
                     url: format!("https://github.com/owner/repository/pull/{number}")
                         .parse()
                         .unwrap(),
+                    author: None,
+                    is_draft: false,
                     viewer_latest_review_request: Some(Current {
                         id: format!("request-{number}"),
                         as_code_owner: false,

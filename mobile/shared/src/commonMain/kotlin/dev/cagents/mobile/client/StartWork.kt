@@ -2,6 +2,7 @@ package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
+import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.PermissionMode
 import dev.cagents.mobile.protocol.StartAccount
@@ -9,7 +10,8 @@ import dev.cagents.mobile.protocol.StartOffer
 import dev.cagents.mobile.protocol.StartProvider
 import dev.cagents.mobile.protocol.Surface
 import dev.cagents.mobile.protocol.WorkOptions
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -58,7 +60,8 @@ sealed interface Checkout {
  * which mode and on which model and reasoning, with what first message. Each
  * of [permissionMode], [model] and [reasoning] is what the sheet showed;
  * absent is the provider's own default, never what the computer remembers.
- * Without an [account] the computer picks one.
+ * Without an [account] the computer picks one. A chat's first message can
+ * carry [images] and [files], and [prompt] is never blank; see [firstPrompt].
  */
 data class StartRequest(
     val place: StartPlace,
@@ -69,14 +72,20 @@ data class StartRequest(
     val model: String? = null,
     val reasoning: String? = null,
     val account: String? = null,
+    val images: List<ImageAttachment> = emptyList(),
+    val files: List<OutgoingFile> = emptyList(),
 )
+
+/** The words a first message goes with: the person's [text], or what goes with it by name when they wrote none. */
+fun firstPrompt(text: String, images: List<ImageAttachment>, files: List<OutgoingFile>): String =
+    text.ifBlank { (images.map { it.name } + files.map { it.name }).joinToString(", ") }
 
 /** What a start made: the channel the agent is in, and the agent. */
 @Serializable
 data class Started(val channel: String, val agent: String, val session: String?)
 
 /** The request a start was making when it failed. */
-enum class StartStep { Worktree, Channel, Agent }
+enum class StartStep { Files, Worktree, Channel, Agent }
 
 /** A start failed at [step]; [cause] is the [RequestFailed] or [ConnectionLost] that ended it. */
 class StartFailed(val step: StartStep, override val cause: Exception) : Exception(cause.message, cause) {
@@ -85,7 +94,7 @@ class StartFailed(val step: StartStep, override val cause: Exception) : Exceptio
      * again with the same [WorkStarter] finds out without doing it twice.
      */
     val uncertain: Boolean
-        get() = mayHaveBeenDone(cause)
+        get() = step != StartStep.Files && mayHaveBeenDone(cause)
 }
 
 /** What a start's agent is, apart from its first message. */
@@ -143,8 +152,8 @@ data class StartMemory(
 
     /**
      * [key] is for starting [agent] in [channel] with the first message
-     * [prompt] fingerprints: its length and hash, which keeps a long message
-     * out of what is saved.
+     * [prompt] fingerprints: its length and hash, and those of what goes
+     * with it, which keeps a long message out of what is saved.
      */
     @Serializable
     data class AgentKey(val channel: String, val agent: AgentChoice, val prompt: String, val key: String)
@@ -159,15 +168,17 @@ data class StartMemory(
     val agentFixed: Boolean get() = agent != null
 
     /**
-     * Whether [prompt] isn't the first message the agent that may have
+     * Whether [text], with [images] and [files], isn't the first message the agent that may have
      * started was asked for, as when the app was ended before it could keep
      * it: a retry needs that message again. Until the agent may have
      * been asked for, any message will do.
      */
-    fun lacksPrompt(prompt: String): Boolean = agentUnsure && agentKey != null && agentKey.prompt != fingerprint(prompt)
+    fun lacksPrompt(text: String, images: List<ImageAttachment> = emptyList(), files: List<OutgoingFile> = emptyList()): Boolean =
+        agentUnsure && agentKey != null && agentKey.prompt != fingerprint(firstPrompt(text, images, files), images, files)
 
-    /** Whether [prompt] is the first message of the agent that [started]: sent, so no longer a draft. */
-    fun sent(prompt: String): Boolean = started != null && agentKey?.prompt == fingerprint(prompt)
+    /** Whether [text], with [images] and [files], is the first message of the agent that [started]: sent, so no longer a draft. */
+    fun sent(text: String, images: List<ImageAttachment> = emptyList(), files: List<OutgoingFile> = emptyList()): Boolean =
+        started != null && agentKey?.prompt == fingerprint(firstPrompt(text, images, files), images, files)
 
     fun encode(): String = MemoryJson.encodeToString(serializer(), this)
 
@@ -193,16 +204,44 @@ interface StartRemote {
 
     /** Starts [request]'s agent, and says which it is. */
     suspend fun startSession(request: Call.StartSession): StartedAgent
+
+    /**
+     * Starts [request]'s agent with what goes with its first message. Fails
+     * with [ErrorCode.NotFound] when none was started before and the
+     * computer doesn't hold its files.
+     */
+    suspend fun startAttached(request: Call.StartAttached): StartedAgent
+
+    /**
+     * Has the computer hold [files] while [then] starts what takes them, by
+     * the names it is given. [progress] follows them from 0 to 1, and is null
+     * once they are all there: until then nothing has been started, and
+     * cancelling leaves nothing on the computer. Where [then] fails and the
+     * computer had [lost] them by then, they go once more, and so does it.
+     */
+    suspend fun <T> staged(
+        files: List<OutgoingFile>,
+        progress: (Float?) -> Unit,
+        lost: (Exception) -> Boolean,
+        then: suspend (uploads: List<String>) -> T,
+    ): T
 }
 
 private val MemoryJson = Json { ignoreUnknownKeys = true }
 
-private fun fingerprint(prompt: String): String = "${prompt.length}:${prompt.hashCode()}"
+private fun fingerprint(prompt: String, images: List<ImageAttachment>, files: List<OutgoingFile>): String {
+    val words = "${prompt.length}:${prompt.hashCode()}"
+    if (images.isEmpty() && files.isEmpty()) return words
+    val attached = images.map { "${it.name}:${it.pngBase64.length}:${it.pngBase64.hashCode()}" } + files.map { it.id }
+    return "$words:${images.size}:${files.size}:${attached.hashCode()}"
+}
+
+private val StartRequest.fingerprint: String get() = fingerprint(prompt, images, files)
 
 /**
  * Carries out one submission of the New chat sheet, however many times
- * the person presses Start: the worktree, then the channel, then the agent,
- * each only until it is done. The channel's ID and the agent's idempotency
+ * the person presses Start: the first message's files, then the worktree,
+ * the channel and the agent, each only until it is done. The channel's ID and the agent's idempotency
  * key are minted once by [newId] and kept across the retries, so a request
  * whose answer was lost is repeated as it was and nothing is made twice.
  *
@@ -223,9 +262,10 @@ class WorkStarter(
 ) {
     /**
      * Ended mid-start, an agent that was never asked for is the person's to
-     * change again: only one that may have started stays fixed.
+     * change again: only one that may have started stays fixed. So is where
+     * it starts, unless something may have been made there.
      */
-    var memory: StartMemory = memory.copy(agent = memory.agent.takeIf { memory.agentUnsure })
+    var memory: StartMemory = freed(memory)
         private set
 
     /**
@@ -233,6 +273,9 @@ class WorkStarter(
      * can be kept where it outlives the app being ended mid-start.
      */
     var onMemory: suspend (StartMemory) -> Unit = {}
+
+    /** Told how much of the first message's files the computer has, from 0 to 1, and null once it has them. */
+    var onFiles: (Float?) -> Unit = {}
 
     /** The channel this submission has made, once it has. */
     val madeChannel: String? get() = memory.madeChannel
@@ -254,16 +297,30 @@ class WorkStarter(
         }
         // After a lost answer the same key goes again, whatever changed:
         // the computer then says it can't tell rather than start another.
-        val key = memory.agentKey?.takeIf { memory.agentUnsure || (it.channel == channel && it.agent == agent && it.prompt == fingerprint(request.prompt)) }
-            ?: StartMemory.AgentKey(channel, agent, fingerprint(request.prompt), newId())
+        val key = memory.agentKey?.takeIf { memory.agentUnsure || (it.channel == channel && it.agent == agent && it.prompt == request.fingerprint) }
+            ?: StartMemory.AgentKey(channel, agent, request.fingerprint, newId())
         update(memory.copy(place = place as? StartPlace.NewChannel, agent = agent, channel = held ?: memory.channel, agentKey = key))
         val made = try {
-            if (place is StartPlace.NewChannel) channelFor(place)
-            val call = Call.StartSession(
-                channel, agent.surface, agent.provider, agent.permissionMode, request.prompt, key.key,
-                model = agent.model, reasoning = agent.reasoning, account = agent.account,
-            )
-            val agentStarted = step(StartStep.Agent) { remote.startSession(call) }
+            val agentStarted = withFiles(request.files) { uploads ->
+                if (place is StartPlace.NewChannel) channelFor(place)
+                step(StartStep.Agent) {
+                    if (request.images.isEmpty() && uploads.isEmpty()) {
+                        remote.startSession(
+                            Call.StartSession(
+                                channel, agent.surface, agent.provider, agent.permissionMode, request.prompt, key.key,
+                                model = agent.model, reasoning = agent.reasoning, account = agent.account,
+                            ),
+                        )
+                    } else {
+                        remote.startAttached(
+                            Call.StartAttached(
+                                channel, agent.provider, agent.permissionMode, request.prompt, key.key, request.images, uploads,
+                                model = agent.model, reasoning = agent.reasoning, account = agent.account,
+                            ),
+                        )
+                    }
+                }
+            }
             val done = Started(channel, agentStarted.agent, agentStarted.session)
             update(memory.copy(agent = null, placeUnsure = false, agentUnsure = false, started = done))
             done
@@ -282,13 +339,51 @@ class WorkStarter(
                 // attempt may have made stays fixed; the rest is the person's
                 // to change. A refusal after a lost answer, such as the
                 // computer being busy, says nothing about that answer.
-                val madeSomething = memory.madeChannel != null || memory.worktrees.isNotEmpty() || memory.placeUnsure
-                update(memory.copy(place = memory.place?.takeIf { madeSomething }, agent = memory.agent.takeIf { memory.agentUnsure }))
+                update(freed(memory))
             }
+            throw e
+        } catch (e: Exception) {
+            // Stopped while its files were on their way, or one can't be read any more: it asked for nothing.
+            if (!memory.placeUnsure && !memory.agentUnsure) withContext(NonCancellable) { update(freed(memory)) }
             throw e
         }
         return made
     }
+
+    /** [memory] with only what may have been made fixed. */
+    private fun freed(memory: StartMemory): StartMemory {
+        val madeSomething = memory.madeChannel != null || memory.worktrees.isNotEmpty() || memory.placeUnsure || memory.agentUnsure
+        return memory.copy(place = memory.place?.takeIf { madeSomething }, agent = memory.agent.takeIf { memory.agentUnsure })
+    }
+
+    /**
+     * Starts with [files] held by the computer. They go before anything is
+     * made, so stopping them, or a file it refuses, leaves nothing behind.
+     * While the agent may have started, it is asked for before they go
+     * again: one that did start has them already.
+     */
+    private suspend fun withFiles(files: List<OutgoingFile>, start: suspend (uploads: List<String>) -> StartedAgent): StartedAgent {
+        if (files.isEmpty()) return start(emptyList())
+        if (memory.agentUnsure) {
+            try {
+                return start(files.map { it.id })
+            } catch (e: StartFailed) {
+                if (!e.lacksFiles) throw e
+            }
+        }
+        return try {
+            // Connected anew while the channel was made, the computer may no longer hold them.
+            remote.staged(files, onFiles, lost = { it is StartFailed && it.lacksFiles }, start)
+        } catch (e: RequestFailed) {
+            throw StartFailed(StartStep.Files, e)
+        } catch (e: ConnectionLost) {
+            throw StartFailed(StartStep.Files, e)
+        }
+    }
+
+    /** Whether the computer started nothing, as when it doesn't hold the files. */
+    private val StartFailed.lacksFiles: Boolean
+        get() = step == StartStep.Agent && (cause as? RequestFailed)?.code == ErrorCode.NotFound
 
     /**
      * Forgets what may have been made and the agent's key, so the next start
@@ -352,6 +447,10 @@ fun pairAgainToStartWork(computer: String): String =
 fun pairAgainToPublish(computer: String): String =
     "To commit and push from this phone, allow it from the phone menu in cagents on ${computer.ifBlank { "the computer" }}."
 
+/** What a phone that isn't allowed to merge is told, where it would. */
+fun allowToMerge(computer: String): String =
+    "To merge from this phone, allow it from the phone menu in cagents on ${computer.ifBlank { "the computer" }}."
+
 /**
  * What went wrong with a start, for the person, on [computer]. [withheld]
  * says the computer withholds starting work from this phone, so its refusal
@@ -360,6 +459,7 @@ fun pairAgainToPublish(computer: String): String =
 fun StartFailed.describe(computer: String, withheld: Boolean = false): String {
     if (uncertain) {
         return when (step) {
+            StartStep.Files -> error("Nothing is made while files are on their way.")
             StartStep.Worktree -> "The answer about the new worktree was lost. Try again to carry on; nothing is made twice."
             StartStep.Channel -> "The answer about the new channel was lost. Try again to carry on; nothing is made twice."
             // The computer answered that it can't tell, which asking again may not settle.
@@ -375,6 +475,7 @@ fun StartFailed.describe(computer: String, withheld: Boolean = false): String {
     if (error?.code == ErrorCode.UnknownOp) return unknownOpHint(computer)
     if (error?.code == ErrorCode.NotAllowed && withheld) return pairAgainToStartWork(computer)
     val lead = when (step) {
+        StartStep.Files -> "Couldn't send the files."
         StartStep.Worktree -> "Couldn't make the worktree."
         StartStep.Channel -> "Couldn't add the channel."
         StartStep.Agent -> "Couldn't start the agent."
@@ -399,6 +500,9 @@ const val MAX_CHANNEL_TITLE = 200
 
 /** The longest first message the computer takes, in UTF-8 bytes. */
 const val MAX_PROMPT_BYTES = 256 * 1024
+
+/** The longest one it takes with photos or files, in UTF-8 bytes. */
+const val MAX_ATTACHED_PROMPT_BYTES = 64 * 1024
 
 /** The kinds of agent the sheet offers, in its order. */
 val StartKinds = listOf(Surface.Chat, Surface.Terminal)
@@ -464,13 +568,15 @@ fun branchProblem(branch: String): String? {
     return if (fits) null else "A branch name can have at most 80 letters, digits, dots, hyphens, underscores or slashes, and can't start with a hyphen."
 }
 
-/** Why [prompt] can't be sent as a first message, or null when it can or is still empty. */
-fun promptProblem(prompt: String): String? =
-    if (prompt.encodeToByteArray().size > MAX_PROMPT_BYTES || escapedBytes(prompt) > MAX_ESCAPED_PROMPT_BYTES) {
-        "The first message is too long to send from the phone."
-    } else {
-        null
+/** Why [prompt] can't be sent as a first message, or, [attached], with photos or files; null when it can or is still empty. */
+fun promptProblem(prompt: String, attached: Boolean = false): String? {
+    val bytes = prompt.encodeToByteArray().size
+    return when {
+        bytes > MAX_PROMPT_BYTES || escapedBytes(prompt) > MAX_ESCAPED_PROMPT_BYTES -> "The first message is too long to send from the phone."
+        attached && bytes > MAX_ATTACHED_PROMPT_BYTES -> "The first message is too long to send with photos or files."
+        else -> null
     }
+}
 
 /**
  * The most the first message may take once escaped for the request's line,
@@ -580,6 +686,36 @@ data class StartChoices(
     }
 }
 
+/**
+ * What the person chose besides the project and agent, for the one button
+ * those choices are behind: whatever isn't as these choices would have it
+ * with none of them made. The [title] is the channel's and the [branch] a
+ * new worktree's.
+ */
+fun ResolvedStart.changes(options: WorkOptions, title: String, branch: String): List<String> {
+    val usual = StartChoices(kind = kind, provider = provider?.id).resolve(options)
+    return listOfNotNull(
+        when (checkout) {
+            CheckoutChoice.Main -> null
+            CheckoutChoice.New -> branch.ifBlank { "New worktree" }
+            is CheckoutChoice.Worktree -> checkout.name
+        },
+        title.trim().ifEmpty { null },
+        modelRow.label.takeIf { model != usual.model },
+        "Effort: ${reasoning?.let(::reasoningLabel) ?: modelRow.defaultReasoningLabel}".takeIf { reasoning != usual.reasoning },
+        account?.label?.takeIf { account.id != usual.account?.id },
+        permissionMode?.label?.takeIf { permissionMode.id != usual.permissionMode?.id },
+    )
+}
+
+/** What has to be chosen behind that button before anything starts, if anything has. */
+fun ResolvedStart.missing(branch: String): String? = when {
+    mustChoosePermissions -> "Choose permissions"
+    checkout == CheckoutChoice.New && branchProblem(branch) != null -> "Fix the branch name"
+    checkout == CheckoutChoice.New && branch.isBlank() -> "Name the branch"
+    else -> null
+}
+
 /** What starts, once the computer's options fill in what the person left. */
 data class ResolvedStart(
     /** The providers that can start something here. */
@@ -610,14 +746,26 @@ data class ResolvedStart(
 
     /**
      * The request Start sends for a new channel in [project] (when [channel]
-     * is null) or a new agent in [channel]; null while something it needs is
-     * missing or doesn't fit.
+     * is null) or a new agent in [channel], with [text], [images] and [files]
+     * as its first message; null while something it needs is missing or
+     * doesn't fit. Only a chat takes photos and files.
      */
-    fun request(project: String, channel: String?, title: String, branch: String, prompt: String): StartRequest? {
+    fun request(
+        project: String,
+        channel: String?,
+        title: String,
+        branch: String,
+        text: String,
+        images: List<ImageAttachment> = emptyList(),
+        files: List<OutgoingFile> = emptyList(),
+    ): StartRequest? {
         val provider = provider ?: return null
         val kind = kind ?: return null
         if (mustChoosePermissions) return null
-        if (prompt.isBlank() || promptProblem(prompt) != null) return null
+        val attached = images.isNotEmpty() || files.isNotEmpty()
+        if (attached && kind != Surface.Chat) return null
+        val prompt = firstPrompt(text, images, files)
+        if (prompt.isBlank() || promptProblem(prompt, attached) != null) return null
         val place = if (channel != null) {
             StartPlace.InChannel(channel)
         } else {
@@ -631,7 +779,7 @@ data class ResolvedStart(
             }
             StartPlace.NewChannel(project, title.trim(), checkout)
         }
-        return StartRequest(place, kind, provider.id, permissionMode?.id, prompt, model, reasoning, account?.id)
+        return StartRequest(place, kind, provider.id, permissionMode?.id, prompt, model, reasoning, account?.id, images, files)
     }
 }
 

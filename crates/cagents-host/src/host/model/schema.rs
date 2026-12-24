@@ -14,9 +14,9 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-// Schemas 68 and 69 have 151 named objects, the most yet. Keep room to diagnose a small
+// Schema 70 has 153 named objects, the most yet. Keep room to diagnose a small
 // layout mismatch and read one extra row to detect oversized input.
-const MAX_SCHEMA_OBJECTS: usize = 154;
+const MAX_SCHEMA_OBJECTS: usize = 156;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Inspection {
@@ -248,6 +248,8 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            // An older daemon lets no automation's run wait for a sign-in.
+            70 => super::automation_sign_ins::downgrade(&tx)?,
             // An older daemon carries on no run that was cut off.
             69 => super::execution::limits::downgrade_cuts(&tx)?,
             // An older daemon carries on no conversation a limit stopped, and
@@ -608,6 +610,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static SIXTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static SIXTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static SIXTY_NINE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static SEVENTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -667,6 +670,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         67 => &SIXTY_SEVEN,
         68 => &SIXTY_EIGHT,
         69 => &SIXTY_NINE,
+        70 => &SEVENTY,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published

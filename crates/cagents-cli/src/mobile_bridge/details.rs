@@ -12,9 +12,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::pictures;
 use cagents::{
     chat::{self, step_title},
-    terminal::ipc::ServerResponse,
+    device_service,
+    model::TerminalId,
+    terminal::ipc::{ClientRequest, ServerResponse},
 };
 
 const IMAGE_PAGE_BYTES: usize = 192 * 1024;
@@ -36,6 +39,8 @@ pub enum Request {
     },
     Image {
         item: String,
+        /// Which of the item's pictures, or else the image it is.
+        picture: Option<String>,
         cursor: Option<String>,
     },
 }
@@ -45,7 +50,16 @@ impl Request {
         match self {
             Self::Output { item, cursor } => (0, item, "", cursor.as_deref()),
             Self::Diff { item, path, cursor } => (1, item, path, cursor.as_deref()),
-            Self::Image { item, cursor } => (2, item, "", cursor.as_deref()),
+            Self::Image {
+                item,
+                picture,
+                cursor,
+            } => (
+                2,
+                item,
+                picture.as_deref().unwrap_or_default(),
+                cursor.as_deref(),
+            ),
         }
     }
 
@@ -68,11 +82,20 @@ impl Request {
 /// between pages, even when it follows several conversations.
 #[derive(Default)]
 pub struct Shared {
+    /// Whether the phone may see the files an agent shows, see [`pictures`].
+    pub files: bool,
     slot: Arc<()>,
     image: Mutex<Option<ImageTransfer>>,
 }
 
 impl Shared {
+    pub fn new(files: bool) -> Self {
+        Self {
+            files,
+            ..Self::default()
+        }
+    }
+
     // Only the bridge's input thread admits requests. The worker keeps the
     // returned lease until it can answer, including while the daemon reads.
     pub fn reserve(&self) -> Option<Arc<()>> {
@@ -184,11 +207,18 @@ pub enum Read {
         revision: u64,
         binding: String,
     },
+    /// A picture's file, which the daemon reads with the checks it reads the
+    /// desktop's with.
+    Picture {
+        root: PathBuf,
+        path: PathBuf,
+        binding: String,
+    },
 }
 
 impl Read {
-    pub fn command(&self) -> chat::Command {
-        match self {
+    pub fn request(&self, chat_id: TerminalId) -> ClientRequest {
+        let command = match self {
             Self::Output { source, offset, .. } => chat::Command::ReadTextCopy {
                 source: source.clone(),
                 offset: *offset,
@@ -204,11 +234,46 @@ impl Read {
                 cursor: position.clone(),
                 revision: *revision,
             },
+            Self::Picture { root, path, .. } => {
+                return ClientRequest::DeviceOperation {
+                    operation: device_service::Operation::ReadImage {
+                        root: root.clone(),
+                        path: path.clone(),
+                    },
+                };
+            }
+        };
+        ClientRequest::ChatCommand { chat_id, command }
+    }
+
+    /// `error` as the phone hears it. The daemon's words for a picture name
+    /// its file.
+    pub fn refused(&self, error: api::Error) -> api::Error {
+        match self {
+            Self::Output { .. } | Self::Diff { .. } => error,
+            Self::Picture { .. } => unreadable_picture(),
         }
     }
 
-    pub fn finish(self, response: ServerResponse) -> Result<api::DetailPage, api::Error> {
+    pub fn finish(
+        self,
+        response: ServerResponse,
+        scope: &Scope,
+    ) -> Result<api::DetailPage, api::Error> {
         match (self, response) {
+            (
+                Self::Picture { path, binding, .. },
+                ServerResponse::DeviceOperation {
+                    reply: device_service::Reply::Image(bytes),
+                },
+            ) => {
+                // The text names a file; only a picture leaves the computer.
+                if bytes.len() > api::MAX_DOWNLOAD_IMAGE_BYTES || !pictures::is_picture(&bytes) {
+                    return Err(unreadable_picture());
+                }
+                Ok(scope.first_page(ImageOrigin::File(path), bytes, binding))
+            }
+            (Self::Picture { .. }, _) => Err(unreadable_picture()),
             (
                 Self::Output {
                     source,
@@ -274,9 +339,16 @@ pub enum Page {
 struct ImageTransfer {
     watch: Uuid,
     id: Uuid,
-    receipt: Uuid,
+    origin: ImageOrigin,
     bytes: Vec<u8>,
     next: usize,
+}
+
+/// What a held image was read from: a stored image's receipt, or a file.
+#[derive(PartialEq, Eq)]
+enum ImageOrigin {
+    Receipt(Uuid),
+    File(PathBuf),
 }
 
 pub fn read(
@@ -353,15 +425,16 @@ pub fn read(
                 binding,
             }))
         }
-        (
-            Request::Image { .. },
-            chat::ItemContent::Image {
-                reference: Some(reference),
-                ..
-            },
-        ) => scope
-            .image_page(reference, binding, cursor)
-            .map(Page::Local),
+        (Request::Image { picture, .. }, _) => {
+            let source = pictures::find(
+                item,
+                picture.as_deref(),
+                &scope.directory,
+                scope.shared.files,
+            )
+            .ok_or_else(no_detail)?;
+            scope.image_page(source, binding, cursor)
+        }
         _ => Err(no_detail()),
     }
 }
@@ -389,40 +462,72 @@ fn changed_file<'a>(
 }
 
 impl Scope {
+    /// The next page of the image held from `source`, or its first: a stored
+    /// image is read here, and a file by the daemon.
     fn image_page(
         &self,
-        reference: &chat::ImageReference,
+        source: pictures::Source<'_>,
         binding: String,
         cursor: Option<Continuation>,
-    ) -> Result<api::DetailPage, api::Error> {
-        let mut transfer = match cursor {
+    ) -> Result<Page, api::Error> {
+        let origin = match &source {
+            pictures::Source::Stored(reference) => ImageOrigin::Receipt(reference.id),
+            pictures::Source::File(path) => ImageOrigin::File(path.clone()),
+        };
+        let mut held = self.shared.image.lock().unwrap();
+        match cursor {
             None => {
                 // Release the previous transfer before opening a new file.
-                *self.shared.image.lock().unwrap() = None;
-                let bytes = chat::attachment_assets::read(reference, api::MAX_DOWNLOAD_IMAGE_BYTES)
-                    .map_err(|failure| error(api::ErrorCode::Unavailable, &failure.to_string()))?;
-                ImageTransfer {
-                    watch: self.identity,
-                    id: Uuid::new_v4(),
-                    receipt: reference.id,
-                    bytes,
-                    next: 0,
+                *held = None;
+                drop(held);
+                match source {
+                    pictures::Source::Stored(reference) => {
+                        let bytes =
+                            chat::attachment_assets::read(reference, api::MAX_DOWNLOAD_IMAGE_BYTES)
+                                .map_err(|failure| {
+                                    error(api::ErrorCode::Unavailable, &failure.to_string())
+                                })?;
+                        Ok(Page::Local(self.first_page(origin, bytes, binding)))
+                    }
+                    pictures::Source::File(path) => Ok(Page::Daemon(Read::Picture {
+                        root: self.directory.clone(),
+                        path,
+                        binding,
+                    })),
                 }
             }
             Some(Continuation::Image { transfer, offset }) => {
-                let mut held = self.shared.image.lock().unwrap();
                 if !held.as_ref().is_some_and(|image| {
                     image.watch == self.identity
                         && image.id == transfer
-                        && image.receipt == reference.id
+                        && image.origin == origin
                         && image.next == offset
                 }) {
                     return Err(bad_cursor());
                 }
-                held.take().expect("contiguous image transfer")
+                let transfer = held.take().expect("contiguous image transfer");
+                drop(held);
+                Ok(Page::Local(self.page(transfer, binding)))
             }
-            _ => return Err(bad_cursor()),
-        };
+            _ => Err(bad_cursor()),
+        }
+    }
+
+    fn first_page(&self, origin: ImageOrigin, bytes: Vec<u8>, binding: String) -> api::DetailPage {
+        self.page(
+            ImageTransfer {
+                watch: self.identity,
+                id: Uuid::new_v4(),
+                origin,
+                bytes,
+                next: 0,
+            },
+            binding,
+        )
+    }
+
+    /// The page `transfer` is at, holding it for the next if there is one.
+    fn page(&self, mut transfer: ImageTransfer, binding: String) -> api::DetailPage {
         let end = (transfer.next + IMAGE_PAGE_BYTES).min(transfer.bytes.len());
         let base64 = STANDARD.encode(&transfer.bytes[transfer.next..end]);
         let next = (end < transfer.bytes.len()).then(|| {
@@ -435,11 +540,18 @@ impl Scope {
             *self.shared.image.lock().unwrap() = Some(transfer);
             cursor
         });
-        Ok(api::DetailPage {
+        api::DetailPage {
             next,
             body: api::DetailBody::Image { base64 },
-        })
+        }
     }
+}
+
+fn unreadable_picture() -> api::Error {
+    error(
+        api::ErrorCode::Unavailable,
+        "The computer couldn’t read this picture.",
+    )
 }
 
 /// The message with `images` and then `files`, which are already on this
@@ -503,6 +615,18 @@ pub fn upload(
         .chain(files.iter().cloned())
         .collect();
     super::conversation::submission(snapshot, &text, &placeholders, mode)?;
+    let mut attachments = store_images(&images)?;
+    attachments.extend(files);
+    Ok(chat::Command::Prompt {
+        text: chat::naming_images(text, &attachments),
+        attachments,
+        mode,
+    })
+}
+
+/// Stores `images` on this computer, once every one is found to be a PNG it
+/// takes.
+pub fn store_images(images: &[api::ImageUpload]) -> Result<Vec<chat::Attachment>, api::Error> {
     let decoded = images
         .iter()
         .map(|image| decode_upload(&image.png_base64))
@@ -510,7 +634,7 @@ pub fn upload(
     // A store that fails part way leaves the images before it stored, as
     // a message the daemon refuses leaves its images: stored images are
     // removed only by the person, on the computer.
-    let mut attachments = images
+    images
         .iter()
         .zip(&decoded)
         .map(|(image, bytes)| {
@@ -522,32 +646,7 @@ pub fn upload(
             )
             .map_err(|message| error(api::ErrorCode::Unavailable, &message))
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    attachments.extend(files);
-    Ok(chat::Command::Prompt {
-        text: attachments.iter().fold(text, with_reference),
-        attachments,
-        mode,
-    })
-}
-
-/// The daemon sends an image where the text names it, and refuses text that
-/// leaves an attached image unnamed. The phone cannot know the number the
-/// computer's image store assigns, so the bridge, which stages each image,
-/// names it: after the text, unless the text already does.
-fn with_reference(mut text: String, attachment: &chat::Attachment) -> String {
-    let Some(reference) = &attachment.reference else {
-        return text;
-    };
-    let token = reference.token();
-    if !text.contains(&token) {
-        if !text.is_empty() && !text.ends_with(char::is_whitespace) {
-            // On a line of its own, it cannot fall on a closing code fence.
-            text.push(if text.contains('\n') { '\n' } else { ' ' });
-        }
-        text.push_str(&token);
-    }
-    text
+        .collect()
 }
 
 fn decode_upload(encoded: &str) -> Result<Vec<u8>, api::Error> {
@@ -602,6 +701,12 @@ fn error(code: api::ErrorCode, message: &str) -> api::Error {
     }
 }
 
+/// A PNG as a phone sends one.
+#[cfg(test)]
+pub(super) fn fixture_image(name: &str) -> api::ImageUpload {
+    tests::photo(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,7 +724,7 @@ mod tests {
         bytes
     }
 
-    fn photo(name: &str) -> api::ImageUpload {
+    pub(super) fn photo(name: &str) -> api::ImageUpload {
         api::ImageUpload {
             name: name.into(),
             png_base64: STANDARD.encode(png(1, 1)),
@@ -879,7 +984,8 @@ mod tests {
     fn a_reference_follows_the_text_without_joining_its_last_line() {
         let attachment = chat::attachment_assets::with_test_image(|image| image);
         let token = attachment.reference.as_ref().unwrap().token();
-        let appended = |text: &str| with_reference(text.into(), &attachment);
+        let appended =
+            |text: &str| chat::naming_images(text.into(), std::slice::from_ref(&attachment));
         assert_eq!(appended("Look"), format!("Look {token}"));
         assert_eq!(appended("Look\n"), format!("Look\n{token}"));
         assert_eq!(
@@ -891,7 +997,10 @@ mod tests {
             format!("{token} first")
         );
         let file = chat::Attachment::file("/tmp/notes.txt");
-        assert_eq!(with_reference("Look".into(), &file), "Look");
+        assert_eq!(
+            chat::naming_images("Look".into(), std::slice::from_ref(&file)),
+            "Look"
+        );
     }
 
     #[test]
@@ -1071,6 +1180,7 @@ mod tests {
         assert!(
             Request::Image {
                 item: "item".into(),
+                picture: None,
                 cursor: Some("a".repeat(MAX_CURSOR_BYTES + 1)),
             }
             .validate()
@@ -1078,37 +1188,117 @@ mod tests {
         );
     }
 
-    #[test]
-    fn images_without_owned_receipts_are_only_described() {
-        let snapshot = chat::Snapshot {
+    fn image(role: chat::Role, path: &str) -> chat::Snapshot {
+        chat::Snapshot {
             items: vec![Arc::new(chat::Item {
                 id: "image".into(),
-                role: chat::Role::Assistant,
+                role,
                 at: None,
                 started_at: None,
                 content: chat::ItemContent::Image {
-                    path: "chat-1/image.png".into(),
+                    path: path.into(),
                     description: "An image".into(),
                     reference: None,
                     steered: false,
                 },
             })],
             ..Default::default()
+        }
+    }
+
+    fn read_image(
+        snapshot: &chat::Snapshot,
+        scope: &Scope,
+        picture: Option<&str>,
+        cursor: Option<String>,
+    ) -> Result<Page, api::Error> {
+        read(
+            Request::Image {
+                item: "image".into(),
+                picture: picture.map(Into::into),
+                cursor,
+            },
+            snapshot,
+            scope,
+        )
+    }
+
+    #[test]
+    fn an_image_without_a_receipt_is_read_only_where_a_tool_named_its_file() {
+        let nowhere = Scope::new(Arc::new(Shared::new(true)), PathBuf::new());
+        let refused = |page: Result<Page, api::Error>| {
+            matches!(
+                page,
+                Err(api::Error {
+                    code: api::ErrorCode::NotFound,
+                    ..
+                })
+            )
         };
-        let scope = Scope::new(Arc::default(), PathBuf::new());
+        let assistant = chat::Role::Assistant;
+        assert!(refused(read_image(
+            &image(assistant, "chat-1/image.png"),
+            &nowhere,
+            None,
+            None
+        )));
+        // The person's own words can name any file, so they open none.
+        assert!(refused(read_image(
+            &image(chat::Role::User, "/shots/a.png"),
+            &nowhere,
+            None,
+            None
+        )));
+        assert!(refused(read_image(
+            &image(assistant, "/shots/a.png"),
+            &nowhere,
+            Some("/shots/a.png"),
+            None
+        )));
         assert!(matches!(
-            read(
-                Request::Image {
-                    item: "image".into(),
-                    cursor: None
-                },
-                &snapshot,
-                &scope
-            ),
-            Err(api::Error {
-                code: api::ErrorCode::NotFound,
-                ..
-            }),
+            read_image(&image(assistant, "/shots/a.png"), &nowhere, None, None),
+            Ok(Page::Daemon(Read::Picture { path, .. })) if path == std::path::Path::new("/shots/a.png")
         ));
+    }
+
+    #[test]
+    fn a_picture_goes_on_from_its_page_and_only_a_picture_is_sent() {
+        let scope = Scope::new(Arc::new(Shared::new(true)), PathBuf::from("/project"));
+        let snapshot = image(chat::Role::Assistant, "/shots/a.png");
+        let open = || match read_image(&snapshot, &scope, None, None) {
+            Ok(Page::Daemon(read)) => read,
+            _ => panic!("the daemon reads a file"),
+        };
+        let answer = |bytes: Vec<u8>| ServerResponse::DeviceOperation {
+            reply: device_service::Reply::Image(bytes),
+        };
+
+        let secret = open()
+            .finish(
+                answer(b"-----BEGIN OPENSSH PRIVATE KEY-----".to_vec()),
+                &scope,
+            )
+            .unwrap_err();
+        assert_eq!(secret, unreadable_picture());
+        let named = error(api::ErrorCode::Unavailable, "/shots/a.png: denied");
+        assert_eq!(open().refused(named), unreadable_picture());
+
+        let mut bytes = b"GIF89a\x02\x00\x01\x00".to_vec();
+        bytes.resize(IMAGE_PAGE_BYTES + 3, 7);
+        let first = open().finish(answer(bytes.clone()), &scope).unwrap();
+        let Ok(Page::Local(last)) = read_image(&snapshot, &scope, None, first.next.clone()) else {
+            panic!("the rest is held here")
+        };
+        assert_eq!(last.next, None);
+        let read: Vec<u8> = [first.body, last.body]
+            .into_iter()
+            .flat_map(|body| match body {
+                api::DetailBody::Image { base64 } => STANDARD.decode(base64).unwrap(),
+                _ => panic!("an image page"),
+            })
+            .collect();
+        assert_eq!(read, bytes);
+        // Read whole, it is no longer held.
+        assert!(read_image(&snapshot, &scope, None, first.next).is_err());
     }
 }

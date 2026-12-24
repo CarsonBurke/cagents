@@ -94,6 +94,7 @@ pub mod discussion_ui;
 pub mod file_pages;
 mod merging;
 pub mod request_ui;
+mod viewed;
 
 /// Indent per tree level, matching the sidebar's file tree.
 const TREE_INDENT: u16 = 12;
@@ -362,13 +363,11 @@ pub enum Action {
     /// Marks the selected file viewed and moves to the next one.
     ToggleViewedAndAdvance,
     ViewedApplied {
-        generation: u64,
-        authority_revision: u64,
+        sending: u64,
         results: Vec<(RepoPath, bool, ViewedOutcome)>,
     },
     ViewedBatchSummary {
-        generation: u64,
-        authority_revision: u64,
+        sending: u64,
         shortfall: ViewedShortfall,
         total: usize,
     },
@@ -429,6 +428,16 @@ pub enum Effect {
     DescriptionsOpen(bool),
     /// Ask the person about merging it.
     Merge(crate::github::merging::Asked),
+    /// Put what the person wrote about it in an agent's chat.
+    AskAgent(AgentAsk),
+}
+
+/// What a person has to say to an agent about a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentAsk {
+    pub target: ReviewTarget,
+    /// Their own words, which may be none.
+    pub text: String,
 }
 
 /// One row of the rendered tree: a directory or a file.
@@ -866,10 +875,13 @@ pub struct State {
     /// so repeated update ticks preserve one-shot subscription identity.
     host_ready_cache: Option<(String, u64, Instant)>,
     cancellation: CancellationToken,
-    viewed_cancellation: CancellationToken,
-    // A mutation can settle before an older refresh returns. Keep those
-    // acknowledged marks until a read started after their outcome can verify them.
-    viewed_after_load: BTreeSet<RepoPath>,
+    /// The open review's viewed marks that are on their way to GitHub.
+    viewed: viewed::Sending,
+    /// Those of reviews left before GitHub answered.
+    left_viewed: Vec<(GitHubRepoKey, u64, viewed::Sending)>,
+    /// Marks GitHub answered for since the running read started, which may
+    /// not have them yet. They hold until a read started later.
+    viewed_after_load: BTreeMap<RepoPath, (bool, ViewedSync)>,
     load: LoadState,
     /// True while a refresh runs behind an already listed set of files.
     refreshing: bool,
@@ -919,8 +931,8 @@ impl std::fmt::Debug for State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        // Viewed marks on their way go on without the review.
         self.cancellation.cancel();
-        self.viewed_cancellation.cancel();
         self.list_request.cancel();
         self.search_request.cancel();
     }
@@ -992,35 +1004,24 @@ impl State {
         self.land();
     }
 
-    fn persist_cache(&mut self) -> ActionTask {
-        if !std::mem::take(&mut self.cache_dirty) {
-            return ActionTask::none();
-        }
-        let (Some(cache), Some(target), Some(range)) =
-            (self.cache.clone(), &self.target, &self.range)
-        else {
-            return ActionTask::none();
+    /// What the cache is to hold of this review, once it is known whose it
+    /// is. Its drafts are what is written here, not yet marked as changed.
+    fn snapshot(&self) -> Option<cache::Snapshot> {
+        let (Some(target), Some(range)) = (&self.target, &self.range) else {
+            return None;
         };
-        let Ok(key) = PullRequestKey::new(target.repository.clone(), target.pull_request.number)
-        else {
-            return ActionTask::none();
-        };
+        let key =
+            PullRequestKey::new(target.repository.clone(), target.pull_request.number).ok()?;
         let mut pull_request = (*target.pull_request).clone();
         pull_request.head_ref_oid = range.head.as_str().to_owned();
         pull_request.base_ref_oid = Some(range.base_tip.as_str().to_owned());
         let viewer = if let Some(context) = &self.context {
             pull_request.id = Some(context.pull_request_id.clone());
             context.viewer.clone()
-        } else if let Some(viewer) = &self.cached_viewer {
-            viewer.clone()
         } else {
-            return ActionTask::none();
+            self.cached_viewer.clone()?
         };
-        let write_order = cache::WriteOrder::capture();
-        let draft_version = self
-            .drafts_need_save()
-            .then(|| uuid::Uuid::new_v4().to_string());
-        let snapshot = cache::Snapshot {
+        Some(cache::Snapshot {
             key,
             viewer,
             pull_request,
@@ -1042,9 +1043,9 @@ impl State {
                 .collect(),
             selected: self.selected.clone(),
             drafts: self.local_drafts(),
-            drafts_changed: self.drafts_need_save(),
+            drafts_changed: false,
             drafts_owner: Some(self.cache_owner.clone()),
-            drafts_version: draft_version.clone(),
+            drafts_version: None,
             drafts_basis: self.draft_cache_basis(),
             saved_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1052,10 +1053,34 @@ impl State {
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX),
-        };
+        })
+    }
+
+    /// Orders a cache write after those before it, whose answers no longer
+    /// say what is saved.
+    fn next_cache_order(&mut self) -> u64 {
         static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let order = ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.cache_order = order;
+        self.cache_order = ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.cache_order
+    }
+
+    fn persist_cache(&mut self) -> ActionTask {
+        // A draft saved as being sent stays so until GitHub answers, and a
+        // save that overtook that one would have it refused.
+        if self.discussion.has_receipt() || !std::mem::take(&mut self.cache_dirty) {
+            return ActionTask::none();
+        }
+        let (Some(cache), Some(mut snapshot)) = (self.cache.clone(), self.snapshot()) else {
+            return ActionTask::none();
+        };
+        let write_order = cache::WriteOrder::capture();
+        self.forget_discarded_draft();
+        let draft_version = self
+            .drafts_need_save()
+            .then(|| uuid::Uuid::new_v4().to_string());
+        snapshot.drafts_changed = draft_version.is_some();
+        snapshot.drafts_version = draft_version.clone();
+        let order = self.next_cache_order();
         let generation = self.generation;
         ActionTask::perform(
             async move {
@@ -1132,8 +1157,9 @@ impl State {
             review_catch_up_due: None,
             host_ready_cache: None,
             cancellation: CancellationToken::new(),
-            viewed_cancellation: CancellationToken::new(),
-            viewed_after_load: BTreeSet::new(),
+            viewed: viewed::Sending::default(),
+            left_viewed: Vec::new(),
+            viewed_after_load: BTreeMap::new(),
             load: LoadState::Idle,
             refreshing: false,
             context: None,
@@ -1470,6 +1496,8 @@ pub struct AppliedRepositoryEffects {
     pub descriptions_open: Option<bool>,
     /// The pull request the person asked to merge, if any (last wins).
     pub merge: Option<crate::github::merging::Asked>,
+    /// What the person wants to ask an agent, if anything (last wins).
+    pub ask_agent: Option<AgentAsk>,
 }
 
 impl State {
@@ -1495,6 +1523,7 @@ impl State {
             selection_changed: None,
             descriptions_open: None,
             merge: None,
+            ask_agent: None,
         };
         for effect in self.take_effects() {
             match effect {
@@ -1528,6 +1557,7 @@ impl State {
                 Effect::SelectionChanged(number) => applied.selection_changed = Some(number),
                 Effect::DescriptionsOpen(open) => applied.descriptions_open = Some(open),
                 Effect::Merge(asked) => applied.merge = Some(asked),
+                Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
             }
         }
         applied
@@ -1633,7 +1663,12 @@ impl State {
                             self.cache_save_error = None;
                             self.drafts_cache_saved(draft_version);
                         }
-                        Err(error) => self.cache_save_error = Some(error),
+                        Err(error) => {
+                            self.cache_save_error = Some(error);
+                            if !self.waits_for_draft() {
+                                self.drop_unsaved_notice();
+                            }
+                        }
                     }
                 }
                 ActionTask::none()
@@ -1829,6 +1864,7 @@ impl State {
                         self.force_conversation = false;
                         self.loaded_snapshot = Some(loaded.clone());
                         self.adopt(&loaded);
+                        self.look_for_pictures_again();
                         if unchanged_conversation {
                             return ActionTask::none();
                         }
@@ -1977,82 +2013,16 @@ impl State {
                 }
                 task
             }
-            Action::ViewedApplied {
-                generation,
-                authority_revision,
-                results,
-            } => {
-                if generation != self.generation || authority_revision != self.authority_revision {
-                    return ActionTask::none();
-                }
-                let mut shortfall = ViewedShortfall::default();
-                for (_, _, outcome) in &results {
-                    shortfall.record(outcome);
-                }
-                let total = results.len();
-                let mut changed = None::<(bool, Vec<usize>)>;
-                for (path, viewed, outcome) in results {
-                    let Some(index) = self.file_index(&path) else {
-                        continue;
-                    };
-                    if self.refreshing || self.load == LoadState::Loading {
-                        self.viewed_after_load.insert(path.clone());
-                    }
-                    self.pages.revalidate.remove(&path);
-                    let file = &mut self.files[index];
-                    if file.viewed != viewed {
-                        // The user pressed it again since. A mark GitHub
-                        // didn't take leaves it as they want it now.
-                        file.sync = ViewedSync::Settled;
-                        if !matches!(outcome, ViewedOutcome::NotApplied(_)) {
-                            let wanted = std::mem::replace(&mut file.viewed, viewed);
-                            changed.get_or_insert((wanted, Vec::new())).1.push(index);
-                        }
-                        continue;
-                    }
-                    match outcome {
-                        ViewedOutcome::Applied => {
-                            file.sync = ViewedSync::Settled;
-                        }
-                        // The message may be a local refusal sent before
-                        // GitHub was asked, so the notice names no actor.
-                        ViewedOutcome::NotApplied(message) => {
-                            file.viewed = !viewed;
-                            file.sync = ViewedSync::Settled;
-                            self.notice = Some(format!(
-                                "Could not mark {} as {}. {message}",
-                                path.display(),
-                                if viewed { "viewed" } else { "not viewed" }
-                            ));
-                        }
-                        ViewedOutcome::Unknown(message) => {
-                            file.sync = ViewedSync::Unverified;
-                            self.notice = Some(format!(
-                                "The viewed mark on {} could not be confirmed yet and is checked again shortly. {message}",
-                                path.display()
-                            ));
-                        }
-                    }
-                }
-                if total > 1 && !shortfall.is_empty() {
-                    self.notice = Some(shortfall.summary(total));
-                }
-                self.cache_dirty = true;
-                match changed {
-                    Some((viewed, files)) => self.set_viewed(files, viewed),
-                    None => ActionTask::none(),
-                }
+            Action::ViewedApplied { sending, results } => {
+                self.viewed_applied(sending, results);
+                ActionTask::none()
             }
             Action::ViewedBatchSummary {
-                generation,
-                authority_revision,
+                sending,
                 shortfall,
                 total,
             } => {
-                if generation == self.generation
-                    && authority_revision == self.authority_revision
-                    && !shortfall.is_empty()
-                {
+                if sending == self.viewed.id() && !shortfall.is_empty() {
                     // One summary for the whole operation, replacing the
                     // notices of its batches.
                     self.notice = Some(shortfall.summary(total));
@@ -2504,6 +2474,7 @@ impl State {
             self.discussion.restyle(self.syntax_theme);
         }
         self.target = Some(target);
+        self.return_to_viewed();
         self.load = LoadState::Loading;
         self.effects.push(Effect::SelectionChanged(Some(number)));
         if let Some(cache) = self.cache.clone() {
@@ -2591,12 +2562,10 @@ impl State {
         }
         self.cancellation.cancel();
         self.cancellation = CancellationToken::new();
-        self.viewed_cancellation.cancel();
-        self.viewed_cancellation = CancellationToken::new();
+        self.leave_viewed();
         self.generation = self.generation.wrapping_add(1);
         self.load_generation = 0;
         self.notice_survives_load = None;
-        self.viewed_after_load.clear();
         self.last_refresh = None;
         self.load_started = None;
         self.review_read_ms = None;
@@ -2852,8 +2821,7 @@ impl State {
                 || previous.viewer != loaded.context.viewer
         });
         if authority_changed {
-            self.viewed_cancellation.cancel();
-            self.viewed_cancellation = CancellationToken::new();
+            self.keep_viewed_of(&loaded.context);
             self.pages = file_pages::Pages {
                 cursor: loaded.next_file_cursor.clone(),
                 offset: self.pages.offset,
@@ -2888,17 +2856,17 @@ impl State {
         }
         let mut verify_later_marks = false;
         for file in &mut self.files {
-            if !authority_changed
+            if let Some(viewed) = self.viewed.wanted(&file.entry.path) {
+                file.viewed = viewed;
+                file.sync = ViewedSync::Pending;
+            } else if let Some(answered) = self.viewed_after_load.get(&file.entry.path) {
+                (file.viewed, file.sync) = *answered;
+            } else if !authority_changed
                 && let Some((viewed, sync)) = previous.get(&file.entry.path)
-                && (*sync == ViewedSync::Pending
-                    || self.viewed_after_load.contains(&file.entry.path)
-                    || file.sync == ViewedSync::Unknown)
+                && (*sync == ViewedSync::Pending || file.sync == ViewedSync::Unknown)
             {
                 file.viewed = *viewed;
-                if *sync == ViewedSync::Unverified
-                    && file.sync == ViewedSync::Unknown
-                    && !self.viewed_after_load.contains(&file.entry.path)
-                {
+                if *sync == ViewedSync::Unverified && file.sync == ViewedSync::Unknown {
                     // A fresh first page cannot verify an uncertain write on
                     // a later page. Keep its optimistic mark while rereading
                     // pagination, including pages completed before the write.
@@ -2908,7 +2876,6 @@ impl State {
                     // recorded the page to reread now that they may be stale.
                     if file.sync == ViewedSync::Unknown
                         && *sync == ViewedSync::Settled
-                        && !self.viewed_after_load.contains(&file.entry.path)
                         && let Some(origin) = self.pages.origin.get(&file.entry.path)
                     {
                         self.pages
@@ -3108,146 +3075,6 @@ impl State {
             return;
         }
         self.select_file(self.files[index].entry.path.clone());
-    }
-
-    /// Optimistic marks settle one bounded aliased mutation chunk at a time.
-    /// Each chunk checks the captured authority and yields progress to the UI.
-    /// A file whose last mark is still on its way only changes its mark here,
-    /// and [`Action::ViewedApplied`] sends it, so two never race.
-    /// GitHub cannot make that read and the following mutation atomic.
-    fn set_viewed(&mut self, indices: Vec<usize>, viewed: bool) -> ActionTask {
-        if indices
-            .iter()
-            .any(|index| self.files[*index].sync == ViewedSync::Unknown)
-        {
-            self.notice = Some(
-                "Viewed state is still loading. Wait for the remaining files, then try again."
-                    .into(),
-            );
-            self.pages.error = None;
-            self.pages.hydrate_all = true;
-            return ActionTask::none();
-        }
-        let (Some(target), Some(context)) = (&self.target, &self.context) else {
-            return ActionTask::none();
-        };
-        let mut paths = Vec::new();
-        for index in indices {
-            let file = &mut self.files[index];
-            if file.viewed == viewed {
-                continue;
-            }
-            file.viewed = viewed;
-            self.cache_dirty = true;
-            if file.sync == ViewedSync::Pending {
-                continue;
-            }
-            file.sync = ViewedSync::Pending;
-            self.pages.revalidate.remove(&file.entry.path);
-            paths.push(file.entry.path.clone());
-        }
-        if paths.is_empty() {
-            return ActionTask::none();
-        }
-        let repository = target.repository.clone();
-        let pull_request_id = context.pull_request_id.clone();
-        let authority = discussion::Authority {
-            target: target.clone(),
-            context: context.clone(),
-            merge_base: self.range.as_ref().map(|range| range.merge_base.clone()),
-        };
-        let git = self.git.clone();
-        let api = Arc::clone(&self.api);
-        let cancellation = self.viewed_cancellation.clone();
-        let generation = self.generation;
-        let authority_revision = self.authority_revision;
-        let total = paths.len();
-        let chunks: Vec<Vec<RepoPath>> = paths
-            .chunks(crate::github::VIEWED_BATCH_SIZE)
-            .map(<[RepoPath]>::to_vec)
-            .collect();
-        let stream = iced::futures::stream::unfold(
-            (
-                chunks.into_iter(),
-                None::<String>,
-                ViewedShortfall::default(),
-                false,
-            ),
-            move |(mut chunks, refused, mut shortfall, finished)| {
-                let api = api.clone();
-                let git = git.clone();
-                let authority = authority.clone();
-                let cancellation = cancellation.clone();
-                let repository = repository.clone();
-                let pull_request_id = pull_request_id.clone();
-                async move {
-                    let paths = match chunks.next() {
-                        Some(paths) => paths,
-                        // A single file's own notice already says it all.
-                        None if total > 1 && !shortfall.is_empty() && !finished => {
-                            return Some((
-                                Action::ViewedBatchSummary {
-                                    generation,
-                                    authority_revision,
-                                    shortfall: shortfall.clone(),
-                                    total,
-                                },
-                                (chunks, refused, shortfall, true),
-                            ));
-                        }
-                        None => return None,
-                    };
-                    let lost = paths.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        let mut refused = refused;
-                        if cancellation.is_cancelled() { refused = Some("The review revision changed before this chunk was sent.".into()); }
-                        if refused.is_none()
-                            && let Err(failure) = discussion::verify_authority(api.as_ref(), git.as_ref(), &authority, &cancellation) {
-                                refused = Some(match failure {
-                                    discussion::Outcome::Refused(message) | discussion::Outcome::Unknown(message) => message,
-                                    discussion::Outcome::Applied => unreachable!(),
-                                });
-                            }
-                        if refused.is_none() && !api.polling_ready(&repository.authority(), false) {
-                            refused = Some("GitHub polling is paused after a failure or rate limit. Retry after the reset.".into());
-                        }
-                        let results: Vec<(RepoPath, bool, ViewedOutcome)> = if let Some(message) = &refused {
-                            paths.into_iter().map(|path| (path, viewed, ViewedOutcome::NotApplied(message.clone()))).collect()
-                        } else {
-                            let names: Vec<String> = paths.iter().map(|path| path.display().into_owned()).collect();
-                            let mut outcomes: HashMap<_, _> = api.set_files_viewed(&repository, &pull_request_id, &names, viewed, &cancellation).into_iter().collect();
-                            paths.into_iter().map(|path| {
-                                let outcome = outcomes.remove(path.display().as_ref()).map(viewed_outcome)
-                                    .unwrap_or_else(|| ViewedOutcome::Unknown("GitHub omitted this file from the batch response".into()));
-                                (path, viewed, outcome)
-                            }).collect()
-                        };
-                        (results, refused)
-                    }).await;
-                    let (results, refused) = result.unwrap_or_else(|error| {
-                        let message = error.to_string();
-                        (
-                            lost.into_iter()
-                                .map(|path| (path, viewed, ViewedOutcome::Unknown(message.clone())))
-                                .collect(),
-                            Some(message),
-                        )
-                    });
-                    for (_, _, outcome) in &results {
-                        shortfall.record(outcome);
-                    }
-                    Some((
-                        Action::ViewedApplied {
-                            generation,
-                            authority_revision,
-                            results,
-                        },
-                        (chunks, refused, shortfall, false),
-                    ))
-                }
-            },
-        );
-        ActionTask::run(stream, |action| action)
     }
 
     /// The header row: which pull request is under review and the controls
@@ -4120,6 +3947,8 @@ impl State {
         matches
     }
 
+    /// The current review requests the list hasn't loaded, newest first as it
+    /// is.
     fn request_only_rows(&self) -> Vec<&crate::github::review_requests::scan::Requested> {
         if !self.requests.is_confirmed(self.browser_held_at) {
             return Vec::new();
@@ -4130,7 +3959,8 @@ impl State {
             self.browser_filter,
             BrowserFilter::NeedsReview | BrowserFilter::ReRequested
         ) {
-            for request in self.requests.requested().values() {
+            let author_query = query.trim_start_matches('@');
+            for request in self.requests.requested().values().rev() {
                 let entry = &request.entry;
                 let listed = self.listed_pull_request(entry.number).is_some();
                 if listed
@@ -4139,6 +3969,9 @@ impl State {
                             != crate::github::review_requests::scan::History::ReRequested)
                     || !(query.is_empty()
                         || entry.title.to_lowercase().contains(&query)
+                        || entry.author.as_ref().is_some_and(|author| {
+                            author.login.to_lowercase().contains(author_query)
+                        })
                         || entry.number.to_string() == query.trim_start_matches('#'))
                 {
                     continue;
@@ -4260,27 +4093,21 @@ impl State {
         for request in request_only_rows {
             let entry = &request.entry;
             has_matching_rows = true;
-            rows.push(crate::ui_controls::owned(
-                entry.number,
-                button::custom(widget::column::with_children(vec![
-                    design::body(entry.title.as_str()).into(),
-                    design::caption(format!(
-                        "#{} · {}",
-                        entry.number,
-                        self.requests
-                            .label(entry.number)
-                            .unwrap_or("Needs your review")
-                    ))
-                    .into(),
-                ]))
-                .class(sidebar_button_style(false))
-                .width(Length::Fill)
-                .padding([space::XS, space::S])
-                .on_press_maybe((!modal_open).then_some(Action::BrowserFenced {
-                    generation: self.browser_generation,
-                    action: Box::new(Action::OpenNumber(entry.number)),
-                })),
-            ));
+            let row: Element<'a, Action> = widget::container(request_row(
+                entry,
+                self.requests.label(entry.number),
+                self.target
+                    .as_ref()
+                    .is_some_and(|target| target.pull_request.number == entry.number),
+                modal_open,
+            ))
+            .height(design::PULL_REQUEST_BROWSER_ROW_HEIGHT)
+            .align_y(Alignment::Center)
+            .into();
+            rows.push(row.map(|action| Action::BrowserFenced {
+                generation: self.browser_generation,
+                action: Box::new(action),
+            }));
         }
         if (matches!(self.list, ListState::Ready(_)) || search.is_some()) && !has_matching_rows {
             let message = if !query.is_empty() && search.is_none() {
@@ -4646,60 +4473,122 @@ fn browser_row<'a>(
         detail.push(label.into());
     }
     // The checks keep their tone on their words, now the glyph has the state.
-    let checks: Option<(&str, fn(&cosmic::Theme) -> iced::widget::text::Style)> = match checks {
+    let checks: Option<(
+        &'static str,
+        fn(&cosmic::Theme) -> iced::widget::text::Style,
+    )> = match checks {
         CheckStatus::Passing => Some(("Checks passing", design::success_text)),
         CheckStatus::Pending => Some(("Checks pending", design::muted_text)),
         CheckStatus::Failing => Some(("Checks failing", design::destructive_text)),
         CheckStatus::Unknown => None,
     };
-    let content = widget::row::with_children(vec![
-        widget::container(glyph)
-            .center_x(Length::Fixed(ROW_ICON_WIDTH))
-            .into(),
-        widget::column::with_children(vec![
-            crate::ui_controls::fade_text(pull_request.title.as_str())
-                .width(Length::Fill)
+    BrowserRow {
+        number: pull_request.number,
+        title: &pull_request.title,
+        glyph,
+        status,
+        detail,
+        checks,
+        selected,
+    }
+    .view((!modal_open).then_some(Action::Select(pull_request.number)))
+}
+
+/// The browser's row for a review request on a pull request the list hasn't
+/// loaded, which says what the request's own read does: not its checks.
+fn request_row<'a>(
+    entry: &'a crate::github::review_requests::Entry,
+    review_request: Option<&str>,
+    selected: bool,
+    modal_open: bool,
+) -> Element<'a, Action> {
+    // Only open pull requests are read for requests.
+    let state = if entry.is_draft {
+        WorktreePullRequestState::Draft
+    } else {
+        WorktreePullRequestState::Open
+    };
+    let mut detail = vec![format!("#{}", entry.number)];
+    detail.extend(entry.author.as_ref().map(|author| author.login.clone()));
+    detail.extend(review_request.map(str::to_owned));
+    BrowserRow {
+        number: entry.number,
+        title: &entry.title,
+        glyph: crate::ui_controls::pull_request_state_glyph(Some(state), ROW_ICON_SIZE),
+        status: Some(state.label_in_sentence().to_owned()),
+        detail,
+        checks: None,
+        selected,
+    }
+    .view((!modal_open).then_some(Action::OpenNumber(entry.number)))
+}
+
+/// What a row of the browser shows, whichever read it came from.
+struct BrowserRow<'a> {
+    number: u64,
+    title: &'a str,
+    glyph: Element<'a, Action>,
+    /// Its state in words, for its name.
+    status: Option<String>,
+    detail: Vec<String>,
+    checks: Option<(
+        &'static str,
+        fn(&cosmic::Theme) -> iced::widget::text::Style,
+    )>,
+    selected: bool,
+}
+
+impl<'a> BrowserRow<'a> {
+    fn view(self, on_press: Option<Action>) -> Element<'a, Action> {
+        let Self {
+            number,
+            title,
+            glyph,
+            status,
+            detail,
+            checks,
+            selected,
+        } = self;
+        let mut facts = vec![crate::ui_controls::FadeText::caption(detail.join(" · ")).into()];
+        if let Some((label, tone)) = checks {
+            facts.push(
+                crate::ui_controls::FadeText::caption(format!(" · {label}"))
+                    .class(cosmic::theme::Text::Custom(tone))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        let content = widget::row::with_children(vec![
+            widget::container(glyph)
+                .center_x(Length::Fixed(ROW_ICON_WIDTH))
                 .into(),
-            {
-                let mut facts =
-                    vec![crate::ui_controls::FadeText::caption(detail.join(" · ")).into()];
-                if let Some((label, tone)) = checks {
-                    facts.push(
-                        crate::ui_controls::FadeText::caption(format!(" · {label}"))
-                            .class(cosmic::theme::Text::Custom(tone))
-                            .width(Length::Fill)
-                            .into(),
-                    );
-                }
-                widget::row::with_children(facts).into()
-            },
-        ])
-        .width(Length::Fill)
-        .into(),
-    ])
-    .spacing(space::S)
-    .align_y(Alignment::Center);
-    // Rows are positional: a refresh that inserts or removes a pull request
-    // above a held row must not move its press or focus to another number.
-    crate::ui_controls::owned(
-        pull_request.number,
-        button::custom(content)
-            .class(sidebar_button_style(selected))
-            .name(match status {
-                Some(status) => format!(
-                    "Review pull request #{} {}, {status}",
-                    pull_request.number, pull_request.title
-                ),
-                None => format!(
-                    "Review pull request #{} {}",
-                    pull_request.number, pull_request.title
-                ),
-            })
-            .selected(selected)
-            .padding([space::XS, space::S])
+            widget::column::with_children(vec![
+                crate::ui_controls::fade_text(title)
+                    .width(Length::Fill)
+                    .into(),
+                widget::row::with_children(facts).into(),
+            ])
             .width(Length::Fill)
-            .on_press_maybe((!modal_open).then_some(Action::Select(pull_request.number))),
-    )
+            .into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center);
+        // Rows are positional: a refresh that inserts or removes a pull request
+        // above a held row must not move its press or focus to another number.
+        crate::ui_controls::owned(
+            number,
+            button::custom(content)
+                .class(sidebar_button_style(selected))
+                .name(match status {
+                    Some(status) => format!("Review pull request #{number} {title}, {status}"),
+                    None => format!("Review pull request #{number} {title}"),
+                })
+                .selected(selected)
+                .padding([space::XS, space::S])
+                .width(Length::Fill)
+                .on_press_maybe(on_press),
+        )
+    }
 }
 
 /// The box that says whether a file, or how much of a folder, was viewed, with
@@ -5102,6 +4991,9 @@ pub struct ScriptedApi {
     pub page: std::sync::Mutex<Option<crate::github::PullRequestFilePage>>,
     pub batch_calls: std::sync::atomic::AtomicUsize,
     pub replies: std::sync::Mutex<Vec<crate::github::ReplyToThreadRequest>>,
+    /// Each comment on a pull request itself, with the pull request's ID.
+    pub comments: std::sync::Mutex<Vec<(String, String)>>,
+    pub comment_outcome: std::sync::Mutex<ReviewMutationOutcome<()>>,
     pub discarded: std::sync::Mutex<Vec<String>>,
     pub merge_base: std::sync::Mutex<Option<String>>,
     pub search_pages: std::sync::Mutex<std::collections::VecDeque<PullRequestPage>>,
@@ -5122,6 +5014,8 @@ impl ScriptedApi {
             page: Default::default(),
             batch_calls: Default::default(),
             replies: Default::default(),
+            comments: Default::default(),
+            comment_outcome: std::sync::Mutex::new(ReviewMutationOutcome::Applied(())),
             discarded: Default::default(),
             merge_base: Default::default(),
             search_pages: Default::default(),
@@ -5250,6 +5144,20 @@ impl GitHubReviewApi for ScriptedApi {
         crate::github::GitHubError,
     > {
         unreachable!()
+    }
+
+    fn add_comment(
+        &self,
+        _repository: &GitHubRepoKey,
+        pull_request_id: &str,
+        body: &str,
+        _cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, crate::github::GitHubError> {
+        self.comments
+            .lock()
+            .unwrap()
+            .push((pull_request_id.to_owned(), body.to_owned()));
+        Ok(self.comment_outcome.lock().unwrap().clone())
     }
 
     fn reply_to_thread(
@@ -5461,6 +5369,16 @@ pub mod test_support {
         let api = Arc::new(ScriptedApi::new());
         let state = State::new(api.clone(), RepositoryService::system("git"));
         (state, api)
+    }
+
+    /// GitHub's answers for viewed marks, as the task that sent them brings
+    /// them.
+    pub fn viewed_answer(state: &State, results: Vec<(RepoPath, bool, ViewedOutcome)>) -> Action {
+        state.viewed.settle(&results);
+        Action::ViewedApplied {
+            sending: state.viewed.id(),
+            results,
+        }
     }
 
     /// Answers the load the state is waiting on, as the worker would.

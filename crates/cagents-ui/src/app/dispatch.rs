@@ -216,6 +216,9 @@ impl Cagents {
         }
         if self.focused_repository_is_saving() && workspace_navigation_blocked_during_save(&message)
         {
+            if command_answers_save_refusal(&message) {
+                self.report_command_awaits_save();
+            }
             return ControlFlow::Break(Task::none());
         }
         if self.navigation_completion_blocked() && completion_navigates(&message) {
@@ -676,8 +679,13 @@ impl Cagents {
                 let task = self.repository_loaded(open_cards, project_id, generation, result);
                 self.remember_worktree_branches(project_id);
                 // A strip whose project's rows were still loading waits for them.
-                self.adopt_strip_cards();
-                handled!(task)
+                let followed = self.adopt_strip_cards_and_follow();
+                match task {
+                    std::ops::ControlFlow::Break(task) => {
+                        return Task::batch([task, followed]);
+                    }
+                    std::ops::ControlFlow::Continue(task) => Task::batch([task, followed]),
+                }
             }
             Message::PassiveWorktreeOwners(owners) => self.apply_passive_owners(*owners),
             Message::InitialWorktreeProtection { request, read } => {
@@ -1239,7 +1247,6 @@ impl Cagents {
             Message::UpdateUi(action) => self.update_update_ui(action),
             Message::UpdateResume(action) => self.update_update_resume(action),
             Message::MovedPane(action) => self.update_pane_follow(action),
-            Message::PutAway(action) => self.update_put_away(action),
             Message::NoticeRow(action) => {
                 // The pointer coming and going changes nothing but the row.
                 if matches!(action, notice_row::Action::Attended(_))
@@ -2845,22 +2852,13 @@ impl Cagents {
                 self.settings_ui.search.clear();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.category = category;
-                Task::batch([
-                    crate::settings_widgets::reveal_content_start(),
-                    self.read_startable_modes(),
-                ])
+                crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsSearchChanged(query) => {
                 self.palette.clear_pressed_key_filter();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
-                // A search reaches the New chats settings from any page.
-                let modes = if self.settings_ui.search.is_empty() {
-                    self.read_startable_modes()
-                } else {
-                    Task::none()
-                };
                 self.settings_ui.search = query;
-                Task::batch([crate::settings_widgets::reveal_content_start(), modes])
+                crate::settings_widgets::reveal_content_start()
             }
             Message::SelectConflictLayout(layout) => {
                 self.palette.clear_pressed_key_filter();
@@ -2870,11 +2868,6 @@ impl Cagents {
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
-            Message::NewChats(change) => self.change_new_chats(change),
-            Message::StartableModesRead(modes) => {
-                self.settings_ui.startable_modes = modes;
-                Task::none()
-            }
             Message::SettingsDraftChanged { field, value } => {
                 self.queue_setting_input(field, value)
             }
@@ -2909,6 +2902,9 @@ impl Cagents {
             ),
             Message::PullRequestReview { card, action } => {
                 self.handle_pull_request_review(card, action)
+            }
+            Message::AgentAsked { card, ask, workers } => {
+                self.put_in_agents_chat(card, *ask, &workers)
             }
             Message::ReviewFilePanelToggle { card, collapsed } => {
                 if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
@@ -3019,7 +3015,7 @@ impl Cagents {
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),
             Message::AgentsUi(action) => self.update_agents_ui(action),
-            Message::DecisionInbox(action) => self.update_decision_inbox(action),
+            Message::DecisionInbox(way) => self.open_agent_beside(way),
             Message::GitUi(git_ui::Action::Changed) => {
                 // Untracked paths alone only owe the Changes panel a read.
                 if !self.git_watch_changed() && !self.update_tail_may_close_or_commit() {
@@ -3670,6 +3666,7 @@ impl Cagents {
         // change the accounts, so the frame looks the sign-ins up.
         let sign_ins = projection_stage!("sign_ins", self.sync_sign_ins());
         let sign_in_return = self.settle_sign_in_return();
+        let settled_sign_ins = self.tidy_settled_sign_ins();
         let start_page = projection_stage!("start_page", self.sync_start_page());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
@@ -3689,6 +3686,7 @@ impl Cagents {
             signed_in,
             sign_ins,
             sign_in_return,
+            settled_sign_ins,
             saved_views,
             start_page,
         ])
