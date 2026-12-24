@@ -2875,6 +2875,18 @@ fn a_chat_that_stays_lost_does_not_slow_the_look_at_the_next() {
     waits = next_lost_helper_looks(&waits, &[stuck, next], now + retry);
     assert_eq!(waits[&next].wait, LOST_HELPER_RETRY * 2);
 
+    // A clock set back an hour does not put the look an hour away.
+    let earlier = 3_600_000;
+    let ahead = BTreeMap::from([(
+        next,
+        LostHelperWait {
+            wait: RETRY,
+            due: earlier + 3_600_000,
+        },
+    )]);
+    let looks = next_lost_helper_looks(&ahead, &[next], earlier);
+    assert_eq!(looks[&next].due, earlier + RETRY.as_millis() as u64);
+
     // One settled is forgotten, and starts over if it is lost again.
     waits = next_lost_helper_looks(&waits, &[next], now + retry);
     assert!(!waits.contains_key(&stuck));

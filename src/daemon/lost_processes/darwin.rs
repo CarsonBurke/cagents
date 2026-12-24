@@ -1,6 +1,6 @@
 use super::{PinnedProcess, Process, Survivor, command_for_display};
 use crate::process::table::{self, Record};
-use std::{io, os::unix::ffi::OsStrExt, path::Path};
+use std::{collections::HashSet, io, os::unix::ffi::OsStrExt, path::Path};
 
 /// A reused leader PID excludes its new group or session. An absent leader
 /// leaves the numeric boundary visible, but only the original leader can
@@ -181,7 +181,8 @@ const SCANS: usize = 5;
 
 /// Reads every listed process. One that exited between the list and its
 /// reading could have been a member that forked first, and its child is in no
-/// list yet, so the scan starts over with a new one.
+/// list yet, so the scan starts over with a new one. So does a zombie until a
+/// second list has it: whatever it forked, it forked before that list.
 ///
 /// If processes keep exiting, whatever running member it found is still an
 /// answer: something is left. Finding none is not, and is refused.
@@ -191,11 +192,15 @@ fn scan_lists(
     mut member: impl FnMut(&Record) -> Result<Option<Survivor>, String>,
 ) -> Result<Vec<Survivor>, String> {
     let mut found = Vec::new();
+    let mut zombies = HashSet::new();
     for _ in 0..SCANS {
         let mut exited = false;
         let records = table::settled_rows(list()?, None, |pid| {
             let record = read(pid)?;
-            exited |= record.is_none();
+            exited |= match &record {
+                Some(record) => record.bsd.pbsi_status == libc::SZOMB && zombies.insert(pid),
+                None => true,
+            };
             Ok(record)
         })
         .map_err(|(pid, error)| read_error(pid, error))?;
@@ -345,6 +350,33 @@ mod tests {
                 .map(|survivor| survivor.pid)
                 .collect::<Vec<_>>(),
             [12]
+        );
+        assert!(lists.next().is_none());
+    }
+
+    #[test]
+    fn a_zombie_first_seen_starts_the_scan_over_once() {
+        // 11 forks 12 and exits after the list was taken, and nothing reaps it.
+        let mut lists = [vec![10, 11], vec![10, 11, 12]].into_iter();
+        let found = scan_lists(
+            || Ok(lists.next().expect("the second list settles")),
+            |pid| {
+                let mut record = row(pid, if pid == 10 { 8 } else { 7 });
+                if pid == 11 {
+                    record.bsd.pbsi_status = libc::SZOMB;
+                    record.session = None;
+                }
+                Ok(Some(record))
+            },
+            in_group_7,
+        )
+        .unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|survivor| (survivor.pid, survivor.zombie))
+                .collect::<Vec<_>>(),
+            [(11, true), (12, false)]
         );
         assert!(lists.next().is_none());
     }

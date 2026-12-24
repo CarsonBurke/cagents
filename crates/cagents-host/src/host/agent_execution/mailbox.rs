@@ -1609,16 +1609,20 @@ struct LostHelperWait {
 
 /// When to look next at each chat in `left`, after a pass at `now` that could
 /// not settle them. A pass that came before a chat's look was due, for
-/// something else, leaves that look as it was.
+/// something else, leaves that look as it was, unless the clock was set back
+/// and it is further away than its wait.
 fn next_lost_helper_looks(
     waits: &BTreeMap<TerminalId, LostHelperWait>,
     left: &[TerminalId],
     now: u64,
 ) -> BTreeMap<TerminalId, LostHelperWait> {
+    let pending = |last: &LostHelperWait| {
+        last.due > now && u128::from(last.due - now) <= last.wait.as_millis()
+    };
     left.iter()
         .map(|id| {
             let wait = match waits.get(id) {
-                Some(last) if last.due > now => return (*id, *last),
+                Some(last) if pending(last) => return (*id, *last),
                 Some(last) => (last.wait * 2).min(RETRY),
                 None => LOST_HELPER_RETRY,
             };

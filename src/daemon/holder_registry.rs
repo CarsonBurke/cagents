@@ -120,20 +120,24 @@ impl Process {
     /// Whether this exact process has exited or does so within `timeout`. The
     /// kernel closes a dying process's sockets before the process counts as
     /// exited, so whoever finds its peer hung up asks here whether it died.
+    /// One that can't be inspected, as when descriptors run out, has not been
+    /// seen to exit.
     #[cfg(feature = "host")]
     pub fn exits_within(&self, timeout: std::time::Duration) -> bool {
         use crate::pinned_process::PinnedProcess;
-        let exited = u32::try_from(self.pid)
+        let absent = || Self::read(self.pid).map(|actual| actual != *self);
+        u32::try_from(self.pid)
             .map_err(io::Error::other)
             .and_then(PinnedProcess::open)
             .and_then(|process| {
                 // Read once pinned: the pin then names this process, if any.
-                Ok(!self.is_current() || process.wait_for_exit(timeout)?)
-            });
-        match exited {
-            Ok(exited) => exited,
-            Err(error) => error.kind() == io::ErrorKind::NotFound || !self.is_current(),
-        }
+                Ok(absent()? || process.wait_for_exit(timeout)?)
+            })
+            .or_else(|error| match error.kind() {
+                io::ErrorKind::NotFound => Err(error),
+                _ => absent(),
+            })
+            .unwrap_or_else(|error| error.kind() == io::ErrorKind::NotFound)
     }
 
     /// Whether this exact process is gone within 15 seconds. Exit proofs, such
