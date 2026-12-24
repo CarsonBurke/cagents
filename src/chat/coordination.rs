@@ -409,7 +409,7 @@ pub fn may_recognize(item: &Item, provider: Provider) -> bool {
             ),
             Provider::Omp => matches!(name.as_str(), "task" | "hub"),
             Provider::Antigravity => matches!(
-                name.as_str(),
+                antigravity_tool(name),
                 ANTIGRAVITY_SUBAGENT | ANTIGRAVITY_MESSAGE | ANTIGRAVITY_MANAGE
             ),
             // Its coordination tools aren't read yet.
@@ -1337,11 +1337,15 @@ fn native(
     }
 }
 
-/// The title Antigravity gives its `invoke_subagent` call, which the ACP
-/// adapter shows as the step's name.
-const ANTIGRAVITY_SUBAGENT: &str = "Run invoke_subagent";
-const ANTIGRAVITY_MESSAGE: &str = "Run send_message";
-const ANTIGRAVITY_MANAGE: &str = "Run manage_subagents";
+const ANTIGRAVITY_SUBAGENT: &str = "invoke_subagent";
+const ANTIGRAVITY_MESSAGE: &str = "send_message";
+const ANTIGRAVITY_MANAGE: &str = "manage_subagents";
+
+/// The tool an Antigravity step ran. The ACP adapter shows its name, or the
+/// title Antigravity gives it, "Run send_message", where that came alone.
+pub fn antigravity_tool(name: &str) -> &str {
+    name.strip_prefix("Run ").unwrap_or(name)
+}
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
@@ -1889,7 +1893,7 @@ fn omp_message(output: &str) -> Option<Received> {
 /// under the step's ID.
 fn antigravity(id: &str, name: &str, input: &str) -> Option<Coordination> {
     let input: Value = serde_json::from_str(input).ok()?;
-    match name {
+    match antigravity_tool(name) {
         ANTIGRAVITY_SUBAGENT => {}
         ANTIGRAVITY_MESSAGE => return antigravity_message(&input),
         ANTIGRAVITY_MANAGE => return antigravity_managed(&input),
@@ -2958,6 +2962,12 @@ mod tests {
             "",
         )
         .unwrap();
+        // The same call as a frame without the tool's name shows it.
+        let titled = "Run invoke_subagent";
+        assert_eq!(
+            native(Provider::Antigravity, "tool:call_1", titled, input, ""),
+            Some(started.clone())
+        );
         assert_eq!(started.subagents, ["tool:call_1"]);
         let Kind::Spawn(spawn) = &started.kind else {
             panic!("an invoke call is a spawn");

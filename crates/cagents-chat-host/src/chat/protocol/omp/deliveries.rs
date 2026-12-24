@@ -697,7 +697,7 @@ mod tests {
 
         // Reopened, the list comes with the conversation's state, and goes
         // when Oh My Pi clears it.
-        let mut state = |adapter: &mut Omp, phases: Value| {
+        let state = |adapter: &mut Omp, phases: Value| {
             let request = adapter.request("get_state");
             adapter
                 .receive(

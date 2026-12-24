@@ -22,6 +22,7 @@
 use super::subagent_records::{ChildState, Records, Stamp};
 use super::tool_item;
 use super::tools::{self, CallEnd, Calls};
+use crate::chat::coordination::antigravity_tool;
 use crate::chat::{Event, ItemContent, ToolStatus};
 use crate::notifications::Kind;
 use serde_json::Value;
@@ -461,7 +462,7 @@ impl Subagents {
         let ItemContent::Tool { name, input, .. } = content else {
             return;
         };
-        if !matches!(name.as_str(), "Run send_message" | "Run manage_subagents") {
+        if !matches!(antigravity_tool(name), "send_message" | "manage_subagents") {
             return;
         }
         let Ok(mut value) = serde_json::from_str::<Value>(input) else {

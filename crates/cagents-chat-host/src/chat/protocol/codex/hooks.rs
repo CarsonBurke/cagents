@@ -496,6 +496,8 @@ mod tests {
         send(&mut codex, "first", PromptMode::Send);
         turn(&mut codex, "turn/started");
         assert_eq!(blocked(&mut codex).as_deref(), Some("first"));
+        // Codex has answered the start.
+        codex.pending.clear();
         codex
             .courier_steer(Command::Prompt {
                 text: "from a peer".into(),
@@ -663,7 +665,7 @@ mod tests {
         let mut codex = adapter();
         codex.queue_available = true;
         list(&mut codex, json!([queued("one")]));
-        codex.submissions.turn_started();
+        turn(&mut codex, "turn/started");
         send(&mut codex, "steered", PromptMode::Steer);
         held(&mut codex);
         codex.submissions.turn_ended();
