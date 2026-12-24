@@ -15798,40 +15798,59 @@ fn the_end_of_a_transcript_never_reads_differently_from_the_whole() {
     let session = "00000000-0000-4000-8000-000000000001";
     let mut file = tempfile::tempfile().unwrap();
     let mut parent = Value::Null;
-    let mut write = |uuid: String, role: &str, content: Value| {
-        writeln!(
-            file,
-            "{}",
-            json!({"type":role,"uuid":uuid,"parentUuid":parent,"sessionId":session,
-                "message":{"role":role,"content":content}})
-        )
-        .unwrap();
+    let mut starts = Vec::new();
+    let mut write = |uuid: String, message: Option<String>, content: Value| {
+        starts.push(file.stream_position().unwrap());
+        let role = if message.is_some() {
+            "assistant"
+        } else {
+            "user"
+        };
+        let mut record = json!({"type":role,"uuid":uuid,"parentUuid":parent,
+            "sessionId":session,"message":{"role":role,"content":content}});
+        if let Some(message) = message {
+            record["message"]["id"] = json!(message);
+        }
+        writeln!(file, "{record}").unwrap();
         parent = json!(uuid);
-        file.stream_position().unwrap()
     };
-    let call = |id: &str| json!([correlation_call(id, "/project/a.rs")]);
-    let result = |id: &str| json!([correlation_result(id, false)]);
-    write("early-call".into(), "assistant", call("early"));
-    let after_early = write("prompt".into(), "user", json!("Go on"));
-    for turn in 0..120 {
+    let text = |text: &str| json!([{"type":"text","text":text}]);
+    write(
+        "early-call".into(),
+        Some("early".into()),
+        json!([correlation_call("early", "/project/a.rs")]),
+    );
+    for turn in 0..60 {
+        // One message, with a record for each block and a result among them.
+        let message = Some(format!("message-{turn}"));
+        let call = format!("edit-{turn}");
         write(
             format!("ask-{turn}"),
-            "user",
+            None,
             json!(format!("Question {turn}")),
         );
+        write(format!("say-{turn}"), message.clone(), text("I will edit"));
         write(
             format!("call-{turn}"),
-            "assistant",
-            call(&format!("edit-{turn}")),
+            message.clone(),
+            json!([correlation_call(&call, "/project/a.rs")]),
         );
         write(
             format!("done-{turn}"),
-            "user",
-            result(&format!("edit-{turn}")),
+            None,
+            json!([correlation_result(&call, false)]),
         );
+        write(format!("end-{turn}"), message, text("Edited"));
+        if turn == 10 {
+            write(
+                "late-result".into(),
+                None,
+                json!([correlation_result("early", false)]),
+            );
+        }
     }
-    let end = write("last".into(), "user", json!("Last"));
-    let open = |file: &File, bytes: u64| {
+    let end = file.stream_position().unwrap();
+    let open = |bytes: u64| {
         let mut file = file.try_clone().unwrap();
         file.rewind().unwrap();
         History::index_ending(file, session, Vec::new(), &HashSet::new(), bytes).unwrap()
@@ -15841,33 +15860,28 @@ fn the_end_of_a_transcript_never_reads_differently_from_the_whole() {
             .map(|record| (record.frame.clone(), record.tool_calls.clone()))
             .collect::<Vec<_>>()
     };
-    let mut whole = open(&file, u64::MAX);
-    let mut ending = open(&file, end * 2 / 3);
-    let mut pages = 0;
-    let error = loop {
-        let expected = shown(whole.page().unwrap());
-        match ending.page() {
-            Ok(page) => assert_eq!(shown(page), expected),
-            Err(error) => break error,
-        }
-        pages += 1;
-    };
-    // The page with the beginning of what was indexed isn't whole.
-    assert_eq!(error, super::history::BEFORE_ENDING);
-    assert!(pages > 1, "{pages} pages came from the end");
-
-    // Neither is one with the result of an earlier call.
-    writeln!(
-        file,
-        "{}",
-        json!({"type":"user","uuid":"late","parentUuid":"last","sessionId":session,
-            "message":{"role":"user","content":result("early")}})
-    )
-    .unwrap();
-    let end = file.stream_position().unwrap();
-    let mut ending = open(&file, end - after_early);
-    assert_eq!(ending.page().unwrap_err(), super::history::BEFORE_ENDING);
-    assert!(open(&file, u64::MAX).page().is_ok());
+    let mut whole = open(u64::MAX);
+    let mut pages = Vec::new();
+    while whole.offset > 0 {
+        pages.push(shown(whole.page().unwrap()));
+    }
+    assert!(pages.len() > 2, "{} pages", pages.len());
+    let mut read = 0;
+    for start in &starts[1..starts.len() - 5] {
+        let mut ending = open(end - start);
+        // The page with the beginning of what was indexed isn't whole, nor
+        // is one with the result of an earlier call.
+        let error = pages.iter().enumerate().find_map(|(index, expected)| {
+            match ending.page() {
+                Ok(page) => assert_eq!(&shown(page), expected, "page {index} from {start}"),
+                Err(error) => return Some(error),
+            }
+            read += 1;
+            None
+        });
+        assert_eq!(error.as_deref(), Some(super::history::BEFORE_ENDING));
+    }
+    assert!(read > starts.len() / 2, "{read} pages came from an end");
 }
 
 /// A conversation that outgrows the index opens on its newest part.

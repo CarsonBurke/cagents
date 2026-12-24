@@ -263,13 +263,16 @@ impl History {
         }
     }
 
-    /// Whether a record is about a tool call made before the indexed end.
+    /// Whether a record is about a tool call made before the indexed end, or
+    /// of a message that can have begun there.
     fn reaches_before_ending(&self, frame: &Value) -> bool {
-        let Some(calls) = &self.ending_calls else {
+        let Some(ending) = &self.ending else {
             return false;
         };
-        let missing = |id: &str| !id.is_empty() && !calls.contains(id);
-        missing(string(frame, "sourceToolUseID"))
+        let missing = |id: &str| !id.is_empty() && !ending.calls.contains(id);
+        let first = ending.first_message.as_deref();
+        first.is_some_and(|first| frame["message"]["id"] == first)
+            || missing(string(frame, "sourceToolUseID"))
             || frame["message"]["content"]
                 .as_array()
                 .into_iter()
@@ -317,6 +320,7 @@ impl History {
         let mut nodes = HashMap::<String, HistoryNode>::new();
         let mut parents = std::collections::HashSet::new();
         let mut message_offsets = HashMap::<String, usize>::new();
+        let mut first_message = None;
         let mut retracted = std::collections::HashSet::<String>::new();
         let mut queued_sources = HashMap::<String, String>::new();
         let mut task_notices = Vec::new();
@@ -557,6 +561,9 @@ impl History {
                     })
                     .then_some(CompactRecord::Command)
             };
+            if first_message.is_none() && main && value["type"] == "assistant" {
+                first_message = value["message"]["id"].as_str().map(str::to_owned);
+            }
             let message_id = value["message"]["id"].as_str().unwrap_or(uuid);
             let base = nodes
                 .get(uuid)
@@ -1073,7 +1080,7 @@ impl History {
             session_id: id.into(),
             subagent_dir: None,
             blocked_calls: HashSet::new(),
-            ending_calls: None,
+            ending: None,
             agent_tools: HashMap::new(),
             agent_raw_tools: HashMap::new(),
             agent_ids: HashMap::new(),
@@ -1100,16 +1107,17 @@ impl History {
             handed: (0, 0),
         };
         if ending && from > 0 {
-            history.ending_calls = Some(
-                nodes
+            history.ending = Some(Ending {
+                calls: nodes
                     .values()
                     .flat_map(|node| &node.tool_refs)
                     .filter(|(_, _, result)| !result)
                     .map(|(id, ..)| id.clone())
                     .collect(),
-            );
+                first_message,
+            });
         }
-        history.opening_title = if history.ending_calls.is_some() {
+        history.opening_title = if history.ending.is_some() {
             None
         } else if from > 0 {
             history.read_opening_title()
@@ -1780,7 +1788,7 @@ impl History {
             holds_record = true;
             start -= 1;
         }
-        if self.ending_calls.is_some() && start == 0 {
+        if self.ending.is_some() && start == 0 {
             return Err(BEFORE_ENDING.into());
         }
         let mut result = Vec::new();
