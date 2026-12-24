@@ -2372,12 +2372,17 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
         // while the plan card shows the list, so the turns keep a record of
         // a plan put away. A call that failed or was refused changed
         // nothing, so it keeps its row to say so.
+        let writes = |name: &str| match self.provider {
+            Provider::Claude => matches!(name, "TodoWrite" | "TaskCreate" | "TaskUpdate"),
+            // Oh My Pi's is kept the same way.
+            Provider::Omp => name == "todo",
+            _ => false,
+        };
         self.plan_pinned
-            && self.provider == Provider::Claude
             && matches!(
                 &item.content,
                 ItemContent::Tool { name, status, .. }
-                    if matches!(name.as_str(), "TodoWrite" | "TaskCreate" | "TaskUpdate")
+                    if writes(name)
                         && !matches!(status, chat::ToolStatus::Failed | chat::ToolStatus::Denied)
             )
     }

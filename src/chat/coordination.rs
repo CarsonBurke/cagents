@@ -407,7 +407,7 @@ pub fn may_recognize(item: &Item, provider: Provider) -> bool {
                     | "interruptAgent"
                     | "listAgents"
             ),
-            Provider::Omp => name == "task",
+            Provider::Omp => matches!(name.as_str(), "task" | "hub"),
             Provider::Antigravity => name == ANTIGRAVITY_SUBAGENT,
             // Its coordination tools aren't read yet.
             Provider::Muse => false,
@@ -1328,7 +1328,7 @@ fn native(
     match provider {
         Provider::Claude => claude(id, name, input, output),
         Provider::Codex => codex(name, input, output),
-        Provider::Omp => omp(name, input),
+        Provider::Omp => omp(name, input, output),
         Provider::Antigravity => antigravity(id, name, input),
         Provider::Muse => None,
     }
@@ -1664,9 +1664,11 @@ fn codex(name: &str, input: &str, output: &str) -> Option<Coordination> {
 
 /// OMP's `task` starts one agent per entry of `tasks`, each under its own
 /// name, beside a `context` they all share.
-fn omp(name: &str, input: &str) -> Option<Coordination> {
-    if name != "task" {
-        return None;
+fn omp(name: &str, input: &str, output: &str) -> Option<Coordination> {
+    match name {
+        "task" => {}
+        "hub" => return omp_hub(input, output),
+        _ => return None,
     }
     let input: Value = serde_json::from_str(input).ok()?;
     let delegate = |task: &Value| Delegate {
@@ -1706,6 +1708,162 @@ fn omp(name: &str, input: &str) -> Option<Coordination> {
         subagents,
         cli: false,
         sequence: None,
+    })
+}
+
+/// OMP's `hub` is how its agents reach each other, and also how one runs and
+/// watches processes. Only what it does with agents is read here.
+fn omp_hub(input: &str, output: &str) -> Option<Coordination> {
+    let input: Value = serde_json::from_str(input).ok()?;
+    let mut outcome = Outcome::default();
+    let (kind, subagents) = match field(&input, "op") {
+        // Addressed by `name`, it types into a running process.
+        "send" if !field(&input, "to").is_empty() => {
+            let to = field(&input, "to");
+            outcome.delivery = omp_receipts(output, &mut outcome.error);
+            let waits = input["await"] == true;
+            if waits && let Some((from, body)) = omp_reply(output) {
+                outcome.messages.push(Received {
+                    id: String::new(),
+                    from: from.into(),
+                    body: body.into(),
+                });
+            }
+            let everyone = to == "all";
+            let kind = Kind::Message(Outbound {
+                kind: if waits {
+                    OutboundKind::Ask
+                } else {
+                    OutboundKind::Send
+                },
+                to: match to {
+                    "Main" => "parent",
+                    "all" => "*",
+                    agent => agent,
+                }
+                .into(),
+                body: Text::Inline(field(&input, "message").into()),
+                summary: String::new(),
+                waits,
+            });
+            let agents = if everyone || to == "Main" {
+                Vec::new()
+            } else {
+                vec![to.to_owned()]
+            };
+            (kind, agents)
+        }
+        "wait" if field(&input, "name").is_empty() => {
+            let results = super::omp_task_result::TaskResult::all(output);
+            let mut agents: Vec<String> = match input["ids"].as_array() {
+                Some(ids) => ids
+                    .iter()
+                    .filter_map(Value::as_str)
+                    // A shell command's job, which is no agent.
+                    .filter(|id| !id.starts_with("bg_"))
+                    .map(str::to_owned)
+                    .collect(),
+                None => Some(field(&input, "from"))
+                    .filter(|from| !from.is_empty())
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect(),
+            };
+            if agents.is_empty() {
+                agents = results.iter().map(|result| result.agent.into()).collect();
+            }
+            outcome.messages = results
+                .into_iter()
+                .filter(|result| !result.body.is_empty())
+                .map(|result| Received {
+                    id: result.agent.into(),
+                    from: result.agent.into(),
+                    body: result.body,
+                })
+                .collect();
+            if let Some(message) = omp_message(output) {
+                if agents.is_empty() {
+                    agents.push(message.from.clone());
+                }
+                outcome.messages.push(message);
+            }
+            // It may have waited for commands alone.
+            if agents.is_empty() {
+                return None;
+            }
+            // What came back is said by the messages read out of it.
+            outcome.agent_states = !outcome.messages.is_empty();
+            (
+                Kind::Act(Act::Wait {
+                    agents: agents.clone(),
+                }),
+                agents,
+            )
+        }
+        "list" => (Kind::Act(Act::Agents), Vec::new()),
+        "inbox" => (Kind::Act(Act::Inbox { waits: false }), Vec::new()),
+        _ => return None,
+    };
+    Some(Coordination {
+        kind,
+        outcome,
+        subagents,
+        cli: false,
+        sequence: None,
+    })
+}
+
+/// What `hub` said became of a message, a line for each agent it was for:
+/// `- Parser: injected`, or `- Parser: failed — why`, which goes to `error`
+/// where it reached none of them.
+fn omp_receipts(output: &str, error: &mut Option<String>) -> Option<Delivery> {
+    let mut failure = None;
+    // What follows an empty line is an answer.
+    for line in output.lines().take_while(|line| !line.is_empty()) {
+        let Some((_, receipt)) = line
+            .strip_prefix("- ")
+            .and_then(|line| line.split_once(": "))
+        else {
+            continue;
+        };
+        match receipt.strip_prefix("failed") {
+            Some(reason) => {
+                failure.get_or_insert(reason.trim_start_matches([' ', '—']));
+            }
+            None => {
+                return Some(match receipt {
+                    "queued" => Delivery::Queued,
+                    "revived" => Delivery::Resumed,
+                    _ => Delivery::Sent,
+                });
+            }
+        }
+    }
+    *error = failure.map(|reason| match reason {
+        "" => "It wasn't delivered.".into(),
+        reason => reason.into(),
+    });
+    None
+}
+
+/// The answer an awaited message got, and who gave it.
+fn omp_reply(output: &str) -> Option<(&str, &str)> {
+    let (_, answer) = output.split_once("\nReply from ")?;
+    let (from, body) = answer.split_once(":\n")?;
+    (!from.contains('\n')).then_some((from, body.trim()))
+}
+
+/// The message a wait ended on, as `[a1b2] Parser (reply to c3d4): Done.`
+fn omp_message(output: &str) -> Option<Received> {
+    let (id, rest) = output.strip_prefix('[')?.split_once("] ")?;
+    let (from, body) = rest.split_once(": ")?;
+    let from = from
+        .split_once(" (reply to ")
+        .map_or(from, |(from, _)| from);
+    (!id.contains(char::is_whitespace) && !from.contains(char::is_whitespace)).then(|| Received {
+        id: id.into(),
+        from: from.into(),
+        body: body.trim().into(),
     })
 }
 
@@ -2974,6 +3132,84 @@ mod tests {
         };
         assert_eq!(to("/root/live_speed"), "Live speed");
         assert_eq!(to("/root"), "the main conversation");
+    }
+
+    /// OMP's agents reach each other through `hub`, which also runs
+    /// processes; only the first is coordination.
+    #[test]
+    fn omp_hub_calls_read_as_messages_and_waits() {
+        let hub = |input: Value, output: &str| omp("hub", &input.to_string(), output);
+        let sent = hub(
+            serde_json::json!({"i":"Tell it","op":"send","to":"Parser","message":"Use **spans**"}),
+            "Delivered to 1 peer(s):\n- Parser: injected",
+        )
+        .unwrap();
+        assert_eq!(
+            sent.kind,
+            Kind::Message(Outbound {
+                kind: OutboundKind::Send,
+                to: "Parser".into(),
+                body: Text::Inline("Use **spans**".into()),
+                summary: String::new(),
+                waits: false,
+            })
+        );
+        assert_eq!(sent.subagents, ["Parser"]);
+        assert_eq!(sent.outcome.delivery, Some(Delivery::Sent));
+        let send = |output| {
+            let input = serde_json::json!({"op":"send","to":"Main","message":"Hi"});
+            hub(input, output).unwrap()
+        };
+        assert!(matches!(&send("").kind, Kind::Message(to) if to.to == "parent"));
+        assert!(send("").subagents.is_empty());
+        let refused =
+            send("No recipients received the message.\n- Main: failed — It has no live session.");
+        assert_eq!(refused.outcome.delivery, None);
+        assert_eq!(
+            refused.outcome.error.as_deref(),
+            Some("It has no live session.")
+        );
+        let asked = hub(
+            serde_json::json!({"op":"send","to":"Parser","message":"Ready?","await":true}),
+            "Delivered to 1 peer(s):\n- Parser: revived\n\nReply from Parser:\nYes.\n\nAll done.",
+        )
+        .unwrap();
+        assert!(matches!(&asked.kind, Kind::Message(to) if to.waits));
+        assert_eq!(asked.outcome.delivery, Some(Delivery::Resumed));
+        assert_eq!(asked.outcome.messages[0].body, "Yes.\n\nAll done.");
+
+        let waited = hub(
+            serde_json::json!({"op":"wait","ids":["Parser","bg_1"]}),
+            "## Completed (1)\n\n### Parser [task] — completed\n```\n\
+             <task-result id=\"Parser\" agent=\"task\" status=\"completed\" duration=\"1s\">\n\
+             <output>\nIt parses.\n</output>\n</task-result>\n```",
+        )
+        .unwrap();
+        assert_eq!(
+            waited.kind,
+            Kind::Act(Act::Wait {
+                agents: vec!["Parser".into()]
+            })
+        );
+        assert_eq!(waited.outcome.messages[0].body, "It parses.");
+        assert!(waited.output_is_agent_states());
+        let message = hub(
+            serde_json::json!({"op":"wait"}),
+            "[a1b2] Parser (reply to c3d4): Two: done",
+        )
+        .unwrap();
+        assert_eq!(message.outcome.messages[0].from, "Parser");
+        assert_eq!(message.outcome.messages[0].body, "Two: done");
+
+        // Commands and processes are no agents.
+        for input in [
+            serde_json::json!({"op":"wait","ids":["bg_1"]}),
+            serde_json::json!({"op":"wait","name":"server","for":"ready"}),
+            serde_json::json!({"op":"send","name":"server","text":"q"}),
+            serde_json::json!({"op":"logs","name":"server"}),
+        ] {
+            assert_eq!(hub(input, "## Still Running (1)"), None);
+        }
     }
 
     #[test]
