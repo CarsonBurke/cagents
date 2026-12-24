@@ -224,8 +224,16 @@ Chromium's subprocesses.
     host takes a drag only while the person's button is down in the pane,
     so one a page or an agent starts without a press is refused, and
     Escape, hiding the pane or its losing focus cancels a drag under way.
-    Nothing can be dropped into a pane from outside it, a file from the
-    desktop included; a page's file dialog still opens. The pointer shows
+    Files are all that can be dropped into a pane from outside it, and only
+    into the person's own. While they are over the pane, the page hears that
+    a file is, so it can show where it takes one; on the drop the UI hands
+    the host their paths, the files enter the page anew, with their kinds,
+    which lets its renderer read them, and drop a few frames later, as a page
+    may show where it takes files only once it hears of some. The page gets
+    their contents as in any browser, unless it was hidden, left or asked
+    something meanwhile. Dropped where the page takes none, they don't open in its
+    place, as Chromium would have them do. An agent's page takes none, even
+    while the person controls it; its file dialog still opens. The pointer shows
     whether a drop would land, but no image of what is dragged follows it.
   - Chromium's PDF viewer shows a PDF in the person's pane, and its text
     can be selected and copied. It runs no clipboard script, and its
