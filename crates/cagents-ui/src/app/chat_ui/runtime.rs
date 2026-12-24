@@ -1092,6 +1092,7 @@ impl Runtime {
     /// An update stops turns of its own accord, and what waits for it goes
     /// once it is done.
     pub(super) fn observe_stopped_followups(&mut self, snapshot: &Snapshot) {
+        let waited = self.followups_stopped;
         if self.followups.is_empty() {
             self.followups_stopped = false;
         } else if !snapshot.busy
@@ -1102,6 +1103,10 @@ impl Runtime {
             && !self.update_holds
         {
             self.followups_stopped = true;
+        }
+        if self.followups_stopped != waited {
+            // The daemon waits only for what goes by itself.
+            let _ = self.present();
         }
     }
 
@@ -1140,6 +1145,7 @@ impl Runtime {
             }
         }
         self.release_followups(self.snapshot.turn_generation);
+        let _ = self.present();
     }
 
     /// What this window holds that goes without the reader sending it: all
@@ -2155,6 +2161,7 @@ impl Runtime {
             child_unfolded: HashMap::new(),
             unfolded: Revised::default(),
             answers: HashMap::new(),
+            saved_answers: Vec::new(),
             denial_notes: HashSet::new(),
             request_cards: request_card::Cards::default(),
             keyboard_card: None,

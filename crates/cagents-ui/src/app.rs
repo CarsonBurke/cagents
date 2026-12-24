@@ -1157,21 +1157,11 @@ impl Cagents {
 
     /// The strip's entry for `card`, at its saved width.
     fn workspace_card(card: &CardState) -> WorkspaceCard {
-        let width = if card.width_fraction.is_finite() && card.width_fraction > 0.0 {
-            CardWidth::Fraction(card.width_fraction.min(1.0))
-        } else {
-            CardWidth::Fraction(0.5)
-        };
-        WorkspaceCard::new(
+        WorkspaceCard::from_saved(
             card.id,
             browser_host::presentation_title(&card.kind, &card.title),
-            width,
+            card.width_fraction,
         )
-        .unwrap_or_else(|_| WorkspaceCard {
-            id: card.id,
-            accessible_name: "Pane".into(),
-            width: CardWidth::Fraction(0.5),
-        })
     }
 
     fn repository_load_task(

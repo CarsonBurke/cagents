@@ -2769,9 +2769,15 @@ impl Handle {
             return Ok(Delivered::Elsewhere);
         };
         let now = super::now();
-        if chat.held
-            && let Some(until) = self.yields(chat.id, now)
-        {
+        // Where cagents' own request to go on waits for them, so does this,
+        // also while no window says that it holds them, as just after a move:
+        // the turn it began would come instead of that request.
+        let yields = chat
+            .held
+            .then(|| self.yields(chat.id, now))
+            .flatten()
+            .or_else(|| self.continuations().giving_way(recipient, now));
+        if let Some(until) = yields {
             tracing::debug!(message = %message.id, session = %chat.id, "messages wait for the person's follow-ups");
             return Ok(Delivered::Yields(until));
         }

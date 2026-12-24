@@ -15944,6 +15944,18 @@ fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
         runtime.attachment_loading_caption().as_deref(),
         Some("Pasting…")
     );
+    // Send pressed meanwhile says the message waits, on this computer too.
+    assert!(
+        runtime
+            .attachment_inserts
+            .admission
+            .defer_send(PromptMode::Send, 0)
+    );
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Pasting… Your message sends when it's done.")
+    );
+    runtime.attachment_inserts.admission.cancel_send();
     let _ = app.handle_chat_ui(Action::AttachmentProgress(ticket.id(), 1 << 20, 4 << 20));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(
@@ -19386,6 +19398,85 @@ fn a_refused_first_prompt_name_is_offered_again_from_a_chat_on_no_screen() {
     );
 }
 
+/// An agent working in a terminal left of the chat names a named channel, so
+/// the window neither offers nor promises the chat's name. Beside a terminal
+/// whose agent may be stopped, only the daemon's answer renames the row, and
+/// beside one in an unnamed channel the chat's name shows at once.
+#[test]
+fn a_terminals_agent_left_of_the_chat_names_the_channel_first() {
+    use crate::model::{
+        ChannelId,
+        ChannelTitleSource::{Manual, Provider as FromProvider},
+        ProjectChannel, ProjectId,
+    };
+    use crate::workspace_model::{
+        ModelEdit,
+        views::{Pane, Scope, View},
+    };
+    const NAME: &str = "Plan the quarterly roadmap review";
+    for (title, agent) in [
+        ("", false),
+        ("Fix the parser", false),
+        ("Fix the parser", true),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let terminal = app.durable.cards[0].id;
+        let chat = live_chat_for_provider(&mut app, Provider::Claude, None);
+        let target = chat_runtime(&app, chat).target;
+        let id = ChannelId::new();
+        Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
+            id,
+            project_id: ProjectId::new(),
+            title: title.into(),
+            title_source: if title.is_empty() {
+                Manual
+            } else {
+                FromProvider
+            },
+            ordinal: 0,
+            shared: true,
+            cards: vec![terminal, chat],
+            focused: Some(chat),
+            checkout: None,
+        }];
+        let panes = [terminal, chat].map(|card| {
+            Pane::from_card(app.card_state(card).unwrap(), Some("/repo".into())).unwrap()
+        });
+        app.workspace_model.views = vec![View {
+            scope: Scope::Channel(id),
+            revision: 1,
+            panes: panes.to_vec(),
+            retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
+        }];
+        if agent {
+            app.sidebar_state.set_card_activity(
+                terminal,
+                crate::agent::Activity::new(Provider::Claude, crate::agent::ActivityState::Idle),
+            );
+        }
+        let (tx, requests) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = tx;
+        app.chat_ui.channel_names.insert(
+            target,
+            ChannelNameObservation {
+                title: Some((NAME.into(), FromProvider)),
+                pending: true,
+                ..Default::default()
+            },
+        );
+        app.publish_observed_channel_name(target, NAME.into(), FromProvider);
+        let offered = std::iter::from_fn(|| requests.try_recv().ok())
+            .filter(|edit| matches!(edit, ModelEdit::SuggestConversationTitle { .. }))
+            .count();
+        assert_eq!(offered, usize::from(!agent), "{title:?}");
+        let shown = if title.is_empty() { NAME } else { title };
+        assert_eq!(app.durable.channels[0].title, shown);
+        let promised = (!agent).then_some(NAME);
+        assert_eq!(app.automatic_channel_name(id), promised);
+    }
+}
+
 #[test]
 fn a_cleared_channel_name_takes_its_conversation_name_again() {
     use super::super::chrome_ui::Action as Chrome;
@@ -19454,7 +19545,7 @@ fn a_cleared_channel_name_takes_its_conversation_name_again() {
         (placeholder.as_ref(), caption, submit),
         (
             NAME,
-            "The channel takes its chat's name.",
+            "The channel takes its conversation's name.",
             Some("Use automatic name")
         )
     );
