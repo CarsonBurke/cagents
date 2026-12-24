@@ -1150,6 +1150,11 @@ impl Cagents {
                     .diff_focus_target(card)
                     .unwrap_or_else(|| self.card_header_widget_id(card)),
             },
+            Some(CardRuntime::PullRequests(pane))
+                if pane.review.selected().is_some() && pane.runtime.find_is_shown() =>
+            {
+                repository_widget::find_focus_id(card)
+            }
             // A page that waits on a dialog takes no typing, and its dialog
             // the keys that answer it. A PDF shown in its place scrolls.
             #[cfg(target_os = "linux")]
