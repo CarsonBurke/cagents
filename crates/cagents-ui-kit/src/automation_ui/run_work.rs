@@ -19,8 +19,8 @@ pub struct RunWork {
     /// Why some of it may be missing, when it may be.
     pub note: Option<String>,
     /// That there are no `items` doesn't mean there was no such work: the chat
-    /// could not be read, which `note` says, or GitHub hasn't answered for all
-    /// that it names.
+    /// could not be read, which `note` says, or GitHub may not have answered
+    /// for all that it names.
     pub unknown: bool,
 }
 
@@ -76,9 +76,12 @@ impl State {
         let work = self.run_work.as_ref()?;
         // Its chat may have gone on after the run, with other runs or with
         // the person.
-        let heading = match run.definition.session_mode {
-            SessionMode::Fresh => "What its chat worked on",
-            SessionMode::Reuse => "What its chat worked on, over all its runs",
+        let (heading, issues_heading) = match run.definition.session_mode {
+            SessionMode::Fresh => ("What its chat worked on", "Issues its chat named"),
+            SessionMode::Reuse => (
+                "What its chat worked on, over all its runs",
+                "Issues its chat named, over all its runs",
+            ),
         };
         let mut list = widget::column::with_capacity(work.items.len() + work.issues.len() + 5);
         if !work.items.is_empty() || !work.unknown || work.issues.is_empty() {
@@ -93,7 +96,7 @@ impl State {
             ));
         }
         if !work.issues.is_empty() {
-            list = list.push(crate::design::caption("Issues its chat named"));
+            list = list.push(crate::design::caption(issues_heading));
         }
         for issue in &work.issues {
             list = list.push(issue_row(issue));
