@@ -1598,6 +1598,14 @@ automation runs starts another entry. A name-only edit keeps a group's original
 name. Time the daemon was not running is summarized without a count, because
 those times were never individually recorded.
 
+A run's page also lists what its chat worked on: the pull requests it opened,
+pushed to or reviewed, with their state and checks, and the worktrees it edited,
+with what is uncommitted there now. What it did after the run is listed too, and
+work whose branch or worktree can no longer be told is left out. **Show prompt**
+shows exactly what its agent was sent. The list is read from the chat of a Claude
+or Codex run. An automation that keeps one chat lists the work of all that chat's
+runs.
+
 Each automation keeps up to 500 finished entries. Runs still in progress or
 needing your attention stay however old they are. A removed automation's
 finished entries are kept for 30 days and then deleted; its saved definition and

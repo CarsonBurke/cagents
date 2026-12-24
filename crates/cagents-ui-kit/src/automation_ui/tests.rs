@@ -645,6 +645,7 @@ fn coalesced_skips_keep_one_history_identity_and_show_the_range_in_detail() {
             sequence,
             result: std::sync::Arc::new(Ok(Response::Detail(Box::new(RunDetail {
                 chat_detached: false,
+                prompt: None,
                 definition: owner.definition,
                 firing,
                 agent: None,
@@ -824,6 +825,7 @@ fn runs_behind_an_open_run_are_seen_once_it_is_closed_after_coming_back() {
     failed.run = Some(crate::model::RunId::new());
     let detail = RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: automation.definition.clone(),
         firing: shown.clone(),
         agent: None,
@@ -898,6 +900,7 @@ fn authoritative_list_outcomes_retire_earlier_detail_fences() {
         sequence,
         result: std::sync::Arc::new(Ok(Response::Detail(Box::new(RunDetail {
             chat_detached: false,
+            prompt: None,
             definition: automation.definition,
             firing: old,
             agent: None,
@@ -949,6 +952,7 @@ fn periodic_list_reads_allow_search_and_new_drafts_without_accepting_late_replie
 fn periodic_run_reads_allow_navigation_and_ignore_superseded_replies() {
     let detail = RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: automation().definition,
         firing: history_firing(100, crate::automations::FiringState::Running),
         agent: None,
@@ -1045,6 +1049,11 @@ impl Outline {
             .find(|(text, _)| text == label)
             .unwrap_or_else(|| panic!("{label:?} is drawn"))
             .1
+    }
+
+    /// Whether any text has `part` in it.
+    pub(super) fn says(&self, part: &str) -> bool {
+        self.texts.iter().any(|(text, _)| text.contains(part))
     }
 
     /// The first text that has `part` in it.
@@ -1502,7 +1511,8 @@ fn selected_automation_leads_with_its_actions_and_folds_its_instructions() {
             outline
                 .texts
                 .iter()
-                .any(|(text, _)| text.contains(" · Manual · ") && !text.contains("Daily review")),
+                .any(|(text, _)| text.contains(" · Started by hand · ")
+                    && !text.contains("Daily review")),
             "a run under its own automation does not repeat its name"
         );
     }
@@ -1633,6 +1643,7 @@ fn automation_switcher_selects_the_view_on_screen_and_a_run_keeps_its_origin() {
     state.history_status = HistoryStatus::Loaded;
     let detail = RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: automation().definition,
         firing: firing.clone(),
         agent: None,
@@ -1927,6 +1938,7 @@ pub(super) fn run_of(owner: &Automation) -> RunDetail {
     firing.automation = owner.id;
     RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: owner.definition.clone(),
         firing,
         agent: None,
@@ -6034,6 +6046,7 @@ fn history_batch_cursor_survives_new_arrivals_compaction_errors_and_foreground_s
         let response = if bad == "detail" {
             Response::Detail(Box::new(RunDetail {
                 chat_detached: false,
+                prompt: None,
                 definition: automation().definition,
                 firing: original[0].clone(),
                 agent: None,
@@ -6163,6 +6176,7 @@ fn history_batch_cursor_survives_new_arrivals_compaction_errors_and_foreground_s
         let response = if bad == "detail" {
             Response::Detail(Box::new(RunDetail {
                 chat_detached: false,
+                prompt: None,
                 definition: automation().definition,
                 firing: original[PAGE].clone(),
                 agent: None,
@@ -7397,7 +7411,7 @@ fn retained_history_press_cannot_open_a_replacement_after_explicit_refresh() {
     use cosmic::iced::{Event, Rectangle, Size, mouse};
     fn row_label(firing: &Firing) -> String {
         format!(
-            "{} · {} · Manual · {}",
+            "{} · {} · Started by hand · {}",
             firing.name,
             ago(&Calendar::now(), firing.created_ms),
             firing_state_label(firing, &Calendar::now()),
