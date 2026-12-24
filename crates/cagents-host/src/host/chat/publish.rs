@@ -742,6 +742,13 @@ pub(super) fn start_publishing(
             .err()
             .unwrap_or_else(|| setup_error(message))
     })?;
+    let untrusted = trust::apply(
+        host,
+        &session,
+        execution.is_some(),
+        &mut spec,
+        adapter.as_mut(),
+    );
     let remote = retained_actor::enabled(session.launch.provider, &spec.transport);
     if direct_resume.is_some()
         && (remote
@@ -811,6 +818,7 @@ pub(super) fn start_publishing(
             .map(|(_, opened)| opened.directory.as_ref()),
     )?;
     let mut initial = adapter.initialize_for_start().map_err(setup_error)?;
+    initial.events.extend(untrusted.map(chat::Event::Item));
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     if terminate_source && source.is_none() {
         return Err(error("Source termination requires an exact host proof"));
@@ -1753,6 +1761,9 @@ pub(super) fn start_publishing(
         if let Some(previous) = &retired {
             host.exited_queue_archive()
                 .forget_resident(previous.execution_instance());
+            // A phone that watched the paused provider is not attached to
+            // this one, and attaches again when told.
+            state.mobile_chat_ended(id);
         }
         state.chat_added(id);
         if retrying.is_some_and(|retrying| {
@@ -1769,7 +1780,11 @@ pub(super) fn start_publishing(
         state.inventory_changed();
         drop(state);
         drop(retired);
-        drop(publication_store);
+        let saved = publication_store
+            .map_or(Ok(()), super::super::model::HostWrites::settle)
+            .inspect_err(|error| {
+                tracing::error!(%id, %error, "Could not sync the published conversation");
+            });
         // Reopening a previously stopped/parked conversation withdraws any
         // deliberate-close record so a later unexpected loss is still caught (#8051).
         let mut extra = Vec::new();
@@ -1789,9 +1804,12 @@ pub(super) fn start_publishing(
         } else {
             reconnect.and_then(codex_reconnect::Reconnect::parked_previous)
         };
+        // A power loss would bring back a binding that didn't reach the disk,
+        // and it needs these settings.
         if let Some(previous) = previous_park
-            && let Err(error) =
+            && let Err(error) = saved.and_then(|()| {
                 crate::chat::native_holder::supersede_parked_codex_source(previous, &allocator)
+            })
         {
             tracing::warn!(%id, %error, "Could not retire the previous Codex park settings");
         }

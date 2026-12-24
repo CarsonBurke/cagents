@@ -9585,10 +9585,11 @@ fn automatic_account_switch_names_the_subagent_holding_the_conversation() {
         background: true,
         ..subagent("toolu_dev_server", chat::ToolStatus::Waiting, Vec::new())
     }];
-    let (_, generation, _) = app
-        .automatic_chat_account(target, PromptMode::Send)
-        .expect("the limited account would be replaced");
-    assert!(generation.is_some(), "the chat is live");
+    assert!(
+        app.automatic_chat_account(target, PromptMode::Send)
+            .is_some(),
+        "the limited account would be replaced"
+    );
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
@@ -13838,6 +13839,54 @@ fn default_pane_is_ephemeral_but_explicit_chats_are_not() {
     assert_eq!(app.workspace.focused(), Some(explicit));
 }
 
+/// A message still being written is saved while the window does nothing else,
+/// so a crash loses about a second of it. Typing waits for one deferred save,
+/// and moving the caret or scrolling owes none.
+#[test]
+fn a_message_being_written_is_saved_without_anything_else_happening() {
+    use crate::app::terminal_output_tests::persists;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("typed.sqlite3");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    open_session_at(&mut app, path.clone(), "typed-text");
+    app.persist();
+    assert!(app.navigation_save.is_none());
+
+    let saved = persists();
+    write(&mut app, card, "a long ");
+    assert_eq!(
+        app.navigation_save,
+        Some(crate::app::DeferredSave::Snapshot)
+    );
+    let burst = app.navigation_save_generation;
+    write(&mut app, card, "message");
+    assert_eq!(
+        app.navigation_save_generation, burst,
+        "typing on waits for the same save"
+    );
+    assert_eq!(persists(), saved, "typing itself saves nothing");
+    drop(app.update(Message::NavigationSaveDue(burst)));
+    assert!(app.navigation_save.is_none());
+    flush_session(&app);
+
+    for action in [
+        text_editor::Action::Move(text_editor::Motion::DocumentStart),
+        text_editor::Action::Scroll { lines: 1 },
+    ] {
+        drop(app.update(Message::ChatUi(Action::Composer(target, action))));
+        assert!(app.navigation_save.is_none(), "the draft is what it was");
+    }
+
+    // What a window opened after a crash reads.
+    drop(app);
+    let (_writer, loaded) =
+        crate::session::SessionRuntime::open(path, crate::model::BootId::new("typed-text"))
+            .unwrap();
+    assert_eq!(loaded.unwrap().chat_drafts[&card], "a long message");
+}
+
 /// Entering an empty worktree from the sidebar opens a placeholder, and
 /// leaving discards it. Neither is ever saved, so both wait for the
 /// navigation's own deferred save; a placeholder someone typed into is
@@ -13866,7 +13915,13 @@ fn placeholders_save_with_the_navigation_that_opens_and_leaves_them() {
 
     drop(app.navigate_to_worktree(FIXTURE_DIRECTORY.into(), true));
     let used = app.workspace.focused().unwrap();
+    app.navigation_save = None;
     write(&mut app, used, "keep this message");
+    assert_eq!(
+        app.navigation_save,
+        Some(crate::app::DeferredSave::Views),
+        "other windows show it once it holds something"
+    );
     let before = persists();
     drop(app.navigate_to_worktree("/workspace/elsewhere".into(), true));
     assert_eq!(
@@ -18012,7 +18067,7 @@ pub(super) fn open_session_at(app: &mut Cagents, path: PathBuf, boot: &str) {
 }
 
 /// Waits up to ten seconds for `app`'s session writer to save what it holds.
-fn flush_session(app: &Cagents) {
+pub(super) fn flush_session(app: &Cagents) {
     app.session
         .as_ref()
         .unwrap()
@@ -18153,7 +18208,7 @@ fn an_open_chat_menu_holds_focus_against_the_hovering_pointer() {
     assert_eq!(app.workspace.focused(), Some(second));
 }
 
-fn account_commit_reply(task: Task<Message>) -> Message {
+pub(super) fn account_commit_reply(task: Task<Message>) -> Message {
     use cosmic::iced::futures::StreamExt;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -18548,6 +18603,32 @@ fn a_chat_keeps_cached_labels_until_its_inspector_confirms_an_empty_read() {
         drop(app.update(Message::ChatUi(Action::Tick)));
         assert_eq!(titled(&app), keeps_title);
     }
+}
+
+/// What a conversation set going shows in its inspector alone, so hearing of it
+/// leaves the rest of the window as it is.
+#[test]
+fn a_conversations_activity_projects_nothing() {
+    use crate::app::terminal_output_tests::projections;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1600.0);
+    let card = live_chat(&mut app, Some("session"));
+    app.open_pane_inspector_now(card);
+    let conversation = chat_runtime(&app, card).session.id;
+    let listing = Arc::new(crate::app::chat_activity::Listing {
+        children_truncated: true,
+        ..Default::default()
+    });
+
+    let before = projections();
+    drop(
+        app.update(Message::ChatActivity(crate::app::chat_activity::Read {
+            conversation,
+            listing: listing.clone(),
+        })),
+    );
+    assert!(Arc::ptr_eq(&chat_runtime(&app, card).activity, &listing));
+    assert_eq!(projections(), before);
 }
 
 #[test]
@@ -20347,7 +20428,7 @@ fn non_floor_read_only_snapshot_renders_without_index_reads_or_writer_permission
         let snapshot = Snapshot {
             session_id: runtime.session.launch.session_id.clone(),
             exited: true,
-            read_only_reason: Some("Saved history; no provider was started".into()),
+            read_only_reason: Some(chat::ReadOnlyReason::FolderMissing("/work/shed".into()).into()),
             ..Default::default()
         };
         // No floor record exists for this fixture's new allocation. The
@@ -20432,7 +20513,7 @@ fn saved_history_admits_attachment_chooser_and_completion_without_starting_or_se
         let snapshot = Snapshot {
             session_id: runtime.session.launch.session_id.clone(),
             exited: true,
-            read_only_reason: Some("Working directory no longer exists".into()),
+            read_only_reason: Some(chat::ReadOnlyReason::FolderMissing("/work/shed".into()).into()),
             ..Default::default()
         };
         runtime.connection = Connection::Live(Arc::new(ClientHandle::fixture(
@@ -20533,9 +20614,13 @@ fn saved_history_snapshot(source: &chat::Session) -> Snapshot {
     }
 }
 
-/// Puts `card`, reading `source`'s saved history, in a folder that is gone,
-/// as a daemon that gives `reason` for it does.
-fn lose_folder(app: &mut Cagents, card: CardId, source: &chat::Session, reason: &str) -> Snapshot {
+/// Has `card`'s reader of `source` say it is read-only for `reason`.
+fn read_only_because(
+    app: &mut Cagents,
+    card: CardId,
+    source: &chat::Session,
+    reason: &str,
+) -> Snapshot {
     let snapshot = Snapshot {
         read_only_reason: Some(reason.into()),
         ..saved_history_snapshot(source)
@@ -20562,7 +20647,7 @@ fn a_missing_folder_is_named_with_the_way_to_continue() {
         let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let source = reading_saved_history(&mut app, card);
         assert!(app.chat_takes_resume(card));
-        lose_folder(&mut app, card, &source, &reason);
+        read_only_because(&mut app, card, &source, &reason);
         let runtime = chat_runtime(&app, card);
         assert_eq!(
             runtime.stopped(false, false).guidance,
@@ -20584,7 +20669,7 @@ fn resume_says_when_its_folder_is_still_missing() {
         "That folder still isn't there. Restore it, then press Resume chat again.";
     let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let source = reading_saved_history(&mut app, card);
-    let missing = lose_folder(
+    let missing = read_only_because(
         &mut app,
         card,
         &source,
@@ -20630,6 +20715,128 @@ fn ready_provider(source: &chat::Session) -> Arc<ClientHandle> {
             ..Default::default()
         },
     ))
+}
+
+/// A message sent to a saved chat starts its provider and goes once that is
+/// up, as one sent to a chat that stopped does.
+#[test]
+fn sending_to_a_saved_chat_resumes_it_and_delivers() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    read_only_because(&mut app, card, &source, chat::ReadOnlyReason::NOT_STARTED);
+    write(&mut app, card, "Look at the second one again");
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.stopped(false, false).guidance,
+        "Claude Code stopped. Send a message to continue."
+    );
+    assert!(runtime.composer_submit_available());
+    let target = runtime.target;
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let attempt = app.chat_ui.attempt(card).expect("a provider starts");
+    assert_eq!(attempt.intent, chat::Intent::Start);
+    let started = attempt.target;
+    assert_eq!(sent(&app, card), None);
+    assert_eq!(
+        chat_runtime(&app, card).stopped(true, false).guidance,
+        "Starting Claude Code again on this chat…"
+    );
+
+    answer_start(&mut app, started, Ok(ready_provider(&source)));
+    assert_eq!(
+        sent(&app, card).as_deref(),
+        Some("Look at the second one again")
+    );
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.composer.text().trim().is_empty());
+    assert_eq!(runtime.composer_note(), None);
+}
+
+/// A pane this window keeps as a reader is saved as resuming before anything
+/// starts. The message waits for that too.
+#[test]
+fn sending_to_a_saved_chat_waits_for_its_pane_to_be_saved() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let root = tempfile::tempdir().unwrap();
+    let (writer, _) = crate::session::SessionRuntime::open(
+        root.path().join("state.sqlite3"),
+        crate::model::BootId::new("history-resume-send"),
+    )
+    .unwrap();
+    app.session = Some(writer);
+    let source = reading_saved_history(&mut app, card);
+    app.retain_local_pane(card);
+    Arc::make_mut(&mut app.durable)
+        .history_chat_readers
+        .insert(card, crate::model::SavedHistoryChat::Reading(source.id));
+    write(&mut app, card, "Look at the second one again");
+    let target = chat_runtime(&app, card).target;
+
+    let save = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
+    assert!(app.chat_ui.attempt(card).is_none(), "storage answers first");
+    drop(app.dispatch(crate::app::tests::task_app_message(save)));
+    let attempt = app.chat_ui.attempt(card).expect("a provider starts");
+    assert_eq!(attempt.intent, chat::Intent::Start);
+    let started = attempt.target;
+    assert_eq!(sent(&app, card), None);
+
+    answer_start(&mut app, started, Ok(ready_provider(&source)));
+    assert_eq!(
+        sent(&app, card).as_deref(),
+        Some("Look at the second one again")
+    );
+}
+
+/// Nothing is sent, and the message stays, when the provider doesn't start or
+/// the folder turns out to be gone.
+#[test]
+fn a_message_to_a_saved_chat_that_does_not_resume_is_kept() {
+    let send = |app: &mut Cagents, card: CardId| {
+        write(app, card, "Look at the second one again");
+        let target = chat_runtime(app, card).target;
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    };
+    let kept = |app: &Cagents, card: CardId| {
+        assert_eq!(sent(app, card), None);
+        let runtime = chat_runtime(app, card);
+        assert_eq!(runtime.composer.text(), "Look at the second one again");
+        assert!(runtime.idle_resume.is_none());
+    };
+    let missing = String::from(chat::ReadOnlyReason::FolderMissing("/work/shed".into()));
+
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    reading_saved_history(&mut app, card);
+    send(&mut app, card);
+    let started = app.chat_ui.attempt(card).unwrap().target;
+    answer_start(
+        &mut app,
+        started,
+        Err(chat::StartFailure::retry("Provider failed to start.")),
+    );
+    kept(&app, card);
+
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    send(&mut app, card);
+    let started = app.chat_ui.attempt(card).unwrap().target;
+    let gone = Snapshot {
+        read_only_reason: Some(missing.clone()),
+        ..saved_history_snapshot(&source)
+    };
+    answer_start(
+        &mut app,
+        started,
+        Ok(Arc::new(ClientHandle::fixture(source.clone(), gone))),
+    );
+    kept(&app, card);
+
+    // Known to be gone, it starts nothing.
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    read_only_because(&mut app, card, &source, &missing);
+    send(&mut app, card);
+    assert!(app.chat_ui.attempt(card).is_none());
+    kept(&app, card);
 }
 
 /// Resuming work an update stopped, in a tab reading saved history, starts
@@ -24659,7 +24866,8 @@ fn first_cold_limit_hydration_reads_current_rejections_but_not_unseen_historical
 }
 
 /// A disconnected conversation's close request failed before it was sent,
-/// and the failure only set a status: the card stayed forever.
+/// and the failure only set a status: the card stayed forever. Its agent may
+/// still be at work, so the close button only takes the tab, and End chat asks.
 #[test]
 fn a_disconnected_chat_closes() {
     let (mut app, card, _) = live_app(Some("thread"));
@@ -24672,6 +24880,16 @@ fn a_disconnected_chat_closes() {
         Wake::Disconnected("fixture: daemon went away".into()),
     )));
     app.notices.entries.clear();
+    let _ = app.update(Message::CloseCard(card));
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert_eq!(
+        app.chat_working_session(card).map(|(_, certain)| certain),
+        Some(false)
+    );
+
+    let _ = app.update(Message::EndCard(card));
+    assert!(app.chat_close_asked(card));
+    let _ = app.update(Message::ConfirmChatClose);
     close_chat(&mut app, card);
     assert!(
         app.chat_ui.retiring.is_empty(),
@@ -33132,6 +33350,7 @@ fn a_switch_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
     let health = State::Unresponsive {
         since: std::time::SystemTime::UNIX_EPOCH,
         timeout: Duration::from_secs(30),
+        disk: false,
     };
     let (mut app, id) = live_codex_terminal_app();
     let _ = app.update(Message::ChatUi(Action::Switch(id)));
@@ -33241,7 +33460,7 @@ fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
     runtime
         .attachments
         .push(malformed_image("/tmp/unsent-attachment.png"));
-    let reason = "Send or remove the attached images before leaving the chat.";
+    let reason = "Send or remove the attached images first.";
     assert_eq!(app.chat_switch_blocker(card).as_deref(), Some(reason));
     assert!(!app.chat_switch_ready(card));
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
@@ -35029,6 +35248,22 @@ fn auth_recovery_panel_reads_latest_verification_detail_from_current_snapshot() 
         Some("Different login: open Accounts to resolve the identity")
     );
     assert!(app.chat_auth_recovery(chat_runtime(&app, card)).is_some());
+    let said = visible_text(&app, card).join("\n");
+    assert!(said.contains("Different login: open Accounts"), "{said}");
+    assert!(
+        !said.contains("Sign in, then"),
+        "one thing to do next, not two: {said}"
+    );
+    republish(&handle, |snapshot| snapshot.exited = true);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    let said = visible_text(&app, card).join("\n");
+    assert!(said.contains("Sign in, then"), "{said}");
+    assert!(
+        !said.contains("Different login"),
+        "a stopped agent's check no longer holds: {said}"
+    );
+    republish(&handle, |snapshot| snapshot.exited = false);
+    app.chat_runtime_mut(target).unwrap().refresh();
     app.chat_runtime_mut(target).unwrap().error = Some(chat::sign_in_verification_failure(
         original,
         "older verification detail",

@@ -6562,6 +6562,36 @@ fn an_approval_says_what_the_agent_left_out() {
         "6 more of its changes can\u{2019}t be shown here."
     );
     assert!(!main);
+    // So are the files a call only names.
+    let named: Vec<_> = (0..70)
+        .map(|index| json!({"path": format!("/work/{index}")}))
+        .collect();
+    let (named, main) = asked(
+        json!({"toolCallId": "delete", "kind": "delete", "title": "Delete",
+        "status": "pending", "locations": named}),
+    );
+    assert_eq!(named.details[0].value.lines().count(), 64);
+    assert_eq!(
+        named.unshown,
+        "6 more of the files it names can\u{2019}t be shown here."
+    );
+    assert!(!main);
+    // A patch is made of lines, so it doesn't show how they end.
+    for (before, after, notes) in [
+        ("a\n", "b\n", 0),
+        ("a\n", "b", 1),
+        ("a\r\n", "b\n", 1),
+        ("a\r\nb\r\n", "a\r\nb\n", 1),
+        ("a\r\n", "a\r\nb\r\n", 0),
+        ("a", "a\nb", 0),
+    ] {
+        let (edit, _) = asked(
+            json!({"toolCallId": "ends", "kind": "edit", "title": "Edit",
+            "status": "pending", "content": [{"type": "diff", "path": "/work/a",
+            "oldText": before, "newText": after}]}),
+        );
+        assert_eq!(edit.notes.len(), notes, "{before:?} {after:?}");
+    }
 }
 
 /// What a call would do is stated in full or said to be missing, on the card
@@ -6796,6 +6826,58 @@ fn a_subagent_is_listed_by_its_role_with_its_steps_apart_from_the_parents() {
         .position(|event| matches!(event, Event::Subagent { .. }))
         .unwrap();
     assert!(ended < settled, "the turn settles once its subagents have");
+}
+
+/// Antigravity's agents reach each other by their conversations' IDs, which
+/// name nothing a reader knows.
+#[test]
+fn a_message_between_agents_names_them_as_the_chat_lists_them() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent list the files.");
+    acp.receive(update(
+        &session,
+        invoke("call", "File Lister", "List the files", "completed"),
+    ))
+    .unwrap();
+    acp.receive(update(
+        &session,
+        child_command(CHILD, "ls", "ls", "completed"),
+    ))
+    .unwrap();
+    let tool = |id: &str, name: &str, input: Value| {
+        json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": name,
+            "title": format!("Run {name}"), "status": "completed", "rawInput": input})
+    };
+    let sent = |to: &str| json!({"Recipient": to, "Message": "How far are you?"});
+    let input = |content: &ItemContent| match content {
+        ItemContent::Tool { input, .. } => serde_json::from_str::<Value>(input).unwrap(),
+        other => panic!("not a tool: {other:?}"),
+    };
+    let step = acp
+        .receive(update(&session, tool("m1", "send_message", sent(CHILD))))
+        .unwrap();
+    assert_eq!(input(&items(&step)[0].content), sent("tool:call"));
+    let kill = json!({"Action": "kill", "ConversationIds": [CHILD, OTHER_CHILD]});
+    let step = acp
+        .receive(update(&session, tool("m2", "manage_subagents", kill)))
+        .unwrap();
+    assert_eq!(
+        input(&items(&step)[0].content)["ConversationIds"],
+        json!(["tool:call", OTHER_CHILD])
+    );
+    // The child answers the conversation that started it.
+    let answer = tool(&format!("{CHILD}:m3"), "send_message", sent(&session));
+    let step = acp.receive(update(&session, answer)).unwrap();
+    let answered = step
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::SubagentItem { item, .. } => Some(input(&item.content)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(answered, sent("the main conversation"));
 }
 
 #[test]

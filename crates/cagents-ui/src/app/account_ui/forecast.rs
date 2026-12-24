@@ -41,12 +41,25 @@ pub enum ChartRange {
 impl ChartRange {
     pub const ALL: [Self; 2] = [Self::ThreeDays, Self::SevenDays];
 
+    /// The span either side of now, in days.
+    pub const fn days(self) -> u32 {
+        match self {
+            Self::ThreeDays => 3,
+            Self::SevenDays => 7,
+        }
+    }
+
+    /// The range that reaches `days`, or the default where none does.
+    pub fn from_days(days: u32) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|range| range.days() == days)
+            .unwrap_or_default()
+    }
+
     /// The span either side of now, in seconds.
     pub const fn seconds(self) -> u64 {
-        match self {
-            Self::ThreeDays => 3 * 86_400,
-            Self::SevenDays => 7 * 86_400,
-        }
+        self.days() as u64 * 86_400
     }
 
     pub const fn label(self) -> &'static str {
@@ -839,11 +852,16 @@ pub(super) fn pool_outlook(
         Some(format!("Pace {}", pace_rate(WindowKind::Weekly, pace)))
     } else {
         forecast.learning.map(|(covered, needed)| {
-            format!(
-                "Not enough history for a pace yet ({} of {})",
-                hours(covered.min(needed)),
-                hours(needed)
-            )
+            // Covered in all, yet with too few readings close together.
+            if covered < needed {
+                format!(
+                    "No pace yet: {} of the {} it needs",
+                    hours(covered),
+                    hours(needed)
+                )
+            } else {
+                "No pace yet".to_owned()
+            }
         })
     };
     let until = |until: Option<u64>| {
@@ -1342,6 +1360,23 @@ mod tests {
             Some("work may run out before it resets")
         );
         assert!(!risky.warning);
+        // Until there is a pace, how much of what it needs is recorded.
+        let learning = |covered: u64| {
+            let mut provider = provider(PoolVerdict::Unknown, 0);
+            provider.pace = None;
+            provider.learning = Some((covered * 3_600, 12 * 3_600));
+            pool_outlook(&provider, NOW, name).unwrap().pace.unwrap()
+        };
+        assert_eq!(
+            learning(3),
+            format!(
+                "No pace yet: {} of the {} it needs",
+                hours(3 * 3_600),
+                hours(12 * 3_600)
+            )
+        );
+        assert_eq!(learning(12), "No pace yet");
+        assert_eq!(learning(26), "No pace yet");
         let lasts = outlook(PoolVerdict::Lasts, 0);
         assert_eq!(
             lasts.verdict.as_deref(),

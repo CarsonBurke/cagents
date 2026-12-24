@@ -537,6 +537,7 @@ impl SidebarState {
             || self.update_concerns.contains_key(&card)
             || self.failures.contains_key(&card)
             || self.approval_requests.contains(&card)
+            || self.usage_waits.contains(&card)
             || self.agent_activity.contains_key(&card)
         {
             self.change_attention(card, |state| {
@@ -544,6 +545,7 @@ impl SidebarState {
                 state.update_concerns.remove(&card);
                 state.failures.remove(&card);
                 state.approval_requests.remove(&card);
+                state.usage_waits.remove(&card);
                 state.agent_activity.remove(&card);
             });
         }
@@ -726,7 +728,15 @@ impl SidebarState {
             self.update_concerns.get(&card).copied(),
         )
         .failing(self.failures.get(&card).copied())
-        .limited(activity.is_some_and(|entry| entry.limited))
+        // One at work has gone on already.
+        .limited(activity.map_or_else(
+            || self.usage_waits.contains(&card),
+            |entry| {
+                entry.limited
+                    || self.usage_waits.contains(&card)
+                        && entry.activity.state != crate::agent::ActivityState::Working
+            },
+        ))
         .requesting(self.approval_requests.contains(&card))
     }
 
@@ -743,8 +753,7 @@ impl SidebarState {
     /// pane places it.
     fn attention_place(&self, card: CardId) -> Option<(ProjectId, WorktreeId)> {
         self.attention_owner(card).or_else(|| {
-            self.failures
-                .contains_key(&card)
+            (self.failures.contains_key(&card) || self.usage_waits.contains(&card))
                 .then(|| self.pane_checkouts.get(&card).copied())
                 .flatten()
         })
@@ -803,6 +812,46 @@ impl SidebarState {
                     state.approval_requests.insert(card);
                 } else {
                     state.approval_requests.remove(&card);
+                }
+            });
+        }
+        !changed.is_empty()
+    }
+
+    /// The requests of `project` that wait for the user's approval with no
+    /// open pane to show them.
+    pub fn project_requests(&self, project: ProjectId) -> &[ProjectRequest] {
+        self.nav.project_requests(project)
+    }
+
+    /// Replaces the requests of each project that wait for the user's approval
+    /// with no open pane to show them. Returns whether any changed.
+    pub fn set_project_requests(
+        &mut self,
+        requests: BTreeMap<ProjectId, Vec<ProjectRequest>>,
+    ) -> bool {
+        if self.nav.project_requests == requests {
+            return false;
+        }
+        self.nav.project_requests = requests;
+        true
+    }
+
+    /// Replaces the cards whose agent goes on by itself once its account has
+    /// usage again. Returns whether any card's attention changed.
+    pub fn set_usage_waits(&mut self, cards: BTreeSet<CardId>) -> bool {
+        let changed: Vec<_> = self
+            .usage_waits
+            .symmetric_difference(&cards)
+            .copied()
+            .collect();
+        for card in &changed {
+            let card = *card;
+            self.change_attention(card, |state| {
+                if cards.contains(&card) {
+                    state.usage_waits.insert(card);
+                } else {
+                    state.usage_waits.remove(&card);
                 }
             });
         }
@@ -1878,6 +1927,11 @@ impl SidebarState {
         }
     }
 
+    /// The stash as last read for `key`; `None` where it can't be used.
+    pub fn stashes(&self, key: &ActiveWorktreeKey) -> Option<&[Stash]> {
+        self.stashes.get(key).map(Vec::as_slice)
+    }
+
     /// The Git command awaiting confirmation, which the application mounts
     /// with [`git_confirmation_dialog`].
     pub fn pending_git_confirmation(&self) -> Option<&GitConfirmation> {
@@ -1902,7 +1956,8 @@ impl SidebarState {
                     })
             }
             SidebarAction::ConfirmStageConflictMarkers { .. }
-            | SidebarAction::ConfirmAbortOperation { .. } => {
+            | SidebarAction::ConfirmAbortOperation { .. }
+            | SidebarAction::ConfirmDropStash { .. } => {
                 self.pending_git_confirmation()
                     .map(GitConfirmation::confirm_action)
                     .as_ref()
@@ -2137,6 +2192,15 @@ impl SidebarState {
         Some(&amended.head)
     }
 
+    /// The commit that amending `source`'s last one replaces, as the person
+    /// saw it: the one the message was written for, else the one shown.
+    pub fn commit_to_amend(&self, source: &SourceControlModel) -> Option<crate::repository::Oid> {
+        let head = self
+            .amended_commit(&source.key)
+            .or(source.head_oid.as_deref())?;
+        crate::repository::Oid::parse_object(head).ok()
+    }
+
     /// Whether the message in the box was written to amend a commit that is
     /// no longer the last one.
     pub(super) fn amends_another_commit(&self, source: &SourceControlModel) -> bool {
@@ -2306,6 +2370,25 @@ impl SidebarState {
         };
     }
 
+    /// Moves off a Branch view this picked itself once it has nothing to show
+    /// and there are uncommitted changes: an agent's first edits in a new
+    /// worktree. A view with rows, or one the user chose, stays. Call it
+    /// once the branch comparison is known: a model just read has none yet.
+    pub fn leave_empty_branch(&mut self, source: &SourceControlModel) {
+        if !self.changes_tab_chosen
+            && self.changes_tab == ChangesTab::Branch
+            && self.active_worktree.as_ref() == Some(&source.key)
+            && source.has_uncommitted_changes()
+            && match &source.branch_changes {
+                BranchChanges::Ready(branch) => branch.listed().next().is_none(),
+                BranchChanges::Unavailable(_) | BranchChanges::OnBase => true,
+                BranchChanges::Loading(_) | BranchChanges::Error { .. } => false,
+            }
+        {
+            self.changes_tab = ChangesTab::Changes;
+        }
+    }
+
     /// Whether one change group is disclosed.
     ///
     /// Public because `Untracked` gates what the snapshot reads: a collapsed
@@ -2461,12 +2544,15 @@ impl SidebarState {
                     self.expanded_directories.insert(path.clone());
                 }
             }
-            SidebarAction::ToggleChangeDirectory { scope, path, .. } => {
+            SidebarAction::ToggleChangeDirectory {
+                scope,
+                path,
+                innermost,
+                ..
+            } => {
                 self.change_pages.remove(scope);
                 let collapsed = self.collapsed_change_directories.entry(*scope).or_default();
-                if !collapsed.remove(path) {
-                    collapsed.insert(path.clone());
-                }
+                toggle_folded(collapsed, path, innermost);
             }
             SidebarAction::OpenFile { path, .. } => {
                 self.panel_selection = Some(PanelSelection {
@@ -2632,8 +2718,27 @@ impl SidebarState {
                     kind: *kind,
                 });
             }
+            SidebarAction::StashesRead { key, stashes } => {
+                if let Some(stashes) = stashes {
+                    self.stashes.insert(key.clone(), stashes.clone());
+                }
+            }
+            // Its new row shows where the changes went.
+            SidebarAction::Stash { .. } => {
+                self.toggled_sections.insert(PanelSection::Stashes);
+            }
+            SidebarAction::RequestDropStash { key, stash } => {
+                if !self.is_active_worktree(key) {
+                    return;
+                }
+                self.git_confirmation = Some(GitConfirmation::DropStash {
+                    key: key.clone(),
+                    stash: stash.clone(),
+                });
+            }
             SidebarAction::ConfirmStageConflictMarkers { .. }
             | SidebarAction::ConfirmAbortOperation { .. }
+            | SidebarAction::ConfirmDropStash { .. }
             | SidebarAction::CancelGitConfirmation => {
                 self.git_confirmation = None;
             }
@@ -2668,10 +2773,12 @@ impl SidebarState {
             SidebarAction::ToggleCheckouts
             | SidebarAction::CancelMutation { .. }
             | SidebarAction::Fetch { .. }
+            | SidebarAction::RestoreStash { .. }
             | SidebarAction::CopyGitOutput { .. }
             | SidebarAction::OpenRepositoryPicker
             | SidebarAction::ActivateRow(_)
             | SidebarAction::ActivatePaletteWorkspace(_)
+            | SidebarAction::ReviewRequest { .. }
             | SidebarAction::CancelWorktreeOperation(_)
             | SidebarAction::DismissWorktreeOperation(_)
             | SidebarAction::EditWorktreeOperation(_)
@@ -2714,6 +2821,7 @@ impl SidebarState {
             | SidebarAction::ChangeGroup { .. }
             | SidebarAction::Unstage { .. }
             | SidebarAction::Commit { .. }
+            | SidebarAction::CommitAll { .. }
             | SidebarAction::OpenCommit { .. }
             | SidebarAction::CloseCommit { .. }
             | SidebarAction::ShowMoreCommitFiles { .. }

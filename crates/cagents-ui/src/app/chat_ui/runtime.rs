@@ -1983,6 +1983,7 @@ impl Runtime {
         let mut runtime = Self {
             preparation: preparation::State::default(),
             draft_permission: DraftPermissionPreview::default(),
+            project_trust: None,
             draft_plan: None,
             draft_model_chosen: false,
             draft_mode_chosen: false,
@@ -2009,6 +2010,7 @@ impl Runtime {
             limit_wait: Default::default(),
             limit_ways: Default::default(),
             continuing: Default::default(),
+            cut_off: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,
@@ -2575,8 +2577,9 @@ impl Runtime {
                 .is_some()
     }
 
+    /// The requests on screen that an answer can still reach.
     pub(in crate::app) fn snapshot_requests(&self) -> &[crate::chat::Request] {
-        &self.snapshot.requests
+        self.snapshot.open_requests()
     }
 
     pub(in crate::app) fn is_read_only_or_stopped(&self) -> bool {
@@ -3271,6 +3274,7 @@ impl Runtime {
             && self.queued.is_none()
             && (self.is_draft()
                 || self.sends_by_reconnecting()
+                || self.sends_by_resuming_saved()
                 || (!self.disconnected
                     && (!self.provider_stopped() || self.can_send_after_idle_resume())
                     && self.snapshot.read_only_reason.is_none()
@@ -3394,6 +3398,11 @@ impl Runtime {
             let snapshot = self.snapshot.clone();
             self.prepare_transcript_cache(&snapshot);
         }
+    }
+
+    /// Whether a turn runs, as the provider last said.
+    pub(in crate::app) fn turn_runs(&self) -> bool {
+        self.snapshot.busy
     }
 
     /// What to say of the agent while its account has no usage left.
@@ -4822,7 +4831,7 @@ impl Runtime {
         }
         // Observe any replacement already published by the client before
         // validating the worker lineage; provider and UI events may interleave.
-        self.refresh();
+        self.refresh_if_published();
         let Some(prepared) = self.preparation.accept(target, id, run, ready) else {
             return;
         };

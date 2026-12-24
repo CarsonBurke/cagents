@@ -2,6 +2,7 @@
 //! worktree rows, and the confirmations they open.
 use super::*;
 use crate::model::ChannelId;
+use cagents_source_control::{CommitAll, commit_all};
 use sidebar::{
     SelectionIntent, SelectionRow,
     navigation::{Activation, Current},
@@ -87,7 +88,12 @@ impl Cagents {
 
     fn activate_focused_sidebar_row(&mut self, row: SelectionRow) -> Task<Message> {
         let activation = match Current::find(&self.sidebar_model, row) {
-            Some(Current::Project(project)) => Activation::project_heading(project),
+            Some(Current::Project(project)) => Activation::project_heading(
+                project,
+                self.sidebar_state
+                    .worktree_display(project.id)
+                    .shows_checkouts(),
+            ),
             Some(current) => Some(Activation::open(current)),
             None => None,
         };
@@ -554,6 +560,9 @@ impl Cagents {
             SidebarAction::WindowMenu => Task::done(cosmic::Action::Cosmic(cosmic::app::Action::ShowWindowMenu)),
             SidebarAction::ReorderMember { project, source, before } => self.reorder_sidebar_member(project, source, before),
             SidebarAction::ReorderProject { project, before } => self.reorder_sidebar_project(project, before),
+            SidebarAction::ReviewRequest { id, revision } => {
+                self.update_automation_approval(automation_approval::Action::Open { id, revision })
+            }
             SidebarAction::CancelWorktreeOperation(id) => self.cancel_worktree_operation(id),
             SidebarAction::DismissWorktreeOperation(id) => self.dismiss_worktree_operation(id),
             SidebarAction::EditWorktreeOperation(id) => self.reopen_worktree_operation(id, false),
@@ -769,6 +778,7 @@ impl Cagents {
             // snapshot walks for untracked paths at all, so the read
             // is reissued with the group's new state.
             SidebarAction::ToggleSection { key, section: PanelSection::Untracked } => self.reload_source_control(&key),
+            SidebarAction::ToggleSection { key, section: PanelSection::Stashes } => self.load_stashes(&key),
             SidebarAction::OpenCommit { key, oid } => self.open_history_commit(key, oid),
             SidebarAction::CloseCommit { key } => {
                 if self.source_control_is_active(&key) {
@@ -818,6 +828,7 @@ impl Cagents {
             | SidebarAction::CommitSubjectEditorCursor { .. }
             | SidebarAction::CommitEditorCursor { .. }
             | SidebarAction::AmendedMessageRead { .. }
+            | SidebarAction::StashesRead { .. }
             | SidebarAction::PublishRemoteChanged { .. }
             | SidebarAction::PublishBranchChanged { .. }
             | SidebarAction::CancelPublish
@@ -827,7 +838,8 @@ impl Cagents {
             | SidebarAction::DismissDiscardUndo { .. }
             | SidebarAction::CancelGitConfirmation => Task::none(),
             SidebarAction::RequestStageConflictMarkers { .. }
-            | SidebarAction::RequestAbortOperation { .. } => {
+            | SidebarAction::RequestAbortOperation { .. }
+            | SidebarAction::RequestDropStash { .. } => {
                 self.sidebar_state
                     .pending_git_confirmation()
                     .map_or_else(Task::none, |pending| {
@@ -849,7 +861,9 @@ impl Cagents {
                 if let Some(source) = self.source_control_model_mut(&key) {
                     source.retry_ignored_directories();
                 }
-                self.reload_source_control(&key)
+                // Another worktree's stash changes nothing here to be noticed by.
+                let stashes = self.load_stashes(&key);
+                Task::batch([self.reload_source_control(&key), stashes])
             },
             SidebarAction::OpenFile { key, path } => {
                 let opener = self.panel_opener();
@@ -861,7 +875,7 @@ impl Cagents {
                 }
                 self.open_file_in_editor(
                     key.canonical_path.join(path.as_path()),
-                    None,
+                    crate::external_editor::Item::File(None),
                     editor_id,
                 )
             }
@@ -900,25 +914,61 @@ impl Cagents {
                     )
                 })
             }
+            SidebarAction::Stash { key } => {
+                let Some(message) = self
+                    .source_control_model(&key)
+                    .and_then(SourceControlModel::stash_message)
+                else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let request = RepositoryRequest::Stash {
+                    worktree: key.canonical_path.clone(),
+                    message,
+                };
+                self.stash_task(key, MutationKind::Stash, MutationOperation::Stash, request)
+            }
+            SidebarAction::RestoreStash { key, stash } => {
+                let request = RepositoryRequest::RestoreStash {
+                    worktree: key.canonical_path.clone(),
+                    stash,
+                };
+                self.stash_task(
+                    key,
+                    MutationKind::RestoreStash,
+                    MutationOperation::RestoreStash,
+                    request,
+                )
+            }
+            SidebarAction::ConfirmDropStash { key, stash } => {
+                let request = RepositoryRequest::DropStash {
+                    worktree: key.canonical_path.clone(),
+                    stash,
+                };
+                self.stash_task(
+                    key,
+                    MutationKind::DropStash,
+                    MutationOperation::DropStash,
+                    request,
+                )
+            }
             SidebarAction::ContinueOperation { key, kind } => {
                 // A rebase step commits with the message in the commit box,
                 // which starts as the stopped commit's own; once the step is
                 // done, that draft is settled as a commit's is.
-                let message = (kind == cagents::repository::OperationKind::Rebase)
-                    .then(|| self.sidebar_state.commit_message_for(&key).to_owned());
-                let revision = message.as_deref().and_then(|message| {
-                    self.sidebar_state
-                        .submitted_commit_revision(&key, message, false)
-                });
+                let (message, revision) = if kind == cagents::repository::OperationKind::Rebase {
+                    let message = self.sidebar_state.commit_message_for(&key).to_owned();
+                    let revision =
+                        self.sidebar_state
+                            .submitted_commit_revision(&key, &message, false);
+                    (Some(message), revision)
+                } else {
+                    (None, None)
+                };
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Continue, revision)
                 else {
                     return ControlFlow::Break(Task::none());
                 };
-                let request = RepositoryRequest::Continue {
-                    worktree: key.canonical_path.clone(),
-                    kind,
-                    message,
-                };
+                let request = self.continue_request(&key, kind, message);
                 let action = MutationOperation::Continue(Some(kind));
                 self.mutation_task(key, operation, action, request, move |reply| {
                     let outcome = reply.and_then(RepositoryReply::into_mutation);
@@ -981,18 +1031,45 @@ impl Cagents {
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Commit, commit_revision) else {
                     return ControlFlow::Break(Task::none());
                 };
-                let request = CommitRequest {
-                    worktree: key.canonical_path.clone(),
-                    message,
-                };
-                let amends = self.commit_to_amend(&key).filter(|_| amend);
+                let request = self.commit_request(&key, message, amend);
                 self.mutation_task(
                     key,
                     operation,
                     MutationOperation::Commit,
-                    RepositoryRequest::Commit { request, amend, amends },
+                    request,
                     |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
                 )
+            }
+            SidebarAction::CommitAll { key, message } => {
+                let Some((selection, shown)) = self
+                    .source_control_model(&key)
+                    .map(|source| (source.commit_all_selection(), source.shown_checkout()))
+                    .filter(|(selection, _)| !selection.is_empty())
+                else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let commit_revision =
+                    self.sidebar_state.submitted_commit_revision(&key, &message, false);
+                let Some(operation) = self.begin_mutation(&key, MutationKind::Commit, commit_revision) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let worktree = key.canonical_path.clone();
+                self.mutation_work(key, operation, MutationOperation::Commit, move |cancellation| {
+                    match commit_all(
+                        worktree,
+                        message,
+                        selection,
+                        Some(shown),
+                        cancellation,
+                        cagents_source_control::answer_repository,
+                    ) {
+                        CommitAll::Refused(reason) => commit_report(Err(reason)),
+                        CommitAll::NotStaged(staged) => {
+                            (mutation_report(MutationOperation::Stage, staged), false)
+                        }
+                        CommitAll::Ran(outcome) => commit_report(outcome),
+                    }
+                })
             }
             SidebarAction::Push {
                 key,

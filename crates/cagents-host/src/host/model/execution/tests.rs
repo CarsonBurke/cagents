@@ -1733,7 +1733,7 @@ fn hand_message(
         idempotency_key: format!("{}{}", super::super::MESSAGE_RUN_KEY, message.id),
     };
     registry
-        .hand_message_to_agent(message.id, source.id(), &agent.origin, &request, now)
+        .hand_message_to_agent(message.id, source.id(), &agent.origin, &request, false, now)
         .unwrap()
 }
 
@@ -2111,6 +2111,98 @@ fn a_message_waits_for_a_free_agent_slot_then_becomes_a_run() {
     };
     assert_eq!(run.agent.id, accepted.agent.id);
     assert_eq!(message_state(&registry, &message), Mail::Delivered);
+}
+
+/// A follow-up isn't lost to its caller because every slot is taken: it waits
+/// without one, with what comes after it, and takes one once it is free.
+#[test]
+fn a_follow_up_waits_for_a_free_agent_slot() {
+    let (mut registry, directory, mut request) = fixture();
+    let idle = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    finish_capacity_run(&mut registry, &idle);
+    let mut others = Vec::new();
+    for index in 0..concurrency::DEFAULT_TOTAL {
+        request.idempotency_key = format!("other-{index}");
+        others.push(registry.submit_agent(&Origin::User, &request, 3).unwrap());
+    }
+    let submit = |registry: &mut Registry, key: &str| {
+        registry
+            .submit_agent_with_spec(
+                &Origin::User,
+                &follow_up(idle.agent.id, key),
+                Selection {
+                    waits_for_slot: true,
+                    ..Default::default()
+                },
+                None,
+                4,
+            )
+            .unwrap()
+    };
+    let first = submit(&mut registry, "first");
+    let second = submit(&mut registry, "second");
+    for waiting in [&first, &second] {
+        assert_eq!(waiting.run.state, State::Accepted);
+        assert_eq!(
+            waiting.run.result.diagnostic.as_deref(),
+            Some(crate::agent_execution::WAITS_FOR_SLOT)
+        );
+    }
+    let retry = submit(&mut registry, "first");
+    assert!(!retry.created);
+    assert_eq!(retry.run, first.run);
+    assert!(!registry.take_agent_slot(first.run.id).unwrap());
+    // Nor is either sent without one, whoever asks, as an agent's console or
+    // a finished sign-in does for the run it accepted.
+    for waiting in [&first, &second] {
+        assert!(!registry.claim_agent_dispatch(waiting, 5).unwrap());
+        assert!(registry.agent_run_is_queued(waiting.run.id).unwrap());
+    }
+
+    // A new agent is still refused, and what waits is not among the holders.
+    request.idempotency_key = "one-more".into();
+    let AcceptanceError::LimitReached(refusal) = registry
+        .submit_agent(&Origin::User, &request, 5)
+        .unwrap_err()
+    else {
+        panic!("a new agent is refused");
+    };
+    assert_eq!(refusal.running, concurrency::DEFAULT_TOTAL);
+    assert!(
+        refusal
+            .holders
+            .iter()
+            .all(|holder| holder.agent != idle.agent.id)
+    );
+
+    // The courier finds it, after a restart too.
+    drop(registry);
+    let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+    assert!(
+        registry
+            .queued_agent_runs()
+            .unwrap()
+            .iter()
+            .any(|queued| queued.run.id == first.run.id)
+    );
+    finish_capacity_run(&mut registry, &others[0]);
+    assert!(registry.take_agent_slot(first.run.id).unwrap());
+    for waiting in [&first, &second] {
+        let run = registry.agent_run(waiting.run.id).unwrap();
+        assert_eq!(run.result.diagnostic, None);
+    }
+    let ready = Accepted {
+        run: registry.agent_run(first.run.id).unwrap(),
+        ..first.clone()
+    };
+    assert!(registry.claim_agent_dispatch(&ready, 6).unwrap());
+    // It holds the slot it took, so the next is refused again.
+    assert!(matches!(
+        registry
+            .submit_agent(&Origin::User, &request, 6)
+            .unwrap_err(),
+        AcceptanceError::LimitReached(_)
+    ));
 }
 
 #[test]
@@ -3178,6 +3270,139 @@ fn process_retirement_commits_closed_agent_and_moved_pane_together() {
 }
 
 #[test]
+fn an_agent_is_found_by_its_conversation_before_and_after_it_started() {
+    let (mut registry, _directory, request) = fixture();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    registry.claim_agent_dispatch(&accepted, 2).unwrap();
+    let session = source();
+    let found = |registry: &Registry| {
+        registry
+            .agent_of_session(session.id())
+            .unwrap()
+            .map(|agent| agent.id)
+    };
+    assert_eq!(found(&registry), None);
+    registry
+        .reserve_agent_launch(accepted.agent.id, &session)
+        .unwrap();
+    assert_eq!(found(&registry), Some(accepted.agent.id));
+    registry
+        .bind_agent(accepted.agent.id, None, session.clone())
+        .unwrap();
+    assert_eq!(found(&registry), Some(accepted.agent.id));
+
+    // Resumed, the conversation starts in a session its agent isn't in yet.
+    let HostedSession::Chat(chat) = &session else {
+        unreachable!()
+    };
+    let successor = TerminalId::new();
+    registry
+        .prepare_chat_successor(successor, chat, None, |_| false)
+        .unwrap();
+    assert_eq!(
+        registry
+            .agent_of_session(successor)
+            .unwrap()
+            .map(|agent| agent.id),
+        Some(accepted.agent.id)
+    );
+}
+
+/// Reopened from the provider's own history, a conversation has a session
+/// that nothing links to the agent it was started for.
+#[test]
+fn an_agent_another_started_is_found_by_its_providers_conversation() {
+    use crate::model::{CardId, CardKind, TerminalContinuity, TerminalSession};
+
+    enum Kept {
+        Chat,
+        /// A terminal started to resume it.
+        Command,
+        /// A terminal seen in it after it started.
+        Pane,
+    }
+    let child = Origin::Child {
+        parent: Lineage(TerminalId::new()),
+    };
+    for (origin, kept) in [
+        (child.clone(), Kept::Chat),
+        (child.clone(), Kept::Command),
+        (child.clone(), Kept::Pane),
+        (Origin::User, Kept::Chat),
+        (Origin::User, Kept::Command),
+        (Origin::User, Kept::Pane),
+    ] {
+        let found = origin == child;
+        let (mut registry, _directory, request) = fixture();
+        let accepted = registry.submit_agent(&origin, &request, 1).unwrap();
+        registry.claim_agent_dispatch(&accepted, 2).unwrap();
+        let HostedSession::Chat(chat) = source() else {
+            unreachable!()
+        };
+        let conversation = chat.launch.session_id.clone().unwrap();
+        let mut terminal = TerminalSession {
+            id: chat.id,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            launch: chat.launch.recipe.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::Live {
+                host_session_id: chat.proof.as_ref().unwrap().host_session_id.clone(),
+                boot_id: chat.proof.as_ref().unwrap().boot_id.clone(),
+                host_incarnation: chat.proof.as_ref().unwrap().host_incarnation.clone(),
+            },
+        };
+        let resume = vec!["--resume".into(), conversation.clone()];
+        terminal.launch.arguments = match kept {
+            Kept::Command => resume,
+            _ => Vec::new(),
+        };
+        let session = match kept {
+            Kept::Chat => HostedSession::Chat(chat),
+            _ => HostedSession::Terminal(terminal.clone()),
+        };
+        registry
+            .reserve_agent_launch(accepted.agent.id, &session)
+            .unwrap();
+        registry
+            .bind_agent(accepted.agent.id, None, session)
+            .unwrap();
+        if matches!(kept, Kept::Pane) {
+            assert_eq!(registry.agent_started_with(&conversation).unwrap(), None);
+            terminal.resume_hint = Some(format!("claude --resume {conversation}"));
+            registry
+                .apply(&ModelEdit::SeedView {
+                    scope: accepted.agent.placement.clone(),
+                    panes: vec![crate::workspace_model::views::Pane {
+                        id: CardId::from_uuid(accepted.agent.id.as_uuid()),
+                        title: "Review".into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 0.5,
+                        kind: CardKind::Terminal(terminal),
+                        scope: None,
+                    }],
+                    closed: vec![],
+                })
+                .unwrap();
+        }
+        assert_eq!(registry.agent_of_session(TerminalId::new()).unwrap(), None);
+        assert_eq!(
+            registry
+                .agent_started_with(&conversation.to_uppercase())
+                .unwrap()
+                .map(|agent| agent.id),
+            found.then_some(accepted.agent.id)
+        );
+        assert_eq!(registry.agent_started_with("another").unwrap(), None);
+        assert_eq!(registry.agent_started_with("").unwrap(), None);
+    }
+}
+
+#[test]
 fn automatic_cleanup_waits_for_accepted_dispatch_and_bound_ownership_retirement() {
     let (mut registry, _directory, request) = fixture();
     assert!(registry.cleanup_execution_is_quiescent().unwrap());
@@ -4170,6 +4395,53 @@ fn a_claude_pane_that_drops_its_conversation_is_not_given_it_back() {
         })
         .unwrap();
     assert_eq!(saved_chat_pane(&registry, pane), (cleared, None));
+}
+
+/// An automation's run that stopped is only read again, so its pane names its
+/// conversation. One a person took over may have been cleared since its agent
+/// last saved an ID, so that ID may name the conversation they left.
+#[test]
+fn a_stopped_run_names_its_conversation_unless_a_person_took_it_over() {
+    use crate::workspace_model::views::Scope;
+    for taken_over in [false, true] {
+        let (mut registry, _directory, request) = fixture();
+        let automation = Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        };
+        let accepted = registry.submit_agent(&automation, &request, 1).unwrap();
+        let HostedSession::Chat(mut named) = source() else {
+            unreachable!()
+        };
+        named.native_continuity =
+            crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        let bound = HostedSession::Chat(named.clone());
+        registry
+            .bind_agent(accepted.agent.id, None, bound.clone())
+            .unwrap();
+        let mut unnamed = named.clone();
+        unnamed.launch.session_id = None;
+        let pane = crate::model::CardId::from_uuid(accepted.agent.id.as_uuid());
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: Scope::Channel(accepted.agent.channel().unwrap()),
+                panes: vec![chat_pane(pane, &unnamed)],
+                closed: vec![],
+            })
+            .unwrap();
+        if taken_over {
+            registry
+                .claim_agent_interaction(accepted.agent.id, None)
+                .unwrap();
+        }
+        assert_eq!(saved_chat_pane(&registry, pane).1, None);
+        assert!(registry.stop_agent_process(&bound, 2).unwrap());
+        assert!(registry.agent_process_ended(accepted.agent.id).unwrap());
+        let expected = if taken_over { unnamed } else { named.clone() };
+        assert_eq!(saved_chat_pane(&registry, pane).0, expected);
+        // Nor does the next start bring it back.
+        assert_eq!(registry.save_agent_pane_identities().written, Vec::new());
+        assert_eq!(saved_chat_pane(&registry, pane).0, expected);
+    }
 }
 
 /// The provider can name the thread while the launch is still pending,

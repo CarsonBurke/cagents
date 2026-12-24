@@ -653,7 +653,7 @@ mod tests {
             proof: proof.clone(),
             error: SaveError {
                 reason: "The session database is read-only.".into(),
-                diagnostics: "daemon rejected the request (Internal): fixture save refused".into(),
+                diagnostics: "fixture save refused".into(),
             },
         };
         let durable = Arc::make_mut(&mut app.durable);
@@ -1008,7 +1008,7 @@ mod tests {
             n.notice
                 .details
                 .as_deref()
-                .is_some_and(|s| s.contains("Internal"))
+                .is_some_and(|s| s.contains("fixture save refused"))
         }));
         let (operation, proof) = retry(&mut app, card, terminal);
         let result = Ok(Some(Box::new(saved_model(&app, card))));

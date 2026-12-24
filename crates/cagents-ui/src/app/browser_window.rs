@@ -63,6 +63,7 @@ mod tests {
             address_error: false,
             cursor: None,
             load_state: None,
+            title: None,
             document: None,
             find: None,
             zoom: cagents_browser::zoom::FULL,
@@ -82,11 +83,21 @@ mod tests {
 
     /// Opens a window for `page`'s page, and returns its pane.
     fn open(app: &mut Cagents, page: CardId) -> CardId {
+        open_with(app, page, false, Some(PageWindow::fixture()))
+    }
+
+    fn open_with(
+        app: &mut Cagents,
+        page: CardId,
+        background: bool,
+        window: Option<PageWindow>,
+    ) -> CardId {
         let before: HashSet<_> = app.durable.cards.iter().map(|card| card.id).collect();
         drop(app.update(Message::OpenPageWindow {
             opener: page,
             url: blank(),
-            window: PageWindow::fixture(),
+            background,
+            window,
         }));
         let opened = app
             .durable
@@ -158,13 +169,28 @@ mod tests {
         assert_eq!(app.workspace.focused(), Some(ids[3]));
     }
 
+    /// Links opened behind their page line up there, and the person reads on.
+    #[test]
+    fn a_link_opened_behind_its_page_leaves_the_keyboard_there() {
+        let (mut app, ids) = super::super::tests::four_terminals();
+        let page = ids[0];
+        drop(app.update(Message::FocusCard(page)));
+        let first = open_with(&mut app, page, true, None);
+        let second = open_with(&mut app, page, true, None);
+        assert_eq!(order(&app)[..4], [page, first, second, ids[1]]);
+        let saved: Vec<_> = app.durable.cards.iter().map(|card| card.id).collect();
+        assert_eq!(saved, order(&app));
+        assert_eq!(app.workspace.focused(), Some(page));
+    }
+
     #[test]
     fn a_window_whose_page_closed_opens_nothing() {
         let (mut app, ids) = super::super::tests::four_terminals();
         drop(app.update(Message::OpenPageWindow {
             opener: CardId::new(),
             url: blank(),
-            window: PageWindow::fixture(),
+            background: false,
+            window: Some(PageWindow::fixture()),
         }));
         assert_eq!(order(&app), ids);
         assert_eq!(app.durable.cards.len(), ids.len());
@@ -248,7 +274,8 @@ mod tests {
         drop(app.update(Message::OpenPageWindow {
             opener: ids[0],
             url: blank(),
-            window: PageWindow::fixture(),
+            background: false,
+            window: Some(PageWindow::fixture()),
         }));
         assert_eq!(order(&app), ids);
         let released = super::super::tests::ready_app_messages(app.update(Message::CancelDialog));

@@ -103,6 +103,19 @@ impl Cagents {
             | Action::SubmitDraftWithPermission(target, ..) => Some(*target),
             _ => action.mutation_target(),
         };
+        let draft_before = match &action {
+            Action::DictationDiscard(target) => Some(*target),
+            // Saves at once itself.
+            Action::DiscardClosedDraft(..) => None,
+            _ => mutation,
+        }
+        .map(|target| (target, self.draft_mark(target)));
+        // The file behind an attachment can change without the draft's own
+        // count of its edits.
+        let attached = matches!(
+            action,
+            Action::ImageSaved(..) | Action::AttachmentsPrepared(..) | Action::DropPrepared(..)
+        );
         let recovery_target = match &action {
             Action::CommandFinished(target, ..)
             | Action::StopCameLate(target, _)
@@ -190,6 +203,22 @@ impl Cagents {
         } else {
             task
         };
+        // Nothing else saves what is typed: a quiet window would hold a long
+        // message in memory alone until it was sent.
+        let task = match draft_before {
+            Some((target, before)) if attached || self.draft_mark(target) != before => {
+                // Written in, a placeholder is a chat that every window shows.
+                let save = if self.chat_ui.default_chats.contains(&target.card)
+                    && !self.chat_is_unused(target.card)
+                {
+                    self.save_navigation_soon()
+                } else {
+                    self.save_snapshot_soon()
+                };
+                Task::batch([task, save])
+            }
+            _ => task,
+        };
         let task = match reattach_answer {
             Some((target, refused, current)) => Task::batch([
                 task,
@@ -244,6 +273,13 @@ impl Cagents {
             ]);
         }
         task
+    }
+
+    /// What changes with the target's unsent message: the count of its edits
+    /// and how many attachments it holds.
+    fn draft_mark(&mut self, target: Target) -> Option<(u64, usize)> {
+        self.chat_runtime_mut(target)
+            .map(|runtime| (runtime.revision, runtime.attachments.len()))
     }
 
     /// Ties each refusal said during an update to the draft it left (see
@@ -1039,6 +1075,12 @@ impl Cagents {
             }
             Action::LocalDraftStartPermissionChecked(checked, result) => {
                 return self.local_draft_start_permission_checked(*checked, result);
+            }
+            Action::ProjectTrustChecked(checked) => {
+                return self.project_trust_checked(*checked);
+            }
+            Action::AnswerProjectTrust(target, trusted) => {
+                return self.answer_project_trust(target, trusted);
             }
             Action::ReadyAfterExitedQueue(target, source, messages, ready) => {
                 if matches!(self.chat_ui.phases.get(&target.card),
@@ -2148,7 +2190,7 @@ impl Cagents {
                 {
                     runtime.close_footer_menus();
                 }
-                if command_wakes_parked_chat(&command)
+                if command.resumes_parked()
                     && self
                         .chat_runtime(target)
                         .is_some_and(Runtime::can_send_after_idle_resume)
@@ -3198,12 +3240,14 @@ impl Cagents {
                             (Some(changes), Some(plan)) => {
                                 runtime.return_plan_changes(plan, changes);
                                 runtime.prepare_local_prompt();
+                                resave = true;
                             }
                             (Some(outgoing), None) => {
                                 let mut messages = vec![outgoing];
                                 messages.extend(runtime.commands.withdraw_messages());
                                 runtime.take_back_lined_up(messages);
                                 runtime.prepare_local_prompt();
+                                resave = true;
                             }
                             (None, _) if !pending.followups.is_empty() => {
                                 runtime.restore_followups();
@@ -3958,7 +4002,7 @@ impl Cagents {
                     .schedules_change_at()
                     .is_some_and(|at| at <= now)
                 {
-                    self.refresh_sidebar_channels();
+                    self.refresh_limit_rows();
                 }
             }
             Action::RelabelTimes => {
@@ -4579,18 +4623,21 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                // Offered only into an empty composer, for a turn still
-                // without an outcome: a draft written since is the reader's,
-                // and a turn begun since has made the question moot.
-                if !runtime.composer_is_untouched()
-                    || (runtime.finished_outcome() != view::TurnOutcome::Unknown
-                        && runtime.unanswered() != Some(unanswered::Unanswered::Unfinished))
+                // Offered only into an empty composer, for a chat that was cut
+                // off or whose turn is still without an outcome: a draft
+                // written since is the reader's, and a turn begun since has
+                // made the question moot.
+                let request = if let Some(request) = runtime.cut_off_request() {
+                    request
+                } else if runtime.composer_is_untouched()
+                    && (runtime.finished_outcome() == view::TurnOutcome::Unknown
+                        || runtime.unanswered() == Some(unanswered::Unanswered::Unfinished))
                 {
+                    chat::CHECK_AND_CONTINUE.into()
+                } else {
                     return Task::none();
-                }
-                runtime.replace_edited_draft(text_editor::Content::with_text(
-                    chat::CHECK_AND_CONTINUE,
-                ));
+                };
+                runtime.replace_edited_draft(text_editor::Content::with_text(&request));
                 // Sent as the reader's own message would be, so it is routed,
                 // queued or refused the same way, and a refusal leaves it in
                 // the composer to send.

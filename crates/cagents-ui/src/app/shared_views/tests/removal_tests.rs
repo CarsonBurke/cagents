@@ -2792,3 +2792,57 @@ fn a_deferred_removal_listed_in_two_views_closes_here_only() {
     app.publish_view_changes();
     assert!(removals_published(&published).is_empty());
 }
+
+/// The closes a window started again asks its views to take over.
+fn seeded_closes_after_a_restart(app: &mut Cagents) -> Vec<CardId> {
+    app.shared_views = State::for_workspace(&app.durable);
+    let (tx, published) = crate::app::workspace_model_sync::model_channel();
+    app.workspace_model_tx = tx;
+    app.publish_view_changes();
+    let seeds = std::iter::from_fn(|| published.try_recv().ok())
+        .filter_map(|request| match request.edit {
+            ModelEdit::SeedView { closed, .. } => Some(closed),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(!seeds.is_empty(), "the window offers its views again");
+    seeds.into_iter().flatten().collect()
+}
+
+/// A pane closed here because another window runs its terminal now stays
+/// there, also once this window has started again.
+#[test]
+fn a_pane_closed_here_only_stays_in_its_view_after_a_restart() {
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let (mut app, pane) = close_fixture(directory.path(), true, false);
+    drop(app.close_pane_here(pane.id));
+    if app.card_state(pane.id).unwrap().existence.is_open() {
+        drop(app.update(Message::CommitClose(pane.id)));
+    }
+    assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+    assert!(app.listed_in_registry(pane.id), "its view keeps it");
+    assert_eq!(seeded_closes_after_a_restart(&mut app), []);
+}
+
+/// A close no view heard of goes out with the next seed, but only for what
+/// closed: a pane another window has given a new terminal stays.
+#[test]
+fn a_seed_closes_only_the_terminal_that_closed_here() {
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    for replaced in [false, true] {
+        let (mut app, pane) = close_fixture(directory.path(), true, false);
+        app.card_state_mut(pane.id).unwrap().existence = Existence::Closed {
+            tombstone: crate::model::Tombstone {
+                operation_id: None,
+                closed_at_unix_ms: 1,
+                reason: Some("closed by user".into()),
+            },
+        };
+        if replaced {
+            app.workspace_model.views[0].panes[0].kind = moving_terminal_kind();
+        }
+        let closed = seeded_closes_after_a_restart(&mut app);
+        let expected = if replaced { vec![] } else { vec![pane.id] };
+        assert_eq!(closed, expected, "replaced {replaced}");
+    }
+}

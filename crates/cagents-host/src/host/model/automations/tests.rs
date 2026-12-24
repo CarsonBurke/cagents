@@ -1188,6 +1188,92 @@ fn attention_staging_failure_rolls_back_direct_start_failure_and_dispatch_cancel
     }
 }
 
+/// Nothing else tells of a precheck that never answered: there is no agent
+/// whose run failed, and the automation stays on to fail so again.
+#[test]
+fn a_scheduled_precheck_that_fails_makes_one_notice_a_day() {
+    use crate::host::{automations::precheck::Outcome, model::automation_sign_ins::Missed};
+    const HOUR: u64 = 60 * 60 * 1_000;
+    let at = |hour: u64| Occurrence {
+        due_ms: hour * HOUR,
+        local: format!("hour {hour}"),
+    };
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.precheck = Some(crate::automations::Precheck {
+        command: "git fetch".into(),
+        timeout_seconds: 30,
+    });
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let id = automation.id;
+    let enabled = registry
+        .set_automation_enabled(id, 1, Some(at(1)), true, 200)
+        .unwrap();
+    let run = |registry: &mut Registry, hour: u64, state, skip| {
+        let claim = registry
+            .claim_automation(
+                id,
+                enabled.execution_revision,
+                registry.automation(id).unwrap().next.as_ref(),
+                crate::automations::Trigger::Scheduled {
+                    occurrence: at(hour),
+                },
+                Some(at(hour + 1)),
+                false,
+                None,
+                hour * HOUR,
+            )
+            .unwrap();
+        registry
+            .finish_automation_precheck(
+                claim.firing.id,
+                Outcome::Stopped {
+                    state,
+                    skip,
+                    diagnostic: "The command timed out".into(),
+                },
+                hour * HOUR + 1,
+            )
+            .unwrap();
+        let told = registry.untold_wait(hour * HOUR + 1).unwrap();
+        if let Some(told) = &told {
+            registry.told_of_wait(told).unwrap();
+        }
+        told.map(|told| told.missed)
+    };
+    // One that says no was asked, and answered.
+    let no = Some(crate::automations::SkipReason::PrecheckExit);
+    assert_eq!(run(&mut registry, 1, FiringState::Skipped, no), None);
+    assert_eq!(
+        run(&mut registry, 2, FiringState::Failed, None),
+        Some(Some(Missed::Failed))
+    );
+    assert_eq!(run(&mut registry, 3, FiringState::Failed, None), None);
+    // Nor do the many of a short interval push out that the reader was told.
+    let tx = registry.db.transaction().unwrap();
+    tx.execute(
+        "INSERT OR IGNORE INTO automation_precheck_history_cleanup(firing, revision, evidence)
+         SELECT id, revision, 'retired' FROM automation_firings",
+        [],
+    )
+    .unwrap();
+    history::prune(&tx, Some(id), 4 * HOUR, 1).unwrap();
+    let left: usize = tx
+        .query_row("SELECT count(*) FROM automation_firings", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(left, 2, "the one told of, and the newest");
+    tx.commit().unwrap();
+    assert_eq!(run(&mut registry, 4, FiringState::Failed, None), None);
+    // The next night's fails a little sooner than that of the night before.
+    assert_eq!(
+        run(&mut registry, 25, FiringState::Failed, None),
+        Some(Some(Missed::Failed))
+    );
+}
+
 /// The reader hears of an automation's missed runs once a day, unless the
 /// latest of them still runs, or its automation is gone.
 #[test]
@@ -1217,7 +1303,12 @@ fn a_missed_run_makes_one_notice_a_day() {
     let missed = miss(&mut registry, 3, 5, 4 * HOUR);
     let told = registry.untold_wait(4 * HOUR).unwrap().expect("a notice");
     assert_eq!(told.automation, id);
-    assert_eq!(told.skipped, Some(SkipReason::MissedDeadline));
+    assert_eq!(
+        told.missed,
+        Some(crate::host::model::automation_sign_ins::Missed::Skipped(
+            SkipReason::MissedDeadline
+        ))
+    );
     assert_eq!(
         told.evidence_key(),
         format!("automation:{id}:skipped:{}:{}", missed.id, 4 * HOUR)
@@ -4654,3 +4745,40 @@ include!("history_tests.rs");
 include!("slot_wait_tests.rs");
 include!("placement_tests.rs");
 include!("steward_tests.rs");
+
+/// A page of runs carries a line of what each finished one said, which is
+/// read for the page and not saved with the run.
+#[test]
+fn a_page_of_runs_says_what_each_finished_one_said() {
+    use crate::agent_execution::ResultSummary;
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, firing, _) = completed_run(&mut registry, definition);
+    let mut run = registry.agent_run(firing.run.unwrap()).unwrap();
+    let said = |registry: &Registry| {
+        let page = registry
+            .automation_history(Some(automation.id), None, 10)
+            .unwrap();
+        page.firings[0].said.clone()
+    };
+    assert_eq!(said(&registry), None, "it said nothing");
+
+    run.result = ResultSummary {
+        text: "## Triage\n\nLabelled **4** issues.\n\n| Issue | Label |\n|---|---|\n| #1 | bug |"
+            .into(),
+        ..Default::default()
+    };
+    registry
+        .db
+        .execute(
+            "UPDATE agent_runs SET record=?2 WHERE id=?1",
+            rusqlite::params![run.id.to_string(), encode(&run).unwrap()],
+        )
+        .unwrap();
+    assert!(said(&registry).unwrap().contains("Labelled 4 issues."));
+    let saved = registry
+        .automation_run_detail(firing.id)
+        .unwrap()
+        .firing
+        .said;
+    assert_eq!(saved, None);
+}

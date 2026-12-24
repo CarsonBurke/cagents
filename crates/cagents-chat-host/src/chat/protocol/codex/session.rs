@@ -1163,6 +1163,7 @@ impl Codex {
             return Ok(());
         }
         self.queue_listing.clear();
+        self.queue_inputs.clear();
         self.queue_cursors.clear();
         self.queue_stale = false;
         self.call(
@@ -1180,6 +1181,7 @@ impl Codex {
             }
             let id = string(entry, "id")?.to_owned();
             let inputs = array(entry, "input")?;
+            self.queue_inputs.push(hooks::Queued::read(entry)?);
             let mut parts = Vec::new();
             let mut attachments = Vec::new();
             let mut has_unnamed_image = false;
@@ -1306,8 +1308,11 @@ impl Codex {
         } else if self.queue_stale {
             self.read_queue(step)?;
         } else {
+            self.submissions
+                .listed(std::mem::take(&mut self.queue_inputs));
             step.events
                 .push(Event::QueueChanged(std::mem::take(&mut self.queue_listing)));
+            self.tell_blocked_messages(step)?;
         }
         Ok(())
     }
@@ -1964,11 +1969,22 @@ impl Codex {
         self.ready = false;
         self.attached = false;
         self.subagent_waiting = false;
-        self.subagent_detail = "Agent disconnected".into();
+        self.subagent_detail = if method == "thread/deleted" {
+            "Removed by Codex"
+        } else {
+            "Agent disconnected"
+        }
+        .into();
         step.events.push(Event::Ready(false));
         let interrupted = self.activity.is_busy();
         self.activity.end_turn();
         self.activity.set_reserved(false);
+        // Nothing more comes of what it had under way.
+        if let Err(error) = self.queue_unlisted(step) {
+            tracing::debug!(%error, "Could not show a message a Codex hook blocked");
+        }
+        self.submissions = Default::default();
+        self.stop_active_items(step);
         self.compaction_starting = false;
         if scoped
             && self
@@ -1989,7 +2005,12 @@ impl Codex {
         self.invalidate(step);
         if !self.is_child {
             step.events.push(Event::Error {
-                message: format!("Codex {method}; reconnect explicitly"),
+                message: if method == "thread/deleted" {
+                    "Codex deleted this conversation."
+                } else {
+                    "Codex closed this conversation. Reconnect to go on with it."
+                }
+                .into(),
                 fatal: true,
             });
         } else if interrupted {
@@ -2182,15 +2203,18 @@ impl Codex {
             }
             return Ok(());
         }
-        if self.requests.len() < MAX_PENDING {
+        if self.requests.is_empty() {
             self.request_limit_notified = false;
-        } else if !self.requests.contains_key(&id) {
+        }
+        if self.requests.len() >= MAX_PENDING && !self.requests.contains_key(&id) {
             step.writes.push(json!({"id":frame["id"],"error":{
                 "code":SERVER_OVERLOADED,"message":"Too many pending Codex requests"
             }}));
             if !std::mem::replace(&mut self.request_limit_notified, true) {
                 step.events.push(session_notice(
-                    "Codex couldn’t show a new request because too many are pending.".into(),
+                    "Codex asked for more than can wait at once, so its newest requests were \
+                     declined. Answer the ones here to make room."
+                        .into(),
                 ));
             }
             return Ok(());
@@ -2297,7 +2321,7 @@ impl Codex {
                             .into(),
                     );
                     let folder = crate::chat::readable::value(&params["grantRoot"]);
-                    beyond_parts.push_str(&format!("\nRequested root:\n{folder}"));
+                    beyond_parts.push_str(&format!("\nAsks to write in:\n{folder}"));
                     subject.detail("Asks to write in", folder);
                 }
                 subject.unshown = unshown.join(" ");

@@ -28,6 +28,13 @@ interface LineChannel {
      * there. What the phone writes says nothing of the kind.
      */
     val lastActivity: TimeMark? get() = null
+
+    /**
+     * When the network last took bytes of a line being written, if this
+     * channel can tell. A long line on a slow link takes a while to leave;
+     * while it does, the connection is alive.
+     */
+    val lastWritten: TimeMark? get() = null
 }
 
 /**

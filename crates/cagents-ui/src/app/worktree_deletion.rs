@@ -234,7 +234,6 @@ pub(super) enum BranchOutcome {
 /// Where a finished deletion saved a worktree's unsaved work, and what it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Saved {
-    files: bool,
     /// Commits no branch holds, which the snapshot's first parent keeps.
     commits: bool,
     /// `None` when the answer that named it was lost.
@@ -249,7 +248,6 @@ impl Saved {
         };
         let files = inspection.staged + inspection.modified + inspection.untracked > 0;
         (files || unreachable).then_some(Self {
-            files,
             commits: unreachable,
             refname,
         })
@@ -446,13 +444,18 @@ pub(super) struct Consequences {
 }
 
 /// The branch that can go with the worktree: every commit on it is also
-/// somewhere else.
+/// somewhere else. One that landed on itself, as the default branch does on
+/// its remote, is what work lands on and stays.
 pub(super) fn landed_branch(review: &Review) -> Option<&str> {
-    review
+    let inspection = review
         .inspection()
-        .filter(|inspection| inspection.verdict == Verdict::Landed)?
-        .branch
-        .as_deref()
+        .filter(|inspection| inspection.verdict == Verdict::Landed)?;
+    inspection.branch.as_deref().filter(|branch| {
+        inspection
+            .landed_in
+            .as_deref()
+            .is_none_or(|landed| !crate::repository::is_ref_of_branch(landed, branch))
+    })
 }
 
 /// Whether the branch goes too unless the person says otherwise: its pull
@@ -596,18 +599,12 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
 /// fill again.
 fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<String> {
     let disposable = crate::repository::default_disposable_ignored_directories();
-    let notable = inspection
-        .ignored
-        .iter()
-        .filter(|entry| {
-            let name = Path::new(&entry.path).file_name();
-            !(entry.directory
-                && name.is_some_and(|name| disposable.iter().any(|other| name == other.as_str())))
-        })
-        .map(|entry| entry.path.as_str())
-        .collect::<Vec<_>>();
     // Only the first entries are listed; what the rest are is unknown.
-    let unlisted = (inspection.ignored_total as usize).saturating_sub(inspection.ignored.len());
+    let (notable, unlisted) = crate::repository::ignored_beyond(
+        &disposable,
+        &inspection.ignored,
+        inspection.ignored_total,
+    );
     if notable.is_empty() && unlisted > 0 {
         return Some(format!(
             "{} will be lost.",
@@ -851,23 +848,21 @@ pub(super) fn with_retrieval(
             .collect::<String>();
         (!lines.is_empty()).then(|| format!("{heading}{lines}"))
     };
+    // The snapshots are on the computer this window shows, which these commands
+    // have to reach from wherever they are run. A device's name may start with a
+    // dash.
+    let program = crate::device::selected().map_or_else(
+        || "cagents".to_owned(),
+        |device| format!("cagents --device={}", device.name),
+    );
     let details = [
+        lines("To bring a worktree back with its work, run:", &|saved| {
+            let refname = saved.refname.as_ref()?;
+            let name = refname.rsplit('/').next().unwrap_or(refname);
+            Some(format!("{program} work restore {name}"))
+        }),
         lines(
-            "To get commits back, run this in the repository with a new branch name:",
-            &|saved| {
-                let refname = saved.refname.as_ref().filter(|_| saved.commits)?;
-                Some(format!("git branch NAME {refname}^1"))
-            },
-        ),
-        lines(
-            "To get changes back, run this in a checkout of their branch:",
-            &|saved| {
-                let refname = saved.refname.as_ref().filter(|_| saved.files)?;
-                Some(format!("git stash apply --index {refname}"))
-            },
-        ),
-        lines(
-            "To find these snapshots, run cagents work snapshots:",
+            &format!("To find these snapshots, run {program} work snapshots:"),
             &|saved| {
                 saved
                     .refname

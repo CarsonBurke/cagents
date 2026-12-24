@@ -281,7 +281,7 @@ fn an_agents_page_is_titled_for_its_agent() {
     // Closed or forgotten, it is an ordinary page again.
     app.workspace_model.browser_agents.clear();
     drop(app.settle_browser_agents());
-    assert_eq!(app.card_display_title(&state), browser_host::TITLE);
+    assert_eq!(app.card_display_title(&state), "example.test");
     assert!(app.browser_agent_indicator(card, browser).is_none());
 }
 
@@ -642,6 +642,15 @@ fn a_take_over_by_a_press_says_so_and_offers_the_page_back() {
 #[cfg(target_os = "linux")]
 fn running_agent_page() -> (Cagents, CardId, BrowserId) {
     let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
+    let profile = profile(app.workspace_model.browser_agents[0].lineage);
+    run_page(&mut app, card, profile);
+    drop(app.settle_browser_agents());
+    (app, card, browser)
+}
+
+/// Runs `card`'s page in `profile`, or the person's.
+#[cfg(target_os = "linux")]
+fn run_page(app: &mut Cagents, card: CardId, profile: Option<crate::browser::Profile>) {
     let page = Url::parse("https://example.test/").unwrap();
     app.cards.insert(
         card,
@@ -654,18 +663,175 @@ fn running_agent_page() -> (Cagents, CardId, BrowserId) {
             address_error: false,
             cursor: None,
             load_state: None,
+            title: None,
             document: None,
             find: None,
             zoom: cagents_browser::zoom::FULL,
             dialog: None,
-            profile: profile(app.workspace_model.browser_agents[0].lineage),
-            driven: true,
+            driven: profile.is_some(),
+            profile,
             agent_connected: false,
             opener: None,
         })),
     );
+}
+
+/// The person's own page, running.
+#[cfg(target_os = "linux")]
+fn running_persons_page() -> (Cagents, CardId) {
+    let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
+    app.workspace_model.browser_agents.clear();
+    app.browser_agents.recorded_persons(browser);
+    run_page(&mut app, card, None);
     drop(app.settle_browser_agents());
-    (app, card, browser)
+    drop(app.sync_chrome());
+    (app, card)
+}
+
+#[cfg(target_os = "linux")]
+fn report(app: &mut Cagents, card: CardId, event: crate::browser::BrowserEvent) {
+    drop(app.handle_browser_event(card, event));
+}
+
+#[cfg(target_os = "linux")]
+fn report_title(app: &mut Cagents, card: CardId, title: &str) {
+    let title = Some(title.to_owned()).filter(|title| !title.is_empty());
+    report(app, card, crate::browser::BrowserEvent::TitleChanged(title));
+}
+
+/// A page writes its own title, which can hold a message's subject or a
+/// token: it is for the eyes at this window's tab.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_title_shows_in_its_tab_and_reaches_nothing_else() {
+    let (mut app, card) = running_persons_page();
+    let before = app.durable.clone();
+    report_title(&mut app, card, "Reset code 4711");
+
+    let chrome = &app.card_chrome[&card];
+    assert_eq!(chrome.tab_title(), "Reset code 4711");
+    // Each with the address, which the page can't write.
+    for tab in [
+        &chrome.tooltip,
+        &chrome.focused_name,
+        &chrome.unfocused_name,
+    ] {
+        assert!(tab.contains("Reset code 4711"), "{tab}");
+        assert!(tab.contains("example.test"), "{tab}");
+    }
+    assert!(chrome.close_name.contains("Reset code 4711"));
+    // A page that keeps changing its title, as one that counts its unread
+    // messages, moves no tab.
+    let width = chrome.title_width;
+    report_title(&mut app, card, "(1) New message, and more");
+    assert_eq!(app.card_chrome[&card].title_width, width);
+    report_title(&mut app, card, "Reset code 4711");
+
+    // What is saved, and so what is sent to the daemon, is untouched.
+    assert_eq!(app.durable, before);
+    assert!(!app.reported_title_save.cards.contains(&card));
+    let state = app.card_state(card).unwrap();
+    let pane = Pane::from_card(state, None).unwrap();
+    // What names a pane elsewhere: the strip, the sidebar, notices and
+    // dialogs, the switcher and the palette, the window and other clients.
+    let strip = &app.workspace.card(card).unwrap().accessible_name;
+    for name in [
+        app.card_display_title(state),
+        app.card_own_title(state),
+        app.pane_row_title(state),
+        &app.repository_chrome(state),
+        &app.slot_card_title(card),
+        &app.card_chrome[&card].title,
+        strip,
+        &app.core.window.header_title,
+        pane.shown_title(),
+    ] {
+        assert_eq!(name, "example.test");
+    }
+    assert!(!app.card_chrome[&card].resize_name.contains("4711"));
+    assert!(!format!("{:?} {:?}", app.durable, app.workspace_model).contains("4711"));
+
+    // A name someone gave the pane shows over it.
+    app.chrome_ui.user_titles.insert(card, "Mail".into());
+    drop(app.sync_chrome());
+    assert_eq!(app.card_chrome[&card].tab_title(), "Mail");
+    app.chrome_ui.user_titles.remove(&card);
+    drop(app.sync_chrome());
+    assert_eq!(app.card_chrome[&card].tab_title(), "Reset code 4711");
+
+    // It goes with the page that wrote it.
+    app.cards.remove(&card);
+    drop(app.sync_chrome());
+    assert_eq!(app.card_chrome[&card].tab_title(), "example.test");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_page_known_to_be_the_persons_shows_its_title() {
+    let (mut app, card, _) = running_agent_page();
+    drop(app.sync_chrome());
+    report_title(&mut app, card, "Reset code 4711");
+    assert_eq!(app.card_chrome[&card].tab_title(), "Ada \u{b7} Browser");
+    set_control(&mut app, BrowserControl::Person);
+    drop(app.sync_chrome());
+    assert_eq!(app.card_chrome[&card].tab_title(), "Ada \u{b7} Browser");
+
+    // Whose it is isn't known yet.
+    let (mut app, card, _) = app_with_agent_page(BrowserControl::Agent);
+    app.workspace_model.browser_agents.clear();
+    app.browser_agents.forget_registry();
+    run_page(&mut app, card, None);
+    drop(app.sync_chrome());
+    report_title(&mut app, card, "Reset code 4711");
+    assert_eq!(app.card_chrome[&card].tab_title(), "example.test");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tab_shows_a_page_title_cleaned() {
+    let (mut app, card) = running_persons_page();
+    let long = "a".repeat(5_000);
+    for (reported, shown) in [
+        ("Docs", "Docs"),
+        (" Two\nlines\u{7}\u{202e} \t here ", "Two lines here"),
+        (&long, &long[..crate::names::MAX_CARD_NAME_CHARS]),
+        ("example.test: Home", "example.test: Home"),
+        ("", "example.test"),
+        ("\u{202e}\u{200b}", "example.test"),
+    ] {
+        report_title(&mut app, card, reported);
+        assert_eq!(app.card_chrome[&card].tab_title(), shown, "{reported}");
+    }
+
+    // A page without a title takes the last one's away.
+    report_title(&mut app, card, "Docs");
+    report_title(&mut app, card, "");
+    assert_eq!(app.card_chrome[&card].tab_title(), "example.test");
+    let to = Url::parse("http://localhost:5173/?token=s").unwrap();
+    report(&mut app, card, crate::browser::BrowserEvent::UrlChanged(to));
+    drop(app.sync_chrome());
+    assert_eq!(app.card_chrome[&card].tab_title(), "localhost:5173");
+    assert_eq!(app.card_state(card).unwrap().title, "localhost:5173");
+}
+
+/// Earlier builds saved a page's title as its pane's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_saved_page_title_gives_way_to_the_site_when_the_page_loads() {
+    let (mut app, card) = running_persons_page();
+    app.card_state_mut(card).unwrap().title = "Reset code 4711".into();
+    let state = app.card_state(card).unwrap();
+    assert_eq!(
+        Pane::from_card(state, None).unwrap().shown_title(),
+        "example.test"
+    );
+    let same = Url::parse("https://example.test/").unwrap();
+    report(
+        &mut app,
+        card,
+        crate::browser::BrowserEvent::UrlChanged(same),
+    );
+    assert_eq!(app.card_state(card).unwrap().title, "example.test");
 }
 
 #[cfg(target_os = "linux")]

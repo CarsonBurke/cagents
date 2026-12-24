@@ -14,14 +14,7 @@ use crate::{
 const FIXTURE: &str = "CAGENTS_INPUT_UPGRADE_FIXTURE";
 const FIXTURE_TEST: &str = "CAGENTS_INPUT_UPGRADE_TEST";
 const FIXTURE_SCOPE: &str = "CAGENTS_INPUT_UPGRADE_SCOPE";
-struct EvidenceDirectory(Option<tempfile::TempDir>);
-impl Drop for EvidenceDirectory {
-    fn drop(&mut self) {
-        if let Some(directory) = self.0.take() {
-            let _ = directory.keep();
-        }
-    }
-}
+
 fn isolated(name: &str) -> bool {
     if let Some(root) = std::env::var_os(FIXTURE) {
         assert_eq!(std::env::var(FIXTURE_TEST).as_deref(), Ok(name));
@@ -43,7 +36,7 @@ fn isolated(name: &str) -> bool {
     }
     let directory = fixture_test::root("ic-", &std::env::temp_dir());
     let root = directory.path().to_owned();
-    let _evidence = EvidenceDirectory(Some(directory));
+    let _evidence = crate::test_fixture::KeptOnFailure::new(directory);
     crate::secure_file::prepare_private_directory(&root.join("tmp")).unwrap();
     let selector = format!("host::state::bounded_input_upgrade_tests::{name}");
     let command = fixture_test::exact(
@@ -1471,8 +1464,11 @@ fn reviewing_an_update_leaves_a_streaming_terminal_untouched() {
             .unwrap()
             .ends_with(b"STREAM_DONE\r\n")
     });
+    // The log opens with the terminal's size, which nothing changed.
+    let recorded = fs::read(root.join("stream.log")).unwrap();
+    let size = recorded.iter().position(|&byte| byte == b'\x07').unwrap();
     assert!(
-        fs::read(root.join("stream.log")).unwrap() == expected,
+        recorded[size + 1..] == expected,
         "the terminal's recorded output differs from what its program wrote"
     );
     assert_eq!(handle.close_checked(true), TerminalCloseResult::Closed);

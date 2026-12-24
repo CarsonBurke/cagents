@@ -781,7 +781,7 @@ async fn unavailable_explicit_file_protection_replaces_pixels_and_fences_old_rea
 }
 use std::collections::BTreeSet;
 
-use crate::lsp::{LspRange, LspSnippet, LspSnippetStop};
+use crate::lsp::{LspCompletionEdit, LspRange, LspSnippet, LspSnippetStop};
 use crate::model::ProjectId;
 
 /// A runtime whose working-tree comparison describes the live buffer.
@@ -4802,13 +4802,12 @@ fn annotation_measurement_uses_natural_layout_and_preserves_child_interaction() 
         mode: DiffMode::Inline,
         layout_revision: 4,
         review_revision: (2, 3),
-        row_height: DIFF_ROW_HEIGHT,
         expected_leading: 0.0,
         expected: BTreeMap::from([(8, 99.0), (20, 80.0)]),
         // Row 8's removed discussion is deliberately absent. An offscreen
         // discussion retains its last measured height until it mounts.
         retained: BTreeMap::from([(20, 80.0)]),
-        slots: vec![(0, None), (1, Some(2))],
+        slots: vec![(0, None), (1, Some((2, DIFF_ROW_HEIGHT)))],
         pending_anchor: false,
     });
     let mut tree = Tree::new(element.as_widget());
@@ -6902,8 +6901,7 @@ fn diff_rows_lay_out_at_the_editor_size_and_line_height() {
                 None,
                 &palette,
                 44.0,
-                code_width,
-                0.0,
+                DrawnCode::one_line(code_width, 0.0),
                 None,
                 typography,
             ),
@@ -6913,8 +6911,7 @@ fn diff_rows_lay_out_at_the_editor_size_and_line_height() {
                 None,
                 &palette,
                 44.0,
-                code_width,
-                0.0,
+                DrawnCode::one_line(code_width, 0.0),
                 None,
                 typography,
             ),
@@ -9401,6 +9398,66 @@ fn a_completion_whose_edits_overlap_is_refused_rather_than_half_applied() {
 }
 
 #[test]
+fn a_servers_layout_is_one_step_that_leaves_the_caret_on_its_text() {
+    let edit = |from: (u32, u32), to: (u32, u32), new_text: &str| LspTextEdit {
+        range: LspRange::new(
+            LspPosition::new(from.0, from.1),
+            LspPosition::new(to.0, to.1),
+        ),
+        new_text: new_text.into(),
+    };
+    let text = "fn a(){\r\nb( );\r\n}\r\n";
+    let laid_out = "fn a() {\r\n    b();\r\n}\r\n";
+    for edits in [
+        // Each change by itself, as rust-analyzer answers.
+        vec![
+            edit((0, 6), (0, 6), " "),
+            edit((1, 0), (1, 0), "    "),
+            edit((1, 2), (1, 3), ""),
+        ],
+        // The whole text again, as others do, which moves the caret alike.
+        vec![edit((0, 0), (3, 0), "fn a() {\n    b();\n}\n")],
+    ] {
+        let card = CardId::new();
+        let (mut runtime, _) = RepositoryRuntime::lsp_open_fixture(card, text);
+        drop(runtime.take_lsp_intents());
+        assert!(runtime.move_cursor_to(LspPosition::new(1, 4)));
+        assert!(runtime.apply_formatting(&edits));
+        assert_eq!(buffer_text(&runtime), laid_out);
+        assert_eq!(runtime.cursor_position(), Some(LspPosition::new(1, 7)));
+        assert_eq!(runtime.take_lsp_intents().len(), 1);
+        // Text that is laid out already is not an edit.
+        assert!(!runtime.apply_formatting(&[edit((0, 0), (0, 2), "fn")]));
+        assert!(!runtime.apply_formatting(&[]));
+        assert!(runtime.take_lsp_intents().is_empty());
+        let _ = runtime.update(RepositoryAction::Undo { card });
+        assert_eq!(buffer_text(&runtime), text);
+        assert!(!runtime.is_dirty());
+    }
+}
+
+/// Past the number of changes made one by one, a line added above still moves
+/// the caret with its text.
+#[test]
+fn a_caret_keeps_its_line_through_thousands_of_changes() {
+    let text = |changed: &str| {
+        (0..6000)
+            .map(|line| format!("{line}{}\n", if line % 2 == 0 { changed } else { "" }))
+            .collect::<String>()
+    };
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::lsp_open_fixture(card, &text(" ;"));
+    assert!(runtime.move_cursor_to(LspPosition::new(4001, 2)));
+    let laid_out = format!("added\n{}", text(";"));
+    assert!(runtime.apply_formatting(&[LspTextEdit {
+        range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(6000, 0)),
+        new_text: laid_out.clone(),
+    }]));
+    assert_eq!(buffer_text(&runtime), laid_out);
+    assert_eq!(runtime.cursor_position(), Some(LspPosition::new(4002, 2)));
+}
+
+#[test]
 fn a_snippet_completion_inserts_its_literal_text() {
     let card = CardId::new();
     let (mut runtime, _) = RepositoryRuntime::lsp_open_fixture(card, "    prin\n");
@@ -10446,7 +10503,7 @@ fn assert_wrap_reflows(name: &str, steps: &[(crate::settings::EditorWrap, u32)])
 
     for &(wrap, expected_line) in steps {
         let cursor = runtime.cursor_position();
-        runtime.set_wrap(wrap);
+        drop(runtime.set_wrap(wrap));
         assert_eq!(runtime.cursor_position(), cursor);
         drop(runtime.update(RepositoryAction::EditorAction {
             card,
@@ -15399,11 +15456,210 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
             "Unstaged changes",
             "Last commit changes",
             "Side-by-side diff",
+            "Wrap long lines",
             "Next change",
         ] {
             assert!(names.iter().any(|name| name == expected), "{names:?}");
         }
     }
+}
+
+/// Runs a measurement as the pane does, without a runtime to run its task.
+fn wrap_diff_at(runtime: &mut RepositoryRuntime, card: CardId, available: f32) {
+    assert!(runtime.needs_diff_wrap(available));
+    drop(runtime.update(RepositoryAction::MeasureDiffWrap { card, available }));
+    let measured = runtime.measured_diff_wrap().expect("a measurement");
+    drop(runtime.update(RepositoryAction::DiffWrapMeasured {
+        card,
+        measured: Box::new(measured),
+    }));
+    assert!(!runtime.needs_diff_wrap(available));
+}
+
+#[test]
+fn a_wrapped_comparison_draws_every_line_in_the_height_it_was_given() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{layout, widget::Tree};
+    let card = CardId::new();
+    let long = "let answer = compute(first_argument, second_argument, third_argument); ".repeat(4);
+    let unbroken = "x".repeat(300);
+    let old = format!("short\n{long}\nkept\n");
+    let new = format!("short\n{long}changed\n{unbroken}\n\u{6f22}\u{5b57}{long}\nkept\n");
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(RenderedDiff::Text {
+            model: crate::diff_view::build_diff(&old, &new).into(),
+            old_label: "Index".into(),
+            new_label: "Working tree".into(),
+        }),
+    );
+    let renderer = headless_renderer();
+    let typography = runtime.diff_typography();
+    let palette = DiffPalette::new(&cosmic::theme::active());
+    drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+    for mode in [DiffMode::Inline, DiffMode::Split] {
+        drop(runtime.update(RepositoryAction::ApplyDiffMode {
+            card,
+            split: mode == DiffMode::Split,
+        }));
+        wrap_diff_at(&mut runtime, card, 300.4);
+        let layout = runtime.diff_layout().unwrap();
+        let rows = layout.rows(mode);
+        let model = runtime.diff_model().unwrap();
+        let mut wrapped = 0;
+        for row in 0..model.row_count(mode) {
+            let mut lines = 1;
+            for text in model.row_texts(mode, row).into_iter().flatten() {
+                // The very text a row draws, free to take the height it needs.
+                let mut code: Element<'_, RepositoryAction> =
+                    crate::text_selection::rich(styled_line_spans::<()>(
+                        text,
+                        &[],
+                        &[],
+                        DiffRowKind::Context,
+                        &palette,
+                        Some(typography.font.family),
+                    ))
+                    .size(typography.size)
+                    .font(typography.font)
+                    .line_height(typography.line_box())
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .into();
+                let mut tree = Tree::new(code.as_widget());
+                let node = code.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(300.0, f32::INFINITY)),
+                );
+                lines = lines.max((node.bounds().height / typography.line_height).round() as u16);
+            }
+            assert_eq!(
+                rows.lines(layout.folded(mode).display(row)),
+                lines,
+                "{mode:?} row {row}"
+            );
+            wrapped += usize::from(lines > 1);
+        }
+        assert!(wrapped >= 3, "{mode:?} wrapped {wrapped}");
+    }
+}
+
+#[test]
+fn wrapping_keeps_the_line_the_reader_is_on() {
+    let card = CardId::new();
+    let long = "word ".repeat(60);
+    let old = "kept\n".repeat(3);
+    let new: String = (0..60).map(|line| format!("{line} {long}\n")).collect();
+    let state = |new: &str| {
+        DiffState::ready(RenderedDiff::Text {
+            model: crate::diff_view::build_diff(&old, new).into(),
+            old_label: "Index".into(),
+            new_label: "Working tree".into(),
+        })
+    };
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.set_diff_state(DiffBasis::IndexToWorktree, state(&new));
+    runtime.pending_diff_anchor = None;
+    runtime.diff_scroll_seen.set(None);
+    let line_height = runtime.diff_typography().line_height;
+    runtime.diff_viewport = ListViewport {
+        offset: 30.0 * line_height,
+        height: 200.0,
+    };
+    assert!(!runtime.needs_diff_wrap(300.0), "code is left unwrapped");
+
+    drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+    wrap_diff_at(&mut runtime, card, 300.0);
+    let rows = |runtime: &RepositoryRuntime| {
+        let rows = runtime.diff_rows().unwrap();
+        (rows.offset(30), rows.total_height())
+    };
+    let (offset, wrapped) = rows(&runtime);
+    assert!(offset > 60.0 * line_height, "the rows above it wrapped");
+    assert_eq!(runtime.live_diff_viewport().offset, offset);
+
+    // An edit elsewhere keeps the rows as tall until they are measured again.
+    runtime.set_diff_state(DiffBasis::IndexToWorktree, state(&format!("{new}more\n")));
+    assert_eq!(rows(&runtime), (offset, wrapped + line_height));
+    assert!(runtime.needs_diff_wrap(300.0));
+
+    drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+    assert_eq!(runtime.live_diff_viewport().offset, 30.0 * line_height);
+    assert!(!runtime.needs_diff_wrap(300.0));
+}
+
+/// A comparison opens on its first change, which stays on screen when the
+/// lines above it turn out to wrap.
+#[test]
+fn a_comparison_opens_on_its_first_change_however_its_context_wraps() {
+    let card = CardId::new();
+    let long = "word ".repeat(200);
+    let context: String = (0..40).map(|line| format!("{line} {long}\n")).collect();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.diff_viewport_height.set(200.0);
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(RenderedDiff::Text {
+            model: crate::diff_view::build_diff(&context, &format!("{context}added\n")).into(),
+            old_label: "Index".into(),
+            new_label: "Working tree".into(),
+        }),
+    );
+    runtime.reset_diff_viewports();
+    let shown = |runtime: &RepositoryRuntime| {
+        let layout = runtime.diff_layout().unwrap();
+        let model = runtime.diff_model().unwrap();
+        let change = layout
+            .folded(runtime.diff_mode)
+            .display(model.change_starts(runtime.diff_mode)[0]);
+        let top =
+            layout.rows(runtime.diff_mode).offset(change) - runtime.live_diff_viewport().offset;
+        (0.0..200.0).contains(&top)
+    };
+    assert!(shown(&runtime));
+    drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+    wrap_diff_at(&mut runtime, card, 300.0);
+    assert!(shown(&runtime));
+    wrap_diff_at(&mut runtime, card, 200.0);
+    assert!(shown(&runtime));
+}
+
+/// Wrapping turned off and on again asks anew, and the answer to the first
+/// question, which was given up, isn't taken for the second's.
+#[test]
+fn a_measurement_given_up_is_not_taken_for_the_one_after_it() {
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(RenderedDiff::Text {
+            model: crate::diff_view::build_diff("", &"word ".repeat(200)).into(),
+            old_label: "Index".into(),
+            new_label: "Working tree".into(),
+        }),
+    );
+    let ask = |runtime: &mut RepositoryRuntime| {
+        drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+        drop(runtime.update(RepositoryAction::MeasureDiffWrap {
+            card,
+            available: 300.0,
+        }));
+    };
+    ask(&mut runtime);
+    let given_up = runtime.measured_diff_wrap().unwrap();
+    drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+    ask(&mut runtime);
+    drop(runtime.update(RepositoryAction::DiffWrapMeasured {
+        card,
+        measured: Box::new(given_up),
+    }));
+    let measured = runtime.measured_diff_wrap().expect("still on its way");
+    drop(runtime.update(RepositoryAction::DiffWrapMeasured {
+        card,
+        measured: Box::new(measured),
+    }));
+    assert!(runtime.diff_rows().unwrap().lines(0) > 1);
 }
 
 /// #7795: a folder or scratch note without Git has no comparison to open
@@ -15750,7 +16006,14 @@ fn a_diff_rows_line_number_is_centred_in_its_row() {
         let ink = |action: Option<RepositoryAction>| {
             ink_rows(
                 inline_diff_row_with_review(
-                    &model, row, None, &palette, gutter, 200.0, 0.0, action, typography,
+                    &model,
+                    row,
+                    None,
+                    &palette,
+                    gutter,
+                    DrawnCode::one_line(200.0, 0.0),
+                    action,
+                    typography,
                 ),
                 (2 * gutter as u32 + 260, height),
                 // The new side's number: a context row takes comments there.

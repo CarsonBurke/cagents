@@ -234,7 +234,7 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
     let label = |window| {
         accessible(
             meter(
-                Some(window),
+                Ok(window),
                 None,
                 None,
                 1_000,
@@ -310,6 +310,77 @@ fn columns_no_listed_account_reports_are_left_out() {
     // An account the pane does not list does not keep a column.
     state.accounts[2] = AccountState::new(Account::system(Provider::Codex));
     assert!(!shown_columns(&state, &providers).contains(&Column::Session));
+}
+
+/// A figure an account has none of is a dash beside the others' figures,
+/// which says why.
+#[test]
+fn a_missing_figure_says_why() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let id = Account::system(Provider::Claude).id();
+    app.account_ui.set_session_usage_fixture(&id, Some(0.4));
+    let account = app.account_ui.account(&id).unwrap();
+    let columns = [Column::Session, Column::Weekly, Column::Credits];
+    let labels: Vec<String> = accessible(
+        row(
+            &app,
+            account,
+            &layout_of(1_200.0, &columns),
+            None,
+            None,
+            None,
+        ),
+        iced::Size::new(1_160.0, 200.0),
+    )
+    .into_iter()
+    .map(|(label, _, _)| label)
+    .collect();
+    for reason in [
+        "Claude Code reported no weekly limit for this account",
+        "Claude Code reported no extra usage for this account",
+    ] {
+        assert!(labels.iter().any(|label| label == reason), "{labels:?}");
+    }
+    assert!(
+        !labels.iter().any(|label| label.contains("session limit")),
+        "{labels:?}"
+    );
+}
+
+/// Archived accounts are folded away under their own heading, and each then
+/// says whose it is and offers Restore.
+#[test]
+fn archived_accounts_are_folded_away_until_asked_for() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    assert!(archived_section(&app.account_ui).is_none());
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 8);
+    let key = app
+        .account_ui
+        .account(&id)
+        .and_then(|account| account.account.registry_key())
+        .unwrap();
+    let mut registry = app.account_ui.registry.clone();
+    assert!(registry.archive_duplicate(key, &Account::system(Provider::Codex)));
+    app.account_ui.registry = registry;
+    let labels = |app: &Cagents| -> Vec<String> {
+        accessible(
+            archived_section(&app.account_ui).expect("the section is offered"),
+            iced::Size::new(1_160.0, 200.0),
+        )
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect()
+    };
+    let restore = format!("Restore {}@example.com", uuid::Uuid::from_u128(8));
+    let folded = labels(&app);
+    assert!(
+        folded.iter().any(|label| label == "Show archived accounts"),
+        "{folded:?}"
+    );
+    assert!(!folded.contains(&restore), "{folded:?}");
+    drop(app.update(Message::AccountUi(Action::ShowArchived(true))));
+    let shown = labels(&app);
+    assert!(shown.contains(&restore), "{shown:?}");
 }
 
 #[test]
@@ -752,7 +823,7 @@ fn a_failed_check_keeps_usage_and_explains_it_in_wide_and_narrow_rows() {
     // unbounded body. Unicode stays intact, and what the figures are is
     // outside the cap.
     let long_failure = "界🙂é ".repeat(4_000);
-    probe(&mut app, &id, Outcome::Failed(long_failure.clone()));
+    probe(&mut app, &id, Outcome::Failed(long_failure.clone().into()));
     let state = app.account_ui.account(&id).unwrap();
     assert_eq!(state.usage().failure.as_ref(), Some(&long_failure));
     assert_eq!(state.usage().snapshot.as_ref(), Some(&snapshot));
@@ -1659,7 +1730,7 @@ fn a_meter_says_when_its_forecast_runs_it_out_before_the_reset() {
     let texts = |forecast: &WindowForecast, narrow: bool| {
         rendered_texts(
             meter(
-                Some(&window),
+                Ok(&window),
                 Some(forecast),
                 None,
                 now,
@@ -1997,6 +2068,41 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
     );
 }
 
+/// With several accounts to go to, the one named for new chats is the one the
+/// background service would choose: whose allowance would otherwise expire
+/// unused, though another has more left.
+#[test]
+fn new_chats_are_said_to_start_where_the_background_service_starts_them() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.now_ms = now_ms();
+    let provider = Provider::Claude;
+    let [default, fuller, sooner] =
+        [421, 422, 423].map(|key| app.account_ui.add_managed_fixture(provider, key));
+    let account = app.account_ui.account(&default).unwrap().account.clone();
+    app.choose_accounts_for_test(|registry| registry.set_default(&account));
+    const HOUR: i64 = 3_600;
+    for (id, used, resets_in) in [
+        (&default, 1.0, 72 * HOUR),
+        (&fuller, 0.2, 144 * HOUR),
+        (&sooner, 0.4, 72 * HOUR),
+    ] {
+        app.account_ui.set_session_usage_fixture(id, Some(used));
+        let now = unix_seconds(app.account_ui.now_ms);
+        let state = app.account_ui.account_mut(id).unwrap();
+        let snapshot = state.usage_for_test().snapshot.as_mut().unwrap();
+        let window = &mut snapshot.windows[0];
+        window.kind = account::WindowKind::Weekly;
+        window.span_secs = Some(7 * 24 * 3_600);
+        window.resets_at = Some(now + resets_in);
+    }
+    assert_eq!(
+        app.account_ui
+            .new_work_account(provider, app.account_ui.now_ms)
+            .id(),
+        sooner
+    );
+}
+
 /// While the reader's default is out, new chats start on another account.
 /// The default stays their choice, and the pane and the status bar's list
 /// both show where new chats start meanwhile.
@@ -2222,7 +2328,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         assert!(shown.contains(&unavailable), "width {width}: {shown:?}");
         assert!(
             !shown.iter().any(|text| text.contains("History starts now")
-                || text.contains("Not enough history")
+                || text.contains("No pace yet")
                 || text.contains("too soon to tell")
                 || text.contains("Weekly forecast")),
             "width {width}: {shown:?}"
@@ -2247,6 +2353,85 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
     assert!(!texts(&app, 1_400.0).contains(&unavailable));
     assert_eq!(app.settings.usage_history_shown(Provider::Claude), None);
+}
+
+/// A summary of several accounts leads with what they have left together. One
+/// account's row already says that, so its summary doesn't.
+#[test]
+fn a_summary_of_one_account_leaves_its_figure_to_the_row() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let now = 1_790_000_000_000;
+    app.account_ui.now_ms = now;
+    let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+    snapshot.windows = vec![UsageWindow {
+        key: "weekly".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.4,
+        resets_at: Some(unix_seconds(now) + 3 * 86_400),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    }];
+    let second = app.account_ui.add_managed_fixture(Provider::Claude, 7104);
+    let second = app.account_ui.account(&second).unwrap().account.clone();
+    let accounts = [Account::system(Provider::Claude), second];
+    for (count, leads) in [(1, false), (2, true)] {
+        let inputs = accounts[..count]
+            .iter()
+            .map(|account| forecast::Input {
+                id: account.id(),
+                name: "claude".into(),
+                cache_key: None,
+                account: account.clone(),
+                snapshot: Some(snapshot.clone()),
+                listed: true,
+                enabled: true,
+                signed_in: true,
+            })
+            .collect();
+        app.account_ui.forecasts = Arc::new(forecast::compute_from_remote_result(
+            inputs,
+            Ok(None),
+            &forecast::Forecasts::default(),
+            now,
+            forecast::ChartRange::ThreeDays,
+        ));
+        let summary = pool_summary(&app, Provider::Claude).expect("a measured account");
+        let texts = rendered_texts(summary, 1_000.0);
+        assert_eq!(
+            texts.iter().any(|text| text == "60% left"),
+            leads,
+            "{count}: {texts:?}"
+        );
+    }
+}
+
+/// The range picked for the usage charts is the one the app starts with.
+#[test]
+fn the_chart_range_is_remembered() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings_path = Some(path.clone());
+    app.settings_write_blocked = false;
+    let task = app.update(Message::AccountUi(Action::ChartRange(
+        forecast::ChartRange::SevenDays,
+    )));
+    crate::app::tests::settle_settings_task(&mut app, task);
+    let mut saved = crate::settings::load(&path).unwrap();
+    let mut started = crate::app::tests::context_inspector_test_app(false);
+    started.account_ui.start_chart_range(&saved);
+    assert_eq!(
+        started.account_ui.table.range,
+        forecast::ChartRange::SevenDays
+    );
+    // A range this build doesn't offer reads as the default.
+    saved.usage_history_days = 30;
+    started.account_ui.start_chart_range(&saved);
+    assert_eq!(
+        started.account_ui.table.range,
+        forecast::ChartRange::ThreeDays
+    );
 }
 
 /// A provider with usage history shows it without being asked, even when
@@ -2302,7 +2487,13 @@ fn usage_history_shows_by_default_until_hidden() {
     app.account_ui.forecasts = Arc::new(forecasts);
     let shows = |app: &Cagents, provider| {
         let (_, layout) = table_layout(&app.account_ui, 1_400.0);
-        rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER)
+        let texts = rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER);
+        // What the chart waits for is said in its place, and nowhere else.
+        assert!(
+            !texts.iter().any(|text| text.contains("No pace yet")),
+            "{texts:?}"
+        );
+        texts
             .iter()
             .any(|text| text.contains("Nothing to chart from the last"))
     };

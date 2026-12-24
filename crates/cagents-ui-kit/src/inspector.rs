@@ -707,7 +707,8 @@ pub fn status_lines(card: CardId, lsp: &LspInspectorContext) -> Vec<StatusLine> 
             let reason = sentence(&plain(&detail));
             lines.push(StatusLine {
                 tone: StatusTone::Warning,
-                summary: reason.clone(),
+                // A server's own message can run to several lines.
+                summary: reason.lines().next().unwrap_or_default().to_owned(),
                 reason,
                 detail,
                 output: None,
@@ -822,7 +823,15 @@ fn plain(runs: &[Run]) -> String {
 
 /// `text` up to the end of its first sentence, without the full stop.
 fn first_sentence(text: &str) -> &str {
-    text.split_once(". ").map_or(text, |(first, _)| first)
+    // A full stop inside a sentence, as in "e.g. foo", is followed by a
+    // lowercase word.
+    text.match_indices(". ")
+        .find(|(at, _)| {
+            !text[at + 2..]
+                .trim_start()
+                .starts_with(|next: char| next.is_lowercase())
+        })
+        .map_or(text, |(at, _)| &text[..at])
 }
 
 /// A reason fragment, such as "the server exited", as a line of its own.

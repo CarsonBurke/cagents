@@ -650,6 +650,7 @@ pub(in crate::host) fn cancel_agent_run_under_control(
         .unwrap_or_else(|p| p.into_inner())
         .agent_run_is_queued(expected.id)?;
     if waits {
+        super::keep_cut_turn(host, &registry, expected.id);
         // No provider has it: it waits to start, or to go on. It ends before
         // the courier hears of it, which would end it as what stopped it did.
         if !finish_failure_registry(

@@ -24,12 +24,16 @@ its last turn longest ago among the Claude chats that:
   them, and their agent has no run or launch unfinished;
 - no transition such as a start, close or return to the terminal holds.
 
-The conversation stays open where it was. Its pane says that Claude stopped
-and keeps your draft; Resume chat continues it in place, so nothing is
-lost but the idle process. Anything else the provider left running, outside
+The conversation stays open where it was and looks like any finished chat, with
+your draft kept. Sending a message starts its process again in place, so nothing
+is lost but the idle process. Anything else the provider left running, outside
 the tasks it reports, is kept or stopped as closing the chat would decide. The
 daemon does this only when a chat needs the slot, never on a timer, and never to
 a chat on screen.
+
+The phone keeps showing such a chat as the idle one it is. A message sent from
+there resumes it as one from its pane does; when it can't be resumed, the
+message stays in the phone's box with the reason.
 
 If no chat qualifies, the daemon refuses the new chat with "No room for another
 chat", how many are open, and the limit. The pane keeps the message you wrote

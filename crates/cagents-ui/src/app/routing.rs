@@ -52,14 +52,17 @@ pub(super) fn browser_reload_chord() -> String {
 
 /// Every chord a focused browser pane answers, with the message it sends.
 #[cfg(target_os = "linux")]
-pub(super) fn browser_chords() -> [(String, fn(CardId) -> Message); 5] {
+pub(super) fn browser_chords() -> [(String, fn(CardId) -> Message); 7] {
+    let primary = settings::ModifierNames::CURRENT.primary;
     [
-        (
-            format!("{}+L", settings::ModifierNames::CURRENT.primary),
-            Message::FocusBrowserAddress,
-        ),
+        (format!("{primary}+L"), Message::FocusBrowserAddress),
         (browser_reload_chord(), Message::BrowserReload),
         ("F5".to_owned(), Message::BrowserReload),
+        (
+            format!("{primary}+Shift+R"),
+            Message::BrowserReloadPastCache,
+        ),
+        ("Shift+F5".to_owned(), Message::BrowserReloadPastCache),
         (BROWSER_BACK_CHORD.to_owned(), Message::BrowserBack),
         (BROWSER_FORWARD_CHORD.to_owned(), Message::BrowserForward),
     ]
@@ -209,6 +212,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SettingsSearchChanged(_)
         | Message::SelectConflictLayout(_)
         | Message::SettingsChanged { .. }
+        | Message::TrustProject { .. }
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
@@ -272,6 +276,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::BrowserBack(_)
         | Message::BrowserForward(_)
         | Message::BrowserReload(_)
+        | Message::BrowserReloadPastCache(_)
         | Message::BrowserStop(_)
         | Message::BrowserView(..)
         | Message::FocusBrowserAddress(_)
@@ -329,6 +334,8 @@ pub(super) fn background_poll(message: &Message) -> bool {
             // Starts a background read of the Changes panel and nothing
             // else; the read's answer is projected when it lands.
             | Message::RefreshUi(refresh_ui::Action::SourceReload(_))
+            // What a conversation set going, which only its inspector shows.
+            | Message::ChatActivity(_)
             // Relabels chats' links, which every update ends by doing.
             | Message::RefreshUi(refresh_ui::Action::LabelsLapsed)
             // Other devices' registries, which nothing the window shows
@@ -374,6 +381,9 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::WorktreeDestinationChanged(_)
                 | Message::ToggleWorktreeAdvanced
                 | Message::UseWorktreeBase(_)
+                | Message::PickWorktreeBranch(..)
+                | Message::DeclineWorktreeIssue
+                | Message::RetryWorktreeIssue
                 | Message::ToggleWorktreeSetupSkip
                 | Message::TrustWorktreeSetup
                 | Message::SubmitWorktree
@@ -395,6 +405,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SettingsSearchChanged(_)
                 | Message::SelectConflictLayout(_)
                 | Message::SettingsChanged { .. }
+                | Message::TrustProject { .. }
                 | Message::SettingsDraftChanged { .. }
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings

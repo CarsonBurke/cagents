@@ -3200,9 +3200,16 @@ elif [ "$STAGE_ONLY" -eq 1 ]; then
     printf 'Staged cagents %s; existing windows and the previous service state were preserved. Run cagents daemon upgrade to apply it when ready.\n' "$VERSION"
 elif [ "$DAEMON_DEFERRED" -eq 1 ]; then
     printf 'Installed cagents %s; your chats and terminals were preserved. Run cagents daemon upgrade to finish updating the background service.\n' "$VERSION"
+elif [ "$DAEMON_STARTED" -eq 1 ] && [ "$HAD_CURRENT" -eq 0 ]; then
+    printf 'Installed cagents %s. Its background service starts when you log in.\n' "$VERSION"
 elif [ "$DAEMON_STARTED" -eq 1 ]; then
     printf 'Installed cagents %s; the background service and your chats and terminals are ready. The background service will start at login.\n' "$VERSION"
 else
     printf 'Installed cagents %s; the background service will start at graphical login.\n' "$VERSION"
 fi
-printf 'Ensure %s is on PATH, then run: cagents ui\n' "$HOME/.local/bin"
+# A new shell may still lack the directory, so say what works in this one.
+case :${PATH:-}: in
+    *":$HOME/.local/bin:"*) open_command='cagents ui' ;;
+    *) open_command="$HOME/.local/bin/cagents ui" ;;
+esac
+printf 'Open cagents from your application menu, or run: %s\n' "$open_command"

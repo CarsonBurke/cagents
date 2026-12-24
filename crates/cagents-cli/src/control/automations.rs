@@ -308,7 +308,6 @@ fn list_human(entries: &[cagents::automations::Summary], again: &str, page: usiz
 /// `history`, then how to read the runs before it. `again` is the command that listed it,
 /// as [`again`] gives it.
 fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_ms: u64) -> String {
-    use cagents::automations::SkipReason;
     // Details are what a reader looks for, so none is cut to fit a line.
     let mut human = super::format::table(
         ["FIRING", "AUTOMATION", "NAME", "STATE", "CREATED", "DETAIL"],
@@ -316,21 +315,21 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
             .firings
             .iter()
             .map(|run| {
-                let reason = match run.skip {
-                    Some(SkipReason::PrecheckExit) => "Precheck refused",
-                    Some(SkipReason::MissedDeadline) => "Missed deadline",
-                    Some(SkipReason::Overlap) => "Previous run still owns the automation",
-                    Some(SkipReason::Capacity) => "At capacity",
-                    Some(SkipReason::DefinitionChanged) => "Definition changed",
-                    Some(SkipReason::Disabled) => "Automation disabled",
-                    None => "",
-                };
-                let mut detail = reason.to_owned();
+                let mut detail = run
+                    .skip
+                    .as_ref()
+                    .map_or("", |skip| skip.why().trim_end_matches('.'))
+                    .to_owned();
                 if let Some(diagnostic) = &run.diagnostic {
                     if !detail.is_empty() {
                         detail.push_str(": ");
                     }
                     detail.push_str(diagnostic);
+                }
+                if detail.is_empty()
+                    && let Some(said) = &run.said
+                {
+                    detail.push_str(said);
                 }
                 if run.release_pending {
                     if !detail.is_empty() {
@@ -379,6 +378,7 @@ fn detail_human(
 ) -> String {
     let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
     lines.extend(firing.describe_account(ToString::to_string));
+    lines.extend(firing.skip.as_ref().map(|skip| skip.why().to_owned()));
     lines.extend(firing.diagnostic.clone());
     if let Some(result) = result {
         if !result.text.is_empty() {
@@ -691,6 +691,7 @@ mod tests {
             diagnostic: Some(diagnostic.into()),
             skipped_occurrences: None,
             account: None,
+            said: None,
         };
         let id = "00000000-0000-0000-0000-000000000001";
         assert_eq!(
@@ -729,6 +730,7 @@ mod tests {
             diagnostic: Some(diagnostic.into()),
             skipped_occurrences: None,
             account: None,
+            said: None,
         };
         let id = "00000000-0000-0000-0000-000000000001\tFailed";
         let failed = ResultSummary {
@@ -827,6 +829,7 @@ mod tests {
             diagnostic: Some("Try later".into()),
             skipped_occurrences: None,
             account: None,
+            said: None,
         };
         let page = HistoryPage {
             firings: vec![firing],
@@ -840,7 +843,9 @@ mod tests {
         assert!(human.contains("Morning check"));
         assert!(human.contains("Skipped"));
         assert!(human.contains("1 min ago"));
-        assert!(human.contains("At capacity: Try later; its chat is still being released"));
+        assert!(
+            human.contains("first command at once: Try later; its chat is still being released")
+        );
         assert!(
             human.ends_with(
                 "\nhint: `cagents automation history --before-ms 60000 \
@@ -918,7 +923,8 @@ mod tests {
             let grouped_human = history_human(&grouped_page, "cagents automation history", now);
             assert!(grouped_human.contains(expected), "{grouped_human}");
             assert!(
-                grouped_human.contains("At capacity: Try later; its chat is still being released")
+                grouped_human
+                    .contains("first command at once: Try later; its chat is still being released")
             );
             assert!(grouped_human.contains(&page.firings[0].id.to_string()));
             assert!(grouped_human.contains("Morning check"));

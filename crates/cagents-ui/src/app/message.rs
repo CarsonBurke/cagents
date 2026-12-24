@@ -521,12 +521,14 @@ pub enum Message {
         token: Option<String>,
     },
     OpenBrowserFromPage(Url),
-    /// Shows the window the page in pane `opener` opened, at its address.
+    /// Opens what the page in pane `opener` asked for beside it: the window
+    /// it has open at that address, or a pane that opens the address afresh.
     #[cfg(target_os = "linux")]
     OpenPageWindow {
         opener: CardId,
         url: Url,
-        window: crate::browser::PageWindow,
+        background: bool,
+        window: Option<crate::browser::PageWindow>,
     },
     /// The page in this pane closed itself, as a sign-in's window does.
     #[cfg(target_os = "linux")]
@@ -583,6 +585,9 @@ pub enum Message {
     BrowserForward(CardId),
     #[cfg(target_os = "linux")]
     BrowserReload(CardId),
+    /// Reloads from the page's servers rather than the cache.
+    #[cfg(target_os = "linux")]
+    BrowserReloadPastCache(CardId),
     #[cfg(target_os = "linux")]
     BrowserStop(CardId),
     #[cfg(target_os = "linux")]
@@ -627,7 +632,12 @@ pub enum Message {
         update: crate::browser::DownloadUpdate,
     },
     #[cfg(target_os = "linux")]
-    BrowserDocumentOpened(Result<(), String>),
+    /// A download or a browser pane's PDF opened in its application: the
+    /// file's name, and what the opener reported.
+    BrowserDocumentOpened {
+        name: String,
+        result: Result<file_manager::Opened, String>,
+    },
     #[cfg(target_os = "linux")]
     /// Which of the pane's own controls has the keyboard now.
     BrowserTyping {
@@ -662,6 +672,18 @@ pub enum Message {
     ToggleWorktreeAdvanced,
     /// Start the new worktree from this base instead.
     UseWorktreeBase(String),
+    /// One of the branches offered under a field of the New worktree dialog.
+    PickWorktreeBranch(WorktreeField, String),
+    /// Linear answered about the issue the new worktree's Branch field named
+    /// as `typed`, or `None` if it was edited since.
+    WorktreeIssueAnswered {
+        typed: String,
+        answer: Option<Box<worktree_dialog::IssueAnswer>>,
+    },
+    /// Name the new worktree's branch as typed, not as Linear names it.
+    DeclineWorktreeIssue,
+    /// Ask Linear again about the issue it had no answer about.
+    RetryWorktreeIssue,
     WorktreeRefsLoaded {
         project_id: ProjectId,
         repository: PathBuf,
@@ -762,6 +784,8 @@ pub enum Message {
     /// Collapses this pane's inspector from over its content.
     ClosePaneInspector(CardId),
     ContextSection(context_sections::Action),
+    /// The search of files in this pane's inspector.
+    FileSearch(CardId, crate::project_search_ui::Action),
     ContextInspector(InspectorAction),
     /// A quick action from the top of a pane's inspector.
     InspectorToolbar(inspector_toolbar::Action),
@@ -772,6 +796,12 @@ pub enum Message {
     SettingsChanged {
         field: SettingsField,
         value: String,
+    },
+    /// Changes the person's answer about trusting a project, named as the
+    /// settings keep it.
+    TrustProject {
+        project: String,
+        trusted: bool,
     },
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
@@ -811,6 +841,7 @@ pub enum Message {
     UpdateUi(update_ui::Action),
     UpdateResume(update_resume::Action),
     MovedPane(pane_follow::Action),
+    WorktreeRestore(worktree_restore::Action),
     NoticeRow(notice_row::Action),
     MissingCheckout(channel_ui::missing_checkout::Action),
     ChromeUi(chrome_ui::Action),

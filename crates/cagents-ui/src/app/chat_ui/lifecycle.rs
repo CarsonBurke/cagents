@@ -84,7 +84,10 @@ impl Cagents {
         else {
             return None;
         };
-        if modifiers.alt() || modifiers.shift() || modifiers.logo() {
+        let primary =
+            crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo());
+        let chord = modifiers.control() || modifiers.alt() || modifiers.logo();
+        if modifiers.shift() || (chord && !primary) {
             return None;
         }
         let card = self.workspace.focused()?;
@@ -101,16 +104,14 @@ impl Cagents {
         use keyboard::key::Named;
         let id = card_control_id(card, "chat-transcript");
         let task = match key {
-            Named::PageUp | Named::PageDown if !modifiers.control() => {
-                iced::widget::scrollable::scroll_by(
-                    id,
-                    iced::widget::scrollable::AbsoluteOffset {
-                        x: 0.0,
-                        y: runtime.active_scroll().page_height()
-                            * if *key == Named::PageUp { 1.0 } else { -1.0 },
-                    },
-                )
-            }
+            Named::PageUp | Named::PageDown if !chord => iced::widget::scrollable::scroll_by(
+                id,
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: 0.0,
+                    y: runtime.active_scroll().page_height()
+                        * if *key == Named::PageUp { 1.0 } else { -1.0 },
+                },
+            ),
             // End of a window that is not the conversation's newest is not
             // the end: it is the newest history the reader wants.
             Named::End if runtime.selected_subagent.is_none() && runtime.snapshot.has_later => {
@@ -952,6 +953,12 @@ impl Cagents {
             channel.focused = channel.focused.filter(|card| !defaults.contains(card));
         }
         Arc::new(saved)
+    }
+
+    /// Makes `card` an ordinary pane if it is an unused default chat, so it
+    /// no longer gives way to the next pane that opens.
+    pub(in crate::app) fn keep_default_chat(&mut self, card: CardId) {
+        self.chat_ui.default_chats.remove(&card);
     }
 
     /// Runs `change` without its discarding any of `cards` as an unused
@@ -2519,14 +2526,19 @@ impl Cagents {
     pub(in crate::app) fn chat_start_matches(&self, card: CardId, session: &chat::Session) -> bool {
         matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(attempt)) if &attempt.session == session)
     }
-    /// Whether `session` is the conversation an unfinished resume of `card`
-    /// is starting in place of the one the card holds.
+    /// Whether `session` is the conversation an unfinished resume or account
+    /// change of `card` is starting in place of the one the card holds.
     pub(in crate::app) fn chat_resume_in_flight(
         &self,
         card: CardId,
         session: &chat::Session,
     ) -> bool {
-        matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(attempt)) if chat::is_retained_resume_commit(&attempt.session, session))
+        matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(attempt))
+            if chat::is_retained_resume_commit(&attempt.session, session)
+                || attempt
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|recovery| recovery.opened(&attempt.session, session)))
     }
 
     /// The daemon may publish a managed pane's new surface before replying.
@@ -3152,7 +3164,8 @@ impl Cagents {
     }
     /// The conversation a close of `card` would stop while it is working, or
     /// while something it left running goes on, and whether that is known.
-    /// This window may be unable to tell: it is still attaching, failed to
+    /// This window may be unable to tell: it is still attaching, lost the
+    /// connection and is getting it back, can't reach the daemon, failed to
     /// attach to a start made elsewhere, or still holds the draft that start
     /// came from.
     pub(in crate::app) fn chat_working_session(&self, card: CardId) -> Option<(TerminalId, bool)> {
@@ -3202,8 +3215,10 @@ impl Cagents {
                     }
                 }
             }
-            // A pane that lost its connection or provider says so already, and
-            // closing is how the reader clears it.
+            _ if self.chat_out_of_reach(card) => false,
+            // A pane whose provider stopped, or whose connection nothing is
+            // bringing back, says so already, and closing is how the reader
+            // clears it.
             Some(CardRuntime::Chat(runtime))
                 if runtime.disconnected
                     || runtime
@@ -3218,6 +3233,15 @@ impl Cagents {
             _ => return None,
         };
         Some((session.id, certain))
+    }
+
+    /// Whether `card`'s agent is held up until the person answers it.
+    pub(in crate::app) fn chat_waits_on_person(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+            if runtime.connected()
+                && runtime
+                    .handle()
+                    .is_some_and(|handle| handle.snapshot().activity().waits_on_user()))
     }
 
     /// What `card`'s agent has going in the background while it does nothing

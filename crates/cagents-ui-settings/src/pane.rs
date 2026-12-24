@@ -41,6 +41,11 @@ pub enum Action {
         field: SettingsField,
         value: String,
     },
+    /// Changes an answer the person gave about trusting a project.
+    TrustProject {
+        project: String,
+        trusted: bool,
+    },
     ResetSettings,
     SetDefaultAccount(account::AccountId),
     SetAutomaticAccount(agent::Provider),
@@ -65,7 +70,18 @@ pub enum Action {
 pub struct DefaultChoice {
     pub id: account::AccountId,
     pub label: String,
+    /// Its plan and what it has left, or why it can't be chosen.
+    pub standing: Option<String>,
     pub selected: bool,
+}
+
+/// Whether new chats trust one project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectAnswer {
+    /// The project, as the settings keep it.
+    pub project: String,
+    pub name: String,
+    pub trusted: bool,
 }
 
 /// What the About settings page shows about updates.
@@ -406,6 +422,47 @@ fn toggle<'a>(
     })
 }
 
+/// Whether chats trust projects, and the projects answered for one by one.
+fn trust_settings<'a>(
+    draft: &SettingsDraft,
+    answers: &[ProjectAnswer],
+) -> Vec<Setting<'a, Action>> {
+    let mut settings = vec![
+        toggle(
+            SettingsField::TrustProjectsInChats,
+            "Uses the permission rules, tools and settings a project brings. When off, a chat asks first. In a terminal, the provider asks you itself.",
+            draft.trust_projects_in_chats,
+        )
+        .keywords("trust folder workspace MCP hooks security trust_projects_in_chats"),
+    ];
+    if !answers.is_empty() {
+        let switches = answers.iter().map(|answer| {
+            let project = answer.project.clone();
+            ui_controls::field::toggle(answer.trusted)
+                .label(answer.name.clone())
+                .spacing(space::M)
+                .width(Length::Fill)
+                .on_toggle(move |trusted| Action::TrustProject {
+                    project: project.clone(),
+                    trusted,
+                })
+                .into()
+        });
+        settings.push(
+            setting_field(
+                "Trusted projects",
+                "New chats leave out what a project you turn off brings.",
+                widget::column::with_children(switches)
+                    .spacing(space::S)
+                    .into(),
+            )
+            .stacked()
+            .keywords("trust project_trust"),
+        );
+    }
+    settings
+}
+
 /// The switch for one experiment, saying when it waits for a restart.
 fn experiment_setting<'a>(
     experiment: settings::Experiment,
@@ -493,7 +550,10 @@ fn default_account_choice<'a>(
             .map_or(0, |index| index + 1),
     );
     let labels = std::iter::once("Automatic".to_owned())
-        .chain(choices.iter().map(|choice| choice.label.clone()))
+        .chain(choices.iter().map(|choice| match &choice.standing {
+            Some(standing) => format!("{} · {standing}", choice.label),
+            None => choice.label.clone(),
+        }))
         .collect::<Vec<_>>();
     let ids = std::iter::once(None)
         .chain(choices.iter().map(|choice| Some(choice.id.clone())))
@@ -528,6 +588,8 @@ pub struct SettingsContext<'a> {
     pub accounts: Vec<(agent::Provider, Vec<DefaultChoice>)>,
     /// Every provider, in the order the app lists them, and how it stands.
     pub providers: Vec<(agent::Provider, Cow<'a, str>)>,
+    /// The projects the person added.
+    pub project_trust: Vec<ProjectAnswer>,
     pub updates: UpdateSummary,
     /// How CEF browser frames are currently drawn, if a CEF host has reported it.
     pub browser_frames: Option<Cow<'a, str>>,
@@ -775,7 +837,7 @@ vec![settings_group("", "", fields),            settings_group(
                 vec![
                     setting_field(
                         "Reset all settings",
-                        "Your chats, channels and accounts stay.",
+                        "Your chats, channels and accounts stay. Chats trust your projects again.",
                         ui_controls::button::destructive("Reset…")
                             .name("Reset all settings")
                             .id(widget::Id::new("settings.reset"))
@@ -913,6 +975,7 @@ vec![settings_group("", "", fields),            settings_group(
                     )
                     .collect(),
                 ),
+                settings_group("Trust", "", trust_settings(draft, &context.project_trust)),
                 settings_group(
                     "Work",
                     "",
@@ -931,7 +994,18 @@ vec![settings_group("", "", fields),            settings_group(
                             draft.candidates_enabled,
                         )
                         .keywords("show candidates candidates_enabled draft"),
-                    ],
+                    ]
+                    .into_iter()
+                    // Only Linux can say that no other program uses a folder.
+                    .chain(cfg!(target_os = "linux").then(|| {
+                        toggle(
+                            SettingsField::DeleteFinishedWorktrees,
+                            "A day after its pull request merged, if it holds no unsaved work and nothing in cagents uses it. Its branch stays.",
+                            draft.delete_finished_worktrees,
+                        )
+                        .keywords("clean up cleanup merged landed remove disk space automatic delete_finished_worktrees")
+                    }))
+                    .collect(),
                 ),
                 settings_group(
                     "Commits",
@@ -1135,6 +1209,11 @@ vec![settings_group("", "", fields),            settings_group(
                     draft.editor_syntax_theme,
                     |enabled| Action::SettingsChanged {
                         field: SettingsField::EditorAutoSave,
+                        value: enabled.to_string(),
+                    },
+                    draft.editor_auto_close,
+                    |enabled| Action::SettingsChanged {
+                        field: SettingsField::EditorAutoClose,
                         value: enabled.to_string(),
                     },
                     |enabled| Action::SettingsChanged {
@@ -2111,11 +2190,14 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::ReviewPreviousFile
         | Action::ReviewNextUnviewed
         | Action::ReviewNextChange
+        | Action::ReviewNextPullRequest
+        | Action::ReviewPreviousPullRequest
         | Action::ReviewPreviousChange => "Review",
         Action::CycleWorkspace(_)
         | Action::CommandPalette
         | Action::RunSavedCommand
         | Action::FocusProjectSearch
+        | Action::SearchFiles
         | Action::ToggleProjects
         | Action::FilterAttention
         | Action::ToggleCheckouts
@@ -3060,6 +3142,7 @@ mod keyboard_table_tests {
                 .into_iter()
                 .map(|provider| (provider, "Ready".into()))
                 .collect(),
+            project_trust: Vec::new(),
             updates: UpdateSummary {
                 status: String::new(),
                 failed: false,
@@ -3536,6 +3619,7 @@ mod keyboard_table_tests {
             ("Editor font family", SettingsField::EditorFontFamily),
             ("Editor font size", SettingsField::EditorFontSize),
             ("Auto-save", SettingsField::EditorAutoSave),
+            ("Auto-close", SettingsField::EditorAutoClose),
             ("Word wrap", SettingsField::EditorWrapLines),
             ("Syntax theme", SettingsField::EditorSyntaxTheme),
             (
@@ -3663,6 +3747,8 @@ mod keyboard_table_tests {
             SettingsField::FocusFollowsMouse,
             SettingsField::WorkStaleAfterDays,
             SettingsField::ManagedWorktreeDirectory,
+            #[cfg(target_os = "linux")]
+            SettingsField::DeleteFinishedWorktrees,
             SettingsField::CreditCagentsInCommits,
             SettingsField::ResumeSessionsAfterReboot,
             SettingsField::RelaunchAgentsOnUpgrade,

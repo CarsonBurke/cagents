@@ -34,8 +34,8 @@ use crate::{
         ConflictKind, DiffBasis, DirtyState, DiscardRequest, Discarded, HISTORY_PAGE_SIZE,
         HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
         RemoteRecord, RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SavedDiscard,
-        SnapshotDigest, StatusSnapshot, TrackingState, ValidatedBranchName, ValidatedRefName,
-        WorktreeRecord, build_file_tree, build_file_tree_with_directories,
+        SnapshotDigest, Stash, StatusSnapshot, TrackingState, ValidatedBranchName,
+        ValidatedRefName, WorktreeRecord, build_change_tree, build_file_tree_with_directories,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -69,7 +69,7 @@ mod rail;
 mod source_control;
 pub use source_control::{
     IndexClicks, MutationOperation, MutationReport, MutationReportOutcome, commit_report,
-    join_mutation_failures, mutation_report, push_report,
+    failure_text, join_mutation_failures, mutation_report, push_report,
 };
 mod state;
 mod worktree_panel;
@@ -127,6 +127,7 @@ use worktree_panel::{
 use worktree_panel::{
     compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
 };
+pub(crate) use worktree_panel::{is_folded, toggle_folded};
 
 pub use crate::revision::{Revisioned, SharedRevisioned};
 
@@ -285,6 +286,8 @@ pub enum SidebarDataState {
 pub struct SidebarModel {
     pub mode: SidebarMode,
     pub data_state: SidebarDataState,
+    /// This computer's editors that open the window's files: in a device's
+    /// window, those that reach the device over SSH.
     pub external_editors: SharedRevisioned<Vec<SidebarEditor>>,
     /// Enables standalone editor file actions; other hosts keep editor-only menus.
     pub file_management: bool,
@@ -294,6 +297,9 @@ pub struct SidebarModel {
     /// Whether the workspace shows the start page, which has the button that
     /// opens a first folder, so an empty list offers none of its own.
     pub beside_start_page: bool,
+    /// Whether the daemon keeps a steward queue, which a worktree's menu then
+    /// offers to put its work on.
+    pub steward_queue: bool,
     /// Revisioned and `Arc`-backed so the navigation list can snapshot and
     /// recognize an unchanged project list in O(1) on every frame.
     pub projects: SharedRevisioned<Vec<SidebarProject>>,
@@ -311,6 +317,18 @@ pub struct SidebarModel {
     /// shows exactly one worktree, so loading a snapshot per project would read
     /// Git for surfaces nobody is looking at.
     pub source_control: Option<SourceControlModel>,
+}
+
+/// `path == other` for many others. Paths compare by component, which parses
+/// both; one that ends in another name is told apart by its last bytes. Only
+/// a trailing `/` or `/.` can follow the name of an equal path.
+fn same_path_as(path: &Path) -> impl Fn(&Path) -> bool {
+    let name = path.file_name().map(|name| name.as_encoded_bytes());
+    move |other| {
+        let bytes = other.as_os_str().as_encoded_bytes();
+        name.is_none_or(|name| bytes.ends_with(name) || matches!(bytes.last(), Some(b'/' | b'.')))
+            && other == path
+    }
 }
 
 impl SidebarModel {
@@ -477,6 +495,7 @@ impl SidebarModel {
             file_management: false,
             device: None,
             beside_start_page: false,
+            steward_queue: false,
         }
     }
 
@@ -505,6 +524,7 @@ impl SidebarModel {
             file_management: false,
             device: None,
             beside_start_page: false,
+            steward_queue: false,
         }
     }
 
@@ -513,6 +533,7 @@ impl SidebarModel {
             editors: &self.external_editors,
             device: self.device.as_deref(),
             primary: false,
+            steward: self.steward_queue,
         }
     }
 
@@ -533,8 +554,10 @@ impl SidebarModel {
     /// a terminal running in a subdirectory of a worktree is not the worktree,
     /// and resolving symlinks here would be filesystem I/O inside the view.
     pub fn worktree_at(&self, path: &Path) -> Option<ActiveWorktreeKey> {
+        // Asked for each pane and row, among every worktree of every project.
+        let is_path = same_path_as(path);
         self.projects.iter().find_map(|project| {
-            if project.repository == path
+            if is_path(&project.repository)
                 && let Some(key) = project.folder_key()
             {
                 return Some(key);
@@ -542,7 +565,7 @@ impl SidebarModel {
             project
                 .worktrees
                 .iter()
-                .find(|worktree| worktree.path == path)
+                .find(|worktree| is_path(&worktree.path))
                 .map(|worktree| ActiveWorktreeKey {
                     project_id: project.id,
                     worktree_id: worktree.id,
@@ -768,6 +791,18 @@ pub struct WorktreeOperationRow {
     pub reopenable: bool,
 }
 
+/// A request to schedule work in a project that waits for the user's approval
+/// while no open pane shows the conversation that asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRequest {
+    pub id: uuid::Uuid,
+    pub revision: u64,
+    /// What the work would be called.
+    pub name: String,
+    /// Who asked, for the tooltip and the accessible name.
+    pub origin: String,
+}
+
 /// A deletion the user has confirmed, as the row being deleted shows it.
 ///
 /// Deleting closes every session inside and waits on Git, so it runs behind
@@ -890,6 +925,9 @@ pub struct Unfinished {
     /// has a mark and a word of its own, from the row's
     /// [`AttentionSummary`].
     pub words: Option<Arc<str>>,
+    /// The words of a chat that has no usage left, which the row says beside
+    /// that mark whatever else its chats left.
+    limit: Option<Arc<str>>,
     /// What its tooltip and accessible name say.
     pub described: Arc<str>,
     /// The failures and limits `described` tells of, which a count beside it
@@ -940,11 +978,16 @@ impl Unfinished {
         if more != 0 {
             described.push_str(&format!("; and {more} more"));
         }
-        Some(Self {
-            words: facts
+        let said = |limit: bool| {
+            facts
                 .iter()
-                .find(|(failure, _)| failure.is_none())
-                .map(|(_, fact)| fact.words.as_str().into()),
+                .filter(|(failure, _)| failure.is_none())
+                .find(|(_, fact)| !limit || fact.kind == OUT_OF_USAGE)
+                .map(|(_, fact)| fact.words.as_str().into())
+        };
+        Some(Self {
+            words: said(false),
+            limit: said(true),
             described: described.into(),
             settles: facts.iter().any(|(_, fact)| can_be_settled(fact)),
             counted,
@@ -954,14 +997,15 @@ impl Unfinished {
     /// The words a row with `attention` shows. Whatever asks for the user or
     /// is going on there is what the row shows instead.
     fn shown(this: Option<&Self>, attention: AttentionSummary) -> Option<&str> {
-        this.filter(|left| match attention.state() {
-            None | Some(AttentionState::Unread | AttentionState::Background) => true,
+        this.and_then(|left| match attention.state() {
+            None | Some(AttentionState::Unread | AttentionState::Background) => {
+                left.words.as_deref()
+            }
             // The mark speaks for the limit, so no other stop's words may
             // stand beside it.
-            Some(AttentionState::Limited) => !left.settles,
-            _ => false,
+            Some(AttentionState::Limited) => left.limit.as_deref(),
+            _ => None,
         })
-        .and_then(|left| left.words.as_deref())
     }
 
     /// `attention` in words, without what [`Self::described`] says more of
@@ -1482,6 +1526,18 @@ impl SidebarProject {
         })
     }
 
+    /// Whether an open pull request merges into `branch`, going by the last
+    /// list read while GitHub gives no newer one.
+    pub fn pull_requests_target(&self, branch: &str) -> bool {
+        self.display_pull_requests().iter().any(|pull_request| {
+            pull_request.base_ref == branch
+                && matches!(
+                    pull_request.state,
+                    Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
+                )
+        })
+    }
+
     /// Whether one of this project's worktrees has a pull request still
     /// open, whose checks and review can change without anything here
     /// noticing.
@@ -1839,6 +1895,14 @@ pub struct SidebarEditor {
     pub id: String,
     pub name: String,
     pub icon: String,
+}
+
+impl SidebarEditor {
+    /// How a menu offers the editor among other commands, where its name
+    /// alone wouldn't say what choosing it does.
+    pub fn open_label(&self) -> String {
+        format!("Open in {}", self.name)
+    }
 }
 
 /// Worktree presentation data derived from a worktree record and its optional
@@ -2771,14 +2835,17 @@ pub enum PanelSection {
     Staged,
     Unstaged,
     Untracked,
+    /// What was put aside, which every worktree of the repository shares.
+    Stashes,
 }
 
 impl PanelSection {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Conflicts,
         Self::Staged,
         Self::Unstaged,
         Self::Untracked,
+        Self::Stashes,
     ];
 
     fn title(self) -> &'static str {
@@ -2787,6 +2854,7 @@ impl PanelSection {
             Self::Staged => "Staged",
             Self::Unstaged => "Unstaged",
             Self::Untracked => "Untracked",
+            Self::Stashes => "Stashes",
         }
     }
 
@@ -2800,8 +2868,9 @@ impl PanelSection {
     }
 
     /// Show all nonignored working changes immediately, including new files.
+    /// Stashes are no change of this worktree, so they wait to be asked for.
     fn expanded_by_default(self) -> bool {
-        true
+        self != Self::Stashes
     }
 }
 
@@ -2879,6 +2948,12 @@ pub enum MutationKind {
     Continue,
     /// Dropping a cherry-pick, revert or rebase step with nothing to commit.
     Skip,
+    /// Putting every change aside.
+    Stash,
+    /// Taking a stash back.
+    RestoreStash,
+    /// Deleting a stash.
+    DropStash,
 }
 
 impl MutationKind {
@@ -2895,6 +2970,9 @@ impl MutationKind {
             Self::Abort => "Aborting…",
             Self::Continue => "Continuing…",
             Self::Skip => "Skipping…",
+            Self::Stash => "Stashing…",
+            Self::RestoreStash => "Restoring…",
+            Self::DropStash => "Deleting…",
         }
     }
 }
@@ -2911,15 +2989,25 @@ impl MutationKind {
     /// minutes on its remote, and an open file it changes is read again when
     /// that happens.
     pub fn rewrites_files(self) -> bool {
-        matches!(self, Self::Discard | Self::RestoreDiscarded)
+        matches!(
+            self,
+            Self::Discard | Self::RestoreDiscarded | Self::Stash | Self::RestoreStash
+        )
     }
 
-    /// Whether it runs the repository's hooks or waits on a remote, so that
-    /// it has no time limit and can be cancelled instead.
+    /// Whether it runs the repository's hooks or filters, or waits on a
+    /// remote, so that it has no time limit and can be cancelled instead.
     pub fn runs_long(self) -> bool {
         matches!(
             self,
-            Self::Commit | Self::Push | Self::Fetch | Self::Pull | Self::Continue | Self::Skip
+            Self::Commit
+                | Self::Push
+                | Self::Fetch
+                | Self::Pull
+                | Self::Continue
+                | Self::Skip
+                | Self::Stash
+                | Self::RestoreStash
         )
     }
 }
@@ -2969,12 +3057,19 @@ pub enum GitConfirmation {
         key: ActiveWorktreeKey,
         kind: OperationKind,
     },
+    /// Deleting a stash and the changes in it.
+    DropStash {
+        key: ActiveWorktreeKey,
+        stash: Stash,
+    },
 }
 
 impl GitConfirmation {
     pub fn key(&self) -> &ActiveWorktreeKey {
         match self {
-            Self::StageConflictMarkers { key, .. } | Self::AbortOperation { key, .. } => key,
+            Self::StageConflictMarkers { key, .. }
+            | Self::AbortOperation { key, .. }
+            | Self::DropStash { key, .. } => key,
         }
     }
 
@@ -2983,6 +3078,7 @@ impl GitConfirmation {
         match self {
             Self::StageConflictMarkers { .. } => crate::question::Question::StageConflictMarkers,
             Self::AbortOperation { .. } => crate::question::Question::AbortGitOperation,
+            Self::DropStash { .. } => crate::question::Question::DeleteStash,
         }
     }
 
@@ -3004,6 +3100,10 @@ impl GitConfirmation {
             Self::AbortOperation { key, kind } => SidebarAction::ConfirmAbortOperation {
                 key: key.clone(),
                 kind: *kind,
+            },
+            Self::DropStash { key, stash } => SidebarAction::ConfirmDropStash {
+                key: key.clone(),
+                stash: stash.oid.clone(),
             },
         }
     }
@@ -3400,6 +3500,9 @@ struct NavigationListState {
     long_titles: crate::settings::SidebarTitles,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
     raw_project_attention: BTreeMap<ProjectId, AttentionSummary>,
+    /// The requests of each project that wait for the user's approval with no
+    /// open pane to show them, oldest first.
+    project_requests: BTreeMap<ProjectId, Vec<ProjectRequest>>,
     /// Clean display maps from the latest [`AttentionProjection`]; `None`
     /// while no clean projection is available.
     projected_attention: Option<ProjectedAttention>,
@@ -3777,6 +3880,15 @@ impl NavigationListState {
             .unwrap_or_default()
     }
 
+    /// The project's requests that no open pane shows, each a row under its
+    /// header whether or not the project is folded.
+    fn project_requests(&self, project: ProjectId) -> &[ProjectRequest] {
+        self.project_requests
+            .get(&project)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     /// How much of their project's attention the rows of `channels` speak
     /// for: what [`Self::project_attention`] counts of the conversations in
     /// them, each once however many of them show it. Before attention has
@@ -3907,6 +4019,10 @@ pub struct SidebarState {
     failures: BTreeMap<CardId, Failure>,
     /// Cards whose agent asked for scheduled work the user has not decided.
     approval_requests: BTreeSet<CardId>,
+    /// Cards whose agent goes on by itself once its account has usage again.
+    /// The background service keeps the wait, so it outlasts the process that
+    /// met the limit.
+    usage_waits: BTreeSet<CardId>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
     decisions: DecisionSummary,
     /// Keeps the strip's parts and height frozen while the pointer rests on
@@ -3995,6 +4111,9 @@ pub struct SidebarState {
     /// Each worktree's discards that can be undone, latest last. Kept for the
     /// window's life, so moving between worktrees does not lose the offer.
     discard_undos: HashMap<ActiveWorktreeKey, Vec<SavedDiscard>>,
+    /// What each worktree's stash held when it was last read. A worktree
+    /// without an entry offers no stashing: its device may not know how.
+    stashes: HashMap<ActiveWorktreeKey, Vec<Stash>>,
     git_confirmation: Option<GitConfirmation>,
     panel_selection: Option<PanelSelection>,
 }
@@ -4082,6 +4201,11 @@ pub enum SidebarAction {
         project_id: ProjectId,
         worktree_id: Option<WorktreeId>,
         command: ProjectCommand,
+    },
+    /// Opens the review of a request to schedule work.
+    ReviewRequest {
+        id: uuid::Uuid,
+        revision: u64,
     },
     CancelWorktreeOperation(crate::model::OperationId),
     /// Removes the row of a creation that ended without a worktree.
@@ -4289,6 +4413,8 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         scope: ChangeTreeScope,
         path: RepoPath,
+        /// The last of the folders that share its row.
+        innermost: RepoPath,
     },
     /// Opens one tracked file in the worktree's repository card.
     OpenFile {
@@ -4365,6 +4491,30 @@ pub enum SidebarAction {
     },
     /// Dismisses whichever [`GitConfirmation`] is showing.
     CancelGitConfirmation,
+    /// What a read of the repository's stash found; `None` when it failed, as
+    /// it does on a device whose cagents doesn't know how.
+    StashesRead {
+        key: ActiveWorktreeKey,
+        stashes: Option<Vec<Stash>>,
+    },
+    /// Puts every change of the worktree aside.
+    Stash {
+        key: ActiveWorktreeKey,
+    },
+    /// Takes a stash back into the worktree and off the list.
+    RestoreStash {
+        key: ActiveWorktreeKey,
+        stash: Oid,
+    },
+    /// Raises the confirmation for deleting a stash.
+    RequestDropStash {
+        key: ActiveWorktreeKey,
+        stash: Stash,
+    },
+    ConfirmDropStash {
+        key: ActiveWorktreeKey,
+        stash: Oid,
+    },
     /// Resumes the rebase, cherry-pick or revert sequence in progress. A
     /// rebase step commits with the panel's commit draft as its message.
     ContinueOperation {
@@ -4413,6 +4563,12 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         message: String,
         amend: bool,
+    },
+    /// Stages everything [`SourceControlModel::commit_all_selection`] lists
+    /// when this is handled, then commits it.
+    CommitAll {
+        key: ActiveWorktreeKey,
+        message: String,
     },
     Push {
         key: ActiveWorktreeKey,
@@ -4485,7 +4641,10 @@ impl SidebarAction {
     /// taken whatever dialog or menu is open: the pointer's coming and going,
     /// which must not leave a hold behind, and a message read for a draft.
     pub fn is_report(&self) -> bool {
-        matches!(self, Self::ListHover(_) | Self::AmendedMessageRead { .. })
+        matches!(
+            self,
+            Self::ListHover(_) | Self::AmendedMessageRead { .. } | Self::StashesRead { .. }
+        )
     }
 
     /// Whether this action answers one of the sidebar's own confirmation
@@ -4501,6 +4660,7 @@ impl SidebarAction {
                 | Self::CancelDiscard
                 | Self::ConfirmStageConflictMarkers { .. }
                 | Self::ConfirmAbortOperation { .. }
+                | Self::ConfirmDropStash { .. }
                 | Self::CancelGitConfirmation
         )
     }

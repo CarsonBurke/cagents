@@ -226,11 +226,11 @@ const REVIEW_REMOVED_ENVIRONMENT: &[&str] = &[
 ];
 
 /// `command`, a review's, confined to what the daemon chose: Git without
-/// hooks, a file system monitor or a bare repository it happens upon,
-/// neither program paging or prompting, and neither pointed elsewhere by the
-/// daemon's own environment. The system's Git configuration stays: it is the
-/// administrator's, and holds the credential helpers, proxies and
-/// certificates a fetch may need.
+/// hooks, a file system monitor other than the person's own or a bare
+/// repository it happens upon, neither program paging or prompting, and
+/// neither pointed elsewhere by the daemon's own environment. The system's Git
+/// configuration stays: it is the administrator's, and holds the credential
+/// helpers, proxies and certificates a fetch may need.
 pub(crate) fn confined(command: &cagents::process::CommandSpec) -> cagents::process::CommandSpec {
     let mut command = command.clone();
     if command.program == std::path::Path::new("git") {
@@ -279,7 +279,7 @@ fn is_join(command: &CommandSpec) -> bool {
 }
 
 impl DeadlineExecutor {
-    /// The limits for `request`, when it waits on the network. Each fits
+    /// The limits for `request`, when it may take long. Each fits
     /// within the window's two-minute wait for the device's answer.
     fn for_request(request: &RepositoryRequest) -> Option<Self> {
         use std::time::Duration;
@@ -298,6 +298,10 @@ impl DeadlineExecutor {
                 (Duration::from_secs(90), Duration::from_secs(60))
             }
             RepositoryRequest::Fetch { .. } => (Duration::from_secs(110), Duration::from_secs(105)),
+            // What is left settles what became of it, and takes it off the list.
+            RepositoryRequest::Stash { .. } | RepositoryRequest::RestoreStash { .. } => {
+                (Duration::from_secs(110), Duration::from_secs(60))
+            }
             // The fetch's share; joining gets what is left of the budget.
             RepositoryRequest::Pull { .. } => (Duration::from_secs(110), Duration::from_secs(60)),
             // A review's operation may page through several reads.

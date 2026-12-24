@@ -42,6 +42,10 @@ impl Updates {
     }
 }
 
+/// How long names the disk had no room for wait before they are tried again:
+/// a full disk may stay full for hours.
+const FULL_DISK_WAIT: Duration = Duration::from_secs(5);
+
 pub(in crate::host) fn install(host: &SharedHost) {
     if host.services().workspace_registry().is_none() {
         return;
@@ -73,10 +77,14 @@ pub(in crate::host) fn install(host: &SharedHost) {
                 std::mem::take(&mut *pending)
             };
             let mut retry = Vec::new();
+            let mut wait = Duration::from_millis(100);
             for terminal in targets {
                 if let Err(error) = refresh(&host, terminal) {
                     match error.code {
                         ProtocolErrorCode::QueueFull | ProtocolErrorCode::StoreBusy => {
+                            if crate::terminal_ipc::says_disk_is_full(&error.message) {
+                                wait = FULL_DISK_WAIT;
+                            }
                             retry.push(terminal);
                         }
                         ProtocolErrorCode::InvalidRequest => {}
@@ -91,7 +99,7 @@ pub(in crate::host) fn install(host: &SharedHost) {
                 }
             }
             if !retry.is_empty() {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(wait);
                 if let Some(updates) = host.services().terminal_metadata() {
                     for terminal in retry {
                         updates.offer(terminal);
@@ -134,7 +142,7 @@ pub(super) fn refresh(host: &SharedHost, terminal: TerminalId) -> Result<(), Pro
     }
     let _control = host.control_gate().shared();
     let writer = writer(host)?;
-    let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    let mut registry = super::Registry::lock_syncing_late(&writer);
     let admission = registry.source_admission().map_err(store_error)?;
     let published = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());

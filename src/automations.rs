@@ -1134,6 +1134,24 @@ pub enum SkipReason {
     Disabled,
 }
 
+impl SkipReason {
+    /// Why the run never started, as a person reads it wherever one is told of.
+    pub fn why(&self) -> &'static str {
+        match self {
+            Self::PrecheckExit => "Its first command said not to run.",
+            Self::MissedDeadline => {
+                "cagents couldn't start it in time, as when this computer is asleep or off."
+            }
+            Self::Overlap => "The run before it hadn't finished.",
+            Self::Capacity => "Too many automations were running their first command at once.",
+            Self::DefinitionChanged => {
+                "The automation was changed or paused, or its project was closed, before it could start."
+            }
+            Self::Disabled => "The automation was off.",
+        }
+    }
+}
+
 /// Actual consecutive scheduled skips, not an estimate of missed downtime slots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedOccurrences {
@@ -1183,6 +1201,11 @@ pub struct Firing {
     /// place for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<RunAccount>,
+    /// How what its run said reads on a line, for a page of runs. Read from
+    /// the run for each page rather than saved, and carried as
+    /// [`Self::account`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 /// The account a run went to, and why it was that one.

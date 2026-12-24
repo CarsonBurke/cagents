@@ -308,14 +308,24 @@ and `comparison shown MS` run from asking for a view to the first frame where
 nothing in the visible panes is still loading; opening another view first
 starts the time over. `palette shown MS` runs to the palette's first frame.
 `scripts/native-evidence start SIDE --ui-trace` sets the variable for a session;
-the lines go to its `logs/ui-SIDE.log`. Without the variable a scope reads one
-flag, and other builds compile the trace out.
+the lines go to its `logs/ui-SIDE.log`. With the variable set, one thread writes
+these and the ordinary debug lines, so no timed step includes waiting for a busy
+disk to take a line. Lines still queued when the process ends are lost, and a
+panic's report, which doesn't wait for them, can come before lines logged
+earlier. Without it a scope reads one flag, the UI thread writes its own debug
+lines, and other builds compile the trace out.
 
 Use it to tell which work keeps the UI thread busy when the app stalls. Pair it
 with `/proc/PID/task/PID/syscall` sampling to see whether the thread is ever
 blocked rather than busy: a thread in `epoll_pwait` is idle, while `futex`,
 `read` or `wait4` on the UI thread is a stall that no amount of view caching
 fixes.
+
+On fw16 the native session's compositor, and so the window, draws on the laptop's
+second graphics card, which powers down after five seconds without work. The
+first frame after such a rest waits about half a second in `ioctl` for it to
+wake. A window on a real screen draws on the card that drives the screen, so
+don't count that wait against the application.
 
 ## Native chat stage attribution
 
@@ -549,8 +559,8 @@ uses the production 8 MiB archive budget. Terminal/history setup is outside
 timing, and each timed sample includes result creation and disposal. They do
 not measure UI latency or compositor presentation.
 
-Misses scan all retained rows. Dense hits stop at the 10,001st match, returning
-10,000 results with the truncation flag; they do not scan the entire fixture.
+Misses and hits both scan all retained rows. Past 10,000 matches the newest are
+kept and the results carry the truncation flag.
 Both live and completed cases print their actual retained row counts and assert
 minimum fixture sizes and expected results. Compare each workload against its
 own baseline, since the archive budget can retain fewer rows than live history.
@@ -568,6 +578,9 @@ These are pooled medians on a shared host, not performance budgets. The fixture
 retained 7,132 live rows and 6,317 completed rows. Raw samples and build facts
 are in [terminal-search-reference.json](../fixtures/terminal-search-reference.json).
 
+These capped-hit samples predate keeping the newest matches: their scans
+stopped at the 10,001st, so today's take longer.
+
 | Workload | Before | After | Speedup |
 | --- | --- | --- | --- |
 | Live history, miss | 11.49 ms | 4.26 ms | 2.70× |
@@ -579,9 +592,9 @@ are in [terminal-search-reference.json](../fixtures/terminal-search-reference.js
 | Matcher wrapped repetitive prefix, miss | 652.23 ms | 47.30 ms | 13.79× |
 | Matcher Unicode, capped hits | 4.05 ms | 1.89 ms | 2.14× |
 
-Matcher misses process 40,000 rows; matcher dense hits process about 2,501
-rows before reaching the result limit. Each live/completed capped-hit workload
-processes about 5,001 rows. The baseline uses the original matcher and live
+Matcher misses process 40,000 rows; in these samples matcher dense hits processed
+about 2,501 rows before reaching the result limit, and each live/completed
+capped-hit workload about 5,001 rows. The baseline uses the original matcher and live
 ASCII ingestion with the same benchmark fixtures; its bulk-append benchmark
 helper delegates to the original character-by-character implementation.
 The two additional Unicode-miss guard workloads have optimized samples only

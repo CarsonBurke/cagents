@@ -15,6 +15,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import dev.cagents.mobile.client.UNNAMED_DEFAULT
 import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.protocol.SavedConversation
 import dev.cagents.mobile.protocol.SendMode
@@ -45,7 +46,7 @@ internal fun ResumeBox(
         problem = problem,
         modifier = Modifier.padding(horizontal = 8.dp).padding(top = 8.dp),
         add = {},
-        model = { ModelButton(conversation.provider, conversation.model ?: conversation.providerLabel, onChoose = null) },
+        model = { ModelButton(conversation.provider, conversation.model ?: UNNAMED_DEFAULT, onChoose = null) },
         send = {
             if (busy) {
                 Box(

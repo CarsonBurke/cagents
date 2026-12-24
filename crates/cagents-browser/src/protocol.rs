@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -407,6 +407,9 @@ pub enum Request {
         /// one there to serve the page again as the agent chose.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         fresh: bool,
+        /// Load past the cache, as the person asked.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        past_cache: bool,
     },
     Stop {
         pane: PaneId,
@@ -1017,6 +1020,8 @@ pub enum Event {
         pane: PaneId,
         url: String,
     },
+    /// The title the page wrote, with each document and each change; `None`
+    /// for a page without one, which the engine would name by its address.
     Title {
         pane: PaneId,
         title: Option<String>,
@@ -1145,6 +1150,9 @@ pub enum Event {
     Popup {
         pane: PaneId,
         url: Option<String>,
+        /// The person asked for it behind the page, as a middle click on a
+        /// link does, and goes on reading there.
+        background: bool,
         opened: Option<Opened>,
     },
     /// The person asked an agent's pane to go to, or open a window at, an
@@ -1634,6 +1642,7 @@ mod tests {
         let reload = Request::Reload {
             pane: PaneId(7),
             fresh: false,
+            past_cache: false,
         };
         assert_eq!(serde_json::to_string(&reload).unwrap(), plain);
         assert_eq!(serde_json::from_str::<Request>(plain).unwrap(), reload);
@@ -1900,6 +1909,7 @@ mod tests {
             Event::Popup {
                 pane: PaneId(1),
                 url: Some(huge.clone()),
+                background: false,
                 opened: None,
             },
             Event::Failed {

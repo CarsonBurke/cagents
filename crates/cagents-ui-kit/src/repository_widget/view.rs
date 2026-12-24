@@ -1,6 +1,5 @@
 use super::*;
 use crate::text_selection::document::Document as _;
-use std::borrow::Cow;
 
 pub fn view(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
     view_with_review(card, runtime, None, TabFocus::default())
@@ -113,6 +112,8 @@ enum EditorMenuCommand {
     Clipboard(CardId, ClipboardOp),
     Definition(CardId, Option<LspPosition>),
     References(CardId, Option<LspPosition>),
+    ToggleComment(CardId),
+    Format(CardId),
 }
 
 impl widget::menu::Action for EditorMenuCommand {
@@ -130,6 +131,14 @@ impl widget::menu::Action for EditorMenuCommand {
             Self::References(card, at) => RepositoryAction::Language {
                 card,
                 action: EditorLspAction::References(at),
+            },
+            Self::Format(card) => RepositoryAction::Language {
+                card,
+                action: EditorLspAction::Format,
+            },
+            Self::ToggleComment(card) => RepositoryAction::EditLines {
+                card,
+                edit: LineEdit::ToggleComment,
             },
         }
     }
@@ -195,6 +204,14 @@ pub(super) fn editor_context_menu(
             true,
         ),
     ];
+    if document.indent_syntax().has_comments() {
+        entries.push((
+            "Toggle comment",
+            EditorMenuCommand::ToggleComment(card),
+            chord(&ctrl, "/"),
+            !reading,
+        ));
+    }
     if has_lsp {
         entries.push((
             "Go to definition",
@@ -206,6 +223,12 @@ pub(super) fn editor_context_menu(
             "Find references",
             EditorMenuCommand::References(card, lsp_target),
             named(&[Modifier::Shift], iced::keyboard::key::Named::F12),
+            !reading,
+        ));
+        entries.push((
+            "Format file",
+            EditorMenuCommand::Format(card),
+            chord(&[Modifier::Alt, Modifier::Shift], "f"),
             !reading,
         ));
     }
@@ -1805,20 +1828,36 @@ fn disk_notice<'a>(
             .as_deref()
             .filter(|error| !document.error_from_document_watch && *error != SAVE_CONFLICT);
         // Autosave is only worth mentioning to someone who has it on.
-        let (heading, detail) = match (version.undone, runtime.auto_save) {
-            (true, true) => (
+        let (heading, detail) = match (version.origin, runtime.auto_save) {
+            (DiskVersionOrigin::Recovered, _) if document.superseded.is_some() => (
+                if document.error.as_deref() == Some(SAVE_CONFLICT) {
+                    "Not saved: choose which version to keep"
+                } else {
+                    "Recovered unsaved edits"
+                },
+                "The editor closed before these edits were saved, and the file has changed since. Compare shows how they differ. Keep mine replaces the newer file; Reload takes it, and you can undo that.",
+            ),
+            (DiskVersionOrigin::Recovered, true) => (
+                "Recovered unsaved edits",
+                "The editor closed before these edits were saved. Keep mine saves them; Reload takes the file on disk, and you can undo it.",
+            ),
+            (DiskVersionOrigin::Recovered, false) => (
+                "Recovered unsaved edits",
+                "The editor closed before these edits were saved. Keep mine leaves them for your next save; Reload takes the file on disk, and you can undo it.",
+            ),
+            (DiskVersionOrigin::Undone, true) => (
                 "Undid a change from disk",
                 "Your text no longer matches the file on disk, and autosave is paused until you choose. Reload takes the file on disk; Keep mine saves this text over it.",
             ),
-            (true, false) => (
+            (DiskVersionOrigin::Undone, false) => (
                 "Undid a change from disk",
                 "Your text no longer matches the file on disk. Reload takes the file on disk; Keep mine lets your next save replace it.",
             ),
-            (false, true) => (
+            (DiskVersionOrigin::Changed, true) => (
                 "Changed on disk",
                 "Your unsaved edits are kept, and autosave is paused until you choose. Reload takes the new version, and you can undo it.",
             ),
-            (false, false) => (
+            (DiskVersionOrigin::Changed, false) => (
                 "Changed on disk",
                 "Your unsaved edits are kept. Reload takes the new version, and you can undo it.",
             ),
@@ -1972,9 +2011,39 @@ fn disk_notice<'a>(
                     }))
                     .into(),
             );
+        } else if document.write_protection == super::WriteProtection::Refused {
+            return Some(notice(
+                Some("Read-only file"),
+                format!(
+                    "{} has permissions that let nobody write it. Your text is kept here.",
+                    super::file_name(&document.source)
+                )
+                .into(),
+                None,
+                vec![
+                    button::primary("Save anyway")
+                        .description("Save your text; the file keeps its permissions")
+                        .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
+                            card,
+                            overwrite: true,
+                        }))
+                        .into(),
+                ],
+            ));
         }
         (None, error.into(), actions)
     };
+    Some(notice(heading, detail, cause, actions))
+}
+
+/// What happened to the file in the editor, above it, beside what the reader
+/// can do.
+fn notice<'a>(
+    heading: Option<&'a str>,
+    detail: Cow<'a, str>,
+    cause: Option<&'a str>,
+    actions: Vec<Element<'a, RepositoryAction>>,
+) -> Element<'a, RepositoryAction> {
     let text = widget::column::with_children(
         heading
             .map(|heading| crate::design::heading(heading).into())
@@ -1994,23 +2063,21 @@ fn disk_notice<'a>(
     )
     .spacing(space::XXS)
     .width(Length::Fill);
-    Some(
-        widget::container(
-            widget::row::with_children([
-                text.into(),
-                widget::row::with_children(actions)
-                    .spacing(space::S)
-                    .align_y(Alignment::Center)
-                    .into(),
-            ])
-            .spacing(space::M)
-            .align_y(Alignment::Center),
-        )
-        .class(cosmic::theme::Container::Secondary)
-        .padding([space::S, space::M])
-        .width(Length::Fill)
-        .into(),
+    widget::container(
+        widget::row::with_children([
+            text.into(),
+            widget::row::with_children(actions)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+        ])
+        .spacing(space::M)
+        .align_y(Alignment::Center),
     )
+    .class(cosmic::theme::Container::Secondary)
+    .padding([space::S, space::M])
+    .width(Length::Fill)
+    .into()
 }
 
 /// The buffer against the newer file on disk, read-only, in the comparison
@@ -2055,6 +2122,7 @@ fn disk_comparison_view<'a>(
         let viewport_width = geometry.viewport_width;
         let overflow = geometry.overflow(code_width);
         let horizontal = comparison.live_horizontal().clamp(0.0, overflow);
+        let drawn = DrawnCode::one_line(code_width, horizontal);
         let rows = layout.rows(mode);
         let mut viewport = comparison.live_viewport();
         if size.height.is_finite() && size.height > 0.0 {
@@ -2079,8 +2147,7 @@ fn disk_comparison_view<'a>(
                     None,
                     &palette,
                     gutter,
-                    code_width,
-                    horizontal,
+                    drawn,
                     None,
                     typography,
                 ),
@@ -2090,8 +2157,7 @@ fn disk_comparison_view<'a>(
                     None,
                     &palette,
                     gutter,
-                    code_width,
-                    horizontal,
+                    drawn,
                     None,
                     typography,
                 ),
@@ -2438,6 +2504,7 @@ pub(super) fn editable_document_view<'a>(
                 &[]
             })
             .diagnostics(&runtime.language.marks)
+            .matched_brackets(document.matched_brackets())
             .popup(
                 popup,
                 if runtime.language.completions.is_empty() {
@@ -2497,9 +2564,38 @@ pub(super) fn editable_document_view<'a>(
                 ) {
                     return text_editor::default_bindings(press);
                 }
+                if let Some(edit) = LineEdit::from_press(&press) {
+                    return Some(text_editor::Binding::Custom(RepositoryAction::EditLines {
+                        card,
+                        edit,
+                    }));
+                }
                 let action = match &press.key {
-                    Key::Character(character)
-                        if character.as_str() == " " && press.modifiers.command() =>
+                    _ if crate::interaction::completion_chord(
+                        &press.key,
+                        press.physical_key,
+                        press.modifiers,
+                    ) =>
+                    {
+                        Some(EditorLspAction::Complete)
+                    }
+                    _ if press.modifiers.alt()
+                        && press.modifiers.shift()
+                        && !press.modifiers.control()
+                        && !press.modifiers.logo()
+                        && press.physical_key
+                            == iced::keyboard::key::Physical::Code(
+                                iced::keyboard::key::Code::KeyF,
+                            ) =>
+                    {
+                        Some(EditorLspAction::Format)
+                    }
+                    // For whoever switches input sources with Control+Space.
+                    Key::Named(Named::Escape)
+                        if cfg!(target_os = "macos")
+                            && press.modifiers.alt()
+                            && !press.modifiers.control()
+                            && !press.modifiers.logo() =>
                     {
                         Some(EditorLspAction::Complete)
                     }
@@ -2708,6 +2804,16 @@ fn diff_review_controls<'a>(
                     runtime
                         .can_change_diff_layout()
                         .then(|| RepositoryAction::ApplyDiffMode { card, split: true }),
+                )
+                .into(),
+        ]),
+        toolbar_group(vec![
+            icon_button(Icon::Wrap, "Wrap long lines")
+                .selected(runtime.can_change_diff_layout() && runtime.wraps_diff())
+                .on_press_maybe(
+                    runtime
+                        .can_change_diff_layout()
+                        .then_some(RepositoryAction::ToggleDiffWrap { card }),
                 )
                 .into(),
         ]),
@@ -3012,8 +3118,18 @@ pub(super) fn diff_model_view<'a>(
             // counter-translates the fixed gutters/center; only code moves in X.
             let typography = runtime.diff_typography();
             let gutter = typography.gutter_width(model.row_count(DiffMode::Inline));
-            let code_width = typography.code_width(model);
             let geometry = DiffScrollGeometry::new(size.width, gutter, runtime.diff_mode);
+            // A hunk's buttons lie over the end of its first row, and a
+            // wrapped line can't be scrolled out from under them.
+            let available = geometry.code_viewport
+                - 2.0 * DIFF_ROW_PADDING
+                - hunk_controls_width(runtime.hunk_offers());
+            // Until the lines are measured they are drawn whole.
+            let wrapped = runtime
+                .diff_layout()
+                .and_then(|layout| layout.wrapped(runtime.diff_mode));
+            let code_width =
+                wrapped.map_or_else(|| typography.code_width(model), |wrapped| wrapped.width);
             let viewport_width = geometry.viewport_width;
             let overflow = geometry.overflow(code_width);
             let horizontal = runtime.live_diff_horizontal().clamp(0.0, overflow);
@@ -3109,6 +3225,11 @@ pub(super) fn diff_model_view<'a>(
                     }
                 };
                 let (old, new) = diff_row_lines(model, runtime.diff_mode, row);
+                let drawn = DrawnCode {
+                    width: code_width,
+                    horizontal,
+                    wrapped: wrapped.map(|_| rows.lines(index)),
+                };
                 let code = match runtime.diff_mode {
                     DiffMode::Inline => inline_diff_row_with_review(
                         model,
@@ -3116,8 +3237,7 @@ pub(super) fn diff_model_view<'a>(
                         Some((runtime, row)),
                         &palette,
                         gutter,
-                        code_width,
-                        horizontal,
+                        drawn,
                         context.and_then(|ctx| ctx.line_action(old, new)),
                         typography,
                     ),
@@ -3127,8 +3247,7 @@ pub(super) fn diff_model_view<'a>(
                         Some((runtime, row)),
                         &palette,
                         gutter,
-                        code_width,
-                        horizontal,
+                        drawn,
                         context.map(|ctx| (ctx.line_action(old, None), ctx.line_action(None, new))),
                         typography,
                     ),
@@ -3145,7 +3264,7 @@ pub(super) fn diff_model_view<'a>(
                 if let Some(ctx) =
                     context.filter(|ctx| ctx.review.has_annotation(ctx.path, old, new, false))
                 {
-                    slots.push((children.len(), Some(index)));
+                    slots.push((children.len(), Some((index, rows.code_height(index)))));
                     children.push(
                         widget::column::with_children([code, ctx.annotation(old, new, false)])
                             .width(Length::Fill)
@@ -3184,7 +3303,6 @@ pub(super) fn diff_model_view<'a>(
                     mode: runtime.diff_mode,
                     layout_revision: runtime.diff_layout_revision,
                     review_revision: ctx.review.annotation_revision(),
-                    row_height: typography.line_height,
                     expected_leading: rows.leading_height(),
                     expected: rows.annotations().clone(),
                     retained,
@@ -3218,22 +3336,29 @@ pub(super) fn diff_model_view<'a>(
                 .collect();
             let observed = Element::new(DiffScrollObserver {
                 content: scrollable,
-                policy: Some(DiffScrollPolicy::new(
-                    &runtime.diff_scroll_seen,
-                    rows,
-                    &visible,
-                    viewport,
-                    typography.line_height,
-                    horizontal,
-                    overflow,
-                    Some(DiffViewportReport {
-                        card,
-                        pending_anchor: runtime.pending_diff_anchor.is_some()
-                            || runtime.pending_diff_source.is_some(),
-                        current_change: runtime.diff_change,
-                        change_offsets,
-                    }),
-                )),
+                policy: Some(
+                    DiffScrollPolicy::new(
+                        &runtime.diff_scroll_seen,
+                        rows,
+                        &visible,
+                        viewport,
+                        typography.line_height,
+                        horizontal,
+                        overflow,
+                        Some(DiffViewportReport {
+                            card,
+                            pending_anchor: runtime.pending_diff_anchor.is_some()
+                                || runtime.pending_diff_source.is_some(),
+                            current_change: runtime.diff_change,
+                            change_offsets,
+                        }),
+                    )
+                    .measuring_wrap(
+                        runtime
+                            .needs_diff_wrap(available)
+                            .then_some((card, available)),
+                    ),
+                ),
             });
             let body = crate::text_selection::document::document(
                 observed,
@@ -3718,8 +3843,7 @@ pub(super) fn inline_diff_row<'a>(
         None,
         &palette,
         gutter,
-        code_width,
-        horizontal,
+        DrawnCode::one_line(code_width, horizontal),
         None,
         DiffTypography::default(),
     )
@@ -3732,8 +3856,7 @@ pub(super) fn inline_diff_row_with_review<'a>(
     document: Option<(&'a RepositoryRuntime, usize)>,
     palette: &DiffPalette,
     gutter: f32,
-    code_width: f32,
-    horizontal: f32,
+    drawn: DrawnCode,
     action: Option<RepositoryAction>,
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
@@ -3776,17 +3899,17 @@ pub(super) fn inline_diff_row_with_review<'a>(
                 ),
                 row.kind,
                 palette,
-                code_width,
-                horizontal,
+                drawn,
                 (row.old_line, row.new_line),
                 document.map(|(document, row)| (document, diff_selection::UNIFIED, row)),
                 typography,
             ),
         ])
-        .align_y(Alignment::Center),
+        // Numbers and markers stay beside a wrapped line's first.
+        .align_y(Alignment::Start),
         palette.row_background(row.kind),
         Length::FillPortion(1),
-        typography,
+        drawn.height(typography),
     )
 }
 
@@ -3805,8 +3928,7 @@ pub(super) fn split_diff_row<'a>(
         None,
         &palette,
         gutter,
-        code_width,
-        horizontal,
+        DrawnCode::one_line(code_width, horizontal),
         None,
         DiffTypography::default(),
     )
@@ -3819,8 +3941,7 @@ pub(super) fn split_diff_row_with_review<'a>(
     document: Option<(&'a RepositoryRuntime, usize)>,
     palette: &DiffPalette,
     gutter: f32,
-    code_width: f32,
-    horizontal: f32,
+    drawn: DrawnCode,
     actions: Option<(Option<RepositoryAction>, Option<RepositoryAction>)>,
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
@@ -3844,8 +3965,7 @@ pub(super) fn split_diff_row_with_review<'a>(
             old_kind,
             palette,
             gutter,
-            code_width,
-            horizontal,
+            drawn,
             old_action,
             document
                 .filter(|_| row.old_text.is_some())
@@ -3854,7 +3974,7 @@ pub(super) fn split_diff_row_with_review<'a>(
         ),
         widget::container(iced::widget::Space::new())
             .width(DIFF_SPLIT_DIVIDER)
-            .height(typography.line_height)
+            .height(drawn.height(typography))
             .class(cosmic::theme::Container::custom(|theme| {
                 let mut color: iced::Color = theme.current_container().on.into();
                 color.a = crate::design::DIFF_DIVIDER_ALPHA;
@@ -3872,8 +3992,7 @@ pub(super) fn split_diff_row_with_review<'a>(
             new_kind,
             palette,
             gutter,
-            code_width,
-            horizontal,
+            drawn,
             new_action,
             document
                 .filter(|_| row.new_text.is_some())
@@ -3881,7 +4000,7 @@ pub(super) fn split_diff_row_with_review<'a>(
             typography,
         ),
     ])
-    .height(typography.line_height)
+    .height(drawn.height(typography))
     .into()
 }
 
@@ -3894,8 +4013,7 @@ fn diff_half<'a>(
     kind: DiffRowKind,
     palette: &DiffPalette,
     gutter: f32,
-    code_width: f32,
-    horizontal: f32,
+    drawn: DrawnCode,
     action: Option<RepositoryAction>,
     document: DiffRowPlace<'a>,
     typography: DiffTypography,
@@ -3904,14 +4022,13 @@ fn diff_half<'a>(
         widget::row::with_children(vec![
             diff_review_gutter(lines.0.or(lines.1), gutter, action, typography),
             diff_text(
-                text, changed, syntax, kind, palette, code_width, horizontal, lines, document,
-                typography,
+                text, changed, syntax, kind, palette, drawn, lines, document, typography,
             ),
         ])
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Start),
         palette.row_background(kind),
         Length::FillPortion(1),
-        typography,
+        drawn.height(typography),
     )
 }
 
@@ -3955,6 +4072,29 @@ fn diff_gutter(
     .into()
 }
 
+/// How a row's code is drawn: `width` of it, shifted by `horizontal`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DrawnCode {
+    width: f32,
+    horizontal: f32,
+    /// The lines it takes, where long lines wrap at `width`.
+    wrapped: Option<u16>,
+}
+
+impl DrawnCode {
+    pub(super) fn one_line(width: f32, horizontal: f32) -> Self {
+        Self {
+            width,
+            horizontal,
+            wrapped: None,
+        }
+    }
+
+    fn height(self, typography: DiffTypography) -> f32 {
+        typography.line_height * f32::from(self.wrapped.unwrap_or(1))
+    }
+}
+
 /// The comparison a drawn text belongs to, with its side and row there.
 type DiffRowPlace<'a> = Option<(
     &'a RepositoryRuntime,
@@ -3969,8 +4109,7 @@ fn diff_text<'a>(
     syntax: &[SyntaxSpan],
     kind: DiffRowKind,
     palette: &DiffPalette,
-    code_width: f32,
-    horizontal: f32,
+    drawn: DrawnCode,
     lines: (Option<u32>, Option<u32>),
     document: DiffRowPlace<'a>,
     typography: DiffTypography,
@@ -3987,7 +4126,11 @@ fn diff_text<'a>(
         .size(typography.size)
         .font(typography.font)
         .line_height(typography.line_box())
-        .wrapping(iced::widget::text::Wrapping::None);
+        .wrapping(if drawn.wrapped.is_some() {
+            iced::widget::text::Wrapping::WordOrGlyph
+        } else {
+            iced::widget::text::Wrapping::None
+        });
     if let Some((document, side, row)) = document {
         code = code
             .row(std::rc::Rc::new(document), side, row)
@@ -3995,12 +4138,12 @@ fn diff_text<'a>(
     }
     Element::new(DiffHorizontalContent {
         content: widget::container(code)
-            .width(code_width + 2.0 * DIFF_ROW_PADDING)
+            .width(drawn.width + 2.0 * DIFF_ROW_PADDING)
             .padding([0.0, DIFF_ROW_PADDING])
             .into(),
         width: Length::Fill,
-        content_width: code_width + 2.0 * DIFF_ROW_PADDING,
-        offset: horizontal,
+        content_width: drawn.width + 2.0 * DIFF_ROW_PADDING,
+        offset: drawn.horizontal,
         accessible_text: Some(DiffAccessibleText {
             text,
             lines,
@@ -4017,7 +4160,7 @@ fn diff_container<'a>(
     content: impl Into<Element<'a, RepositoryAction>>,
     background: iced::Color,
     width: Length,
-    typography: DiffTypography,
+    height: f32,
 ) -> Element<'a, RepositoryAction> {
     widget::container(content)
         .class(cosmic::theme::Container::custom(move |_| {
@@ -4026,7 +4169,7 @@ fn diff_container<'a>(
                 ..Default::default()
             }
         }))
-        .height(typography.line_height)
+        .height(height)
         .width(width)
         .clip(true)
         .into()
@@ -4051,6 +4194,8 @@ pub(super) struct DiffScrollPolicy<'a> {
     pub(super) mounted_horizontal: f32,
     pub(super) max_horizontal: f32,
     pub(super) diff_report: Option<DiffViewportReport>,
+    /// The width the comparison's lines have yet to be wrapped for.
+    measure_wrap: Option<(CardId, f32)>,
 }
 
 pub(super) struct DiffViewportReport {
@@ -4099,7 +4244,14 @@ impl<'a> DiffScrollPolicy<'a> {
             mounted_horizontal,
             max_horizontal,
             diff_report,
+            measure_wrap: None,
         }
+    }
+
+    /// Asks for the lines to be broken at a width once it has been drawn.
+    fn measuring_wrap(mut self, request: Option<(CardId, f32)>) -> Self {
+        self.measure_wrap = request;
+        self
     }
 }
 
@@ -4311,6 +4463,14 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
         let Some(policy) = &self.policy else {
             return;
         };
+        if let Some((card, available)) = policy.measure_wrap
+            && matches!(
+                event,
+                iced::Event::Window(iced::window::Event::RedrawRequested(_))
+            )
+        {
+            shell.publish(RepositoryAction::MeasureDiffWrap { card, available });
+        }
         let mut after = OuterScrollableProbe::new();
         self.content
             .as_widget_mut()
@@ -4465,12 +4625,12 @@ pub(super) struct DiffAnnotationMeasure<'a> {
     pub(super) mode: DiffMode,
     pub(super) layout_revision: u64,
     pub(super) review_revision: (u64, u64),
-    /// The code row's own height; the rest of a slot is its annotation.
-    pub(super) row_height: f32,
     pub(super) expected_leading: f32,
     pub(super) expected: BTreeMap<usize, f32>,
     pub(super) retained: BTreeMap<usize, f32>,
-    pub(super) slots: Vec<(usize, Option<usize>)>,
+    /// The children that hold annotations: the leading one, or a row's, with
+    /// the height of the row's own code.
+    pub(super) slots: Vec<(usize, Option<(usize, f32)>)>,
     pub(super) pending_anchor: bool,
 }
 
@@ -4540,8 +4700,8 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffAnnotatio
             }) {
                 let height = child.bounds().height;
                 match row {
-                    Some(row) => {
-                        rows.insert(*row, (height - self.row_height).max(0.0));
+                    Some((row, code)) => {
+                        rows.insert(*row, (height - code).max(0.0));
                     }
                     None => leading = height,
                 }
@@ -4860,8 +5020,8 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffHorizonta
         };
 
         // Child layout already includes this wrapper's real X translation.
-        // Native text ignores virtual offsets: apply the scrollable's offset
-        // once, after traversal, so gutters and nested code nodes agree.
+        // It carries no virtual offset, so apply the scrollable's once, after
+        // traversal, for gutters and nested code nodes alike.
         let offset = layout.virtual_offset();
         let clip = self.viewport.map_or_else(
             || layout.bounds(),

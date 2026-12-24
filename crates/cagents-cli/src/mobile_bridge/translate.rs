@@ -229,8 +229,21 @@ fn run_state(state: State) -> api::RunState {
     }
 }
 
+/// Whether the daemon let the conversation's idle provider go, which the
+/// next message resumes.
+pub fn parked(snapshot: &chat::Snapshot) -> bool {
+    snapshot.exited && snapshot.provider_parked && snapshot.read_only_reason.is_none()
+}
+
 pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
-    let (state, left) = (snapshot.activity(), snapshot.background());
+    let parked = parked(snapshot);
+    // It paused because nothing was going on.
+    let state = if parked {
+        ActivityState::Idle
+    } else {
+        snapshot.activity()
+    };
+    let left = snapshot.background();
     api::ConversationState {
         // The list the phone holds says what the session is called. What its
         // provider alone calls it could only be a second name.
@@ -238,9 +251,9 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
         activity: activity(state),
         background: background(state, left.as_ref()),
         busy: snapshot.busy,
-        ready: snapshot.ready,
+        ready: snapshot.ready || parked,
         can_attach_image: snapshot.capabilities.attachments,
-        exited: snapshot.exited,
+        exited: snapshot.exited && !parked,
         error: snapshot.error.clone(),
         read_only: snapshot.read_only_reason.clone(),
         has_earlier: snapshot.has_earlier,
@@ -253,6 +266,12 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
             .map(|message| api::QueuedMessage {
                 id: message.id.clone(),
                 text: message.text.clone(),
+                files: message
+                    .attachments
+                    .iter()
+                    .filter(|attachment| attachment.reference.is_none())
+                    .map(chat::Attachment::label)
+                    .collect(),
                 with_agent: message.delivery == chat::QueueDelivery::WithAgent,
             })
             .collect(),

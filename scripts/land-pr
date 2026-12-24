@@ -22,7 +22,7 @@ force-push. With --expect-head, land only that reviewed commit and leave the
 branch untouched. A PR that would put back whole files or individual hunks from main's recent
 history, or delete a file main recently added, is refused unless
 --allow-restore says the revert is intended. While main's test sentinel
-reports a lane failing, on fw16 or in GitHub's own run, a PR that changes what
+reports a lane failing, on fw16 or in GitHub's own runs, a PR that changes what
 that lane builds is refused unless it says it repairs that issue ("Repairs #N") or
 --allow-red-main says it cannot make that lane worse. Only the sentinel's own
 pass closes a main sentinel's issue: "Fixes #N" for one becomes "Repairs #N" in
@@ -79,7 +79,7 @@ sentinel = script_module("main_build_sentinel", "main-build-sentinel")
 SENTINEL_LANES = sentinel.TEST_LANES
 # The issues the sentinel keeps, opening and closing each as main breaks and recovers.
 SENTINEL_TITLES = {sentinel.TITLE, sentinel.TEST_TITLE, sentinel.WATCHER_TITLE, sentinel.PREBUILD_TITLE,
-                   *sentinel.github_runs.TITLES.values()}
+                   sentinel.github_runs.QUIET_TITLE, *sentinel.github_runs.TITLES.values()}
 TEST_LANES = set(SENTINEL_LANES)
 BASE = "main"
 MINIMUM_WAIT = 15
@@ -856,8 +856,8 @@ def lane_list(lanes):
 
 
 def check_test_sentinel(root, repository, number, description, head):
-    """Refuse to add to a lane main's tests already fail, on fw16 or in GitHub's
-    own run, unless the PR fixes it.
+    """Refuse to add to a lane that already fails on main, in fw16's tests or in
+    GitHub's own runs, unless the PR fixes it.
 
     Returns the sentinel issues that only the description says it repairs, so
     the squash message can carry the links for later landings to see."""
@@ -872,7 +872,8 @@ def check_test_sentinel(root, repository, number, description, head):
     report = read_sentinel(root, repository)
     found = [check_red_lanes(root, repository, number, description, head, base, lanes, *source)
              for source in ((report, "main's test sentinel", "main's tests fail"),
-                            (report.get("github") or {}, "main's Rust run on GitHub", "main's Rust run on GitHub fails"))]
+                            (report.get("github") or {}, "main's Rust run on GitHub", "main's Rust run on GitHub fails"),
+                            (report.get("github_compile") or {}, "main's Rust compile run on GitHub", "main does not compile on GitHub"))]
     return [issue for issue in found if issue is not None]
 
 

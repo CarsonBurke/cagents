@@ -461,6 +461,7 @@ impl Listing {
                         diagnostic: None,
                         skipped_occurrences: None,
                         account: None,
+                        said: None,
                     }]
                 } else {
                     vec![]
@@ -1203,7 +1204,7 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
             Listing::History,
             "FIRING",
             "No automation history",
-            "At capacity",
+            "Too many automations were running their first command at once",
         ),
         (
             Listing::Terminals,

@@ -61,8 +61,15 @@ pub(super) use pane_move::before_transfer;
 pub(super) use pane_move::move_pane;
 pub(super) use rename::{remove_agent_name, rename};
 
+/// A store that has no room, or that another write holds, refused nothing
+/// about the request itself, so a window keeps its change and asks again.
 fn unavailable(message: impl Into<String>) -> ProtocolError {
-    ProtocolError::new(ProtocolErrorCode::Internal, message, false)
+    let message = message.into();
+    if crate::terminal_ipc::says_disk_is_full(&message) || message.ends_with("database is locked") {
+        ProtocolError::new(ProtocolErrorCode::StoreBusy, message, true)
+    } else {
+        ProtocolError::new(ProtocolErrorCode::Internal, message, false)
+    }
 }
 
 /// A title admission error stays structured until the request handler returns
@@ -439,7 +446,7 @@ fn commit_then_guarded<T, G>(
     let writer = writer(host)?;
     // Always acquire this mutex outside HostState. Retain it through
     // publication so concurrent layout requests publish in commit order.
-    let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    let mut registry = Registry::lock_syncing_late(&writer);
     // Use the usual source-update admission for the chat the transfer will save.
     let update = resumed.map(|(before, session)| {
         let ModelEdit::ChangeView {
@@ -563,8 +570,10 @@ fn commit_then_guarded<T, G>(
         )?
     };
     announce_applied_edit(host, origin, &edit, &applied);
-    let then = then(&mut registry, &applied)?;
-    Ok((applied, then))
+    let then = then(&mut registry, &applied);
+    // Neither the host nor the registry waits for the disk, only the reply.
+    registry.settle().map_err(unavailable)?;
+    Ok((applied, then?))
 }
 
 /// Publish while the caller still holds the workspace writer so observers
