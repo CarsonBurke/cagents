@@ -232,6 +232,16 @@ const COMPOSER_INSET_Y: f32 =
 const COMPOSER_TEXT_REACH: f32 = COMPOSER_INSET_Y - design::BORDER_WIDTH;
 /// The height of an attachment's chip, an image's or a file's.
 const ATTACHMENT_CHIP: f32 = 40.0;
+/// How tall a picture above the message is, and the widest and narrowest it
+/// is drawn. One of other proportions is whole within that.
+pub(super) const PICTURE_HEIGHT: f32 = 96.0;
+pub(super) const PICTURE_WIDTH: f32 = 240.0;
+const PICTURE_LEAST_WIDTH: f32 = 48.0;
+/// What the new-chat box holds besides its message: its project, its
+/// controls and the room around them.
+const BOX_CONTROLS: f32 = 140.0;
+/// How tall the box can be when it shows a second row of pictures.
+const BOX_WITH_TWO_PICTURE_ROWS: f32 = 480.0;
 /// The side of an image chip's thumbnail, inset in the chip.
 const ATTACHMENT_THUMBNAIL: f32 = ATTACHMENT_CHIP - 2.0 * ATTACHMENT_THUMBNAIL_INSET;
 const ATTACHMENT_THUMBNAIL_INSET: f32 = 4.0;
@@ -243,6 +253,11 @@ const ATTACHMENT_CLOSE: f32 = 18.0;
 /// The keyboard's stop on the tray's `index`th attachment.
 pub(super) fn attachment_tile_id(card: CardId, index: usize) -> iced::widget::Id {
     card_control_id(card, &format!("chat-attachment-{index}"))
+}
+
+/// What scrolls the pictures above the new-chat box's message.
+pub(super) fn pictures_id(card: CardId) -> iced::widget::Id {
+    card_control_id(card, "chat-pictures")
 }
 
 /// The keyboard's stop on the draft's `index`th quote.
@@ -544,6 +559,42 @@ fn image_chip(
         true,
     ))
     .into()
+}
+
+/// An image as a picture above the message, in its own proportions, or the
+/// room for one with an image glyph until it is loaded.
+fn picture_face(thumbnail: Option<&iced::widget::image::Handle>) -> Element<'static, Message> {
+    let width = match thumbnail {
+        Some(iced::widget::image::Handle::Rgba { width, height, .. }) if *height > 0 => {
+            (PICTURE_HEIGHT * *width as f32 / *height as f32)
+                .clamp(PICTURE_LEAST_WIDTH, PICTURE_WIDTH)
+        }
+        _ => PICTURE_HEIGHT,
+    };
+    let picture: Element<'static, Message> = match thumbnail {
+        Some(handle) => iced::widget::image(handle.clone())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .content_fit(iced::ContentFit::Contain)
+            .border_radius([design::RADIUS_S - design::BORDER_WIDTH; 4])
+            .into(),
+        None => widget::container(crate::ui_controls::passive_icon(
+            Icon::Image,
+            design::COMPACT_ICON_SIZE,
+        ))
+        .center(Length::Fill)
+        .into(),
+    };
+    widget::container(picture)
+        .width(Length::Fixed(width))
+        .height(Length::Fixed(PICTURE_HEIGHT))
+        .padding(design::BORDER_WIDTH)
+        .class(design::surface(
+            Some(design::sunken),
+            [design::RADIUS_S; 4],
+            true,
+        ))
+        .into()
 }
 
 /// An image chip in the draft's text: as tall as fits a line of the

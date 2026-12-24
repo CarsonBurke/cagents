@@ -684,6 +684,30 @@ fn multiple_referenced_images_keep_caret_mapping_and_base64_order() {
     });
 }
 
+/// The new-chat box names its pictures on a line before the words, or after
+/// a command.
+#[test]
+fn pictures_named_beside_the_message_go_as_images() {
+    crate::chat::attachment_assets::with_test_image(|attachment| {
+        let token = attachment.reference.as_ref().unwrap().token();
+        for text in [
+            format!("{token}\nFix the checkout"),
+            format!("/review the checkout {token}"),
+        ] {
+            let mut adapter = Claude {
+                ready: true,
+                ..Default::default()
+            };
+            let sent = adapter
+                .send_prompt(text.clone(), vec![attachment.clone()], PromptMode::Send)
+                .unwrap();
+            let content = &sent.writes[0]["message"]["content"];
+            assert_eq!(content[0]["text"], text);
+            assert_eq!(content[2]["type"], "image");
+        }
+    });
+}
+
 #[test]
 fn referenced_image_only_and_foreign_attachment_failures_preserve_transport_rules() {
     crate::chat::attachment_assets::with_test_image(|attachment| {

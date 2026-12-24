@@ -337,17 +337,273 @@ fn a_clipboard_picture_is_put_in_once() {
 }
 
 fn staged_picture() -> Attachment {
+    numbered_picture(1)
+}
+
+fn numbered_picture(number: u64) -> Attachment {
     Attachment {
-        path: "/pictures/checkout.png".into(),
+        path: format!("/pictures/checkout-{number}.png").into(),
         reference: Some(chat::ImageReference {
-            id: uuid::Uuid::from_u128(1),
-            number: 1,
-            device: uuid::Uuid::from_u128(2),
+            id: uuid::Uuid::from_u128(number.into()),
+            number,
+            device: uuid::Uuid::from_u128(1000),
             name: "checkout.png".into(),
             sha256: "a".repeat(64),
             extension: "png".into(),
         }),
     }
+}
+
+/// Attaches `pictures` to the draft in `card`, as a paste does once they are
+/// saved.
+fn attach(app: &mut Cagents, card: CardId, pictures: Vec<Attachment>) {
+    let runtime = chat_runtime_mut(app, card);
+    let job = runtime.begin_attachment_insert();
+    assert!(runtime.finish_attachment_insert(&job, "", pictures));
+}
+
+/// Whether the keyboard reaches `control` in what the window shows.
+fn reaches(app: &Cagents, control: &widget::Id) -> bool {
+    crate::app::tests::focused(app, iced::widget::operation::focus(control.clone())).as_ref()
+        == Some(control)
+}
+
+#[test]
+fn pictures_stand_above_the_message_in_the_box_and_in_it_in_a_pane() {
+    let storage = tempfile::tempdir().unwrap();
+    let (mut app, _, card) = in_a_chat();
+    open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text("In the pane"));
+    attach(&mut app, card, vec![numbered_picture(1)]);
+    let pane = chat_runtime(&app, card);
+    assert!(pane.composer.text().contains("[Image 1]"));
+    assert_eq!(pane.inline_chips(pane.target, false).len(), 1);
+    assert!(!reaches(&app, &view::attachment_tile_id(card, 0)));
+    assert!(reaches(&app, &view::inline_chip_id(card, 1, 0)));
+
+    drop(app.open_quick_chat());
+    settle_clipboard(&mut app, None);
+    let target = shown(&app).target;
+    chat_runtime_mut(&mut app, target.card)
+        .replace_draft(text_editor::Content::with_text("In the box"));
+    attach(
+        &mut app,
+        target.card,
+        vec![numbered_picture(1), numbered_picture(2)],
+    );
+    assert_eq!(text(&app), "In the box", "the message names none of them");
+    assert!(shown(&app).inline_chips(target, false).is_empty());
+    let pictures = [0, 1].map(|index| view::attachment_tile_id(target.card, index));
+    assert!(pictures.iter().all(|picture| reaches(&app, picture)));
+
+    // Its × takes one off, and only the other is sent.
+    drop(app.update(Message::ChatUi(Action::RemoveAttachment(
+        target,
+        0,
+        Removal::Pointer,
+    ))));
+    assert_eq!(shown(&app).attachments, [numbered_picture(2)]);
+    assert!(!reaches(&app, &pictures[1]));
+    let sent = app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send)));
+    assert!(!app.quick_chat.is_shown());
+    settle_first_start_checkpoint(&mut app, target.card, sent);
+    let queued = chat_runtime(&app, target.card).queued.as_ref();
+    let prompt = &queued.expect("the message waits for its start").prompt;
+    assert_eq!(prompt.attachments, [numbered_picture(2)]);
+    // An agent is sent only the images its message names.
+    assert_eq!(prompt.text().trim_end(), "[Image 2]\nIn the box");
+}
+
+#[test]
+fn a_command_sent_from_the_box_stays_first() {
+    let storage = tempfile::tempdir().unwrap();
+    let (mut app, ..) = in_a_chat();
+    open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    drop(app.open_quick_chat());
+    settle_clipboard(&mut app, None);
+    let target = shown(&app).target;
+    chat_runtime_mut(&mut app, target.card)
+        .replace_draft(text_editor::Content::with_text("/review the checkout"));
+    attach(
+        &mut app,
+        target.card,
+        vec![numbered_picture(1), numbered_picture(2)],
+    );
+    let sent = app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send)));
+    settle_first_start_checkpoint(&mut app, target.card, sent);
+    let queued = chat_runtime(&app, target.card).queued.as_ref();
+    assert_eq!(
+        queued
+            .expect("the message waits for its start")
+            .prompt
+            .text()
+            .trim_end(),
+        "/review the checkout [Image 1] [Image 2]"
+    );
+}
+
+#[test]
+fn a_picture_still_loading_when_its_message_is_sent_is_named_in_it() {
+    let storage = tempfile::tempdir().unwrap();
+    for (words, sent) in [
+        ("In the box", "[Image 1] [Image 2]\nIn the box"),
+        (
+            "/review the checkout",
+            "/review the checkout [Image 1] [Image 2]",
+        ),
+    ] {
+        let (mut app, ..) = in_a_chat();
+        open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+        drop(app.open_quick_chat());
+        settle_clipboard(&mut app, None);
+        let target = shown(&app).target;
+        let runtime = chat_runtime_mut(&mut app, target.card);
+        runtime.replace_draft(text_editor::Content::with_text(words));
+        attach(&mut app, target.card, vec![numbered_picture(1)]);
+        let loading = chat_runtime_mut(&mut app, target.card).begin_attachment_insert();
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert!(!app.quick_chat.is_shown());
+        assert!(chat_runtime(&app, target.card).queued.is_none());
+        let started = app.update(Message::ChatUi(Action::AttachmentsPrepared(
+            loading,
+            Ok(vec![numbered_picture(2)]),
+        )));
+        settle_first_start_checkpoint(&mut app, target.card, started);
+        let queued = chat_runtime(&app, target.card).queued.as_ref();
+        let prompt = &queued.expect("the message waits for its start").prompt;
+        assert_eq!(prompt.text().trim_end(), sent);
+        assert_eq!(prompt.attachments.len(), 2);
+    }
+}
+
+#[test]
+fn references_leave_the_message_as_it_was_written() {
+    let images = [numbered_picture(1), numbered_picture(2)];
+    for (named, written) in [
+        ("[Image 1] [Image 2]\nIn the box", "In the box"),
+        ("/review it [Image 1] [Image 2]", "/review it"),
+        ("[Image 1] [Image 2]", ""),
+        ("Beside [Image 1] and [Image 3]", "Beside and [Image 3]"),
+    ] {
+        assert_eq!(
+            attachment_inserts::without_references(named, &images),
+            written
+        );
+    }
+}
+
+/// Where the pictures scroll, how far they have, and each control's place
+/// before that.
+#[derive(Default)]
+struct Pictures {
+    scroll: Option<(iced::Rectangle, iced::Rectangle, iced::Vector)>,
+    controls: HashMap<String, iced::Rectangle>,
+}
+
+struct FindPictures(widget::Id, Arc<std::sync::Mutex<Pictures>>);
+
+impl iced::advanced::widget::Operation for FindPictures {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        visit(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&widget::Id>,
+        bounds: iced::Rectangle,
+        content: iced::Rectangle,
+        translation: iced::Vector,
+        _: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if id == Some(&self.0) {
+            self.1.lock().unwrap().scroll = Some((bounds, content, translation));
+        }
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&widget::Id>,
+        bounds: iced::Rectangle,
+        _: &mut dyn iced::advanced::widget::operation::Focusable,
+    ) {
+        if let Some(id) = id {
+            self.1
+                .lock()
+                .unwrap()
+                .controls
+                .insert(id.to_string(), bounds);
+        }
+    }
+}
+
+/// Whether the whole of the box's `index`th picture is in view.
+fn picture_in_view(window: &mut Window<'_>, index: usize) -> bool {
+    let card = shown(window.app).target.card;
+    let found: Arc<std::sync::Mutex<Pictures>> = Arc::default();
+    window.run(
+        iced::advanced::widget::operate::<()>(FindPictures(view::pictures_id(card), found.clone()))
+            .discard(),
+    );
+    let found = found.lock().unwrap();
+    let (bounds, content, translation) = found.scroll.expect("the pictures are drawn");
+    assert!(content.height > bounds.height, "more than fit");
+    let picture = found.controls[&view::attachment_tile_id(card, index).to_string()] - translation;
+    picture.y >= bounds.y && picture.y + picture.height <= bounds.y + bounds.height
+}
+
+#[test]
+fn the_newest_picture_comes_into_view() {
+    const PICTURES: usize = 60;
+    let (mut app, ..) = in_a_chat();
+    let mut window = Window::new(&mut app);
+    press(&mut window, [shortcut()]);
+    let card = shown(window.app).target.card;
+    attach(
+        window.app,
+        card,
+        (1..=PICTURES as u64).map(numbered_picture).collect(),
+    );
+    assert!(picture_in_view(&mut window, PICTURES - 1));
+    assert!(!picture_in_view(&mut window, 0));
+
+    // Also when the person had scrolled back to the first.
+    window.run(
+        iced::widget::scrollable::scroll_to(
+            view::pictures_id(card),
+            iced::widget::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(10_000.0),
+            },
+        )
+        .map(cosmic::Action::App),
+    );
+    assert!(picture_in_view(&mut window, 0));
+    let loading = chat_runtime_mut(window.app, card).begin_attachment_insert();
+    window.update(Message::ChatUi(Action::AttachmentsPrepared(
+        loading,
+        Ok(vec![numbered_picture(PICTURES as u64 + 1)]),
+    )));
+    assert!(picture_in_view(&mut window, PICTURES));
+}
+
+#[test]
+fn delete_takes_a_focused_picture_out_of_the_box() {
+    let (mut app, _, card) = in_a_chat();
+    let origin = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&origin);
+    press(&mut window, [shortcut()]);
+    let card = shown(window.app).target.card;
+    attach(
+        window.app,
+        card,
+        vec![numbered_picture(1), numbered_picture(2)],
+    );
+    let first = view::attachment_tile_id(card, 0);
+    window.focus(&first);
+    press(&mut window, [named(Named::Delete)]);
+    assert_eq!(shown(window.app).attachments, [numbered_picture(2)]);
+    assert_eq!(window.focused(), Some(first), "on to the next picture");
 }
 
 /// Sends "Fix the checkout" and a picture from the box and returns its card,
@@ -432,4 +688,13 @@ fn a_chat_whose_start_failed_comes_back_to_the_box() {
     );
     retire_failed_first_send(&mut app, card);
     comes_back(&mut app, card, "The agent is not installed.");
+    // Sent again, it names its picture once more, and only once.
+    let target = shown(&app).target;
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let runtime = chat_runtime(&app, target.card);
+    let sent = match &runtime.queued {
+        Some(queued) => queued.prompt.text().to_owned(),
+        None => runtime.composer.text(),
+    };
+    assert_eq!(sent.trim_end(), "[Image 1]\nFix the checkout");
 }

@@ -3106,7 +3106,11 @@ impl Runtime {
             );
         }
         let attachment_tray = self.attachment_tray(target, transitioning);
-        if let Some(caption) = self.attachment_loading_caption() {
+        let pictures = self.pictures_above(target, transitioning, pane_height);
+        if let Some(caption) = self
+            .attachment_loading_caption()
+            .filter(|_| !self.loads_pictures_only())
+        {
             content.push(
                 design::caption(caption)
                     .class(cosmic::theme::Text::Custom(design::muted_text))
@@ -3247,6 +3251,11 @@ impl Runtime {
         // long paste from squeezing the transcript out, past which the editor
         // scrolls as before.
         let composer_ceiling = 12.0 * COMPOSER_LINE_HEIGHT + 2.0 * COMPOSER_INSET_Y;
+        let composer_ceiling = if place.fitted {
+            composer_ceiling.min(self.boxed_text_ceiling(pane_height))
+        } else {
+            composer_ceiling
+        };
         let suggestion = if available && !transitioning {
             self.prompt_suggestion()
         } else {
@@ -3708,6 +3717,7 @@ impl Runtime {
                             // its place for the second press.
                             .chain(self.stop_confirmation())
                             .chain(self.message_beside_plan_view(read_only))
+                            .chain(pictures)
                             .chain(attachment_tray),
                     )
                     .spacing(step::GAP_XS)

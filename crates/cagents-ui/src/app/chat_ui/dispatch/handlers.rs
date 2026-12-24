@@ -656,6 +656,12 @@ impl Cagents {
             }
             return Task::none();
         }
+        // The box's pictures are all in by now, and the message goes as one
+        // written in a pane does.
+        if runtime.pictures_above && self.quick_chat.shown_card() != Some(target.card) {
+            runtime.name_pictures();
+            runtime.show_pictures_above(false);
+        }
         if let Some(sent) = self.send_plan_changes(target) {
             return sent;
         }

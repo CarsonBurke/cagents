@@ -261,6 +261,9 @@ impl Runtime {
     /// The numbers of the draft's images, which the caret and selection keep
     /// whole; `None` while it holds none.
     pub(in crate::app) fn live_references(&self) -> Option<HashSet<u64>> {
+        if self.pictures_above {
+            return None;
+        }
         let live = draft_images::live_numbers(&self.attachments);
         (!live.is_empty()).then_some(live)
     }
@@ -311,9 +314,96 @@ impl Runtime {
     }
 
     pub(in crate::app) fn refresh_reference_counts(&mut self) {
-        self.reference_counts =
-            draft_images::tracked(&self.attachments, &self.detached_attachments)
-                .then(|| draft_images::ReferenceCounts::read(&self.composer));
+        self.reference_counts = (!self.pictures_above
+            && draft_images::tracked(&self.attachments, &self.detached_attachments))
+        .then(|| draft_images::ReferenceCounts::read(&self.composer));
+    }
+
+    /// Stands the draft's images above its text, or back where the text
+    /// names them.
+    pub(in crate::app) fn show_pictures_above(&mut self, above: bool) {
+        self.pictures_above = above;
+        self.refresh_reference_counts();
+        self.thumbnails.show_pictures(above);
+        self.sync_thumbnails();
+    }
+
+    /// Names the images standing above the text in it, as every agent is
+    /// sent them: on a line before the words, or after a command, which has
+    /// to come first.
+    pub(in crate::app) fn name_pictures(&mut self) {
+        if !self.pictures_above {
+            return;
+        }
+        let text = self.composer.words();
+        let tokens: Vec<_> = self
+            .attachments
+            .iter()
+            .filter_map(|image| image.reference.as_ref())
+            .map(chat::ImageReference::token)
+            .collect();
+        let missing: Vec<_> = tokens
+            .iter()
+            .filter(|token| !text.contains(*token))
+            .map(String::as_str)
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let names = missing.join(" ");
+        // How far the names the text starts with go: one that came later
+        // follows them.
+        let mut words = &text[..];
+        while let Some(rest) = tokens
+            .iter()
+            .find_map(|token| words.trim_start_matches(' ').strip_prefix(token.as_str()))
+        {
+            words = rest;
+        }
+        let named = text.len() - words.len();
+        let started = self.composer.selection_span();
+        self.composer.perform(text_editor::Action::Move(
+            text_editor::Motion::DocumentStart,
+        ));
+        let names = if text.trim_start().starts_with(completion::COMMAND_SIGIL) {
+            self.composer
+                .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+            format!(" {names}")
+        } else if named != 0 {
+            attachment_draft::move_to(
+                &mut self.composer,
+                text_editor::Cursor {
+                    position: text_editor::Position {
+                        line: 0,
+                        column: named,
+                    },
+                    selection: None,
+                },
+            );
+            format!(" {names}")
+        } else if text.trim().is_empty() {
+            names
+        } else {
+            format!("{names}\n")
+        };
+        let Some(change) = attachment_draft::edit(
+            &mut self.composer,
+            text_editor::Edit::Paste(Arc::new(names)),
+        ) else {
+            return;
+        };
+        self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
+        if let Some(mapped) = attachment_draft::mapped(started, &change) {
+            attachment_draft::move_to(&mut self.composer, mapped);
+        }
+        self.composer_undo.record(
+            change,
+            crate::editor_history::EditKind::Other,
+            started,
+            self.composer.cursor(),
+            std::time::Instant::now(),
+        );
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Which tracked images are named before a bulk draft operation.
@@ -594,6 +684,7 @@ impl Runtime {
         let token = attachment
             .reference
             .as_ref()
+            .filter(|_| !self.pictures_above)
             .map(|reference| reference.token());
         if !token.is_some_and(|token| self.remove_image_token(&token)) {
             let Some(removed) = draft_images::remove(&mut self.attachments, index) else {
@@ -1957,6 +2048,7 @@ impl Runtime {
             revision: 0,
             attachments: Vec::new(),
             detached_attachments: Vec::new(),
+            pictures_above: false,
             reference_counts: None,
             composer_undo: draft_images::History::new(),
             caret_reference: None,

@@ -442,8 +442,16 @@ impl Cagents {
             existence: Existence::Open,
             kind: CardKind::Chat(session.clone()),
         });
+        // Its pictures stand above the message, which names none of them.
+        if let (Some(text), Some(images)) = (
+            self.chat_ui.drafts.get_mut(&card),
+            self.chat_ui.draft_attachments.get(&card),
+        ) {
+            *text = attachment_inserts::without_references(text, images);
+        }
         let opened = self.open_chat_draft(card, session);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            runtime.show_pictures_above(true);
             runtime
                 .composer
                 .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
@@ -630,8 +638,8 @@ impl Cagents {
     }
 
     /// Puts the clipboard's picture in the message, as pasting it would,
-    /// unless it was put in before. It goes ahead of what was typed since the
-    /// box opened, whose caret stays where the person is writing.
+    /// unless it was put in before. It stands above the message, whose caret
+    /// stays where the person is writing.
     fn put_in_picture(&mut self, target: Target, picture: Ready) -> Task<Message> {
         if self.quick_chat.pictures.contains(&picture.content) {
             return Task::none();
@@ -642,20 +650,12 @@ impl Cagents {
         else {
             return Task::none();
         };
+        // Held at the start of the message, which nothing written meanwhile
+        // replaces.
         let caret = runtime.composer.cursor();
-        // A command is one only at the start of its message.
-        let command = runtime
-            .composer
-            .text()
-            .trim_start()
-            .starts_with(completion::COMMAND_SIGIL);
-        runtime
-            .composer
-            .perform(text_editor::Action::Move(if command {
-                text_editor::Motion::DocumentEnd
-            } else {
-                text_editor::Motion::DocumentStart
-            }));
+        runtime.composer.perform(text_editor::Action::Move(
+            text_editor::Motion::DocumentStart,
+        ));
         let started = runtime.begin_clipboard_input();
         attachment_draft::move_to(&mut runtime.composer, caret);
         let Some(job) = started else {
@@ -663,6 +663,23 @@ impl Cagents {
         };
         self.quick_chat.pictures.push(picture.content);
         self.handle_chat_ui(Action::PastedImage(job, Ok(Some(picture.image))))
+    }
+
+    /// Brings the end of the pictures above the message into view, where the
+    /// newest is, in case the person had scrolled back from it.
+    pub(super) fn show_newest_picture(&self, target: Target) -> Task<Message> {
+        if self.quick_chat.shown_card() != Some(target.card) {
+            return Task::none();
+        }
+        iced::widget::scrollable::scroll_to(
+            view::pictures_id(target.card),
+            iced::widget::scrollable::AbsoluteOffset {
+                x: None,
+                // Counted from the end, which the pictures are anchored to.
+                y: Some(0.0),
+            },
+        )
+        .map(cosmic::Action::App)
     }
 
     fn quick_chat_early_key(&mut self, key: EarlyKey) -> Task<Message> {
@@ -719,10 +736,22 @@ impl Cagents {
             || (!runtime.composer_has_draft() && runtime.attachment_inserts.count() == 0)
             || runtime.command_leaves_quotes(mode)
             || side_question::invocation(&text).is_some()
-            || slash_invocation(&text, &runtime.snapshot).is_some()
+            || matches!(
+                slash_invocation(&text, &runtime.snapshot),
+                Some(
+                    SlashInvocation::Permissions
+                        | SlashInvocation::PermissionsArguments
+                        | SlashInvocation::Compact
+                )
+            )
             || self.composer_send_refusal(target).is_some()
         {
             return None;
+        }
+        // It opens another chat in place of this one, which has no pane.
+        if resume_invocation(&text).is_some() {
+            self.say_in_chat(target.card, "Use /resume in a chat that is open.");
+            return Some(Task::none());
         }
         let placed = match self.place_quick_chat(target) {
             Ok(placed) => placed,
@@ -776,6 +805,9 @@ impl Cagents {
         let mut card = self.quick_chat.draft.take().ok_or(unread)?;
         card.generation = self.durable.generation;
         let id = card.id;
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&id) {
+            runtime.name_pictures();
+        }
         let durable = Arc::make_mut(&mut self.durable);
         durable.cards.push(card);
         if let Some(channel) = durable
