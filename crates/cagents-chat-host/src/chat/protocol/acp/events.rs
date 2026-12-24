@@ -253,8 +253,12 @@ impl Acp {
             }
         };
         const MAX_ANSWERS: usize = 16;
-        let offered = params["options"].as_array().map_or(0, Vec::len);
-        let mut options = params["options"]
+        let mut offered = params["options"].as_array().map_or(0, Vec::len);
+        let mut options: Vec<(String, String, String)> = Vec::new();
+        // One answer sent twice is one answer. One id for two answers leaves
+        // no way to say which was chosen, so none can be offered.
+        let mut unclear = false;
+        for option in params["options"]
             .as_array()
             .into_iter()
             .flatten()
@@ -265,7 +269,13 @@ impl Acp {
                     option["kind"].as_str().unwrap_or_default().to_owned(),
                 ))
             })
-            .collect::<Vec<_>>();
+        {
+            match options.iter().find(|(id, _, _)| *id == option.0) {
+                None => options.push(option),
+                Some(same) if *same == option => offered -= 1,
+                Some(_) => unclear = true,
+            }
+        }
         // Among all that are offered: one that isn't listed can still make
         // it unclear which allows the least.
         let (allows, refuses) = (
@@ -279,7 +289,8 @@ impl Acp {
         // Explicit Stop takes background requests with it when the
         // profile's session cancellation also stops background work.
         let stopping = self.outcome_pending();
-        if options.is_empty()
+        if unclear
+            || options.is_empty()
             || (stopping && (!background || self.profile.cancel_stops_background))
             || self.permissions.len() >= MAX_PERMISSIONS
         {

@@ -27,8 +27,9 @@ use crate::{
     model::{CardId, ChannelId, ProjectId, ProjectKind, WorktreeId},
     settings::PullRequestFilter,
     sidebar::{
-        AttentionState, ProjectCommand, RowDeletion, SidebarAction, SidebarEditor, SidebarProject,
-        SidebarWorktree, WorktreeOperationPhase, WorktreeOperationRow, WorktreePullRequestState,
+        AttentionState, GitHubOffer, ProjectCommand, RowDeletion, SidebarAction, SidebarEditor,
+        SidebarProject, SidebarWorktree, WorktreeOperationPhase, WorktreeOperationRow,
+        WorktreePullRequestState,
         navigation::{Activation, Current},
     },
     ui_controls::{
@@ -1966,6 +1967,46 @@ impl<'a> View<'a> {
             .into()
     }
 
+    /// The way to a worktree's pull request, or to creating one, which is
+    /// greyed with its reason while GitHub refuses it. A pull request already
+    /// known opens either way.
+    fn pull_request_item(
+        &self,
+        project: &'a SidebarProject,
+        worktree: &'a SidebarWorktree,
+    ) -> Option<Element<'a, Action>> {
+        let offer = project.github_offer();
+        if offer == GitHubOffer::Absent {
+            return None;
+        }
+        let known = worktree.pull_request();
+        let refusal = offer.refusal(self.device).filter(|_| known.is_none());
+        let title = if known.is_some() {
+            "Open pull request"
+        } else {
+            "Create pull request…"
+        };
+        let name = match &refusal {
+            Some(refusal) => format!("{title}. {refusal}"),
+            None => title.to_owned(),
+        };
+        let pressable = refusal.is_none() && worktree.branch.is_some() && !worktree.detached;
+        let detail = refusal.unwrap_or_else(|| {
+            known.map_or_else(|| "On GitHub".to_owned(), |pr| format!("#{}", pr.number))
+        });
+        let press = Action::Sidebar(SidebarAction::ProjectCommand {
+            project_id: project.id,
+            worktree_id: Some(worktree.id),
+            command: ProjectCommand::PullRequest,
+        });
+        Some(
+            popover_item(Icon::PullRequest.handle(), title, detail, press.clone())
+                .name(name)
+                .on_press_maybe(pressable.then_some(press))
+                .into(),
+        )
+    }
+
     fn worktree_menu(
         &self,
         project: &'a SidebarProject,
@@ -2054,26 +2095,7 @@ impl<'a> View<'a> {
                     .on_press_maybe(branch.map(|_| command(ProjectCommand::NewWorktreeFromBranch)))
                     .into(),
                 );
-                if project.github_ready {
-                    let pr = worktree.pull_request();
-                    items.push(
-                        popover_item(
-                            Icon::PullRequest.handle(),
-                            if pr.is_some() {
-                                "Open pull request"
-                            } else {
-                                "Create pull request…"
-                            },
-                            pr.map_or_else(
-                                || "On GitHub".to_owned(),
-                                |pr| format!("#{}", pr.number),
-                            ),
-                            command(ProjectCommand::PullRequest),
-                        )
-                        .on_press_maybe(branch.map(|_| command(ProjectCommand::PullRequest)))
-                        .into(),
-                    );
-                }
+                items.extend(self.pull_request_item(project, worktree));
             }
             items.push(self.reveal_item(command(ProjectCommand::Reveal)));
             items.extend(self.editor_items(command));
@@ -2094,13 +2116,7 @@ impl<'a> View<'a> {
             }
             if git {
                 items.push(design::horizontal_rule());
-                let refusal = if primary {
-                    Some("The main checkout is the repository itself")
-                } else if worktree.locked {
-                    Some("Unlock it with git worktree unlock first")
-                } else {
-                    None
-                };
+                let refusal = primary.then_some("The main checkout is the repository itself");
                 let merged = worktree
                     .pull_request()
                     .is_some_and(|pr| pr.state == Some(WorktreePullRequestState::Merged));

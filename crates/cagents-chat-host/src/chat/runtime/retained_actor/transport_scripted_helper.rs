@@ -17,6 +17,13 @@ pub struct Script {
     pub session_id: Option<String>,
     /// What the provider does now; idle until the test says otherwise.
     pub activity: Option<crate::agent::ActivityState>,
+    /// The provider has yet to come up.
+    pub starting: bool,
+    /// The turn the agent itself is in, rather than only a subagent of its,
+    /// or was in last.
+    pub busy: bool,
+    pub turn: u64,
+    pub failure: Option<String>,
     /// What goes on for the agent while it does nothing itself.
     pub background: Option<crate::agent::background::Background>,
     pub background_commands: Vec<String>,
@@ -179,6 +186,12 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
             }
             if let Some(activity) = script.activity {
                 resident.activity = activity;
+            }
+            resident.ready &= !script.starting;
+            resident.busy |= script.busy;
+            resident.close.turn_generation = resident.close.turn_generation.max(script.turn);
+            if script.failure.is_some() {
+                resident.failure.clone_from(&script.failure);
             }
             resident.background = script.background.clone();
             resident.background_commands = script.background_commands.clone();

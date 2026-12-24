@@ -2273,6 +2273,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         context: None,
         request: None,
         background: None,
+        standing: None,
     };
     let members = [member];
     assert!(member_of(&members, AgentId::new()).is_none());
@@ -2287,6 +2288,55 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         let run = read_run(&human).unwrap();
         assert_eq!(run.state, Some(cagents::agent_execution::State::Failed));
         assert_eq!(run.result, "Actual result");
+    }
+    {
+        use cagents::agent::{
+            ActivityState,
+            standing::{Failure, Standing},
+        };
+        let mut agent = found.unwrap().clone();
+        (agent.limit, agent.account) = (None, None);
+        let status = "agent 1234 (claude) run 5678 Succeeded\n\nActual result";
+        for (reported, standing, says) in [
+            (ActivityState::Idle, Standing::Idle, None),
+            (
+                ActivityState::Working,
+                Standing::Stopping,
+                Some("It was told to stop, and its turn hasn't ended yet."),
+            ),
+            (
+                ActivityState::Idle,
+                Standing::Starting,
+                Some("The provider is starting."),
+            ),
+            (
+                ActivityState::Unknown,
+                Standing::NotConnected,
+                Some("The provider can't be reached. It may still be working."),
+            ),
+            (
+                ActivityState::Idle,
+                Standing::Failed(Failure::Failed),
+                Some("Its last turn failed."),
+            ),
+        ] {
+            agent.session.state = reported;
+            agent.standing = Some(standing);
+            let human = with_standing(status.into(), Some(&agent), 0);
+            let expected = match says {
+                Some(says) => {
+                    format!("agent 1234 (claude) run 5678 Succeeded\n{says}\n\nActual result")
+                }
+                None => status.to_owned(),
+            };
+            assert_eq!(human, expected);
+            // Its run is what it was.
+            let run = read_run(&human).unwrap();
+            assert_eq!(run.state, Some(cagents::agent_execution::State::Succeeded));
+            let mut data = json!({});
+            standing_json(&mut data, Some(&agent), 0);
+            assert_eq!(data["standing"], standing.name());
+        }
     }
     let mut held = found.unwrap().clone();
     held.session.delegation.as_mut().unwrap().run_state =

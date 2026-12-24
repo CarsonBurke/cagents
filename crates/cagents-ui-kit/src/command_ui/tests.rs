@@ -56,7 +56,7 @@ fn sent(effect: Option<Effect>) -> Request {
 
 /// A command opened from the list is read, then its history.
 fn open(state: &mut State, command: Command) {
-    let effect = state.select(command.id);
+    let effect = state.update(Action::Select(command.id));
     let history = reply(state, effect, Response::Command(Box::new(command)));
     assert!(matches!(requested(&history), Some(Request::History { .. })));
     reply(state, history, Response::History(Vec::new()));
@@ -232,11 +232,11 @@ fn editing_saves_against_the_revision_read_and_reopens_unchanged() {
 #[test]
 fn a_late_reply_to_an_earlier_choice_is_ignored() {
     let mut state = State::default();
-    let first = state.select(Uuid::from_u128(1));
+    let first = state.update(Action::Select(Uuid::from_u128(1)));
     let Some(Effect::Request { sequence, .. }) = first else {
         panic!()
     };
-    state.select(Uuid::from_u128(7));
+    state.update(Action::Select(Uuid::from_u128(7)));
     state.update(Action::Received {
         sequence,
         result: Arc::new(Ok(Response::Command(Box::new(command("Stale", 1))))),
@@ -300,7 +300,7 @@ fn run_hands_the_open_command_to_the_palette() {
 #[test]
 fn a_refused_read_says_why_and_leaves_nothing_open() {
     let mut state = State::default();
-    let effect = state.select(Uuid::from_u128(7));
+    let effect = state.update(Action::Select(Uuid::from_u128(7)));
     reply(
         &mut state,
         effect,
@@ -390,29 +390,8 @@ fn the_commands_view_heads_the_pane_with_the_automation_views_tabs() {
 /// technology, which hid the whole pane from it.
 #[test]
 fn the_commands_pane_is_in_the_accessibility_tree() {
-    use cosmic::iced::Size;
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-
-    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let state = State::default();
-    let mut element = state.view();
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(900.0, 700.0)),
-    );
-    let nodes =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    let names: Vec<_> = nodes
-        .root()
-        .iter()
-        .chain(nodes.children())
-        .filter_map(|node| node.node().label())
-        .collect();
-    assert!(names.contains(&"New command"), "{names:?}");
+    let names = names(&State::default());
+    assert!(names.iter().any(|name| name == "New command"), "{names:?}");
 }
 
 /// #7962: in a pane beside a chat, the view tabs keep their room, and New
@@ -480,5 +459,251 @@ fn selecting_a_command_proposal_delegates_to_shared_review_and_preserves_drafts(
         state
             .update(Action::SelectProposal(Uuid::from_u128(99)))
             .is_none()
+    );
+}
+
+fn run(subject: Option<crate::commands::Subject>, input: Option<&str>) -> RunSummary {
+    RunSummary {
+        id: crate::model::RunId::new(),
+        agent: AgentId::new(),
+        provenance: crate::commands::CommandRun {
+            command: Uuid::from_u128(7),
+            revision: 1,
+            hook: None,
+            cause_chain: Default::default(),
+        },
+        origin: crate::agent_execution::Origin::User,
+        subject,
+        input: input.map(str::to_owned),
+        project: "/work/app".into(),
+        session: Session::Foreground,
+        routing: None,
+        accepted_ms: 1,
+        state: crate::agent_execution::State::Succeeded,
+    }
+}
+
+/// The names of what `state` draws at a pane's usual size.
+fn names(state: &State) -> Vec<String> {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut element = state.view();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(900.0, 1600.0)),
+    );
+    let nodes =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn editing_from_the_palette_reads_the_command_then_opens_its_editor() {
+    let mut state = State::default();
+    let id = Uuid::from_u128(7);
+    let effect = state.edit_saved(id);
+    assert!(state.draft.is_none(), "nothing to edit until it is read");
+    let focus = reply(
+        &mut state,
+        effect,
+        Response::Command(Box::new(command("Review", 3))),
+    );
+    assert!(matches!(focus, Some(Effect::Focus(_))));
+    assert_eq!(state.draft.as_ref().unwrap().base, Some((id, 3)));
+    // Asked for again, what was typed stays.
+    type_name(&mut state, "Review PR");
+    assert!(matches!(state.edit_saved(id), Some(Effect::Focus(_))));
+    assert_eq!(state.draft.as_ref().unwrap().name, "Review PR");
+    // Another command waits for an answer about these changes, unless this
+    // one is asked for again.
+    let other = Uuid::from_u128(8);
+    state.edit_saved(other);
+    assert!(state.discarding.is_some());
+    state.edit_saved(id);
+    assert!(state.discarding.is_none());
+    state.edit_saved(other);
+    let read = state.update(Action::DiscardDraft);
+    assert!(matches!(requested(&read), Some(Request::Show { id }) if *id == other));
+    // The page behind an editor opened this way reads its runs when shown.
+    let effect = state.edit_saved(id);
+    reply(
+        &mut state,
+        effect,
+        Response::Command(Box::new(command("Review", 3))),
+    );
+    let history = state.update(Action::CancelEdit);
+    assert!(matches!(requested(&history), Some(Request::History { .. })));
+
+    // One that changed elsewhere meanwhile is read again instead.
+    let effect = state.edit_saved(id);
+    reply(
+        &mut state,
+        effect,
+        Response::Command(Box::new(command("Review", 3))),
+    );
+    state.set_catalog(&[summary(&command("Review", 4))], Catalog::Read);
+    let read = state.update(Action::CancelEdit);
+    assert!(matches!(requested(&read), Some(Request::Show { .. })));
+}
+
+/// A command keeps the permissions it was saved with until others are chosen.
+#[test]
+fn permissions_are_chosen_by_name_and_a_saved_one_is_kept() {
+    let mut state = State::default();
+    let mut saved = command("Review", 3);
+    saved.definition.variants[0].permission_mode = Some("ownMode".into());
+    let id = saved.id;
+    let effect = state.edit_saved(id);
+    reply(&mut state, effect, Response::Command(Box::new(saved)));
+    let draft = state.draft.as_ref().unwrap();
+    let choices = draft.permission_choices(&draft.variants[0]);
+    assert_eq!(choices[0], "", "the agent's own default is offered first");
+    assert_eq!(choices.last().unwrap(), "ownMode");
+    assert!(choices.contains(&"acceptEdits".to_owned()));
+    let mode = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        draft.definition(&state.models).unwrap().variants[0]
+            .permission_mode
+            .clone()
+    };
+    assert_eq!(mode(&state).as_deref(), Some("ownMode"));
+    state.update(Action::VariantPermission(0, "acceptEdits".into()));
+    assert_eq!(mode(&state).as_deref(), Some("acceptEdits"));
+    let draft = state.draft.as_ref().unwrap();
+    assert!(
+        draft
+            .permission_choices(&draft.variants[0])
+            .contains(&"ownMode".to_owned()),
+        "what was saved can be chosen again"
+    );
+}
+
+#[test]
+fn a_past_run_says_what_it_ran_on_and_opens_its_agent() {
+    let subject = crate::commands::Subject {
+        kind: crate::commands::SubjectKind::Issue,
+        repository: None,
+        number: 12,
+    };
+    let runs = vec![
+        run(Some(subject), Some("Only the tests")),
+        run(None, Some("\n Only the tests\nand nothing else")),
+        run(None, None),
+    ];
+    assert_eq!(
+        runs.iter().map(run_label).collect::<Vec<_>>(),
+        ["Issue #12", "Only the tests", "app"]
+    );
+    let agent = runs[0].agent;
+    let mut state = State::default();
+    let effect = state.update(Action::Select(Uuid::from_u128(7)));
+    let history = reply(
+        &mut state,
+        effect,
+        Response::Command(Box::new(command("Review", 3))),
+    );
+    reply(&mut state, history, Response::History(runs));
+    let names = names(&state);
+    assert!(
+        names.iter().any(|name| name == "Open agent, Issue #12"),
+        "{names:?}"
+    );
+    assert!(matches!(
+        state.update(Action::OpenRun(agent)),
+        Some(Effect::OpenAgent(opened)) if opened == agent
+    ));
+}
+
+/// The texts `state` draws in a pane `width` wide.
+fn texts(state: &State, width: f32) -> Vec<String> {
+    use cosmic::iced::advanced::{
+        Layout, layout,
+        widget::{Operation, Tree},
+    };
+    use cosmic::iced::{Rectangle, Size};
+
+    struct Texts(Vec<String>);
+    impl Operation for Texts {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, _: Rectangle, text: &str) {
+            self.0.push(text.to_owned());
+        }
+    }
+
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut element = state.view();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(width, 700.0)),
+    );
+    let mut texts = Texts(Vec::new());
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+    texts.0
+}
+
+/// With no command open, a narrow pane shows its list alone, which has to say
+/// why the one asked for isn't there.
+#[test]
+fn a_refused_read_is_told_above_the_list_of_a_narrow_pane() {
+    let mut state = State::default();
+    let effect = state.update(Action::Select(Uuid::from_u128(7)));
+    reply(
+        &mut state,
+        effect,
+        Response::Refused(crate::commands::RunError::CommandUnavailable {
+            command: Uuid::from_u128(7),
+        }),
+    );
+    for width in [400.0, 800.0] {
+        let texts = texts(&state, width);
+        assert!(
+            texts.iter().any(|text| text.contains("was removed")),
+            "{width}: {texts:?}"
+        );
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| *text == "Loading commands…")
+                .count(),
+            1,
+            "the list is drawn once at {width}: {texts:?}"
+        );
+    }
+}
+
+/// Nobody has to learn a placeholder to write a command.
+#[test]
+fn the_instructions_hint_says_what_the_agent_is_given() {
+    let mut draft = Draft::new(None, &BTreeSet::new());
+    assert_eq!(
+        draft.placeholders(),
+        "To say where it runs, write {{repo}} or {{project}}."
+    );
+    draft.asks = true;
+    assert_eq!(
+        draft.placeholders(),
+        "What you type at run time is added at the end. You can also write {{repo}}, {{project}} and {{input}} where you want them."
+    );
+    draft.accepts = 1;
+    assert_eq!(
+        draft.placeholders(),
+        "The pull request's link, title, description and branch are added for the agent, and so is what you type at run time. You can also write {{pr.url}}, {{pr.number}}, {{repo}}, {{project}} and {{input}} where you want them."
     );
 }

@@ -170,7 +170,7 @@ pub enum Message {
     /// The reader asked a lost terminal's pane to look again now.
     TerminalRejoinNow(CardId),
     TerminalHandoffsCommitted {
-        result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
+        result: Result<Vec<(TerminalId, Result<(), String>)>, String>,
     },
     /// A terminal another client just created.
     HostedTerminalsObserved(Vec<crate::terminal::ipc::TerminalDescriptor>),
@@ -215,6 +215,11 @@ pub enum Message {
     DeviceGitHubRead {
         project_id: ProjectId,
         result: Result<crate::repository::GitHubRead, String>,
+    },
+    /// The changes and commits a device's checkouts of a project hold.
+    DeviceStatusesRead {
+        project_id: ProjectId,
+        result: Result<Vec<(PathBuf, StatusSnapshot)>, String>,
     },
     /// The GitHub repository an opening project's remotes name, ahead of
     /// what gh says of it.
@@ -562,7 +567,7 @@ pub enum Message {
     DeviceFileProgress(uuid::Uuid, u64, u64),
     /// A device file being opened here was copied to this computer, or why
     /// it wasn't.
-    DeviceFileFetched(uuid::Uuid, Result<file_ui::Fetched, String>),
+    DeviceFileFetched(uuid::Uuid, Result<Box<file_ui::Fetched>, String>),
     /// A device file's copy, open in this computer's app, changed, or its
     /// save back to the device came to something.
     DeviceCopy(device_copy::Event),
@@ -712,6 +717,8 @@ pub enum Message {
     },
     ToggleWorktreeSetupSkip,
     TrustWorktreeSetup,
+    /// Opens the worktree that has the dialog's branch already.
+    OpenExistingWorktree(PathBuf),
     WorktreeSetupTrusted {
         dialog: uuid::Uuid,
         fingerprint: String,

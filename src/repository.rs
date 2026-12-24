@@ -92,6 +92,7 @@ mod discard_checkout;
 pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
 pub use discard_checkout::check_checkout_location;
+mod base_refresh;
 mod push_preview;
 pub use push_preview::{PushPreview, RemoteBranch, submodules_unpushed};
 mod mention_files;
@@ -1661,9 +1662,25 @@ pub enum DiffBasis {
         head: Oid,
         merge_base: Oid,
     },
+    /// What a pull request changed in a file between the head it was viewed
+    /// at and the current one. It names the pull request for the chrome only;
+    /// Git is asked for it as [`Self::CommitToParent`], see [`Self::to_read`].
+    PullRequestSince { number: u64, head: Oid, viewed: Oid },
 }
 
 impl DiffBasis {
+    /// The comparison to ask Git, or a device's older cagents, for.
+    #[must_use]
+    pub fn to_read(&self) -> Self {
+        match self {
+            Self::PullRequestSince { head, viewed, .. } => Self::CommitToParent {
+                oid: head.clone(),
+                parent: Some(viewed.clone()),
+            },
+            basis => basis.clone(),
+        }
+    }
+
     /// Whether the comparison names immutable objects, so a working-tree
     /// mutation or a background refresh can neither change nor invalidate it.
     pub fn is_immutable(&self) -> bool {
@@ -1671,7 +1688,8 @@ impl DiffBasis {
             Self::IndexToWorktree | Self::HeadToIndex => false,
             Self::MergeBaseToHead { .. }
             | Self::CommitToParent { .. }
-            | Self::PullRequest { .. } => true,
+            | Self::PullRequest { .. }
+            | Self::PullRequestSince { .. } => true,
         }
     }
 }
@@ -2271,6 +2289,12 @@ pub struct MutationLocks(Registry);
 /// The service is constructed per call, so the registry lives for the process.
 static PULL_REQUEST_FETCH_LOCKS: LazyLock<MutationLocks> = LazyLock::new(MutationLocks::new);
 
+/// Fetches of tracking branches running in this process. Two of one
+/// repository would update the same ones, and Git fails the one that comes
+/// second.
+#[doc(hidden)]
+pub static REMOTE_FETCHES: LazyLock<MutationLocks> = LazyLock::new(MutationLocks::new);
+
 impl MutationLocks {
     pub fn new() -> Self {
         Self::default()
@@ -2299,11 +2323,34 @@ impl MutationLocks {
         common_dir: &Path,
         cancellation: &CancellationToken,
     ) -> Option<MutationGuard> {
-        /// How soon a waiter notices that it was cancelled.
-        const RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
+        self.lock_until(common_dir, None, cancellation)
+    }
+
+    /// [`Self::lock_unless_cancelled`], waiting no longer than `limit`.
+    pub fn lock_within(
+        &self,
+        common_dir: &Path,
+        limit: Duration,
+        cancellation: &CancellationToken,
+    ) -> Option<MutationGuard> {
+        self.lock_until(common_dir, Some(Instant::now() + limit), cancellation)
+    }
+
+    fn lock_until(
+        &self,
+        common_dir: &Path,
+        deadline: Option<Instant>,
+        cancellation: &CancellationToken,
+    ) -> Option<MutationGuard> {
+        /// How soon a waiter notices that it was cancelled, or is late.
+        const RECHECK: Duration = Duration::from_millis(50);
+        let given_up = || {
+            cancellation.is_cancelled()
+                || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        };
         let waiter = self.waiter(common_dir);
         let mut held = waiter.entry.lock();
-        while *held && !cancellation.is_cancelled() {
+        while *held && !given_up() {
             held = waiter
                 .entry
                 .released

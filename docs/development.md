@@ -314,10 +314,11 @@ when `cagents-host` alone turns on a feature of `libc`, `test:host` and
 `libc`, once each, and an edit to it again for each. The root package's `host`
 and `ui` features therefore name what the packages above them turn on in crates
 the library uses, its `test-support` feature what its own dev-dependencies do,
-and `[workspace.dependencies]` every SQLite feature. For the same reason nothing
-the root package depends on for its tests may depend on it: a contract that
-needs such a package belongs to that package. The failure names the features to
-add.
+and `[workspace.dependencies]` every SQLite feature. `cagents-ui-kit` does the
+same for the UI's commands, which share one compile of the kit too. Nothing
+the root package depends on for its tests may depend on it either: a contract
+that needs such a package belongs to that package. The check compares the
+commands on Linux, where builds run, and its failure names the features to add.
 
 Cargo lints and tests only the packages a command selects, so every workspace
 member belongs to a `check:*` task, a `test:*` task, and a check and a test
@@ -1915,7 +1916,7 @@ has since compiled something.
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `CAGENTS_UNIT_STORE` | `1` | `0` compiles everything. `verify` also compiles what the store has, and notes in `unit-store.jsonl` whether the outputs agree. |
-| `CAGENTS_UNIT_STORE_GIB` | `40` | Size at which units used longest ago go; a quarter of it below 80 GiB free. |
+| `CAGENTS_UNIT_STORE_GIB` | `40` | Size at which units of the repository's own crates used longest ago go. Crates from outside it, `vendor/` included, have 10 GiB of their own. Both are a quarter of that below 80 GiB free. |
 
 To turn it off for everyone on the build host, create a file named `off` in the store's
 directory.
@@ -2813,8 +2814,9 @@ the files it tests always come from the same tree. There are at most six jobs,
 since everything the account runs shares its 20 hosted runners. Each job works
 out the same plan and runs its own part, five suites at once. The first, in
 `script-contracts.yml`, also makes the source checks: it refuses missing,
-symlinked or unlisted suites and shell syntax errors, then checks formatting and
-the protocol contract, before its suites start. The others are in
+symlinked or unlisted suites, scripts a suite loads undeclared and shell syntax
+errors, then checks formatting and the protocol contract, before its suites
+start. The others are in
 `script-contracts-more.yml`; one that the plan doesn't need ends as soon as it
 has planned.
 
@@ -2847,6 +2849,15 @@ lists or checks for, and a script it starts by a relative path other than as the
 program or its first operand, or without `subprocess`. `plan --base` leaves the
 suite out for a change to such a file alone. When a suite starts a script that loads another,
 declare both. `verify` refuses a glob that matches no file.
+
+`verify` also names the scripts that a suite loads undeclared, without running
+it, so you see most omissions in seconds. It follows the suite's imports and its
+calls to `scripts/script_loader.py`, `runpy.run_path` and
+`spec_from_file_location`, and then those of each script loaded, where the
+source spells the path out in one of the usual ways. In a loaded script it counts what loading runs: an
+import inside a function that loading doesn't call may never happen. Such an
+import, a path worked out as the suite runs and a file opened as data are found
+only by running the suite.
 
 Run the same steps locally:
 
@@ -3409,6 +3420,24 @@ changes what that covers: two PRs can take the same protocol number, and
 section of the user guide that no page in `website/lib/docs.js` shows, stops the
 website deploying. Run that script after renaming a heading; it needs none of the
 website's packages.
+
+Three more checks run on the whole merged tree, unpacked below `/var/tmp` for a
+few seconds, since a change to one file can make another's list wrong:
+
+- `scripts/script-contracts verify`: every suite is listed, and every file it declares exists
+- `tests/fixture_home_guard.py Inventory`: every fixture is classified
+- `scripts/check-credential-guard`: no source names provider credentials or services
+
+A problem that `main` has too doesn't stop the landing, so a red `main` can be
+repaired in parts. For a new one, the refusal shows what the check says and which
+list to correct. A check can stop at its first failure, so mending that one may
+show another that `main` already had; it counts as new, and the landing is
+refused until the pull request mends it too. If the tree can't be unpacked, or a
+check takes over a minute, the landing goes on and says so. It also goes on,
+showing what the check says, when only `main`'s run of it can't finish. The lists are in files that pull requests edit,
+so what runs is the branch's own version of each check, with `--dry-run` too.
+Its environment has no tokens and an empty home directory, but it runs as you:
+read a branch before you try landing it.
 
 When GitHub refuses the merge because `main` moved while it was merging
 (`Base branch was modified`, HTTP 405), it reads the PR again after a short
@@ -4757,4 +4786,14 @@ issue #4045. `mise run check:macos:LANE` type-checks a lane for
 `rust-toolchain.toml` channel). A check cannot link or run
 anything, so behavior, and anything that needs Apple's frameworks, still has
 to be verified on a real Mac.
+
+The "macOS behavior" workflow runs `scripts/test-macos` on one of GitHub's
+standard Apple Silicon runners, which are free for a public repository, each
+night on `main` and by hand:
+`gh workflow run macos.yml --ref BRANCH`. It runs the libraries' tests, moves
+files to the Trash, detaches and reattaches a volume, and opens the window. The
+account can run five macOS jobs at once and releases need them, so don't start
+it for every pull request. The same script runs on any Mac:
+`scripts/test-macos system`, `daemon`, `ui` or `app`. A runner can't restart, sleep or be
+scrolled with a trackpad, so those still need a person at a Mac.
 

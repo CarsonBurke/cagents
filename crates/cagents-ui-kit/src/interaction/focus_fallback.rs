@@ -42,6 +42,24 @@ pub fn region_focus_fallback<'a, Message: 'a>(
         content: content.into(),
         pairs: Vec::new(),
         region: Some((watch, fallback)),
+        aside: None,
+    })
+}
+
+/// [`region_focus_fallback`] for all of `content` but the container `aside`,
+/// such as a long list that keeps its own focus. It isn't searched for the
+/// control with focus.
+pub fn region_focus_fallback_beside<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    watch: Watch,
+    fallback: Id,
+    aside: Id,
+) -> Element<'a, Message> {
+    Element::new(FocusFallback {
+        content: content.into(),
+        pairs: Vec::new(),
+        region: Some((watch, fallback)),
+        aside: Some(aside),
     })
 }
 
@@ -61,6 +79,7 @@ pub fn focus_fallbacks<'a, Message: 'a>(
         content: content.into(),
         pairs,
         region: None,
+        aside: None,
     })
 }
 
@@ -69,6 +88,8 @@ struct FocusFallback<'a, Message> {
     pairs: Vec<(Option<Id>, Id)>,
     /// How any control inside is watched, and its fallback.
     region: Option<(Watch, Id)>,
+    /// The container inside that isn't watched.
+    aside: Option<Id>,
 }
 
 struct Watched {
@@ -121,10 +142,13 @@ struct ProbeSources<'a> {
     offset: Vector,
     clip: Option<Rectangle>,
     entering: Option<(Vector, Rectangle)>,
+    /// The container to pass over, and whether the next one entered is it.
+    aside: Option<&'a Id>,
+    passing: bool,
 }
 
 impl<'a> ProbeSources<'a> {
-    fn new(watched: &'a mut [Watched]) -> Self {
+    fn new(watched: &'a mut [Watched], aside: Option<&'a Id>) -> Self {
         Self {
             watched,
             held: None,
@@ -132,6 +156,8 @@ impl<'a> ProbeSources<'a> {
             offset: Vector::ZERO,
             clip: None,
             entering: None,
+            aside,
+            passing: false,
         }
     }
 
@@ -145,6 +171,10 @@ impl<'a> ProbeSources<'a> {
 }
 
 impl Operation<()> for ProbeSources<'_> {
+    fn container(&mut self, id: Option<&Id>, _bounds: Rectangle) {
+        self.passing = id.is_some() && id == self.aside;
+    }
+
     fn scrollable(
         &mut self,
         _id: Option<&Id>,
@@ -185,6 +215,9 @@ impl Operation<()> for ProbeSources<'_> {
     }
 
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+        if std::mem::take(&mut self.passing) {
+            return;
+        }
         let outer = (self.offset, self.clip);
         if let Some((translation, bounds)) = self.entering.take() {
             let clip = bounds + self.offset;
@@ -214,7 +247,7 @@ impl<Message> FocusFallback<'_, Message> {
             entry.focused = false;
             entry.bounds = None;
         }
-        let mut probe = ProbeSources::new(&mut state.watched);
+        let mut probe = ProbeSources::new(&mut state.watched, self.aside.as_ref());
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut probe);
@@ -237,7 +270,7 @@ impl<Message> FocusFallback<'_, Message> {
             .downcast_mut::<FocusFallbackState>()
             .pending_region
             .take()?;
-        let mut probe = ProbeSources::new(&mut []);
+        let mut probe = ProbeSources::new(&mut [], self.aside.as_ref());
         probe.sought = same.map(|id| (id, false));
         self.content
             .as_widget_mut()

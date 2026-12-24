@@ -1121,14 +1121,15 @@ impl Cagents {
         shared.pull_request = PullRequestDictation::default();
     }
 
-    fn pull_request_dictation_insert(&mut self, id: SessionId, text: &str) {
+    fn pull_request_dictation_insert(&mut self, id: SessionId, text: &str) -> Task<Message> {
         let Some(dialog) = &mut self.dialogs.pull_request else {
-            return;
+            return Task::none();
         };
         let Some(session) = self.chat_ui.dictation.pull_request.session_mut(id) else {
-            return;
+            return Task::none();
         };
         let _ = insert_dictated_utterance(&mut dialog.body.0, session, text);
+        self.pull_request_edited()
     }
 
     pub(in crate::app) fn pull_request_dictation_control(&self) -> Option<Element<'_, Message>> {
@@ -1452,6 +1453,7 @@ impl Cagents {
     }
 
     fn dictation_discard_target(&mut self, target: DictationTarget) -> Task<Message> {
+        let mut saved = Task::none();
         let id = match target {
             DictationTarget::Chat(chat) => {
                 let Some(runtime) = self.chat_runtime_mut(chat) else {
@@ -1484,6 +1486,7 @@ impl Cagents {
                         },
                     );
                     let _ = attachment_draft::edit(&mut dialog.body.0, text_editor::Edit::Delete);
+                    saved = self.pull_request_edited();
                 }
                 self.chat_ui.dictation.pull_request.pane = None;
                 id
@@ -1492,6 +1495,7 @@ impl Cagents {
         self.dictation_ended(id);
         self.chat_ui.dictation.client.cancel(id);
         Task::batch([
+            saved,
             self.dictation_idle_later(),
             Self::dictation_focus_composer(target),
         ])
@@ -1835,7 +1839,9 @@ impl Cagents {
                         return self.save_snapshot_soon();
                     }
                 }
-                DictationTarget::PullRequestBody => self.pull_request_dictation_insert(id, &text),
+                DictationTarget::PullRequestBody => {
+                    return self.pull_request_dictation_insert(id, &text);
+                }
             },
             Event::Stopped { .. } | Event::Cancelled { .. } | Event::Error { .. } => {
                 let send = self
@@ -3007,11 +3013,13 @@ mod tests {
             worktree: None,
             base: "main".into(),
             head: "feat/dictate".into(),
+            branch: "feat/dictate".into(),
             title: "Add PR dictation".into(),
             body: crate::app::PullRequestDescription(text_editor::Content::with_text("Summary:")),
             draft: false,
             retry_confirmation: None,
             candidate: None,
+            edited: false,
         });
         // Put the caret at the end of "Summary:".
         let end = last_position(&app.dialogs.pull_request.as_ref().unwrap().body.0);

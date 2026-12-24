@@ -82,6 +82,7 @@ impl Cagents {
         if self.modal_is_open() || !self.source_control_is_active(&key) {
             return Task::none();
         }
+        let reading = self.reads_open_commit(&key);
         let Some(source) = self.source_control_model_mut(&key) else {
             return Task::none();
         };
@@ -101,6 +102,7 @@ impl Cagents {
             return Task::none();
         };
         let parent = commit.parent.clone();
+        source.close_commit(reading);
         source.commit_changes = Some(CommitChanges {
             visible_files: 200,
             commit,
@@ -133,6 +135,22 @@ impl Cagents {
                 generation,
                 result,
             })
+        })
+    }
+
+    /// Whether a pane shows a file of the commit `key`'s panel has open.
+    pub(super) fn reads_open_commit(&self, key: &ActiveWorktreeKey) -> bool {
+        let Some(open) = self
+            .source_control_model(key)
+            .and_then(|source| source.commit_changes.as_ref())
+        else {
+            return false;
+        };
+        self.cards.values().any(|card| {
+            matches!(card, CardRuntime::Repository(runtime)
+                if runtime.descriptor.worktree == key.canonical_path
+                    && matches!(runtime.selected_diff_basis(), DiffBasis::CommitToParent { oid, .. }
+                        if *oid == open.commit.oid))
         })
     }
 

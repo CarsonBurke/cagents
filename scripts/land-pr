@@ -13,7 +13,12 @@ the current main must also pass scripts/check-older-clients and, when it changes
 what they cover, scripts/check-protocol-contract against that main: main's own
 runs skip commits, so they could miss a protocol number that two PRs both took.
 Nor may it add a link that scripts/check-docs-links finds broken, which would
-stop the website deploying.
+stop the website deploying. Nor may it add a problem that scripts/script-contracts
+verify, the fixture home inventory or scripts/check-credential-guard reports and
+main doesn't have. These three run from the merged tree, so this executes the
+branch's version of them, with --dry-run too: without this shell's tokens or
+home directory in their environment, but as this user. Read a branch before
+landing it. One that can't be run, or takes over a minute, stops no landing.
 Its message is built from the PR's commit messages with AI attribution removed;
 the landing is refused if attribution remains. The branch is brought up to date with main only when
 GitHub reports a conflict that Git merges cleanly, or with --update: by a merge
@@ -52,7 +57,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -95,6 +102,19 @@ CONFLICT, HEAD_MOVED, REFUSED = 3, 4, 5
 # Variables that would point git at another repository than the one asked for.
 GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")
+# Checks of the whole merged tree, which runs of main kept failing though a
+# checkout tells in seconds: each script, its arguments and what mends it.
+TREE_CHECKS = (
+    ("scripts/script-contracts", ("verify",), "correct the suites' entries in scripts/script-contracts"),
+    ("tests/fixture_home_guard.py", ("Inventory",), "classify each new fixture in tests/fixture_home_guard.py"),
+    ("scripts/check-credential-guard", (), "leave credentials and provider services to the providers' own clients"),
+)
+# How long those checks, which run at once, or unpacking the tree may take.
+TREE_SECONDS = 60
+# On disk, since the tree is large and /tmp is often memory.
+TREE_DIRECTORY = "/var/tmp"
+# A tree this old was left by a landing that was killed.
+TREE_LEFT_SECONDS = 24 * 60 * 60
 
 # The lines removed from commit messages, which the app's own merges leave out
 # too. The first names the AIs that {ai} stands for in the rest.
@@ -133,8 +153,12 @@ def sleep(seconds):
     time.sleep(seconds)
 
 
+def git_environment():
+    return {name: value for name, value in os.environ.items() if name not in GIT_LOCATION}
+
+
 def git(root, *args, check=True, text=True, input=None, timeout=None):
-    env = {name: value for name, value in os.environ.items() if name not in GIT_LOCATION}
+    env = git_environment()
     result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=text, env=env,
                             input=input, timeout=timeout)
     if check and result.returncode:
@@ -361,7 +385,7 @@ def lacks_change(root, base, head, path, history):
     with tempfile.TemporaryDirectory(prefix="land-pr-") as directory:
         trees = {}
         # Each copy is a plain directory: apply checks it, not some repository above it.
-        outside = {name: value for name, value in os.environ.items() if name not in GIT_LOCATION}
+        outside = git_environment()
         outside["GIT_CEILING_DIRECTORIES"] = directory
         for name, revision in (("head", head), ("base", base)):
             copy = Path(directory, name, path)
@@ -1030,10 +1054,10 @@ def reword_description(repository, number, kept):
 
 # ---- Bringing the branch up to date -----------------------------------------
 
-def merged_tree(root, head):
-    """The tree of main merged into HEAD, or raise with the conflicting paths."""
+def merged_tree(root, head, base=f"refs/remotes/origin/{BASE}"):
+    """The tree of BASE merged into HEAD, or None with the conflicting paths."""
     result = git(root, "merge-tree", "--write-tree", "--name-only", "--no-messages",
-                 f"refs/remotes/origin/{BASE}", head, check=False)
+                 base, head, check=False)
     if result.returncode == 1:
         return None, result.stdout.splitlines()[1:]
     if result.returncode:
@@ -1042,15 +1066,17 @@ def merged_tree(root, head):
 
 
 def fetch_main(root):
+    """Main's newest commit. Other landings here move the ref meanwhile, so one
+    check must use this commit throughout."""
     git(root, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{BASE}:refs/remotes/origin/{BASE}")
+    return git(root, "rev-parse", f"refs/remotes/origin/{BASE}").stdout.strip()
 
 
-def contract_problem(root, tree):
-    """What scripts/check-protocol-contract says against TREE as main's next
-    commit, or None when it passes or main has the same contract files."""
+def contract_problem(root, tree, base):
+    """What scripts/check-protocol-contract says against TREE as the commit
+    after main's BASE, or None when it passes or main has the same contract files."""
     paths = (*protocol_contract.SELECTION, protocol_contract.CAPABILITY_WIRE_SOURCE,
              protocol_contract.FIXTURES, protocol_contract.CAPABILITY_FIXTURES)
-    base = git(root, "rev-parse", f"refs/remotes/origin/{BASE}").stdout.strip()
     if not git(root, "diff-tree", "-r", "--name-only", base, tree, "--", *paths).stdout:
         return None
     present = git(root, "ls-tree", "--name-only", tree, "--", *paths).stdout.splitlines()
@@ -1064,10 +1090,9 @@ def contract_problem(root, tree):
     return (result.stderr.strip() or f"exit {result.returncode}") if result.returncode else None
 
 
-def docs_problems(root, tree):
+def docs_problems(root, tree, base):
     """What scripts/check-docs-links says against TREE that it doesn't say
-    against main, whose own broken links are not this PR's."""
-    base = git(root, "rev-parse", f"refs/remotes/origin/{BASE}").stdout.strip()
+    against main's BASE, whose own broken links are not this PR's."""
     if not git(root, "diff-tree", "-r", "--name-only", base, tree, "--", *docs_links.PATHS).stdout:
         return []
     found = docs_links.problems_in_tree(root, tree)
@@ -1075,9 +1100,157 @@ def docs_problems(root, tree):
     return [problem for problem in found if problem not in known]
 
 
+def sweep_trees():
+    """Remove this user's trees that a killed landing couldn't."""
+    for left in Path(TREE_DIRECTORY).glob("land-pr-tree-*"):
+        with contextlib.suppress(OSError):  # Another landing may be removing it.
+            found = left.lstat()
+            if (stat.S_ISDIR(found.st_mode) and found.st_uid == os.getuid()
+                    and time.time() - found.st_mtime > TREE_LEFT_SECONDS):
+                shutil.rmtree(left)
+
+
+@contextlib.contextmanager
+def unpacked(root, revision):
+    """A private directory with the whole of REVISION in its `tree`.
+
+    Whole or an error: a check of part of a tree would report the rest missing."""
+    with tempfile.TemporaryDirectory(prefix="land-pr-tree-", dir=TREE_DIRECTORY) as directory:
+        private = Path(directory)
+        for name in ("tree", "home", "tmp"):
+            (private / name).mkdir()
+        with subprocess.Popen(["git", "-C", str(root), "archive", "--format=tar", revision], env=git_environment(),
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as archive:
+            subprocess.run(["tar", "-x", "-C", str(private / "tree")], stdin=archive.stdout, capture_output=True,
+                           check=True, timeout=TREE_SECONDS)
+        if archive.returncode:
+            raise subprocess.CalledProcessError(archive.returncode, "git archive")
+        yield private
+
+
+def run_tree_checks(private, checks):
+    """{check: (exit status, output)} of CHECKS, run at once on the tree in
+    PRIVATE; None in place of one that took too long. One the tree lacks finds
+    nothing."""
+    environment = {"PATH": os.environ.get("PATH", os.defpath), "LANG": os.environ.get("LANG", "C.UTF-8"),
+                   "HOME": str(private / "home"), "TMPDIR": str(private / "tmp")}
+    running, results = [], {}
+    try:
+        for check in checks:
+            script, arguments, _ = check
+            if not (private / "tree" / script).is_file():
+                results[check] = 0, ""
+                continue
+            log = tempfile.TemporaryFile(dir=private)
+            # Its own process group, so one cut short takes what it started with it.
+            running.append((check, log, subprocess.Popen(
+                [sys.executable, "-I", "-B", script, *arguments], cwd=private / "tree", env=environment,
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)))
+        deadline = time.monotonic() + TREE_SECONDS
+        for check, log, process in running:
+            try:
+                status = process.wait(max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                results[check] = None
+                continue
+            log.seek(0)
+            results[check] = status, log.read().decode(errors="replace").replace(f"{private / 'tree'}/", "")
+    finally:
+        for _, log, process in running:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            log.close()
+    return results
+
+
+# What unittest prints around the failures: rules, progress, counts and timings.
+UNITTEST_FRAME = re.compile(r"={70}|-{70}|[.FEsxu]+|Ran \d+ tests? in .*|(OK|FAILED)( \(.*\))?"
+                            r"|Traceback \(most recent call last\):")
+
+
+def complaints(output):
+    """The lines of a check's OUTPUT that say what is wrong, without a
+    traceback's frames, whose line numbers and source move with any edit."""
+    found, in_frame = [], False
+    for line in output.splitlines():
+        in_frame = line.startswith('  File "') or in_frame and line.startswith("    ")
+        if line.strip() and not in_frame and not UNITTEST_FRAME.fullmatch(line):
+            found.append(line)
+    return found
+
+
+def new_complaints(output, known):
+    """The complaints in OUTPUT that KNOWN, main's output, doesn't have.
+
+    unittest puts "AssertionError: " before the first line of a list of
+    differences and " : " with the assertion's message after the last, whichever
+    those are, so both are compared apart from the lines they are on."""
+    def parts(line):
+        return line.removeprefix("AssertionError: ").split(" : ")
+
+    had = {part for line in complaints(known) for part in parts(line)}
+    return [line for line in complaints(output) if not had.issuperset(parts(line))]
+
+
+def shown_lines(lines, limit=20, width=300):
+    """LINES indented below a heading, without the bulk of a long report."""
+    shown = [line if len(line) <= width else line[:width] + "…" for line in lines[:limit]]
+    return "\n".join(f"  {line}" for line in
+                     (*shown, *([f"and {len(lines) - limit} lines more"] if len(lines) > limit else [])))
+
+
+def check_whole_tree(root, number, tree, base):
+    """Refuse when one of TREE_CHECKS finds something in TREE that it doesn't
+    find in main's BASE, whose own problems must not stop the PR that mends them.
+
+    Runs TREE's own version of each check, since the lists they compare with are
+    in files that PRs edit. One that TREE lacks is skipped."""
+    present = git(root, "ls-tree", "--name-only", tree, "--",
+                  *(script for script, _, _ in TREE_CHECKS)).stdout.splitlines()
+    checks = [check for check in TREE_CHECKS if check[0] in present]
+    if not checks:
+        return
+    sweep_trees()
+
+    def results(revision, checks, where):
+        try:
+            with unpacked(root, revision) as private:
+                found = run_tree_checks(private, checks)
+        except (OSError, subprocess.SubprocessError) as error:
+            say(f"could not check {where} whole ({error}); landing without that")
+            return {}
+        for (script, _, _), result in found.items():
+            if result is None:
+                say(f"{script} took over {TREE_SECONDS} s on {where}; landing without that check")
+        return {check: result for check, result in found.items() if result is not None}
+
+    failed = {check: result for check, result in results(tree, checks, f"#{number} merged with {BASE}").items()
+              if result[0]}
+    refusals = []
+    on_main = results(base, list(failed), BASE) if failed else {}
+    for check, (status, output) in failed.items():
+        script, arguments, remedy = check
+        name, found = " ".join((script, *arguments)), complaints(output) or [f"exit status {status}"]
+        if check not in on_main:
+            say(f"`{name}` fails on #{number} merged with {BASE}, and nothing says whether {BASE} fails it too; "
+                f"landing anyway:\n{shown_lines(found)}")
+            continue
+        red, known = on_main[check]
+        new = new_complaints(output, known) if red else found
+        if new:
+            refusals.append(f"`{name}` fails{f' beyond what {BASE} already does' if red else ''}; {remedy}:\n"
+                            + shown_lines(new))
+        else:
+            say(f"`{name}` already fails on {BASE}, and #{number} adds nothing to that")
+    if refusals:
+        raise Stop(REFUSED, f"#{number} merged with the current {BASE} would fail its script contracts. Merge {BASE} "
+                   "in, mend this and push:\n" + "\n".join(refusals))
+
+
 def check_merged_tree(root, number, target):
-    fetch_main(root)
-    tree, _ = merged_tree(root, target)
+    base = fetch_main(root)
+    tree, _ = merged_tree(root, target, base)
     if tree is None:
         return "conflict"
     problems = older_clients.problems_in_tree(root, tree)
@@ -1085,14 +1258,15 @@ def check_merged_tree(root, number, target):
         raise Stop(REFUSED, f"#{number} merged with the current {BASE} fails the older-client check: "
                    f"{'; '.join(problems)}. Merge {BASE} in with --update, "
                    "re-prove the older clients and push")
-    problem = contract_problem(root, tree)
+    problem = contract_problem(root, tree, base)
     if problem:
         raise Stop(REFUSED, f"#{number} merged with the current {BASE} fails the protocol contract: {problem}")
-    problems = docs_problems(root, tree)
+    problems = docs_problems(root, tree, base)
     if problems:
         raise Stop(REFUSED, f"#{number} merged with the current {BASE} breaks a link or section of the guides, "
                    "which stops the website deploying: "
                    f"{'; '.join(problems)}")
+    check_whole_tree(root, number, tree, base)
     return None
 
 
@@ -1352,9 +1526,12 @@ def main(argv=None, root=ROOT):
         return 1
 
 
+def terminated(number, _frame):
+    """End as an error does, so that every temporary directory goes."""
+    raise SystemExit(128 + number)
+
+
 if __name__ == "__main__":
-    def terminated(number, _frame):
-        raise SystemExit(128 + number)
     signal.signal(signal.SIGTERM, terminated)
     signal.signal(signal.SIGHUP, terminated)
     try:

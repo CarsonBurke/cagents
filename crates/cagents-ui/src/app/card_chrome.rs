@@ -527,7 +527,7 @@ impl Cagents {
             None
         };
         let caption_source = self.card_caption_source(card);
-        let works_in = home.and_then(|home| self.pane_works_elsewhere(card, home));
+        let works_in = self.pane_works_elsewhere(card, home);
         #[cfg(target_os = "linux")]
         let page = self.page_title(card);
         #[cfg(not(target_os = "linux"))]
@@ -1114,10 +1114,13 @@ impl Cagents {
             conversation: Some(own).filter(named).or_else(|| {
                 // What the channel took from this conversation, which a pane
                 // saved before it was named never heard. One that has not
-                // begun gave it nothing: an earlier chat did.
+                // begun gave it nothing: an earlier chat did. Nor did one
+                // right of the agent the channel is named after.
                 leads
                     .filter(|channel| {
-                        !channel.title_source.is_given() && session.launch.session_id.is_some()
+                        !channel.title_source.is_given()
+                            && session.launch.session_id.is_some()
+                            && !self.agent_leads(channel, card.id)
                     })
                     .map(|channel| channel.title.as_str())
                     .filter(named)

@@ -1301,13 +1301,13 @@ fn user_bubble<'a>(
         .into()
 }
 
-/// Floating copy & timestamp pill revealed directly beneath a message on
+/// Floating copy & timestamp pill revealed at `place` by a message on
 /// hover, keyboard focus, or while `pinned` (e.g. showing copy feedback) —
 /// without reserving dead vertical space that would inflate inter-row gaps.
 pub(super) fn message_actions<'a>(
     message: Element<'a, Message>,
     actions: Element<'a, Message>,
-    alignment: Alignment,
+    place: impl Into<super::hover::Place>,
     pinned: bool,
 ) -> Element<'a, Message> {
     let floating =
@@ -1329,7 +1329,7 @@ pub(super) fn message_actions<'a>(
                     ..Default::default()
                 }
             }));
-    super::hover::over_under(message, floating, pinned, alignment, 2.0)
+    super::hover::over_under(message, floating, pinned, place.into(), 2.0)
 }
 
 /// How tall the pinned plan is allowed to grow.
@@ -2521,6 +2521,23 @@ fn word_delete(press: &text_editor::KeyPress) -> Option<text_editor::Binding<Mes
         text_editor::Binding::Select(motion),
         text_editor::Binding::Backspace,
     ]))
+}
+
+/// `binding`, noting first what it copies or cuts from the composer, with the
+/// images its references name, so a paste into another draft brings them along.
+fn noting_copy(
+    target: Target,
+    binding: text_editor::Binding<Message>,
+) -> text_editor::Binding<Message> {
+    match binding {
+        copy @ (text_editor::Binding::Copy | text_editor::Binding::Cut) => {
+            text_editor::Binding::Sequence(vec![
+                text_editor::Binding::Custom(action(Action::ComposerCopied(target))),
+                copy,
+            ])
+        }
+        binding => binding,
+    }
 }
 
 /// One row of the composer's completion list.
@@ -3856,7 +3873,7 @@ pub(super) fn family_label(provider: Provider) -> &'static str {
 /// Where a conversation runs, as its footer names it.
 #[derive(Clone, Default)]
 struct Place {
-    /// "Works in api · main", for a pane shown in another project's channel.
+    /// "Works in api · main", for a pane shown in another project.
     works_in: Option<String>,
     /// Current worktree branch, shown when enabled in composer status bar settings.
     branch: Option<String>,
@@ -4368,14 +4385,18 @@ pub(super) type Answers = HashMap<(String, String), Vec<String>>;
 /// unless it is [`choices_only`](chat::Field::choices_only), because a
 /// provider that offers options may still accept an answer that is not
 /// one of them, and dropping the box would discard an answer it supports.
+///
+/// The field is the one at `index` in the request.
 fn field_view<'a>(
     target: Target,
     context: &AnswerContext,
     request: &'a chat::Request,
-    field: &'a chat::Field,
+    index: usize,
     answers: &'a Answers,
     available: bool,
+    with_keys: bool,
 ) -> Element<'a, Message> {
+    let field = &request.fields[index];
     let values = answers.get(&(request.id.clone(), field.id.clone()));
     let mut rows: Vec<Element<'a, Message>> = Vec::new();
     if !field.label.is_empty() {
@@ -4402,7 +4423,7 @@ fn field_view<'a>(
                 .into(),
         );
     }
-    for choice in &field.choices {
+    for (offered, choice) in field.choices.iter().enumerate() {
         let selected = values.is_some_and(|values| values.contains(&choice.id));
         let mut label: Vec<Element<'a, Message>> = vec![
             design::body(choice.label.as_str())
@@ -4419,42 +4440,52 @@ fn field_view<'a>(
                     .into(),
             );
         }
-        rows.push(
-            widget::button::custom(
-                widget::row::with_children(vec![
-                    // The mark keeps its column whether or not this row
-                    // carries it, so a list of answers reads as a list
-                    // rather than stepping in and out at its left edge.
-                    if selected {
-                        widget::icon(Icon::Check.handle())
-                            .size(design::COMPACT_ICON_SIZE)
-                            .into()
-                    } else {
-                        iced::widget::Space::new()
-                            .width(f32::from(design::COMPACT_ICON_SIZE))
-                            .into()
-                    },
-                    widget::column::with_children(label)
-                        .spacing(step::GAP_XS)
-                        .width(Length::Fill)
-                        .into(),
-                ])
-                .spacing(step::GAP_S)
-                .align_y(Alignment::Center),
-            )
-            .name(choice.label.as_str())
-            .class(crate::ui_controls::control_style(selected, None))
-            .selected(selected)
-            .padding(iced::Padding::from([step::GAP_XS, step::GAP_S]))
-            .width(Length::Fill)
-            .on_press_maybe(available.then_some(action(Action::Choice(
-                target,
-                request.id.clone(),
-                field.id.clone(),
-                choice.id.clone(),
-            ))))
-            .into(),
-        );
+        let mut control = widget::button::custom(
+            widget::row::with_children(vec![
+                // The mark keeps its column whether or not this row
+                // carries it, so a list of answers reads as a list
+                // rather than stepping in and out at its left edge.
+                if selected {
+                    widget::icon(Icon::Check.handle())
+                        .size(design::COMPACT_ICON_SIZE)
+                        .into()
+                } else {
+                    iced::widget::Space::new()
+                        .width(f32::from(design::COMPACT_ICON_SIZE))
+                        .into()
+                },
+                widget::column::with_children(label)
+                    .spacing(step::GAP_XS)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .spacing(step::GAP_S)
+            .align_y(Alignment::Center),
+        )
+        .name(choice.label.as_str())
+        .class(crate::ui_controls::control_style(selected, None))
+        .selected(selected)
+        .padding(iced::Padding::from([step::GAP_XS, step::GAP_S]))
+        .width(Length::Fill)
+        .on_press_maybe(available.then_some(action(Action::Choice(
+            target,
+            request.id.clone(),
+            field.id.clone(),
+            choice.id.clone(),
+        ))));
+        if !choice.description.is_empty() {
+            control = control.description(choice.description.as_str());
+        }
+        // The permissions popover may draw the field at the same time, and an
+        // ID names one control in the window.
+        if with_keys {
+            control = control.id(question_choice_id(target, request, index, offered));
+        }
+        rows.push(if field.multiple {
+            crate::interaction::pressed(control, selected)
+        } else {
+            crate::interaction::radio(control, selected)
+        });
     }
     // A field that takes one of its answers and nothing else gets no box to
     // type in: it would only collect an answer the agent refuses.
@@ -4489,10 +4520,7 @@ fn field_view<'a>(
                 },
                 typed,
             )
-            .id(widget::Id::new(format!(
-                "chat.{}.{}.{}",
-                target.card, request.id, field.id
-            )))
+            .id(question_text_id(target, request, index))
             .name(name)
             .secure(field.secret)
             .size(design::TEXT_BODY)
@@ -4749,6 +4777,48 @@ pub(super) fn answer_control_id(
 /// [`answer_control_id`].
 pub(super) fn card_answer_id(target: Target, card: u64, choice: &str) -> widget::Id {
     card_control_id(target.card, &format!("chat-card-answer-{card}-{choice}"))
+}
+
+/// The offered answer `choice` of a question's `field`.
+fn question_choice_id(
+    target: Target,
+    request: &chat::Request,
+    field: usize,
+    choice: usize,
+) -> widget::Id {
+    card_control_id(
+        target.card,
+        &format!("chat-question-{}-{field}-{choice}", request.id),
+    )
+}
+
+/// The box for an answer of the reader's own to a question's `field`.
+fn question_text_id(target: Target, request: &chat::Request, field: usize) -> widget::Id {
+    widget::Id::new(format!("chat.{}.{}.{field}", target.card, request.id))
+}
+
+/// Where the keyboard starts on a question: in its first field, on the answer
+/// chosen there or else the first one offered, or in the box where none is.
+pub(super) fn question_start_id(
+    target: Target,
+    request: &chat::Request,
+    answers: &Answers,
+) -> Option<widget::Id> {
+    let (index, field) = request
+        .fields
+        .iter()
+        .enumerate()
+        .find(|(_, field)| field.id != chat::DENIAL_NOTE)?;
+    let chosen = answers.get(&(request.id.clone(), field.id.clone()));
+    let choice = field
+        .choices
+        .iter()
+        .position(|choice| chosen.is_some_and(|chosen| chosen.contains(&choice.id)))
+        .or_else(|| (!field.choices.is_empty()).then_some(0));
+    Some(match choice {
+        Some(choice) => question_choice_id(target, request, index, choice),
+        None => question_text_id(target, request, index),
+    })
 }
 
 /// What opens the note a refusal can carry, on the conversation's card `card`.

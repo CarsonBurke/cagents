@@ -354,6 +354,134 @@ class Verification(Tree):
                          ["example: reads crates/**.rs, which matches no file",
                           "example: reads src/*/missing.rs, which matches no file"])
 
+    def undeclared(self, fixture, sources=(), **options):
+        """The [script: by what it is loaded] that verify says the suite FIXTURE doesn't declare."""
+        self.write("tests/example.py", fixture)
+        problems = self.verify((Job("job", (Suite("example", "tests/example.py", sources=sources, **options),)),))
+        found = [re.fullmatch(r"example: (\S+) loads (\S+), which the suite doesn't declare; add it to the "
+                              r"suite's `sources`", problem) for problem in problems]
+        self.assertTrue(all(found), problems)
+        self.assertEqual(self.calls(), [])
+        return {match[2]: match[1] for match in found}
+
+    def test_a_script_loaded_undeclared_is_named_with_what_loads_it(self):
+        self.write("scripts/script_loader.py", "")
+        self.write("scripts/tool", "#!/usr/bin/python3\nimport json\nimport helper\n")
+        self.write("scripts/helper.py", "from pack import part\n")
+        self.write("scripts/pack/__init__.py", "")
+        self.write("scripts/pack/part.py", "from . import other\nfrom .. import absent\n")
+        self.write("scripts/pack/other.py", "")
+        self.write("scripts/pack/unused.py", "")
+        fixture = """
+import json, sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+tool = script_loader.load_repo_script(ROOT, "scripts/tool", name="tool")
+"""
+        everything = {"scripts/script_loader.py": "tests/example.py", "scripts/tool": "tests/example.py",
+                      "scripts/helper.py": "scripts/tool", "scripts/pack/__init__.py": "scripts/helper.py",
+                      "scripts/pack/part.py": "scripts/helper.py", "scripts/pack/other.py": "scripts/pack/part.py"}
+        self.assertEqual(self.undeclared(fixture), everything)
+        declared = ("scripts/script_loader.py", "scripts/tool", "scripts/pack/part.py")
+        self.assertEqual(self.undeclared(fixture, declared),
+                         {path: by for path, by in everything.items() if path not in declared})
+        # Any way of declaring a file that running the suite accepts will do.
+        self.assertEqual(self.undeclared(fixture, declared, reads=("scripts/helper.py",), scans=("scripts/pack/o*",),
+                                         unaffected_by=("scripts/pack/__init__.py",)), {})
+
+    def test_the_ways_a_suite_spells_out_a_path_are_followed(self):
+        self.write("scripts/tool", "")
+        self.write("tests/fixtures/peer.py", "")
+        here = "from pathlib import Path\nimport runpy, importlib.util, script_loader\nROOT = Path(__file__).parent.parent\n"
+        tool, peer = {"scripts/tool": "tests/example.py"}, {"tests/fixtures/peer.py": "tests/example.py"}
+        for source, expected in (
+            ("SCRIPT = ROOT / 'scripts/tool'\nscript_loader.load_script('tool', SCRIPT)\n", tool),
+            ("class A:\n    def test(self):\n        script_loader.load_script('tool', path=LATE)\n"
+             "LATE: Path = ROOT.joinpath('scripts', 'tool')\n", tool),
+            ("def load(name, file):\n    return script_loader.load_repo_script(ROOT, f'scripts/{file}', name=name)\n\n\n"
+             "class A:\n    def test(self):\n        load('tool', file='tool')\n", tool),
+            ("script_loader.load_sibling(ROOT / 'scripts/other', 'tool', 'tool')\n", tool),
+            ("runpy.run_path(str(Path(__file__).with_name('fixtures') / 'peer.py'))\n", peer),
+            ("importlib.util.spec_from_file_location('peer', Path(__file__).resolve().parent / 'fixtures/peer.py')\n", peer),
+            # Where the source doesn't say, or names a file elsewhere, nothing is claimed.
+            ("def load(root):\n    return script_loader.load_repo_script(root, 'scripts/tool')\n", {}),
+            ("import sys\nscript_loader.load_script('tool', sys.argv[1])\n", {}),
+            ("script_loader.load_script('tool', '/usr/bin/tool')\nscript_loader.load_repo_script(ROOT, 'scripts/gone')\n", {}),
+            # A path that grows with every call is left alone, not followed for ever.
+            ("def longer(path):\n    import tool\n    return longer(f'{path}x')\n\n\n"
+             "script_loader.load_script('tool', longer('scripts/'))\n", {}),
+            ("SOURCE = 'import tool; load_script(\"tool\", \"scripts/tool\")'\n", {}),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.undeclared(here + source), expected)
+
+    def test_only_what_loading_a_script_runs_counts_in_it(self):
+        for name in ("early", "called", "late", "command", "typing_only", "method", "suite_main"):
+            self.write(f"scripts/{name}.py", "")
+        self.write("scripts/tool.py", """
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    import typing_only
+try:
+    import early
+except ImportError:
+    early = None
+
+
+def at_once():
+    import called
+
+
+def for_one_command():
+    import late
+
+
+class Tool:
+    def run(self):
+        import method
+
+
+at_once()
+if __name__ == "__main__":
+    import command
+    for_one_command()
+""")
+        expected = {"scripts/early.py": "scripts/tool.py", "scripts/called.py": "scripts/tool.py"}
+        self.assertEqual(self.undeclared("import tool\n", ("scripts/tool.py",)), expected)
+        # Declared for another use, such as reading its text, it isn't loaded.
+        self.assertEqual(self.undeclared("import json\n", ("scripts/tool.py",)), {})
+        # The suite's own functions and main block do run.
+        self.assertEqual(self.undeclared("class A:\n    def test(self):\n        import late\n\n\n"
+                                         "if __name__ == '__main__':\n    import suite_main\n"),
+                         {"scripts/late.py": "tests/example.py", "scripts/suite_main.py": "tests/example.py"})
+
+    def test_a_package_without_an_init_file_counts_its_modules(self):
+        self.write("scripts/plain/part.py", "from . import other\n")
+        self.write("scripts/plain/other.py", "")
+        self.assertEqual(self.undeclared("from plain import part, absent\n"),
+                         {"scripts/plain/part.py": "tests/example.py", "scripts/plain/other.py": "scripts/plain/part.py"})
+
+    def test_standard_modules_and_the_suites_own_name_are_no_scripts(self):
+        self.write("scripts/json.py", "")
+        self.write("scripts/example.py", "import example\nimport broken\n")
+        self.write("scripts/broken.py", "def (\n")
+        self.assertEqual(self.undeclared("import json\nimport example\n"),
+                         {"scripts/example.py": "tests/example.py", "scripts/broken.py": "scripts/example.py"})
+
+    def test_what_verify_names_is_what_running_the_suite_refuses(self):
+        self.write("scripts/helper.py", "import inner\n")
+        self.write("scripts/inner.py", "")
+        self.write("tests/example.py", "import sys\nsys.path.insert(0, 'scripts')\nimport helper\n")
+        for arguments in (("init", "-q"), ("add", ".")):
+            subprocess.run(["git", "-C", str(self.root), *arguments], check=True)
+        suite = Suite("example", "tests/example.py")
+        status, output = self.job_output((Job("job", (suite,)),), "job")
+        self.assertEqual(status, contracts.UNDECLARED)
+        self.assertIn("example reads scripts/helper.py, scripts/inner.py, which its entry", output)
+        self.assertEqual(len(contracts.undeclared_imports(self.root, [suite])), 2)
+
     def test_inconsistent_manifests_are_refused(self):
         one = Suite("one", "tests/one.py")
         two = Suite("two", "tests/two.py")
