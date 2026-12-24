@@ -149,21 +149,42 @@ pub use background::{BackgroundProbes, run_probe_launcher};
 /// (see [`inputs`]). Explicit refreshes
 /// wait for an in-flight reader within the provider's deadline and take a fresh reading:
 /// a read that started before a reset cannot establish its resulting state.
+///
+/// Earlier figures outlive a check that couldn't read them, whether or not
+/// it was `force`d: it is reported as failed.
 pub async fn run(account: Account, cache: Option<Cache>, force: bool) -> Outcome {
     let second_home = second_home(&account, &|name| std::env::var(name).ok());
     if force {
-        let timeout = probe_timeout(account.provider, Reuse::Never);
-        run_forced(account, cache, second_home, timeout).await
+        let timeout = probe_timeout(account.provider, Reuse::Refresh);
+        run_forced(account, cache, Reuse::Refresh, second_home, timeout).await
     } else {
         run_reading(account, cache, Reuse::Reading, second_home, None).await
     }
 }
 
-/// Refreshes one account inside a caller's budget for several account reads.
-#[cfg(feature = "host")]
-pub async fn run_with_standard_deadline(account: Account, cache: Option<Cache>) -> Outcome {
+/// A `force`d [`run`] for a login that may have changed. Its answer stands
+/// even without figures, since the earlier ones may be another login's.
+pub async fn run_after_sign_in(account: Account, cache: Option<Cache>) -> Outcome {
     let second_home = second_home(&account, &|name| std::env::var(name).ok());
-    run_forced(account, cache, second_home, TIMEOUT).await
+    let timeout = probe_timeout(account.provider, Reuse::Never);
+    run_forced(account, cache, Reuse::Never, second_home, timeout).await
+}
+
+/// Refreshes one account inside a caller's budget for several account reads.
+/// `sign_in` asks who is signed in, as [`run_after_sign_in`] does.
+#[cfg(feature = "host")]
+pub async fn run_with_standard_deadline(
+    account: Account,
+    cache: Option<Cache>,
+    sign_in: bool,
+) -> Outcome {
+    let second_home = second_home(&account, &|name| std::env::var(name).ok());
+    let reuse = if sign_in {
+        Reuse::Never
+    } else {
+        Reuse::Refresh
+    };
+    run_forced(account, cache, reuse, second_home, TIMEOUT).await
 }
 
 /// Read stale routing evidence without overriding another reader or probing
@@ -218,8 +239,11 @@ pub async fn login(account: Account, cache: Option<Cache>) -> Outcome {
 /// Which cached answer a probe may return instead of running the CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reuse {
-    /// None: the caller needs a reading taken now.
+    /// None, and nothing of an earlier answer is kept: the login may have
+    /// changed since.
     Never,
+    /// None: the reader asked for a reading taken now.
+    Refresh,
     /// A complete reading, whose plan, credits and windows are as current as
     /// its figures. The caller treats the answer's time as the inventory's.
     Reading,
@@ -230,6 +254,19 @@ enum Reuse {
     /// Opportunistic routing evidence, with its own cadence and no cooldown.
     #[cfg(feature = "host")]
     Background,
+}
+
+impl Reuse {
+    /// Whether the CLI is asked however recent the cached answer is.
+    fn asks_anyway(self) -> bool {
+        matches!(self, Self::Never | Self::Refresh)
+    }
+
+    /// Whether figures read earlier stay when this check couldn't read them
+    /// for a passing reason, which it then reports as its failure.
+    fn keeps_figures(self) -> bool {
+        matches!(self, Self::Reading | Self::Refresh | Self::Routing)
+    }
 }
 
 fn probe_timeout(provider: Provider, reuse: Reuse) -> Duration {
@@ -245,6 +282,7 @@ fn probe_timeout(provider: Provider, reuse: Reuse) -> Duration {
 async fn run_forced(
     account: Account,
     cache: Option<Cache>,
+    reuse: Reuse,
     second_home: Option<PathBuf>,
     timeout: Duration,
 ) -> Outcome {
@@ -254,7 +292,7 @@ async fn run_forced(
             let outcome = run_reading(
                 account.clone(),
                 cache.clone(),
-                Reuse::Never,
+                reuse,
                 second_home.clone(),
                 Some(deadline),
             )
@@ -402,12 +440,12 @@ async fn run_reading(
             snapshot.resets.push(reset);
         }
     }
-    // Scheduled checks keep previous quota through transient failures. An
-    // explicit refresh or sign-in check reports its own answer instead.
+    // Previous quota outlives transient failures, which the check reports.
+    // One after a sign-in reports its own answer instead.
     let retryable_quota_error = antigravity
         .as_ref()
         .and_then(|agy| agy.quota_error)
-        .filter(|error| matches!(reuse, Reuse::Reading | Reuse::Routing) && error.retryable());
+        .filter(|error| reuse.keeps_figures() && error.retryable());
     if let (
         Outcome::Answered {
             identity,
@@ -555,7 +593,7 @@ fn prepare(
     // the same, in case it signed in without writing there; once the agent
     // has answered, its answer is what stands.
     if !set_up
-        && reuse != Reuse::Never
+        && !reuse.asks_anyway()
         && !cache
             .zip(key.as_ref())
             .is_some_and(|(cache, key)| cache.load(now).contains_key(key))
@@ -596,7 +634,7 @@ fn prepare(
     };
     // A routing reply still goes through the ordinary inventory owner.
     // Reuse a complete reading if the routing freshness test accepts it.
-    if reuse != Reuse::Never
+    if !reuse.asks_anyway()
         && let Some(entry) = key.as_ref().and_then(|key| cache.load(now).remove(key))
         && match reuse {
             Reuse::Routing => {

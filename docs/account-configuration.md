@@ -57,6 +57,8 @@ without converting a plan name or multiplier into hours of model work.
 `--refresh` requires one explicit `--account` ID and reuses that provider CLI's
 isolated usage probe. It requests usage, without submitting a paid model turn.
 A busy or failed probe retains the previous observation and reports the reason.
+So does a check in the app, **Try again** included. The check after a sign-in
+shows only what it could read, since earlier figures may be another login's.
 OMP uses its recorded usage and does not support this probe flag. Account IDs
 are distinct from email addresses: two homes can report the same email without
 becoming the same configured account. A changed observed login is reported

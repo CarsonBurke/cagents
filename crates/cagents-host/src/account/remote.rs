@@ -306,18 +306,21 @@ fn change(
                 return Err("This sign-in is no longer pending on the device".into());
             }
             let account = Account::managed(provider, key, homes.path(provider, key));
-            let (identity, snapshot) =
-                match runtime.block_on(probe::run_with_standard_deadline(account.clone(), None)) {
-                    Outcome::Answered {
-                        identity, snapshot, ..
-                    } => (identity, snapshot),
-                    Outcome::Failed(failure) => return Err(failure.message.into()),
-                    Outcome::Busy => {
-                        return Err(
-                            "The provider is already verifying another account; try again".into(),
-                        );
-                    }
-                };
+            let (identity, snapshot) = match runtime.block_on(probe::run_with_standard_deadline(
+                account.clone(),
+                None,
+                true,
+            )) {
+                Outcome::Answered {
+                    identity, snapshot, ..
+                } => (identity, snapshot),
+                Outcome::Failed(failure) => return Err(failure.message.into()),
+                Outcome::Busy => {
+                    return Err(
+                        "The provider is already verifying another account; try again".into(),
+                    );
+                }
+            };
             if identity.is_some() && snapshot.status == UsageStatus::NeedsLogin {
                 return Err("The provider needs this account to sign in again".into());
             }
@@ -484,6 +487,7 @@ fn restore_reserved(
         runtime.block_on(probe::run_with_standard_deadline(
             account,
             Cache::installation(),
+            true,
         ))
     })
     .ok_or("This account is already being restored; try again in a moment")?;

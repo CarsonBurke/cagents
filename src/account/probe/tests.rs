@@ -524,6 +524,7 @@ async fn a_full_claude_read_budgets_both_serial_observations() {
     for (timeout, completes) in [
         (probe_timeout(Provider::Claude, Reuse::Reading), true),
         (probe_timeout(Provider::Claude, Reuse::Never), true),
+        (probe_timeout(Provider::Claude, Reuse::Refresh), true),
         (probe_timeout(Provider::Claude, Reuse::Login), false),
         (TIMEOUT, false),
     ] {
@@ -1518,6 +1519,7 @@ fn only_a_complete_cached_reading_answers_an_ordinary_probe_for_usage() {
     let partial = Some(observed_at - 2 * STALE_AFTER);
     assert!(answers_from_cache(Some(observed_at), Reuse::Reading));
     assert!(!answers_from_cache(Some(observed_at), Reuse::Never));
+    assert!(!answers_from_cache(Some(observed_at), Reuse::Refresh));
     assert!(!answers_from_cache(partial, Reuse::Reading));
     assert!(!answers_from_cache(None, Reuse::Reading));
     // Asking only who is signed in, any recent answer serves.
@@ -1600,6 +1602,7 @@ fn an_acp_account_is_probed_only_when_its_answer_can_have_changed() {
     store(UsageStatus::Ok);
     assert_eq!(reused(Reuse::Reading), Some(UsageStatus::Ok));
     assert_eq!(reused(Reuse::Never), None);
+    assert_eq!(reused(Reuse::Refresh), None);
     store(UsageStatus::NeedsLogin);
     assert_eq!(reused(Reuse::Reading), Some(UsageStatus::NeedsLogin));
     // No allowance changes with a subscription bought elsewhere.
@@ -1622,10 +1625,12 @@ fn an_acp_account_is_probed_only_when_its_answer_can_have_changed() {
         _ => panic!("an Antigravity that never ran was started"),
     }
     // The reader asking, or a sign-in's check, asks the agent anyway.
-    assert!(matches!(
-        prepare(&agy, Some(&cache), Reuse::Never, now, path),
-        Prepared::Probe { .. }
-    ));
+    for reuse in [Reuse::Refresh, Reuse::Never] {
+        assert!(matches!(
+            prepare(&agy, Some(&cache), reuse, now, path),
+            Prepared::Probe { .. }
+        ));
+    }
     // A cached sign-in stands when the home is absent. Once the usage
     // schedule is due, even an old input fingerprint cannot skip the probe.
     let mut snapshot = UsageSnapshot::state(
@@ -1674,6 +1679,18 @@ fn an_acp_account_is_probed_only_when_its_answer_can_have_changed() {
         prepare(&agy, Some(&cache), Reuse::Routing, now, path),
         Prepared::Probe { .. }
     ));
+}
+
+/// Trying again by hand must not cost the reader the figures they had, while
+/// a sign-in's check can't pass off another login's as its own.
+#[test]
+fn only_a_check_that_may_find_another_login_drops_earlier_figures() {
+    for reuse in [Reuse::Reading, Reuse::Refresh, Reuse::Routing] {
+        assert!(reuse.keeps_figures(), "{reuse:?}");
+    }
+    for reuse in [Reuse::Never, Reuse::Login] {
+        assert!(!reuse.keeps_figures(), "{reuse:?}");
+    }
 }
 
 #[test]

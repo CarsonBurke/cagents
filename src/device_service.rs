@@ -3370,7 +3370,11 @@ fn probe_account(
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let outcome = runtime.block_on(crate::account::probe::run(account, cache, force));
+    let outcome = if force && login_changed {
+        runtime.block_on(crate::account::probe::run_after_sign_in(account, cache))
+    } else {
+        runtime.block_on(crate::account::probe::run(account, cache, force))
+    };
     serde_json::to_value(outcome)
         .map(Reply::AccountProbe)
         .map_err(|error| error.to_string())

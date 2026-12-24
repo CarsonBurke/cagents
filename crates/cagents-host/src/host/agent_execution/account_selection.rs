@@ -1551,7 +1551,7 @@ impl RoutingRefresh {
                 let mut running = tokio::task::JoinSet::new();
                 if let Some(account) = login {
                     let cache = Some(cache.clone());
-                    running.spawn(probe::run_with_standard_deadline(account, cache));
+                    running.spawn(probe::run_with_standard_deadline(account, cache, true));
                 }
                 loop {
                     for account in remaining.by_ref().take(3 - running.len()) {

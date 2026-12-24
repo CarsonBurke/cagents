@@ -1188,6 +1188,8 @@ impl Cagents {
                 .map_err(|error| error.to_string())
                 .and_then(|result| result)
                 .unwrap_or_else(|error| Outcome::Failed(error.into()))
+            } else if force && login_changed {
+                probe::run_after_sign_in(account, cache).await
             } else {
                 probe::run(account, cache, force).await
             };

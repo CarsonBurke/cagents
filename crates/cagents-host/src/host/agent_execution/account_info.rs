@@ -201,6 +201,7 @@ pub(super) fn read(
                     runtime.block_on(probe::run_with_standard_deadline(
                         account.clone(),
                         cache.clone(),
+                        false,
                     ))
                 } else {
                     runtime.block_on(probe::run(account.clone(), cache.clone(), true))
