@@ -320,8 +320,8 @@ impl Rollout {
         const BYTES: u64 = 4096;
         let end = self.metadata.len();
         let mut bytes = vec![0; end.min(BYTES) as usize];
-        self.file
-            .read_exact_at(&mut bytes, end - bytes.len() as u64)?;
+        let start = end - bytes.len() as u64;
+        self.file.read_exact_at(&mut bytes, start)?;
         Ok(Ending { end, bytes })
     }
 
@@ -329,10 +329,8 @@ impl Rollout {
     /// appends to a rollout, so one that does still has all that came before.
     pub fn continues(&self, ending: &Ending) -> bool {
         let mut bytes = vec![0; ending.bytes.len()];
-        self.file
-            .read_exact_at(&mut bytes, ending.end - bytes.len() as u64)
-            .is_ok()
-            && bytes == ending.bytes
+        let start = ending.end - ending.bytes.len() as u64;
+        self.file.read_exact_at(&mut bytes, start).is_ok() && bytes == ending.bytes
     }
 
     fn span(&self, offset: u64, bytes: u64) -> std::io::Take<Positioned<'_>> {
