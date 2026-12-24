@@ -2783,7 +2783,7 @@ impl Runtime {
     /// press is never dropped for a reason they don't show.
     pub(in crate::app) fn can_fork(&self, transitioning: bool) -> bool {
         let snapshot = &self.snapshot;
-        let parked = self.silently_parked();
+        let parked = self.can_send_after_idle_resume();
         self.composer_available(transitioning)
             && (snapshot.ready || parked)
             && (!snapshot.exited || parked)
@@ -2801,7 +2801,7 @@ impl Runtime {
         transitioning: bool,
     ) -> Vec<(ComposerRow, bool)> {
         let snapshot = &self.snapshot;
-        let parked = self.silently_parked();
+        let parked = self.can_send_after_idle_resume();
         let available = self.composer_available(transitioning);
         let commands = available
             && (snapshot.ready || parked)
