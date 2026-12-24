@@ -877,11 +877,10 @@ impl Action {
     /// workspace beyond the facts [`ProjectionInputs`] holds.
     ///
     /// These are a conversation's wakes and the results of the background
-    /// work they start. An account report changes the window's accounts, so
-    /// its wake is not among them.
+    /// work they start. An account report also changes the window's accounts,
+    /// but only the view and the end of every update read those.
     pub(in crate::app) fn local_scope(&self) -> Option<LocalScope> {
         match self {
-            Self::Wake(_, Wake::AccountUsage) => None,
             Self::Wake(target, _)
             | Self::SavedViewOpened(target, _)
             | Self::FlowRequest(target, ..)

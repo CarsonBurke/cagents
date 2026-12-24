@@ -324,18 +324,21 @@ pub(super) fn repaint_tick(message: &Message) -> bool {
 }
 
 /// Background polls, and their answers, whose handlers keep to their own
-/// state: the automation request reader's, and the accounts' figures, which
-/// only the view reads. No sidebar row, card chrome, worktree protection or
-/// source-control binding depends on them, so rebuilding those projections
-/// for every poll would spend several milliseconds of the UI thread on
-/// nothing.
+/// state: the automation request reader's, and the accounts' figures and
+/// their delayed save, which the view and the end of every update read. No
+/// sidebar row, card chrome, worktree protection or source-control binding
+/// depends on them, so rebuilding those projections for every poll would
+/// spend several milliseconds of the UI thread on nothing.
 pub(super) fn background_poll(message: &Message) -> bool {
     matches!(
         message,
         Message::AutomationApproval(
             automation_approval::Action::Tick | automation_approval::Action::Read { .. }
         ) | Message::AccountUi(
-            account_ui::Action::Tick | account_ui::Action::Clock | account_ui::Action::OmpRead(_),
+            account_ui::Action::Tick
+                | account_ui::Action::Clock
+                | account_ui::Action::OmpRead(_)
+                | account_ui::Action::SaveLive,
         )
             // The phone's status is read only by its own control and popover.
             | Message::Phone(

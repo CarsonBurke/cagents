@@ -631,6 +631,7 @@ fn background_polls_skip_the_projection_tail() {
         drop(app.update(Message::AccountUi(account_ui::Action::OmpRead(
             crate::account::omp::History::Missing,
         ))));
+        drop(app.update(Message::AccountUi(account_ui::Action::SaveLive)));
     }
     assert_eq!((counts(), CHROME_SYNCS.get()), ((0, 0), 0));
     assert!(Arc::ptr_eq(&durable, &app.durable));

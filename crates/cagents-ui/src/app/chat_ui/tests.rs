@@ -24803,19 +24803,43 @@ fn a_conversations_account_report_reaches_its_account() {
         "the queue was drained, so the next report wakes the surface"
     );
     assert!(!handle.push_account_usage_for_test(report(70), now + 2));
+    let before = crate::app::terminal_output_tests::projections();
     let _ = app.update(Message::ChatUi(Action::Wake(target, Wake::AccountUsage)));
     assert_eq!(used(&app), Some(0.7));
+    assert_eq!(
+        crate::app::terminal_output_tests::projections(),
+        before,
+        "agents report as often as they answer, and no card shows the figures"
+    );
+    let limited = crate::account::codex::parse_update(&serde_json::json!({"rateLimits": {
+        "limitId": "codex",
+        "rateLimitReachedType": "fixture-exhausted",
+        "primary": {"usedPercent": 100, "windowDurationMins": 300},
+    }}))
+    .unwrap();
+    assert!(
+        handle
+            .push_account_usage_for_test(crate::account::LiveReport::CodexLimits(limited), now + 3)
+    );
+    let _ = app.update(Message::ChatUi(Action::Wake(target, Wake::AccountUsage)));
+    assert_eq!(
+        app.account_ui
+            .snapshot_for_test(&account)
+            .map(|snapshot| snapshot.status),
+        Some(crate::account::UsageStatus::Limited)
+    );
+    assert_eq!(crate::app::terminal_output_tests::projections(), before);
     assert!(handle.take_account_usage().is_empty());
 
     // A wake that arrives while the conversation is being reconnected is
     // not read, but its reports do not stay queued to silence the next.
     let _ = app.update(Message::ChatUi(Action::Reconnect(target)));
     assert!(app.chat_start_pending(card));
-    assert!(handle.push_account_usage_for_test(report(90), now + 3));
+    assert!(handle.push_account_usage_for_test(report(90), now + 4));
     let _ = app.update(Message::ChatUi(Action::Wake(target, Wake::AccountUsage)));
-    assert_eq!(used(&app), Some(0.7));
+    assert_eq!(used(&app), Some(1.0));
     assert!(
-        handle.push_account_usage_for_test(report(95), now + 4),
+        handle.push_account_usage_for_test(report(95), now + 5),
         "the next report wakes the surface again"
     );
 }

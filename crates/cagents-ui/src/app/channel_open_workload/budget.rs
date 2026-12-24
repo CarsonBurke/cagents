@@ -295,6 +295,24 @@ fn the_window_stays_within_its_budget() {
     };
     let (mut app, channels, _directory) = large_workspace(&scale);
     app.shared_views.skip_rediscovery_check();
+    // The first hidden chat names no home, so it runs on the system account,
+    // whose usage its reports carry.
+    let reporting = app
+        .durable
+        .cards
+        .iter()
+        .filter(|card| card.existence.is_open() && matches!(card.kind, CardKind::Chat(_)))
+        .nth(SIDE_BY_SIDE)
+        .expect("a hidden chat")
+        .id;
+    if let Some(CardKind::Chat(session)) = app.card_state_mut(reporting).map(|card| &mut card.kind)
+    {
+        session
+            .launch
+            .recipe
+            .environment
+            .remove("CLAUDE_CONFIG_DIR");
+    }
     settle_seeds(&mut app);
     answer_view_edits(&mut app);
     let open = app
@@ -518,6 +536,59 @@ fn the_window_stays_within_its_budget() {
             let before = places(window);
             window.event(event);
             assert_ne!(places(window), before, "the transcript scrolled");
+        },
+    ));
+
+    let account = crate::account::Account::system(crate::agent::Provider::Claude).id();
+    let now = chat::now_ms().expect("a clock");
+    // Reports refine a reading the account already has.
+    let probe = window.app.account_ui.begin_probe_for_test(
+        &account,
+        crate::account::schedule::Trigger::Tick,
+        now,
+    );
+    window.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+        probe.answered(
+            crate::account::probe::Outcome::Answered {
+                identity: None,
+                catalog: None,
+                snapshot: Box::new(crate::account::UsageSnapshot::state(
+                    crate::account::UsageStatus::Ok,
+                    "",
+                    now - 1,
+                )),
+            },
+            false,
+        ),
+    )));
+    window.settle();
+    results.push(window.scene(
+        "a hidden chat reports its account's usage",
+        |_, _| {},
+        |window, round| {
+            let used = 0.01 * (round + 1) as f64;
+            let report = crate::account::claude::parse_rate_limit_event(&serde_json::json!({
+                "status": "allowed",
+                "unifiedWindows": {"five_hour": {"utilization": used}},
+            }))
+            .expect("a report with a figure");
+            let chat = &chats[SIDE_BY_SIDE];
+            assert!(chat.handle.push_account_usage_for_test(
+                crate::account::LiveReport::Claude(report),
+                now + round as u64,
+            ));
+            window.update(chat.wake(chat::client::Wake::AccountUsage));
+            window.settle();
+            let shown = window
+                .app
+                .account_ui
+                .snapshot_for_test(&account)
+                .and_then(|snapshot| snapshot.windows.first())
+                .map(|window| f64::from(window.used));
+            assert!(
+                shown.is_some_and(|shown| (shown - used).abs() < 1e-3),
+                "the account shows the report"
+            );
         },
     ));
 
