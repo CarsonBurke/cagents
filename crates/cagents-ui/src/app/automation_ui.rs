@@ -127,18 +127,21 @@ fn automations_tick(reason: &'static str) -> Subscription<Message> {
     .map(Message::AutomationUi)
 }
 
-/// The directories of `project` an automation can run in.
-fn automation_directories(project: &crate::sidebar::SidebarProject) -> impl Iterator<Item = &Path> {
+/// The directories of `project` an automation can run in, each with what the
+/// sidebar calls it.
+fn automation_directories(
+    project: &crate::sidebar::SidebarProject,
+) -> impl Iterator<Item = (&Path, &str)> {
     let folder = project.kind == crate::model::ProjectKind::Folder;
     folder
-        .then_some(project.repository.as_path())
+        .then_some((project.repository.as_path(), project.name.as_str()))
         .into_iter()
         .chain(
             project
                 .worktrees
                 .iter()
                 .filter(move |row| !folder && row.deletion.is_none())
-                .map(|row| row.path.as_path()),
+                .map(|row| (row.path.as_path(), row.label())),
         )
 }
 
@@ -247,18 +250,33 @@ impl Cagents {
                 })
                 .collect();
             let may_leave = self.automation_accounts_left(&project.repository);
-            targets.extend(
-                automation_directories(project).map(|directory| TargetChoice {
-                    label: format!("{} · {}", project.name, display_path(directory)),
-                    target: crate::agent_execution::Target {
-                        repository: project.repository.clone(),
-                        directory: directory.to_path_buf(),
-                        placement: None,
-                    },
-                    defaults: defaults.clone(),
-                    may_leave: Arc::clone(&may_leave),
-                }),
-            );
+            let main = crate::workspace_model::primary_checkout(&project.repository);
+            let mut directories: Vec<_> = automation_directories(project).collect();
+            // An automation usually runs in the project itself.
+            directories.sort_by_key(|(directory, _)| *directory != main);
+            // The main checkout goes by what it is, so its name is free.
+            let names: Vec<_> = directories
+                .iter()
+                .filter(|(directory, _)| *directory != main)
+                .map(|(_, name)| *name)
+                .collect();
+            targets.extend(directories.iter().map(|(directory, name)| TargetChoice {
+                project: project.name.clone(),
+                label: if *directory == main {
+                    "Main checkout".to_owned()
+                } else if names.iter().filter(|other| *other == name).count() > 1 {
+                    format!("{name} ({})", display_path(directory))
+                } else {
+                    (*name).to_owned()
+                },
+                target: crate::agent_execution::Target {
+                    repository: project.repository.clone(),
+                    directory: directory.to_path_buf(),
+                    placement: None,
+                },
+                defaults: defaults.clone(),
+                may_leave: Arc::clone(&may_leave),
+            }));
         }
         self.automation_ui.set_choices(
             targets,
@@ -421,6 +439,7 @@ impl Cagents {
         // What the pane reads after a reply belongs with that reply; anything
         // else it reads must not be answered from before it was asked for.
         let follows = matches!(action, Action::Received { .. });
+        let wrote_placeholder = matches!(action, Action::Placeholder(_));
         let effect = self.automation_ui.update(action);
         if let Some(automation) = self.automation_ui.take_opened() {
             self.acknowledge_automation_pauses(automation);
@@ -451,6 +470,11 @@ impl Cagents {
             },
             None if !was_draft_dialog && self.automation_ui.draft_dialog_open() => {
                 iced::widget::operation::focus(crate::automation_ui::draft_dialog_focus_id())
+                    .map(cosmic::Action::App)
+            }
+            // What was pressed into the instructions is typed on from there.
+            None if wrote_placeholder => {
+                iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
                     .map(cosmic::Action::App)
             }
             None if was_draft_dialog
