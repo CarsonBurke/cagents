@@ -1110,8 +1110,9 @@ api() {
                 jq -cn --slurpfile checks "$base_checks" --slurpfile commits "$base_commits" "$checks_jq"'
                     ($commits[0] // [{statusCheckRollup: ($checks[0] // [])}])
                     | map(.statusCheckRollup |= (if length == 0 then null
-                            else {state: aggregate, contexts: contexts(0)} end)
-                        | .associatedPullRequests |= {nodes: (. // [] | map({number: .}))})
+                            else {contexts: contexts(0)} end)
+                        | if .associatedPullRequests then
+                            .associatedPullRequests |= {nodes: map({number: .})} else . end)
                     | {data: {repository: {
                         ref: {target: {history: {nodes: .}}},
                         pullRequest: {commits: {nodes: []}}}}}'
