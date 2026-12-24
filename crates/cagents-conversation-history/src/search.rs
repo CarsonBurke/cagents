@@ -11,6 +11,7 @@ use crate::{
     conversation_search::{self as wire, Hit, Search},
     model::TerminalId,
 };
+use memchr::memmem;
 use std::path::Path;
 #[cfg(feature = "host")]
 use std::{
@@ -54,83 +55,121 @@ impl Keys {
                     .unwrap_or_default(),
                 account,
                 &directory.to_string_lossy(),
-                summary.map_or("", |summary| summary.asked.as_str()),
-                summary
-                    .and_then(|summary| summary.last_reply.as_deref())
-                    .unwrap_or_default(),
+                // On one line, as a query of several words is.
+                &one_line(summary.map_or("", |summary| summary.asked.as_str())),
+                &one_line(
+                    summary
+                        .and_then(|summary| summary.last_reply.as_deref())
+                        .unwrap_or_default(),
+                ),
             ]
             .join("\n")
             .to_lowercase(),
         }
     }
+
+    /// Whether the title or the place has `word` as typed.
+    fn name(&self, word: &str) -> bool {
+        self.title.contains(word) || self.place.contains(word)
+    }
 }
 
-/// What the reader typed. Every word is looked for on its own: in the title
-/// and place, where a loose match counts, or anywhere in what was said, where
-/// it must appear whole.
+/// How well a conversation fits a query, best first. Those that fit alike are
+/// for the caller to order, newest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fit {
+    /// Its title is the query.
+    Title,
+    /// Its title has the query, from the start of a word.
+    TitleWord,
+    /// Its title has the query inside a word.
+    InTitle,
+    /// Its title and place have every word.
+    Named,
+    /// What was said in it has the query as typed.
+    Said,
+    /// Every word is somewhere in it.
+    Words,
+    /// Its title or place has the letters of the query's one word, in order.
+    Loose,
+}
+
+/// What the reader typed. Every word must be in the conversation, as typed;
+/// a query of one word also finds a title that only has its letters in order.
 pub struct Query {
+    /// Its words, one space between them.
+    whole: String,
     words: Vec<String>,
 }
 
 impl Query {
     pub fn new(text: &str) -> Self {
+        let words: Vec<_> = text
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
         Self {
-            words: text
-                .to_lowercase()
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect(),
+            whole: words.join(" "),
+            words,
         }
     }
 
-    /// How well `keys` match, lower being better, or `None` when some word
-    /// is nowhere in them.
-    pub fn score(&self, keys: &Keys) -> Option<usize> {
-        self.words.iter().try_fold(0, |total, word| {
-            let score = match named(keys, word) {
-                // A loose title match is weaker than the word itself
-                // anywhere in the conversation.
-                Some(score) if score < 4_000 => score,
-                loose => {
-                    if keys.content.contains(word) {
-                        3_999
-                    } else {
-                        loose? + 1_000
-                    }
-                }
-            };
-            Some(total + score)
-        })
+    /// How `keys` fit, or `None` when some word is nowhere in them.
+    pub fn fit(&self, keys: &Keys) -> Option<Fit> {
+        if self.words.is_empty() {
+            return Some(Fit::Title);
+        }
+        match crate::search_match::score(&keys.title, &self.whole) {
+            Some(0) => return Some(Fit::Title),
+            Some(..3_000) => return Some(Fit::TitleWord),
+            Some(..LOOSE) => return Some(Fit::InTitle),
+            _ => {}
+        }
+        if self.words.iter().all(|word| keys.name(word)) {
+            return Some(Fit::Named);
+        }
+        let said = |text: &str| memmem::find(keys.content.as_bytes(), text.as_bytes()).is_some();
+        if self.words.iter().all(|word| keys.name(word) || said(word)) {
+            return Some(if said(&self.whole) {
+                Fit::Said
+            } else {
+                Fit::Words
+            });
+        }
+        let [word] = self.words.as_slice() else {
+            return None;
+        };
+        [&keys.title, &keys.place]
+            .into_iter()
+            .any(|key| crate::search_match::score(key, word).is_some())
+            .then_some(Fit::Loose)
     }
 
-    /// What `said` holds around the first word that `keys` don't already
-    /// show in the title or place, in one line.
-    #[cfg(feature = "host")]
-    fn passage(&self, keys: &Keys, said: &[&str]) -> Option<String> {
-        self.words
-            .iter()
-            .filter(|word| named(keys, word).is_none_or(|score| score >= 4_000))
-            .find_map(|word| said.iter().find_map(|text| around(text, word)))
+    /// What `said` holds around what the title and place don't already show
+    /// of the query, in one line: around the query as typed where that was
+    /// said, else around the first word they lack. About `lead` characters
+    /// come before it.
+    pub fn passage(&self, keys: &Keys, said: &[&str], lead: usize) -> Option<String> {
+        let mut lacking = self.words.iter().filter(|word| !keys.name(word)).peekable();
+        lacking.peek()?;
+        let find = |text: &String| said.iter().find_map(|said| around(said, text, lead));
+        find(&self.whole).or_else(|| lacking.find_map(find))
     }
 }
 
-fn named(keys: &Keys, word: &str) -> Option<usize> {
-    [&keys.title, &keys.place]
-        .into_iter()
-        .filter_map(|key| crate::search_match::score(key, word))
-        .min()
-}
+/// Where [`crate::search_match::score`] starts scoring a match of only the
+/// letters, in order.
+const LOOSE: usize = 4_000;
 
-/// Characters of a passage before the word it was found by, and in all.
-#[cfg(feature = "host")]
-const LEAD: usize = 40;
-#[cfg(feature = "host")]
+/// Characters of a [`Query::passage`] before its match, where there is room
+/// to read them, and in all.
+pub const LEAD: usize = 40;
 const PASSAGE: usize = 200;
 
-/// The line of words around the first `word`, which is lowercase, in `text`.
-#[cfg(feature = "host")]
-fn around(text: &str, word: &str) -> Option<String> {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+/// The line of words around the first `found`, which is lowercase, in `text`.
+fn around(text: &str, found: &str, lead: usize) -> Option<String> {
+    let line = one_line(text);
     // Lowercasing can change a character's length, so the match is placed by
     // counting characters rather than bytes.
     let lower: Vec<(usize, char)> = line
@@ -138,17 +177,21 @@ fn around(text: &str, word: &str) -> Option<String> {
         .enumerate()
         .flat_map(|(index, c)| c.to_lowercase().map(move |c| (index, c)))
         .collect();
-    let word: Vec<char> = word.chars().collect();
+    let found: Vec<char> = found.chars().collect();
     let at = lower
-        .windows(word.len())
-        .find(|window| window.iter().map(|(_, c)| c).eq(word.iter()))?
+        .windows(found.len())
+        .find(|window| window.iter().map(|(_, c)| c).eq(found.iter()))?
         .first()?
         .0;
-    let start = at.saturating_sub(LEAD);
+    let start = at.saturating_sub(lead);
     let mut passage: String = line.chars().skip(start).take(PASSAGE).collect();
     if start > 0 {
         // Begins at a word rather than inside one.
-        if let Some(space) = passage.find(' ').filter(|space| *space < LEAD) {
+        let space = passage
+            .char_indices()
+            .take(at - start)
+            .find(|(_, c)| *c == ' ');
+        if let Some((space, _)) = space {
             passage.drain(..=space);
         }
         passage.insert(0, '…');
@@ -157,6 +200,10 @@ fn around(text: &str, word: &str) -> Option<String> {
         passage.push('…');
     }
     Some(passage)
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// How long one search reads transcripts before it answers with what it has.
@@ -249,7 +296,7 @@ impl Index {
 
     fn search(&self, search: &Search) -> wire::Found {
         let query = Query::new(&search.query);
-        let mut ranked: Vec<(usize, &Found, Option<usize>, Keys)> = self
+        let mut ranked: Vec<(Fit, &Found, Option<usize>, Keys)> = self
             .found
             .iter()
             .filter_map(|found| {
@@ -271,14 +318,12 @@ impl Index {
                     found.directory(),
                     Some(&found.summary),
                 );
-                Some((query.score(&keys)?, found, place, keys))
+                Some((query.fit(&keys)?, found, place, keys))
             })
             .collect();
         // Newest first among equally good matches. Transcripts are read
         // newest first by file, which a copied history can disagree with.
-        ranked.sort_by_key(|(score, found, ..)| {
-            (*score, std::cmp::Reverse(found.updated_at_unix_ms))
-        });
+        ranked.sort_by_key(|(fit, found, ..)| (*fit, std::cmp::Reverse(found.updated_at_unix_ms)));
         let hits = ranked
             .iter()
             .skip(search.from)
@@ -314,7 +359,7 @@ impl Index {
             messages: summary.messages(),
             last_prompt: shown(summary.last_prompt.as_deref()),
             last_reply: shown(summary.last_reply.as_deref()),
-            passage: query.passage(keys, &said),
+            passage: query.passage(keys, &said, LEAD),
         }
     }
 }
@@ -459,17 +504,50 @@ mod tests {
     }
 
     #[test]
-    fn a_title_ranks_over_what_was_said_and_every_word_must_match() {
+    fn every_word_must_match_and_the_closest_fit_ranks_first() {
         let query = Query::new(" Invoice  ROUNDING ");
-        let titled = query
-            .score(&keys("Fix invoice rounding", "shop", ""))
-            .unwrap();
-        let said = query
-            .score(&keys("Tidy up", "shop", "why is invoice rounding off"))
-            .unwrap();
-        assert!(titled < said, "{titled} {said}");
-        assert_eq!(query.score(&keys("Fix invoice totals", "shop", "")), None);
-        assert_eq!(Query::new("  ").score(&keys("Anything", "", "")), Some(0));
+        let fits = [
+            keys("Invoice rounding", "", ""),
+            keys("Fix invoice rounding", "shop", ""),
+            keys("Fix preinvoice rounding", "shop", ""),
+            keys("Rounding of an invoice", "shop", ""),
+            keys("Tidy up", "shop", "why is invoice\nrounding off"),
+            keys("Tidy up", "shop", "rounding is off in an invoice"),
+        ]
+        .map(|keys| query.fit(&keys).unwrap());
+        assert_eq!(
+            fits,
+            [
+                Fit::Title,
+                Fit::TitleWord,
+                Fit::InTitle,
+                Fit::Named,
+                Fit::Said,
+                Fit::Words
+            ]
+        );
+        assert!(fits.is_sorted());
+        assert_eq!(query.fit(&keys("Fix invoice totals", "shop", "")), None);
+        assert_eq!(
+            Query::new("  ").fit(&keys("Anything", "", "")),
+            Some(Fit::Title)
+        );
+    }
+
+    /// The letters of several words are in most long titles.
+    #[test]
+    fn only_a_query_of_one_word_finds_a_title_by_its_letters() {
+        let titled = keys("Fix invoice rounding", "", "");
+        assert_eq!(Query::new("invrnd").fit(&titled), Some(Fit::Loose));
+        assert_eq!(Query::new("inv rnd").fit(&titled), None);
+    }
+
+    #[test]
+    fn a_passage_prefers_the_words_together() {
+        let query = Query::new("invoice rounding");
+        let said = "rounding first, then the invoice\n rounding itself";
+        let passage = query.passage(&keys("Tidy up", "", said), &[said], 9);
+        assert_eq!(passage.as_deref(), Some("…the invoice rounding itself"));
     }
 
     #[test]
@@ -481,14 +559,17 @@ mod tests {
             "a ".repeat(60),
             "b ".repeat(200)
         );
-        let passage = query.passage(&keys, &["nothing", &said]).unwrap();
+        let passage = query.passage(&keys, &["nothing", &said], LEAD).unwrap();
         assert!(
             passage.starts_with('…') && passage.ends_with('…'),
             "{passage}"
         );
         assert!(passage.contains("office in İzmir sends"), "{passage}");
         assert!(passage.chars().count() <= PASSAGE + 2);
-        assert_eq!(Query::new("invoice").passage(&keys, &["the invoice"]), None);
+        assert_eq!(
+            Query::new("invoice").passage(&keys, &["the invoice"], LEAD),
+            None
+        );
     }
 
     /// A client without this crate spells the request and reads the reply on

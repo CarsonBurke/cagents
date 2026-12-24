@@ -11,6 +11,7 @@
 //! the last exchange, the reader's messages in the chat pane's bubbles and
 //! the reply set as Markdown, with its facts in a short heading above.
 
+use super::super::palette_ui::matching::{highlighted_ranges, written_ranges};
 use super::*;
 use crate::interaction::UniformRows;
 use crate::ui_controls::{FadeEdge, FadeText};
@@ -28,6 +29,9 @@ pub(super) const ROWS: UniformRows = UniformRows {
     padding: design::list::GUTTER,
     rail_in_padding: true,
 };
+/// Characters of a passage before its match in a row, few enough that the
+/// match shows in the narrowest list.
+const ROW_LEAD: usize = 20;
 /// The list beside a preview: a share of the panel, so titles get the room a
 /// wide panel has, between these widths. Without a preview it takes the
 /// panel's width.
@@ -358,6 +362,7 @@ impl Cagents {
     /// is and one for where it ran.
     fn resume_list(&self, now: i64) -> Element<'_, Message> {
         let state = &self.resume_ui;
+        let search = Search::of(state);
         let selected = state.selected_index();
         let rows = ROWS.options(
             state.results.offset(),
@@ -371,7 +376,7 @@ impl Cagents {
             state.visible.len(),
             |index| {
                 let row = &state.rows[state.visible[index]];
-                self.resume_row(index, row, index == selected, now)
+                self.resume_row(index, row, index == selected, now, search.as_ref())
             },
         );
         let rows = crate::ui_controls::listbox::listbox(rows, listbox_id(), "Conversations");
@@ -401,8 +406,9 @@ impl Cagents {
         row: &'a Row,
         selected: bool,
         now: i64,
+        search: Option<&Search<'_>>,
     ) -> Element<'a, Message> {
-        let content = self.resume_row_content(row, now);
+        let content = self.resume_row_content(row, now, search);
         let button = widget::button::custom(content)
             .id(row_id(row.card))
             .name(format!("Resume {}", row.title))
@@ -439,7 +445,7 @@ impl Cagents {
             .take(count)
             .filter_map(|&index| state.rows.get(index))
             .map(|row| {
-                widget::button::custom(self.resume_row_content(row, now))
+                widget::button::custom(self.resume_row_content(row, now, None))
                     .name(format!("Resume {}", row.title))
                     .class(sidebar::navigation_row_style(false))
                     .padding(0)
@@ -453,13 +459,31 @@ impl Cagents {
             .collect()
     }
 
-    /// What a row says of its conversation.
-    fn resume_row_content<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
+    /// What a row says of its conversation: its title, then where it ran, or
+    /// what was said in it that `search` found it by.
+    fn resume_row_content<'a>(
+        &'a self,
+        row: &'a Row,
+        now: i64,
+        search: Option<&Search<'_>>,
+    ) -> Element<'a, Message> {
         let mark = crate::ui_controls::icon_slot(crate::ui_controls::passive_icon(
             crate::ui_controls::provider_icon(row.provider),
             design::ROW_ICON_SIZE,
         ));
-        let caption = |text: String| FadeText::caption(text).width(Length::Fill);
+        let passage = search.and_then(|search| search.passage(row));
+        let marks =
+            |text: &str| search.map_or_else(Vec::new, |search| written_ranges(text, search.text));
+        let title_marks = match search {
+            // Its title has only the letters.
+            Some(search) if search.query.fit(&row.keys) == Some(Fit::Loose) => {
+                highlighted_ranges(&row.title, search.text, 0)
+            }
+            _ => marks(&row.title),
+        };
+        let accent = || cosmic::theme::Text::Custom(design::accent_text);
+        let about = passage.unwrap_or_else(|| row.place.clone());
+        let about_marks = marks(&about);
         // An agent need not say when a conversation was last active.
         let when: Option<Element<'a, Message>> = (row.updated_at_unix_ms > 0)
             .then(|| {
@@ -485,11 +509,19 @@ impl Cagents {
             line(
                 crate::ui_controls::fade_text(row.title.as_str())
                     .width(Length::Fill)
+                    .highlight(&title_marks, accent())
                     .into(),
                 when,
             )
             .into(),
-            line(caption(row.place.clone()).into(), state).into(),
+            line(
+                FadeText::caption(about)
+                    .width(Length::Fill)
+                    .highlight(&about_marks, accent())
+                    .into(),
+                state,
+            )
+            .into(),
         ])
         .spacing(space::XXS)
         .width(Length::Fill);
@@ -513,7 +545,9 @@ impl Cagents {
         &'static str,
         fn(&cosmic::Theme) -> iced::widget::text::Style,
     )> {
-        if row.open {
+        if row.elsewhere {
+            Some(("Open elsewhere", design::warning_text))
+        } else if row.open {
             Some(("Open", design::accent_text))
         } else if self.resume_ui.missing.contains(&row.directory) {
             Some(("Folder missing", design::warning_text))
@@ -531,6 +565,12 @@ impl Cagents {
         row: &Row,
         now: i64,
     ) -> Option<(String, fn(&cosmic::Theme) -> iced::widget::text::Style)> {
+        if row.elsewhere {
+            return Some((
+                "Open in another window. Continue it there.".to_owned(),
+                design::warning_text,
+            ));
+        }
         if row.open {
             return Some((
                 "Already open. Resuming switches to it.".to_owned(),
@@ -595,6 +635,13 @@ impl Cagents {
             "No chats could be listed.".to_owned()
         } else if state.rows.is_empty() {
             "No chats yet. Chats with your agents appear here once they have started.".to_owned()
+        } else if !state.query.trim().is_empty()
+            && (state.indexing.is_some() || !state.asking.is_empty())
+        {
+            format!(
+                "No chats match “{}” yet. Still reading older chats…",
+                state.query.trim()
+            )
         } else if !state.query.trim().is_empty() {
             format!("No chats match “{}”.", state.query.trim())
         } else if let Some(here) = here {
@@ -729,7 +776,19 @@ impl Cagents {
         }
         let reply = summary.last_reply.as_deref();
         shown += usize::from(last.is_some()) + usize::from(reply.is_some());
+        // What the search found it by, unless the messages around it show that.
+        let passage = Search::of(state).and_then(|search| {
+            let said = |said: &[&str]| search.query.passage(&row.keys, said, LEAD);
+            let shown = [first, last, reply].map(Option::unwrap_or_default);
+            said(&[&summary.asked]).filter(|_| said(&shown).is_none())
+        });
+        shown += usize::from(passage.is_some());
         let between = (summary.messages() as usize).saturating_sub(shown);
+        if let Some(passage) = passage {
+            parts.push(bubble(
+                crate::ui_controls::fade_text(passage).lines(PROMPT_LINES),
+            ));
+        }
         if between > 0 && !parts.is_empty() {
             parts.push(
                 widget::container(
@@ -833,22 +892,53 @@ fn shown(excerpt: &str) -> String {
     }
 }
 
+/// What the picker is searched for.
+struct Search<'a> {
+    query: Query,
+    text: &'a str,
+}
+
+impl<'a> Search<'a> {
+    fn of(state: &'a State) -> Option<Self> {
+        let text = state.query.trim();
+        (!text.is_empty()).then(|| Self {
+            query: Query::new(text),
+            text,
+        })
+    }
+
+    /// What was said in `row` that the search found it by, when its title
+    /// and place don't say why it is listed.
+    fn passage(&self, row: &Row) -> Option<String> {
+        let summary = row.summary.as_deref()?;
+        let said = [
+            summary.asked.as_str(),
+            summary.last_reply.as_deref().unwrap_or_default(),
+        ];
+        self.query.passage(&row.keys, &said, ROW_LEAD)
+    }
+}
+
 /// One of the reader's messages, in the chat pane's bubble on its right.
 fn prompt_bubble(text: &str) -> Element<'_, Message> {
     let (text, limit) = scan::shown_excerpt(text);
+    bubble(
+        crate::ui_controls::fade_text(text)
+            .lines(PROMPT_LINES)
+            .limit(limit),
+    )
+}
+
+fn bubble(text: FadeText<'_>) -> Element<'_, Message> {
     widget::container(
-        widget::container(
-            crate::ui_controls::fade_text(text)
-                .lines(PROMPT_LINES)
-                .limit(limit),
-        )
-        .class(design::surface(
-            Some(design::accent_wash),
-            [design::RADIUS_M; 4],
-            false,
-        ))
-        .padding([space::S, space::M])
-        .max_width(design::READABLE_MEASURE * 0.75),
+        widget::container(text)
+            .class(design::surface(
+                Some(design::accent_wash),
+                [design::RADIUS_M; 4],
+                false,
+            ))
+            .padding([space::S, space::M])
+            .max_width(design::READABLE_MEASURE * 0.75),
     )
     .align_x(Alignment::End)
     .width(Length::Fill)
