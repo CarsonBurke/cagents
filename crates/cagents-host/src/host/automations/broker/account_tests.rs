@@ -447,7 +447,7 @@ fn an_automation_that_names_an_account_waits_for_it() {
     let firing = fixture.fire();
     let said = fixture.waits(&firing, AWAITING_USAGE);
     assert!(said.contains("Personal is out"), "{said}");
-    assert!(said.contains("choose Auto as its account"), "{said}");
+    assert!(said.contains("press Cancel run, choose Auto as"), "{said}");
     assert!(fixture.saved(&firing).awaits_start());
 
     // Started by hand on a paused automation, it goes on all the same, and the

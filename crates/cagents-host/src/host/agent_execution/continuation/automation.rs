@@ -283,7 +283,9 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
     let mut why = stop.waiting(Run::New);
     let room_elsewhere = !barred.is_empty() && elsewhere(&BTreeSet::from([account.id()])).is_some();
     if room_elsewhere && accounts.may_route(Some(&spec.target.repository), spec.provider) {
-        why.push_str(" To let it use an account with room now, choose Auto as its account.");
+        why.push_str(
+            " To use an account with room now, press Cancel run, choose Auto as the automation's account, then press Run now.",
+        );
     }
     Ok(Routed::to(AccountRoute::Wait {
         wait: AccountWait {

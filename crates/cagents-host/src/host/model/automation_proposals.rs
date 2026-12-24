@@ -203,9 +203,13 @@ impl Registry {
                 Origin::Child { parent } => Some(parent),
                 Origin::User | Origin::Automation { .. } | Origin::Browser => None,
             };
+            // An older daemon filled in the default account where the request
+            // named none, which nobody chose.
+            let mut definition = current.definition.clone();
+            definition.account_chosen = current.requested.agent.account.is_some();
             let automation = create_requested_automation_in(
                 &tx,
-                current.definition.clone(),
+                definition,
                 now_ms,
                 identity,
                 Some(next),
@@ -551,6 +555,41 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// The account a pending request names was filled in by an older daemon
+    /// where the conversation that asked had named none.
+    #[test]
+    fn approving_an_older_request_makes_no_choice_of_account() {
+        for named in [true, false] {
+            let (_root, mut registry, proposal) = fixture();
+            let mut older = serde_json::to_value(&proposal).unwrap();
+            let definition = older["definition"].as_object_mut().unwrap();
+            definition.remove("account_chosen").unwrap();
+            if !named {
+                older["requested"]["agent"]["account"] = serde_json::Value::Null;
+            }
+            registry
+                .db
+                .execute(
+                    "UPDATE automation_proposals SET record=?2 WHERE id=?1",
+                    params![proposal.id.to_string(), older.to_string()],
+                )
+                .unwrap();
+            let older = registry
+                .automation_proposal(proposal.id, None)
+                .unwrap()
+                .unwrap();
+            let receipt = registry
+                .resolve_automation_proposal(&older, approval(&older), 200)
+                .unwrap();
+            let ProposalState::Approved { target, .. } = receipt.state else {
+                panic!("approval receipt")
+            };
+            let saved = registry.automation(target).unwrap().definition;
+            assert_eq!(saved.agent.account, proposal.definition.agent.account);
+            assert_eq!(saved.account_chosen, named);
+        }
     }
 
     #[test]

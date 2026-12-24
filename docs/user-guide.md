@@ -1408,8 +1408,8 @@ agent or channel, and the automation is paused until you fix it.
 A run moves to another account only where the automation's account is **Auto**,
 or one saved before Auto was offered is on your default account, and its project
 has no account of its own. Any other automation that names an account waits for
-that one, and says so when choosing Auto would let it start now. A run's page
-says which account it went to and why. A run that was stopped continues in the
+that one. If another account has room, a run yet to start says how to use it: press
+**Cancel run**, choose Auto, then press **Run now…**. A run's page says which account it went to and why. A run that was stopped continues in the
 same chat with a short prompt saying what happened; its own prompt is never sent
 twice. A stopped run holds no agent slot while it waits, so it may wait for one
 before it continues. All of this holds when the background service restarts in

@@ -2218,11 +2218,12 @@ impl Registry {
 /// The proposal receipt and activation use the same transaction as creation.
 pub(super) fn create_automation_in(
     tx: &Transaction<'_>,
-    definition: Definition,
+    mut definition: Definition,
     now_ms: u64,
     target_identity: impl Into<TargetIdentity>,
     next: Option<Occurrence>,
 ) -> Result<Automation, String> {
+    definition.settle_account(None);
     create_requested_automation_in(tx, definition, now_ms, target_identity, next, None)
 }
 
@@ -2314,7 +2315,6 @@ pub(super) fn create_automation_with_id(
     definition
         .visibility
         .get_or_insert(crate::automations::Visibility::Headfull);
-    definition.settle_account(None);
     require_project(tx, &definition)?;
     let channel = definition.agent.target.channel();
     let automation = Automation {
