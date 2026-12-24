@@ -76,7 +76,7 @@ impl DeviceFileSource {
         &self,
         copy: PathBuf,
         device: &str,
-        read: impl FnOnce(&Path, &Path) -> Result<crate::device_service::editor::Loaded, String>,
+        read: impl FnOnce(&Path, &Path) -> Result<crate::device_service::copy_edits::Observed, ReadOnly>,
     ) -> Fetched {
         // Only ordinary files can be registered for saves back to the device.
         let save_back = match self {
@@ -119,7 +119,7 @@ pub(crate) use crate::device_service::copy_edits::ReadOnly;
 fn read_only_reason(reason: &ReadOnly, device: &str) -> String {
     match reason {
         ReadOnly::NotText => format!(
-            "only text files up to {} KiB save back to {device}",
+            "{device} runs an older cagents that takes back only text files up to {} KiB; update it from the device banner",
             crate::device_service::MAX_TEXT_BYTES / 1024
         ),
         ReadOnly::Outdated => format!(
@@ -479,12 +479,7 @@ impl Cagents {
                                 let _ = sender.try_send((received, total));
                             },
                         )?;
-                        Ok(source.fetched(copy, &device, |root, name| {
-                            crate::device_service::request_editor_read(
-                                root.to_owned(),
-                                name.to_owned(),
-                            )
-                        }))
+                        Ok(source.fetched(copy, &device, crate::device_service::request_observed))
                     })
                     .await
                     .unwrap_or_else(|error| Err(format!("The file copy stopped: {error}")));
@@ -500,6 +495,7 @@ impl Cagents {
                     }
                 };
                 let (fetched, ()) = cosmic::iced::futures::future::join(work, forward).await;
+                let fetched = fetched.map(Box::new);
                 let _ = output.send(Message::DeviceFileFetched(id, fetched)).await;
             },
         ))
@@ -526,14 +522,15 @@ impl Cagents {
     pub(super) fn device_file_fetched(
         &mut self,
         id: uuid::Uuid,
-        fetched: Result<Fetched, String>,
+        fetched: Result<Box<Fetched>, String>,
     ) -> Task<Message> {
         let Some(open) = self.external_opens.device_file_opens.remove(&id) else {
             return Task::none();
         };
         let in_dialog = open.dialog.is_some();
         match fetched {
-            Ok(Fetched { copy, save_back }) => {
+            Ok(fetched) => {
+                let Fetched { copy, save_back } = *fetched;
                 // The app opening is the answer; a failure to open says so.
                 self.resolve_notice(NoticeKey::DeviceFileOpen(id));
                 let Some(writable) = save_back else {
@@ -548,11 +545,8 @@ impl Cagents {
                         dialog,
                         writable.as_ref().map(|_| ()),
                     ));
-                } else if let Err(
-                    reason @ (ReadOnly::Outdated | ReadOnly::Unreadable(_) | ReadOnly::Local(_)),
-                ) = &writable
-                {
-                    // A text file someone may expect to edit: say why its
+                } else if let Err(reason) = &writable {
+                    // A file someone may expect to edit: say why its
                     // copy is read-only.
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
@@ -929,8 +923,8 @@ mod tests {
             DeviceFileSource::File(path).fetched(fetched.copy, "device", |root, name| {
                 assert_eq!(root, Path::new("/device/artifacts"));
                 assert_eq!(name, Path::new("page.html"));
-                Ok(crate::device_service::editor::Loaded {
-                    text: "<p>Shown page</p>".into(),
+                Ok(crate::device_service::copy_edits::Observed {
+                    content: "<p>Shown page</p>".into(),
                     revision: None,
                 })
             });

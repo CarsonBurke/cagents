@@ -45,6 +45,7 @@ pub mod copy_edits;
 pub mod editor;
 pub mod editor_save;
 pub mod file_download;
+pub mod file_replace;
 pub mod file_upload;
 pub mod image_upload;
 pub mod stored_image;
@@ -2158,6 +2159,33 @@ pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loade
             }),
             _ => Err("Unexpected device editor reply".into()),
         },
+    }
+}
+
+/// What the selected device's file holds now, with the revision a save of a
+/// copy of it is fenced on: as the device's editor reads it, or, for
+/// anything the editor doesn't, by its digest.
+#[cfg(feature = "ui")]
+pub fn request_observed(
+    root: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<copy_edits::Observed, copy_edits::ReadOnly> {
+    use copy_edits::{Content, Observed, ReadOnly};
+    let unread = match request_editor_read(root.to_owned(), path.to_owned()) {
+        Ok(loaded) => return Ok(loaded.into()),
+        Err(unread) if ReadRefusal::recognize(&unread).is_none() => {
+            return Err(ReadOnly::Unreadable(unread));
+        }
+        Err(unread) => unread,
+    };
+    tracing::debug!(%unread, "looking at a device file its editor doesn't read");
+    match file_replace::request_look(root.to_owned(), path.to_owned()) {
+        Ok(looked) => Ok(Observed {
+            content: Content::File(looked.sha256),
+            revision: Some(looked.revision),
+        }),
+        Err(file_replace::Failure::Outdated) => Err(ReadOnly::NotText),
+        Err(file_replace::Failure::Failed(message)) => Err(ReadOnly::Unreadable(message)),
     }
 }
 
