@@ -72,7 +72,10 @@ impl Cagents {
             ));
         }
         match agent.channel() {
-            Some(channel) => self.navigate_to_channel(channel),
+            Some(channel) => {
+                self.stop_awaiting_channel();
+                self.navigate_to_channel(channel)
+            }
             None => {
                 self.status = Some(TransientNotice::warning(
                     Raised::Asked,

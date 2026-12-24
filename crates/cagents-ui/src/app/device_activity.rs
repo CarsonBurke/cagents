@@ -10,7 +10,7 @@
 //! [`device_mirrors`]: super::device_mirrors
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     net::Shutdown,
     os::unix::net::UnixStream,
     pin::Pin,
@@ -49,13 +49,22 @@ type Sessions = BTreeMap<TerminalId, Session>;
 /// The sessions with news nobody read, and what is wrong, where something is.
 type Unread = BTreeMap<TerminalId, Option<UpdateConcern>>;
 
+/// Why nothing is heard of a device's agents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Loss {
+    /// The connection can't be opened, or broke.
+    Silent,
+    /// Its daemon answered in a version this window can't talk to.
+    Incompatible,
+}
+
 /// What a device's daemon said.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Told {
     Sessions(Sessions),
     Unread(Unread),
-    /// The connection that tells this can't be opened, or broke.
-    Lost(Topic),
+    /// Nothing tells this now.
+    Lost(Topic, Loss),
 }
 
 /// News of one device.
@@ -71,7 +80,7 @@ pub(super) struct Activity {
     sessions: Sessions,
     unread: Unread,
     /// The connections that are down. Each is known by its own news only.
-    lost: BTreeSet<Topic>,
+    lost: BTreeMap<Topic, Loss>,
 }
 
 /// What a channel's row shows.
@@ -92,15 +101,15 @@ impl Activity {
                 self.lost.remove(&Topic::Notices);
                 self.unread = unread;
             }
-            Told::Lost(topic) => {
-                self.lost.insert(topic);
+            Told::Lost(topic, loss) => {
+                self.lost.insert(topic, loss);
             }
         }
     }
 
-    /// Whether the device stopped answering.
-    pub(super) fn lost(&self) -> bool {
-        !self.lost.is_empty()
+    /// Why the device's agents aren't heard of, when they aren't.
+    pub(super) fn lost(&self) -> Option<Loss> {
+        self.lost.values().copied().max()
     }
 
     /// What each channel's agents are doing, together.
@@ -272,7 +281,6 @@ fn doesnt_tell(error: &ControlError) -> bool {
             retryable: false,
             ..
         } | ControlError::UnexpectedResponse { .. }
-            | ControlError::UnsupportedVersion { .. }
     )
 }
 
@@ -290,10 +298,10 @@ fn watch(
         socket.release();
         if let Err(error) = ended {
             tracing::debug!(%error, ?topic, "a device's agents can't be watched for now");
-            let _ = told.try_send(if doesnt_tell(&error) {
-                topic.untold()
-            } else {
-                Told::Lost(topic)
+            let _ = told.try_send(match error {
+                ControlError::UnsupportedVersion { .. } => Told::Lost(topic, Loss::Incompatible),
+                error if doesnt_tell(&error) => topic.untold(),
+                _ => Told::Lost(topic, Loss::Silent),
             });
         }
         failures = failures.saturating_add(1);

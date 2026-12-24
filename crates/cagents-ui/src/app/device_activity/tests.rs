@@ -114,13 +114,13 @@ fn a_lost_device_is_back_once_it_tells_something() {
     )]));
     let mut activity = Activity::default();
     activity.hear(told.clone());
-    activity.hear(Told::Lost(Topic::Sessions));
-    assert!(activity.lost() && activity.channels()[&channel].open);
+    activity.hear(Told::Lost(Topic::Sessions, Loss::Silent));
+    assert!(activity.lost() == Some(Loss::Silent) && activity.channels()[&channel].open);
     // News from the other connection doesn't bring this one back.
     activity.hear(Told::Unread(Unread::new()));
-    assert!(activity.lost());
+    assert!(activity.lost().is_some());
     activity.hear(told);
-    assert!(!activity.lost());
+    assert_eq!(activity.lost(), None);
 }
 
 /// A window that stops watching closes the connection a watch waits on, and
@@ -160,10 +160,29 @@ fn an_unreachable_device_is_not_asked_over_and_over() {
             ))
         });
     });
-    assert_eq!(heard.recv_blocking().unwrap(), Told::Lost(Topic::Sessions));
+    assert_eq!(
+        heard.recv_blocking().unwrap(),
+        Told::Lost(Topic::Sessions, Loss::Silent)
+    );
     drop(heard);
     watcher.join().unwrap();
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A daemon of a version this window can't talk to says so, rather than
+/// looking idle or switched off.
+#[test]
+fn an_incompatible_device_is_told_from_a_silent_one() {
+    let (told, heard) = async_channel::unbounded();
+    let watcher = std::thread::spawn(move || {
+        watch(Topic::Notices, &told, &Socket::default(), || {
+            Err(ControlError::UnsupportedVersion { actual: 1 })
+        });
+    });
+    let answer = heard.recv_blocking().unwrap();
+    drop(heard);
+    watcher.join().unwrap();
+    assert_eq!(answer, Told::Lost(Topic::Notices, Loss::Incompatible));
 }
 
 /// Silence and a broken connection are a lost device; a refusal or an older
@@ -178,7 +197,6 @@ fn a_silent_device_is_lost_and_a_refusing_one_is_not() {
         retryable,
     };
     assert!(doesnt_tell(&remote(false)));
-    assert!(doesnt_tell(&ControlError::UnsupportedVersion { actual: 1 }));
     assert!(!doesnt_tell(&remote(true)));
     assert!(!doesnt_tell(&ControlError::ConnectionClosed));
     assert!(!doesnt_tell(&ControlError::ReplyTimeout {
