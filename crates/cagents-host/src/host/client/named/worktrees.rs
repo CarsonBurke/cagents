@@ -182,13 +182,14 @@ pub(super) fn restore(
     )));
     ensure_request_open(host, &baseline)?;
     ensure_startup_recovery_request(host, &baseline)?;
-    {
+    // Checking out a large repository can take minutes, which must not hold
+    // the fence that shutdown and upgrades take. They are refused instead.
+    let _restoring = {
         let gate = control_gate(host);
         let _shared = gate.shared();
         admit_shared_request(host, client_id, &baseline)?;
-    }
-    // Checking out a large repository can take minutes, which must not hold
-    // the fence that shutdown and upgrades take.
+        host.worktree_restores().begin()
+    };
     let restored = crate::host::work::removal::restore::restore(
         &request,
         &crate::repository::CancellationToken::new(),

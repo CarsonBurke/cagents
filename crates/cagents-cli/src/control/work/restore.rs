@@ -11,7 +11,11 @@ pub(super) fn restore(
     if context.hosted_agent() {
         return Err(AppError::new(
             "work_restore_user_only",
-            "Only the person can bring back a removed worktree. Give them this command to run",
+            format!(
+                "Only the person can bring back a removed worktree. Ask them to run `{} work restore {}`",
+                super::super::format::program(),
+                super::super::format::shell_word(name),
+            ),
         ));
     }
     let mut daemon = Daemon::connect(context, false)?;
@@ -22,11 +26,19 @@ pub(super) fn restore(
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
     let program = super::super::format::program();
-    let snapshot = named(&snapshots, name).ok_or_else(|| {
-        AppError::new(
-            "work_snapshot_unknown",
-            format!("No snapshot is named {name}. `{program} work snapshots` lists them"),
-        )
+    let snapshot = named(&snapshots, name).map_err(|several| {
+        let name = super::super::format::plain(name);
+        if several {
+            AppError::new(
+                "work_snapshot_ambiguous",
+                format!("Several projects have a snapshot named {name}. Say which with --project"),
+            )
+        } else {
+            AppError::new(
+                "work_snapshot_unknown",
+                format!("No snapshot is named {name}. `{program} work snapshots` lists them"),
+            )
+        }
     })?;
     let request = Restore {
         project: snapshot.project.clone(),
@@ -40,7 +52,7 @@ pub(super) fn restore(
                 "The running background service is older than this command. Restart cagents to update it",
             ));
         }
-        Err(error) => return Err(protocol_error(error)),
+        Err(error) => return Err(unanswered(error)),
     };
     Ok(CommandOutput {
         command: "work.restore",
@@ -49,18 +61,39 @@ pub(super) fn restore(
     })
 }
 
-/// The snapshot with this ref name, or with this last part of one.
-fn named<'a>(snapshots: &'a [SavedSnapshot], name: &str) -> Option<&'a SavedSnapshot> {
+/// A restore's failed request. Without an answer it may still be running.
+fn unanswered(error: ControlError) -> AppError {
+    if matches!(error, ControlError::ReplyTimeout { .. }) || error.is_connection_closed() {
+        AppError::new(
+            "work_restore_unanswered",
+            format!(
+                "{error}. The worktree may still come back. Look in its folder before you try again; the snapshot stays"
+            ),
+        )
+    } else {
+        protocol_error(error)
+    }
+}
+
+/// The snapshot with this ref name, or with this last part of one, or else
+/// whether several have it.
+fn named<'a>(snapshots: &'a [SavedSnapshot], name: &str) -> Result<&'a SavedSnapshot, bool> {
     let last = |refname: &'a str| refname.rsplit('/').next();
     let mut found = snapshots
         .iter()
         .filter(|snapshot| snapshot.refname == name || last(&snapshot.refname) == Some(name));
     // Two projects can hold snapshots of the same moment and commit.
-    found.next().filter(|_| found.next().is_none())
+    match (found.next(), found.next()) {
+        (Some(snapshot), None) => Ok(snapshot),
+        (first, _) => Err(first.is_some()),
+    }
 }
 
 fn human(restored: &Restored) -> String {
-    let mut text = format!("Restored {}", restored.path.display());
+    let mut text = format!(
+        "Restored {}",
+        super::super::format::plain(&restored.path.display().to_string())
+    );
     if let Some(branch) = &restored.branch {
         text.push_str(&format!(" on {}", super::super::format::plain(branch)));
     }
@@ -92,10 +125,11 @@ mod tests {
             snapshot("b", "refs/cagents/snapshots/2-abc"),
         ];
         for name in ["refs/cagents/snapshots/1-abc", "1-abc"] {
-            assert_eq!(named(&snapshots, name), Some(&snapshots[0]));
+            assert_eq!(named(&snapshots, name), Ok(&snapshots[0]));
         }
-        for name in ["2-abc", "abc", "1", ""] {
-            assert_eq!(named(&snapshots, name), None, "{name}");
+        assert_eq!(named(&snapshots, "2-abc"), Err(true));
+        for name in ["abc", "1", ""] {
+            assert_eq!(named(&snapshots, name), Err(false), "{name}");
         }
     }
 

@@ -16,8 +16,21 @@ use crate::{
 
 use super::branch::git_command;
 
-/// Checking out a large repository takes minutes on a slow disk.
-const CHECKOUT_TIME: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Checking out a large repository takes minutes on a slow disk. Both steps
+/// end within [`crate::worktree_deletion::DEADLINE`], so the person hears how
+/// it went.
+const CHECKOUT_TIME: std::time::Duration = std::time::Duration::from_secs(9 * 60);
+const APPLY_TIME: std::time::Duration = std::time::Duration::from_secs(4 * 60);
+
+/// A repository's `post-checkout` hook would run before the unsaved work is
+/// back, and what it writes there would stand in its way. The changes also
+/// came from this very repository, so nothing about them needs correcting.
+const UNCHANGED: [&str; 4] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "apply.whitespace=nowarn",
+];
 
 /// What a snapshot says of the worktree it was taken from.
 #[derive(Debug, PartialEq, Eq)]
@@ -109,6 +122,63 @@ fn parse_origin(shown: &str) -> Option<Origin> {
     })
 }
 
+fn shell_word(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
+/// The command that finishes a restore, for a worktree that is there.
+fn apply_by_hand(path: &Path, snapshot: &str) -> String {
+    format!("git -C {} stash apply --index {snapshot}", shell_word(path))
+}
+
+/// Refuses unless nothing is at `path` and Git may make a worktree there.
+fn ensure_free(
+    repository: &Path,
+    path: &Path,
+    snapshot: &str,
+    cancellation: &CancellationToken,
+) -> Result<(), String> {
+    let shown = path.display();
+    // A snapshot's word is only as good as whoever could write a ref here.
+    if path.to_string_lossy().contains(char::is_control)
+        || path.components().any(|part| part.as_os_str() == ".git")
+    {
+        return Err("The snapshot names a place where no worktree belongs".into());
+    }
+    let resolved = crate::project_location::canonicalize_with_missing_tail(path)
+        .map_err(|error| format!("Cannot look at {shown}: {error}"))?;
+    if resolved != path {
+        return Err(format!(
+            "{shown} now leads to {}, so the worktree can't be made again where it was",
+            resolved.display()
+        ));
+    }
+    let there = match path.symlink_metadata() {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("Cannot look at {shown}: {error}")),
+    };
+    let registered = crate::repository::RepositoryService::system("git")
+        .list_worktrees(repository, cancellation)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .any(|record| record.path == path);
+    match (there, registered) {
+        (false, false) => Ok(()),
+        (true, true) => Err(format!(
+            "{shown} is a worktree already. To put the unsaved work into it, run `{}`",
+            apply_by_hand(path, snapshot)
+        )),
+        (true, false) => Err(format!(
+            "{shown} exists already. Move it away and try again"
+        )),
+        (false, true) => Err(format!(
+            "Git still has a record of a worktree at {shown}, whose folder is gone. Run `git -C {} worktree prune` and try again",
+            shell_word(repository)
+        )),
+    }
+}
+
 /// How the worktree gets its commit back.
 #[derive(Debug, PartialEq, Eq)]
 enum Checkout {
@@ -161,6 +231,25 @@ fn checkout(
     })
 }
 
+/// Puts the unsaved work into the worktree just made. That is at the very
+/// commit the snapshot was taken on, so nothing can conflict.
+fn apply(origin: &Origin, snapshot: &str, cancellation: &CancellationToken) -> Result<(), String> {
+    let head = read(
+        &origin.path,
+        &["rev-parse", "--verify", "HEAD"],
+        cancellation,
+    )?;
+    if head != origin.head {
+        return Err("its branch moved on meanwhile. Try again".into());
+    }
+    // `--index` also brings back which changes were staged.
+    let apply = git_command(&origin.path)
+        .timeout(APPLY_TIME)
+        .args(UNCHANGED)
+        .args(["stash", "apply", "--index", "--quiet", snapshot]);
+    run(apply, cancellation).map(drop)
+}
+
 /// Makes the worktree again where it was and puts its unsaved work back.
 pub(in crate::host) fn restore(
     request: &Restore,
@@ -171,21 +260,11 @@ pub(in crate::host) fn restore(
         return Err("The project's path must be absolute".into());
     }
     let origin = origin(repository, &request.snapshot, cancellation)?;
-    match origin.path.symlink_metadata() {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!("Cannot look at {}: {error}", origin.path.display()));
-        }
-        Ok(_) => {
-            return Err(format!(
-                "{} exists already. Move it away and try again.",
-                origin.path.display()
-            ));
-        }
-    }
+    ensure_free(repository, &origin.path, &request.snapshot, cancellation)?;
     let checkout = checkout(repository, &origin, cancellation)?;
     let mut add = git_command(repository)
         .timeout(CHECKOUT_TIME)
+        .args(UNCHANGED)
         .args(["worktree", "add", "--quiet"]);
     add = match &checkout {
         Checkout::Branch(branch) => add.args([
@@ -211,21 +290,26 @@ pub(in crate::host) fn restore(
     };
     run(add, cancellation)
         .map_err(|error| format!("The worktree could not be made again: {error}"))?;
-    // It is at the very commit the snapshot was taken on, so nothing can
-    // conflict. `--index` also brings back which changes were staged.
-    let apply = git_command(&origin.path).timeout(CHECKOUT_TIME).args([
-        "stash",
-        "apply",
-        "--index",
-        "--quiet",
-        &request.snapshot,
-    ]);
-    run(apply, cancellation).map_err(|error| {
-        format!(
-            "The worktree is back at {}, but not its unsaved work, which is still in {}: {error}",
-            origin.path.display(),
-            request.snapshot
-        )
+    apply(&origin, &request.snapshot, cancellation).map_err(|error| {
+        // Git takes the worktree away again only while nothing in it would
+        // be lost.
+        let removed = run(
+            git_command(repository)
+                .args(["worktree", "remove", "--"])
+                .args([origin.path.as_os_str()]),
+            cancellation,
+        );
+        match removed {
+            Ok(_) => format!(
+                "The unsaved work could not be put back, so nothing was restored. It is still in {}: {error}",
+                request.snapshot
+            ),
+            Err(_) => format!(
+                "The worktree is back at {}, but not all of its unsaved work, which is still in the snapshot. To finish, run `{}`: {error}",
+                origin.path.display(),
+                apply_by_hand(&origin.path, &request.snapshot)
+            ),
+        }
     })?;
     let (branch, note) = match checkout {
         Checkout::Branch(branch) | Checkout::NewBranch(branch) => (Some(branch), None),
