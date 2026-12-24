@@ -877,6 +877,16 @@ mod git_contracts {
         };
         assert!(!snapshot.status.untracked_overflow);
 
+        // The Files view asks for them while their changes are folded away.
+        let browsing = SnapshotOptions {
+            untracked_changes: false,
+            untracked_files: true,
+        };
+        let SnapshotRead::Changed { snapshot, .. } = read(limited(), browsing, None) else {
+            panic!("a read without a digest always reads in full");
+        };
+        assert_eq!(snapshot.files.paths, vec![path("tracked.txt")]);
+
         // Once they are gone the status reads the same, but isn't.
         let listed = service()
             .snapshot_settled_before(
