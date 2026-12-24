@@ -376,7 +376,6 @@ fn refresh_read_checkpoint(transient_read: bool) {
             snapshot: Snapshot {
                 notices: vec![notice.clone()],
                 diagnostic: None,
-                attended: None,
             },
         },
     );

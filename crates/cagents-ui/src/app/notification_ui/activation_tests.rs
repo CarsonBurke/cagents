@@ -89,7 +89,6 @@ fn automation_activation_reads_exact_receipt_without_acknowledging() {
         drop(app.update_notifications(Action::Snapshot(Snapshot {
             notices: vec![notice(0)],
             diagnostic: None,
-            attended: None,
         })));
         let original = app.durable.cards.clone();
         drop(
@@ -159,7 +158,6 @@ fn locally_read_session_stays_read_after_stale_snapshot_without_acknowledging_au
     let stale = Snapshot {
         notices: vec![local.clone(), automation.clone()],
         diagnostic: None,
-        attended: None,
     };
     drop(app.update(Message::NotificationUi(Action::HostBound(proof(
         "attention-local-ack",
@@ -198,7 +196,6 @@ fn automations_counts_unread_automation_notices() {
         drop(app.update_notifications(Action::Snapshot(Snapshot {
             notices,
             diagnostic: None,
-            attended: None,
         })));
     };
     snapshot(&mut app, vec![notice(0), notice(0), notice(1)]);
@@ -241,7 +238,6 @@ fn automations_counts_failed_runs_that_no_pane_shows() {
             run(14, Kind::Failed, Some(shown)),
         ],
         diagnostic: None,
-        attended: None,
     };
     drop(app.update_notifications(Action::Snapshot(snapshot.clone())));
     assert_eq!(app.sidebar_state.automation_attention(), 3);
@@ -277,7 +273,6 @@ fn opening_a_paused_automation_acknowledges_its_pauses() {
         drop(app.update_notifications(Action::Snapshot(Snapshot {
             notices,
             diagnostic: None,
-            attended: None,
         })));
     };
     snapshot(&mut app, notices.clone());
@@ -341,7 +336,6 @@ fn merged_worktree_daemon_notice_mirrors_acknowledges_retires_and_activates() {
     drop(app.update_notifications(Action::Snapshot(Snapshot {
         notices: vec![merged_notice.clone()],
         diagnostic: None,
-        attended: None,
     })));
     let entry = app
         .notices
@@ -362,7 +356,6 @@ fn merged_worktree_daemon_notice_mirrors_acknowledges_retires_and_activates() {
     drop(app.update_notifications(Action::Snapshot(Snapshot {
         notices: vec![merged_notice],
         diagnostic: None,
-        attended: None,
     })));
     assert!(!app.notices.has(NoticeKey::MergedWorktree(worktree_id)));
 
@@ -378,7 +371,6 @@ fn merged_worktree_daemon_notice_mirrors_acknowledges_retires_and_activates() {
     drop(app.update_notifications(Action::Snapshot(Snapshot {
         notices: vec![updated_notice],
         diagnostic: None,
-        attended: None,
     })));
     let entry = app
         .notices

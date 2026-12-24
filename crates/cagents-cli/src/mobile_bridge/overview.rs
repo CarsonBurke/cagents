@@ -400,7 +400,6 @@ mod tests {
                             window: None,
                         }],
                         diagnostic: None,
-                        attended: None,
                     },
                 },
             );

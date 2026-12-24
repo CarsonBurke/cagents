@@ -613,10 +613,6 @@ impl Notice {
 pub struct Snapshot {
     pub notices: Vec<Notice>,
     pub diagnostic: Option<String>,
-    /// Whose windows are in use, once another computer shows this one's
-    /// notices. One left in front on the other side reads nothing by itself.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attended: Option<Side>,
 }
 
 /// Which windows on a computer's work are meant.
@@ -947,7 +943,6 @@ mod tests {
                 window: None,
             }],
             diagnostic: None,
-            attended: None,
         };
         assert_eq!(
             focused_notice_ids(&snapshot, Some(&target), None, true, true),
@@ -1138,7 +1133,6 @@ mod tests {
         let snapshot = Snapshot {
             notices: vec![old_notice.clone(), current_notice.clone()],
             diagnostic: None,
-            attended: None,
         };
         assert_eq!(
             focused_notice_ids(&snapshot, Some(&old.target), None, true, false),

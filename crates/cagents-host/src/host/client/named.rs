@@ -3,12 +3,12 @@
 use super::*;
 use crate::terminal_ipc::named::{
     AccountModels, AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow,
-    AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane,
-    AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
-    AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
-    CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
-    ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply, ChatLatest,
-    ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
+    AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide, AttendedSideReply,
+    AutomationJson, AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply,
+    AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems,
+    CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
+    ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
+    ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
     ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
     CheckoutChannel, InterruptAgent, LimitWaits, MergePullRequest, MergePullRequestReply,
@@ -298,6 +298,19 @@ fn dispatch(
             let offer = payload::<PresentNotices>(frame)?;
             let notices = present_notices(host, client_id, offer)?;
             reply::<PresentNotices>(frame, proof, PresentNoticesReply { notices }, Vec::new())
+        }
+        Some(AttendedSide::CAPABILITY) => {
+            let AttendedSide {} = payload::<AttendedSide>(frame)?;
+            super::super::agent_execution::terminals::admit_person_only(
+                host,
+                client_id,
+                super::super::agent_execution::terminals::Guardrail::Attention,
+            )?;
+            let side = host
+                .services()
+                .notifications()
+                .and_then(|notifications| notifications.attended());
+            reply::<AttendedSide>(frame, proof, AttendedSideReply { side }, Vec::new())
         }
         Some(ShowDeviceNotices::CAPABILITY) => {
             let request = payload::<ShowDeviceNotices>(frame)?;

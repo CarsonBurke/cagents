@@ -20,6 +20,9 @@ use std::{
 #[derive(Debug, Clone)]
 pub enum Action {
     Snapshot(Snapshot),
+    /// Whose windows the daemon says are in use, ahead of the notices that
+    /// may have come since; see [`crate::terminal_ipc::named::AttendedSide`].
+    Attended(Option<Side>),
     /// What stopped chats left unfinished changed.
     Unfinished(crate::chat::unfinished::Reply),
     /// What waits for usage changed.
@@ -252,6 +255,8 @@ struct VisiblePane {
 
 pub(super) struct State {
     pub snapshot: Snapshot,
+    /// Whose windows are in use, once another computer shows the notices.
+    attended: Option<Side>,
     /// Derived once per broker snapshot, never searched during row rendering.
     pub previews: HashMap<TerminalId, Preview>,
     pub(super) unfinished: Unfinished,
@@ -310,6 +315,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             snapshot: Snapshot::default(),
+            attended: None,
             previews: HashMap::new(),
             unfinished: Unfinished::default(),
             refused_starts: BTreeMap::new(),
@@ -509,6 +515,25 @@ fn same_live_terminal(current: &TerminalSession, fresh: &TerminalSession) -> boo
         && current.continuity.live_proof() == fresh.continuity.live_proof()
 }
 
+/// Tells the window whose windows are in use. Asked after a snapshot is read
+/// and told before it, so it is never older than the notices.
+fn observe_attended(
+    client: &mut ControlClient,
+    sender: &async_channel::Sender<Action>,
+) -> Result<(), String> {
+    let side = match client.attended_side() {
+        Ok(side) => side,
+        Err(error @ crate::control::ControlError::Remote { .. }) => {
+            tracing::debug!(%error, "the background service did not say whose windows are in use");
+            None
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    sender
+        .send_blocking(Action::Attended(side))
+        .map_err(|error| error.to_string())
+}
+
 fn observe(
     sender: &async_channel::Sender<Action>,
     presence: &Mutex<Presence>,
@@ -526,6 +551,7 @@ fn observe(
         .send_blocking(Action::HostBound(proof))
         .map_err(|error| error.to_string())?;
     *bound = true;
+    observe_attended(&mut client, sender)?;
     sender
         .send_blocking(Action::Snapshot(snapshot))
         .map_err(|error| error.to_string())?;
@@ -551,6 +577,7 @@ fn observe(
                 let snapshot = client
                     .read_notifications()
                     .map_err(|error| error.to_string())?;
+                observe_attended(&mut client, sender)?;
                 unfinished::observe(&mut client, sender, unfinished)?;
                 out_of_usage::observe(&mut client, sender, waits)?;
                 Action::Snapshot(snapshot)
@@ -1125,6 +1152,9 @@ impl Cagents {
         if visible.is_none() || self.notification_ui.visible_pane != visible {
             return self.sync_visible_attention();
         }
+        if self.left_in_front() {
+            return Task::none();
+        }
         // The timer owns the notices present at its visibility boundary. A
         // newer opted-in alert must survive an older parent's pending dwell.
         self.notification_ui.visible_acknowledged = true;
@@ -1151,6 +1181,14 @@ impl Cagents {
         self.acknowledge_active_pane_with_notices(false)
     }
 
+    /// Whether someone works from another computer, so isn't reading what is
+    /// left in front here. It waits until this window is used again.
+    fn left_in_front(&self) -> bool {
+        self.notification_ui
+            .attended
+            .is_some_and(|side| side != Side::of_window(instance::window_slot()))
+    }
+
     pub(super) fn sync_notification_presence(&mut self) {
         let focused_card = self.workspace.focused();
         let qualified = focused_card.is_some_and(|card| self.pane_is_active(card));
@@ -1165,6 +1203,17 @@ impl Cagents {
             && self.notification_ui.last_workspace.as_ptr() == Arc::as_ptr(&self.durable)
         {
             return;
+        }
+        let used = self
+            .notification_ui
+            .last_focus
+            .is_none_or(|(card, focused, _, review)| {
+                (card, focused, review) != (focus.0, focus.1, focus.3)
+            });
+        if used && focus.1 && self.notification_ui.attended.is_some() {
+            // Someone moved here just now. The daemon hears of it from the
+            // presence below, and says so in turn.
+            self.notification_ui.attended = Some(Side::of_window(instance::window_slot()));
         }
         self.notification_ui.last_focus = Some(focus);
         self.report_device_desktop_focus();
@@ -1212,26 +1261,22 @@ impl Cagents {
             *previous = presence.clone();
             changed
         };
-        // Someone who works from another computer isn't reading what is left
-        // in front here, so it waits until this window is used again.
-        let unattended = self
-            .notification_ui
-            .snapshot
-            .attended
-            .is_some_and(|side| side != Side::of_window(&presence.window));
+        let unattended = self.left_in_front();
         let keep_fresh = self.settings.notifications.while_focused || unattended;
+        // What the window shows can change with nobody there to read it.
+        let returned = focus_changed && !unattended;
         let mut read = crate::notifications::focused_notice_ids(
             &self.notification_ui.snapshot,
             presence.focused_target.as_ref(),
             None,
-            focus_changed,
+            returned,
             keep_fresh,
         );
         let session_read = crate::notifications::focused_notice_ids(
             &self.notification_ui.snapshot,
             None,
             focused,
-            focus_changed,
+            returned,
             keep_fresh,
         );
         // Delivery presence changes immediately, but implicit Session reads on
@@ -1439,6 +1484,15 @@ impl Cagents {
             Action::DeviceNoticesAppear(place) => {
                 if let Some(desktop) = &mut self.notification_ui.device_desktop {
                     desktop.place = Some(place);
+                }
+                Task::none()
+            }
+            Action::Attended(side) => {
+                let left = self.left_in_front();
+                self.notification_ui.attended = side;
+                if left && !self.left_in_front() {
+                    // The dwell that ended meanwhile read nothing.
+                    self.notification_ui.visible_pane = None;
                 }
                 Task::none()
             }

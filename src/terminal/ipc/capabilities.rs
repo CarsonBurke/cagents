@@ -82,6 +82,7 @@ pub enum Capability {
     ChatClaudeSettings,
     PresentNotices,
     ShowDeviceNotices,
+    AttendedSide,
 }
 
 impl Capability {
@@ -155,6 +156,7 @@ impl Capability {
         Self::ChatClaudeSettings,
         Self::PresentNotices,
         Self::ShowDeviceNotices,
+        Self::AttendedSide,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -230,6 +232,7 @@ impl Capability {
             Self::ChatClaudeSettings => "chat.claude_settings.v1",
             Self::PresentNotices => "notifications.presenter.v1",
             Self::ShowDeviceNotices => "notifications.device.v1",
+            Self::AttendedSide => "notifications.attended.v1",
         }
     }
 

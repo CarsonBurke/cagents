@@ -853,6 +853,15 @@ impl Handle {
         Some(notices)
     }
 
+    /// Whose windows are in use; see [`presenters::Presenters::attended`].
+    pub(in crate::host) fn attended(&self) -> Option<crate::notifications::Side> {
+        self.0
+            .presenters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .attended()
+    }
+
     /// Shows a device's notices on this desktop in place of any `client`
     /// already shows; see [`device_notices`]. The receiver yields once the
     /// desktop took them, and disconnects if the broker stops first.
@@ -2382,6 +2391,7 @@ async fn run(
     // What another computer's desktop shows, and when to hand it more after a
     // failure here.
     let mut handover = presenters::Handover::default();
+    let mut told_attended = None;
     let started = Instant::now();
     let mut next_handover = started;
     let mut portal_problem: Option<String> = None;
@@ -2665,9 +2675,6 @@ async fn run(
             presenters.elected()
         })
         .flatten();
-        // Published before the notices recorded below, which every window
-        // hears of.
-        snapshot.attended = handover.attended;
         match pending.flush_started_turns(journal) {
             Ok(rows) => withdraw_sessions(&mut withdrawals, &mut delivery, rows),
             Err(error) => {
@@ -2993,8 +3000,9 @@ async fn run(
             settled
         })
         .unwrap_or_default();
-        snapshot.attended = handover.attended;
-        let mut presented_changed = settled.changed;
+        // Each window asks whether it is in use when it hears of a change.
+        let mut presented_changed = settled.changed || handover.attended != told_attended;
+        told_attended = handover.attended;
         for notice in settled.reclaimed {
             let group = batching::desktop_id(&notice.event.target);
             if on_desktop.get(&group) != Some(&notice.id)

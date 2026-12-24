@@ -1512,6 +1512,23 @@ impl Operation for ShowDeviceNotices {
     type Reply = ShowDeviceNoticesReply;
 }
 
+/// Asks whose windows are in use, now that another computer can show this
+/// daemon's notices. A window left in front on the other side reads nothing by
+/// itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttendedSide {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttendedSideReply {
+    /// `None` while no other computer offers its desktop, when nothing says.
+    pub side: Option<crate::notifications::Side>,
+}
+
+impl Operation for AttendedSide {
+    const CAPABILITY: Capability = Capability::AttendedSide;
+    type Reply = AttendedSideReply;
+}
+
 /// A valid legacy envelope starts with a positive postcard protocol number.
 /// Zero is reserved for this separate, capability-gated envelope.
 const MARKER: u8 = 0;
@@ -4988,6 +5005,15 @@ mod tests {
             &ShowDeviceNoticesReply {
                 problem: Some("no desktop".into()),
                 declined: vec![id],
+            },
+        );
+        assert_recorded(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/notifications.attended.v1.json"
+            ),
+            &AttendedSide {},
+            &AttendedSideReply {
+                side: Some(crate::notifications::Side::Away),
             },
         );
     }

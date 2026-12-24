@@ -105,6 +105,18 @@ impl ControlClient {
         )
     }
 
+    /// Whose windows are in use; see
+    /// [`crate::terminal_ipc::named::AttendedSide`]. `None` also from a daemon
+    /// that predates it, whose notices no other computer shows.
+    pub fn attended_side(&mut self) -> Result<Option<crate::notifications::Side>, ControlError> {
+        Ok(self
+            .request_named_until(
+                crate::terminal_ipc::named::AttendedSide {},
+                Instant::now() + super::IO_TIMEOUT,
+            )?
+            .and_then(|reply| reply.side))
+    }
+
     /// Removes the name an agent gave a pane or channel, as the person; see
     /// [`crate::terminal_ipc::named::RemoveAgentName`]. `Ok(None)` from a
     /// daemon that predates it.

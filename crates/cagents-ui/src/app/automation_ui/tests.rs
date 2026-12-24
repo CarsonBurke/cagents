@@ -110,7 +110,6 @@ fn observe(app: &mut Cagents, notice: &Notice) {
         app.update_notifications(NotificationAction::Snapshot(Snapshot {
             notices: vec![notice.clone()],
             diagnostic: None,
-            attended: None,
         })),
     );
 }
@@ -381,7 +380,6 @@ fn replacing_a_hidden_receipt_discards_its_unseen_read_without_acking_new_eviden
         app.update_notifications(NotificationAction::Snapshot(Snapshot {
             notices: vec![first.clone(), newer.clone()],
             diagnostic: None,
-            attended: None,
         })),
     );
 

@@ -2578,7 +2578,6 @@ fn a_read_usage_limited_channel_stays_visible_after_selecting_another_channel() 
                 ),
             }],
             diagnostic: None,
-            attended: None,
         }),
     )));
     assert!(app.sidebar_state.has_card_update(card));
@@ -31067,7 +31066,6 @@ fn confirmed_account_replacement_retires_only_predecessor_attention_without_ackn
                 },
             },
         }],
-        attended: None,
     };
     let old_journal = journal(old_notice, source.id);
     drop(
@@ -31611,7 +31609,6 @@ fn attention_session_click_reveals_the_parent_before_reading_its_notice() {
                 window: None,
             }],
             diagnostic: None,
-            attended: None,
         }),
     )));
     assert!(app.sidebar_state.has_card_update(card));

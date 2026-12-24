@@ -147,7 +147,6 @@ fn merged_worktree_notices_and_activations_are_withheld_from_older_clients() {
                     window: None,
                 }],
                 diagnostic: None,
-                attended: None,
             },
         },
     };
