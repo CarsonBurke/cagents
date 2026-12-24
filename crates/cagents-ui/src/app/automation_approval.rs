@@ -446,11 +446,10 @@ fn approval_summary(
             .reasoning_effort
             .as_deref()
             .unwrap_or("The agent's default"),
-        definition
-            .agent
-            .permission_mode
-            .as_deref()
-            .unwrap_or("The agent's default"),
+        crate::automation_ui::permission_label(
+            definition.agent.provider,
+            definition.agent.permission_mode.as_deref(),
+        ),
         match definition.agent.surface {
             crate::agent_execution::Surface::Chat => "A chat",
             crate::agent_execution::Surface::Terminal => "A terminal",
@@ -593,10 +592,10 @@ fn command_approval_summary(
                 .reasoning_effort
                 .as_deref()
                 .unwrap_or("The agent's default"),
-            variant
-                .permission_mode
-                .as_deref()
-                .unwrap_or("The agent's default"),
+            crate::automation_ui::permission_label(
+                variant.provider,
+                variant.permission_mode.as_deref(),
+            ),
         ));
     }
     lines.join("\n")

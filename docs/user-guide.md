@@ -1297,8 +1297,12 @@ hour, day, weekday or week, or on a cron expression. A time can be typed as `9`,
 city or region searches the known ones. The form shows when the schedule as
 entered runs next, in its timezone and, if that differs, in yours.
 
-**Show more settings** has the agent, its account, model, effort and
-permissions, the name, how runs are started and shown, and a command to run
+**Permissions** lists what the chosen agent can be allowed, and says what
+becomes of a run that has to ask: nobody may be there, so it stops until you
+answer it, and later runs are skipped until then. Changing the agent sets it
+back to that agent's default.
+
+**Show more settings** has the agent, its account, model and effort, the name, how runs are started and shown, and a command to run
 first. A saved automation's name is at the top of its form instead. Left empty,
 the name is made from how the instructions begin. These settings open by
 themselves when one of them was chosen or still has to be.
@@ -1314,8 +1318,8 @@ while that one can't take it, and on any other account it waits. A line under
 the account says so where runs may move; choose Auto, or choose the account
 again to keep every run on it.
 
-New automations are paused. **Enable…** and **Run now…** show the exact saved
-launch settings before confirmation; changing those settings or the schedule
+New automations are paused. **Enable…** and **Run now…** show what the
+automation will do, with the settings it was saved with, before confirmation; changing those settings or the schedule
 pauses future runs until you confirm again. Renaming preserves the existing
 execution settings.
 

@@ -379,6 +379,7 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
             provider: Provider::Claude,
         };
         let target = TargetChoice {
+            project: "Fixture".into(),
             label: "Original target".into(),
             target: existing.definition.agent.target.clone(),
             defaults: BTreeMap::new(),
@@ -2943,6 +2944,7 @@ fn editing(model: Option<&str>, effort: Option<&str>) -> (State, Automation) {
     };
     state.set_choices(
         vec![TargetChoice {
+            project: "Fixture".into(),
             label: "Fixture".into(),
             target: agent.target.clone(),
             defaults: BTreeMap::new(),
@@ -3162,6 +3164,7 @@ fn a_new_automation_shows_what_when_and_where_first() {
     let mut state = State::default();
     state.set_choices(
         vec![TargetChoice {
+            project: "Fixture".into(),
             label: "Fixture".into(),
             target: automation().definition.agent.target,
             defaults: BTreeMap::new(),
@@ -3243,6 +3246,7 @@ fn more_settings_open_for_what_was_chosen_or_is_missing() {
         };
         state.set_choices(
             vec![TargetChoice {
+                project: "Fixture".into(),
                 label: "Fixture".into(),
                 target,
                 defaults: BTreeMap::from([(Provider::Claude, default.id.clone())]),
@@ -3543,6 +3547,7 @@ fn a_new_automation_leaves_its_account_to_each_run() {
     let personal = account("Personal", Provider::Claude);
     let codex = account("Codex", Provider::Codex);
     let target = TargetChoice {
+        project: "Fixture".into(),
         label: "Work project".into(),
         target: automation().definition.agent.target,
         defaults: BTreeMap::new(),
@@ -3721,6 +3726,7 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
         };
         state.set_choices(
             vec![TargetChoice {
+                project: "Fixture".into(),
                 label: "Fixture".into(),
                 target: Target {
                     directory: "/elsewhere".into(),
@@ -7250,4 +7256,129 @@ fn a_notice_goes_once_what_it_says_is_over() {
     state.update(Action::Enable);
     assert!(state.confirmation.is_some());
     assert_eq!(state.notice, None);
+}
+
+/// What an agent may do is chosen by name and saved as its launch spells it.
+/// Another agent has permissions of its own, and one saved that isn't offered
+/// stays a choice.
+#[test]
+fn permissions_are_chosen_from_those_the_agent_has() {
+    let saved = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        draft
+            .definition(&state.models)
+            .unwrap()
+            .agent
+            .permission_mode
+    };
+    let (mut state, existing) = editing(None, None);
+    assert_eq!(existing.definition.agent.provider, Provider::Codex);
+    let choices = state.draft.as_ref().unwrap().permission_choices();
+    assert_eq!(
+        choices,
+        [
+            "",
+            "on-request/read-only",
+            "on-request/workspace-write",
+            "never/danger-full-access",
+        ]
+    );
+    state.update(Action::Permission(2));
+    assert_eq!(saved(&state).as_deref(), Some("on-request/workspace-write"));
+    assert!(state.draft.as_ref().unwrap().dirty());
+    let outline = Outline::of(&state, 900.0, 1600.0);
+    outline.text(
+        "Allow changes inside the chat's folder. A run that has to ask stops until you answer it, and later runs are skipped until then.",
+    );
+    state.update(Action::Permission(3));
+    Outline::of(&state, 900.0, 1600.0).text("Skip approval checks. A run never stops to ask you.");
+
+    state.update(Action::Provider(provider_index(Provider::Claude).unwrap()));
+    assert_eq!(saved(&state), None, "Codex's name means nothing to Claude");
+
+    let (mut state, _) = editing(None, None);
+    state.draft = None;
+    state
+        .selected
+        .as_mut()
+        .unwrap()
+        .definition
+        .agent
+        .permission_mode = Some("never/workspace-write".into());
+    state.update(Action::Edit);
+    state.update(Action::Permission(0));
+    assert_eq!(saved(&state), None);
+    let choices = state.draft.as_ref().unwrap().permission_choices();
+    assert_eq!(choices.last().unwrap(), "never/workspace-write");
+    state.update(Action::Permission(choices.len() - 1));
+    assert_eq!(saved(&state).as_deref(), Some("never/workspace-write"));
+    assert!(!state.draft.as_ref().unwrap().dirty());
+}
+
+/// A project is chosen before one of its checkouts, and starts at its first.
+#[test]
+fn a_place_is_a_project_then_one_of_its_checkouts() {
+    let target = |project: &str, label: &str, directory: &str| TargetChoice {
+        project: project.into(),
+        label: label.into(),
+        target: Target {
+            repository: format!("/{project}").into(),
+            directory: directory.into(),
+            placement: None,
+        },
+        defaults: BTreeMap::new(),
+        may_leave: Arc::default(),
+    };
+    let mut state = State::default();
+    state.set_choices(
+        vec![
+            target("atlas", "Main checkout", "/atlas"),
+            target("atlas", "feat/export", "/worktrees/export"),
+            target("notes", "Main checkout", "/notes"),
+        ],
+        Vec::new(),
+        Models::default(),
+    );
+    state.update(Action::New);
+    let directory = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        draft.targets[draft.target.unwrap()]
+            .target
+            .directory
+            .clone()
+    };
+    assert_eq!(state.draft.as_ref().unwrap().projects(), [0, 2]);
+    assert_eq!(state.draft.as_ref().unwrap().project_targets(), [0, 1]);
+    state.update(Action::Target(1));
+    state.update(Action::Project(0));
+    assert_eq!(
+        directory(&state),
+        std::path::Path::new("/worktrees/export"),
+        "choosing the same project again changes nothing"
+    );
+    state.update(Action::Project(2));
+    assert_eq!(directory(&state), std::path::Path::new("/notes"));
+    assert_eq!(state.draft.as_ref().unwrap().project_targets(), [2]);
+}
+
+/// The prompt of an automation on the steward queue takes a placeholder at a
+/// press, and says what it still lacks.
+#[test]
+fn a_placeholder_is_written_into_the_prompt_by_a_press() {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::Trigger(STEWARD_QUEUE));
+    state.draft.as_mut().unwrap().prompt = text_editor::Content::with_text("");
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Paste(Arc::new("Steward ".into())),
+    )));
+    let lack = |state: &State| steward_lack(&state.draft.as_ref().unwrap().prompt.text());
+    assert!(lack(&state).unwrap().starts_with("So far it names no item"));
+    state.update(Action::Placeholder(2));
+    assert_eq!(
+        state.draft.as_ref().unwrap().prompt.text().trim_end(),
+        "Steward {pull_request}"
+    );
+    assert!(lack(&state).unwrap().starts_with("Without {mode}"));
+    state.update(Action::Placeholder(3));
+    assert_eq!(lack(&state), None);
 }

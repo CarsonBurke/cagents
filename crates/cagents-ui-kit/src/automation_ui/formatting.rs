@@ -32,6 +32,7 @@ pub(super) fn schedule_phrase(pattern: &SchedulePattern) -> String {
 pub(super) fn launch_description<'a>(
     automation: &'a Automation,
     mut accounts: impl Iterator<Item = &'a AccountChoice>,
+    calendar: &Calendar,
 ) -> Element<'a, Action> {
     let definition = &automation.definition;
     let account = match &definition.agent.account {
@@ -42,49 +43,13 @@ pub(super) fn launch_description<'a>(
                 account.label.as_str()
             }),
     };
-    let description = format!(
-        "Provider: {}\nAccount: {}\nProject: {}\nDirectory: {}\nModel: {}\nReasoning effort: {}\nPermissions: {}\nSession: {}\n{}\nRevision: {}",
-        provider_index(definition.agent.provider)
-            .map_or(definition.agent.provider.label(), |index| {
-                AUTOMATION_PROVIDERS[index].label()
-            }),
-        account,
-        crate::ui_controls::display_path(crate::workspace_model::primary_checkout(
-            &definition.agent.target.repository,
-        )),
-        crate::ui_controls::display_path(&definition.agent.target.directory),
-        definition
-            .agent
-            .model
-            .as_deref()
-            .unwrap_or("The agent's default"),
-        definition
-            .agent
-            .reasoning_effort
-            .as_deref()
-            .unwrap_or("The agent's default"),
-        definition
-            .agent
-            .permission_mode
-            .as_deref()
-            .unwrap_or("The agent's default"),
-        match (definition.session_mode, definition.reuse_minutes) {
-            (SessionMode::Fresh, _) => "Fresh".to_owned(),
-            (SessionMode::Reuse, None) => "Reuse this automation's agent".to_owned(),
-            (SessionMode::Reuse, Some(minutes)) => format!(
-                "Reuse this automation's agent, starting a new one after {} idle",
-                reuse_time_label(Some(minutes))
-            ),
-        },
+    let agent = &definition.agent;
+    let mut lines = vec![
+        // When a run follows an event, the question or the page says so.
         match &definition.when {
-            When::Schedule(schedule) => format!(
-                "Schedule: {} ({})",
-                schedule
-                    .pattern
-                    .expression()
-                    .unwrap_or_else(|_| "Invalid schedule".into()),
-                schedule.timezone
-            ),
+            When::Schedule(_) => {
+                format!("Starts: {}", when_description(&definition.when, calendar))
+            }
             When::PermissionPrompt { scope }
             | When::PullRequestMerged { scope }
             | When::StewardQueue { scope, .. } => format!(
@@ -93,10 +58,47 @@ pub(super) fn launch_description<'a>(
                 scope.label().to_lowercase()
             ),
         },
-        automation.revision
-    );
+        format!(
+            "Runs in: {}",
+            crate::ui_controls::display_path(&agent.target.directory)
+        ),
+        format!(
+            "Agent: {}{} · Account: {account}",
+            provider_index(agent.provider).map_or(agent.provider.label(), |index| {
+                AUTOMATION_PROVIDERS[index].label()
+            }),
+            // Its own defaults go without saying.
+            [&agent.model, &agent.reasoning_effort]
+                .into_iter()
+                .flatten()
+                .map(|chosen| format!(" · {chosen}"))
+                .collect::<String>(),
+        ),
+        format!(
+            "Permissions: {}. {}",
+            permission_label(agent.provider, agent.permission_mode.as_deref()),
+            if definition.when.answers_prompts() {
+                "It can read files and run commands that change nothing.".to_owned()
+            } else {
+                permission_effect(
+                    agent.provider,
+                    agent.permission_mode.as_deref(),
+                    definition.when.schedule().is_none(),
+                )
+            }
+        ),
+    ];
+    if definition.session_mode == SessionMode::Reuse {
+        lines.push(match definition.reuse_minutes {
+            None => "Runs continue in the same agent.".to_owned(),
+            Some(minutes) => format!(
+                "Runs continue in the same agent, starting a new one after {} idle.",
+                reuse_time_label(Some(minutes))
+            ),
+        });
+    }
     let mut column = widget::column::with_children(vec![
-        crate::design::body(description).into(),
+        crate::design::body(lines.join("\n")).into(),
         crate::design::body(definition.prompt.as_str()).into(),
     ])
     .spacing(space::S);
@@ -108,6 +110,45 @@ pub(super) fn launch_description<'a>(
     }
     column.into()
 }
+
+/// What an agent of `provider` started with permission `mode` is said to have.
+pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
+    mode.map_or("The agent's default", |mode| {
+        permission_mode::label(provider, mode)
+    })
+}
+
+/// What a run whose agent has `mode` may do with nobody there, and what
+/// becomes of it when it has to ask. `waits` when what would start the next
+/// run waits for this one, rather than being skipped.
+pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, waits: bool) -> String {
+    let allows = match mode {
+        None => format!("What {}'s own settings allow", provider.label()),
+        Some(mode) => permission_mode::description(provider, mode).to_owned(),
+    };
+    let never_asks = mode.is_some_and(|mode| {
+        permission_mode::skips_approvals(mode) || mode == "dontAsk" || mode.starts_with("never/")
+    });
+    if never_asks {
+        format!("{allows}. A run never stops to ask you.")
+    } else if waits {
+        format!(
+            "{allows}. A run that has to ask stops until you answer it, and what comes next waits."
+        )
+    } else {
+        format!(
+            "{allows}. A run that has to ask stops until you answer it, and later runs are skipped until then."
+        )
+    }
+}
+
+/// The name of the folder at `path`.
+pub(super) fn folder_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy())
+        .into_owned()
+}
+
 /// What the header's progress says a command in flight is doing.
 /// What was read of why the system paused an automation; see
 /// [`State::pause_cause`].
