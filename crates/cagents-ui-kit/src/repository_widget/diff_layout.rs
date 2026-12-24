@@ -252,6 +252,8 @@ impl FoldReveals {
             .collect();
         let mut reveals = Self::default();
         let rows = to.row_count(DiffMode::Inline);
+        // Both lists are in file order, so one pass goes over them together.
+        let mut passed = 0;
         for (fold, run) in to_runs.iter().enumerate() {
             // Shown beside a change without being revealed.
             let above = if run.start == 0 { 0 } else { FOLD_CONTEXT };
@@ -259,15 +261,22 @@ impl FoldReveals {
             let Some(run) = lines(to, run) else {
                 continue;
             };
-            for shown in &shown {
+            passed += shown[passed..]
+                .iter()
+                .take_while(|shown| shown.end <= run.start)
+                .count();
+            for shown in shown[passed..]
+                .iter()
+                .take_while(|shown| shown.start < run.end)
+            {
                 let (start, end) = (shown.start.max(run.start), shown.end.min(run.end));
-                if start >= end {
-                    continue;
-                }
-                if start == run.start && end == run.end {
+                let (before, after) = (start - run.start, run.end - end);
+                if before == 0 && after == 0 {
                     reveals.expand(fold, FoldExpansion::All);
-                } else if start - run.start <= run.end - end {
-                    // Lines now inside a run are reached from its nearer end.
+                } else if before.min(after) > end - start {
+                    // Undoing a change can leave them deep inside a run, which
+                    // opens only from its ends: too much would open with them.
+                } else if before <= after {
                     reveals.widen(fold, true, (end - run.start).saturating_sub(above));
                 } else {
                     reveals.widen(fold, false, (run.end - start).saturating_sub(below));
@@ -286,10 +295,14 @@ impl FoldReveals {
             if top == 0 && bottom == 0 {
                 continue;
             }
-            let Some(hidden) = folded.hidden.iter().find(|hidden| hidden.fold == fold) else {
+            let Ok(hidden) = folded
+                .hidden
+                .binary_search_by_key(&fold, |hidden| hidden.fold)
+            else {
                 shown.push((fold, run.clone()));
                 continue;
             };
+            let hidden = &folded.hidden[hidden];
             if top > 0 {
                 shown.push((fold, run.start..hidden.rows.start));
             }
@@ -699,10 +712,15 @@ mod tests {
         let shown = shown_after(line_100, |after| after.replace("line 97\n", "new\n"));
         assert!(shown.contains(&100) && !shown.contains(&130), "{shown:?}");
         // The change above it is undone, which joins its run to the first.
-        let shown = shown_after(line_100, |after| {
-            after.replacen("changed\n", "line 50\n", 1)
-        });
-        assert!(shown.contains(&100), "{shown:?}");
+        let undo = |after: &str| after.replacen("changed\n", "line 50\n", 1);
+        let shown = shown_after(line_100, undo);
+        assert!(shown.contains(&100) && !shown.contains(&40), "{shown:?}");
+        // A few lines left far from both ends don't open all up to them.
+        let shown = shown_after(
+            |model, layout| assert!(layout.expand(model, 1, FoldExpansion::Down)),
+            undo,
+        );
+        assert!(!shown.contains(&60) && !shown.contains(&100), "{shown:?}");
         // A run unfolded whole stays so, and the others stay folded.
         let shown = shown_after(
             |model, layout| assert!(layout.expand(model, 1, FoldExpansion::All)),
@@ -710,6 +728,37 @@ mod tests {
         );
         assert!((51..150).all(|line| shown.contains(&line)));
         assert!(!shown.contains(&20) && !shown.contains(&180));
+    }
+
+    #[test]
+    fn unfolded_lines_are_followed_in_the_file_when_its_base_changes() {
+        let file: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+        let base = file.replace("line 50\n", "").replace("line 150\n", "");
+        let opened = crate::diff_view::build_diff(&base, &file);
+        let mut layout = DiffLayout::new(Some(&opened), 20.0);
+        assert!(layout.expand(&opened, 1, FoldExpansion::All));
+        let open = |model: &DiffModel| {
+            let mut next = DiffLayout::new(Some(model), 20.0);
+            next.carry_reveals(model, (&opened, &layout));
+            [20, 100, 180].map(|line| {
+                let folded = next.folded(DiffMode::Inline);
+                let row = model
+                    .inline_rows
+                    .iter()
+                    .position(|row| row.new_line == Some(line))
+                    .unwrap();
+                folded.row(folded.display(row)) == DisplayRow::Code(row)
+            })
+        };
+        // The addition at line 150 was committed.
+        let committed = crate::diff_view::build_diff(&file.replace("line 50\n", ""), &file);
+        assert_eq!(open(&committed), [false, true, false]);
+        // Neither side is the same: nothing says which lines they were.
+        let other = crate::diff_view::build_diff(
+            &file.replace("line 10\n", ""),
+            &file.replace("line 199\n", "other\n"),
+        );
+        assert_eq!(open(&other), [false; 3]);
     }
 
     /// Changes at rows 40..42 and 70 of a 100-row model.
