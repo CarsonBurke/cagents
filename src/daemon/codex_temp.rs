@@ -215,7 +215,7 @@ pub fn sweep() -> io::Result<()> {
         .fold(Ok(()), Result::and)
 }
 
-#[cfg(any(test, feature = "host"))]
+#[cfg(any(feature = "host", all(test, target_os = "linux")))]
 fn sweep_base(base: &Path, namespace: u64, proc: &Path) -> io::Result<()> {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
