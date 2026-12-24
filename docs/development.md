@@ -2736,8 +2736,19 @@ print `skipped: ` and the reason, and add its tool to the workflow.
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
 `verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a
-read-only token, no secrets and no cache. They wait only for a runner, which they
-share with releases, Pages and the script contracts.
+read-only token and no secrets. They wait only for a runner, which they share with
+releases, Pages and the script contracts.
+
+A lane starts from what `main`'s last run of it built, so Cargo compiles only what
+changed since. Each run of `main` keeps its target directory as an artifact for
+two days, `rust-warm-LANE`; a branch's run keeps none, so no branch can put
+anything into another's build. Cargo goes by the files' times, which a new checkout
+doesn't have: `scripts/warm_target.py` gives each file the time its content first
+appeared in that chain of runs. Cargo can't see a change to the machine's own
+libraries, so once a day a run of `main` builds everything again. When the output
+is missing or can't be read, the lane does too; its "Start from main's build
+output" step says which it was. To rule the warm start out as the cause of a
+failure, delete the repository's `rust-warm-LANE` artifacts and run the lane again.
 
 #### Script contracts
 
