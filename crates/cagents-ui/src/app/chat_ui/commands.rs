@@ -733,7 +733,7 @@ pub(super) enum Standing {
 /// A message the provider may or may not have taken.
 pub(super) struct Unconfirmed {
     pub(super) outgoing: Outgoing,
-    command: Command,
+    pub(super) command: Command,
     doubt: Doubt,
 }
 
@@ -2850,6 +2850,40 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.unconfirmed().is_empty());
         assert!(runtime.composer.text().trim().is_empty());
+    }
+
+    /// Send again pressed as the connection ends, before the chat has heard
+    /// that it did, sends nothing: the message stays where it was and the
+    /// chat says so.
+    #[test]
+    fn a_message_that_cannot_go_again_stays_not_confirmed() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let target = sending(&mut app, card, "Only once");
+        settle(
+            &mut app,
+            card,
+            Err(chat::failure::delivery::UNACKNOWLEDGED_INPUT.into()),
+        );
+        nobody_knows(&mut app, card);
+        let runtime = chat_runtime(&app, card);
+        let [unconfirmed] = runtime.commands.unconfirmed() else {
+            panic!("it is not confirmed");
+        };
+        assert!(runtime.can_retry(unconfirmed));
+        let key = unconfirmed.outgoing.delivery;
+        runtime.handle().unwrap().disconnect_for_test();
+        drop(app.update(Message::ChatUi(Action::RetryUnconfirmed(target, key))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.commands.find_unconfirmed(key).is_some());
+        assert!(
+            runtime
+                .composer_note()
+                .is_some_and(|note| note.contains("nothing was sent")),
+            "{:?}",
+            runtime.composer_note()
+        );
     }
 
     /// Answers for the daemon, asked about `card`'s messages not confirmed,

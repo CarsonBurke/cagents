@@ -3451,9 +3451,9 @@ enum Carrying {
     Draft,
     /// The held follow-ups, by ID, as the one message they make.
     Followups(Vec<u64>, commands::Outgoing),
-    /// A message whose outcome was never confirmed, sent again under its
-    /// own key.
-    Again(commands::Outgoing),
+    /// The message whose outcome was never confirmed that was sent under
+    /// this key, sent again. It stays not confirmed unless the command goes.
+    Again(chat::DeliveryKey),
 }
 
 /// When and how the last turn ended, as the transcript's closing stamp says.
