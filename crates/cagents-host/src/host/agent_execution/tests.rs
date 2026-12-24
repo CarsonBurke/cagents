@@ -6087,8 +6087,7 @@ fn the_person_answers_what_an_automations_run_asks() {
     bystander.idempotency_key = "bystander".into();
     let bystander = submit(&host, &person, bystander).unwrap();
     assert_eq!(settled(&host, bystander.run.id).state, State::Succeeded);
-    let bystander_agent = bystander.agent.id;
-    let bystander = agent_authority(&host, bystander_agent);
+    let bystander = agent_authority(&host, bystander.agent.id);
     spec.permission_mode = Some("default".into());
     let automation = crate::host::automations::service::create(
         &host,
@@ -6162,24 +6161,49 @@ fn the_person_answers_what_an_automations_run_asks() {
     assert!(refused.contains("automation cancel"), "{refused}");
     // A shell the person opened in cagents is theirs too, unless an agent
     // runs in it.
-    let shown = registry(&host)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .agent(bystander_agent)
-        .unwrap()
-        .session
-        .unwrap()
-        .id();
+    let launch = crate::model::LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/sh".into(),
+        arguments: vec![],
+        working_directory: path.parent().unwrap().join("project"),
+        environment: Default::default(),
+    };
+    host.lock().unwrap().register_client(1);
+    let spawn = ClientRequest::Spawn {
+        session: crate::model::TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: crate::model::TerminalId::new(),
+            launch: launch.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: crate::model::TerminalContinuity::RelaunchAvailable {
+                recipe: launch,
+                last_exit: None,
+            },
+        },
+        options: crate::terminal_ipc::TerminalSpawnOptions::default(),
+    };
+    let shell = match crate::host::client::process_request(&host, 1, spawn) {
+        Ok((ServerResponse::Spawned { terminal }, ..)) => terminal.session.id,
+        Ok((reply, ..)) => panic!("{reply:?}"),
+        Err(error) => panic!("{error:?}"),
+    };
     let presented = |person| {
-        let mut shell = bystander.clone();
-        shell.presented_by(Arc::new(crate::agent_execution::Presenter {
-            terminal: shown,
+        let mut authority = registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retained_agent_authority(shell)
+            .unwrap();
+        authority.presented_by(Arc::new(crate::agent_execution::Presenter {
+            terminal: shell,
             agents: vec![],
             root_is_agent: false,
             person,
         }));
-        shell
+        authority
     };
     let refused = answer(&presented(false), allow()).unwrap_err();
     assert!(refused.contains("does not own"), "{refused}");
