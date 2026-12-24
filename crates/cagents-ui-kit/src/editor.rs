@@ -1436,67 +1436,123 @@ fn create_parents(root: &Root, path: &Path) -> Result<Root, FileIoError> {
 }
 
 /// Moves a file or a folder beneath the worktree to the desktop's trash,
-/// through the trash portal, where it can be restored from. A symlink is
-/// refused rather than handed over, since the portal trashes whatever a
-/// descriptor leads to, which for a link is its target.
+/// where it can be restored from: through the trash portal on Linux, and through
+/// Foundation's `NSFileManager` on macOS. A symlink is refused rather than
+/// handed over, since the portal trashes whatever a descriptor leads to,
+/// which for a link is its target.
 ///
 /// An error means nothing was trashed, including where the desktop offers no
 /// trash, which a caller can follow with [`delete_entry`] once asked.
 pub async fn trash_entry(worktree: &Path, path: &Path) -> Result<(), FileIoError> {
-    let _protection = crate::worktree_cleanup::protect(worktree).map_err(io_error)?;
-    let entry = trash_descriptor(worktree, path)?;
-    trash_descriptor_entry(entry).await
+    let protection = crate::worktree_cleanup::protect(worktree).map_err(io_error)?;
+    let entry = TrashEntry::find(worktree, path)?;
+    entry.trash(protection).await
 }
 
-/// A descriptor of the entry at `path`, checked to be the regular file or
-/// folder the name held when it was looked at without following it.
-fn trash_descriptor(worktree: &Path, path: &Path) -> Result<std::os::fd::OwnedFd, FileIoError> {
-    validate_repo_path(path)?;
-    let root = worktree_root(worktree)?;
-    let (parent, name) = fs_safety::open_parent_beneath(&root, path).map_err(resolve_error)?;
-    let listed = fs_safety::metadata_beneath(&parent, Path::new(&name)).map_err(resolve_error)?;
-    if !(listed.is_file() || listed.is_dir()) {
-        return Err(FileIoError::Io(
-            "only regular files and folders can be moved to the trash".into(),
-        ));
-    }
-    let raw = std::ffi::CString::new(name.as_encoded_bytes())
-        .map_err(|_| FileIoError::InvalidRepositoryPath)?;
-    // The portal refuses a descriptor opened without following links, so
-    // the entry is opened plainly and then checked to be the one listed: a
-    // link put in its place since would describe another inode.
-    #[cfg(target_os = "linux")]
-    let flags = libc::O_PATH | libc::O_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let flags = libc::O_RDONLY | libc::O_CLOEXEC;
-    let entry = crate::descriptor::openat(parent.descriptor(), &raw, flags, 0).map_err(io_error)?;
-    let opened = File::from(entry);
-    let metadata = fs_safety::metadata_of(&opened).map_err(io_error)?;
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (metadata.dev(), metadata.ino()) != (listed.dev(), listed.ino()) {
+/// A regular file or a folder to trash, as its name in the folder held open
+/// showed it without being followed.
+struct TrashEntry {
+    parent: Root,
+    name: std::ffi::OsString,
+    listed: fs::Metadata,
+}
+
+impl TrashEntry {
+    fn find(worktree: &Path, path: &Path) -> Result<Self, FileIoError> {
+        validate_repo_path(path)?;
+        let root = worktree_root(worktree)?;
+        let (parent, name) = fs_safety::open_parent_beneath(&root, path).map_err(resolve_error)?;
+        let listed =
+            fs_safety::metadata_beneath(&parent, Path::new(&name)).map_err(resolve_error)?;
+        if !(listed.is_file() || listed.is_dir()) {
             return Err(FileIoError::Io(
-                "the entry changed while it was being trashed".into(),
+                "only regular files and folders can be moved to the trash".into(),
             ));
         }
+        Ok(Self {
+            parent,
+            name,
+            listed,
+        })
     }
-    Ok(opened.into())
-}
 
-#[cfg(target_os = "linux")]
-async fn trash_descriptor_entry(entry: std::os::fd::OwnedFd) -> Result<(), FileIoError> {
-    let trash = ashpd::desktop::trash::TrashProxy::new()
-        .await
-        .map_err(|error| FileIoError::Io(format!("the desktop offers no trash ({error})")))?;
-    trash
-        .trash_file(&entry)
-        .await
-        .map_err(|error| FileIoError::Io(format!("the desktop couldn't trash it ({error})")))
-}
+    /// Refuses `found` unless it is the entry that was listed.
+    fn check(&self, found: &fs::Metadata) -> Result<(), FileIoError> {
+        use std::os::unix::fs::MetadataExt;
+        if (found.dev(), found.ino()) == (self.listed.dev(), self.listed.ino()) {
+            Ok(())
+        } else {
+            Err(FileIoError::Io(
+                "the entry changed while it was being trashed".into(),
+            ))
+        }
+    }
 
-#[cfg(not(target_os = "linux"))]
-async fn trash_descriptor_entry(_entry: std::os::fd::OwnedFd) -> Result<(), FileIoError> {
-    Err(FileIoError::Io("this desktop offers no trash".into()))
+    #[cfg(target_os = "linux")]
+    async fn trash(
+        self,
+        _protection: Option<crate::worktree_cleanup::Protection>,
+    ) -> Result<(), FileIoError> {
+        let entry = self.descriptor()?;
+        let trash = ashpd::desktop::trash::TrashProxy::new()
+            .await
+            .map_err(|error| FileIoError::Io(format!("the desktop offers no trash ({error})")))?;
+        trash
+            .trash_file(&entry)
+            .await
+            .map_err(|error| FileIoError::Io(format!("the desktop couldn't trash it ({error})")))
+    }
+
+    /// The portal refuses a descriptor opened without following links, so the
+    /// entry is opened plainly and then checked to be the one listed: a link
+    /// put in its place since would describe another inode.
+    #[cfg(target_os = "linux")]
+    fn descriptor(&self) -> Result<std::os::fd::OwnedFd, FileIoError> {
+        let raw = std::ffi::CString::new(self.name.as_encoded_bytes())
+            .map_err(|_| FileIoError::InvalidRepositoryPath)?;
+        let flags = libc::O_PATH | libc::O_CLOEXEC;
+        let opened = crate::descriptor::openat(self.parent.descriptor(), &raw, flags, 0)
+            .map(File::from)
+            .map_err(io_error)?;
+        self.check(&fs_safety::metadata_of(&opened).map_err(io_error)?)?;
+        Ok(opened.into())
+    }
+
+    /// The file manager moves the entry in this call, across volumes too, so
+    /// it runs off the caller's thread and keeps the worktree protected until
+    /// it is done, even when the caller stops waiting.
+    #[cfg(target_os = "macos")]
+    async fn trash(
+        self,
+        protection: Option<crate::worktree_cleanup::Protection>,
+    ) -> Result<(), FileIoError> {
+        tokio::task::spawn_blocking(move || {
+            let _protection = protection;
+            self.trash_by_name()
+        })
+        .await
+        .map_err(|error| FileIoError::Io(error.to_string()))?
+    }
+
+    /// The file manager takes only a path. It is the held folder's current
+    /// one with the entry's name: asking the system for the entry's own path
+    /// could answer with another hard link of the file.
+    #[cfg(target_os = "macos")]
+    fn trash_by_name(&self) -> Result<(), FileIoError> {
+        use objc2_foundation::{NSFileManager, NSURL};
+
+        let path = fs_safety::descriptor_path(self.parent.descriptor())
+            .map_err(io_error)?
+            .join(&self.name);
+        self.check(&fs::symlink_metadata(&path).map_err(io_error)?)?;
+        objc2::rc::autoreleasepool(|_| {
+            let url = NSURL::from_path(&path, self.listed.is_dir(), None)
+                .ok_or(FileIoError::InvalidRepositoryPath)?;
+            NSFileManager::defaultManager()
+                .trashItemAtURL_resultingItemURL_error(&url, None)
+                .map_err(|error| FileIoError::Io(error.to_string()))
+        })
+    }
 }
 
 /// How deep [`delete_entry`] follows folders before giving up, well short of
