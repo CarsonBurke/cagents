@@ -2304,6 +2304,32 @@ impl Cagents {
         self.show_worktree(path, create_if_empty, DurableChange::Content)
     }
 
+    /// Opens the worktree at `path` as its row in `project` does.
+    pub(super) fn open_project_worktree(
+        &mut self,
+        project: Option<ProjectId>,
+        path: PathBuf,
+    ) -> Task<Message> {
+        let row = project
+            .and_then(|id| self.sidebar_model.project(id))
+            .and_then(|project| {
+                let worktree = project
+                    .worktrees
+                    .iter()
+                    .find(|worktree| worktree.path == path)?;
+                Some(SidebarAction::OpenWorktree {
+                    project_id: project.id,
+                    worktree_id: worktree.id,
+                    path: worktree.path.clone(),
+                })
+            });
+        match row {
+            Some(action) => self.dispatch(Message::Sidebar(action)),
+            // A worktree the sidebar has not listed yet still opens.
+            None => self.navigate_to_worktree(path, false),
+        }
+    }
+
     /// Shows the worktree at `path` when nothing but where this window is
     /// changes, as when the user opens it from the sidebar. The switch is
     /// saved with the next save, or within [`NAVIGATION_SAVE_DELAY`]; a

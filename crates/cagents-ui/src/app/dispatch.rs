@@ -2612,6 +2612,7 @@ impl Cagents {
                 Task::none()
             }
             Message::TrustWorktreeSetup => self.trust_worktree_setup(),
+            Message::OpenExistingWorktree(path) => self.open_existing_worktree(path),
             Message::WorktreeSetupTrusted {
                 project_id,
                 fingerprint,

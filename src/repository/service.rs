@@ -3400,9 +3400,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .ok_or(ValidationError::DestinationOutsideRoot)?;
             (root.clone(), root.join(leaf))
         };
-        if inspect_destination(&destination) != DestinationResidualState::Absent {
-            return Err(ValidationError::DestinationOccupied.into());
-        }
         // A worktree deleted without Git stays registered at its missing
         // folder, still holding its branch. Recreating it in that same folder
         // takes the registration over; any other checkout of the branch, or a
@@ -3414,12 +3411,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             worktree.branch.as_deref() == Some(branch.full_ref().as_str())
                 && !missing_registration(worktree, &destination)
         }) {
-            return Err(ValidationError::InvalidBranch(format!(
-                "{} is already checked out at {}; use that worktree or switch its branch first",
-                branch.as_str(),
-                worktree.path.display()
-            ))
+            return Err(ValidationError::BranchCheckedOut {
+                branch: branch.as_str().to_owned(),
+                path: worktree.path.clone(),
+            }
             .into());
+        }
+        // Said after it, as the folder in the way is often that worktree's.
+        if inspect_destination(&destination) != DestinationResidualState::Absent {
+            return Err(ValidationError::DestinationOccupied.into());
         }
         Ok(CreateWorktreeRequest {
             replaces_missing,

@@ -773,10 +773,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                             && missing_registration(worktree, &journal.request.destination))
                 })
             {
-                return Err(ValidationError::InvalidBranch(format!(
-                    "Branch is already checked out at {}; no branch was changed",
-                    worktree.path.display()
-                ))
+                return Err(ValidationError::BranchCheckedOut {
+                    branch: journal.request.branch.as_str().to_owned(),
+                    path: worktree.path.clone(),
+                }
                 .into());
             }
             // Fetch is a mutation too: journal its intention before updating any
@@ -797,72 +797,27 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     cancellation,
                 )?;
             } else if let BaseRevision::RemoteRef(reference) = &journal.request.base {
-                // A tag with a remote ref's spelling is not a cached branch.
-                let cache_check = self
-                    .git_read(
-                        &journal.request.repository,
-                        ["show-ref", "--verify", "--quiet", "--", reference.as_str()],
-                    )
-                    .env("GIT_NO_LAZY_FETCH", "1");
-                let cache_output = self.run(&cache_check, cancellation)?;
-                let cached = if cache_output.success {
-                    true
-                } else if cache_output.exit_code == Some(1) {
-                    false
-                } else {
-                    return Err(git_failure(&cache_check, cache_output).into());
+                let base = base_refresh::RemoteBase {
+                    reference,
+                    track: journal.request.track,
                 };
-                if journal.request.track || !cached {
-                    let remotes = self.remotes(&journal.request.repository, cancellation)?;
-                    let (remote, branch) = remotes
-                        .iter()
-                        .filter_map(|remote| {
-                            reference
-                                .strip_prefix(&format!("refs/remotes/{}/", remote.name))
-                                .map(|branch| (&remote.name, branch))
-                        })
-                        .max_by_key(|(remote, _)| remote.len())
-                        .ok_or_else(|| {
-                            ValidationError::InvalidBase(format!(
-                                "No configured remote owns {reference}"
-                            ))
-                        })?;
-                    let _remote =
-                        self.checked_remote(&journal.request.repository, remote, cancellation)?;
-                    ValidatedBranchName::parse(branch)?;
-                    // `--refmap=`: the refspec names the one cache this
-                    // creation reads, and the remote's configured mapping
-                    // must not also rewrite whatever other refs it routes the
-                    // fetched branch to.
-                    let mut fetch = self.git_mutation(
-                        &journal.request.repository,
-                        [
-                            "fetch",
-                            "--no-tags",
-                            "--no-recurse-submodules",
-                            "--refmap=",
-                            "--end-of-options",
-                            remote.as_str(),
-                            &format!("+refs/heads/{branch}:{reference}"),
-                        ],
-                    );
-                    fetch.inherited_lease = Some(inherited_worktree_lease(&lease)?);
-                    if let Err(failure) = self.run_checked(&fetch, cancellation) {
-                        if !cached || cancellation.is_cancelled() {
-                            return Err(failure.into());
-                        }
-                        remote_refresh_warning = Some(format!(
-                            "Remote refresh failed; using cached {reference}: {}",
-                            failure.reported_detail()
-                        ));
-                        // The outcome's warnings are what the app shows, so
-                        // say which ref the worktree was created from.
-                        let mut warning = failure;
-                        warning.message = format!(
-                            "Could not refresh {reference}; created from its last fetched commit"
-                        );
-                        journal.warnings.push(warning);
-                    }
+                if let Some(mut failure) = self.refresh_base(
+                    &journal.request.repository,
+                    &journal.common_dir,
+                    &base,
+                    inherited_worktree_lease(&lease)?,
+                    cancellation,
+                )? {
+                    remote_refresh_warning = Some(format!(
+                        "Remote refresh failed; using cached {reference}: {}",
+                        failure.reported_detail()
+                    ));
+                    let name = reference.strip_prefix("refs/remotes/").unwrap_or(reference);
+                    failure.message =
+                        format!("Couldn't fetch {name}, so this starts from it as last fetched");
+                    // The app shows the first in its notice and the rest on
+                    // demand, and this one says what the worktree holds.
+                    journal.warnings.insert(0, failure);
                 }
             }
             // Resolve exact typed refs before peeling their objects. A full ref

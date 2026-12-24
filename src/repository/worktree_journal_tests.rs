@@ -666,7 +666,7 @@ fn offline_creation_uses_last_fetched_remote_default_and_hides_managed_trees() {
     ]);
     let cached = fixture.git(&["rev-parse", "origin/main"]);
     // An unreachable remote represents both offline and expired-credential
-    // operation: creating local history must never try authentication.
+    // operation: the last fetched branch still serves, and it says so.
     fixture.git(&[
         "remote",
         "set-url",
@@ -686,7 +686,36 @@ fn offline_creation_uses_last_fetched_remote_default_and_hides_managed_trees() {
     let report = fixture.run(&CancellationToken::new());
     assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
     assert_eq!(fixture.git(&["rev-parse", "offline/new"]), cached);
+    assert!(
+        matches!(&report.outcome, Some(WorktreeCreationOutcome::Created { warnings, .. })
+            if warnings.len() == 1
+                && warnings[0].message
+                    == "Couldn't fetch origin/main, so this starts from it as last fetched"),
+        "{report:?}"
+    );
     assert!(fixture.git(&["status", "--porcelain", "-uall"]).is_empty());
+}
+
+#[test]
+fn a_new_branch_starts_from_what_the_remote_has_now() {
+    let mut fixture = Fixture::new();
+    let remote = Fixture::new();
+    fixture.add_remote("origin", &remote);
+    fixture.git(&["fetch", "origin"]);
+    let fetched = fixture.git(&["rev-parse", "origin/main"]);
+    remote.git(&["commit", "--allow-empty", "-m", "remote advanced"]);
+    let advanced = remote.git(&["rev-parse", "main"]);
+    assert_ne!(fetched, advanced);
+    fixture.resolve(fixture.input("fresh/new"));
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert_eq!(fixture.git(&["rev-parse", "fresh/new"]), advanced);
+    assert_ne!(fixture.git(&["rev-parse", "main"]), advanced);
+    assert!(
+        matches!(&report.outcome, Some(WorktreeCreationOutcome::Created { warnings, .. })
+            if warnings.is_empty()),
+        "{report:?}"
+    );
 }
 
 #[test]
@@ -860,7 +889,7 @@ fn unavailable_remote_branch_refresh_falls_back_to_cached_ref_with_warning() {
         matches!(&report.outcome, Some(WorktreeCreationOutcome::Created {warnings, ..})
             if warnings.len() == 1
                 && warnings[0].message
-                    == "Could not refresh refs/remotes/origin/topic; created from its last fetched commit")
+                    == "Couldn't fetch origin/topic, so this starts from it as last fetched")
     );
 }
 
@@ -977,7 +1006,7 @@ fn qualified_remote_bases_keep_their_namespace_and_missing_cache_policy() {
                 fixture.git(&["rev-parse", "from-qualified-remote"]),
                 original
             );
-            assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
         } else {
             assert_eq!(
                 report.state,
@@ -1486,6 +1515,17 @@ fn intelligent_creation_accepts_linear_and_safe_managed_path_overrides() {
         fixture.git(&["rev-parse", "APP-43"]),
         fixture.git(&["rev-parse", "main"])
     );
+    // Asking for it again names the worktree there is, not its folder.
+    let mut input = fixture.input("APP-43");
+    input.destination = "custom destination/ticket".into();
+    assert!(matches!(
+        fixture
+            .service
+            .resolve_worktree_request(&input, &CancellationToken::new()),
+        Err(RepositoryError::Validation(
+            ValidationError::BranchCheckedOut { branch, path }
+        )) if branch == "APP-43" && path == fixture.request.destination
+    ));
     let mut input = fixture.input("APP-44");
     input.destination = fixture.request.destination.to_str().unwrap().into();
     assert!(matches!(

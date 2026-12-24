@@ -760,17 +760,15 @@ mod tests {
             signal: None,
             stdout: Vec::new(),
             stderr: b"fatal: unable to access 'https://git.example.invalid/app.git/'\n".to_vec(),
-            message:
-                "Could not refresh refs/remotes/origin/topic; created from its last fetched commit"
-                    .into(),
+            message: "Couldn't fetch origin/topic, so this starts from it as last fetched".into(),
             started: true,
         };
         let cached = created_worktree_notice(path, std::slice::from_ref(&warning));
         assert_eq!(cached.severity, NoticeSeverity::Warning);
         assert_eq!(
             cached.message,
-            "Created worktree /repo/.worktrees/topic. Could not refresh refs/remotes/origin/topic; \
-             created from its last fetched commit: fatal: unable to access \
+            "Created worktree /repo/.worktrees/topic. Couldn't fetch origin/topic, so this \
+             starts from it as last fetched: fatal: unable to access \
              'https://git.example.invalid/app.git/'"
         );
         assert_eq!(cached.details, None);

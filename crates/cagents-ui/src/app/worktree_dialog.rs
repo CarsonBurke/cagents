@@ -81,6 +81,8 @@ impl WorktreeField {
 pub struct WorktreeInputError {
     pub field: Option<WorktreeField>,
     pub message: String,
+    /// The worktree that has the branch already, where it can be opened.
+    pub existing: Option<PathBuf>,
 }
 
 impl WorktreeInputError {
@@ -88,6 +90,7 @@ impl WorktreeInputError {
         Self {
             field: Some(field),
             message: message.into(),
+            existing: None,
         }
     }
 
@@ -95,6 +98,7 @@ impl WorktreeInputError {
         Self {
             field: None,
             message: sentence(message.as_ref()),
+            existing: None,
         }
     }
 
@@ -103,6 +107,7 @@ impl WorktreeInputError {
         Self {
             field: None,
             message: punctuated(detail),
+            existing: None,
         }
     }
 
@@ -117,6 +122,11 @@ impl WorktreeInputError {
                 WorktreeField::Branch,
                 invalid_value(detail, &draft.branch, "branch name"),
             ),
+            // A worktree whose folder is gone has nothing to open.
+            ValidationError::BranchCheckedOut { path, .. } => Self {
+                existing: path.is_dir().then(|| path.clone()),
+                ..Self::at(WorktreeField::Branch, punctuated(&error.to_string()))
+            },
             ValidationError::InvalidBase(detail) => Self::at(
                 WorktreeField::Base,
                 invalid_value(detail, &draft.base, "base revision"),
@@ -855,6 +865,15 @@ impl Cagents {
         }
     }
 
+    /// Leaves the dialog for the worktree that has its branch already.
+    pub(super) fn open_existing_worktree(&mut self, path: PathBuf) -> Task<Message> {
+        let Some(dialog) = self.dialogs.worktree.take() else {
+            return Task::none();
+        };
+        dialog.cancel();
+        self.open_project_worktree(Some(dialog.project_id), path)
+    }
+
     /// Reopens a failed creation's input in the dialog, with the failure
     /// beside it; `submit` runs it again straight away. The row that
     /// reported the failure goes once the input resolves again.
@@ -933,8 +952,19 @@ impl Cagents {
             .project(dialog.project_id)
             .map_or("project", |project| project.name.as_str());
 
+        let existing = dialog
+            .error
+            .as_ref()
+            .filter(|error| error.field == Some(WorktreeField::Branch))
+            .and_then(|error| error.existing.as_ref());
         let branch_note = field_error(WorktreeField::Branch)
-            .map(error_note)
+            .map(|message| {
+                let note = error_note(message);
+                match existing {
+                    Some(path) => existing_worktree_row(note, path, editable),
+                    None => note,
+                }
+            })
             .map(|error| match dialog.issue_note(editable) {
                 // The branch it is about came from the issue.
                 Some(issue) => widget::column::with_children(vec![error, issue])
@@ -1203,6 +1233,24 @@ fn outcome_row<'a>(
         .spacing(space::S)
         .align_y(Alignment::Center)
         .into()
+}
+
+/// `note`, that the branch has the worktree at `path`, with the way there.
+fn existing_worktree_row<'a>(
+    note: Element<'a, Message>,
+    path: &Path,
+    editable: bool,
+) -> Element<'a, Message> {
+    widget::row::with_children(vec![
+        widget::container(note).width(Length::Fill).into(),
+        crate::ui_controls::button::secondary("Open worktree")
+            .id(widget::Id::new("dialog.worktree.open-existing"))
+            .on_press_maybe(editable.then(|| Message::OpenExistingWorktree(path.to_path_buf())))
+            .into(),
+    ])
+    .spacing(space::S)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// A labelled input with the one line under it that is about it, shown
@@ -1938,6 +1986,7 @@ mod tests {
         dialog.error = Some(WorktreeInputError {
             field: None,
             message: long_message(),
+            existing: None,
         });
         assert_actions_stay_in_reach(
             || super::super::dialog_ui::overlay(app.worktree_dialog_view().unwrap().0, None, 1.0),
@@ -1962,6 +2011,7 @@ mod tests {
         dialog.error = Some(WorktreeInputError {
             field: None,
             message: long_message(),
+            existing: None,
         });
         let (_, viewport, content, error) = action_geometry(
             super::super::dialog_ui::overlay(app.worktree_dialog_view().unwrap().0, None, 1.0),
@@ -2161,17 +2211,18 @@ mod tests {
             WorktreeInputError::from_resolution(&error.into(), draft)
         };
         let checked_out = read(
-            ValidationError::InvalidBranch(
-                "main is already checked out at /repo; use that worktree or switch its branch first"
-                    .into(),
-            ),
+            ValidationError::BranchCheckedOut {
+                branch: "main".into(),
+                path: "/nonexistent/repo".into(),
+            },
             &typed,
         );
         assert_eq!(checked_out.field, Some(WorktreeField::Branch));
         assert_eq!(
             checked_out.message,
-            "main is already checked out at /repo; use that worktree or switch its branch first."
+            "main is already checked out at /nonexistent/repo."
         );
+        assert_eq!(checked_out.existing, None, "its folder is gone");
         let occupied = read(ValidationError::DestinationOccupied, &typed);
         assert_eq!(occupied.field, Some(WorktreeField::Destination));
         assert!(occupied.message.contains("for this branch"));
@@ -2201,6 +2252,41 @@ mod tests {
         );
         assert_eq!(general.field, None);
         assert_eq!(general.message, "Invalid git output for refs: truncated.");
+    }
+
+    #[test]
+    fn a_branch_with_a_worktree_offers_that_worktree() {
+        let Fixture {
+            mut app,
+            project,
+            _state,
+        } = fixture();
+        let _ = app.update(Message::WorktreeBranchChanged("topic".into()));
+        let _ = app.update(Message::SubmitWorktree);
+        let refusal = WorktreeInputError::from_resolution(
+            &ValidationError::BranchCheckedOut {
+                branch: "topic".into(),
+                path: _state.path().into(),
+            }
+            .into(),
+            &dialog(&app).draft,
+        );
+        assert_eq!(refusal.existing.as_deref(), Some(_state.path()));
+        let operation_id = resolution(&app);
+        let _ = app.update(Message::WorktreeInputResolved {
+            project_id: project,
+            operation_id,
+            result: Err(refusal),
+        });
+        assert!(dialog(&app).error.is_some());
+        // It is about the branch, so another name takes the offer away.
+        let mut renamed = dialog(&app).clone();
+        renamed.edit(WorktreeField::Branch, "topic-2".into());
+        assert_eq!(renamed.error, None);
+
+        let _ = app.update(Message::OpenExistingWorktree(_state.path().into()));
+        assert!(app.dialogs.worktree.is_none());
+        assert!(app.worktree_operations.is_empty());
     }
 
     #[test]

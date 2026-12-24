@@ -1,6 +1,7 @@
 //! Git remote records and branch-name validation shared with GitHub.
 
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +20,8 @@ pub struct RemoteRecord {
 pub enum ValidationError {
     #[error("branch name is invalid: {0}")]
     InvalidBranch(String),
+    #[error("{branch} is already checked out at {}", path.display())]
+    BranchCheckedOut { branch: String, path: PathBuf },
     #[error("base revision is invalid: {0}")]
     InvalidBase(String),
     #[error(

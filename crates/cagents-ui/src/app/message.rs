@@ -704,6 +704,8 @@ pub enum Message {
     },
     ToggleWorktreeSetupSkip,
     TrustWorktreeSetup,
+    /// Opens the worktree that has the dialog's branch already.
+    OpenExistingWorktree(PathBuf),
     WorktreeSetupTrusted {
         project_id: ProjectId,
         fingerprint: String,
