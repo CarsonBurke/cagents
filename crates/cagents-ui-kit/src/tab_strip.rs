@@ -193,6 +193,39 @@ pub fn tab_width(
     hold.map_or(live, |hold| hold.width(live, available, shown))
 }
 
+/// How a strip whose owner holds its tabs' width hears the pointer come and
+/// go; see [`crate::interaction::hover_region`].
+pub struct Hover<'a, Message> {
+    /// Whether the owner holds the strip now.
+    pub held: bool,
+    pub on_hover: Box<dyn Fn(bool) -> Message + 'a>,
+}
+
+/// A [`reorderable`] strip, known by `id`, that `strip` builds for the width
+/// it is laid out at, so that the frame that resizes it draws its tabs at
+/// their new width.
+///
+/// `on_resize` hears that width too, on the first layout and whenever it
+/// changes, for what its owner works out between layouts, such as where to
+/// scroll.
+pub fn laid_out<'a, Message: Clone + 'a>(
+    id: widget::Id,
+    hover: Hover<'a, Message>,
+    on_resize: impl Fn(f32) -> Message + 'a,
+    strip: impl Fn(f32) -> Element<'a, Message> + 'a,
+) -> Element<'a, Message> {
+    let strip =
+        crate::ui_controls::responsive(move |size| strip(size.width)).height(Length::Shrink);
+    let strip = crate::interaction::hover_region(
+        widget::container(strip).id(id),
+        hover.held,
+        hover.on_hover,
+    );
+    cosmic::iced::widget::sensor(strip)
+        .on_resize(move |size: cosmic::iced::Size| on_resize(size.width))
+        .into()
+}
+
 pub struct Reordering<'a, Message> {
     pub order: Vec<crate::model::CardId>,
     pub tab_width: f32,
@@ -792,8 +825,6 @@ mod tests {
         let mut strip = Strip::new(30);
         let first = strip.cards[0];
         let pinned = strip.mounted().pinned;
-        let dropped = strip.drag(20.0, pinned.center_x());
-        assert_eq!(dropped.len(), 1);
-        assert_eq!(dropped[0].0, first);
+        assert_eq!(strip.drag(20.0, pinned.center_x()), [(first, None)]);
     }
 }
