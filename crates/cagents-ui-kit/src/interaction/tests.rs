@@ -4557,3 +4557,57 @@ fn option_types_on_macos_and_alt_is_a_chord_elsewhere() {
         assert_eq!(super::chord_held(held, false), linux, "{held:?} on Linux");
     }
 }
+
+/// A dialog says what it is by its title, however its header is built, and
+/// stays the same node while it is shown.
+#[test]
+fn a_dialog_is_named_by_its_title() {
+    use cosmic::iced::mouse;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use iced_accessibility::accesskit::{NodeId, Role};
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Cache::new();
+    let mut read = |title: &'static str, cache: &mut Cache| {
+        let content: Element<'_, ()> = widget::column::with_children(vec![
+            // A button ahead of the title, and the title in a wrapper.
+            widget::row::with_children(vec![
+                crate::ui_controls::button::secondary("Back")
+                    .on_press(())
+                    .into(),
+                focus_scope(widget::text(title)),
+            ])
+            .into(),
+            widget::text("This can't be undone.").into(),
+            crate::ui_controls::button::secondary("Cancel")
+                .on_press(())
+                .into(),
+        ])
+        .into();
+        let ui = UserInterface::build(
+            dialog(content),
+            Size::new(400.0, 200.0),
+            std::mem::take(cache),
+            &mut renderer,
+        );
+        let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        let dialogs: Vec<_> = tree
+            .root()
+            .iter()
+            .chain(tree.children())
+            .filter(|node| node.node().role() == Role::Dialog)
+            .collect();
+        assert_eq!(dialogs.len(), 1);
+        assert!(dialogs[0].node().is_modal());
+        let found = (
+            NodeId::from(dialogs[0].id().clone()),
+            dialogs[0].node().label().map(str::to_owned),
+        );
+        *cache = ui.into_cache();
+        found
+    };
+    let (first, name) = read("Delete it?", &mut cache);
+    assert_eq!(name.as_deref(), Some("Delete it?"));
+    let (second, name) = read("Delete them all?", &mut cache);
+    assert_eq!(name.as_deref(), Some("Delete them all?"));
+    assert_eq!(first, second);
+}

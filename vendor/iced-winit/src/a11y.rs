@@ -173,38 +173,56 @@ pub(crate) fn tree_update(
 /// that focus returns there unchanged when the modal goes. Its reader must
 /// still be in the modal, as ARIA asks of a modal's author, so the modal
 /// node itself is published as focused; it names its highlighted item as
-/// its active descendant. A window shows at most one such modal at a time;
-/// were there several, the last found would hold it.
+/// its active descendant. Of several, as an open list in a dialog, the inner
+/// one holds it, and of others the last found.
 fn modal_focus(widgets: &iced_accessibility::A11yTree, focus: NodeId) -> Option<NodeId> {
     let nodes = || widgets.root().iter().chain(widgets.children());
-    let modal = nodes()
+    let modals: Vec<NodeId> = nodes()
         .filter(|node| node.node().is_modal() && !node.node().is_hidden())
-        .last()
-        .map(|node| NodeId::from(node.id().clone()))?;
-    // A control inside the modal that has widget focus keeps it.
+        .map(|node| NodeId::from(node.id().clone()))
+        .collect();
+    if modals.is_empty() {
+        return None;
+    }
     let children: std::collections::HashMap<NodeId, &[NodeId]> = nodes()
         .map(|node| (NodeId::from(node.id().clone()), node.node().children()))
         .collect();
-    let mut pending = vec![modal];
-    while let Some(node) = pending.pop() {
-        if node == focus {
-            return None;
+    // Whether something beneath `modal` answers to `wanted`.
+    let holds = |modal: NodeId, wanted: &dyn Fn(NodeId) -> bool| {
+        let mut pending = children.get(&modal).copied().unwrap_or_default().to_vec();
+        while let Some(node) = pending.pop() {
+            if wanted(node) {
+                return true;
+            }
+            pending.extend(children.get(&node).copied().unwrap_or_default());
         }
-        pending.extend(children.get(&node).copied().unwrap_or_default());
-    }
-    Some(modal)
+        false
+    };
+    let modal = modals
+        .iter()
+        .copied()
+        .rfind(|modal| !holds(*modal, &|node| modals.contains(&node)))?;
+    // The modal itself, or a control inside it, that has widget focus keeps it.
+    (modal != focus && !holds(modal, &|node| node == focus)).then_some(modal)
 }
 
 /// cagents patch: which surfaces tell the reader they have focus.
 ///
 /// A reader hears focus only from a surface that says it is focused, and a
-/// surface says so when the platform gives it the keyboard. A popup whose
-/// keys its window steers, such as a menu kept from taking the keyboard so
-/// its page keeps its selection, never has it; so while a popup's tree holds
-/// the reader's focus on a modal (see [`modal_focus`]), it is the focused
-/// one in its focused window's stead. When it lets go or closes, its window
-/// is focused again, which brings the reader back to the window's focused
-/// control.
+/// surface says so when the platform gives it the keyboard. Two kinds of popup
+/// have the reader's attention without it, and are the focused surface in
+/// their window's stead while its window, or a popup of it, has the keyboard:
+///
+/// - one its window's keys are routed to (see
+///   [`KeyboardGrabs`](crate::platform_specific)), such as a dialog or a
+///   command palette, whose own control is the one being typed into;
+/// - one whose tree holds the reader's focus on a modal (see
+///   [`modal_focus`]), such as a menu whose keys its window steers.
+///
+/// Where there are several, it is the one that became so last, as a list
+/// opened from a dialog is. When that one lets go or closes, the one before
+/// it is focused again, or the window, which brings the reader back to its
+/// focused control.
 #[derive(Debug, Default)]
 pub(crate) struct HostFocus {
     /// Each popup's window.
@@ -213,6 +231,11 @@ pub(crate) struct HostFocus {
     keyboard: std::collections::HashSet<core::window::Id>,
     /// The popups whose tree holds the reader's focus on a modal.
     claims: std::collections::HashSet<core::window::Id>,
+    /// The popups their windows' keys are routed to.
+    routed: std::collections::HashSet<core::window::Id>,
+    /// The popups in either set, in the order they came to be focused in
+    /// their windows' stead.
+    stand_ins: Vec<core::window::Id>,
     /// What each surface was last told.
     told: std::collections::HashMap<core::window::Id, bool>,
 }
@@ -229,10 +252,17 @@ impl HostFocus {
 
     /// Forgets surface `id`, whose adapter is gone.
     pub(crate) fn remove(&mut self, id: core::window::Id) {
+        self.release(id);
         let _ = self.owners.remove(&id);
         let _ = self.keyboard.remove(&id);
-        let _ = self.claims.remove(&id);
         let _ = self.told.remove(&id);
+    }
+
+    /// Popup `id` is closing, so it stands in for its window no longer.
+    pub(crate) fn release(&mut self, id: core::window::Id) {
+        let _ = self.claims.remove(&id);
+        let _ = self.routed.remove(&id);
+        self.stand_ins.retain(|popup| *popup != id);
     }
 
     /// The platform gave surface `id` the keyboard or took it.
@@ -249,24 +279,34 @@ impl HostFocus {
     pub(crate) fn claims(&mut self, id: core::window::Id, claims: bool) {
         if claims && self.owners.contains_key(&id) {
             let _ = self.claims.insert(id);
-        } else {
-            let _ = self.claims.remove(&id);
+            if !self.stand_ins.contains(&id) {
+                self.stand_ins.push(id);
+            }
+        } else if self.claims.remove(&id) && !self.routed.contains(&id) {
+            self.stand_ins.retain(|popup| *popup != id);
+        }
+    }
+
+    /// The keys of popup `id`'s window go to it from now on, ahead of any
+    /// other popup they went to.
+    pub(crate) fn routes(&mut self, id: core::window::Id) {
+        if self.owners.contains_key(&id) {
+            let _ = self.routed.insert(id);
+            self.stand_ins.retain(|popup| *popup != id);
+            self.stand_ins.push(id);
         }
     }
 
     fn focused(&self, id: core::window::Id) -> bool {
-        match self.owners.get(&id) {
-            Some(owner) => {
-                self.keyboard.contains(&id)
-                    || (self.claims.contains(&id) && self.keyboard.contains(owner))
+        // A compositor may move the keyboard to a popup late or not at all,
+        // so what has it stands for its window and every popup of it.
+        let window = |id: &core::window::Id| self.owners.get(id).copied().unwrap_or(*id);
+        let own = window(&id);
+        match self.stand_ins.iter().rfind(|popup| window(popup) == own) {
+            Some(stand_in) => {
+                *stand_in == id && self.keyboard.iter().any(|held| window(held) == own)
             }
-            None => {
-                self.keyboard.contains(&id)
-                    && !self
-                        .claims
-                        .iter()
-                        .any(|popup| self.owners.get(popup) == Some(&id))
-            }
+            None => self.keyboard.contains(&id),
         }
     }
 
@@ -364,6 +404,46 @@ mod tests {
     }
 
     #[test]
+    fn a_popup_that_gets_its_windows_keys_is_focused_in_its_stead() {
+        let (window, dialog, list) = (
+            core::window::Id::unique(),
+            core::window::Id::unique(),
+            core::window::Id::unique(),
+        );
+        let mut host = HostFocus::default();
+        let all = [window, dialog, list];
+        host.add(window, None);
+        host.keyboard(window, true);
+        assert_eq!(host.changes(all), vec![(window, true)]);
+        // A dialog, whose tree has its own focused control and no steered modal.
+        host.add(dialog, Some(window));
+        host.routes(dialog);
+        assert_eq!(host.changes(all), vec![(window, false), (dialog, true)]);
+        // A list opened from it speaks until it closes, wherever the
+        // compositor has the keyboard by then.
+        host.add(list, Some(window));
+        host.claims(list, true);
+        assert_eq!(host.changes(all), vec![(dialog, false), (list, true)]);
+        host.keyboard(window, false);
+        host.keyboard(dialog, true);
+        assert_eq!(host.changes(all), vec![]);
+        host.release(list);
+        assert_eq!(host.changes(all), vec![(list, false), (dialog, true)]);
+        host.remove(list);
+        // A dialog whose modal lets go still has the keys.
+        host.claims(dialog, true);
+        host.claims(dialog, false);
+        assert_eq!(host.changes(all), vec![]);
+        // Another application's window takes the keyboard and gives it back.
+        host.keyboard(dialog, false);
+        assert_eq!(host.changes(all), vec![(dialog, false)]);
+        host.keyboard(window, true);
+        assert_eq!(host.changes(all), vec![(dialog, true)]);
+        host.release(dialog);
+        assert_eq!(host.changes(all), vec![(dialog, false), (window, true)]);
+    }
+
+    #[test]
     fn a_modal_holds_the_readers_focus_while_widget_focus_stays_beneath() {
         let root = core::id::window_node_id();
         let (field, list, option) = (Id::unique(), Id::unique(), Id::unique());
@@ -389,6 +469,30 @@ mod tests {
         );
         assert_eq!(update.focus, node(&option));
         assert!(!modal_holds_focus(&update));
+
+        // A list open in a dialog holds it rather than the dialog, which has
+        // it again once the list lets go.
+        let dialog = Id::unique();
+        let in_dialog = |content| {
+            let mut node = Node::new(Role::Dialog);
+            node.set_modal();
+            let dialog = iced_accessibility::A11yNode::new(node, dialog.clone());
+            A11yTree::node_with_child_tree(
+                iced_accessibility::A11yNode::new(Node::new(Role::Group), Id::unique()),
+                A11yTree::node_with_child_tree(dialog, content),
+            )
+        };
+        let content = modal_over_field(&field, &list, &option);
+        let update =
+            tree_update(root, String::new(), in_dialog(content), Some(field.clone()), 1.0);
+        assert_eq!(update.focus, node(&list));
+        let content = A11yTree::leaf(Node::new(Role::TextInput), field.clone());
+        let update =
+            tree_update(root, String::new(), in_dialog(content), Some(field.clone()), 1.0);
+        assert_eq!(update.focus, node(&field));
+        let content = A11yTree::leaf(Node::new(Role::TextInput), field.clone());
+        let update = tree_update(root, String::new(), in_dialog(content), None, 1.0);
+        assert_eq!(update.focus, node(&dialog));
 
         // Once the modal goes, the reader is back on the field.
         let update = tree_update(

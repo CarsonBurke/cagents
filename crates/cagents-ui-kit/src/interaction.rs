@@ -1,6 +1,11 @@
 //! Shell effects and input layers that retain native accessibility trees.
 
-use std::{borrow::Cow, cell::RefCell, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    cell::{OnceCell, RefCell},
+    sync::Arc,
+    time::Duration,
+};
 
 use cosmic::cosmic_theme::{Component, Container, palette::Srgba};
 use cosmic::iced::advanced::Renderer as _;
@@ -1587,6 +1592,19 @@ pub fn focus_scope<'a, Message: 'a>(
     .into()
 }
 
+/// Tells a screen reader that `content` is a dialog, named by its title, the
+/// first words in it. The reader hears the title as the keyboard comes in, and
+/// is kept in the dialog while the keyboard is on none of its controls.
+pub fn dialog<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::Dialog,
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
 /// Keeps Tab and Shift+Tab moving keyboard focus among the controls inside
 /// `content`, wrapping at either end, for a form drawn over the window, such
 /// as a page of the command palette, whose last field would otherwise hand
@@ -3045,6 +3063,8 @@ enum Kind {
         radio: bool,
     },
     KeyboardModal,
+    /// A dialog to a screen reader: see [`dialog`].
+    Dialog,
     UnclaimedKey(Focus),
     /// Says where the keyboard goes when the control goes away.
     Passing(Passing),
@@ -3278,6 +3298,7 @@ pub(crate) fn open_tooltips(tree: &tree::Tree) -> usize {
 struct AnimationDriverTag;
 struct OpaqueTag;
 struct PressedTag;
+struct DialogTag;
 struct KeyboardModalTag;
 struct FocusScopeTag;
 struct SpacePressesTag;
@@ -3544,6 +3565,9 @@ struct State {
     focused: bool,
     now: Instant,
     faded: RefCell<Option<FadedTheme>>,
+    /// The node a [`Kind::Dialog`] is to a screen reader, the same for as long
+    /// as it is shown.
+    dialog: OnceCell<Box<Id>>,
 }
 
 impl Default for State {
@@ -3565,6 +3589,7 @@ impl Default for State {
             focused: true,
             now: Instant::now(),
             faded: RefCell::new(None),
+            dialog: OnceCell::new(),
         }
     }
 }
@@ -3729,6 +3754,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::Opaque => tree::Tag::of::<OpaqueTag>(),
             Kind::Pressed { .. } => tree::Tag::of::<PressedTag>(),
             Kind::KeyboardModal => tree::Tag::of::<KeyboardModalTag>(),
+            Kind::Dialog => tree::Tag::of::<DialogTag>(),
             Kind::FocusScope { .. } => tree::Tag::of::<FocusScopeTag>(),
             Kind::SpacePresses => tree::Tag::of::<SpacePressesTag>(),
             Kind::ContextMenu => tree::Tag::of::<ContextMenuTag>(),
@@ -4825,6 +4851,30 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 });
             }
         }
+        if matches!(self.kind, Kind::Dialog) {
+            use iced_accessibility::accesskit::{Node, Rect, Role};
+            let bounds = layout.bounds() - layout.virtual_offset();
+            let mut node = Node::new(Role::Dialog);
+            node.set_modal();
+            node.set_bounds(Rect::new(
+                f64::from(bounds.x),
+                f64::from(bounds.y),
+                f64::from(bounds.x + bounds.width),
+                f64::from(bounds.y + bounds.height),
+            ));
+            if let Some(title) = first_words(&accessible) {
+                node.set_label(title);
+            }
+            let id = tree
+                .state
+                .downcast_ref::<State>()
+                .dialog
+                .get_or_init(|| Box::new(Id::unique()));
+            return iced_accessibility::A11yTree::node_with_child_tree(
+                iced_accessibility::A11yNode::new(node, (**id).clone()),
+                accessible,
+            );
+        }
         accessible
     }
     fn drag_destinations(
@@ -4850,6 +4900,35 @@ impl<'a, Message: 'a> From<Effect<'a, Message>> for Element<'a, Message> {
     fn from(effect: Effect<'a, Message>) -> Self {
         Self::new(effect)
     }
+}
+
+/// The first words shown in `content`, in reading order, besides what a button
+/// says.
+fn first_words(content: &iced_accessibility::A11yTree) -> Option<&str> {
+    use iced_accessibility::accesskit::{NodeId, Role};
+    let nodes: std::collections::HashMap<NodeId, _> = content
+        .root()
+        .iter()
+        .chain(content.children())
+        .map(|node| (NodeId::from(node.id().clone()), node.node()))
+        .collect();
+    let mut pending: Vec<NodeId> = content
+        .root()
+        .iter()
+        .rev()
+        .map(|node| NodeId::from(node.id().clone()))
+        .collect();
+    while let Some(id) = pending.pop() {
+        let Some(node) = nodes.get(&id) else { continue };
+        match node.role() {
+            Role::Button => {}
+            Role::Paragraph if node.label().is_some_and(|words| !words.trim().is_empty()) => {
+                return node.label();
+            }
+            _ => pending.extend(node.children().iter().rev()),
+        }
+    }
+    None
 }
 
 // Keep the wrapper anonymous: giving it its child's ID would register two
