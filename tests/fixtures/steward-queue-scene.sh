@@ -83,9 +83,9 @@ cmd_queue() {
     taken question perf/lazy-projections
     taken working refactor/style-parser --merge
     rm -f -- "$frames"
-    mark fix/geocoder-misses --merge
+    mark fix/seam-rounding --merge
     mark perf/label-cache-b
-    mark fix/seam-rounding
+    mark feat/vector-tiles
     evidence cli work steward
 }
 
@@ -94,7 +94,7 @@ cmd_check() {
     id=$(evidence cli --json automation list |
         jq -er --arg name "$name" '.data.automations[] | select(.name == $name) | .id')
     runs=$(evidence cli --json automation history "$id" | jq -c '[.data.history.firings[]
-        | {item: .trigger.steward_queue.item, attempt: .trigger.steward_queue.attempt, state}]')
+        | {work: .trigger.steward_queue.work, attempt: .trigger.steward_queue.attempt, state}]')
     printf '%s\n' "$runs"
     jq -e --argjson count "$1" \
         'length == $count and ([.[].attempt] | unique | length) == $count' <<<"$runs" >/dev/null

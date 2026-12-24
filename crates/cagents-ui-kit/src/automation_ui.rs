@@ -4525,8 +4525,14 @@ impl State {
                                     // An item's own worktree, where it has
                                     // one, is where its agent starts.
                                     When::StewardQueue { scope, at_once } => format!(
-                                        "Takes items {}, up to {at_once} at once · Those without a worktree run in {directory}",
-                                        scope.label().to_lowercase()
+                                        "Takes items {}, up to {at_once} at once · Those without a worktree run in {directory}{}",
+                                        scope.label().to_lowercase(),
+                                        match scope {
+                                            PromptScope::Everywhere => {
+                                                ", or in their own project’s folder"
+                                            }
+                                            PromptScope::Project => "",
+                                        }
                                     ),
                                 }
                             }))
