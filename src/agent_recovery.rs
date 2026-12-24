@@ -1010,7 +1010,9 @@ pub enum CodexConversationRefusal {
 #[cfg(feature = "host")]
 pub fn codex_live_conversation(process: &AgentProcess) -> Result<String, CodexConversationRefusal> {
     let view = ProcessView::native(process.pid);
-    let identity = process_runtime_identity(&view, process.pid, &process.launch, process.start);
+    // By its command line, as it was recognized: the executable can be named
+    // for its platform, or be gone since an update replaced it.
+    let identity = process_runtime_identity(&view, process.pid, &process.recovery, process.start);
     // What a reused pid holds is another process's.
     if view.identity().map(|(_, start)| start) != Some(process.start) {
         return Err(CodexConversationRefusal::Unclear);
@@ -1924,6 +1926,25 @@ pub fn native_environment(
         return Err("The source process changed while reading its execution environment".into());
     }
     Ok((durable, environment))
+}
+
+/// The first setting of `execution`, the environment [`native_environment`]
+/// read, that decides an agent's account or how it runs and that a
+/// conversation keeping `kept` would not have when this daemon starts it.
+#[cfg(feature = "host")]
+pub fn unkept_setting<'a>(
+    provider: Provider,
+    execution: &'a std::collections::BTreeMap<String, String>,
+    kept: &std::collections::BTreeMap<String, String>,
+) -> Option<&'a str> {
+    let inherited = fresh_native_environment(provider, false);
+    execution
+        .iter()
+        // How Codex was installed, which its npm launcher tells its child.
+        .filter(|(name, _)| !name.starts_with("CODEX_MANAGED_"))
+        .filter(|(name, value)| !value.is_empty() && return_environment_key(provider, name))
+        .find(|(name, value)| kept.get(*name).or_else(|| inherited.get(*name)) != Some(*value))
+        .map(|(name, _)| name.as_str())
 }
 
 #[cfg(feature = "host")]

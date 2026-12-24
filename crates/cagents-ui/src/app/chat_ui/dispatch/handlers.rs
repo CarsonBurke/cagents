@@ -1,7 +1,7 @@
 use super::*;
 
 impl Cagents {
-    pub(super) fn handle_chat_switch(&mut self, card: CardId) -> Task<Message> {
+    pub(in crate::app::chat_ui) fn handle_chat_switch(&mut self, card: CardId) -> Task<Message> {
         if let Some(reason) = self.chat_switch_blocker(card) {
             self.status = Some(
                 if self.chat_start_pending(card)

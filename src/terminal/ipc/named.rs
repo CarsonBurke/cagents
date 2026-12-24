@@ -218,7 +218,7 @@ impl Operation for ChatContinueOn {
 }
 
 /// Ends the Codex that a person runs by hand in `terminal`, so that its
-/// conversation can go on in chat, as quitting it there would. Codex run that
+/// conversation can go on in chat. The rest of the terminal ends with it. Codex run that
 /// way keeps its conversation in its own process, which chat can't join. The
 /// daemon refuses, and leaves it running, while it works or where it can't
 /// tell which one conversation it holds.

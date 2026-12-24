@@ -12,6 +12,13 @@ use crate::{
     terminal_ipc::ProtocolErrorCode,
 };
 
+impl State {
+    /// Whether a Codex is being ended for its conversation to open in chat.
+    pub(in crate::app) fn awaits_ended_codex(&self) -> bool {
+        !self.ending_codex.is_empty()
+    }
+}
+
 impl Cagents {
     /// Has the daemon end the Codex in `card`'s terminal, for its conversation
     /// to go on in chat.

@@ -11,7 +11,7 @@ use crate::{
     agent::ActivityState,
     model::agent_recovery::{
         AgentProcess, CodexConversationRefusal, bind_session, codex_live_conversation,
-        hint_from_launch,
+        hint_from_launch, native_environment, recipe_from_hint, unkept_setting,
     },
     terminal::TerminalHandle,
 };
@@ -21,6 +21,21 @@ use crate::{
 mod tests;
 
 const WORKING: &str = "Codex is working in this terminal. Switch once it has finished.";
+const OPTIONS: &str = "This Codex was started with options chat can't use, so it stays a terminal.";
+/// Options that decide what Codex may do or how it is set up. Chat resumes a
+/// conversation under the account's own configuration, which can allow more.
+/// It leaves out `--dangerously-bypass-approvals-and-sandbox`: chat asks where
+/// that Codex didn't.
+const OWN_PERMISSIONS: [&str; 8] = [
+    "--sandbox",
+    "-s",
+    "--ask-for-approval",
+    "-a",
+    "--config",
+    "-c",
+    "--profile",
+    "-p",
+];
 const NOT_CODEX: &str = "Codex isn't running in the foreground of this terminal.";
 
 /// Ends the Codex of `terminal` and answers with what resumes its
@@ -29,20 +44,22 @@ pub(in crate::host) fn end_codex(
     host: &SharedHost,
     terminal: TerminalId,
 ) -> Result<String, ProtocolError> {
-    let handle = {
+    let (handle, explicit) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         // A chat's own terminal view shares its server, and switches to it.
         if state.chats.contains_key(&terminal) {
             return Err(error("This terminal already belongs to a chat"));
         }
-        state
+        let record = state
             .terminals
             .get(&terminal)
-            .ok_or_else(|| error("This terminal no longer exists"))?
-            .handle
-            .clone()
+            .ok_or_else(|| error("This terminal no longer exists"))?;
+        (
+            record.handle.clone(),
+            record.session.launch.environment.clone(),
+        )
     };
-    let seen = Conversation::of(&handle)?;
+    let seen = Conversation::of(&handle, &explicit)?;
     seen.require_startable(host)?;
     // Freeze exactly its processes before the last look at what they do.
     // Dropping the guard on any refusal lets them go on.
@@ -54,13 +71,18 @@ pub(in crate::host) fn end_codex(
             "This terminal also runs something else. Finish that first, then switch.",
         ));
     }
-    if Conversation::of(&handle)? != seen {
+    if Conversation::of(&handle, &explicit)? != seen {
         return Err(retryable_unavailable(
             "This terminal's conversation changed while it was read. Switch again.",
         ));
     }
     remember(host, terminal, &handle, &seen.hint)?;
-    stop_source(&handle, &mut frozen)?;
+    stop_source(&handle, &mut frozen).map_err(|failure| {
+        tracing::warn!(%terminal, error = %failure.message, "Codex didn't end for chat");
+        retryable_unavailable(
+            "Codex hasn't ended yet, so its chat can't open. Try again in a moment.",
+        )
+    })?;
     Ok(seen.hint)
 }
 
@@ -73,7 +95,11 @@ struct Conversation {
 }
 
 impl Conversation {
-    fn of(handle: &TerminalHandle) -> Result<Self, ProtocolError> {
+    /// `explicit` is what the terminal's own launch set in its environment.
+    fn of(
+        handle: &TerminalHandle,
+        explicit: &BTreeMap<String, String>,
+    ) -> Result<Self, ProtocolError> {
         let observation = handle
             .observe_conversation()
             .map_err(retryable_unavailable)?;
@@ -87,6 +113,11 @@ impl Conversation {
             return Err(error(
                 "This Codex keeps its conversation on another server, so chat can't take it over.",
             ));
+        }
+        if let Some(option) = own_permission(&process.launch.arguments) {
+            return Err(error(format!(
+                "This Codex was started with {option}, which its chat wouldn't keep, so it stays a terminal."
+            )));
         }
         let id = codex_live_conversation(&process).map_err(|refusal| {
             retryable_unavailable(match refusal {
@@ -115,16 +146,19 @@ impl Conversation {
                 ));
             }
         }
-        let recipe = bind_session(&process.recovery, &id).ok_or_else(|| {
-            unavailable(
-                "This Codex was started with options chat can't use, so it stays a terminal.",
-            )
-        })?;
-        let hint = hint_from_launch(&recipe).ok_or_else(|| {
-            unavailable(
-                "This Codex was started with options chat can't use, so it stays a terminal.",
-            )
-        })?;
+        let mut recipe =
+            bind_session(&process.recovery, &id).ok_or_else(|| unavailable(OPTIONS))?;
+        let (durable, execution) =
+            native_environment(&process, explicit, None).map_err(unavailable)?;
+        recipe.environment = durable;
+        let hint = hint_from_launch(&recipe).ok_or_else(|| unavailable(OPTIONS))?;
+        // The window starts the chat from the hint alone.
+        let recipe = recipe_from_hint(&hint).ok_or_else(|| unavailable(OPTIONS))?;
+        if let Some(name) = unkept_setting(Provider::Codex, &execution, &recipe.environment) {
+            return Err(error(format!(
+                "This Codex uses {name} from its shell, which its chat wouldn't have, so it stays a terminal."
+            )));
+        }
         Ok(Self {
             process,
             launch: chat::Launch {
@@ -140,6 +174,7 @@ impl Conversation {
     /// Checks what a start would refuse anyway, while there is still a
     /// terminal to keep.
     fn require_startable(&self, host: &SharedHost) -> Result<(), ProtocolError> {
+        capacity::require_available(&host.lock().unwrap_or_else(|p| p.into_inner()))?;
         super::super::account_lifecycle::ensure_launch(
             host,
             &self.launch.recipe.working_directory,
@@ -155,6 +190,18 @@ impl Conversation {
         .map(drop)
         .map_err(setup_error)
     }
+}
+
+/// The first of [`OWN_PERMISSIONS`] in `arguments`.
+fn own_permission(arguments: &[String]) -> Option<&str> {
+    arguments
+        .iter()
+        .map(|argument| {
+            argument
+                .split_once('=')
+                .map_or(argument.as_str(), |(flag, _)| flag)
+        })
+        .find(|flag| OWN_PERMISSIONS.contains(flag))
 }
 
 /// Keeps the conversation with the terminal, so that it is still at hand if

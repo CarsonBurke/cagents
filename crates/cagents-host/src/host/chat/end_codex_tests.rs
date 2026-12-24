@@ -17,7 +17,8 @@ const STARTED: &str = r#"{"type":"event_msg","payload":{"type":"task_started"}}"
 const COMPLETE: &str = r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#;
 
 /// A Codex home whose stand-in CLI holds open, as Codex does, the rollouts of
-/// the conversations it is given.
+/// the conversations it is given. Its executable isn't named for Codex, as an
+/// updated or packaged one's may not be.
 struct Home(PathBuf);
 
 impl Home {
@@ -31,7 +32,7 @@ while read -r rollout; do
     eval \"exec $fd>>\\\"\\$rollout\\\"\"
     fd=$((fd + 1))
 done < \"$HOME/holds\"
-exec -a \"$0\" /bin/cat
+exec -a \"$0\" /bin/cat \"$@\"
 ",
         )
         .unwrap();
@@ -57,6 +58,17 @@ exec -a \"$0\" /bin/cat
 
     /// Runs Codex by hand in a new terminal, with `threads` open.
     fn run(&self, host: &SharedHost, threads: &[&str]) -> (TerminalId, TerminalHandle) {
+        self.run_with(host, threads, &[], &[])
+    }
+
+    /// [`Self::run`] with `arguments`, and `environment` in its shell.
+    fn run_with(
+        &self,
+        host: &SharedHost,
+        threads: &[&str],
+        arguments: &[&str],
+        environment: &[(&str, &str)],
+    ) -> (TerminalId, TerminalHandle) {
         let holds: String = threads
             .iter()
             .map(|thread| format!("{}\n", self.rollout(thread).display()))
@@ -64,12 +76,13 @@ exec -a \"$0\" /bin/cat
         std::fs::write(self.0.join("home/holds"), holds).unwrap();
         let launch = LaunchRecipe {
             program: self.0.join("bin/codex").to_str().unwrap().into(),
-            arguments: Vec::new(),
+            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
             working_directory: self.0.join("project"),
-            environment: BTreeMap::from([(
-                "HOME".into(),
-                self.0.join("home").to_str().unwrap().into(),
-            )]),
+            environment: [("HOME", self.0.join("home").to_str().unwrap())]
+                .iter()
+                .chain(environment)
+                .map(|&(name, value)| (name.into(), value.into()))
+                .collect(),
             unset_environment: Default::default(),
         };
         let id = TerminalId::new();
@@ -146,4 +159,65 @@ fn a_codex_run_by_hand_ends_for_chat_only_at_rest_on_one_conversation() {
     assert!(end_codex(&host, id).is_err(), "it ends once");
 
     crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+/// What the person gave Codex to run with is theirs to change: a chat that
+/// would run its conversation with other permissions or another account
+/// leaves it where it is.
+#[test]
+fn a_codex_whose_chat_would_run_otherwise_stays_a_terminal() {
+    const NAME: &str =
+        "host::chat::end_codex::tests::a_codex_whose_chat_would_run_otherwise_stays_a_terminal";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let home = Home::new(path.parent().unwrap());
+    host.lock().unwrap().register_client(CLIENT);
+    let thread = uuid::Uuid::new_v4().to_string();
+    home.record(&thread, COMPLETE);
+    for (arguments, environment, named) in [
+        // A value the stand-in reads its terminal from.
+        (&["-s", "/dev/stdin"][..], &[][..], "-s"),
+        (&[][..], &[("OPENAI_API_KEY", "key")][..], "OPENAI_API_KEY"),
+        (
+            &[][..],
+            &[("HTTPS_PROXY", "http://user:password@proxy.test:8080")][..],
+            "HTTPS_PROXY",
+        ),
+    ] {
+        let (id, handle) = home.run_with(&host, &[&thread], arguments, environment);
+        let refusal = end_codex(&host, id).unwrap_err();
+        assert!(refusal.message.contains(named), "{}", refusal.message);
+        assert!(!refusal.message.contains("password"));
+        assert!(!refusal.retryable);
+        assert!(!handle.is_completed(), "a refusal leaves Codex running");
+    }
+
+    // One chat too many is refused while there is still a terminal to keep.
+    let (id, handle) = home.run(&host, &[&thread]);
+    let capacity = std::mem::replace(&mut host.lock().unwrap().native_chat_capacity, 0);
+    let refusal = end_codex(&host, id).unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::ChatCapacity);
+    assert!(!handle.is_completed());
+    host.lock().unwrap().native_chat_capacity = capacity;
+    end_codex(&host, id).unwrap();
+    assert!(handle.is_completed());
+
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+#[test]
+fn an_option_is_read_in_either_spelling() {
+    let own = |arguments: &[&str]| {
+        let arguments: Vec<String> = arguments.iter().map(|&argument| argument.into()).collect();
+        own_permission(&arguments).map(str::to_owned)
+    };
+    assert_eq!(own(&["--sandbox=read-only"]).as_deref(), Some("--sandbox"));
+    assert_eq!(
+        own(&["--model", "gpt-5", "-a", "never"]).as_deref(),
+        Some("-a")
+    );
+    assert_eq!(own(&["--dangerously-bypass-approvals-and-sandbox"]), None);
+    assert_eq!(own(&["resume", "--search"]), None);
 }

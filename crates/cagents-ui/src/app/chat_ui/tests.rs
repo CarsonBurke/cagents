@@ -32994,7 +32994,13 @@ fn a_codex_ended_for_chat_continues_its_conversation_in_its_place() {
         terminal.launch.program = "bash".into();
         terminal.launch.arguments.clear();
         terminal.launch.working_directory = directory.path().to_path_buf();
-        terminal.resume_hint = Some(codex_hint());
+        // Recognized there, without a conversation the window knows of.
+        terminal.resume_hint =
+            crate::model::agent_recovery::observed_hint_from_launch(&crate::model::LaunchRecipe {
+                program: "codex".into(),
+                arguments: Vec::new(),
+                ..terminal.launch.clone()
+            });
         terminal.continuity = TerminalContinuity::Live {
             host_session_id: crate::model::HostSessionId::new("host"),
             boot_id: crate::model::BootId::new("boot"),
@@ -33004,6 +33010,8 @@ fn a_codex_ended_for_chat_continues_its_conversation_in_its_place() {
 
         let _ = app.update(Message::ChatUi(Action::Switch(card)));
         assert!(app.codex_ending_for_chat(card));
+        assert!(app.refuse_busy_resume(), "nothing opens before it does");
+        app.status = None;
         if heard_first {
             app.retire_ended_terminal(card, 137, Some("Killed"), false);
             assert!(app.terminal_switch_progress(card).is_some());
