@@ -2490,7 +2490,9 @@ impl<Message> TerminalWidget<Message> {
     }
 
     /// The composition target published to the shell while this terminal holds
-    /// the keyboard: the cursor's own cell.
+    /// the keyboard: the cursor's own cell, or the nearest one along the
+    /// bottom edge while that cell is scrolled out of view or not known.
+    /// Composing stays possible either way, since the terminal takes the text.
     ///
     /// The preedit rides along rather than being drawn here. The shell paints
     /// it against this rectangle, which is exactly where the committed text
@@ -2506,10 +2508,13 @@ impl<Message> TerminalWidget<Message> {
         if self.read_only || !self.model_focused || state.a11y.borrow().review {
             return InputMethod::Disabled;
         }
-        let Some(caret) = snapshot
+        let (column, row) = snapshot
             .cursor
-            .and_then(|caret| geometry.cell_bounds(caret.column, caret.row))
-        else {
+            .map_or((0, u16::MAX), |caret| (caret.column, caret.row));
+        let Some(caret) = geometry.cell_bounds(
+            column.min(geometry.columns.saturating_sub(1)),
+            row.min(geometry.rows.saturating_sub(1)),
+        ) else {
             return InputMethod::Disabled;
         };
         InputMethod::Enabled {

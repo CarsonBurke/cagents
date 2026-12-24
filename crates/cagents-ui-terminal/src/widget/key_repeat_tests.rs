@@ -11,7 +11,13 @@ fn widget(peer: &Peer) -> TerminalWidget<()> {
         .model_focused(true)
 }
 
-fn dispatch(widget: &mut TerminalWidget<()>, tree: &mut Tree, renderer: &Renderer, event: Event) {
+/// Hands the widget one event, and returns the input method it asked for.
+fn dispatch(
+    widget: &mut TerminalWidget<()>,
+    tree: &mut Tree,
+    renderer: &Renderer,
+    event: Event,
+) -> InputMethod {
     let size = Size::new(640.0, 320.0);
     let layout = layout::Node::new(size);
     let mut messages = Vec::new();
@@ -26,6 +32,7 @@ fn dispatch(widget: &mut TerminalWidget<()>, tree: &mut Tree, renderer: &Rendere
         &mut shell,
         &Rectangle::with_size(size),
     );
+    shell.input_method().clone()
 }
 
 fn down(
@@ -92,8 +99,8 @@ impl Mounted {
         mounted
     }
 
-    fn send(&mut self, event: Event) {
-        dispatch(&mut self.widget, &mut self.tree, &self.renderer, event);
+    fn send(&mut self, event: Event) -> InputMethod {
+        dispatch(&mut self.widget, &mut self.tree, &self.renderer, event)
     }
 
     fn state(&mut self) -> &mut WidgetState {
@@ -348,6 +355,58 @@ fn an_escape_repeat_neither_drops_a_selection_nor_reaches_the_program() {
     terminal.send(down(escape.clone(), Code::Escape, plain, true));
     terminal.send(up(escape, Code::Escape));
     assert_eq!(keys(&terminal.peer), []);
+}
+
+/// Text goes to the program whether or not its cursor shows, so an input
+/// method must stay open: closed, the first letters of a word go in raw.
+#[test]
+fn composing_stays_possible_while_the_cursor_is_hidden_or_out_of_view() {
+    use cagents::terminal::CursorSnapshot;
+    let mut terminal = Mounted::new();
+    let geometry = terminal
+        .widget
+        .geometry(Rectangle::with_size(Size::new(640.0, 320.0)));
+    let last_row = geometry.rows - 1;
+    let mut composes_at = |cursor: Option<(u16, u16)>, visible| {
+        let mut snapshot = (*terminal.widget.handle.frame()).clone();
+        snapshot.cursor = cursor.map(|(column, row)| CursorSnapshot {
+            column,
+            row,
+            shape: CursorShape::Block,
+            color: Rgb::default(),
+            visible,
+            blinking: false,
+        });
+        terminal.widget.snapshot_override = Some(Arc::new(snapshot));
+        match terminal.send(Event::Window(
+            window::Event::RedrawRequested(Instant::now()),
+        )) {
+            InputMethod::Enabled { cursor, .. } => Some(cursor),
+            InputMethod::Disabled => None,
+        }
+    };
+
+    assert_eq!(
+        composes_at(Some((3, 2)), false),
+        geometry.cell_bounds(3, 2),
+        "the program hides its cursor"
+    );
+    let bottom = geometry.cell_bounds(3, last_row);
+    assert!(bottom.is_some());
+    assert_eq!(
+        composes_at(Some((3, last_row + 40)), false),
+        bottom,
+        "the prompt is scrolled out of view"
+    );
+    assert_eq!(composes_at(None, false), geometry.cell_bounds(0, last_row));
+
+    terminal.widget.model_focused = false;
+    assert_eq!(
+        terminal.send(Event::Window(window::Event::RedrawRequested(
+            Instant::now(),
+        ))),
+        InputMethod::Disabled
+    );
 }
 
 /// The pane keeps counting its "Select all" requests while its widget is taken
