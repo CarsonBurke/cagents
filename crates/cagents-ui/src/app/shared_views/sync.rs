@@ -1268,7 +1268,7 @@ impl Cagents {
             return Some("the background service lists its pane in more than one channel");
         }
         if view.retired.contains(&card) {
-            return Some("its pane was closed in another window");
+            return Some("its pane was already closed");
         }
         if self.shared_views.quarantined.contains(&card) {
             return Some("its saved session is not the one its agent is running now");

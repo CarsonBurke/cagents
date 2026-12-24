@@ -37,6 +37,9 @@ const LAUNCHER_MARGIN: Duration = Duration::from_secs(5);
 /// leaves room for the line's prefix.
 const MAX_REPORT_BYTES: usize = crate::control::MAX_UI_LAUNCH_HANDSHAKE_BYTES - 128;
 const DETAILS_LABEL: &str = " Details: ";
+/// What [`crate::workspace_model::REGISTRY_UNAVAILABLE`], which only programs
+/// compare, means to a person.
+pub(super) const REGISTRY_UNREAD: &str = "the background service could not open its record of them";
 
 #[derive(Default)]
 pub(super) struct State {
@@ -452,8 +455,7 @@ impl Cagents {
         }
         if scan.registry_unavailable {
             return Err(StartupReport::Incomplete(format!(
-                "recovery-incomplete: saved panes reconnected, but your projects and channels could not be restored because {}. This window remains available with its own saved layout.",
-                crate::workspace_model::REGISTRY_UNAVAILABLE
+                "recovery-incomplete: saved panes reconnected, but your projects and channels could not be restored because {REGISTRY_UNREAD}. This window remains available with its own saved layout.",
             )));
         }
         Ok(None)
@@ -663,7 +665,7 @@ impl Cagents {
         if !out_of_step.is_empty() {
             let them = pronoun(out_of_step.len());
             sentences.push(format!(
-                "{} reconnected and can be used in this window, but your channels still list {them} under an earlier background service: {}.",
+                "{} reconnected and can be used in this window, but your channels still list {them} under a different background service: {}.",
                 saved_panes(out_of_step.len()),
                 self.startup_pane_names(out_of_step),
             ));
@@ -681,8 +683,7 @@ impl Cagents {
         }
         if self.shared_views.registry_unavailable {
             sentences.push(format!(
-                "Your projects and channels could not be restored because {}.",
-                crate::workspace_model::REGISTRY_UNAVAILABLE
+                "Your projects and channels could not be restored because {REGISTRY_UNREAD}."
             ));
         }
         sentences.join(" ")
@@ -1235,8 +1236,7 @@ impl Cagents {
         if let Some((scope, reason)) = self.shared_views_active_scope_hold_detail() {
             if self.shared_views.registry_unavailable {
                 return StartupReport::Incomplete(format!(
-                    "recovery-incomplete: your projects and channels could not be restored because {}. {notes}",
-                    crate::workspace_model::REGISTRY_UNAVAILABLE
+                    "recovery-incomplete: your projects and channels could not be restored because {REGISTRY_UNREAD}. {notes}"
                 ));
             }
             if !self.workspace_write_held()

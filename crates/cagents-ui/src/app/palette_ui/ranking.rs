@@ -189,7 +189,6 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
         ],
         Message::Sidebar(SidebarAction::MarkAllRead) => &["mark read", "clear unread"],
         Message::Sidebar(SidebarAction::OpenWork) => &["board", "work", "branches"],
-        Message::Sidebar(SidebarAction::ActivateRow(_)) => &["workspace"],
         _ => &[],
     }
 }
@@ -226,6 +225,8 @@ fn command_names(command: Command) -> &'static [&'static str] {
         Command::QuickChat => &["chat anywhere", "ask an agent", "new chat here"],
         Command::ToggleInspector => &["inspector", "details"],
         Command::OpenSettings => &["settings", "preferences", "options", "configuration"],
+        Command::CycleWorkspace(crate::workspace::FocusDirection::Right) => &["next workspace"],
+        Command::CycleWorkspace(crate::workspace::FocusDirection::Left) => &["previous workspace"],
         Command::OpenWorktrees => &["worktrees", "checkouts"],
         Command::ToggleCheckouts => &["checkouts", "show checkouts", "hide checkouts"],
         Command::OpenCandidates => &["candidates"],

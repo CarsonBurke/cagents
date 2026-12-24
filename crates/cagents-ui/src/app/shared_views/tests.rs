@@ -321,13 +321,13 @@ fn startup_scope_discovery_reuses_membership_and_rechecks_admission() {
     app.shared_views.initialized.remove(&scope);
     assert_eq!(
         app.shared_views_startup_hold(),
-        Some("the background service has not accepted its channel yet")
+        Some("the background service has not accepted its panes yet")
     );
     app.shared_views.initialized.insert(scope.clone());
     app.shared_views.seeding.insert(scope.clone());
     assert_eq!(
         app.shared_views_startup_hold(),
-        Some("its channel is still being restored")
+        Some("its panes are still being restored")
     );
     app.shared_views.seeding.remove(&scope);
     assert_eq!(app.shared_views_startup_hold(), None);
@@ -338,7 +338,7 @@ fn startup_scope_discovery_reuses_membership_and_rechecks_admission() {
     Arc::make_mut(&mut app.durable).channels.push(channel);
     assert_eq!(
         app.shared_views_startup_hold(),
-        Some("the background service has not accepted its channel yet")
+        Some("the background service has not accepted its panes yet")
     );
     assert_eq!(app.shared_views.scope_discovery_count.get(), before + 2);
 }
@@ -365,7 +365,7 @@ fn startup_scope_discovery_observes_new_worktree_view_at_the_same_sequence() {
     app.workspace_model.views.push(View::empty(scope.clone()));
     assert_eq!(
         app.shared_views_startup_hold(),
-        Some("the background service has not accepted its channel yet")
+        Some("the background service has not accepted its panes yet")
     );
     app.shared_views.initialized.insert(scope);
     assert_eq!(app.shared_views_startup_hold(), None);
@@ -13880,7 +13880,7 @@ fn view_scope_hold_checks_seeding_failures_and_blocked_before_uninitialized() {
     // Uninitialized alone falls through to the generic uninitialized reason.
     assert_eq!(
         view_scope_hold(&app.shared_views, std::iter::once(&scope)),
-        Some("the background service has not accepted its channel yet")
+        Some("the background service has not accepted its panes yet")
     );
 
     // Specific uninitialized states must take precedence over `!initialized`.
@@ -13895,7 +13895,7 @@ fn view_scope_hold_checks_seeding_failures_and_blocked_before_uninitialized() {
         .insert(scope.clone(), "disk full".into());
     assert_eq!(
         view_scope_hold(&app.shared_views, std::iter::once(&scope)),
-        Some("the background service refused its saved channel")
+        Some("the background service refused its saved panes")
     );
     let diagnostic = app.scope_hold_diagnostic(
         Some(&scope),
@@ -13908,7 +13908,7 @@ fn view_scope_hold_checks_seeding_failures_and_blocked_before_uninitialized() {
     app.shared_views.seeding.insert(scope.clone());
     assert_eq!(
         view_scope_hold(&app.shared_views, std::iter::once(&scope)),
-        Some("its channel is still being restored")
+        Some("its panes are still being restored")
     );
 }
 

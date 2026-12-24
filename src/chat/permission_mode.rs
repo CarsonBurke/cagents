@@ -155,7 +155,7 @@ fn generic_description(mode: &str) -> &str {
         "dontAsk" => "Block actions that are not already allowed",
         "bypassPermissions" | "yolo" => "Skip approval checks",
         "readOnly" => "Read files without changing them",
-        "workspaceWrite" => "Allow changes inside the project folder",
+        "workspaceWrite" => "Allow changes inside the chat's folder",
         _ => "Provider permission policy",
     }
 }
@@ -190,18 +190,18 @@ fn codex_pair(mode: &str) -> Option<(&'static str, &'static str)> {
         ),
         "untrusted/workspace-write" => (
             "Workspace write, ask before unknown commands",
-            "Allow changes inside the project folder; ask before any command not known to be safe",
+            "Allow changes inside the chat's folder; ask before any command not known to be safe",
         ),
         "on-request/workspace-write" => {
-            ("Workspace write", "Allow changes inside the project folder")
+            ("Workspace write", "Allow changes inside the chat's folder")
         }
         "on-failure/workspace-write" => (
             "Workspace write, ask on failure",
-            "Allow changes inside the project folder; ask to retry a failed command outside it",
+            "Allow changes inside the chat's folder; ask to retry a failed command outside it",
         ),
         "never/workspace-write" => (
             "Workspace write, never ask",
-            "Allow changes inside the project folder; refuse anything outside it without asking",
+            "Allow changes inside the chat's folder; refuse anything outside it without asking",
         ),
         "untrusted/danger-full-access" => (
             "Full access, ask before unknown commands",

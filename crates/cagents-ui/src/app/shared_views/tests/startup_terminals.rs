@@ -1040,7 +1040,7 @@ fn shared_agent_rows_attach_from_their_descriptor_when_the_daemon_has_no_registr
     }
     let report = window.app.startup_pane_check().unwrap_err();
     assert!(
-        report.contains(crate::workspace_model::REGISTRY_UNAVAILABLE),
+        report.contains(crate::app::startup_gate::REGISTRY_UNREAD),
         "reported for the missing registry, not left waiting for it: {report}"
     );
 }

@@ -959,7 +959,7 @@ impl Cagents {
         controls.extend([
             crate::ui_controls::button::secondary("Open another folder…")
                 .id(control_id("folder"))
-                .name("Choose another folder for this terminal")
+                .name("Open another project folder")
                 .on_press_maybe(
                     allows_command(&entry.authority, Command::Folder)
                         .then(|| action(Command::Folder)),

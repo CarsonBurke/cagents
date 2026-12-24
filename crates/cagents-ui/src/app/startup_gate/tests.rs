@@ -1903,10 +1903,7 @@ fn a_chat_with_the_store_unavailable_is_not_told_it_reopens_on_its_own() {
         report.contains("cannot reopen until your projects can load"),
         "{report}"
     );
-    assert!(
-        report.contains(crate::workspace_model::REGISTRY_UNAVAILABLE),
-        "{report}"
-    );
+    assert!(report.contains(super::REGISTRY_UNREAD), "{report}");
     assert!(!report.contains("on its own"), "{report}");
     assert!(!report.contains("Open it"), "{report}");
 }

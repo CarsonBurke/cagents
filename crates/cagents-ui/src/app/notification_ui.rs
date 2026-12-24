@@ -1167,7 +1167,7 @@ impl Cagents {
                 if !self.can_open_lifecycle_notice() {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "Finish any open edit or request, then find this automation in Automations.",
+                        "Close any open dialog and finish any open edit, then find this automation in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }

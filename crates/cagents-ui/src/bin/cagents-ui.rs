@@ -996,7 +996,7 @@ impl cosmic::Application for StartupWait {
             StartupWaitKind::Daemon => (
                 "Starting cagents".to_owned(),
                 "The background service is still starting. Your window opens as soon as it is ready.".to_owned(),
-                "Starting can take longer while it restores your sessions. Hiding this message does not stop cagents from opening.",
+                "Starting can take longer while it restores your chats and terminals. Hiding this message does not stop cagents from opening.",
             ),
             StartupWaitKind::Update => (
                 "Finishing the update".to_owned(),

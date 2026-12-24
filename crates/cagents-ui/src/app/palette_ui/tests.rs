@@ -1224,6 +1224,8 @@ fn what_is_typed_finds_what_it_means_first() {
         ("history", "Resume chat"),
         ("add project", "Open project folder"),
         ("new project", "Open project folder"),
+        ("next workspace", "Next channel or worktree"),
+        ("previous workspace", "Previous channel or worktree"),
         ("fix login", "Open channel: Fix the login page · cagents"),
         ("onboard", "Open channel: New onboarding · cagents"),
         ("fix-sidebar", "Open worktree: fix-sidebar · cagents"),
