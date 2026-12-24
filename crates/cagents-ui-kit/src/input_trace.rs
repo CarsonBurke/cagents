@@ -85,11 +85,30 @@ static SIDEBAR: LazyLock<Id> = LazyLock::new(|| Id::new("keyboard-place.sidebar"
 static SIDEBAR_POPOVER: LazyLock<Id> = LazyLock::new(|| Id::new("keyboard-place.sidebar-popover"));
 static INSPECTOR: LazyLock<Id> = LazyLock::new(|| Id::new("keyboard-place.inspector"));
 
+/// `content`, laid out and drawn as it is, telling operations that it is
+/// `part`.
+///
+/// Several panes can have their inspectors open at once, so the mark must not
+/// be the widget's own ID, by which the window finds a widget's state again:
+/// that has to be unique in the window. A container only reports its ID.
+fn marked<'a, Message: 'static>(
+    content: impl Into<Element<'a, Message>>,
+    part: &Id,
+) -> Element<'a, Message> {
+    let content = content.into();
+    let size = content.as_widget().size();
+    cosmic::widget::container(content)
+        .id(part.clone())
+        .width(size.width)
+        .height(size.height)
+        .into()
+}
+
 /// Marks `content` as the sidebar, for [`InputTrace::keyboard`].
 pub fn sidebar<'a, Message: 'static>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    cosmic::widget::id_container(content, SIDEBAR.clone()).into()
+    marked(content, &SIDEBAR)
 }
 
 /// Marks `content`, which the sidebar draws in a popover over the window, as
@@ -97,14 +116,14 @@ pub fn sidebar<'a, Message: 'static>(
 pub fn sidebar_popover<'a, Message: 'static>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    cosmic::widget::id_container(content, SIDEBAR_POPOVER.clone()).into()
+    marked(content, &SIDEBAR_POPOVER)
 }
 
 /// Marks `content` as a pane's inspector, for [`InputTrace::keyboard`].
 pub fn inspector<'a, Message: 'static>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    cosmic::widget::id_container(content, INSPECTOR.clone()).into()
+    marked(content, &INSPECTOR)
 }
 
 /// Handed to an operation by a text editor right after it reports itself as a
@@ -759,6 +778,59 @@ mod tests {
         // An overlay took this one.
         trace.record(&Event::Keyboard(chord.clone()));
         assert_eq!(trace.keyboard(&chord), KeyboardPlace::Pane);
+    }
+
+    /// Two panes can have their inspectors open at once. Each keeps its own
+    /// state, here the keyboard, when the window is built again.
+    #[test]
+    fn two_open_inspectors_keep_their_own_state() {
+        use cosmic::iced::advanced::{clipboard, widget::operation::focusable::focus};
+        use cosmic::widget::{button, column, text_input};
+
+        let [press, field]: [Id; 2] = std::array::from_fn(|_| Id::unique());
+        let trace = InputTrace::default();
+        let build = || {
+            observe(
+                column::with_children(vec![
+                    inspector(button::text("Press").id(press.clone()).on_press(())),
+                    inspector(text_input("", "text").id(field.clone()).on_input(|_| ())),
+                ]),
+                &trace,
+            )
+        };
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(400.0, 400.0));
+        let limits = layout::Limits::new(Size::ZERO, viewport.size());
+        let chord = pressed("f", keyboard::Modifiers::CTRL);
+        for (id, place) in [
+            (&press, KeyboardPlace::InspectorControl),
+            (&field, KeyboardPlace::InspectorField),
+        ] {
+            let mut window = build();
+            let mut tree = Tree::new(&window);
+            let node = window.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            window.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut focus::<()>(id.clone()),
+            );
+
+            let mut window = build();
+            tree.diff_isolated(&mut window);
+            let node = window.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            window.as_widget_mut().update(
+                &mut tree,
+                &Event::Keyboard(chord.clone()),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+            assert_eq!(trace.keyboard(&chord), place);
+        }
     }
 
     #[test]
