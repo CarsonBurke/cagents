@@ -218,13 +218,16 @@ impl Adapter for Codex {
             .ok_or("There is no known active Codex turn to steer")?
             .to_owned();
         let input = self.input(text, attachments)?;
+        let client = uuid::Uuid::new_v4().to_string();
         let mut step = Step::default();
         self.call(
             &mut step,
             "turn/steer",
-            json!({"threadId":self.thread,"expectedTurnId":turn,"input":input}),
+            json!({"threadId":self.thread,"expectedTurnId":turn,"clientUserMessageId":client,"input":input}),
             Pending::CourierSteer { turn },
         )?;
+        self.submissions
+            .sent(client, sent_request(&step, "turn/steer")?, None);
         Ok(step)
     }
 
@@ -348,7 +351,7 @@ impl Adapter for Codex {
                         if self.selection_dirty { params["model"] = json!(self.selected); params["effort"] = json!(self.reasoning); }
                         self.notification_revision = self.notification_revision.wrapping_add(1);
                         self.call(&mut step, "turn/start", params, Pending::Turn { revision: self.lifecycle_revision, notification_revision: self.notification_revision, model: self.selected.clone(), reasoning: self.reasoning.clone(), tier: self.service_tier.clone(), early: BTreeMap::new(), terminal_ids_overflowed: false })?;
-                        self.submissions.sent(client, sent_request(&step, "turn/start")?, input);
+                        self.submissions.sent(client, sent_request(&step, "turn/start")?, Some(input));
                         self.activity.set_reserved(true);
                         self.turn_boundary.retire();
                         step.notification_preview = Some(Default::default());
@@ -360,7 +363,7 @@ impl Adapter for Codex {
                         let turn = self.turn().ok_or("There is no known active Codex turn to steer")?;
                         self.call(&mut step, "turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"clientUserMessageId":client,"input":input}), Pending::Steer)?;
                         let request = sent_request(&step, "turn/steer")?;
-                        self.submissions.sent(client, request.clone(), input);
+                        self.submissions.sent(client, request.clone(), Some(input));
                         step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
                     }
                     PromptMode::Queue => {

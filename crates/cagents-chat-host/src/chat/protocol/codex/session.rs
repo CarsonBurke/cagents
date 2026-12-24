@@ -1312,6 +1312,7 @@ impl Codex {
                 .listed(std::mem::take(&mut self.queue_inputs));
             step.events
                 .push(Event::QueueChanged(std::mem::take(&mut self.queue_listing)));
+            self.tell_blocked_messages(step)?;
         }
         Ok(())
     }
@@ -1979,6 +1980,7 @@ impl Codex {
         self.activity.end_turn();
         self.activity.set_reserved(false);
         // Nothing more comes of what it had under way.
+        self.submissions = Default::default();
         self.stop_active_items(step);
         self.compaction_starting = false;
         if scoped

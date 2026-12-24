@@ -10084,9 +10084,12 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
     assert!(adapter.courier_steers());
     let sent = steer(&mut adapter);
     assert_eq!(sent.writes[0]["method"], "turn/steer");
+    let client = &sent.writes[0]["params"]["clientUserMessageId"];
+    assert!(client.is_string());
     assert_eq!(
         sent.writes[0]["params"],
-        json!({"threadId":"thread-exact","expectedTurnId":"active","input":[{"type":"text","text":"from a peer"}]})
+        json!({"threadId":"thread-exact","expectedTurnId":"active","clientUserMessageId":client,
+            "input":[{"type":"text","text":"from a peer"}]})
     );
     // Undecided until Codex answers, and one at a time.
     assert!(adapter.courier_steer_pending());

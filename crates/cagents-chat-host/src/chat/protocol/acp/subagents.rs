@@ -467,15 +467,17 @@ impl Subagents {
         let Ok(mut value) = serde_json::from_str::<Value>(input) else {
             return;
         };
+        let Some(fields) = value.as_object_mut() else {
+            return;
+        };
         let mut named = false;
-        let recipient = value.get_mut("Recipient").into_iter();
-        let mut agents: Vec<&mut Value> = recipient.collect();
-        if let Some(list) = value
-            .get_mut("ConversationIds")
-            .and_then(Value::as_array_mut)
-        {
-            agents.extend(list);
-        }
+        let agents = fields
+            .iter_mut()
+            .flat_map(|(field, value)| match (field.as_str(), value) {
+                ("Recipient", agent) => std::slice::from_mut(agent),
+                ("ConversationIds", Value::Array(agents)) => agents.as_mut_slice(),
+                _ => &mut [],
+            });
         for agent in agents {
             let Some(id) = agent.as_str() else { continue };
             let listed = if Some(id) == session {

@@ -1781,6 +1781,7 @@ fn omp_hub(input: &str, output: &str) -> Option<Coordination> {
                     .map(|job| job.id.into())
                     .collect();
             }
+            let silent = ended.iter().any(|job| job.body.is_empty());
             outcome.messages = ended
                 .into_iter()
                 .filter(|job| !job.body.is_empty())
@@ -1801,8 +1802,11 @@ fn omp_hub(input: &str, output: &str) -> Option<Coordination> {
             if agents.is_empty() {
                 return None;
             }
-            // What came back is said by the messages read out of it.
-            outcome.agent_states = !outcome.messages.is_empty();
+            // What came back is said by the messages read out of it, and the
+            // agents' own rows say which still run. No row says so of a
+            // command, or that one ended without a word.
+            outcome.agent_states =
+                !outcome.messages.is_empty() && !output.contains("` [bash] — ") && !silent;
             (
                 Kind::Act(Act::Wait {
                     agents: agents.clone(),
@@ -2988,7 +2992,9 @@ mod tests {
 
     #[test]
     fn antigravity_messages_and_managed_agents_are_read() {
-        let read = |name, input| native(Provider::Antigravity, "tool:m", name, input, "");
+        fn read(name: &str, input: &str) -> Option<Coordination> {
+            native(Provider::Antigravity, "tool:m", name, input, "")
+        }
         for (to, subagents) in [
             ("tool:call_1", vec!["tool:call_1"]),
             (
@@ -3315,6 +3321,11 @@ mod tests {
             ]
         );
         assert!(waited.output_is_agent_states());
+        // A command still running is said only by the report.
+        let report = "## Completed (1)\n\n### bg_1 [bash] — completed\nLabel: ls\n```\na\n```\n\n\
+             ## Still Running (1)\n\n- `bg_2` [bash] — sleep";
+        let input = serde_json::json!({"op":"wait","ids":["Parser","bg_1","bg_2"]});
+        assert!(!hub(input, report).unwrap().output_is_agent_states());
         let message = hub(
             serde_json::json!({"op":"wait"}),
             "[a1b2] Parser (reply to c3d4): Two: done",

@@ -276,6 +276,9 @@ impl Codex {
                 if matches!(pending, Pending::ChildList { .. } | Pending::Config) {
                     return Ok(step);
                 }
+                if matches!(pending, Pending::QueueList) {
+                    self.queue_unlisted(&mut step)?;
+                }
                 if matches!(pending, Pending::QueueList) && error["code"].as_i64() == Some(-32601) {
                     self.queue_available = false;
                     self.queue_listing.clear();
@@ -1221,6 +1224,7 @@ impl Codex {
                 Pending::QueueList => {
                     if let Err(message) = self.queue_page(result, &mut step) {
                         self.queue_listing.clear();
+                        self.queue_unlisted(&mut step)?;
                         step.events.push(Event::Error {
                             message,
                             fatal: false,
