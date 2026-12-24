@@ -1780,6 +1780,20 @@ fn a_projects_mark_selects_all_of_its_rows_and_lets_them_go() {
     assert_eq!(picked(&state), ["Third"]);
 }
 
+/// Given the keyboard, the list takes it on a row, where Enter opens it: the
+/// first, or the one the keyboard was last on.
+#[test]
+fn the_keyboard_arrives_on_a_row() {
+    assert_eq!(State::default().keyboard_focus(), None, "nothing is listed");
+    let mut state = inbox();
+    let first = state.shown[0].clone();
+    assert_eq!(state.keyboard_focus(), Some(row_id(&first)));
+    state.update(Action::Step(1));
+    state.update(Action::Step(1));
+    let second = state.shown[1].clone();
+    assert_eq!(state.keyboard_focus(), Some(row_id(&second)));
+}
+
 #[test]
 fn a_click_opens_and_ctrl_or_shift_clicks_select() {
     let mut state = inbox();

@@ -436,6 +436,15 @@ enum Cursor {
     Old,
 }
 
+impl Cursor {
+    fn control(&self) -> widget::Id {
+        match self {
+            Self::Card(card) => row_id(card),
+            Self::Old => old_id(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct State {
     /// The branches and pull requests there are, as the Work board has them.
@@ -1598,6 +1607,13 @@ impl State {
         Some((line, self.lines[line]))
     }
 
+    /// The row or line that takes the keyboard when the list is given it, once
+    /// there is one to give it to.
+    pub fn keyboard_focus(&self) -> Option<widget::Id> {
+        let (line, _) = self.current()?;
+        self.cursor_at(line).map(|cursor| cursor.control())
+    }
+
     /// Gives the list the keyboard, on the row it was last on.
     fn resume(&mut self) -> Vec<Effect> {
         match self.current() {
@@ -1611,13 +1627,10 @@ impl State {
         let Some(cursor) = self.cursor_at(line) else {
             return Vec::new();
         };
-        let control = match &cursor {
-            Cursor::Card(card) => {
-                self.selection.anchor_at(card);
-                row_id(card)
-            }
-            Cursor::Old => old_id(),
-        };
+        if let Cursor::Card(card) = &cursor {
+            self.selection.anchor_at(card);
+        }
+        let control = cursor.control();
         self.cursor = Some(cursor);
         vec![Effect::Reveal(control)]
     }

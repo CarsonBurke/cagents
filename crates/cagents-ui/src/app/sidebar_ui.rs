@@ -599,19 +599,13 @@ impl Cagents {
                 project_id,
                 number,
                 url,
-            } => match self.settings.pull_request_open_target {
-                PullRequestOpenTarget::Review
-                    if self.pull_request_target(project_id, number).is_some()
-                        && !self.project_elsewhere(project_id) =>
-                {
+            } => {
+                if self.reviews_pull_request(project_id, number) {
                     self.review_pull_request(project_id, number, false)
-                }
-                // A pull request the project's GitHub state no longer
-                // lists can still be read on GitHub.
-                PullRequestOpenTarget::Review | PullRequestOpenTarget::Link => {
+                } else {
                     self.open_clicked_link(url)
                 }
-            },
+            }
             SidebarAction::NewWorktree {
                 project_id,
                 repository,

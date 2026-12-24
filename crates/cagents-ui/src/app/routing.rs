@@ -167,6 +167,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::NewEditor
         | Message::OpenRepository
         | Message::FocusCard(_)
+        | Message::ShowBeside { .. }
         | Message::PaneWidgetFocused(_)
         | Message::MovePaneToChannel { .. }
         | Message::MovePaneBack { .. }
@@ -465,6 +466,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             | Message::MovePaneBack { .. }
             | Message::PaneDropToChannel { .. }
             | Message::FocusCard(_)
+            | Message::ShowBeside { .. }
             | Message::PaneWidgetFocused(_)
             | Message::TerminalReviewMode { .. }
             | Message::FocusAdjacent(_)
@@ -511,6 +513,7 @@ pub(super) fn command_answers_save_refusal(message: &Message) -> bool {
     !matches!(
         message,
         Message::FocusCard(_)
+            | Message::ShowBeside { .. }
             | Message::PaneWidgetFocused(_)
             | Message::FocusAdjacent(_)
             | Message::Viewport { .. }
