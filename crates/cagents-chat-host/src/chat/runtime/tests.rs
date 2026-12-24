@@ -3,6 +3,7 @@ mod antigravity_bypass_restart;
 #[cfg(target_os = "linux")]
 mod courier_receipts;
 mod login_recovery;
+mod native_exit;
 
 #[test]
 fn transcript_collection_can_defer_on_a_busy_actor_snapshot() {

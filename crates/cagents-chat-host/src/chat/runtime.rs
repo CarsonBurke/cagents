@@ -44,6 +44,7 @@ mod execution;
 mod handle;
 mod local_handle;
 mod process;
+pub(super) use execution::STDERR_KEPT;
 use process::{
     ChildGuard, DetachedDecision, QueuedPromptWrite, QueuedWrite, REMAINING_OUTPUT_WAIT,
     limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
@@ -1268,6 +1269,35 @@ fn exit_report(child: &ChildGuard, status: std::process::ExitStatus) -> String {
     match killer {
         Some(killer) => memory_exit_report(killer, !scope.keeps_commands_apart(), &exited),
         None => exited,
+    }
+}
+
+/// A server its holder kept that ended without being asked to. `error` is what
+/// the connection to it said meanwhile, which only the details need.
+pub(super) fn native_exit_report(
+    status: Option<std::process::ExitStatus>,
+    error: Option<&str>,
+) -> String {
+    let mut report = match status {
+        Some(status) => format!("{}{status}", super::failure::PROVIDER_EXITED),
+        None => format!("{}no recorded status", super::failure::PROVIDER_EXITED),
+    };
+    if let Some(error) = error {
+        report.push('\n');
+        // The connection was lost because it ended: that is said already.
+        let detail = error
+            .strip_prefix(super::failure::CONNECTION_LOST)
+            .unwrap_or(error);
+        report.push_str(detail.trim_start());
+    }
+    report
+}
+
+/// `report` with the end of what the provider printed as errors.
+pub(super) fn with_printed_errors(report: String, stderr: &[u8]) -> String {
+    match execution::printed_errors(stderr) {
+        Some(printed) => format!("{report}{}{printed}", super::failure::PRINTED_ERRORS),
+        None => report,
     }
 }
 

@@ -363,7 +363,7 @@ impl Actor {
                         (false, _) => format!(" ({interrupt_error})"),
                     };
                     return Err(format!(
-                        "Provider interruption was not confirmed within 30 seconds{reason}; backend work may still be active. Inspect exact provider session before recovery"
+                        "The agent didn't confirm that it stopped within 30 seconds, so it may still be working. Check what it did before you continue.{reason}"
                     ));
                 }
             }
