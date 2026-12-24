@@ -806,6 +806,50 @@ fn a_session_that_started_another_conversation_has_moved_on() {
     assert_eq!(daemon.makers(), [session]);
 }
 
+/// Its provider reports a chat idle before it has come up and after it failed
+/// all the same.
+#[test]
+fn a_holder_is_idle_only_when_nothing_says_otherwise() {
+    let mut daemon = Daemon::new();
+    let source = crate::chat::Session {
+        id: TerminalId::new(),
+        proof: None,
+        terminal: None,
+        native_continuity: crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+        owned_codex_listener: None,
+        launch: crate::chat::Launch {
+            provider: Provider::Claude,
+            recipe: LaunchRecipe::shell("/".into()).unwrap(),
+            session_id: Some(FIRST.to_owned()),
+            draft_model: None,
+        },
+    };
+    let (chat, helper) = Chat::fixture_scripted(&source, Err("fixture has no account".into()));
+    let reports = |starting, failure: Option<&str>| {
+        let mut script = helper.script.lock().unwrap();
+        script.confirmed_session = Some(FIRST.to_owned());
+        script.session_id = Some(FIRST.to_owned());
+        script.starting = starting;
+        script.failure = failure.map(str::to_owned);
+        drop(script);
+        chat.refresh_retained_state().unwrap();
+    };
+    reports(false, None);
+    let session = daemon.host_chat(
+        Provider::Claude,
+        FIRST,
+        &daemon.root.join("app"),
+        chat.clone(),
+    );
+    append(&daemon.claude(FIRST), &pushed(1));
+    daemon.turn(session);
+    assert_eq!(daemon.holder().state, Standing::Idle);
+    reports(true, None);
+    assert_eq!(daemon.holder().state, Standing::Starting);
+    reports(false, Some("The provider refused the request"));
+    assert_eq!(daemon.holder().state, Standing::Failed);
+}
+
 #[test]
 fn a_closed_sessions_work_goes_with_its_conversation() {
     let mut daemon = Daemon::new();

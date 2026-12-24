@@ -100,7 +100,7 @@ pub fn next_step(
     }
     // Something an agent left running, such as a server, holds nothing up.
     if agents().any(|state| state.goes_on())
-        || holder_is(Standing::Working)
+        || holder.is_some_and(|holder| holder.state.at_work())
         || holder_is(Standing::Background)
     {
         return Some(NextStep::UnderWay(Going::AtWork));
@@ -357,6 +357,7 @@ mod tests {
             title: None,
             state,
             background: None,
+            standing: None,
         }
     }
 
@@ -528,7 +529,9 @@ mod tests {
 
         // Its holder can work elsewhere than in its checkout.
         let held = |state| next_step(&ready(), Some(&holder(state)), None, NOW);
-        assert_eq!(held(Standing::Working), at_work);
+        for state in [Standing::Working, Standing::Stopping, Standing::Starting] {
+            assert_eq!(held(state), at_work, "{state:?}");
+        }
         assert_eq!(held(Standing::Waiting), answer);
         assert_eq!(
             held(Standing::Limited),

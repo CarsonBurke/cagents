@@ -99,9 +99,7 @@ pub(super) fn doing(contributor: &Contributor, now_ms: u64) -> Option<String> {
 /// saying: one at work keeps its cache warm, one that cannot answer for now
 /// has no use for it, and one that moved on has another conversation's.
 pub(super) fn met_cache(contributor: &Contributor) -> Option<&PromptCache> {
-    let met = contributor.takes_messages()
-        && !contributor.moved_on
-        && contributor.state != Standing::Working;
+    let met = contributor.takes_messages() && !contributor.moved_on && !contributor.state.at_work();
     contributor.cache.as_ref().filter(|_| met)
 }
 

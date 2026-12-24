@@ -227,7 +227,7 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
         && shown
             .present
             .iter()
-            .any(|occupant| occupant.state == Standing::Working))
+            .any(|occupant| occupant.state.at_work()))
     .then(|| "What an agent does shows here within a minute.".to_owned());
     let reading = shown.reading.then(|| {
         "The background service is still reading what earlier chats did, so someone may be missing."

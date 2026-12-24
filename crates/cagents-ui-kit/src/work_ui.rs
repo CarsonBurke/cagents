@@ -19,7 +19,7 @@ use cosmic::{
 };
 
 use crate::{
-    agent::ActivityState,
+    agent::{ActivityState, standing::Standing},
     design::{self, space},
     model::{HostSessionProof, TerminalId},
     ui_controls::{
@@ -2058,13 +2058,8 @@ impl State {
         let first = urgent.first()?;
         let mut members = crate::sidebar::ChannelMembers::default();
         for (index, session) in urgent.iter().enumerate() {
-            let state = crate::sidebar::Evidence {
-                activity: Some(session.state),
-                ..Default::default()
-            }
-            .standing();
             let member = match session.provider {
-                Some(provider) => crate::sidebar::ChannelMember::Agent(provider, state),
+                Some(provider) => crate::sidebar::ChannelMember::Agent(provider, session.doing()),
                 None => crate::sidebar::ChannelMember::Terminal,
             };
             // The mark shows the session pressing it focuses.
@@ -2487,24 +2482,26 @@ impl<'a> Leading<'a> {
     /// An agent waiting on the user outranks one at work, as everywhere an
     /// agent's state is summarised.
     fn of(item: &'a Item) -> Self {
-        let most_urgent = item
-            .sessions
-            .iter()
-            .filter_map(|session| crate::sidebar::AttentionState::of_activity(session.state))
-            .max();
-        if let Some(state) = most_urgent.filter(|state| state.waits_on_user()) {
+        let states = || {
+            item.sessions
+                .iter()
+                .filter_map(|session| crate::sidebar::AttentionState::of_standing(session.doing()))
+        };
+        // One that failed or is out of usage is on the mark of the card's
+        // agents, and hides neither who is at work nor the pull request.
+        if let Some(state) = states().filter(|state| state.waits_on_user()).max() {
             Self::Waiting(state)
-        } else if most_urgent == Some(crate::sidebar::AttentionState::Working) {
+        } else if states().any(|state| state == crate::sidebar::AttentionState::Working) {
             Self::Working
         } else if item.sessions.iter().any(|session| {
             // One that finished, and only left something running, doesn't
             // stand in the way of what its work came to.
-            session.state == ActivityState::Background
+            session.state == ActivityState::Background && session.doing() == Standing::Background
         }) {
             Self::Background
         } else if let Some(pull_request) = &item.pull_request {
             Self::PullRequest(pull_request)
-        } else if most_urgent == Some(crate::sidebar::AttentionState::Background) {
+        } else if states().any(|state| state == crate::sidebar::AttentionState::Background) {
             Self::Background
         } else {
             Self::Branch
@@ -2577,12 +2574,12 @@ pub(crate) fn reading<'a, Message: Clone + 'a>() -> Element<'a, Message> {
 }
 
 /// A card's sessions, the one most in need of the user first: waiting for
-/// permission, an answer or input, then working, then the rest, each kind in
-/// the board's order.
+/// permission, an answer or input, then failed or out of usage, then working,
+/// then the rest, each kind in the board's order.
 pub(crate) fn urgent_sessions(item: &Item) -> Vec<&crate::work::Session> {
     let mut sessions = item.sessions.iter().collect::<Vec<_>>();
     sessions.sort_by_key(|session| {
-        std::cmp::Reverse(crate::sidebar::AttentionState::of_activity(session.state))
+        std::cmp::Reverse(crate::sidebar::AttentionState::of_standing(session.doing()))
     });
     sessions
 }
@@ -2607,11 +2604,22 @@ fn session_label(session: &crate::work::Session) -> &str {
 }
 
 /// What a session does, naming what an agent that does nothing itself left
-/// running, or when it runs again.
+/// running, or when it runs again. What runs in a terminal without an agent
+/// is not known.
 fn session_state(session: &crate::work::Session, now: u64) -> Cow<'static, str> {
+    if session.provider.is_none() {
+        return "No agent running".into();
+    }
+    if let Some(known) = session.corrected() {
+        return known.words().into();
+    }
     match &session.background {
         Some(background) => background.sentence(session.state, now).into(),
-        _ => session.state.words().unwrap_or("Idle").into(),
+        _ => session
+            .state
+            .words()
+            .unwrap_or_else(|| session.doing().words())
+            .into(),
     }
 }
 
