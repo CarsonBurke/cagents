@@ -1660,22 +1660,61 @@ fn a_follow_up_says_whether_it_went_now_or_waits() {
     };
     assert!(interrupt);
 
+    let mut standing = Run {
+        id: cagents::model::RunId::new(),
+        agent: cagents::model::AgentId::new(),
+        state: State::Accepted,
+        revision: 1,
+        accepted_ms: 0,
+        started_ms: None,
+        finished_ms: None,
+        provider_key: None,
+        result: Default::default(),
+    };
     assert_eq!(
-        start_phrase(&Start::Sent { resumed: false }, Handles::default()),
+        start_phrase(
+            &Start::Sent { resumed: false },
+            &standing,
+            Handles::default()
+        ),
         "; sending it to the agent"
     );
-    assert!(start_phrase(&Start::Sent { resumed: true }, Handles::default()).contains("reopened"));
+    assert!(
+        start_phrase(
+            &Start::Sent { resumed: true },
+            &standing,
+            Handles::default()
+        )
+        .contains("reopened")
+    );
     let run = cagents::model::RunId::new();
     assert_eq!(
-        start_phrase(&Start::Queued { behind: Some(run) }, Handles::default()),
+        start_phrase(
+            &Start::Queued { behind: Some(run) },
+            &standing,
+            Handles::default()
+        ),
         format!(
             "; it waits, unsent, until run {} ends, then starts",
             Handles::default().name(run)
         )
     );
     assert_eq!(
-        start_phrase(&Start::Queued { behind: None }, Handles::default()),
+        start_phrase(
+            &Start::Queued { behind: None },
+            &standing,
+            Handles::default()
+        ),
         "; it waits, unsent, until the agent's current turn ends, then starts"
+    );
+    standing.result.diagnostic = Some(cagents::agent_execution::WAITS_FOR_SLOT.into());
+    assert_eq!(
+        start_phrase(
+            &Start::Queued { behind: None },
+            &standing,
+            Handles::default()
+        ),
+        "; no agent slot is free for you, so it waits, unsent, and starts once one is"
     );
 }
 

@@ -954,6 +954,12 @@ impl Cagents {
         Arc::new(saved)
     }
 
+    /// Makes `card` an ordinary pane if it is an unused default chat, so it
+    /// no longer gives way to the next pane that opens.
+    pub(in crate::app) fn keep_default_chat(&mut self, card: CardId) {
+        self.chat_ui.default_chats.remove(&card);
+    }
+
     /// Runs `change` without its discarding any of `cards` as an unused
     /// default chat. They are as disposable afterwards as they were before.
     pub(in crate::app) fn sparing_default_chats<T>(

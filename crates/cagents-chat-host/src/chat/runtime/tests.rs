@@ -7417,9 +7417,17 @@ fn an_acp_first_model_switch_requires_the_native_peers_confirmation() {
     .unwrap();
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
 
+    type Case = (
+        &'static str,
+        bool,
+        Option<(&'static str, &'static str)>,
+        Option<&'static str>,
+        bool,
+        Option<&'static str>,
+    );
     const SPARK: &str = "muse-spark-1.2";
     const WONDER: &str = "muse-wonder-1.0";
-    for (target, legacy, marker, reasoning, effort_sent, expected_error) in [
+    let cases = [
         (SPARK, false, None, Some("xhigh"), true, None),
         (SPARK, false, None, Some("high"), false, None),
         (
@@ -7496,7 +7504,8 @@ fn an_acp_first_model_switch_requires_the_native_peers_confirmation() {
             false,
             None,
         ),
-    ] {
+    ];
+    let check = &|(target, legacy, marker, reasoning, effort_sent, expected_error): Case| {
         let state = tempfile::tempdir_in(root).unwrap();
         let state = state.path();
         let source = if target == SPARK { WONDER } else { SPARK };
@@ -7608,7 +7617,18 @@ fn an_acp_first_model_switch_requires_the_native_peers_confirmation() {
             expected.push(("prompt".into(), serde_json::Value::Null));
         }
         assert_eq!(traffic, expected, "{target}, legacy={legacy}, {marker:?}");
-    }
+    };
+    std::thread::scope(|scope| {
+        for case in cases {
+            // A peer that never answers is given up on only after a while, so
+            // the others don't wait for it.
+            if let (_, _, Some((_, "ignore")), ..) = case {
+                scope.spawn(move || check(case));
+            } else {
+                check(case);
+            }
+        }
+    });
 }
 
 /// Antigravity reads a message sent into a running turn only when its next

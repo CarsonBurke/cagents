@@ -3724,6 +3724,7 @@ fn accept_firing(
             tx,
             &Origin::Automation { id: automation.id },
             &request,
+            false,
             now_ms,
             limits,
         )?;

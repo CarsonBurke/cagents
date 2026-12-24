@@ -680,9 +680,11 @@ impl<Message> Widget<Message, Theme, Renderer> for FadeOverflow<'_, Message> {
             .children()
             .next()
             .map_or_else(Default::default, |child| {
-                self.content
-                    .as_widget()
-                    .a11y_nodes(child, &tree.children[0], cursor)
+                self.content.as_widget().a11y_nodes(
+                    child.with_virtual_offset(layout.virtual_offset()),
+                    &tree.children[0],
+                    cursor,
+                )
             })
     }
 }
