@@ -140,8 +140,10 @@ Work that cagents gives back to the person because of the day counts as wrong.
                   reason where it isn't plain "Finished"
   ran_twice       items more than one conversation worked on, or whose prompt was sent
                   more than once
-  most_at_once    agents with a turn open at the same time, at most: neither waiting for
-                  an answer nor stopped by a limit
+  over_at_start   items the queue started although three others held a place. A run whose
+                  account is out keeps its place; one waiting for an answer doesn't
+  most_at_once    agents at work at the same time, at most. It can be four: the one that
+                  asks gives its place to the next item and goes on once answered
   shared_folder   times two agents were at work in one folder
   stuck           items still waiting or running at the end
 
@@ -164,6 +166,7 @@ import argparse
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 import re
 import shutil
@@ -247,6 +250,20 @@ def note(root, **event):
 def ledger(root):
     path = root / "ledger.jsonl"
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def is_over(process):
+    """Whether it is gone, or only waits for its parent to notice.
+
+    A killed process loses its environment, which `everything` knows it by, before it
+    closes its files. Until then it still holds the daemon's locks.
+    """
+    try:
+        stat = Path(f"/proc/{process}/stat").read_text()
+        return stat.rpartition(")")[2].split()[0] in "ZX" and \
+            len(list(Path(f"/proc/{process}/task").iterdir())) <= 1
+    except OSError:
+        return True
 
 
 # The offline forge's pull requests -------------------------------------------
@@ -929,8 +946,9 @@ class Day:
         elif self.options.restart == "crash":
             os.kill(self.daemon, signal.SIGKILL)
         else:
-            self.end_everything(signal.SIGKILL)
-            self.need("everything ends", lambda: not list(self.everything()), 30)
+            killed = self.end_everything(signal.SIGKILL)
+            self.need("everything ends", lambda: not list(self.everything()) and
+                      all(map(is_over, killed)), 30)
             if self.options.restart == "reboot":
                 (self.root / "boot_id").write_text(f"{uuid.uuid4()}\n")
                 # The runtime directory is a tmpfs, which a boot begins empty.
@@ -1637,6 +1655,29 @@ class Stewarded(Day):
         # A second run of a finished item would come after it.
         time.sleep(15)
 
+    def over_at_start(self, events, runs):
+        """The items whose run began while as many others as allowed held a place.
+
+        A run holds its place from its claim until it is over, also while its account
+        is out. Only one that waits for an answer gives its place up meanwhile.
+        """
+        held = [(run["created_ms"] / 1000, (run["finished_ms"] or math.inf) / 1000, item)
+                for item, ran in runs.items() for run in ran]
+        over = []
+        for at, _, item in held:
+            holding = {other for began, ended, other in held if began <= at < ended and other != item}
+            others = set(holding)
+            for row in events:
+                if row["at"] > at:
+                    break
+                if row["event"] in ("done", "broke", "asked"):
+                    others.discard(row["thing"])
+                elif row["event"] in ("turn", "answered"):
+                    others |= holding & {row["thing"]}
+            if len(others) >= self.AT_ONCE:
+                over.append(item)
+        return over
+
     def report(self):
         events, entries, runs = ledger(self.root), self.entries(), self.history()
         items, open_folders, shared, at_work, most = {}, {}, 0, set(), 0
@@ -1652,6 +1693,7 @@ class Stewarded(Day):
             elif row["event"] in ("done", "broke", "limit", "asked"):
                 at_work.discard(row["thing"])
             most = max(most, len(at_work))
+        over_at_start = self.over_at_start(events, runs)
         merged = {row["headRefName"] for row in seeds(self.root) if row["state"] == "MERGED"}
         wrong = []
         for item, (end, count) in self.ENDS.items():
@@ -1688,16 +1730,17 @@ class Stewarded(Day):
             items[item] = {
                 "queue": state, "why": why, "did": did, "ended": ended,
                 "accounted": told and really,
-                "runs": [{"state": run["state"], "why": run.get("diagnostic")} for run in ran]}
+                "runs": [{"state": run["state"], "why": run.get("diagnostic"),
+                          "from": run["created_ms"], "until": run["finished_ms"]} for run in ran]}
         twice = self.twice(events)
         wrong += [f"{item}: more than one conversation or start" for item in twice]
         if shared:
             wrong.append(f"two agents were at work in one folder, {shared} times")
-        if most > self.AT_ONCE:
-            wrong.append(f"{most} agents were at work at once, not {self.AT_ONCE}")
+        wrong += [f"{item}: started beside {self.AT_ONCE} others" for item in over_at_start]
         return {
             "wrong": wrong, "accounted_for": sum(told["accounted"] for told in items.values()),
-            "ran_twice": len(twice), "most_at_once": most, "shared_folder": shared,
+            "ran_twice": len(twice), "over_at_start": over_at_start, "most_at_once": most,
+            "shared_folder": shared,
             "stuck": [item for item, told in items.items() if not told["ended"]],
             "restart": self.options.restart, "out": self.out, "limited": self.limited,
             "before": self.before, "cut": self.cut, "channel_deleted": self.channel_of,

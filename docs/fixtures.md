@@ -696,7 +696,9 @@ as `--restart` says, and the channel of a run it cut into is deleted. It exits 1
 all ten end as they should with nothing run twice, and lists what didn't in `wrong`;
 it also fails if one of those disturbances didn't happen. The one whose
 channel is deleted may end failed, saying so, if it was only waiting for its account.
-`items` has each one's story.
+`items` has each one's story. Four can be at work for a while, as the one that asks
+gives its place to the next and goes on once answered; `over_at_start` lists those
+the queue started beside three others that still held a place.
 
 ## An offline GitHub
 
