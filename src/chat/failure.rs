@@ -384,7 +384,7 @@ fn stated_reason(lines: &[String]) -> Option<String> {
     const LIMIT: usize = 160;
     let named = lines.iter().rposition(|line| {
         let line = line.to_ascii_lowercase();
-        ["error", "fatal", "panic"]
+        ["error", "fatal", "panicked at", "panic(", "panic: "]
             .iter()
             .any(|word| line.contains(word))
     });
@@ -2227,6 +2227,10 @@ mod tests {
             (
                 "Error: spawn ENOENT\n    at Process.onexit (node:internal/child_process:1:2)\n\nNode.js v22.1.0",
                 "Error: spawn ENOENT",
+            ),
+            (
+                "thread 'main' panicked at src/main.rs:1:2:\nindex out of bounds\nstack backtrace:\n   1: core::panicking::panic_fmt\n   2: core::panic::location\nnote: Some details are omitted",
+                "index out of bounds",
             ),
             // Claude Code's runtime closes with its own version.
             ("it can't go on\n\nBun v1.5.0 (Linux x64)", "it can't go on"),
