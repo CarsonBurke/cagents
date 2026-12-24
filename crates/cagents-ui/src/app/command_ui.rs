@@ -162,6 +162,7 @@ impl Cagents {
                     action,
                     crate::command_ui::Action::New
                         | crate::command_ui::Action::Edit
+                        | crate::command_ui::Action::EditSaved(_)
                         | crate::command_ui::Action::Select(_)
                 ) {
                     self.refresh_command_choices();
@@ -200,6 +201,7 @@ impl Cagents {
             Some(Effect::Run(command)) => self.start_command_run(
                 super::palette_ui::command_run::Chosen::from_command(&command),
             ),
+            Some(Effect::OpenAgent(id)) => self.open_command_agent(id),
             Some(Effect::Show(section)) => self.update_automation_ui(section.enter()),
             Some(Effect::Reload) => {
                 self.commands.catalog = Catalog::Reading;
@@ -217,6 +219,25 @@ impl Cagents {
             }
             Some(Effect::Focus(id)) => iced::widget::operation::focus(id).map(cosmic::Action::App),
         }
+    }
+
+    /// Opens the agent of a past run.
+    fn open_command_agent(&mut self, id: crate::model::AgentId) -> Task<Message> {
+        let agent = self
+            .workspace_model
+            .agents
+            .iter()
+            .find(|agent| agent.id == id)
+            .cloned();
+        let Some(agent) = agent else {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "This run's agent is no longer on this device.",
+            ));
+            return Task::none();
+        };
+        self.open_agent_pane(&agent, " Its run stays in the command's history.")
+            .unwrap_or_else(Task::none)
     }
 
     /// Shows the Automations pane on its Commands view, opening the pane if
@@ -251,10 +272,10 @@ impl Cagents {
         Task::batch([show, self.command_pane_effect(effect)])
     }
 
-    /// Opens the Commands view on one command's page.
+    /// Opens the Commands view on one command's editor.
     pub(super) fn edit_command(&mut self, id: uuid::Uuid) -> Task<Message> {
         let show = self.show_commands();
-        let effect = self.commands.pane.select(id);
+        let effect = self.commands.pane.edit_saved(id);
         Task::batch([show, self.command_pane_effect(effect)])
     }
 

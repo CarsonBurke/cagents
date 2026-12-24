@@ -1,6 +1,7 @@
 //! Schedule descriptions, relative timestamps, timezone matching, and shared controls.
 
 use super::*;
+use crate::chat::permission_mode;
 
 /// A schedule as a person reads it, in its own timezone.
 pub(super) fn schedule_phrase(pattern: &SchedulePattern) -> String {
@@ -191,10 +192,9 @@ pub(super) fn while_asking(stewards: bool, merges: bool) -> &'static str {
     }
 }
 
-/// What a run whose agent has `mode` may do with nobody there, and what
-/// becomes of it when it has to ask, and `meanwhile` of the runs after it.
-pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhile: &str) -> String {
-    let allows = match mode {
+/// What an agent of `provider` started with permission `mode` may do.
+pub fn permission_allows(provider: Provider, mode: Option<&str>) -> String {
+    match mode {
         None => format!("What {}'s own settings allow", provider.label()),
         Some(mode) => match (provider, mode) {
             (Provider::Codex, "never" | "on-request" | "on-failure" | "untrusted") => {
@@ -205,7 +205,13 @@ pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhil
             _ => permission_mode::description(provider, permission_mode::meaning(provider, mode))
                 .to_owned(),
         },
-    };
+    }
+}
+
+/// What a run whose agent has `mode` may do with nobody there, and what
+/// becomes of it when it has to ask, and `meanwhile` of the runs after it.
+pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhile: &str) -> String {
+    let allows = permission_allows(provider, mode);
     if mode.is_some_and(|mode| permission_mode::never_asks(provider, mode)) {
         format!("{allows}. A run never stops for approval.")
     } else {
