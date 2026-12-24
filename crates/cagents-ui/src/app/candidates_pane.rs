@@ -6,6 +6,7 @@
 //! sidebar.
 use super::work_ui::transport;
 use super::*;
+use crate::agent::Provider;
 use crate::agent_execution::{Operation, Reply, directory::Scope};
 use crate::candidates::{self as wire, CandidateId, Request, Response};
 use crate::candidates_ui::{
@@ -93,6 +94,9 @@ impl Cagents {
         let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
         // A click with Ctrl or Shift held selects rather than opens.
         self.candidates_ui.set_modifiers(self.keyboard_modifiers);
+        if matches!(action, Action::Page(PageAction::DestinationMenu(true))) {
+            self.candidates_ui.set_unusable(self.unusable_providers());
+        }
         effects.extend(self.candidates_ui.update(action));
         if answered {
             self.sync_worktree_candidates();
@@ -174,6 +178,17 @@ impl Cagents {
         (!self.window_comes_back)
             .then(|| self.candidates_ui.unsent_blocker())
             .flatten()
+    }
+
+    /// The agents known to lead nowhere, were a chat started on them.
+    fn unusable_providers(&self) -> Vec<Provider> {
+        Provider::ALL
+            .into_iter()
+            .filter(|provider| {
+                !self.account_ui.uses(*provider)
+                    || self.account_ui.readiness(*provider).is_unusable()
+            })
+            .collect()
     }
 
     /// Shows the unsent feedback where it was written.

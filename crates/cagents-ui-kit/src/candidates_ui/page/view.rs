@@ -35,6 +35,7 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(in crate::candidates_ui) struct Context<'a> {
     pub facts: &'a Facts,
+    pub unusable: &'a [Provider],
     pub modal_open: bool,
     pub now_ms: u64,
     /// Whether the candidate's repository is on this computer.
@@ -1096,13 +1097,22 @@ impl Page {
                 .into(),
             );
             for provider in Provider::ALL {
+                let chosen = destination == Destination::New(Some(provider));
+                let unusable = context.unusable.contains(&provider);
+                if unusable && !chosen {
+                    continue;
+                }
                 items.push(owned(
                     provider as u8 as u64,
                     popover_choice(
                         crate::ui_controls::provider_icon(provider),
                         format!("A new {} session", provider.label()),
-                        "In its worktree and channel",
-                        destination == Destination::New(Some(provider)),
+                        if unusable {
+                            "Not ready to use. Set it up in Settings"
+                        } else {
+                            "In its worktree and channel"
+                        },
+                        chosen,
                         Action::Destination(Destination::New(Some(provider))),
                     ),
                 ));

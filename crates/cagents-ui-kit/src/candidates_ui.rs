@@ -454,6 +454,9 @@ pub struct State {
     steward: steward_ui::Shared,
     stewarded: HashMap<CardRef, usize>,
     facts: Facts,
+    /// The agents a new chat can't be started on until the person installs
+    /// them, signs in or turns them on.
+    unusable: Vec<Provider>,
     /// The facts' projects revision, so they are read again only when the
     /// projects change.
     facts_revision: Option<u64>,
@@ -1714,6 +1717,11 @@ impl State {
         self.left_on().into_iter().collect()
     }
 
+    /// The agents that feedback can't start a new chat on.
+    pub fn set_unusable(&mut self, unusable: Vec<Provider>) {
+        self.unusable = unusable;
+    }
+
     /// The keyboard's modifiers, which decide what a click on a row does.
     pub fn set_modifiers(&mut self, modifiers: iced::keyboard::Modifiers) {
         self.modifiers = modifiers;
@@ -1934,6 +1942,7 @@ impl State {
         if let Some(page) = &self.page {
             let context = page::Context {
                 facts: &self.facts,
+                unusable: &self.unusable,
                 modal_open,
                 now_ms: self.now_ms.max(1),
                 local: self.local,
