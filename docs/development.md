@@ -2700,7 +2700,11 @@ runs, so it also fails on a warning from the workspace's crates. The `host` lane
 runs the daemon's own unit tests beside its other test programs, which take about
 as long together. Those tests must not share a port, a fixed path or other machine
 state with another program's. The artifact described below has a log for each part,
-`test.log` and `test-others.log`.
+`test.log` and `test-others.log`. The workspace's crates compile through the build
+gate's compiler wrapper, `scripts/cargo-incremental-retry.py`, with its parallel
+frontend and its retry on one thread after a crash. The log then has a
+`cargo-gate:` note naming the crate. The tests' temporary files are on an ext4
+image in memory, where a sync costs nothing.
 
 Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
 changes only guides, the website or the mobile clients, which no lane builds or
