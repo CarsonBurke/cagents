@@ -1597,8 +1597,10 @@ terminal, for an agent in a terminal), and the sidebar marks that conversation,
 its channel and its project as waiting for your approval, whichever project the
 window shows. A request whose conversation isn't open has its own row under its
 project in the sidebar, which opens the review from any project, and appears at
-the top of the window while its project is shown. **Review request** opens
-**Approve scheduled work?** with the saved prompt, schedule and timezone, directory, channel, account, model, permissions, and any
+the top of the window while its project is shown. You get one notification too,
+unless you turned off the ones for agents that need you or are looking at the
+conversation. **Review request** opens **Approve scheduled work?** with the saved
+prompt, schedule and timezone, directory, channel, account, model, permissions, and any
 shell precheck. **Approve and enable** atomically creates the schedule and its
 approval receipt; **Decline** creates no schedule. The waiting conversation
 receives that decision without asking you to copy a terminal command.
