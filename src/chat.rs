@@ -3149,6 +3149,20 @@ pub const CHECK_AND_CONTINUE: &str = "Your last turn ended without reporting whe
 /// older client offering Send now to a turn that cannot take it.
 pub const TURN_STOPPING: &str = "Stopping";
 
+/// A snapshot's `detail` while the provider makes a request again that failed:
+/// `why` it did, and which attempt of `most` comes next. As with
+/// [`TURN_STOPPING`], clients know it by its words.
+pub fn trying_again(why: &str, attempt: u64, most: u64) -> String {
+    format!("{why}{TRYING_AGAIN}{attempt} of {most})")
+}
+
+const TRYING_AGAIN: &str = ". Trying again (";
+
+/// Whether `detail` is [`trying_again`]'s.
+pub fn is_trying_again(detail: &str) -> bool {
+    detail.contains(TRYING_AGAIN)
+}
+
 /// Where the person stopped a turn: a quiet marker in the timeline, in place
 /// of the provider's own record of the interruption, which reads as a
 /// message the person never typed or as a failure when nothing failed.

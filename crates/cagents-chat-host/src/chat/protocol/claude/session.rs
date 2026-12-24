@@ -981,6 +981,7 @@ impl Claude {
     pub(super) fn status(&mut self, busy: bool, detail: impl Into<String>, step: &mut Step) {
         self.activity.set_reserved(busy);
         if !busy {
+            self.trying_again = None;
             // Claude Code compacts only within a turn, so one that has
             // ended has stopped compacting, whatever it last said.
             self.activity.set_compacting(false);
@@ -1017,6 +1018,8 @@ impl Claude {
             chat::TURN_STOPPING
         } else if self.activity.is_compacting() {
             COMPACTING
+        } else if let Some(again) = &self.trying_again {
+            again
         } else if self.compaction_failed {
             COMPACTION_FAILED
         } else if self.reported.is_empty() {
@@ -1026,6 +1029,39 @@ impl Claude {
             &self.reported
         };
         self.activity.status(detail)
+    }
+    /// Claude Code's request failed and it makes it again by itself, which it
+    /// does for minutes when the network is gone. The first time is soon over
+    /// and says nothing.
+    pub(super) fn try_again(&mut self, frame: &Value, step: &mut Step) {
+        if frame["parent_tool_use_id"]
+            .as_str()
+            .is_some_and(|parent| !parent.is_empty())
+            || !self.activity.is_busy()
+        {
+            return;
+        }
+        let (Some(attempt @ 2..), Some(most)) =
+            (frame["attempt"].as_u64(), frame["max_retries"].as_u64())
+        else {
+            return;
+        };
+        let why = match frame["error_status"].as_u64() {
+            // It got no answer at all.
+            None => "Can't reach Claude",
+            Some(429) => "Claude is limiting requests",
+            Some(529) => "Claude is overloaded",
+            Some(500..) => "Claude's service has a problem",
+            Some(_) => "Claude's request failed",
+        };
+        self.trying_again = Some(chat::trying_again(why, attempt, most));
+        step.events.push(self.turn_status());
+    }
+    /// The model answers, so Claude Code no longer tries again.
+    pub(super) fn answered(&mut self, step: &mut Step) {
+        if self.trying_again.take().is_some() {
+            step.events.push(self.turn_status());
+        }
     }
     /// Claude Code's `system/status`: what the running turn is doing, or,
     /// as `null`, that what it last named is over. A frame that only

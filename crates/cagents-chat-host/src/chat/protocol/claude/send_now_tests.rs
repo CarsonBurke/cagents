@@ -986,6 +986,51 @@ fn a_compaction_that_fails_or_is_stopped_ends_its_status() {
     );
 }
 
+/// With no network Claude Code tries again for minutes, which is no more than
+/// "working" to a person who isn't told.
+#[test]
+fn a_request_claude_code_makes_again_says_why_until_it_is_answered() {
+    let retry = |attempt: u64, status: Option<u64>| {
+        json!({"type":"system","subtype":"api_retry","attempt":attempt,"max_retries":10,
+            "retry_delay_ms":2000,"error_status":status,"error":"unknown"})
+    };
+    let mut adapter = working();
+    assert!(adapter.receive(retry(1, None)).unwrap().events.is_empty());
+    let mut child = retry(2, None);
+    child["parent_tool_use_id"] = json!("child");
+    assert!(adapter.receive(child).unwrap().events.is_empty());
+    let lost = "Can't reach Claude. Trying again (3 of 10)";
+    let step = adapter.receive(retry(3, None)).unwrap();
+    assert_eq!(shown(&step), Some((true, lost)));
+    assert!(chat::is_trying_again(lost));
+    // Each attempt starts a request, which is no answer yet.
+    let request = adapter
+        .receive(json!({"type":"system","subtype":"status","status":"requesting"}))
+        .unwrap();
+    assert_eq!(shown(&request), Some((true, lost)));
+    let busy = adapter.receive(retry(4, Some(529))).unwrap();
+    assert_eq!(
+        shown(&busy),
+        Some((true, "Claude is overloaded. Trying again (4 of 10)"))
+    );
+    let answer = adapter
+        .receive(
+            json!({"type":"stream_event","event":{"type":"message_start",
+            "message":{"id":"answer","role":"assistant","content":[]}}}),
+        )
+        .unwrap();
+    assert_eq!(shown(&answer), Some((true, WORKING)));
+
+    // One that gives up ends the turn.
+    adapter.receive(retry(2, None)).unwrap();
+    adapter
+        .receive(json!({"type":"result","uuid":"gave-up","subtype":"success",
+            "is_error":true,"result":"API Error: Unable to connect to API"}))
+        .unwrap();
+    assert!(adapter.trying_again.is_none());
+    assert!(adapter.receive(retry(3, None)).unwrap().events.is_empty());
+}
+
 /// As in the reported case: a Send now answered `stopped` hands the queue to
 /// a turn that compacts before anything else. That compaction is the new
 /// turn at work, so a Stop pressed during it stops that turn and says so.

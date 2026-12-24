@@ -3031,6 +3031,31 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
                 "Claude is compacting the chat".to_owned()
             ))
         );
+        // So does a request the provider makes again, as with no network.
+        let again = chat::trying_again("Can't reach Claude", 3, 10);
+        {
+            let snap = Arc::make_mut(&mut tool_rt.snapshot);
+            snap.compacting = false;
+            snap.detail = again.clone();
+        }
+        let (glyph, label) = tool_rt.timeline_activity(false, None).unwrap();
+        assert_eq!(
+            tool_rt.closing_line(glyph, label, false, None),
+            Some((TurnStateGlyph::WorkingDot, again.clone()))
+        );
+        // Also where the reply it was writing would read as "Responding".
+        let reply = item(
+            "reply",
+            chat::Role::Assistant,
+            ItemContent::Text {
+                text: "Half an".into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+        );
+        Arc::make_mut(&mut tool_rt.snapshot).items.push(reply);
+        let (_, label) = tool_rt.timeline_activity(false, None).unwrap();
+        assert_eq!(label, again);
     }
 
     // The command left running in the background while the agent goes
