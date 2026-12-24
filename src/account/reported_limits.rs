@@ -21,7 +21,7 @@ use super::{
     claude,
     observations::Entry,
     routing::{self, AntigravityPool},
-    schedule::DISPLAY_STALE_AFTER,
+    schedule::{CLOCK_SLACK, DISPLAY_STALE_AFTER},
 };
 use crate::{agent::Provider, chat::failure};
 
@@ -191,7 +191,7 @@ impl ReportedLimits {
     /// Adds these to the ones kept in `directory`, as far as they still say
     /// something at `now`. The caller holds the lock on that file.
     pub(super) fn keep(mut self, directory: &Path, now: u64) -> io::Result<()> {
-        for report in Self::kept(directory).0 {
+        for report in Self::kept(directory, now).0 {
             self.remember(report);
         }
         self.0.retain(|report| report.stands(now));
@@ -206,9 +206,9 @@ impl ReportedLimits {
         Ok(())
     }
 
-    /// The ones kept in `directory`. A missing, oversized or damaged file
-    /// reads as none.
-    pub(super) fn kept(directory: &Path) -> Self {
+    /// The ones kept in `directory` that still say something at `now`. A
+    /// missing, oversized or damaged file reads as none.
+    pub(super) fn kept(directory: &Path, now: u64) -> Self {
         let read = || -> Option<Self> {
             let file = OpenOptions::new()
                 .read(true)
@@ -223,7 +223,9 @@ impl ReportedLimits {
             file.take(MAX_BYTES).read_to_end(&mut bytes).ok()?;
             serde_json::from_slice(&bytes).ok()
         };
-        read().unwrap_or_default()
+        let mut kept = read().unwrap_or_default();
+        kept.0.retain(|report| report.stands(now));
+        kept
     }
 }
 
@@ -244,11 +246,14 @@ impl Report {
         new
     }
 
-    /// Whether the limit may not have reset by `now`.
+    /// Whether the limit may not have reset by `now`. One from the future was
+    /// dated by a clock that was wrong, and would outlast every reading.
     fn stands(&self, now: u64) -> bool {
-        now < self
-            .resets_at
-            .unwrap_or(self.at.saturating_add(LONGEST_PERIOD))
+        self.at <= now.saturating_add(CLOCK_SLACK)
+            && now
+                < self
+                    .resets_at
+                    .unwrap_or(self.at.saturating_add(LONGEST_PERIOD))
     }
 
     /// Whether the account is still to be taken as out at `now` where no
@@ -525,6 +530,9 @@ mod tests {
         assert!(refused(&limits, NOW + DISPLAY_STALE_AFTER - 1));
         assert!(!refused(&limits, NOW + DISPLAY_STALE_AFTER));
 
+        // One dated by a clock that was wrong would outlast every reading.
+        assert!(!refused(&limits, NOW - DAY));
+
         // The same refusal, once its reset is known. That stays known.
         report(&mut limits, NOW, Some(NOW + DAY));
         report(&mut limits, NOW, None);
@@ -586,7 +594,7 @@ mod tests {
             ));
             readings[&key].snapshot().status
         };
-        for limits in [&limits, &ReportedLimits::kept(directory.path())] {
+        for limits in [&limits, &ReportedLimits::kept(directory.path(), NOW)] {
             assert_eq!(shows(limits, at - 1, NOW), UsageStatus::Limited);
             assert_eq!(shows(limits, at + 1, NOW), UsageStatus::Ok);
             assert_eq!(shows(limits, at - 1, at + 7 * DAY), UsageStatus::Ok);
@@ -594,7 +602,22 @@ mod tests {
 
         // One that has reset is not kept.
         limits.keep(directory.path(), at + 7 * DAY).unwrap();
-        assert!(ReportedLimits::kept(directory.path()).0.is_empty());
+        assert!(ReportedLimits::kept(directory.path(), at).0.is_empty());
+
+        // One dated by a clock that was wrong doesn't hide a real one.
+        let mut wrong = ReportedLimits::default();
+        let mut real = ReportedLimits::default();
+        for (limits, at) in [(&mut wrong, NOW + 30 * DAY), (&mut real, NOW)] {
+            let summary = "Claude weekly limit reached";
+            limits.report(Provider::Claude, &account.id(), summary, at, None, || None);
+        }
+        wrong.keep(directory.path(), NOW + 30 * DAY).unwrap();
+        real.keep(directory.path(), NOW).unwrap();
+        let kept = ReportedLimits::kept(directory.path(), NOW);
+        assert_eq!(
+            kept.0.iter().map(|report| report.at).collect::<Vec<_>>(),
+            [NOW]
+        );
     }
 
     #[test]

@@ -1336,7 +1336,10 @@ impl Cache {
     /// The limits that conversations of earlier daemons ran into.
     #[cfg(feature = "host")]
     pub fn reported_limits(&self) -> super::reported_limits::ReportedLimits {
-        super::reported_limits::ReportedLimits::kept(&self.directory)
+        super::reported_limits::ReportedLimits::kept(
+            &self.directory,
+            crate::chat::now_ms().unwrap_or_default(),
+        )
     }
 
     /// Path of the usage history file, whose modification time says when

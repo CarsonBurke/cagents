@@ -1461,8 +1461,8 @@ impl AccountSelection {
         )
     }
 
-    /// What `account` lacks to take this work, where
-    /// [`Self::select_elsewhere`] doesn't choose it.
+    /// What `account` lacks to take this work, where [`Self::decide`] doesn't
+    /// choose it.
     pub(in crate::host) fn lacks(
         &self,
         account: &Account,

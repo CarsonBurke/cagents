@@ -2218,7 +2218,7 @@ fn find_room<T>(
     let (model, effort) = (model.as_deref(), kept.reasoning.as_deref());
     let mut refreshed = false;
     loop {
-        let accounts = AccountSelection::current(host)?.for_conversation();
+        let accounts = AccountSelection::current(host)?.unattended(false);
         let current = accounts
             .running(host, source)
             .or_else(|| accounts.bound(&source.launch))
@@ -2232,9 +2232,15 @@ fn find_room<T>(
             let reservations = Arc::clone(host.account_reservations());
             let mut routing = account_selection::Routing::lock(&reservations);
             let accounts = AccountSelection::current(host)?
-                .for_conversation()
+                .unattended(false)
                 .with_load(host, &mut routing);
-            if let Some(selected) = accounts.select_elsewhere(provider, &left, model, effort) {
+            let work = account_selection::Work::GoOn {
+                provider,
+                left: &left,
+                model,
+                reasoning_effort: effort,
+            };
+            if let Ok(selected) = accounts.decide(&work) {
                 let room = Room {
                     accounts: &accounts,
                     current: &current,
