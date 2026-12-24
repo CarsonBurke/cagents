@@ -1772,10 +1772,42 @@ fn live_lease_and_orphaned_child_prevent_false_not_created() {
 }
 
 #[test]
-fn git_lock_contention_is_unknown_and_never_deleted_or_replayed() {
+fn work_elsewhere_in_the_repository_does_not_hold_up_a_creation() {
     let fixture = Fixture::new();
-    let (journal, _) = fixture.prepare();
-    let lock = journal.common_dir.join("index.lock");
+    let other = fixture.directory.path().join("other");
+    fixture.git(&["worktree", "add", "-b", "other", other.to_str().unwrap()]);
+    // What Git holds while it checks another worktree out, and while someone
+    // commits in the main checkout.
+    let git_dir = fixture.request.repository.join(".git");
+    let locks = [
+        git_dir.join("worktrees/other/index.lock"),
+        git_dir.join("index.lock"),
+        git_dir.join("refs/heads/other.lock"),
+    ];
+    for lock in &locks {
+        fs::write(lock, b"another Git").unwrap();
+    }
+
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert!(fixture.request.destination.join("tracked.txt").is_file());
+    for lock in &locks {
+        assert_eq!(fs::read(lock).unwrap(), b"another Git");
+    }
+}
+
+#[test]
+fn a_lock_on_the_branch_is_unknown_and_never_deleted_or_replayed() {
+    let fixture = Fixture::new();
+    let (mut journal, payload) = fixture.prepare();
+    let lease = worktree_lease(&journal.lease_path, true).unwrap();
+    journal.lease_identity = Some(lease_file_identity(&lease).unwrap());
+    journal.state = WorktreeOperationState::Running;
+    journal.effects_started = true;
+    journal.base_oid = Some(fixture.git(&["rev-parse", "HEAD"]));
+    journal.persist(&fixture.store, &payload).unwrap();
+    drop(lease);
+    let lock = journal.common_dir.join("refs/heads/feature.lock");
     fs::write(&lock, b"external writer").unwrap();
     let report = fixture
         .service
@@ -1783,6 +1815,12 @@ fn git_lock_contention_is_unknown_and_never_deleted_or_replayed() {
         .unwrap()
         .remove(0);
     assert_eq!(report.state, WorktreeOperationState::OutcomeUnknown);
+    assert!(
+        report
+            .detail
+            .starts_with("Git is changing the branch feature"),
+        "{report:?}"
+    );
     assert_eq!(fs::read(lock).unwrap(), b"external writer");
     assert!(!fixture.request.managed_root.exists());
 }

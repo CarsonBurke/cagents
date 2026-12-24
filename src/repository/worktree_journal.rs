@@ -343,45 +343,21 @@ pub(super) fn inherited_worktree_lease(lease: &fs::File) -> Result<i32, Reposito
     Ok(lease.as_raw_fd())
 }
 
-/// Git lock files are evidence, never debris this service is entitled to
-/// remove. The daemon removes those from before the computer started.
-fn git_locks_present(common: &Path) -> io::Result<bool> {
-    pub(super) fn walk(path: &Path, depth: usize) -> io::Result<bool> {
-        if depth > 64 {
-            return Err(io::Error::other("Git lock inspection depth exceeded"));
-        }
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if entry.file_name().as_encoded_bytes().ends_with(b".lock") {
-                return Ok(true);
-            }
-            if kind.is_dir() && walk(&entry.path(), depth + 1)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-    for entry in fs::read_dir(common)? {
-        let entry = entry?;
-        if entry.file_name().as_encoded_bytes().ends_with(b".lock") {
-            return Ok(true);
-        }
-    }
-    for subtree in ["refs", "worktrees"] {
-        let path = common.join(subtree);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                if walk(&path, 0)? {
-                    return Ok(true);
-                }
-            }
-            Ok(_) => return Err(io::Error::other("unsafe Git lock directory")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(false)
+/// Whether Git holds the lock on `branch`, or left it behind. It is evidence,
+/// never debris this service is entitled to remove: the daemon removes those
+/// from before the computer started. No other lock in the repository says
+/// anything about this creation, whose own Git the operation lease has proved
+/// to be over.
+fn branch_locked(common: &Path, branch: &ValidatedBranchName) -> bool {
+    let mut lock = common.join(branch.full_ref()).into_os_string();
+    lock.push(".lock");
+    !matches!(
+        fs::symlink_metadata(lock),
+        Err(error) if matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    )
 }
 
 impl WorktreeJournal {
@@ -955,14 +931,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 )
                 .into());
             }
-            if git_locks_present(&journal.common_dir)
-                .map_err(|e| ValidationError::Io(e.to_string()))?
-            {
-                return Err(ValidationError::Io(
-                    "Git lock contention; no mutation launched".into(),
-                )
-                .into());
-            }
             self.ensure_creation_destination_ignored(&journal.request, cancellation)?;
             self.ignore_legacy_managed_worktrees(&journal.request.repository, cancellation)?;
             fs::create_dir_all(&journal.request.managed_root)
@@ -1201,14 +1169,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     /// Reconciles while the caller excludes the operation's Git effects.
     pub(super) fn reconcile_quiescent_worktree_journal(&self, journal: &mut WorktreeJournal) {
-        match git_locks_present(&journal.common_dir) {
-            Ok(false) => {}
-            result => {
-                journal.state = WorktreeOperationState::OutcomeUnknown;
-                journal.detail = format!("Git lock evidence prevents settlement: {result:?}");
-                return;
-            }
-        }
         // A `rev-parse` that could not run says nothing about the repository:
         // a spawn refused under load, or a Git that is gone, leaves the
         // outcome unknown until the next settlement, and is reported as that
@@ -1327,6 +1287,19 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             && residual.registered_worktree.is_none()
             && residual.destination == DestinationResidualState::Absent
         {
+            // Without a base this creation never came to touch the branch.
+            if journal.base_oid.is_some()
+                && branch_locked(&journal.common_dir, &journal.request.branch)
+            {
+                journal.state = WorktreeOperationState::OutcomeUnknown;
+                journal.detail = format!(
+                    "Git is changing the branch {}, or was cut short while it did, so it isn't known yet whether anything was made",
+                    journal.request.branch.as_str()
+                );
+                journal.outcome =
+                    Some(WorktreeCreationOutcome::OutcomeUnknown { failure, residual });
+                return;
+            }
             journal.state = WorktreeOperationState::NotCreated;
             journal.outcome = Some(WorktreeCreationOutcome::NotCreated { failure });
         } else {
