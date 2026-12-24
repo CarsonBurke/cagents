@@ -21235,7 +21235,7 @@ fn another_computers_rows_name_their_computer() {
         }],
         away: None,
     };
-    model.elsewhere = vec![elsewhere.clone()].into();
+    model.elsewhere = vec![Arc::new(elsewhere.clone())].into();
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
     assert_eq!(names[..alone.len()], alone[..], "after this window's own");
     let named = |names: &[String], start: &str| {
@@ -21245,14 +21245,15 @@ fn another_computers_rows_name_their_computer() {
             .cloned()
             .unwrap_or_else(|| panic!("{start} in {names:?}"))
     };
-    named(&names, "Project cagents on studio, 1 channel");
-    assert!(named(&names, "Channel fix the build on studio").contains("question"));
+    named(&names, "Collapse project cagents on studio, 1 channel");
+    let asks = "waiting for your answer";
+    assert!(named(&names, "Channel fix the build on studio").contains(asks));
 
     elsewhere.away = Some("studio isn’t answering.".into());
-    model.elsewhere = vec![elsewhere].into();
+    model.elsewhere = vec![Arc::new(elsewhere)].into();
     for compact in [false, true] {
         let names = accessible_names(&renderer, project_list(&model, &state, compact, false));
         let row = named(&names, "Channel fix the build on studio");
-        assert!(row.contains("isn’t answering") && !row.contains("question"));
+        assert!(row.contains("isn’t answering") && !row.contains(asks));
     }
 }

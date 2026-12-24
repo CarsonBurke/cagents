@@ -11,7 +11,10 @@ pub use super::context_menus::{ProjectCommand, device_menu_commands};
 use super::context_menus::{RowOffers, context_controls_with_display};
 
 mod elsewhere;
-pub use elsewhere::{ElsewhereChannel, ElsewhereKey, ElsewhereProject, first_elsewhere_result};
+pub use elsewhere::{
+    ElsewhereChannel, ElsewhereKey, ElsewhereProject, elsewhere_channel_focus_id,
+    first_elsewhere_result,
+};
 
 /// Whether opening search can reveal a focusable input. Compact navigation
 /// uses a popover so the rail never squeezes a text input into its icon width.
@@ -158,7 +161,7 @@ pub(super) struct SidebarProjectsProps {
     beside_start_page: bool,
     nav: FastEq<NavigationListState>,
     unavailable_projects: FastEq<Vec<UnavailableProject>>,
-    elsewhere: FastEq<Vec<ElsewhereProject>>,
+    elsewhere: FastEq<Vec<std::sync::Arc<ElsewhereProject>>>,
     project_ranks: FastEq<HashMap<PathBuf, usize>>,
     external_editors: FastEq<Vec<SidebarEditor>>,
     /// See [`names_alike_at_the_start`]. Kept rather than the pane's width,

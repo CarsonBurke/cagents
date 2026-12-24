@@ -938,7 +938,7 @@ enum ObserveFailure {
 }
 
 /// Clean termination can use the same connection plan for the next daemon.
-pub(super) fn daemon_connection_ended(error: &ControlError) -> bool {
+fn daemon_connection_ended(error: &ControlError) -> bool {
     use crate::terminal_ipc::FrameError;
     use std::io::ErrorKind;
 

@@ -221,7 +221,7 @@ fn each_device_keeps_its_own_registry() {
     assert_eq!(listed_project.away, None);
     let lost = |endpoint| device_activity::Arrived {
         endpoint,
-        told: device_activity::Told::Lost,
+        told: device_activity::Told::Lost(device_activity::Topic::Sessions),
     };
     app.device_activity_arrived(lost(studio));
     let away = &app.sidebar_model.elsewhere[0];

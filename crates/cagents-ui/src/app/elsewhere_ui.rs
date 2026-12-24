@@ -5,13 +5,16 @@
 //! that computer's own window, opened if need be. Nothing is started, sent
 //! or changed here on another computer's behalf.
 
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use crate::{
     device::DeviceEndpoint,
     model::ChannelId,
     sidebar::{ElsewhereChannel, ElsewhereProject},
-    workspace_model::{NavigationItem, WorkspaceModel},
+    workspace_model::WorkspaceModel,
 };
 
 use super::*;
@@ -29,6 +32,9 @@ const LOCAL: &str = "local";
 /// How long a window looks for the channel it was opened for: its own
 /// projects load meanwhile.
 const AWAIT_CHANNEL: Duration = Duration::from_secs(60);
+
+/// How long a window that was opened has to take requests.
+const WINDOW_LISTENS: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Default)]
 pub(super) struct State {
@@ -57,13 +63,62 @@ fn named(target: &str) -> &str {
     }
 }
 
-/// A device's projects in the order its own sidebar lists them.
-fn projects(
-    target: &str,
-    model: &WorkspaceModel,
-    activity: &std::collections::BTreeMap<ChannelId, ChannelActivity>,
+/// [`named`], inside a sentence.
+fn mentioned(target: &str) -> &str {
+    if target == LOCAL {
+        "this computer"
+    } else {
+        target
+    }
+}
+
+fn opening_notice(target: &str) -> TransientNotice {
+    TransientNotice::progress(
+        Raised::Asked,
+        NoticeKey::Elsewhere,
+        format!("Opening {}…", mentioned(target)),
+    )
+}
+
+/// What a device's agents are doing, as its rows show it.
+#[derive(Default)]
+struct Shown {
+    channels: BTreeMap<ChannelId, ChannelActivity>,
     away: Option<String>,
-) -> Vec<ElsewhereProject> {
+}
+
+impl Shown {
+    fn of(&self, channel: ChannelId) -> ChannelActivity {
+        self.channels.get(&channel).copied().unwrap_or_default()
+    }
+
+    /// `project` with this shown on it, unless it already is.
+    fn apply(&self, project: &ElsewhereProject) -> Option<ElsewhereProject> {
+        let same = project.away == self.away
+            && project.channels.iter().all(|channel| {
+                self.of(channel.id)
+                    == ChannelActivity {
+                        open: channel.open,
+                        attention: channel.attention,
+                    }
+            });
+        if same {
+            return None;
+        }
+        let mut project = project.clone();
+        project.away.clone_from(&self.away);
+        for channel in &mut project.channels {
+            ChannelActivity {
+                open: channel.open,
+                attention: channel.attention,
+            } = self.of(channel.id);
+        }
+        Some(project)
+    }
+}
+
+/// A device's projects in the order its own sidebar lists them.
+fn projects(target: &str, model: &WorkspaceModel, shown: &Shown) -> Vec<ElsewhereProject> {
     model
         .projects_in_order()
         .into_iter()
@@ -74,15 +129,10 @@ fn projects(
             repository: project.repository.clone(),
             name: project.name.clone(),
             channels: model
-                .sidebar_navigation(&project.repository)
+                .sidebar_channels(&project.repository)
                 .into_iter()
-                .filter_map(|item| match item {
-                    NavigationItem::Channel(id) => model.channel(id),
-                    _ => None,
-                })
                 .map(|channel| {
-                    let ChannelActivity { open, attention } =
-                        activity.get(&channel.id).copied().unwrap_or_default();
+                    let ChannelActivity { open, attention } = shown.of(channel.id);
                     ElsewhereChannel {
                         id: channel.id,
                         title: channel.title.clone(),
@@ -91,47 +141,91 @@ fn projects(
                     }
                 })
                 .collect(),
-            away: away.clone(),
+            away: shown.away.clone(),
         })
         .collect()
 }
 
 impl Cagents {
-    /// Lists the other computers' projects as last observed. The list keeps
-    /// its revision, and so its rows, when nothing they show changed.
+    /// Lists every other computer's projects as last observed.
     pub(super) fn sync_elsewhere(&mut self) {
-        let elsewhere = self.elsewhere();
-        if *self.sidebar_model.elsewhere != elsewhere {
+        self.relist_elsewhere(|_| true);
+    }
+
+    /// Lists the other computers' projects again: those of the devices whose
+    /// registry `changed` anew, the others' as they are, and none of a
+    /// device no longer observed. The list keeps its revision, and so its
+    /// rows, when nothing they show changed.
+    pub(super) fn relist_elsewhere(&mut self, changed: impl Fn(DeviceEndpoint) -> bool) {
+        let listed = &self.sidebar_model.elsewhere;
+        let mut elsewhere = Vec::with_capacity(listed.len());
+        if self.watches_devices() {
+            for endpoint in self.device_mirrors.observed() {
+                let target = target(endpoint);
+                if !changed(endpoint) {
+                    elsewhere.extend(
+                        listed
+                            .iter()
+                            .filter(|project| project.target == target)
+                            .cloned(),
+                    );
+                } else if let Some(model) = self.device_registry(endpoint) {
+                    let shown = self.shown_elsewhere(endpoint);
+                    elsewhere.extend(projects(target, model, &shown).into_iter().map(Arc::new));
+                }
+            }
+        }
+        if **listed != elsewhere {
             sidebar::SharedRevisioned::set(&mut self.sidebar_model.elsewhere, elsewhere);
         }
     }
 
-    fn elsewhere(&self) -> Vec<ElsewhereProject> {
-        if !self.watches_devices() {
-            return Vec::new();
+    /// Shows what the agents on `only`, or on every device, were last heard
+    /// doing on the rows already listed. Agents say far more often than
+    /// registries change, so this reads no registry.
+    pub(super) fn sync_elsewhere_state(&mut self, only: Option<DeviceEndpoint>) {
+        if self.sidebar_model.elsewhere.is_empty() {
+            return;
         }
-        self.device_mirrors
-            .observed()
-            .into_iter()
-            .filter_map(|endpoint| {
-                let model = self.device_registry(endpoint)?;
-                let target = target(endpoint);
-                let activity = self.device_activity(endpoint);
-                let away = (self.device_known_unavailable(endpoint)
-                    || activity.is_some_and(device_activity::Activity::lost))
-                .then(|| {
-                    format!(
-                        "{} isn’t answering. This is what it had last.",
-                        named(target)
-                    )
-                });
-                let channels = activity
-                    .map(device_activity::Activity::channels)
-                    .unwrap_or_default();
-                Some(projects(target, model, &channels, away))
-            })
-            .flatten()
-            .collect()
+        let mut changed = Vec::new();
+        for endpoint in self.device_mirrors.observed() {
+            if only.is_some_and(|only| only != endpoint) {
+                continue;
+            }
+            let (target, shown) = (target(endpoint), self.shown_elsewhere(endpoint));
+            changed.extend(
+                self.sidebar_model
+                    .elsewhere
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, project)| project.target == target)
+                    .filter_map(|(index, project)| Some((index, shown.apply(project)?))),
+            );
+        }
+        if changed.is_empty() {
+            return;
+        }
+        let elsewhere: &mut Vec<_> = &mut self.sidebar_model.elsewhere;
+        for (index, project) in changed {
+            elsewhere[index] = Arc::new(project);
+        }
+    }
+
+    fn shown_elsewhere(&self, endpoint: DeviceEndpoint) -> Shown {
+        let activity = self.device_activity(endpoint);
+        let away = self.device_known_unavailable(endpoint)
+            || activity.is_some_and(device_activity::Activity::lost);
+        Shown {
+            channels: activity
+                .map(device_activity::Activity::channels)
+                .unwrap_or_default(),
+            away: away.then(|| {
+                format!(
+                    "{} isn’t answering. This is what it had last.",
+                    named(target(endpoint))
+                )
+            }),
+        }
     }
 
     /// Goes to a channel on the computer `target` opens.
@@ -149,11 +243,7 @@ impl Cagents {
         {
             return Task::none();
         }
-        self.status = Some(TransientNotice::progress(
-            Raised::Asked,
-            NoticeKey::Elsewhere,
-            format!("Opening {}…", named(&target)),
-        ));
+        self.status = Some(opening_notice(&target));
         cosmic::task::future(async move {
             let name = target.clone();
             let slot = tokio::task::spawn_blocking(move || device_ui::open_counterpart(&name))
@@ -169,8 +259,10 @@ impl Cagents {
         let Some(channel) = self.elsewhere_ui.opening.remove(&target) else {
             return Task::none();
         };
-        if self.elsewhere_ui.opening.is_empty() {
-            self.resolve_notice(NoticeKey::Elsewhere);
+        match self.elsewhere_ui.opening.keys().next() {
+            // Another is still on its way, which the notice says instead.
+            Some(other) => self.status = Some(opening_notice(other)),
+            None => self.resolve_notice(NoticeKey::Elsewhere),
         }
         let slot = match slot {
             Ok(slot) => slot,
@@ -186,7 +278,7 @@ impl Cagents {
                 self.status = Some(
                     TransientNotice::warning(
                         Raised::Asked,
-                        format!("Couldn’t open {}.", named(&target)),
+                        format!("Couldn’t open {}.", mentioned(&target)),
                     )
                     .with_details(crate::ui_controls::sentence(&reason)),
                 );
@@ -197,16 +289,10 @@ impl Cagents {
             let (slot, target) = (slot.clone(), target.clone());
             cosmic::task::future(async move {
                 let shown = tokio::task::spawn_blocking(move || {
-                    instance::activate_window_channel(&slot, channel, token.as_deref())
+                    show_in_window(&slot, channel, token.as_deref())
                 })
                 .await
-                .map_err(|error| error.to_string())
-                .and_then(|answer| answer.map_err(|error| error.to_string()))
-                .and_then(|shown| {
-                    shown
-                        .then_some(())
-                        .ok_or_else(|| "Its window is an older one.".to_owned())
-                });
+                .unwrap_or_else(|error| Err(error.to_string()));
                 Message::ElsewhereShown {
                     device: target,
                     shown,
@@ -247,6 +333,11 @@ impl Cagents {
         Task::batch([shown, expiry])
     }
 
+    /// The person went somewhere themselves, so nothing takes them away.
+    pub(super) fn stop_awaiting_channel(&mut self) {
+        self.elsewhere_ui.awaited = None;
+    }
+
     /// Goes to the awaited channel if it has loaded and nothing the person
     /// is doing holds the window where it is.
     pub(super) fn show_awaited_channel(&mut self) -> Task<Message> {
@@ -266,11 +357,34 @@ impl Cagents {
     }
 
     pub(super) fn channel_activation_expired(&mut self, wait: u64) {
-        if self.elsewhere_ui.wait == wait && self.elsewhere_ui.awaited.take().is_some() {
+        // One that loaded waits only for what the person is doing to end.
+        if self.elsewhere_ui.wait == wait
+            && let Some(channel) = self.elsewhere_ui.awaited
+            && self.channel_directory(channel).is_none()
+        {
+            self.elsewhere_ui.awaited = None;
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 "That channel isn’t here any more.",
             ));
+        }
+    }
+}
+
+/// Asks the window at `slot` to show `channel`. A window that just started
+/// may not take requests yet, so it has a moment to.
+fn show_in_window(slot: &str, channel: ChannelId, token: Option<&str>) -> Result<(), String> {
+    let deadline = Instant::now() + WINDOW_LISTENS;
+    loop {
+        match instance::activate_window_channel(slot, channel, token)
+            .map_err(|error| error.to_string())?
+        {
+            Some(true) => return Ok(()),
+            Some(false) => return Err("Its window is an older one.".to_owned()),
+            None if Instant::now() >= deadline => {
+                return Err("Its window did not finish opening.".to_owned());
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
         }
     }
 }

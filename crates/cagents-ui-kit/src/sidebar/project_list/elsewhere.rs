@@ -7,6 +7,8 @@
 //! be offered for one, or be handed one by a mistaken match on a path. A row
 //! names the computer it is on, and pressing it goes there.
 
+use std::sync::Arc;
+
 use super::*;
 
 /// A project on another computer.
@@ -75,7 +77,7 @@ pub(in crate::sidebar) struct Listed<'a> {
 /// The projects the search and the filter leave, in their own order. A
 /// project whose name or computer matches keeps all its channels.
 pub(in crate::sidebar) fn listed<'a>(
-    projects: &'a [ElsewhereProject],
+    projects: &'a [Arc<ElsewhereProject>],
     nav: &NavigationListState,
     compact: bool,
 ) -> Vec<Listed<'a>> {
@@ -84,7 +86,10 @@ pub(in crate::sidebar) fn listed<'a>(
     projects
         .iter()
         .filter_map(|project| {
-            let whole = query.is_empty() || matches(&project.name) || matches(&project.device);
+            let whole = query.is_empty()
+                || matches(&project.name)
+                || matches(&project.device)
+                || matches(&project.repository.to_string_lossy());
             let attention = nav.filter == SidebarFilter::Attention;
             let channels: Vec<_> = project
                 .channels
@@ -115,6 +120,11 @@ pub fn first_elsewhere_result(
     listed(&model.elsewhere, &state.nav, compact)
         .into_iter()
         .find_map(|row| Some((row.project.target.clone(), row.channels.first()?.id)))
+}
+
+/// The row of `channel` on the computer `target` opens.
+pub fn elsewhere_channel_focus_id(target: &str, channel: ChannelId) -> Id {
+    stable_id(format!("elsewhere.{target}.{channel}"))
 }
 
 /// The rows of every listed project, one group each.
@@ -217,7 +227,12 @@ fn header(
         ))
     };
     let contents = folded_contents(row.channels.len(), 0, "");
-    let mut name = format!("Project {} on {}, {contents}", project.name, project.device);
+    let mut name = format!(
+        "{} project {} on {}, {contents}",
+        if row.folded { "Expand" } else { "Collapse" },
+        project.name,
+        project.device
+    );
     let mut tip = format!(
         "{} on {}\n{}\n{contents}",
         project.name,
@@ -304,10 +319,7 @@ fn channel_row(
     }
     let control = grid
         .control(content, false)
-        .id(stable_id(format!(
-            "elsewhere.{}.{}",
-            project.target, channel.id
-        )))
+        .id(elsewhere_channel_focus_id(&project.target, channel.id))
         .name(name)
         .on_press_maybe(gated(
             SidebarAction::OpenElsewhere {

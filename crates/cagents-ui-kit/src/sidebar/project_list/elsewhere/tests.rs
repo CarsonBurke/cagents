@@ -31,7 +31,7 @@ fn working() -> AttentionSummary {
 
 fn model(projects: Vec<ElsewhereProject>) -> SidebarModel {
     let mut model = SidebarModel::ready(SidebarMode::Expanded, Vec::new());
-    model.elsewhere = projects.into();
+    model.elsewhere = projects.into_iter().map(Arc::new).collect();
     model
 }
 
@@ -113,9 +113,7 @@ fn attention_lists_what_needs_the_user_there() {
         [("studio".to_owned(), false, vec!["asks".to_owned()])]
     );
 
-    let mut away = model.elsewhere.to_vec();
-    away[0].away = Some("studio isn’t answering.".into());
-    model.elsewhere = away.into();
+    Arc::make_mut(&mut model.elsewhere[0]).away = Some("studio isn’t answering.".into());
     assert!(shown(&model, &state).is_empty());
     state.apply(&SidebarAction::SetFilter(SidebarFilter::All));
     assert_eq!(

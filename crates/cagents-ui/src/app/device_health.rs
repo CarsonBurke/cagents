@@ -67,7 +67,7 @@ impl Cagents {
                 Some(State::Responsive) => None,
             })
             .collect::<Vec<_>>();
-        self.sync_elsewhere();
+        self.sync_elsewhere_state(None);
         let now = Instant::now();
         let mut tasks = Vec::new();
         for (device, reached_again) in returned {

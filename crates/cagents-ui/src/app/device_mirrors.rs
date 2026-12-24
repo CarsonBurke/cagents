@@ -261,7 +261,7 @@ impl Cagents {
             .entry(endpoint)
             .or_default()
             .hear(told);
-        self.sync_elsewhere();
+        self.sync_elsewhere_state(Some(endpoint));
     }
 
     /// What the agents on `endpoint`'s device were last heard doing.
@@ -289,7 +289,7 @@ impl Cagents {
         if !self.watches_devices() || !self.device_mirrors.observed().contains(&endpoint) {
             self.device_mirrors.copies.remove(&endpoint);
             self.device_mirrors.activity.remove(&endpoint);
-            self.sync_elsewhere();
+            self.relist_elsewhere(|_| false);
             for update in updates {
                 answer_publisher(&update, None);
             }
@@ -310,7 +310,7 @@ impl Cagents {
         // Answering showed whose daemon this is: if it is one the window
         // already observes, stop observing it twice.
         self.forget_unobserved_copies();
-        self.sync_elsewhere();
+        self.relist_elsewhere(|one| changed && one == endpoint);
         Task::none()
     }
 }

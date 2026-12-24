@@ -1473,7 +1473,7 @@ pub(crate) fn is_check_success(value: &str) -> bool {
     )
 }
 
-pub(super) fn toggle_membership<T: Ord + Copy>(set: &mut BTreeSet<T>, value: T) {
+pub(super) fn toggle_membership<T: Ord>(set: &mut BTreeSet<T>, value: T) {
     if !set.remove(&value) {
         set.insert(value);
     }

@@ -85,6 +85,15 @@ impl Cagents {
             .copied()
     }
 
+    /// The first channel a search finds on another computer.
+    fn first_elsewhere_result(&self) -> Option<(String, ChannelId)> {
+        sidebar::first_elsewhere_result(
+            &self.sidebar_model,
+            &self.sidebar_state,
+            self.projects_sidebar_mode() == SidebarMode::Compact,
+        )
+    }
+
     fn activate_focused_sidebar_row(&mut self, row: SelectionRow) -> Task<Message> {
         let activation = match Current::find(&self.sidebar_model, row) {
             Some(Current::Project(project)) => Activation::project_heading(project),
@@ -344,6 +353,19 @@ impl Cagents {
         {
             return ControlFlow::Break(Task::none());
         }
+        if matches!(
+            action,
+            SidebarAction::ActivateRow(_)
+                | SidebarAction::ActivatePaletteWorkspace(_)
+                | SidebarAction::OpenRepository { .. }
+                | SidebarAction::OpenWorktree { .. }
+                | SidebarAction::OpenChannel { .. }
+                | SidebarAction::OpenCard { .. }
+                | SidebarAction::OpenInNewSlot(_)
+                | SidebarAction::OpenPaletteResultInNewSlot(_)
+        ) {
+            self.stop_awaiting_channel();
+        }
         // Nothing reaches the primary, or this computer's disk, for another
         // device's project.
         if self.refuse_sidebar_elsewhere(&action) {
@@ -511,18 +533,21 @@ impl Cagents {
             ).map(cosmic::Action::App),
             SidebarAction::OpenFirstSearchResult => match self.first_sidebar_result() {
                 Some(row) => self.activate_focused_sidebar_row(row),
-                None => sidebar::first_elsewhere_result(
-                    &self.sidebar_model,
-                    &self.sidebar_state,
-                    self.projects_sidebar_mode() == SidebarMode::Compact,
-                )
-                .map_or_else(Task::none, |(target, channel)| {
+                None => self.first_elsewhere_result().map_or_else(Task::none, |(target, channel)| {
                     self.open_channel_elsewhere(target, channel)
                 }),
             },
-            SidebarAction::FocusFirstSearchResult => self.first_sidebar_result().map_or_else(
+            SidebarAction::FocusFirstSearchResult => self
+                .first_sidebar_result()
+                .map(sidebar::selection_row_focus_id)
+                .or_else(|| {
+                    self.first_elsewhere_result().map(|(target, channel)| {
+                        sidebar::elsewhere_channel_focus_id(&target, channel)
+                    })
+                })
+                .map_or_else(
                 Task::none,
-                |row| sidebar::focus_and_reveal(sidebar::selection_row_focus_id(row)).map(cosmic::Action::App),
+                |row| sidebar::focus_and_reveal(row).map(cosmic::Action::App),
             ),
             SidebarAction::NavigateRow { row, key } => {
                 use keyboard::key::Named;
@@ -1189,8 +1214,9 @@ impl Cagents {
             SidebarAction::SearchChanged(_)
             | SidebarAction::SetFilter(_)
             | SidebarAction::ToggleProject(_)
+            | SidebarAction::ToggleElsewhere(_)
             | SidebarAction::ToggleWorktrees(_) => self.save_window_view_soon(),
-            SidebarAction::ToggleInProgress | SidebarAction::ToggleElsewhere(_) | SidebarAction::ListHover(_) => Task::none(),
+            SidebarAction::ToggleInProgress | SidebarAction::ListHover(_) => Task::none(),
             // Nothing offers these while checkouts are withheld; one sent
             // anyway, as from another window's stale menu, changes nothing.
             SidebarAction::ToggleCheckouts | SidebarAction::SetWorktreeDisplay { .. }

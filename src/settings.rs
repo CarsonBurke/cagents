@@ -943,7 +943,7 @@ impl Experiment {
     pub const fn description(self) -> &'static str {
         match self {
             Self::MultiDeviceWindow => {
-                "List the channels of every connected computer in one sidebar, each marked with its computer, instead of opening a window per computer."
+                "List the channels of every connected computer in one sidebar, each marked with its computer. Opening one goes to that computer’s window."
             }
             Self::WorkspaceView => {
                 "Keep a set of panes from any channel side by side, and change them one at a time."

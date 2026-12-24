@@ -10,7 +10,7 @@
 //! [`device_mirrors`]: super::device_mirrors
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::Shutdown,
     os::unix::net::UnixStream,
     pin::Pin,
@@ -30,7 +30,7 @@ use crate::{
     terminal::ipc::MobileWatch,
 };
 
-use super::workspace_model_sync::{Reconnect, daemon_connection_ended, sleep_until_closed};
+use super::workspace_model_sync::{Reconnect, sleep_until_closed};
 use super::*;
 
 /// The least time between two reads of one device's sessions or notices, so
@@ -39,7 +39,7 @@ const READ_INTERVAL: Duration = Duration::from_millis(500);
 
 /// What one session is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Session {
+pub(super) struct Session {
     channel: ChannelId,
     activity: ActivityState,
     limited: bool,
@@ -54,8 +54,8 @@ type Unread = BTreeMap<TerminalId, Option<UpdateConcern>>;
 pub(super) enum Told {
     Sessions(Sessions),
     Unread(Unread),
-    /// It can't be reached, or stopped answering.
-    Lost,
+    /// The connection that tells this can't be opened, or broke.
+    Lost(Topic),
 }
 
 /// News of one device.
@@ -70,7 +70,8 @@ pub struct Arrived {
 pub(super) struct Activity {
     sessions: Sessions,
     unread: Unread,
-    lost: bool,
+    /// The connections that are down. Each is known by its own news only.
+    lost: BTreeSet<Topic>,
 }
 
 /// What a channel's row shows.
@@ -82,17 +83,24 @@ pub(super) struct ChannelActivity {
 
 impl Activity {
     pub(super) fn hear(&mut self, told: Told) {
-        self.lost = matches!(told, Told::Lost);
         match told {
-            Told::Sessions(sessions) => self.sessions = sessions,
-            Told::Unread(unread) => self.unread = unread,
-            Told::Lost => {}
+            Told::Sessions(sessions) => {
+                self.lost.remove(&Topic::Sessions);
+                self.sessions = sessions;
+            }
+            Told::Unread(unread) => {
+                self.lost.remove(&Topic::Notices);
+                self.unread = unread;
+            }
+            Told::Lost(topic) => {
+                self.lost.insert(topic);
+            }
         }
     }
 
     /// Whether the device stopped answering.
     pub(super) fn lost(&self) -> bool {
-        self.lost
+        !self.lost.is_empty()
     }
 
     /// What each channel's agents are doing, together.
@@ -160,8 +168,8 @@ fn unread(snapshot: &Snapshot) -> Unread {
 }
 
 /// What one connection watches.
-#[derive(Clone, Copy, Debug)]
-enum Topic {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Topic {
     Sessions,
     Notices,
 }
@@ -220,9 +228,23 @@ impl Socket {
         Ok(())
     }
 
+    /// Closes the connection of a watch that ended, so the daemon doesn't
+    /// keep it through the wait before the next.
+    fn release(&self) {
+        self.close(|connection| match connection {
+            Connection::Stopped => Connection::Stopped,
+            _ => Connection::Connecting,
+        });
+    }
+
     fn stop(&self) {
-        let held = std::mem::replace(&mut *self.0.lock().unwrap(), Connection::Stopped);
-        if let Connection::Connected(stream) = held {
+        self.close(|_| Connection::Stopped);
+    }
+
+    fn close(&self, next: impl FnOnce(&Connection) -> Connection) {
+        let mut connection = self.0.lock().unwrap();
+        let next = next(&connection);
+        if let Connection::Connected(stream) = std::mem::replace(&mut *connection, next) {
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
@@ -238,29 +260,41 @@ impl Drop for Watching {
     }
 }
 
+/// Whether the daemon answered, and only doesn't tell what was asked, as an
+/// older one. It isn't lost. One too busy now is asked again like a lost one.
+fn doesnt_tell(error: &ControlError) -> bool {
+    matches!(
+        error,
+        ControlError::Remote {
+            retryable: false,
+            ..
+        } | ControlError::ConnectionRejected {
+            retryable: false,
+            ..
+        } | ControlError::UnexpectedResponse { .. }
+            | ControlError::UnsupportedVersion { .. }
+    )
+}
+
 /// Watches `topic` until nobody listens to `told`.
 fn watch(
     topic: Topic,
     told: &async_channel::Sender<Told>,
+    socket: &Socket,
     connect: impl Fn() -> Result<ControlClient, ControlError>,
 ) {
     let mut failures: u32 = 0;
     while !told.is_closed() {
-        let ended = connect().and_then(|mut client| {
-            let result = follow(topic, &mut client, told, &mut failures);
-            // It answered, so it isn't lost: it only doesn't tell this.
-            if let Err(error) = &result
-                && !daemon_connection_ended(error)
-            {
-                tracing::debug!(%error, ?topic, "a device doesn't say what its agents do");
-                let _ = told.try_send(topic.untold());
-                return Ok(());
-            }
-            result
-        });
+        let ended =
+            connect().and_then(|mut client| follow(topic, &mut client, told, &mut failures));
+        socket.release();
         if let Err(error) = ended {
             tracing::debug!(%error, ?topic, "a device's agents can't be watched for now");
-            let _ = told.try_send(Told::Lost);
+            let _ = told.try_send(if doesnt_tell(&error) {
+                topic.untold()
+            } else {
+                Told::Lost(topic)
+            });
         }
         failures = failures.saturating_add(1);
         sleep_until_closed(Reconnect::DEVICE.after(failures), || told.is_closed());
@@ -320,7 +354,7 @@ fn stream(source: &Source) -> Pin<Box<dyn Stream<Item = Arrived> + Send>> {
         let started = std::thread::Builder::new()
             .name("cagents-device-activity".into())
             .spawn(move || {
-                watch(topic, &told, || {
+                watch(topic, &told, &socket, || {
                     let path = endpoint
                         .existing_socket_path()
                         .map_err(ControlError::Connect)?;

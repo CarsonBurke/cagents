@@ -2294,15 +2294,15 @@ pub fn activate_window_session(
 
 /// Asks the window to show this channel, as [`activate_window_session`] asks
 /// for a session. Channel IDs are unique across computers, so a window of
-/// another one finds nothing to show. `false` when no window is open there,
-/// or it is one from before this request.
+/// another one finds nothing to show. `None` when no window takes requests
+/// there, and `Some(false)` when it is one from before this request.
 #[cfg(feature = "ui")]
 pub fn activate_window_channel(
     slot: &str,
     channel: crate::model::ChannelId,
     token: Option<&str>,
-) -> io::Result<bool> {
-    activate_window_place_in(
+) -> io::Result<Option<bool>> {
+    ask_window_for_place(
         &runtime_directory()?,
         slot,
         &format!("channel {channel}"),
@@ -2316,6 +2316,16 @@ fn activate_window_place_in(
     place: &str,
     token: Option<&str>,
 ) -> io::Result<bool> {
+    Ok(ask_window_for_place(runtime, slot, place, token)? == Some(true))
+}
+
+/// Whether the window at `slot` accepted, or `None` when none answers there.
+fn ask_window_for_place(
+    runtime: &Path,
+    slot: &str,
+    place: &str,
+    token: Option<&str>,
+) -> io::Result<Option<bool>> {
     validate_window_slot(slot)?;
     require_owned_runtime_directory(runtime)?;
     let mut stream = match connect_activation_socket(&runtime.join(slot_socket_name(slot))) {
@@ -2326,7 +2336,7 @@ fn activate_window_place_in(
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
-            return Ok(false);
+            return Ok(None);
         }
         Err(error) => return Err(error),
     };
@@ -2336,7 +2346,7 @@ fn activate_window_place_in(
         Some(token) => writeln!(stream, "{place} {token}")?,
         None => writeln!(stream, "{place}")?,
     }
-    Ok(read_capped_line(&stream)? == "ok")
+    Ok(Some(read_capped_line(&stream)? == "ok"))
 }
 
 pub fn activate_destination(

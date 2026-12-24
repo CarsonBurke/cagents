@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use super::*;
 use crate::{
     agent::ActivityState,
@@ -44,13 +42,16 @@ fn a_row_is_its_computers_alone() {
         open: true,
         attention: AttentionSummary::card(Some(ActivityState::Working), false, None),
     };
-    let studio = projects(
-        "studio",
-        &model,
-        &BTreeMap::from([(channel, working)]),
-        None,
-    );
-    let local = projects(LOCAL, &model, &BTreeMap::new(), Some("Away.".into()));
+    let doing = Shown {
+        channels: BTreeMap::from([(channel, working)]),
+        away: None,
+    };
+    let away = Shown {
+        away: Some("Away.".into()),
+        ..Shown::default()
+    };
+    let studio = projects("studio", &model, &doing);
+    let local = projects(LOCAL, &model, &away);
     let [studio] = studio.as_slice() else {
         panic!("one project")
     };
@@ -70,10 +71,23 @@ fn a_row_is_its_computers_alone() {
     assert!(!local.channels[0].open);
     assert_eq!(local.away.as_deref(), Some("Away."));
 
+    // News changes only what it is about, and only when it is new.
+    assert_eq!(doing.apply(studio), None);
+    let now = away.apply(studio).unwrap();
+    assert!(!now.channels[0].open && now.away.is_some());
+    assert_eq!(
+        ElsewhereProject {
+            away: None,
+            channels: studio.channels.clone(),
+            ..now
+        },
+        *studio
+    );
+
     // One its own window closed isn't listed here either.
     let mut closed = model;
-    closed.closed_projects.insert("/home/user/cagents".into());
-    assert!(projects("studio", &closed, &BTreeMap::new(), None).is_empty());
+    closed.closed_projects.push("/home/user/cagents".into());
+    assert!(projects("studio", &closed, &Shown::default()).is_empty());
 }
 
 /// While a computer's window opens, the row pressed last is where it goes,
@@ -122,6 +136,13 @@ fn a_window_waits_for_the_channel_it_was_opened_for() {
     assert_eq!(app.elsewhere_ui.awaited, None);
     assert_eq!(app.durable.active_channel, Some(survivor));
     assert!(app.status.is_some());
+
+    // Going somewhere else meanwhile ends the wait.
+    drop(app.await_channel(missing));
+    app.status = None;
+    app.stop_awaiting_channel();
+    app.channel_activation_expired(app.elsewhere_ui.wait);
+    assert!(app.status.is_none());
 }
 
 /// Without the experiment, nothing is listed and nothing redrawn.

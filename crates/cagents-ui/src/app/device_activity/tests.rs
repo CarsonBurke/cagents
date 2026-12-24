@@ -114,8 +114,11 @@ fn a_lost_device_is_back_once_it_tells_something() {
     )]));
     let mut activity = Activity::default();
     activity.hear(told.clone());
-    activity.hear(Told::Lost);
+    activity.hear(Told::Lost(Topic::Sessions));
     assert!(activity.lost() && activity.channels()[&channel].open);
+    // News from the other connection doesn't bring this one back.
+    activity.hear(Told::Unread(Unread::new()));
+    assert!(activity.lost());
     activity.hear(told);
     assert!(!activity.lost());
 }
@@ -130,6 +133,13 @@ fn a_stopped_watch_closes_its_connection() {
     let watching = Watching::default();
     let socket = watching.0[0].clone();
     socket.hold(&held).unwrap();
+    // A watch that ended closes its connection too, and may open another.
+    let (ended, mut other) = UnixStream::pair().unwrap();
+    let next = watching.0[1].clone();
+    next.hold(&ended).unwrap();
+    next.release();
+    assert_eq!(other.read(&mut [0]).unwrap(), 0);
+    assert!(next.hold(&ended).is_ok());
     drop(watching);
     assert_eq!(far.read(&mut [0]).unwrap(), 0);
     assert!(socket.hold(&held).is_err());
@@ -143,15 +153,36 @@ fn an_unreachable_device_is_not_asked_over_and_over() {
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = attempts.clone();
     let watcher = std::thread::spawn(move || {
-        watch(Topic::Sessions, &told, || {
+        watch(Topic::Sessions, &told, &Socket::default(), || {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err(ControlError::Connect(
                 std::io::ErrorKind::ConnectionRefused.into(),
             ))
         });
     });
-    assert_eq!(heard.recv_blocking().unwrap(), Told::Lost);
+    assert_eq!(heard.recv_blocking().unwrap(), Told::Lost(Topic::Sessions));
     drop(heard);
     watcher.join().unwrap();
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Silence and a broken connection are a lost device; a refusal or an older
+/// daemon is one that only doesn't tell this.
+#[test]
+fn a_silent_device_is_lost_and_a_refusing_one_is_not() {
+    use crate::terminal_ipc::{FrameError, ProtocolErrorCode};
+
+    let remote = |retryable| ControlError::Remote {
+        code: ProtocolErrorCode::InvalidRequest,
+        message: "no".into(),
+        retryable,
+    };
+    assert!(doesnt_tell(&remote(false)));
+    assert!(doesnt_tell(&ControlError::UnsupportedVersion { actual: 1 }));
+    assert!(!doesnt_tell(&remote(true)));
+    assert!(!doesnt_tell(&ControlError::ConnectionClosed));
+    assert!(!doesnt_tell(&ControlError::ReplyTimeout {
+        timeout: Duration::from_secs(1),
+        error: FrameError::Io(std::io::ErrorKind::TimedOut.into()),
+    }));
 }
