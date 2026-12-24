@@ -1940,14 +1940,6 @@ impl Worker {
         };
         match encode_key_input(&self.terminal, &mut self.key_encoder, input.clone()) {
             Ok(encoded) => {
-                if self.pending_input.key_release_protocol_unknown(
-                    &input,
-                    &encoded,
-                    self.current_input_claim.as_ref(),
-                ) {
-                    self.error("release terminal key", "The terminal changed its key protocol before an owned release. Delivery is unconfirmed; the original input ownership is retained.".into());
-                    return;
-                }
                 self.flush_pty_input();
                 let admitted = self.pending_input.admit_key(
                     &input,
@@ -2035,14 +2027,6 @@ impl Worker {
     pub(super) fn encode_mouse(&mut self, input: MouseInput) {
         match encode_mouse_input(&self.terminal, &mut self.mouse_encoder, &input) {
             Ok(encoded) => {
-                if self.pending_input.mouse_release_protocol_unknown(
-                    &input,
-                    &encoded,
-                    self.current_input_claim.as_ref(),
-                ) {
-                    self.error("release terminal mouse button", "The terminal changed its mouse protocol before an owned release. Delivery is unconfirmed; the original input ownership is retained.".into());
-                    return;
-                }
                 self.flush_pty_input();
                 if !self.pending_input.admit_mouse(
                     &input,
