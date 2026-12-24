@@ -18,6 +18,8 @@ pub enum ProjectCommand {
     NewWorktree,
     RepositoryUrl,
     OpenEditor(String),
+    /// Queue the worktree's work for the automations that steward it.
+    Steward(crate::candidates::steward::Mode),
     Delete,
     Remove,
 }
@@ -93,7 +95,8 @@ fn project_menu_group(command: &ProjectCommand) -> u8 {
         | ProjectCommand::RepositoryUrl
         | ProjectCommand::PullRequest => 2,
         ProjectCommand::MoveUp | ProjectCommand::MoveDown | ProjectCommand::ResetSidebarOrder => 3,
-        ProjectCommand::Delete | ProjectCommand::Remove => 4,
+        ProjectCommand::Steward(_) => 4,
+        ProjectCommand::Delete | ProjectCommand::Remove => 5,
     }
 }
 
@@ -111,6 +114,7 @@ fn project_menu_icon(command: &ProjectCommand) -> Icon {
         ProjectCommand::MoveUp => Icon::ChevronUp,
         ProjectCommand::MoveDown => Icon::ChevronDown,
         ProjectCommand::ResetSidebarOrder => Icon::History,
+        ProjectCommand::Steward(mode) => crate::steward_ui::mode_icon(*mode),
         ProjectCommand::Delete | ProjectCommand::Remove => Icon::Delete,
     }
 }
@@ -124,6 +128,8 @@ pub(super) struct ProjectMenus<'a> {
     pub(super) device: Option<&'a str>,
     /// The row is the project's main checkout, which can't be deleted.
     pub(super) primary: bool,
+    /// The daemon keeps a steward queue to put a worktree's work on.
+    pub(super) steward: bool,
 }
 
 /// The commands a device window's menu offers for a project row
@@ -146,6 +152,7 @@ pub fn device_menu_commands(
                     editors: &[],
                     device: Some(device),
                     primary: false,
+                    steward: true,
                 },
                 selection_count,
             )
@@ -203,6 +210,13 @@ pub(super) fn project_menu_commands(
                     ProjectCommand::PullRequest,
                 ));
             }
+            // The main checkout is where work lands, not work to take further.
+            if menus.steward && !menus.primary {
+                use crate::candidates::steward::Mode;
+                for mode in [Mode::Soft, Mode::Merge] {
+                    commands.push((mode.label().to_owned(), None, ProjectCommand::Steward(mode)));
+                }
+            }
         }
     } else {
         commands.push(("Move project up".into(), None, ProjectCommand::MoveUp));
@@ -217,7 +231,7 @@ pub(super) fn project_menu_commands(
     commands.extend(menus.editors.iter().filter(|_| local).map(|editor| {
         (
             editor.open_label(),
-            Some(editor_icon(editor)),
+            Some(crate::external_editor::icon(editor)),
             ProjectCommand::OpenEditor(editor.id.clone()),
         )
     }));
@@ -296,7 +310,7 @@ pub(super) fn context_controls_with_display<'a>(
     use widget::menu::{Item, items};
     let editors = menus.editors.to_vec();
     let device = menus.device.map(str::to_owned);
-    let primary = menus.primary;
+    let (primary, steward) = (menus.primary, menus.steward);
     if modal_open || selection_count.is_none() {
         return content.into();
     }
@@ -310,6 +324,7 @@ pub(super) fn context_controls_with_display<'a>(
                 editors: &editors,
                 device: device.as_deref(),
                 primary,
+                steward,
             },
             selection_count,
         );
@@ -660,7 +675,7 @@ pub(super) fn file_context_controls<'a>(
         entries.extend(editors.iter().map(|editor| {
             widget::menu::Item::Button(
                 editor.open_label(),
-                Some(editor_icon(editor)),
+                Some(crate::external_editor::icon(editor)),
                 FileContextCommand::Editor {
                     key,
                     path,
@@ -697,12 +712,4 @@ pub(super) fn file_context_controls<'a>(
             command,
         })
     })
-}
-
-fn editor_icon(editor: &SidebarEditor) -> icon::Handle {
-    if Path::new(&editor.icon).is_absolute() {
-        icon::from_path(PathBuf::from(&editor.icon))
-    } else {
-        icon::from_name(editor.icon.as_str()).handle()
-    }
 }

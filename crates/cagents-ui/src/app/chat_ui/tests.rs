@@ -9585,10 +9585,11 @@ fn automatic_account_switch_names_the_subagent_holding_the_conversation() {
         background: true,
         ..subagent("toolu_dev_server", chat::ToolStatus::Waiting, Vec::new())
     }];
-    let (_, generation, _) = app
-        .automatic_chat_account(target, PromptMode::Send)
-        .expect("the limited account would be replaced");
-    assert!(generation.is_some(), "the chat is live");
+    assert!(
+        app.automatic_chat_account(target, PromptMode::Send)
+            .is_some(),
+        "the limited account would be replaced"
+    );
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
@@ -13838,6 +13839,54 @@ fn default_pane_is_ephemeral_but_explicit_chats_are_not() {
     assert_eq!(app.workspace.focused(), Some(explicit));
 }
 
+/// A message still being written is saved while the window does nothing else,
+/// so a crash loses about a second of it. Typing waits for one deferred save,
+/// and moving the caret or scrolling owes none.
+#[test]
+fn a_message_being_written_is_saved_without_anything_else_happening() {
+    use crate::app::terminal_output_tests::persists;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("typed.sqlite3");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    open_session_at(&mut app, path.clone(), "typed-text");
+    app.persist();
+    assert!(app.navigation_save.is_none());
+
+    let saved = persists();
+    write(&mut app, card, "a long ");
+    assert_eq!(
+        app.navigation_save,
+        Some(crate::app::DeferredSave::Snapshot)
+    );
+    let burst = app.navigation_save_generation;
+    write(&mut app, card, "message");
+    assert_eq!(
+        app.navigation_save_generation, burst,
+        "typing on waits for the same save"
+    );
+    assert_eq!(persists(), saved, "typing itself saves nothing");
+    drop(app.update(Message::NavigationSaveDue(burst)));
+    assert!(app.navigation_save.is_none());
+    flush_session(&app);
+
+    for action in [
+        text_editor::Action::Move(text_editor::Motion::DocumentStart),
+        text_editor::Action::Scroll { lines: 1 },
+    ] {
+        drop(app.update(Message::ChatUi(Action::Composer(target, action))));
+        assert!(app.navigation_save.is_none(), "the draft is what it was");
+    }
+
+    // What a window opened after a crash reads.
+    drop(app);
+    let (_writer, loaded) =
+        crate::session::SessionRuntime::open(path, crate::model::BootId::new("typed-text"))
+            .unwrap();
+    assert_eq!(loaded.unwrap().chat_drafts[&card], "a long message");
+}
+
 /// Entering an empty worktree from the sidebar opens a placeholder, and
 /// leaving discards it. Neither is ever saved, so both wait for the
 /// navigation's own deferred save; a placeholder someone typed into is
@@ -13866,7 +13915,13 @@ fn placeholders_save_with_the_navigation_that_opens_and_leaves_them() {
 
     drop(app.navigate_to_worktree(FIXTURE_DIRECTORY.into(), true));
     let used = app.workspace.focused().unwrap();
+    app.navigation_save = None;
     write(&mut app, used, "keep this message");
+    assert_eq!(
+        app.navigation_save,
+        Some(crate::app::DeferredSave::Views),
+        "other windows show it once it holds something"
+    );
     let before = persists();
     drop(app.navigate_to_worktree("/workspace/elsewhere".into(), true));
     assert_eq!(
@@ -15484,6 +15539,261 @@ fn same_caret_image_pastes_follow_initiation_order_in_both_completion_orders() {
             assert_eq!(runtime.attachment_inserts.count(), 0);
         }
     });
+}
+
+/// Runs `test` again in a child process with its own state, where it selects
+/// a device that is only configuration: nothing dials it. Selecting a device
+/// is process-wide, so the parent only waits for the child's verdict; the
+/// test goes on only where this returns true.
+fn on_fixture_device(test: &str) -> bool {
+    const CHILD: &str = "CAGENTS_TEST_FIXTURE_DEVICE";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("app::chat_ui::tests::{test}"),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated device test failed: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return false;
+    }
+    let configuration = crate::device::configuration_path().unwrap();
+    std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    std::fs::write(
+        configuration,
+        br#"{"devices":[{"name":"fixture","host":"fixture.invalid"}]}"#,
+    )
+    .unwrap();
+    crate::device::select(Some("fixture")).unwrap();
+    assert!(crate::device::is_remote());
+    true
+}
+
+fn clipboard_png() -> clipboard_image::Image {
+    let mut bytes = Vec::new();
+    image::DynamicImage::new_rgba8(2, 2)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    clipboard_image::Image::try_from((bytes, "image/png".to_owned())).unwrap()
+}
+
+/// A pasted image on its way to a device, with a Send waiting for it.
+fn waiting_device_paste(
+    app: &mut Cagents,
+    target: Target,
+) -> attachment_inserts::Work<draft_input::Image> {
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let job = runtime.begin_image_paste();
+    runtime
+        .attachment_inserts
+        .keep_source(job.id(), attachment_inserts::Source::Image(clipboard_png()));
+    let _ = app.handle_chat_ui(Action::AttachmentProgress(job.id(), 0, 4 << 20));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(
+        runtime
+            .attachment_inserts
+            .admission
+            .defer_send(PromptMode::Send, 0)
+    );
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Sending to fixture… 0%. Your message sends when it's done.")
+    );
+    job
+}
+
+/// A device that can't be reached, or that stops taking an image partway,
+/// fails its transfer within the transfer's bounds. The 0% caption goes,
+/// the draft stays as written, and the image stays beside it to send again
+/// with the message that was waiting, or to let go (#7765).
+#[test]
+fn a_device_transfer_that_fails_keeps_the_draft_and_its_image_to_retry() {
+    if !on_fixture_device("a_device_transfer_that_fails_keeps_the_draft_and_its_image_to_retry") {
+        return;
+    }
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = draft_app();
+    write(&mut app, card, "Look at this ");
+    for (error, reason) in [
+        (
+            clipboard_image::StagingError::Failed(
+                "Can't reach fixture (ssh: connect to host fixture.invalid port 22: Connection refused).".into(),
+            ),
+            "Can't reach fixture (ssh: connect to host fixture.invalid port 22: Connection refused).",
+        ),
+        (
+            clipboard_image::StagingError::Failed(
+                "fixture stopped responding while the image was sent.".into(),
+            ),
+            "fixture stopped responding while the image was sent.",
+        ),
+        // The composer's own backstop, should the transfer never return.
+        (
+            clipboard_image::StagingError::TimedOut(
+                "Timed out while saving the pasted image. Try pasting it again.".into(),
+            ),
+            "Timed out while saving the pasted image. Try pasting it again.",
+        ),
+    ] {
+        let job = waiting_device_paste(&mut app, target);
+        drop(app.update(Message::ChatUi(Action::ImageSaved(job, Err(error)))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachment_loading_caption(), None, "the 0% goes");
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert!(runtime.attachment_inserts.transfers.is_empty());
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        assert!(runtime.commands.is_idle(), "nothing was sent without the image");
+        assert_eq!(runtime.composer.text(), "Look at this ");
+        assert!(runtime.error.is_none());
+        assert_eq!(runtime.composer_note(), None, "the row says it once");
+        let unsent = runtime.attachment_inserts.unsent.as_ref().unwrap();
+        assert_eq!(
+            unsent.caption(),
+            format!("{reason} The image wasn't sent, so neither was your message.")
+        );
+        assert_eq!(unsent.send, Some(PromptMode::Send));
+
+        // Retry sends the image again, and the message waits for it again.
+        drop(app.update(Message::ChatUi(Action::RetryUnsentAttachments(target))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.attachment_inserts.unsent.is_none());
+        assert_eq!(runtime.attachment_inserts.count(), 1);
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
+        assert_eq!(runtime.composer.text(), "Look at this ");
+        // Leave nothing loading for the next case.
+        drop(app.update(Message::ChatUi(Action::CancelAttachmentTransfers(target))));
+        drop(app.update(Message::ChatUi(Action::DiscardUnsentAttachments(target))));
+    }
+}
+
+/// Cancel stops a transfer that isn't moving at once, and the Send waiting
+/// for it, keeping the draft and the image: Retry sends both, and Discard
+/// lets the image go and leaves the draft to send alone (#7765).
+#[test]
+fn cancelling_a_stuck_device_transfer_keeps_the_draft_and_its_image() {
+    if !on_fixture_device("cancelling_a_stuck_device_transfer_keeps_the_draft_and_its_image") {
+        return;
+    }
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = draft_app();
+    write(&mut app, card, "Look at this ");
+    let job = waiting_device_paste(&mut app, target);
+    drop(app.update(Message::ChatUi(Action::CancelAttachmentTransfers(target))));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.attachment_loading_caption(), None);
+    assert_eq!(runtime.attachment_inserts.count(), 0);
+    assert!(!runtime.attachment_inserts.admission.has_pending_send());
+    assert!(!job.active(), "the worker is told to stop");
+    assert_eq!(runtime.composer.text(), "Look at this ");
+    assert!(runtime.commands.is_idle());
+    let unsent = runtime.attachment_inserts.unsent.as_ref().unwrap();
+    assert_eq!(
+        unsent.caption(),
+        "Stopped sending to fixture. The image wasn't sent, so neither was your message."
+    );
+    // The worker's late answer changes nothing.
+    drop(app.update(Message::ChatUi(Action::ImageSaved(
+        job,
+        Err(clipboard_image::StagingError::Failed(
+            "fixture stopped responding while the image was sent.".into(),
+        )),
+    ))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.error.is_none());
+    assert_eq!(
+        runtime
+            .attachment_inserts
+            .unsent
+            .as_ref()
+            .unwrap()
+            .sources
+            .len(),
+        1
+    );
+
+    drop(app.update(Message::ChatUi(Action::RetryUnsentAttachments(target))));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.attachment_inserts.count(), 1);
+    assert!(runtime.attachment_inserts.admission.has_pending_send());
+    drop(app.update(Message::ChatUi(Action::CancelAttachmentTransfers(target))));
+
+    drop(app.update(Message::ChatUi(Action::DiscardUnsentAttachments(target))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.attachment_inserts.unsent.is_none());
+    assert_eq!(runtime.composer.text(), "Look at this ");
+    assert_eq!(runtime.attachment_loading_caption(), None);
+}
+
+/// One image can fail while another is still on its way. Both are said, and
+/// Send takes the failed one along rather than go without it.
+#[test]
+fn sending_again_takes_along_what_the_device_did_not_receive() {
+    if !on_fixture_device("sending_again_takes_along_what_the_device_did_not_receive") {
+        return;
+    }
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = draft_app();
+    write(&mut app, card, "Look at these ");
+    let failed = waiting_device_paste(&mut app, target);
+    drop(app.update(Message::ChatUi(Action::ImageSaved(
+        failed,
+        Err(clipboard_image::StagingError::Failed(
+            "fixture stopped responding while the image was sent.".into(),
+        )),
+    ))));
+
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.attachment_inserts.owes_device());
+    assert!(!app.chat_draft_is_empty(card));
+
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle(), "nothing goes without the image");
+    assert!(runtime.attachment_inserts.unsent.is_none());
+    assert_eq!(runtime.attachment_inserts.count(), 1);
+    assert!(runtime.attachment_inserts.admission.has_pending_send());
+    assert_eq!(runtime.composer.text(), "Look at these ");
+
+    // A sent prompt can't take the place of a draft that still owes one.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.recall(true);
+    assert_eq!(runtime.composer.text(), "Look at these ");
+    assert_eq!(runtime.attachment_inserts.count(), 1);
+    drop(app.update(Message::ChatUi(Action::CancelAttachmentTransfers(target))));
+}
+
+/// A device window gives a transfer that never returns no longer than its
+/// own bounds allow before the composer says so: about a minute, not the
+/// two and a half it waited before (#7765).
+#[test]
+fn a_device_windows_attachment_backstop_follows_the_transfer_bounds() {
+    if !on_fixture_device("a_device_windows_attachment_backstop_follows_the_transfer_bounds") {
+        return;
+    }
+    let backstop = attachment_inserts::staging_idle_timeout();
+    assert!(
+        backstop
+            > crate::control::REMOTE_HANDSHAKE_TIMEOUT
+                + crate::control::io_timeout()
+                + crate::device_service::image_upload::TRANSFER_STALL
+    );
+    assert!(backstop <= Duration::from_secs(90), "{backstop:?}");
 }
 
 #[test]
@@ -17366,8 +17676,9 @@ fn a_device_window_stages_any_dropped_or_chosen_file() {
             .unwrap();
         assert!(
             output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
         return;
     }
@@ -17499,7 +17810,7 @@ fn a_device_window_stages_any_dropped_or_chosen_file() {
         assert_eq!(runtime.composer.text(), draft);
         let note = runtime.composer_note().expect("what was left out is named");
         assert!(
-            note.contains("Left out empty.py and folder: folders, empty files"),
+            note.contains("Left out empty.py and folder: folders, empty or unreadable files"),
             "{note}"
         );
     }
@@ -18292,6 +18603,32 @@ fn a_chat_keeps_cached_labels_until_its_inspector_confirms_an_empty_read() {
         drop(app.update(Message::ChatUi(Action::Tick)));
         assert_eq!(titled(&app), keeps_title);
     }
+}
+
+/// What a conversation set going shows in its inspector alone, so hearing of it
+/// leaves the rest of the window as it is.
+#[test]
+fn a_conversations_activity_projects_nothing() {
+    use crate::app::terminal_output_tests::projections;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1600.0);
+    let card = live_chat(&mut app, Some("session"));
+    app.open_pane_inspector_now(card);
+    let conversation = chat_runtime(&app, card).session.id;
+    let listing = Arc::new(crate::app::chat_activity::Listing {
+        children_truncated: true,
+        ..Default::default()
+    });
+
+    let before = projections();
+    drop(
+        app.update(Message::ChatActivity(crate::app::chat_activity::Read {
+            conversation,
+            listing: listing.clone(),
+        })),
+    );
+    assert!(Arc::ptr_eq(&chat_runtime(&app, card).activity, &listing));
+    assert_eq!(projections(), before);
 }
 
 #[test]
@@ -34900,6 +35237,22 @@ fn auth_recovery_panel_reads_latest_verification_detail_from_current_snapshot() 
         Some("Different login: open Accounts to resolve the identity")
     );
     assert!(app.chat_auth_recovery(chat_runtime(&app, card)).is_some());
+    let said = visible_text(&app, card).join("\n");
+    assert!(said.contains("Different login: open Accounts"), "{said}");
+    assert!(
+        !said.contains("Sign in, then"),
+        "one thing to do next, not two: {said}"
+    );
+    republish(&handle, |snapshot| snapshot.exited = true);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    let said = visible_text(&app, card).join("\n");
+    assert!(said.contains("Sign in, then"), "{said}");
+    assert!(
+        !said.contains("Different login"),
+        "a stopped agent's check no longer holds: {said}"
+    );
+    republish(&handle, |snapshot| snapshot.exited = false);
+    app.chat_runtime_mut(target).unwrap().refresh();
     app.chat_runtime_mut(target).unwrap().error = Some(chat::sign_in_verification_failure(
         original,
         "older verification detail",

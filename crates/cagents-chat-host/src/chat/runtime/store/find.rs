@@ -617,11 +617,14 @@ mod tests {
             })
             .collect();
         let store = store(items, false);
-        let whole = store
+        let whole = unhurried(&store, &request("bold word", Start::Newest), ANSWER_BYTES);
+        assert!(whole.done);
+        // A person's search gets as much of this as its time allows.
+        let hurried = store
             .reader()
             .find(&request("bold word", Start::Newest))
             .unwrap();
-        assert!(whole.done);
+        assert!(ids(&whole).starts_with(&ids(&hurried)));
         assert_eq!(
             ids(&whole),
             [
@@ -633,10 +636,11 @@ mod tests {
         );
         assert_eq!((whole.start, whole.end), (40, 0));
         let newest = whole.newest.unwrap();
-        let after = store
-            .reader()
-            .find(&request("nothing", Start::After(newest)))
-            .unwrap();
+        let after = unhurried(
+            &store,
+            &request("nothing", Start::After(newest)),
+            ANSWER_BYTES,
+        );
         assert!(after.done);
         assert_eq!(ids(&after), [("item-39", 39)], "it may have grown");
         assert_eq!((after.start, after.end), (39, 40));
@@ -685,10 +689,11 @@ mod tests {
 
         // Text its last lines show is not in the part left out.
         let store = self::store(vec![tool("log", &format!("{output}linker exited"))], false);
-        let found = store
-            .reader()
-            .find(&request("linker exited", Start::Newest))
-            .unwrap();
+        let found = unhurried(
+            &store,
+            &request("linker exited", Start::Newest),
+            ANSWER_BYTES,
+        );
         let found = if found.matches.is_empty() {
             within(
                 &store,
@@ -914,10 +919,7 @@ mod tests {
             })
             .unwrap();
         store.window().unwrap();
-        let found = store
-            .reader()
-            .find(&request("needle", Start::Newest))
-            .unwrap();
+        let found = unhurried(&store, &request("needle", Start::Newest), ANSWER_BYTES);
         assert_eq!(ids(&found), [("said", 0)]);
     }
 
@@ -938,20 +940,22 @@ mod tests {
             .unwrap();
         store.apply(Event::Item(text("four", "word"))).unwrap();
 
-        let rest = store
-            .reader()
-            .find(&Request {
+        let rest = unhurried(
+            &store,
+            &Request {
                 known: Some("two".into()),
                 ..request("word", Start::Before(first.next))
-            })
-            .unwrap();
+            },
+            ANSWER_BYTES,
+        );
         assert_eq!(rest.known, Some(2), "the window last saw it at 0");
         assert_eq!(rest.start, 3, "two items arrived before the place");
         assert_eq!(ids(&rest), [("two", 2), ("zero", 0)]);
-        let newer = store
-            .reader()
-            .find(&request("word", Start::After(first.next)))
-            .unwrap();
+        let newer = unhurried(
+            &store,
+            &request("word", Start::After(first.next)),
+            ANSWER_BYTES,
+        );
         assert_eq!(ids(&newer), [("four", 4)]);
         assert_eq!(newer.start, 4);
         assert_eq!(store.earlier_for_find(true, false), Earlier::None);

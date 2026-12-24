@@ -672,6 +672,18 @@ pub enum Message {
     ToggleWorktreeAdvanced,
     /// Start the new worktree from this base instead.
     UseWorktreeBase(String),
+    /// One of the branches offered under a field of the New worktree dialog.
+    PickWorktreeBranch(WorktreeField, String),
+    /// Linear answered about the issue the new worktree's Branch field named
+    /// as `typed`, or `None` if it was edited since.
+    WorktreeIssueAnswered {
+        typed: String,
+        answer: Option<Box<worktree_dialog::IssueAnswer>>,
+    },
+    /// Name the new worktree's branch as typed, not as Linear names it.
+    DeclineWorktreeIssue,
+    /// Ask Linear again about the issue it had no answer about.
+    RetryWorktreeIssue,
     WorktreeRefsLoaded {
         project_id: ProjectId,
         repository: PathBuf,
@@ -772,6 +784,8 @@ pub enum Message {
     /// Collapses this pane's inspector from over its content.
     ClosePaneInspector(CardId),
     ContextSection(context_sections::Action),
+    /// The search of files in this pane's inspector.
+    FileSearch(CardId, crate::project_search_ui::Action),
     ContextInspector(InspectorAction),
     /// A quick action from the top of a pane's inspector.
     InspectorToolbar(inspector_toolbar::Action),

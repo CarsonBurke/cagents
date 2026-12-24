@@ -27,7 +27,7 @@ use super::pairing::{AuthorizedKeys, PublicKey, SignatureError};
 const BASE64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 /// The longest endpoint accepted. FCM's are about 200 bytes.
 pub const MAX_ENDPOINT: usize = 1024;
-const MAX_FILE: u64 = 64 * 1024;
+pub(super) const MAX_FILE: u64 = 64 * 1024;
 /// Phones one computer wakes at most; registering another replaces those
 /// no longer paired, or else the oldest.
 const MAX_PHONES: usize = 8;

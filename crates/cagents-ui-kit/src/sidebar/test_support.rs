@@ -86,6 +86,7 @@ pub fn snapshot() -> RepositorySnapshot {
     RepositorySnapshot {
         status: StatusSnapshot {
             untracked_omitted: false,
+            untracked_overflow: false,
             head: HeadState::Branch {
                 name: "main".into(),
                 oid: oid_of(0x11).to_string(),
@@ -158,6 +159,7 @@ pub fn snapshot() -> RepositorySnapshot {
         }],
         operation: None,
         upstream_replaced: 0,
+        created_base: None,
     }
 }
 

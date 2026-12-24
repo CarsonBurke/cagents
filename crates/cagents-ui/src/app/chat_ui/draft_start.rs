@@ -3462,9 +3462,14 @@ impl Cagents {
         let Some(scope) = action.local_scope() else {
             return (self.handle_chat_ui(action), None);
         };
+        let card = scope.card(self).cloned();
         let before = ProjectionInputs::capture(self, scope);
         let task = self.handle_chat_ui(action);
-        let projection = before.projection(&ProjectionInputs::capture(self, scope));
+        let projection = before.projection(
+            &ProjectionInputs::capture(self, scope),
+            card.as_ref(),
+            scope.card(self),
+        );
         (task, Some(projection))
     }
 

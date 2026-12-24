@@ -61,8 +61,15 @@ pub(super) use pane_move::before_transfer;
 pub(super) use pane_move::move_pane;
 pub(super) use rename::{remove_agent_name, rename};
 
+/// A store that has no room, or that another write holds, refused nothing
+/// about the request itself, so a window keeps its change and asks again.
 fn unavailable(message: impl Into<String>) -> ProtocolError {
-    ProtocolError::new(ProtocolErrorCode::Internal, message, false)
+    let message = message.into();
+    if crate::terminal_ipc::says_disk_is_full(&message) || message.ends_with("database is locked") {
+        ProtocolError::new(ProtocolErrorCode::StoreBusy, message, true)
+    } else {
+        ProtocolError::new(ProtocolErrorCode::Internal, message, false)
+    }
 }
 
 /// A title admission error stays structured until the request handler returns

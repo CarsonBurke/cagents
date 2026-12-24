@@ -622,6 +622,15 @@ impl Cagents {
         Task::batch([self.reload_registry(), discovery])
     }
 
+    /// The person came back to a page listing which agents are signed in,
+    /// perhaps from a terminal where they changed that.
+    pub(in crate::app) fn recheck_signed_out_accounts(&mut self) {
+        let now = now_ms();
+        for state in &mut self.account_ui.accounts {
+            state.probe.recheck_signed_out(now);
+        }
+    }
+
     /// Whether an account's menu asks whether to forget its home.
     pub(in crate::app) fn account_forget_asked(&self) -> bool {
         let table = &self.account_ui.table;

@@ -601,6 +601,14 @@ impl Cagents {
                 && !explicit_retry)
     }
 
+    /// Whether `card` hasn't started because the daemon's disk has no room to
+    /// record its pane.
+    pub(in crate::app) fn waits_for_disk_space(&self, card: CardId) -> bool {
+        self.shared_views.disk_full
+            && !self.shared_views.quarantined.contains(&card)
+            && self.terminal_start_held(card, false)
+    }
+
     /// Whether a peer can see this pane, including an insert already queued
     /// for the registry and a view received before it has been projected.
     pub(in crate::app) fn pane_is_shared(&self, card: CardId) -> bool {
@@ -1961,7 +1969,8 @@ impl Cagents {
             return Err("scope admission is unsettled");
         }
         let selected: HashSet<_> = before.panes.iter().map(|pane| pane.id).collect();
-        if self.navigation_save.is_some()
+        // A snapshot still to be saved holds nothing a shared view reads.
+        if self.navigation_save == Some(DeferredSave::Views)
             || self.shared_views.creating_default.is_some()
             || self.shared_views.deferred_default.is_some()
             || !self.shared_views.requested_transfers.is_empty()

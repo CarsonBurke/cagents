@@ -84,6 +84,20 @@ pub struct Record {
     pub start: Option<u64>,
 }
 
+impl Record {
+    /// The command's name, which the kernel cuts to fifteen bytes.
+    pub fn name(&self) -> Option<String> {
+        let bytes: Vec<u8> = self
+            .bsd
+            .pbsi_comm
+            .iter()
+            .take_while(|&&byte| byte != 0)
+            .map(|&byte| byte as u8)
+            .collect();
+        (!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
 pub fn record(pid: libc::pid_t) -> io::Result<Record> {
     if pid <= 0 {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));

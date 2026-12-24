@@ -167,6 +167,9 @@ pub(super) struct State {
     pub(super) comparison: Option<super::device_copy::Comparison>,
     linked_file: Option<PathBuf>,
     linked_fragment: Option<String>,
+    /// A folder being opened to show where a file in it is, and that file,
+    /// whose row takes the keyboard once the folder is listed.
+    shown_file: Option<(PathBuf, String)>,
     pub(super) notice: Option<String>,
     pub devices: Vec<String>,
     device_hosts: BTreeMap<String, String>,
@@ -637,6 +640,7 @@ impl Default for State {
             viewed_entry: None,
             comparison: None,
             linked_file: None,
+            shown_file: None,
             linked_fragment: None,
             notice: None,
             devices: std::iter::once("local".to_owned())
@@ -1660,6 +1664,21 @@ impl Cagents {
         })
     }
 
+    /// [`Self::browse_device_folder`], with the keyboard on file `name` in it.
+    pub(super) fn browse_device_file(&mut self, folder: PathBuf, name: String) -> Task<Message> {
+        let task = self.browse_device_folder(folder.clone());
+        // Files stays as it is while it holds unsaved edits or is busy.
+        let pending = matches!(&self.device_ui.pending,
+            Some(Operation::List { path }) if *path == folder);
+        let queued = self
+            .device_ui
+            .directory_read
+            .as_ref()
+            .is_some_and(|read| read.queued_browse.as_ref() == Some(&folder));
+        self.device_ui.shown_file = (pending || queued).then_some((folder, name));
+        task
+    }
+
     /// Carries out a device window's [`SidebarRoute`] for a sidebar action.
     pub(super) fn route_device_sidebar_action(&mut self, route: SidebarRoute) -> Task<Message> {
         match route {
@@ -2416,6 +2435,7 @@ impl Cagents {
                     self.device_ui.busy = false;
                     self.device_ui.held_project_discovery = None;
                     self.device_ui.project_discovery = None;
+                    self.device_ui.shown_file = None;
                     // Nor does the file a link was opening.
                     self.device_ui.linked_file = None;
                     self.device_ui.linked_fragment = None;
@@ -2728,6 +2748,9 @@ impl Cagents {
                 if !matches!(result, Ok(Reply::Project { .. }))
                     && let Some(path) = queued_browse
                 {
+                    self.device_ui
+                        .shown_file
+                        .take_if(|(folder, _)| *folder != path);
                     // A file link belongs to the directory read this browse supersedes.
                     self.device_ui.linked_file = None;
                     self.device_ui.linked_fragment = None;
@@ -2764,6 +2787,7 @@ impl Cagents {
                 }
                 match result {
                     Err(error) => {
+                        self.device_ui.shown_file = None;
                         self.device_ui.linked_file = None;
                         self.device_ui.linked_fragment = None;
                         let creating = matches!(
@@ -2790,6 +2814,16 @@ impl Cagents {
                         }
                     }
                     Ok(Reply::Directory { path, entries }) => {
+                        let shown_file = self
+                            .device_ui
+                            .shown_file
+                            .take_if(|(folder, _)| {
+                                matches!(&pending, Some(Operation::List { path: asked })
+                                    if asked == folder)
+                            })
+                            // Someone typing another folder keeps the keyboard.
+                            .filter(|_| !read.path_edited)
+                            .map(|(_, name)| name);
                         if !read.path_edited {
                             self.device_ui.path = path.display().to_string();
                         }
@@ -2828,6 +2862,11 @@ impl Cagents {
                         }
                         if self.device_ui.panel != Panel::Files {
                             return self.update_device(Action::Panel(self.device_ui.panel));
+                        }
+                        if let Some(focus) =
+                            shown_file.and_then(|name| self.focus_listed_file(&name))
+                        {
+                            return focus;
                         }
                         return scroll_file_list(self.device_ui.file_list.scroll.current());
                     }
@@ -2944,6 +2983,14 @@ impl Cagents {
                             // Edits made while it was saving are unsaved.
                             _ => (!self.device_ui.dirty()).then(|| SAVED_ON_DEVICE.to_owned()),
                         };
+                    }
+                    // It would wait behind the change that waits for space.
+                    Ok(Reply::Project { .. }) if self.shared_views.disk_full => {
+                        read.queued_browse = queued_browse;
+                        return self.device_project_pick_refused(
+                            read,
+                            crate::terminal_ipc::DISK_FULL.into(),
+                        );
                     }
                     Ok(Reply::Project { path, key, kind }) => {
                         // A name learned from the device's checkout listing
@@ -3459,31 +3506,33 @@ impl Cagents {
         self.chat_ui.image_dialog = None;
         if let Some(entry) = self.device_ui.viewed_entry.take()
             && let Some(name) = entry.to_str()
-            && let Some(index) = self
-                .device_ui
-                .entries
-                .iter()
-                .position(|listed| listed.name == name)
+            && let Some(focus) = self.focus_listed_file(name)
         {
             self.device_ui.open = true;
-            let list = &mut self.device_ui.file_list;
-            list.focused.set(Some(index));
-            let offset = FILE_ROWS.reveal(
-                index,
-                list.viewport(),
-                self.device_ui.entries.len(),
-                list.scroll.current(),
-            );
-            list.scroll.scroll_to(offset);
-            // The image took the list out of the widget tree. Mount the row
-            // and restore its scroll position before returning focus to it.
-            return scroll_file_list(offset).chain(
+            return focus;
+        }
+        self.focus_after_dialog()
+    }
+
+    /// Scrolls the listed file `name` into view and gives it the keyboard.
+    /// `None` when it isn't listed.
+    fn focus_listed_file(&mut self, name: &str) -> Option<Task<Message>> {
+        let entries = &self.device_ui.entries;
+        let index = entries.iter().position(|listed| listed.name == name)?;
+        let count = entries.len();
+        let list = &mut self.device_ui.file_list;
+        list.focused.set(Some(index));
+        let offset = FILE_ROWS.reveal(index, list.viewport(), count, list.scroll.current());
+        list.scroll.scroll_to(offset);
+        // The list may just have entered the widget tree. Mount the row and
+        // restore its scroll position before giving it the keyboard.
+        Some(
+            scroll_file_list(offset).chain(
                 iced::widget::operation::focus(entry_id(name))
                     .chain(crate::interaction::reveal_start(entry_row_id(name)))
                     .map(cosmic::Action::App),
-            );
-        }
-        self.focus_after_dialog()
+            ),
+        )
     }
 
     /// Reads the device image at `path` to show over the window, chosen
@@ -3646,21 +3695,23 @@ impl Cagents {
                 let (icon, detail, relay_note, relay_tip) = if name == "local" {
                     (Icon::Display, None, None, None)
                 } else {
+                    // A device named after its host is not told so twice.
                     let host = self
                         .device_ui
-                        .device_hosts
-                        .get(name)
-                        .map_or("SSH device", String::as_str);
+                        .host(name)
+                        .or(Some("SSH device"))
+                        .filter(|host| *host != label);
                     let relay_state = self.device_ui.relay_statuses.get(name);
                     let relay_note = relay_state.map(relay_state_caption);
                     let relay_tip = relay_state.and_then(relay_state_detail);
                     // Place relay state before the SSH host so long hostnames
                     // fade on the right without clipping the live link state.
-                    let detail = match relay_note {
-                        Some(note) => format!("{note} · {host}"),
-                        None => host.to_owned(),
+                    let detail = match (relay_note, host) {
+                        (Some(note), Some(host)) => Some(format!("{note} · {host}")),
+                        (Some(only), None) | (None, Some(only)) => Some(only.to_owned()),
+                        (None, None) => None,
                     };
-                    (Icon::Server, Some(detail), relay_note, relay_tip)
+                    (Icon::Server, detail, relay_note, relay_tip)
                 };
                 // A menu's row: filled where the keyboard is, and marked
                 // current by its check.
@@ -4491,9 +4542,15 @@ impl Cagents {
         widget::container(
             widget::column::with_children(vec![
                 crate::file_icon::icon(&refused.name).size(32).into(),
-                crate::ui_controls::FadeText::heading(name.clone())
-                    .edge(crate::ui_controls::FadeEdge::for_file(&name))
-                    .into(),
+                crate::interaction::tooltip(
+                    crate::ui_controls::FadeText::heading(name.clone())
+                        .edge(crate::ui_controls::FadeEdge::for_file(&name)),
+                    self.device_ui
+                        .directory
+                        .join(&refused.name)
+                        .display()
+                        .to_string(),
+                ),
                 design::caption(reason).into(),
                 widget::container(open).padding([space::S, 0.0]).into(),
                 design::caption("Edits made there stay on this computer.").into(),

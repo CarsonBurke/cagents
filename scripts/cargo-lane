@@ -2,7 +2,7 @@
 """Run a lane's Cargo command through scripts/cargo-gate, holding the
 workspace's crates to the rule main's build check applies: no warnings.
 
-Usage: scripts/cargo-lane [--allow-warnings] [--gate PATH] SUBCOMMAND [CARGO ARGS...] [-- HARNESS ARGS...]
+Usage: scripts/cargo-lane [--allow-warnings] [--gate PATH] [--then COMMAND] SUBCOMMAND [CARGO ARGS...] [-- HARNESS ARGS...]
 
 Cargo's messages are read as JSON, which the gate relays from the build host
 unchanged, so nothing about what compiles where, or what is fresh, differs
@@ -24,11 +24,17 @@ checkout other than this script's is judged by its own members. --gate runs
 that checkout's scripts/cargo-gate in place of this one's, as
 native-evidence-remote does to build a checkout here as its own runner would.
 
+--then runs a second Cargo command, given as one shell-quoted word, by the same
+rule once the first has passed. Both wait once, for one build slot. Test targets
+turn on their dev-dependencies' features for everything in their build, so a
+lane that checks them ends with its libraries and executables alone, as they ship.
+
 Environment:
   CAGENTS_VENDORED_WARNINGS=1  Show the vendored crates' warnings too
 """
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -49,6 +55,8 @@ LOCATIONS_SHOWN = 10
 FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 # The human formats this reads as JSON in their place.
 HUMAN = {"human", "short"}
+# The signals received so far, which leave a later command unstarted.
+cancelled = []
 
 
 def split_format(arguments):
@@ -75,12 +83,14 @@ def plural(count, noun):
 
 
 def run(command, warnings, show_vendored):
-    """Runs the gate, relaying its output; returns its exit status."""
+    """Runs the gate, relaying its output; returns its exit status. Without
+    WARNINGS to read from it, the output goes straight out."""
     started = []
 
     def forward(number, _frame):
         # The gate cancels its build and exits; its output is still read.
         # One that has not started yet is not started.
+        cancelled.append(number)
         if not started:
             raise SystemExit(128 + number)
         if started[0].poll() is None:
@@ -88,8 +98,14 @@ def run(command, warnings, show_vendored):
 
     for number in FORWARDED:
         signal.signal(number, forward)
-    process = subprocess.Popen(command, stdout=subprocess.PIPE)
+    # The last command may have passed before a signal could stop it.
+    if cancelled:
+        raise SystemExit(128 + cancelled[0])
+    process = subprocess.Popen(command, stdout=subprocess.PIPE if warnings else None)
     started.append(process)
+    if not warnings:
+        status = process.wait()
+        return 128 - status if status < 0 else status
     # Cargo's standard error, with its progress and its own errors, passes
     # straight through; its standard output carries the messages, and any
     # line that is not one, such as a test's, goes out byte for byte.
@@ -107,27 +123,14 @@ def run(command, warnings, show_vendored):
     return 128 - status if status < 0 else status
 
 
-def main(arguments):
-    if arguments[:1] in (["-h"], ["--help"]):
-        print(__doc__, end="")
-        return 0
-    allow_warnings, gate = False, str(HERE / "cargo-gate")
-    while arguments[:1] in (["--allow-warnings"], ["--gate"]):
-        if arguments[0] == "--allow-warnings":
-            allow_warnings, arguments = True, arguments[1:]
-        elif len(arguments) > 1:
-            gate, arguments = arguments[1], arguments[2:]
-        else:
-            arguments = []
-    if not arguments or arguments[0].startswith("-"):
-        print(__doc__, end="", file=sys.stderr)
-        return 2
+def lane(gate, arguments, allow_warnings):
+    """Runs one Cargo command by the lane's rule; returns the exit status it ends with."""
     gate = [gate, arguments[0]]
     formats, rest = split_format(arguments[1:])
     parts = [part.strip() for value in formats for part in (value or "").split(",")]
     if None in formats or not set(parts) <= HUMAN:
         # JSON the caller reads, or a format Cargo is to refuse.
-        os.execv(gate[0], [*gate, *arguments[1:]])
+        return run([*gate, *arguments[1:]], None, False)
     chosen = ["json"]
     if "short" in parts:
         chosen.append("json-diagnostic-short")
@@ -157,6 +160,35 @@ def main(arguments):
               f"{f' ({where})' if where else ''}; main's build check fails on them", file=sys.stderr)
         if status == 0 and not allow_warnings:
             status = 1
+    return status
+
+
+def main(arguments):
+    if arguments[:1] in (["-h"], ["--help"]):
+        print(__doc__, end="")
+        return 0
+    given = arguments
+    allow_warnings, gate, then = False, None, None
+    while arguments[:1] in (["--allow-warnings"], ["--gate"], ["--then"]):
+        if arguments[0] == "--allow-warnings":
+            allow_warnings, arguments = True, arguments[1:]
+        elif len(arguments) < 2:
+            arguments = []
+        elif arguments[0] == "--gate":
+            gate, arguments = arguments[1], arguments[2:]
+        else:
+            then, arguments = shlex.split(arguments[1]), arguments[2:]
+    if not arguments or arguments[0].startswith("-"):
+        print(__doc__, end="", file=sys.stderr)
+        return 2
+    own = str(HERE / "cargo-gate")
+    if then and not gate:
+        # Again, but within the slot, where naming the gate runs both at once.
+        os.execv(own, [own, "exec", "--hold", str(HERE / PROGRAM), "--gate", own, *given])
+    gate = gate or own
+    status = lane(gate, arguments, allow_warnings)
+    if status == 0 and then:
+        status = lane(gate, then, allow_warnings)
     return status
 
 

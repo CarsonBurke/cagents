@@ -15,7 +15,7 @@ use crate::{
     agent::Provider,
     agent_execution::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement,
-        ResultSummary, Run, State, Submit, Update,
+        ResultSummary, Run, State, Submit, Update, WAITS_FOR_SLOT,
     },
     model::{AgentId, CardKind, ChannelId, RunId, TerminalId},
 };
@@ -1246,7 +1246,7 @@ impl Registry {
                 "The stopped agent's durable binding changed before its prompt was accepted".into(),
             );
         }
-        let accepted = Self::submit_agent_in(&tx, origin, request, now, limits)?;
+        let accepted = Self::submit_agent_in(&tx, origin, request, false, now, limits)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(accepted)
     }
@@ -2096,7 +2096,12 @@ impl Registry {
                 |row| row.get(0),
             )
             .map_err(|error| error.to_string())?;
-        if already_claimed || limits::is_held(&tx, accepted.run.id)? {
+        // One that waits for an agent slot is the courier's to start, once it
+        // has taken one, whoever accepted it.
+        if already_claimed
+            || limits::is_held(&tx, accepted.run.id)?
+            || admission::run_waits_for_slot(&tx, accepted.run.id)?
+        {
             return Ok(false);
         }
         if !Self::automation_dispatch_allowed_in(&tx, accepted, &agent, now_ms)? {
@@ -3595,6 +3600,8 @@ impl Registry {
                     // lost evidence (`Interrupted`). Cancelled leaves the agent
                     // free to take new work; nothing resends this prompt.
                     run.state = State::Cancelled;
+                    // One that waited for an agent slot starts no more.
+                    run.result.diagnostic.take_if(|said| said == WAITS_FOR_SLOT);
                     if pending.is_some() {
                         run.result.diagnostic = Some("The provider was retired before its launch could be bound; no prompt was submitted".into());
                     } else if let Some(limited) = limited {
@@ -4498,7 +4505,8 @@ fn read_agent_run(db: &Connection, id: RunId) -> Result<Run, ExecutionError> {
         db,
         "SELECT record FROM agent_runs WHERE id = ?1",
         id.to_string(),
-    )
+    )?
+    .ok_or_else(|| ExecutionError::Reject(format!("No run has the ID {id}")))
 }
 
 fn validate_run_update(run: &Run, update: &Update) -> Result<(), &'static str> {
@@ -4543,6 +4551,8 @@ fn apply_run_update(
         Update::Waiting => run.state = State::Waiting,
         Update::Resumed => run.state = State::Running,
         Update::Finished { state, mut result } => {
+            // One that waited for an agent slot starts no more.
+            result.diagnostic.take_if(|said| said == WAITS_FOR_SLOT);
             // The turn a usage limit stopped may go on under another account.
             if matches!(settler, Settler::Provider { .. })
                 && state == State::Failed
@@ -5040,16 +5050,19 @@ pub(super) fn read_agent(db: &Connection, id: AgentId) -> Result<Agent, Executio
         db,
         "SELECT record FROM agents WHERE id = ?1",
         id.to_string(),
-    )
+    )?
+    .ok_or_else(|| ExecutionError::Reject(format!("No agent has the ID {id}")))
 }
 
 fn read_execution_record<T: serde::de::DeserializeOwned>(
     db: &Connection,
     query: &str,
     key: String,
-) -> Result<T, ExecutionError> {
-    let record: String = db.query_row(query, [key], |row| row.get(0))?;
-    decode(&record).map_err(ExecutionError::Reject)
+) -> Result<Option<T>, ExecutionError> {
+    let record: Option<String> = db.query_row(query, [key], |row| row.get(0)).optional()?;
+    record
+        .map(|record| decode(&record).map_err(ExecutionError::Reject))
+        .transpose()
 }
 
 /// The linked worktree at `path`, by its canonical path, or `None` for the
