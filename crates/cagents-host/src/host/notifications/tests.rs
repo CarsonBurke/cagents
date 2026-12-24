@@ -1999,6 +1999,61 @@ fn a_sandbox_approval_keeps_the_notice_when_queued_with_an_earlier_request() {
     assert!(!notices[0].acknowledged);
 }
 
+/// An agent may go on, or finish, while what it asked to save is undecided.
+#[test]
+fn a_saved_request_waits_until_it_is_decided() {
+    let (shared, _receiver) = shared();
+    let handle = Handle(shared.clone());
+    let root = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&root.path().join("attention.sqlite")).unwrap();
+    let session = TerminalId::new();
+    let request = Uuid::new_v4();
+    let mut deliver = |undecided: Option<Uuid>| {
+        let mut pending = take_pending(&shared);
+        commit_waiting_clears(&mut journal, &pending.cleared_waiting, |_, _| {}).unwrap();
+        while let Some((mut event, commit)) = pending.next_event() {
+            tell_of_undecided(&mut event, |_| {
+                undecided.map(|id| (id, "Run “Recap” on a schedule".into()))
+            });
+            event.validate().unwrap();
+            record_attention_committed(&mut journal, event, false, commit).unwrap();
+        }
+        let notices = journal.list().unwrap();
+        assert_eq!(notices.len(), 1);
+        notices.into_iter().next().unwrap()
+    };
+
+    let mut asked = attention_event(session, "asked");
+    asked.evidence = crate::notifications::Evidence {
+        key: saved_request_key(request),
+        kind: Kind::Waiting,
+    };
+    handle.record(asked);
+    let first = deliver(Some(request));
+    handle.clear_session_waiting(session);
+    assert!(
+        !deliver(Some(request)).acknowledged,
+        "its agent working on decides nothing"
+    );
+
+    handle.record(attention_event(session, "finished"));
+    let finished = deliver(Some(request));
+    assert_ne!(finished.id, first.id);
+    assert_eq!(finished.event.evidence.kind, Kind::Waiting);
+    assert_eq!(
+        crate::notifications::presentation::message(&finished.event, true).body,
+        "Approval needed: Run “Recap” on a schedule"
+    );
+
+    handle.settle_saved_request(vec![session], Uuid::new_v4());
+    assert!(!deliver(Some(request)).acknowledged, "another was decided");
+    handle.settle_saved_request(vec![TerminalId::new(), session], request);
+    assert!(deliver(None).acknowledged);
+
+    handle.record(attention_event(session, "finished again"));
+    assert_eq!(deliver(None).event.evidence.kind, Kind::Succeeded);
+}
+
 #[test]
 fn a_wait_settled_during_delivery_cannot_be_announced_after_the_portal_await() {
     let (shared, _receiver) = shared();

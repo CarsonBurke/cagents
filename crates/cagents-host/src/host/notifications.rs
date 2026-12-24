@@ -125,6 +125,14 @@ struct QueuedReviewUpdate {
 
 const TERMINAL_WAIT_PREFIX: &str = "terminal-wait:";
 
+/// A request an agent saved for the person to decide, as to schedule work. It
+/// waits whatever its conversation does meanwhile, until it is decided.
+const SAVED_REQUEST_PREFIX: &str = "saved-request:";
+
+fn saved_request_key(id: Uuid) -> String {
+    format!("{SAVED_REQUEST_PREFIX}{id}")
+}
+
 fn terminal_wait_prefix(boot: &BootId, process: AgentProcessIdentity) -> String {
     format!(
         "{TERMINAL_WAIT_PREFIX}{boot}:{}:{}:",
@@ -149,10 +157,11 @@ impl WaitingClear {
     fn matches(&self, event: &Event) -> bool {
         event.evidence.kind == Kind::Waiting
             && event.target == self.target
-            && self
-                .source_prefix
-                .as_ref()
-                .is_none_or(|prefix| event.evidence.key.starts_with(prefix))
+            && match &self.source_prefix {
+                Some(prefix) => event.evidence.key.starts_with(prefix),
+                // Its agent working on decides no saved request.
+                None => !event.evidence.key.starts_with(SAVED_REQUEST_PREFIX),
+            }
     }
 }
 
@@ -681,6 +690,17 @@ impl Handle {
         });
     }
 
+    fn settle_saved_request(&self, sessions: Vec<TerminalId>, id: Uuid) {
+        self.change(|pending| {
+            for session in sessions {
+                pending.clear_waiting(WaitingClear {
+                    target: Target::Session(session),
+                    source_prefix: Some(saved_request_key(id)),
+                });
+            }
+        });
+    }
+
     pub(super) fn record_terminal_wait(
         &self,
         mut event: Event,
@@ -903,6 +923,94 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+}
+
+/// Tells of the request the agent of `session` just saved for the person to
+/// decide, and may be waiting for. The notice opens that conversation, which
+/// offers the request.
+pub(super) fn saved_request_waits(host: &SharedHost, session: TerminalId) {
+    if let Some(notifications) = host.services().notifications()
+        && let Some(asker) = super::agent_execution::live_session(host, session)
+        && let Some(provider) = asker.provider
+        && let Some((id, asks)) = undecided_request(host, session)
+    {
+        let mut event = Event::session(
+            session,
+            provider,
+            asker.directory,
+            crate::notifications::Evidence {
+                key: saved_request_key(id),
+                kind: Kind::Waiting,
+            },
+        );
+        // The broker names the conversation.
+        event.content = Some(asks_for(&asks, String::new()));
+        notifications.record(event);
+    }
+}
+
+/// Settles what tells of the saved request `id` of the conversation `asker`,
+/// which was decided.
+pub(super) fn settle_saved_request(
+    host: &SharedHost,
+    asker: crate::agent_execution::Lineage,
+    id: Uuid,
+) {
+    let Some(notifications) = host.services().notifications() else {
+        return;
+    };
+    let sessions = super::agent_execution::registry(host).and_then(|registry| {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .lineage_succession(asker)
+    });
+    match sessions {
+        Ok(sessions) => notifications.settle_saved_request(sessions, id),
+        Err(error) => tracing::warn!(%error, "cannot settle the notice of a decided request"),
+    }
+}
+
+fn asks_for(asks: &str, conversation: String) -> crate::notifications::Content {
+    crate::notifications::Content {
+        conversation,
+        preview: crate::notifications::presentation::plain_preview(asks),
+        request: Some(crate::notifications::RequestType::Approval),
+    }
+}
+
+fn undecided_request(host: &SharedHost, session: TerminalId) -> Option<(Uuid, String)> {
+    super::agent_execution::registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .undecided_request(session)
+        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(%session, %error, "cannot read what a notified session asked for");
+            None
+        })
+}
+
+/// A turn that ended well with a request of its conversation undecided left
+/// the person something to answer: that, not a response to read, is what its
+/// one notice tells of. Each such turn is told of anew.
+fn tell_of_undecided(
+    event: &mut Event,
+    undecided: impl FnOnce(TerminalId) -> Option<(Uuid, String)>,
+) {
+    if event.evidence.kind == Kind::Succeeded
+        && let Target::Session(session) = event.target
+        && let Some((id, asks)) = undecided(session)
+    {
+        event.evidence = crate::notifications::Evidence {
+            key: format!("{}:{}", saved_request_key(id), event.evidence.key),
+            kind: Kind::Waiting,
+        };
+        let conversation = event.content.take().map(|content| content.conversation);
+        event.content = Some(asks_for(&asks, conversation.unwrap_or_default()));
     }
 }
 
@@ -2680,6 +2788,13 @@ async fn run(
                 return;
             }
             let (mut event, receipt) = pending.next_event().expect("checked that an event remains");
+            // Someone who turned off what waits for them still hears that the
+            // agent finished.
+            if policy.waiting
+                && let Some(host) = host.upgrade()
+            {
+                tell_of_undecided(&mut event, |session| undecided_request(&host, session));
+            }
             name_conversation(&host, &mut event);
             let focused = presence.values().any(|window| {
                 event
