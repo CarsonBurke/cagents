@@ -2373,12 +2373,18 @@ impl Client {
             Event::ContextMenuGone { id, .. } => {
                 card.events.semantic(BrowserEvent::ContextMenuGone(id));
             }
-            Event::Popup { url, opened, .. } => {
+            Event::Popup {
+                url,
+                background,
+                opened,
+                ..
+            } => {
                 let url = url.and_then(|url| Url::parse(&url).ok());
                 let window = opened.and_then(|opened| self.windows.handle(opened.pane));
                 card.events
                     .semantic(BrowserEvent::Delegate(DelegateRequest::NewWindow {
                         url,
+                        background,
                         window,
                     }));
             }
@@ -3598,7 +3604,6 @@ mod tests {
         let opened = wire::Opened {
             pane: waiting,
             window: true,
-            background: false,
         };
         client.windows.opened(page, opened, false);
         let handle = client.windows.handle(waiting);
@@ -3651,10 +3656,10 @@ mod tests {
             Event::Popup {
                 pane: PaneId(99),
                 url: None,
+                background: false,
                 opened: Some(wire::Opened {
                     pane: window,
                     window: true,
-                    background: false,
                 }),
             },
             Vec::new(),

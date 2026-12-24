@@ -3,6 +3,16 @@
 use super::*;
 use cosmic::app::Task;
 
+/// What the page in pane `opener` asked to open.
+#[cfg(target_os = "linux")]
+pub(super) struct OpenedByPage {
+    pub(super) opener: CardId,
+    /// The person goes on reading the page meanwhile.
+    pub(super) background: bool,
+    /// The window it has open already. Without one, its address opens afresh.
+    pub(super) window: Option<crate::browser::PageWindow>,
+}
+
 impl Cagents {
     /// Plan where to start and which shared source the daemon must replace.
     /// If the source no longer matches, report the terminal the pane still names.
@@ -1564,15 +1574,15 @@ impl Cagents {
         self.add_browser_pane(url, None)
     }
 
-    /// Opens `url`, in the window the page in a pane already has open for it
-    /// if there is one. That window's pane goes beside its page's, wherever
-    /// that is filed, and takes the keyboard only from it: a page may open
-    /// one after the person has gone on to something else.
+    /// Opens `url`, for the page that asked if one did, in the window that
+    /// page already has open for it if there is one. Its pane goes beside its
+    /// page's, wherever that is filed, and takes the keyboard only from it: a
+    /// page may open one after the person has gone on to something else.
     #[cfg(target_os = "linux")]
     pub(super) fn add_browser_pane(
         &mut self,
         url: Url,
-        window: Option<(CardId, crate::browser::PageWindow)>,
+        page: Option<OpenedByPage>,
     ) -> Task<Message> {
         // A pane that cannot show the page is a dead end, so a page the
         // system browser can show goes there, and the notice says why. A
@@ -1595,7 +1605,9 @@ impl Cagents {
         if self.refuse_workspace_write() {
             return Task::none();
         }
-        let (opener, window) = window.unzip();
+        let (opener, background, window) = page.map_or((None, false, None), |page| {
+            (Some(page.opener), page.background, page.window)
+        });
         // The page's pane closed meanwhile, and its window goes with it.
         if opener.is_some_and(|opener| {
             self.card_state(opener)
@@ -1607,7 +1619,6 @@ impl Cagents {
         // A pane being renamed, or what the palette searches, keeps the
         // keyboard from a window the page opens meanwhile, as the page does
         // from a link the person opened behind it.
-        let background = window.as_ref().is_some_and(|window| window.background());
         let focus = !background
             && opener.is_none_or(|opener| {
                 self.workspace.focused() == Some(opener) && !self.workspace_inputs_blocked()

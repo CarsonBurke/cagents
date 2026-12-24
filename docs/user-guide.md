@@ -2002,7 +2002,7 @@ the browser's cache. The loading indicator reserves its space, and Stop cancels
 navigation. Search input uses the configured search URL.
 
 A middle click or **Ctrl**+click on a link opens it in a pane beside the page and
-leaves you where you are.
+leaves you where you are. **Shift**+click takes you to that pane.
 
 **Ctrl+F** finds text in the page: **Enter** and **Shift+Enter** go to the next
 and previous match, and **Escape** closes the find bar with the match still

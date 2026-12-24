@@ -142,9 +142,6 @@ pub struct Opened {
     /// The page asked for a window of its own rather than a tab, as sign-ins
     /// do, and most likely waits for its answer.
     pub window: bool,
-    /// The person asked for it behind the page, as a middle click on a link
-    /// does, and goes on reading there.
-    pub background: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1151,6 +1148,9 @@ pub enum Event {
     Popup {
         pane: PaneId,
         url: Option<String>,
+        /// The person asked for it behind the page, as a middle click on a
+        /// link does, and goes on reading there.
+        background: bool,
         opened: Option<Opened>,
     },
     /// The person asked an agent's pane to go to, or open a window at, an
@@ -1907,6 +1907,7 @@ mod tests {
             Event::Popup {
                 pane: PaneId(1),
                 url: Some(huge.clone()),
+                background: false,
                 opened: None,
             },
             Event::Failed {

@@ -95,9 +95,9 @@ fn serve() -> String {
 }
 
 /// Clicks the page with `button`, which opens a window at the first click it takes, and
-/// returns that window's address and where it is open. Chromium drops
+/// returns that window's address, whether it goes behind the page, and where it is open. Chromium drops
 /// clicks until it has drawn the page, so it is clicked until it answers.
-fn popup(host: &Host, button: MouseButton) -> (Option<String>, Option<Opened>) {
+fn popup(host: &Host, button: MouseButton) -> (Option<String>, bool, Option<Opened>) {
     for _ in 0..30 {
         for action in [
             Pointer::Move,
@@ -112,9 +112,14 @@ fn popup(host: &Host, button: MouseButton) -> (Option<String>, Option<Opened>) {
             });
         }
         let popup = host.within(Duration::from_secs(1), |event| match event {
-            Event::Popup { pane, url, opened } => {
+            Event::Popup {
+                pane,
+                url,
+                background,
+                opened,
+            } => {
                 assert_eq!(*pane, PANE);
-                Some((url.clone(), *opened))
+                Some((url.clone(), *background, *opened))
             }
             _ => None,
         });
@@ -134,11 +139,11 @@ fn a_sign_ins_window_answers_the_page_that_opened_it_and_closes_itself() {
     let base = serve();
     let host = Host::start("signin");
     host.open(format!("{base}/app"), None);
-    let (url, opened) = popup(&host, MouseButton::Left);
+    let (url, background, opened) = popup(&host, MouseButton::Left);
     assert_eq!(url, Some(format!("{base}/signin")));
+    assert!(!background);
     let opened = opened.expect("the window is open");
     assert!(opened.window, "it asked for a size, so for a window");
-    assert!(!opened.background);
     assert_ne!(opened.pane, PANE);
     let (mut answered, mut closed) = (false, false);
     host.until(|event| {
@@ -153,10 +158,23 @@ fn a_link_clicked_with_the_middle_button_opens_behind_its_page() {
     let base = serve();
     let host = Host::start("behind");
     host.open(format!("{base}/link"), None);
-    let (url, opened) = popup(&host, MouseButton::Middle);
-    assert_eq!(url, Some(format!("{base}/signin")));
-    let opened = opened.expect("the link is open");
-    assert!(opened.background && !opened.window);
+    let opens = popup(&host, MouseButton::Middle);
+    assert_eq!(opens, (Some(format!("{base}/signin")), true, None));
+    // The page is still there to be read, and pressed again.
+    let opens = popup(&host, MouseButton::Middle);
+    assert_eq!(opens, (Some(format!("{base}/signin")), true, None));
+}
+
+#[test]
+fn a_link_clicked_with_the_middle_button_leaves_an_agents_page_where_it_is() {
+    let base = serve();
+    let host = Host::start("agent-behind");
+    let profile = agent::Profile::new("popups-behind").expect("a profile name");
+    host.open(format!("{base}/link"), Some(profile));
+    for _ in 0..2 {
+        let opens = popup(&host, MouseButton::Middle);
+        assert_eq!(opens, (Some(format!("{base}/signin")), true, None));
+    }
 }
 
 #[test]
@@ -164,7 +182,7 @@ fn a_tab_keeps_the_form_posted_to_it_and_is_closed_to_its_page_once_the_ui_close
     let base = serve();
     let host = Host::start("tab");
     host.open(format!("{base}/tab"), None);
-    let (_, opened) = popup(&host, MouseButton::Left);
+    let (_, _, opened) = popup(&host, MouseButton::Left);
     let opened = opened.expect("the tab is open");
     assert!(!opened.window, "it asked for no window of its own");
     host.until(|event| titled(event, opened.pane, "posted").then_some(()));
@@ -183,8 +201,7 @@ fn an_agents_page_has_no_window_opened_for_it() {
     let host = Host::start("agent");
     let profile = agent::Profile::new("popups-test").expect("a profile name");
     host.open(format!("{base}/app"), Some(profile));
-    let (url, opened) = popup(&host, MouseButton::Left);
-    assert_eq!(url, Some(format!("{base}/signin")));
-    assert_eq!(opened, None);
+    let opens = popup(&host, MouseButton::Left);
+    assert_eq!(opens, (Some(format!("{base}/signin")), false, None));
     host.until(|event| titled(event, PANE, "blocked").then_some(()));
 }

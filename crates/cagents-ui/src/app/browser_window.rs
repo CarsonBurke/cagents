@@ -86,7 +86,8 @@ mod tests {
         drop(app.update(Message::OpenPageWindow {
             opener: page,
             url: blank(),
-            window: PageWindow::fixture(),
+            background: false,
+            window: Some(PageWindow::fixture()),
         }));
         let opened = app
             .durable
@@ -167,7 +168,8 @@ mod tests {
         drop(app.update(Message::OpenPageWindow {
             opener: page,
             url: blank(),
-            window: PageWindow::fixture_opened(true),
+            background: true,
+            window: None,
         }));
         assert_eq!(app.durable.cards.len(), ids.len() + 1);
         assert_eq!(app.workspace.focused(), Some(page));
@@ -179,7 +181,8 @@ mod tests {
         drop(app.update(Message::OpenPageWindow {
             opener: CardId::new(),
             url: blank(),
-            window: PageWindow::fixture(),
+            background: false,
+            window: Some(PageWindow::fixture()),
         }));
         assert_eq!(order(&app), ids);
         assert_eq!(app.durable.cards.len(), ids.len());
@@ -263,7 +266,8 @@ mod tests {
         drop(app.update(Message::OpenPageWindow {
             opener: ids[0],
             url: blank(),
-            window: PageWindow::fixture(),
+            background: false,
+            window: Some(PageWindow::fixture()),
         }));
         assert_eq!(order(&app), ids);
         let released = super::super::tests::ready_app_messages(app.update(Message::CancelDialog));

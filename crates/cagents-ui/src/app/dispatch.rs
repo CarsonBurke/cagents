@@ -2183,8 +2183,16 @@ impl Cagents {
             Message::OpenPageWindow {
                 opener,
                 url,
+                background,
                 window,
-            } => self.add_browser_pane(url, Some((opener, window))),
+            } => {
+                let page = super::pane_startup::OpenedByPage {
+                    opener,
+                    background,
+                    window,
+                };
+                self.add_browser_pane(url, Some(page))
+            }
             #[cfg(target_os = "linux")]
             Message::PageClosed(card) => self.page_closed(card),
             Message::OpenBrowserInSystem(card) => self.open_browser_in_system(card),

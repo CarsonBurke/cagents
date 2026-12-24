@@ -475,6 +475,40 @@ fn cursor(cursor: CursorType) -> wire::Cursor {
     }
 }
 
+/// Asks for the pane an agent's page wants opened, or refuses it. The daemon
+/// decides where an agent's new window opens.
+fn agent_popup(
+    pane: wire::PaneId,
+    url: Option<String>,
+    background: bool,
+    opener: Option<&str>,
+    gesture: bool,
+) {
+    if url
+        .as_deref()
+        .is_none_or(|url| agent::popup_allowed(url, opener))
+    {
+        let popup = Event::Popup {
+            pane,
+            url,
+            background,
+            opened: None,
+        };
+        host::send(popup, Vec::new());
+        return;
+    }
+    eprintln!("cagents-browser: refused a popup from an agent's page");
+    if gesture {
+        let scheme = wire::scheme(url.as_deref().unwrap_or_default());
+        let refused = Event::Refused {
+            pane,
+            scheme,
+            popup: true,
+        };
+        host::send(refused, Vec::new());
+    }
+}
+
 wrap_life_span_handler! {
     struct LifeSpanBuilder {
         pane: Pane,
@@ -517,19 +551,8 @@ wrap_life_span_handler! {
             // popup opens a whole page, of the opener's origin if a blob,
             // and a file only from a file.
             let opener = frame.map(|frame| CefString::from(&frame.url()).to_string());
-            let refused = !url
-                .as_deref()
-                .is_none_or(|url| agent::popup_allowed(url, opener.as_deref()));
-            if refused {
-                eprintln!("cagents-browser: refused a popup from an agent's page");
-                if user_gesture != 0 {
-                    let scheme = wire::scheme(url.as_deref().unwrap_or_default());
-                    host::send(Event::Refused { pane: self.pane.0, scheme, popup: true }, Vec::new());
-                }
-            } else {
-                host::send(Event::Popup { pane: self.pane.0, url, opened: None }, Vec::new());
-            }
-            // The daemon decides where an agent's new window opens.
+            let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
+            agent_popup(self.pane.0, url, background, opener.as_deref(), user_gesture != 0);
             1
         }
 
@@ -728,21 +751,41 @@ wrap_request_handler! {
 
     impl RequestHandler {
         // What would open in a tab of its own, before any page is asked
-        // whether it may be left.
+        // whether it may be left: a link pressed with the middle button, or
+        // with Ctrl or Shift held. Left to itself it opens over the page.
         fn on_open_urlfrom_tab(
             &self,
             browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             target_url: Option<&CefString>,
-            _target_disposition: WindowOpenDisposition,
-            _user_gesture: ::std::os::raw::c_int,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
             let page = browser
                 .and_then(|browser| browser.main_frame())
                 .map(|frame| CefString::from(&frame.url()).to_string())
                 .unwrap_or_default();
             let url = target_url.map(CefString::to_string).unwrap_or_default();
-            i32::from(!self.pane.1 && host::opened_by_drop(self.pane.0, &url, &page))
+            if !self.pane.1 && host::opened_by_drop(self.pane.0, &url, &page) {
+                return 1;
+            }
+            let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
+            let apart = background
+                || target_disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB
+                || target_disposition == WindowOpenDisposition::NEW_WINDOW;
+            // A page can press its own links, but not open panes by it.
+            if !apart || user_gesture == 0 || url.is_empty() || host::is_retiring(self.pane.0) {
+                return 0;
+            }
+            let (pane, url) = (self.pane.0, Some(url));
+            if self.pane.1 {
+                let opener = frame.map(|frame| CefString::from(&frame.url()).to_string());
+                agent_popup(pane, url, background, opener.as_deref(), true);
+            } else {
+                let popup = Event::Popup { pane, url, background, opened: None };
+                host::send(popup, Vec::new());
+            }
+            1
         }
 
         // Every navigation of every frame passes here before it starts: the

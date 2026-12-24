@@ -3659,11 +3659,8 @@ pub fn created(pane: PaneId, created: Browser) {
             Event::Popup {
                 pane: opener,
                 url,
-                opened: Some(wire::Opened {
-                    pane,
-                    window,
-                    background,
-                }),
+                background,
+                opened: Some(wire::Opened { pane, window }),
             },
             Vec::new(),
         );
