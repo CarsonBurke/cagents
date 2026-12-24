@@ -24,7 +24,7 @@ use crate::{
     agent::Provider,
     candidates::{Candidate, steward::Mode},
     design::{self, space},
-    interaction::{RichTip, context_menu_lazy, tooltip},
+    interaction::{RichTip, context_menu_lazy, focused_unclaimed_key, is_space, tooltip},
     model::TerminalId,
     settings::PullRequestFilter,
     sidebar::{AttentionState, MARK_DONE_LABEL, WorktreePullRequestState},
@@ -698,7 +698,9 @@ impl<'a> View<'a> {
             .width(Length::Fill)
             .into(),
             widget::Space::new().width(space::S).into(),
-            widget::container(self.agent(&entry, halt))
+            // Its button is pressed by a Space on it, which selects the row
+            // anywhere else in it.
+            widget::container(crate::interaction::space_presses(self.agent(&entry, halt)))
                 .center_x(AGENT_WIDTH)
                 .center_y(Length::Fill)
                 .into(),
@@ -717,6 +719,12 @@ impl<'a> View<'a> {
                 steward_ui::menu_choices(&choices, Action::Steward)
             });
         }
+        // Space selects the row, as it does wherever the keyboard is in the
+        // list, rather than pressing it, which opens it.
+        let toggle = self.gated(Action::ToggleRow(row.card.clone()));
+        let button = focused_unclaimed_key(button, move |event| {
+            is_space(event).then(|| toggle.clone()).flatten()
+        });
         place.option(button, selected)
     }
 

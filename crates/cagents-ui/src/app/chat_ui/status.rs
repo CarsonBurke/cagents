@@ -209,7 +209,7 @@ impl Runtime {
 
     /// Whether the turn under way was told to stop. Not every provider says
     /// so itself, and none does before the Stop reaches it.
-    pub(super) fn stopping_turn(&self) -> bool {
+    pub(in crate::app) fn stopping_turn(&self) -> bool {
         self.snapshot.busy
             && (self.snapshot.stopping()
                 || self.commands.stopping()

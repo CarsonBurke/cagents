@@ -702,7 +702,7 @@ completed worktree recovered after a restart, with an **Open worktree** action.
 A worktree is a second checkout of a project, on its own branch. Give each task
 one and its agent can work without touching the files of another.
 
-To create one, right-click the project and choose **New worktree**, or open the
+To create one, right-click the project and choose **New worktree…**, or open the
 Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choose
 **Create worktree**, and start a chat or terminal there. To delete one, open the
 **⋯** menu on its row in the Worktrees pane and choose **Delete worktree…**.
@@ -1578,7 +1578,16 @@ chat stays in run history, and in the window while its pane is open.
 **Never** keeps it for as long as it stays open. Changing it keeps the
 automation on. A ready provider still finishing ordinary work retains the run’s
 slot until verified idle. The schedule stays enabled, overlapping occurrences
-are skipped, and the finished prompt is never resent. History shows
+are skipped, and the finished prompt is never resent.
+
+Subagents that a fresh run leaves at work when it ends may go on for up to six
+hours, and the run's chat closes once they are done. One that only waits for
+something it started, such as a server, is stopped once it has waited for an
+hour. Those of a run you stopped, or that failed, are stopped at once, where the
+provider can. If one is still there five minutes later, the automation pauses
+and names it. Time the computer sleeps doesn't count.
+
+History shows
 “Session still closing” during cleanup. Explicitly pausing the schedule stays effective
 after cleanup. Permission requests and uncertain ownership still require attention.
 If you take over the chat, automatic cleanup and reuse
@@ -1847,12 +1856,15 @@ An item's row shows whether it is queued, running, finished, failed or needs you
 because its run asks something, or was cut off and may have left work half done.
 One marked **Steward and merge** whose run finished without merging its pull
 request says **Finished · not merged**. Once it merges, its work leaves the list,
-and its pull request says **Merged**.
+and its pull request says **Merged**. Hovering over a finished row shows the
+last thing its agent said when the run ended, and what it had left running in the
+background, which stops when the run's chat closes.
 A run that waits for your answer doesn't count towards **At once**, so one
 question doesn't hold up the items after it; an automation still has at most 8
 runs open. Answer the question in its chat, or with `cagents agent requests` and
 `cagents agent answer`. An item also waits while another agent is working in its
-worktree, or needs you there. A row that waits for more than its turn says
+worktree, or needs you there, and while subagents of the run before it are still
+at work. A row that waits for more than its turn says
 **held up**, or **no automation on**, and hovering over it says why. While an
 item waits you can move it or take it off the queue; while an agent works on it,
 choose **Stop its run** first. The queue is kept when cagents restarts, and no item is
@@ -2152,7 +2164,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   An entry that can't be used says why beneath its name.
 - **Ask about these lines** puts the selected lines, and where they
   are, in the message box of the chat you used last among the panes beside the
-  diff that work in the same folder. With no such chat it opens a new one. They
+  diff that work in the same folder. Lines of a pull request go to the chat that
+  made it, if one is open. With no such chat it opens a new one. They
   stand folded above what you write, each quote as one chip: press it to see the
   lines, and its **×** or Delete to take it off. Several can go in one message,
   and so can lines without a question. Nothing is sent until you send it, and
@@ -2826,6 +2839,10 @@ and path so the producer can supply a concrete supported image.
   **New activity** indicates messages received while reading earlier history.
 - Relative file links resolve from the chat's working directory.
   Links such as `src/main.rs:42:5` open the editor at that line and column.
+- **Tab** and **Shift+Tab** also move through links in messages. **Enter**
+  opens the focused link. On a pull request, **Space** or the **Menu** key shows
+  its card and moves to the card's buttons; **Escape** closes it and returns to
+  the link.
 - Drop files anywhere on a chat, or choose them from the composer's **+** menu,
   to attach them. In a device window, files from this computer are sent to the
   device first. A folder can't be sent there, so the composer names it as left out.

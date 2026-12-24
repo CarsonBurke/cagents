@@ -36,6 +36,13 @@ pub(super) struct State {
     /// The pane whose commit box takes the keyboard once its changes are
     /// read, and since when; see [`Cagents::commit_box_due`].
     pub(super) commit_box: Option<(CardId, Instant)>,
+    /// The pane in front when the palette or a rename opened over the window;
+    /// see [`Cagents::leave_window_overlay`].
+    overlay_pane: Option<CardId>,
+    /// Where the keyboard goes back to once the dialogs have closed, if the
+    /// control that had it went as they opened: the opener of the menu an
+    /// item of which asked for the dialog, or what the palette opened over.
+    dialog_opener: Option<widget::Id>,
 }
 
 /// A file's comparison and the pane whose inspector it was opened from. It
@@ -214,11 +221,42 @@ impl Cagents {
             *offscreen_keyboard = None;
             self.handoff_pane_keyboard(card, widget::Id::new(TOOLBAR_FOCUS_ID))
         } else {
-            let control = self
-                .candidates_row_for_keys(card)
-                .unwrap_or_else(|| self.card_keyboard_focus(card));
-            iced::widget::operation::focus(control).map(cosmic::Action::App)
+            iced::widget::operation::focus(self.pane_control_for_keys(card))
+                .map(cosmic::Action::App)
         };
+        Task::batch([claim, focus])
+    }
+
+    /// The control of `card` that takes the keyboard when the pane is given it
+    /// other than by the pointer.
+    fn pane_control_for_keys(&self, card: CardId) -> widget::Id {
+        self.candidates_row_for_keys(card)
+            .unwrap_or_else(|| self.card_keyboard_focus(card))
+    }
+
+    /// The keyboard once a pane that had it has closed. Before the pane went,
+    /// `handed_to` took the keyboard: the next pane, or the toolbar while that
+    /// pane was out of view. A control the person chose since then keeps it.
+    pub(super) fn focus_pane_keyboard_after_close(
+        &mut self,
+        handed_to: crate::workspace::FocusTarget,
+    ) -> Task<Message> {
+        let toolbar = widget::Id::new(TOOLBAR_FOCUS_ID);
+        let Some(card) = self.workspace.focused() else {
+            return workspace_widget::focus_after_loading(toolbar.clone(), toolbar)
+                .map(cosmic::Action::App);
+        };
+        let claim = self.claim_automation_pane(card);
+        self.type_in_page(card);
+        self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        let placeholder = match handed_to {
+            crate::workspace::FocusTarget::Card(next) => self.card_header_widget_id(next),
+            crate::workspace::FocusTarget::WorkspaceToolbar
+            | crate::workspace::FocusTarget::Unchanged => toolbar,
+        };
+        let focus =
+            workspace_widget::focus_after_loading(placeholder, self.pane_control_for_keys(card))
+                .map(cosmic::Action::App);
         Task::batch([claim, focus])
     }
 
@@ -322,10 +360,10 @@ impl Cagents {
         workspace_widget::focus_if_unheld(self.card_keyboard_focus(card)).map(cosmic::Action::App)
     }
 
-    /// Keeps the keyboard in reach once an Enter that a control took has been
-    /// answered, where the answer took the control away: a menu's item, or a
-    /// step of a menu or dialog that another replaces. It goes to the dialog
-    /// open now, or else to the menu the key was pressed in, and once that
+    /// Keeps the keyboard in reach once an Enter or Space that a control took
+    /// has been answered, where the answer took the control away: a menu's
+    /// item, or a step of a menu or dialog that another replaces. It goes to
+    /// the dialog open now, or else to the menu the key was pressed in, and once that
     /// has closed back to where it was opened from. See
     /// [`crate::ui_controls::keep_keyboard`].
     ///
@@ -335,12 +373,16 @@ impl Cagents {
     /// still.
     pub(super) fn keep_keyboard(&mut self) -> Task<Message> {
         if let Some(layer) = self.top_modal() {
+            if self.input_focus.dialog_opener.is_none() {
+                self.input_focus.dialog_opener = crate::interaction::key_popover();
+            }
             return self
                 .modal_focus_target(layer)
                 .map_or_else(Task::none, |target| {
                     workspace_widget::focus_if_unheld(target).map(cosmic::Action::App)
                 });
         }
+        self.input_focus.dialog_opener = None;
         let Some(opener) = crate::interaction::key_popover() else {
             return Task::none();
         };
@@ -354,6 +396,66 @@ impl Cagents {
             None => widget::Id::new(TOOLBAR_FOCUS_ID),
         };
         crate::ui_controls::keep_keyboard(opener, fallback).map(cosmic::Action::App)
+    }
+
+    /// Gives the keyboard to `field`, of the palette or a rename as it opens,
+    /// noting where [`Self::leave_window_overlay`] returns it to.
+    pub(super) fn enter_window_overlay(&mut self, field: widget::Id) -> Task<Message> {
+        self.input_focus.overlay_pane = self.workspace.focused();
+        crate::ui_controls::focus_from(field)
+    }
+
+    /// Notes that the palette opened with the keyboard left where it is, so
+    /// that [`Self::leave_window_overlay`] returns it to the focused pane
+    /// rather than to a control an earlier overlay left.
+    pub(super) fn enter_window_overlay_unfocused(&mut self) {
+        self.input_focus.overlay_pane = self.workspace.focused();
+        let _ = crate::ui_controls::take_left();
+    }
+
+    /// Gives the keyboard back once the palette or a rename has closed: to the
+    /// control it was on, or else to the focused pane, or to the toolbar with
+    /// no pane open. A command that went to another pane takes it there, and a
+    /// click that closed the palette leaves it with the pane, where a reader
+    /// on the pointer types.
+    pub(super) fn leave_window_overlay(&mut self) -> Task<Message> {
+        let pane = self.workspace.focused();
+        let left = crate::ui_controls::take_left().filter(|_| {
+            pane == self.input_focus.overlay_pane && !crate::interaction::pointer_pressed_last()
+        });
+        if self.modal_is_open() {
+            // The dialog the palette's command opened has the keyboard now.
+            self.input_focus.dialog_opener = left;
+        } else if let Some(control) = left {
+            let fallback = pane.map_or_else(
+                || widget::Id::new(TOOLBAR_FOCUS_ID),
+                |card| self.card_keyboard_focus(card),
+            );
+            if control != fallback {
+                return workspace_widget::focus_or(control, fallback).map(cosmic::Action::App);
+            }
+        }
+        match pane {
+            Some(card) => self.focus_pane_keyboard(card),
+            None => crate::interaction::leave_keyboard_on(widget::Id::new(TOOLBAR_FOCUS_ID))
+                .map(cosmic::Action::App),
+        }
+    }
+
+    /// Gives the keyboard back once the last dialog has closed: to the control
+    /// that had it, which kept it beneath the dialog, or else to the one the
+    /// dialog was opened from, or else to `fallback`. A reader on the pointer
+    /// has it at `fallback`, where they type.
+    pub(super) fn return_from_dialogs(&mut self, fallback: widget::Id) -> Task<Message> {
+        let opener = self.input_focus.dialog_opener.take();
+        if crate::interaction::pointer_pressed_last() {
+            return iced::widget::operation::focus(fallback).map(cosmic::Action::App);
+        }
+        match opener {
+            Some(opener) => crate::ui_controls::keep_keyboard(opener, fallback),
+            None => workspace_widget::focus_if_unheld(fallback),
+        }
+        .map(cosmic::Action::App)
     }
 
     /// Has the message box of `card`, if it is a chat, ignore a second press of

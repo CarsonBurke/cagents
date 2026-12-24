@@ -125,7 +125,7 @@ impl Members {
         let [failed, crashed, cut_off] = [Failure::Failed, Failure::Crashed, Failure::CutOff]
             .map(|how| agents(Standing::Failed(how)));
         AttentionSummary {
-            working: agents(Standing::Working),
+            working: agents(Standing::Working) + agents(Standing::Stopping),
             waiting: approval + plan + question + agents(Standing::Waiting),
             approval,
             plan,
@@ -629,6 +629,10 @@ mod tests {
         for standing in Standing::ALL {
             // How it failed is said beside the one mark for a failure.
             if matches!(standing, Standing::Failed(how) if how != Failure::Failed) {
+                continue;
+            }
+            // One that is stopping still works, and has that mark.
+            if standing == Standing::Stopping {
                 continue;
             }
             if let Some(mark) = AttentionState::of_standing(standing) {

@@ -129,7 +129,7 @@ impl AgentState {
             )
             | Self::Setup(Setup::Failed | Setup::NotStarted | Setup::Interrupted) => 0,
             Self::Agent(Standing::Limited) => 1,
-            Self::Agent(Standing::Working) | Self::Setup(Setup::Running) => 2,
+            Self::Agent(Standing::Working | Standing::Stopping) | Self::Setup(Setup::Running) => 2,
             Self::Agent(Standing::Starting) => 3,
             Self::Agent(Standing::Background) => 4,
             Self::Agent(Standing::NotConnected) => 5,
@@ -1144,7 +1144,7 @@ impl<'a> View<'a> {
                 .flatten()
             {
                 match agent.state {
-                    AgentState::Agent(Standing::Working) => working += 1,
+                    AgentState::Agent(Standing::Working | Standing::Stopping) => working += 1,
                     state if state.waits_on_user() => waiting += 1,
                     _ => {}
                 }
@@ -1858,7 +1858,9 @@ impl<'a> View<'a> {
                 .filter(|s| {
                     matches!(
                         s.state,
-                        AgentState::Agent(Standing::Working | Standing::Starting)
+                        AgentState::Agent(
+                            Standing::Working | Standing::Stopping | Standing::Starting
+                        )
                     )
                 })
                 .count();

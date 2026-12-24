@@ -3464,6 +3464,7 @@ impl Runtime {
                         ))));
                     }
                     text_editor::Binding::from_key_press(press)
+                        .map(|binding| noting_copy(target, binding))
                 })
                 .into()
         } else {
@@ -3715,18 +3716,7 @@ impl Runtime {
                         Some(text_editor::Binding::Paste) => {
                             Some(text_editor::Binding::Custom(action(Action::Paste(target))))
                         }
-                        // What is copied is noted first, with the images its
-                        // references name, so a paste into another draft
-                        // brings them along.
-                        Some(copy @ (text_editor::Binding::Copy | text_editor::Binding::Cut)) => {
-                            Some(text_editor::Binding::Sequence(vec![
-                                text_editor::Binding::Custom(action(Action::ComposerCopied(
-                                    target,
-                                ))),
-                                copy,
-                            ]))
-                        }
-                        binding => binding,
+                        binding => binding.map(|binding| noting_copy(target, binding)),
                     }
                 })
                 .into()
