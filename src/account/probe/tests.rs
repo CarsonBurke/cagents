@@ -1319,6 +1319,18 @@ PATH=/fixture/bin eval "$3"
     );
 }
 
+/// An installer that leaves the startup files alone has still installed.
+#[test]
+fn the_persons_own_programs_are_searched_last() {
+    let own = Path::new("/home/fixture/.local/bin");
+    assert_eq!(
+        with_directory("/usr/bin:/bin".into(), own),
+        "/usr/bin:/bin:/home/fixture/.local/bin"
+    );
+    let listed = "/home/fixture/.local/bin:/usr/bin";
+    assert_eq!(with_directory(listed.into(), own), listed);
+}
+
 #[test]
 fn the_path_is_read_past_a_greeting() {
     assert_eq!(

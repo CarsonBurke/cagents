@@ -6,7 +6,7 @@
 //! daemon for that final screen again; only when the daemon no longer holds
 //! it does the card fall back to saying so.
 
-use super::account_ui::{SignInEnd, sign_in_name};
+use super::account_ui::{InstallEnd, SignInEnd, sign_in_name};
 use super::*;
 use crate::account::login::sign_in_provider;
 use cagents_terminal_client::HostedTerminalHandle;
@@ -76,6 +76,8 @@ pub(super) enum TerminalRelaunch {
     NewTerminal,
     /// A sign-in that didn't finish starts over.
     SignInAgain,
+    /// An install that brought no agent runs again.
+    InstallAgain,
     /// A sign-in that worked goes back to the conversation it was for.
     BackToChat,
     /// A sign-in that worked, or that another one has settled, with no
@@ -92,6 +94,7 @@ impl TerminalRelaunch {
             Self::Restart => "Restart",
             Self::NewTerminal => "Open new terminal",
             Self::SignInAgain => "Try signing in again",
+            Self::InstallAgain => "Try again",
             Self::BackToChat => "Back to chat",
             Self::Done => "Done",
         }
@@ -121,6 +124,7 @@ impl TerminalRelaunch {
                 "Open a new terminal: running {name} again could reopen a chat it has since left"
             ),
             Self::SignInAgain => "Start this sign-in over".into(),
+            Self::InstallAgain => "Run this install again".into(),
             Self::BackToChat => "Close this and go back to the chat you signed in for".into(),
             Self::Done => "Close this tab".into(),
         }
@@ -137,7 +141,8 @@ impl TerminalRelaunch {
             | Self::Resume
             | Self::Choose
             | Self::Restart
-            | Self::SignInAgain => Message::RetryCard(card),
+            | Self::SignInAgain
+            | Self::InstallAgain => Message::RetryCard(card),
             Self::BackToChat | Self::Done => {
                 Message::AccountUi(super::account_ui::Action::LeaveSignIn(card))
             }
@@ -201,6 +206,32 @@ impl TerminalEndReport {
         self.headline = format!("You've since signed in to {}", sign_in_name(provider));
         self.status = "Not needed".to_owned();
         self.outcome = TerminalOutcome::Unknown;
+    }
+
+    /// Says of an install whether its agent is there now, whatever status the
+    /// installer ended with.
+    fn settle_install(&mut self, provider: crate::agent::Provider, end: InstallEnd) {
+        let name = crate::account::install::name(provider);
+        let (headline, status, outcome) = match end {
+            InstallEnd::Looking => (
+                format!("Looking for {name}…"),
+                "Checking",
+                TerminalOutcome::Unknown,
+            ),
+            InstallEnd::Installed => (
+                format!("Installed {name}"),
+                "Finished",
+                TerminalOutcome::Clean,
+            ),
+            InstallEnd::Missing => (
+                format!("{name} wasn't installed"),
+                "Not finished",
+                TerminalOutcome::Failed,
+            ),
+        };
+        self.headline = headline;
+        self.status = status.to_owned();
+        self.outcome = outcome;
     }
 }
 
@@ -617,6 +648,12 @@ impl Cagents {
                 SignInEnd::Unfinished => TerminalRelaunch::SignInAgain,
             };
         }
+        if let Some((_, end)) = self.install_end(card, session) {
+            return match end {
+                InstallEnd::Installed => TerminalRelaunch::Done,
+                InstallEnd::Looking | InstallEnd::Missing => TerminalRelaunch::InstallAgain,
+            };
+        }
         if self.completed_terminal_has_native_owner(card) {
             TerminalRelaunch::OpenConversation
         } else if self.relaunch_already_open(card).is_some() {
@@ -819,6 +856,10 @@ impl Cagents {
         {
             report.settle_sign_in(provider);
         }
+        let install = self.install_end(card, session);
+        if let Some((provider, end)) = install {
+            report.settle_install(provider, end);
+        }
         let ended_time = report
             .at_unix_ms
             .filter(|at| *at > 0)
@@ -837,6 +878,8 @@ impl Cagents {
             EndedTerminalActionsProps {
                 process_name: if crate::account::login::is_sign_in(&session.launch) {
                     "sign-in".to_owned()
+                } else if install.is_some() {
+                    "install".to_owned()
                 } else {
                     terminal_process_name(session).into_owned()
                 },

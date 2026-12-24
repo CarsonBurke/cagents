@@ -38,6 +38,8 @@ pub mod history;
 pub mod home;
 pub mod info;
 #[cfg(any(feature = "ui", feature = "host"))]
+pub mod install;
+#[cfg(any(feature = "ui", feature = "host"))]
 pub mod login;
 pub mod login_activity;
 pub mod login_history;

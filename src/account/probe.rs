@@ -922,8 +922,30 @@ async fn read_search_path() -> Option<OsString> {
     #[cfg(not(target_os = "linux"))]
     {
         let shell = crate::model::login_shell().ok()?;
-        shell_path(Path::new(&shell), SHELL_TIMEOUT).await
+        shell_path(Path::new(&shell), SHELL_TIMEOUT)
+            .await
+            .map(with_own_programs)
     }
+}
+
+/// `path`, then `~/.local/bin`, where every provider's installer puts its CLI.
+/// Some leave adding it to a shell's startup files to the person, whose agent
+/// would be installed and still not found.
+fn with_own_programs(path: OsString) -> OsString {
+    match std::env::var_os("HOME") {
+        Some(home) if Path::new(&home).is_absolute() => {
+            with_directory(path, &Path::new(&home).join(".local/bin"))
+        }
+        _ => path,
+    }
+}
+
+/// `path` with `directory` searched last, unless it already is somewhere.
+fn with_directory(path: OsString, directory: &Path) -> OsString {
+    if std::env::split_paths(&path).any(|listed| listed == directory) {
+        return path;
+    }
+    std::env::join_paths(std::env::split_paths(&path).chain([directory.to_owned()])).unwrap_or(path)
 }
 
 #[cfg(target_os = "linux")]
@@ -933,6 +955,7 @@ async fn read_linux_search_path(
 ) -> Option<OsString> {
     tokio::task::spawn_blocking(move || {
         login_path::discovery_path(inherited.as_deref(), config_home.as_deref())
+            .map(with_own_programs)
     })
     .await
     .ok()
