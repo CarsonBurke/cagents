@@ -1100,8 +1100,12 @@ impl Cagents {
                     Task::none()
                 } else {
                     // Failed recognition/attachment must never replace or
-                    // tear down the user's still-running terminal.
-                    self.report_switch_failed(target.card, failure.message, failure.recovery)
+                    // tear down the user's still-running terminal. The daemon
+                    // may have switched the pane all the same, which was held
+                    // back for this switch and shows now.
+                    let report =
+                        self.report_switch_failed(target.card, failure.message, failure.recovery);
+                    Task::batch([report, self.reconcile_shared_views()])
                 };
                 let cleanup = if account_source.is_some() {
                     self.retire_chat(target.card, None, Some(attempt.session.clone()))

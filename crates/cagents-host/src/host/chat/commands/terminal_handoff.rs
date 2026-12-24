@@ -2,6 +2,44 @@
 
 use super::*;
 
+/// A chat proved stopped whose terminal isn't there yet. Where the terminal
+/// never comes, the chat is an ordinary stopped one again: it can be resumed,
+/// switched again or carried through an update. A terminal that may still run
+/// keeps it waiting, as nothing may write beside that one.
+struct Pending<'a> {
+    host: &'a SharedHost,
+    chat: TerminalId,
+    instance: uuid::Uuid,
+    terminal: TerminalId,
+    generation: u64,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.may_still_start(self.terminal) {
+                return;
+            }
+            let Some(record) = state.chats.get_mut(&self.chat).filter(|record| {
+                record.execution_instance() == self.instance && record.returning_terminal()
+            }) else {
+                return;
+            };
+            record.set_returning_terminal(false);
+            state.inventory_changed();
+        }
+        changed_owned(
+            &Arc::downgrade(self.host),
+            self.chat,
+            self.instance,
+            Update::Observed {
+                generation: self.generation,
+            },
+        );
+    }
+}
+
 pub(super) fn return_terminal(
     host: &SharedHost,
     client: ClientId,
@@ -144,6 +182,13 @@ pub(super) fn return_terminal(
             "Provider identity changed during shutdown; retry the exact terminal handoff",
         ));
     }
+    let _pending = Pending {
+        host,
+        chat: chat_id,
+        instance: owners.target.instance,
+        terminal: terminal_id,
+        generation: snapshot.generation,
+    };
     crate::host::agent_execution::stopped(host, &session).map_err(unavailable)?;
     // Autonomous policy changes can arrive while the native writer
     // shuts down. The final confirmed snapshot wins over launch flags.

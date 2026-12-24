@@ -4283,6 +4283,13 @@ impl HostState {
         })
     }
 
+    /// Whether a terminal this daemon was asked to start is here, or may be.
+    pub(super) fn may_still_start(&self, id: TerminalId) -> bool {
+        self.terminals.contains_key(&id)
+            || self.spawning.contains(&id)
+            || self.startup_custody_contains(id)
+    }
+
     pub(super) fn may_restore_session_notice(&self, id: TerminalId) -> bool {
         self.terminals.contains_key(&id)
             || self.chats.contains_key(&id)

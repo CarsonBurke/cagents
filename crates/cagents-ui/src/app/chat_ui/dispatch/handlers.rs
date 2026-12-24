@@ -884,8 +884,12 @@ impl Cagents {
                 return if close {
                     self.begin_chat_close(target.card)
                 } else {
+                    // The daemon may have switched the pane all the same and
+                    // its answer been lost. What it published was held back
+                    // for this switch, and shows now.
+                    let shown = self.reconcile_shared_views();
                     // Its turn may have ended meanwhile.
-                    Task::batch([report, self.dispatch_queued(target)])
+                    Task::batch([report, shown, self.dispatch_queued(target)])
                 };
             }
         };

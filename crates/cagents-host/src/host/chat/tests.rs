@@ -3385,14 +3385,10 @@ for line in sys.stdin:
             .chat_handoffs
             .contains_key(&session.id)
     );
-    let capability = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .shutdown_preflight(Instant::now())
-        .unwrap()
-        .capability;
-    let failure = super::super::state::prepare_upgrade(&host, capability, false).unwrap_err();
-    assert!(failure.message.contains("replacement is still pending"));
+    assert!(
+        !host.lock().unwrap_or_else(|p| p.into_inner()).chats[&session.id].returning_terminal(),
+        "a chat whose terminal never came waits for none, or no update could go on"
+    );
     std::fs::rename(
         directory.path().join("held-omp"),
         directory.path().join("omp"),
