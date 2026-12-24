@@ -276,9 +276,9 @@ impl Composer {
         (text, at)
     }
 
-    /// What putting `next` in this one's place does to the words, where a
-    /// message came back at byte `at` of [`Self::text`].
-    pub fn returned_change(&self, next: &Self, at: usize) -> Option<TextChange> {
+    /// What putting `next` in this one's place does to the words, where text
+    /// was put in at byte `at` of [`Self::text`].
+    pub fn inserted_change(&self, next: &Self, at: usize) -> Option<TextChange> {
         let at = at.saturating_sub(self.joined().1);
         crate::editor_history::replacement(&excerpt(&self.content), &excerpt(&next.content), at)
     }

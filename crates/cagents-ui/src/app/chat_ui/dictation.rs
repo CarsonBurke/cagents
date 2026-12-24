@@ -553,16 +553,6 @@ impl Runtime {
         }
     }
 
-    /// An edit that does not say where it moved text: where dictation was
-    /// writing is unknown, so what follows goes at the end of the draft and
-    /// Discard keeps what is there.
-    pub(super) fn dictation_lost_place(&mut self) {
-        if let Some(Pane::Session(session)) = &mut self.dictation {
-            session.start.valid = false;
-            session.end.valid = false;
-        }
-    }
-
     /// The whole draft was replaced, as sending it does: what is said next
     /// goes at the end of the new one.
     pub(super) fn dictation_draft_replaced(&mut self) {
@@ -2434,11 +2424,20 @@ mod tests {
     fn a_place_edited_away_sends_the_rest_to_the_end_and_discard_keeps_the_draft() {
         let (mut app, card, target) = dictating("Hello world", 5);
         hear(&mut app, final_text("there"));
-        app.chat_runtime_mut(target).unwrap().dictation_lost_place();
+        // Over the end of what dictation wrote and the start of what follows.
+        let at = |column| text_editor::Position { line: 0, column };
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.composer.move_to(text_editor::Cursor {
+            position: at("Hello there w".len()),
+            selection: Some(at("Hello ther".len())),
+        });
+        runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Paste(
+            Arc::new("apy W".into()),
+        )));
         hear(&mut app, final_text("again"));
-        assert_eq!(draft(&app, card), "Hello there world again");
+        assert_eq!(draft(&app, card), "Hello therapy World again");
         drop(app.handle_chat_ui(Action::DictationDiscard(target)));
-        assert_eq!(draft(&app, card), "Hello there world again");
+        assert_eq!(draft(&app, card), "Hello therapy World again");
     }
 
     #[test]

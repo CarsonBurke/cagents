@@ -110,11 +110,13 @@ impl Runtime {
     }
 
     /// Puts `insertion` over `token` as one edit of the draft, which ends any
-    /// history browsing and invalidates attachment positions read before it.
+    /// history browsing.
     pub(in crate::app) fn apply_completion(&mut self, token: &completion::Token, insertion: &str) {
         let before = self.composer.selection_span();
         let inline = self.inline_references();
         if let Some(change) = completion::apply(&mut self.composer, token, insertion) {
+            self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
+            self.dictation_edited(&change);
             self.composer_undo.record(
                 change,
                 crate::editor_history::EditKind::Other,
@@ -127,13 +129,10 @@ impl Runtime {
         self.named_in_draft();
     }
 
-    /// Settles the draft after a name was put in it: the edit moved text
-    /// under any attachment placed by position, ends the completion and
+    /// Settles the draft after a name was put in it: ends the completion and
     /// history walk it came from, and leaves the tray marking the image the
     /// caret is now on.
     pub(in crate::app) fn named_in_draft(&mut self) {
-        self.mutate_attachment_draft(draft_input::Mutation::Replace(self.target.into()));
-        self.dictation_lost_place();
         self.completion = completion::State::default();
         self.revision = self.revision.wrapping_add(1);
         self.end_history_walk();
@@ -855,7 +854,7 @@ impl Runtime {
         }
         let mut composer = quotes::Composer::from(composer);
         composer.gather();
-        self.return_to_draft(composer, 0);
+        self.insert_in_draft(composer, 0, attachment_draft::Side::After);
         // The draft a walk through sent messages set aside is in `combined`,
         // and its attachments rather than the recalled message's follow it.
         let shown = self.replace_attachments(attachments);
@@ -1007,7 +1006,7 @@ impl Runtime {
             }
             let mut draft = self.unsent_text();
             let existing = self.unsent_attachments().to_vec();
-            let (offset, file_offset) = match self.queue_draft_position {
+            let (offset, file_offset, side) = match self.queue_draft_position {
                 QueueDraftPosition::AfterRecovered {
                     revision,
                     bytes,
@@ -1016,11 +1015,11 @@ impl Runtime {
                     && draft.is_char_boundary(bytes)
                     && files <= existing.len() =>
                 {
-                    (bytes, files)
+                    (bytes, files, attachment_draft::Side::After)
                 }
                 // An edit can replace the old prefix. Preserve the complete
                 // draft and put the new receipt after whatever remains.
-                _ => (draft.len(), existing.len()),
+                _ => (draft.len(), existing.len(), attachment_draft::Side::Before),
             };
             let mut end = offset;
             if !text.is_empty() {
@@ -1055,7 +1054,7 @@ impl Runtime {
                 // What comes next goes after all of it.
                 end = composer.text().len();
             }
-            self.return_to_draft(composer, offset);
+            self.insert_in_draft(composer, offset, side);
             self.end_history_walk();
             let previous_count = existing.len();
             self.replace_attachments(existing);
@@ -1584,7 +1583,7 @@ impl Runtime {
             },
             selection: None,
         });
-        self.return_to_draft(composer, bytes);
+        self.insert_in_draft(composer, bytes, attachment_draft::Side::After);
         self.end_history_walk();
         self.replace_attachments(files);
         // The text and images both changed: what `[Image N]` names is read
@@ -1922,19 +1921,29 @@ impl Runtime {
         self.set_draft(composer.into());
     }
 
-    /// Puts `composer` in place: the unsent draft with a message returned to
-    /// it at byte `at` of its text. What is still loading into the draft
-    /// keeps its place there.
-    fn return_to_draft(&mut self, composer: impl Into<quotes::Composer>, at: usize) {
+    /// Puts `composer` in place: the unsent draft with text from elsewhere,
+    /// such as a message that waited, put in at byte `at`. What is still
+    /// loading into the draft keeps its place there, on that `side` of the
+    /// text where it was at `at` itself.
+    pub(super) fn insert_in_draft(
+        &mut self,
+        composer: impl Into<quotes::Composer>,
+        at: usize,
+        side: attachment_draft::Side,
+    ) {
         let composer = composer.into();
         if self.history.is_browsing() {
             // The composer shows a sent prompt, not the draft.
             self.replace_draft(composer);
             return;
         }
-        if let Some(change) = self.composer.returned_change(&composer, at) {
-            self.mutate_attachment_draft(draft_input::Mutation::Returned(&change));
-        }
+        let change = self.composer.inserted_change(&composer, at);
+        // Quoted lines or files alone leave the words as they were, but a
+        // Send that waits was not for them either.
+        self.mutate_attachment_draft(match &change {
+            Some(change) => draft_input::Mutation::Inserted(change, side),
+            None => draft_input::Mutation::Attachments,
+        });
         self.set_draft(composer);
     }
 
@@ -2494,7 +2503,7 @@ impl Runtime {
         };
         let mut composer = quotes::Composer::from(text_editor::Content::with_text(&text));
         composer.gather();
-        self.return_to_draft(composer, 0);
+        self.insert_in_draft(composer, 0, attachment_draft::Side::After);
         let written = self.replace_attachments(std::mem::take(&mut queued.prompt.attachments));
         self.merge_attachments(written);
         if let Some(recipe) = queued.device_draft_recipe.take() {
@@ -3044,6 +3053,8 @@ impl Runtime {
         // Like any other edit, the name is one undo step, and a reference it
         // splits takes its image out with it.
         if let Some(change) = edited {
+            self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
+            self.dictation_edited(&change);
             self.composer_undo.record(
                 change,
                 crate::editor_history::EditKind::Other,

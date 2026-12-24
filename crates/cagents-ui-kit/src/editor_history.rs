@@ -109,6 +109,17 @@ impl TextChange {
     }
 }
 
+/// Which side of text put in the draft a pending insertion at that very place
+/// belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// With what precedes the text, as where a question is added to a draft.
+    Before,
+    /// With what follows it, as where a waiting message comes back ahead of
+    /// the draft.
+    After,
+}
+
 /// What kind of gesture produced a change, which decides whether it may
 /// coalesce with the step before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

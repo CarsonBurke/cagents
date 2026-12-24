@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use crate::app::device_refusals::{computer_name, elsewhere_notice};
 use crate::device::DeviceKey;
 
-const SEND_AGAIN: &str = "Your message is kept. Send it again when it is ready.";
+pub(super) const SEND_AGAIN: &str = "Your message is kept. Send it again when it is ready.";
 const ATTACHMENT_WORKERS_BUSY: &str =
     "Two attachments are already loading. Wait for them before attaching more.";
 const PASTED_WITHOUT_IMAGES: &str =
@@ -250,12 +250,18 @@ impl Runtime {
     }
 
     pub(super) fn mutate_attachment_draft(&mut self, mutation: Mutation<'_>) {
-        let measured_edit = matches!(&mutation, Mutation::Text(_) | Mutation::Returned(_));
-        let remap = match &mutation {
-            Mutation::Returned(_) => attachment_draft::mapped_past_returned,
-            _ => attachment_draft::mapped,
+        let measured_edit = matches!(&mutation, Mutation::Text(_) | Mutation::Inserted(..));
+        let side = match &mutation {
+            Mutation::Inserted(_, side) => Some(*side),
+            _ => None,
         };
-        let cleanup = self.attachment_inserts.admission.mutate(mutation, remap);
+        let cleanup =
+            self.attachment_inserts
+                .admission
+                .mutate(mutation, |caret, change| match side {
+                    Some(side) => attachment_draft::mapped_beside(caret, change, side),
+                    None => attachment_draft::mapped(caret, change),
+                });
         if measured_edit && !cleanup.cancelled.is_empty() && cleanup.retry.is_none() {
             self.note_attempt(
                 "The image insertion point changed while loading. Attach the image again at the new caret.",

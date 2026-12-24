@@ -3751,6 +3751,121 @@ fn a_picture_still_loading_stays_in_the_draft_a_message_returns_to() {
     });
 }
 
+/// In a draft that holds nothing yet, it goes after every message that comes
+/// back, not between them.
+#[test]
+fn a_picture_loading_into_an_empty_draft_follows_all_that_returns() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let token = image.reference.as_ref().unwrap().token();
+        for stop in [true, false] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let (card, target, handle) = provider_queue(
+                &mut app,
+                vec![
+                    provider_message("a", "alpha"),
+                    provider_message("b", "beta"),
+                ],
+            );
+            let ticket = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_attachment_insert();
+            if stop {
+                drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+                for _ in 0..2 {
+                    settle(&mut app, card, Ok(()));
+                }
+                for id in ["a", "b"] {
+                    provider_drops(&mut app, target, &handle, id, Some(true));
+                }
+            } else {
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                runtime.insert_recovered_queue("alpha", Vec::new());
+                runtime.insert_recovered_queue("beta", Vec::new());
+            }
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
+            let text = runtime.composer.text();
+            assert!(text.starts_with("alpha\n"), "{text:?}");
+            assert!(
+                text.trim_end().ends_with(&format!("beta {token}")),
+                "{text:?}"
+            );
+        }
+    });
+}
+
+/// A Send that waits for a picture was for the draft as it stood: whatever
+/// comes back meanwhile, even without words of its own, asks for another.
+#[test]
+fn a_waiting_send_does_not_carry_off_what_returned_meanwhile() {
+    let _admission = attachment_draft::test_admission();
+    let quote = "About src/retry.rs:1, in unstaged changes:\n\n```rust\nlet a = 1;\n```\n\n";
+    for recovered in [false, true] {
+        let (mut app, card, target) = draft_app();
+        write(&mut app, card, "look at");
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        if recovered {
+            runtime.insert_recovered_queue("alpha", Vec::new());
+        }
+        let ticket = runtime.begin_attachment_insert();
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
+        if recovered {
+            runtime.insert_recovered_queue("", vec![Attachment::file("/workspace/notes.txt")]);
+        } else {
+            runtime.take_back(quote, Vec::new(), PromptMode::Queue);
+            assert_eq!(runtime.composer.quotes().len(), 1);
+        }
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        assert_eq!(
+            runtime.composer_note(),
+            Some(attachment_inserts::SEND_AGAIN)
+        );
+        assert!(ticket.active());
+    }
+}
+
+/// The same holds for a name chosen from the list and for what another view
+/// adds to the draft.
+#[test]
+fn a_picture_still_loading_stays_where_a_name_or_a_question_joins_the_draft() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let token = image.reference.as_ref().unwrap().token();
+        for name in [true, false] {
+            let (mut app, card, target) = draft_app();
+            write(&mut app, card, "look at ");
+            let ticket = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_attachment_insert();
+            if name {
+                write(&mut app, card, "@re");
+                let caret = chat_runtime(&app, card).composer.cursor().position;
+                let word = completion::Token::at("look at @re", caret, &['@'], || false).unwrap();
+                app.chat_runtime_mut(target)
+                    .unwrap()
+                    .apply_completion(&word, "@readme.md");
+            } else {
+                app.add_to_draft(card, "And this?");
+            }
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
+            let expected = if name {
+                format!("look at {token} @readme.md ")
+            } else {
+                format!("look at {token} \n\nAnd this?")
+            };
+            assert_eq!(runtime.composer.text().trim_end(), expected.trim_end());
+            assert_eq!(runtime.attachments.len(), 1);
+            assert_eq!(runtime.composer_note(), None);
+        }
+    });
+}
+
 /// A second Ctrl+Up while the first one's messages are still coming back
 /// joins it: what it brings back goes after them, whatever order the
 /// provider lets go of them in.
