@@ -709,7 +709,7 @@ completed worktree recovered after a restart, with an **Open worktree** action.
 A worktree is a second checkout of a project, on its own branch. Give each task
 one and its agent can work without touching the files of another.
 
-To create one, right-click the project and choose **New worktree**, or open the
+To create one, right-click the project and choose **New worktree…**, or open the
 Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choose
 **Create worktree**, and start a chat or terminal there. To delete one, open the
 **⋯** menu on its row in the Worktrees pane and choose **Delete worktree…**.
@@ -1605,6 +1605,14 @@ automation runs starts another entry. A name-only edit keeps a group's original
 name. Time the daemon was not running is summarized without a count, because
 those times were never individually recorded.
 
+A run's page also lists what its chat worked on: the pull requests it opened,
+pushed to or reviewed, with their state and checks, and the worktrees it edited,
+with what is uncommitted there now. What it did after the run is listed too, and
+work whose branch or worktree can no longer be told is left out. **Show prompt**
+shows exactly what its agent was sent. The list is read from the chat of a Claude
+or Codex run. An automation that keeps one chat lists the work of all that chat's
+runs.
+
 Each automation keeps up to 500 finished entries. Runs still in progress or
 needing your attention stay however old they are. A removed automation's
 finished entries are kept for 30 days and then deleted; its saved definition and
@@ -2151,7 +2159,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   An entry that can't be used says why beneath its name.
 - **Ask about these lines** puts the selected lines, and where they
   are, in the message box of the chat you used last among the panes beside the
-  diff that work in the same folder. With no such chat it opens a new one. They
+  diff that work in the same folder. Lines of a pull request go to the chat that
+  made it, if one is open. With no such chat it opens a new one. They
   stand folded above what you write, each quote as one chip: press it to see the
   lines, and its **×** or Delete to take it off. Several can go in one message,
   and so can lines without a question. Nothing is sent until you send it, and

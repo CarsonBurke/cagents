@@ -447,11 +447,41 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         upstream: &Oid,
         cancellation: &CancellationToken,
     ) -> Result<(u64, u64), RepositoryError> {
+        self.count_ahead_behind(
+            self.ahead_behind_command(worktree, head, upstream),
+            cancellation,
+        )
+    }
+
+    /// The same, but counting only commits this repository already has: a
+    /// partial clone would otherwise ask its remote for one it lacks.
+    pub fn ahead_behind_here(
+        &self,
+        worktree: &Path,
+        head: &Oid,
+        upstream: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<(u64, u64), RepositoryError> {
+        self.count_ahead_behind(
+            self.ahead_behind_command(worktree, head, upstream)
+                .env("GIT_NO_LAZY_FETCH", "1"),
+            cancellation,
+        )
+    }
+
+    fn ahead_behind_command(&self, worktree: &Path, head: &Oid, upstream: &Oid) -> CommandSpec {
         let range = format!("{head}...{upstream}");
-        let command = self.git_read(
+        self.git_read(
             worktree,
             ["rev-list", "--left-right", "--count", range.as_str()],
-        );
+        )
+    }
+
+    fn count_ahead_behind(
+        &self,
+        command: CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<(u64, u64), RepositoryError> {
         let output = self.run_checked(&command, cancellation)?;
         let parsed = parse_ahead_behind_counts(&output.stdout);
         invalid_output(parsed, output)

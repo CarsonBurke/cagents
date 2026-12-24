@@ -110,7 +110,10 @@ Chromium's subprocesses.
   `user.max_user_namespaces` at 0, in a container or Flatpak, or as root,
   the host runs its pages unsandboxed rather than refuse them, and says why
   in its greeting. The UI then shows a warning, once per reason and again
-  if the sandbox ran in between, saying how to turn it on; the profile's
+  if the sandbox ran in between, saying how to turn it on. Where only the
+  .deb's profile is missing, a copy the AppImage or `install.sh` installed
+  has to be removed first, because its menu entry hides the package's, so
+  the warning gives that copy's uninstall command. The profile's
   `cagents-profile.json` remembers it. Setting
   `CAGENTS_BROWSER_SANDBOX=off` turns the pane host's sandbox off, for tests
   and native evidence of that notice.

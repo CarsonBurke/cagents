@@ -544,7 +544,7 @@ impl Runtime {
         self.revision = self.revision.wrapping_add(1);
         self.dismiss_suggestion();
         self.completion.restart(true);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
     }
 
     /// Follows an edit of the draft other than dictation's own.
