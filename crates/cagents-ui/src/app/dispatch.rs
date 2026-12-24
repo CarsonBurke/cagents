@@ -306,6 +306,7 @@ impl Cagents {
                 | Message::InspectorSidebar(_, _)
                 | Message::FoldInProgress { .. }
                 | Message::FocusCard(_)
+                | Message::ShowBeside { .. }
                 | Message::PaneWidgetFocused(_)
                 | Message::TerminalReviewMode { .. }
                 | Message::FocusAdjacent(_)
@@ -1071,6 +1072,10 @@ impl Cagents {
                 // card, even if no view has observed its acknowledgment yet.
                 self.set_terminal_review_owner(None);
                 self.choose_workspace_card(id)
+            }
+            Message::ShowBeside { card, list } => {
+                self.set_terminal_review_owner(None);
+                self.show_beside(card, list)
             }
             Message::PaneWidgetFocused(id) => {
                 self.set_terminal_review_owner(None);
