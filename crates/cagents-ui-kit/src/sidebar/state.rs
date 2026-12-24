@@ -818,6 +818,25 @@ impl SidebarState {
         !changed.is_empty()
     }
 
+    /// The requests of `project` that wait for the user's approval with no
+    /// open pane to show them.
+    pub fn project_requests(&self, project: ProjectId) -> &[ProjectRequest] {
+        self.nav.project_requests(project)
+    }
+
+    /// Replaces the requests of each project that wait for the user's approval
+    /// with no open pane to show them. Returns whether any changed.
+    pub fn set_project_requests(
+        &mut self,
+        requests: BTreeMap<ProjectId, Vec<ProjectRequest>>,
+    ) -> bool {
+        if self.nav.project_requests == requests {
+            return false;
+        }
+        self.nav.project_requests = requests;
+        true
+    }
+
     /// Replaces the cards whose agent goes on by itself once its account has
     /// usage again. Returns whether any card's attention changed.
     pub fn set_usage_waits(&mut self, cards: BTreeSet<CardId>) -> bool {
@@ -2336,6 +2355,25 @@ impl SidebarState {
         };
     }
 
+    /// Moves off a Branch view this picked itself once it has nothing to show
+    /// and there are uncommitted changes: an agent's first edits in a new
+    /// worktree. A view with rows, or one the user chose, stays. Call it
+    /// once the branch comparison is known: a model just read has none yet.
+    pub fn leave_empty_branch(&mut self, source: &SourceControlModel) {
+        if !self.changes_tab_chosen
+            && self.changes_tab == ChangesTab::Branch
+            && self.active_worktree.as_ref() == Some(&source.key)
+            && source.has_uncommitted_changes()
+            && match &source.branch_changes {
+                BranchChanges::Ready(branch) => branch.listed().next().is_none(),
+                BranchChanges::Unavailable(_) | BranchChanges::OnBase => true,
+                BranchChanges::Loading(_) | BranchChanges::Error { .. } => false,
+            }
+        {
+            self.changes_tab = ChangesTab::Changes;
+        }
+    }
+
     /// Whether one change group is disclosed.
     ///
     /// Public because `Untracked` gates what the snapshot reads: a collapsed
@@ -2491,12 +2529,15 @@ impl SidebarState {
                     self.expanded_directories.insert(path.clone());
                 }
             }
-            SidebarAction::ToggleChangeDirectory { scope, path, .. } => {
+            SidebarAction::ToggleChangeDirectory {
+                scope,
+                path,
+                innermost,
+                ..
+            } => {
                 self.change_pages.remove(scope);
                 let collapsed = self.collapsed_change_directories.entry(*scope).or_default();
-                if !collapsed.remove(path) {
-                    collapsed.insert(path.clone());
-                }
+                toggle_folded(collapsed, path, innermost);
             }
             SidebarAction::OpenFile { path, .. } => {
                 self.panel_selection = Some(PanelSelection {
@@ -2702,6 +2743,7 @@ impl SidebarState {
             | SidebarAction::OpenRepositoryPicker
             | SidebarAction::ActivateRow(_)
             | SidebarAction::ActivatePaletteWorkspace(_)
+            | SidebarAction::ReviewRequest { .. }
             | SidebarAction::CancelWorktreeOperation(_)
             | SidebarAction::DismissWorktreeOperation(_)
             | SidebarAction::EditWorktreeOperation(_)
@@ -2744,6 +2786,7 @@ impl SidebarState {
             | SidebarAction::ChangeGroup { .. }
             | SidebarAction::Unstage { .. }
             | SidebarAction::Commit { .. }
+            | SidebarAction::CommitAll { .. }
             | SidebarAction::OpenCommit { .. }
             | SidebarAction::CloseCommit { .. }
             | SidebarAction::ShowMoreCommitFiles { .. }

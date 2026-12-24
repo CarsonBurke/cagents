@@ -1663,7 +1663,7 @@ fn codex_pane_allocation_preserves_external_endpoints_and_resume_identity() {
     for (arguments, session_id) in [
         (&["--remote", "unix://"][..], None),
         (&["--remote", "unix:///shared/elsewhere"][..], Some("begun")),
-        (&["--search"][..], Some("begun")),
+        (&["--search"][..], None),
     ] {
         let mut other = session(arguments, session_id);
         let before = other.clone();
@@ -1673,6 +1673,20 @@ fn codex_pane_allocation_preserves_external_endpoints_and_resume_identity() {
         );
         assert_eq!(other, before);
     }
+
+    // A thread begun by hand in a terminal names no server, which means the
+    // shared daemon too.
+    let mut by_hand = session(&["resume", "begun", "--search"], Some("begun"));
+    let saved = by_hand.clone();
+    assert!(!by_hand.claim_owned_codex_listener(root, &allocator));
+    assert_eq!(by_hand, saved);
+    assert!(by_hand.claim_owned_codex_listener_for_unserved_thread(root, &allocator));
+    by_hand.proof = Some(allocator.clone());
+    assert!(by_hand.owns_codex_listener());
+    assert!(saved.resolved_to_owned_codex_listener(&by_hand));
+    let mut changed = by_hand.clone();
+    changed.launch.recipe.arguments.remove(2);
+    assert!(!saved.resolved_to_owned_codex_listener(&changed));
 
     // Proof rotation does not rewrite the allocator or the saved endpoint.
     let mut restored: Session =

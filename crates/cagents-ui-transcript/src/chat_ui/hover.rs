@@ -1305,6 +1305,116 @@ mod tests {
         assert_eq!((base.x, top.x), (0.0, 100.0));
     }
 
+    /// Two messages one above the other, the pointer going from the first to
+    /// the second between two frames, so the second's actions show in the
+    /// frame whose update laid out the first's.
+    #[test]
+    fn the_actions_the_pointer_moves_to_are_laid_out_as_themselves() {
+        use iced::advanced::{clipboard, renderer};
+        use iced::runtime::{UserInterface, user_interface::Cache};
+        use iced::widget::{Space, column};
+
+        type Placed = std::rc::Rc<std::cell::Cell<Option<iced::Rectangle>>>;
+
+        /// Records where it is drawn, or reached by an operation.
+        struct Records(Placed);
+        impl Widget<(), cosmic::Theme, cosmic::Renderer> for Records {
+            fn size(&self) -> Size<Length> {
+                Size::new(Length::Fixed(20.0), Length::Fixed(20.0))
+            }
+
+            fn layout(
+                &mut self,
+                _tree: &mut Tree,
+                _renderer: &cosmic::Renderer,
+                _limits: &Limits,
+            ) -> iced::advanced::layout::Node {
+                iced::advanced::layout::Node::new(Size::new(20.0, 20.0))
+            }
+
+            fn operate(
+                &mut self,
+                _tree: &mut Tree,
+                layout: Layout<'_>,
+                _renderer: &cosmic::Renderer,
+                _operation: &mut dyn operation::Operation,
+            ) {
+                self.0.set(Some(layout.bounds()));
+            }
+
+            fn draw(
+                &self,
+                _tree: &Tree,
+                _renderer: &mut cosmic::Renderer,
+                _theme: &cosmic::Theme,
+                _style: &renderer::Style,
+                layout: Layout<'_>,
+                _cursor: mouse::Cursor,
+                _viewport: &iced::Rectangle,
+            ) {
+                self.0.set(Some(layout.bounds()));
+            }
+        }
+
+        for draws in [true, false] {
+            let placed = Placed::default();
+            let message = |top: Element<'static, (), cosmic::Theme, cosmic::Renderer>| {
+                over_under(
+                    Space::new().width(200.0).height(40.0),
+                    top,
+                    false,
+                    iced::Alignment::Start,
+                    4.0,
+                )
+            };
+            let mut renderer = headless_renderer();
+            let mut ui = UserInterface::build(
+                column![
+                    message(Space::new().width(60.0).height(24.0).into()),
+                    message(
+                        cosmic::widget::button::custom(Element::new(Records(placed.clone())))
+                            .on_press(())
+                            .into(),
+                    ),
+                ]
+                .spacing(100.0),
+                Size::new(400.0, 400.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            let mut cursor = mouse::Cursor::Unavailable;
+            // The first message's actions are raised, laid out and shown, and
+            // then the pointer is over the second.
+            for y in [20.0, 20.0, 160.0] {
+                cursor = mouse::Cursor::Available(Point::new(20.0, y));
+                let _ = ui.update(
+                    &[iced::Event::Window(window::Event::RedrawRequested(
+                        std::time::Instant::now(),
+                    ))],
+                    cursor,
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut Vec::new(),
+                );
+            }
+            placed.set(None);
+            if draws {
+                ui.draw(
+                    &mut renderer,
+                    &cosmic::Theme::dark(),
+                    &renderer::Style::default(),
+                    cursor,
+                );
+            } else {
+                let mut focused = operation::focusable::count();
+                ui.operate(&renderer, &mut operation::black_box(&mut focused));
+            }
+            let bounds = placed.get().expect("the second's actions are reached");
+            // Beneath the second message, which ends at 180.
+            assert!(bounds.y >= 184.0, "draws: {draws}, at {bounds:?}");
+        }
+    }
+
     #[test]
     fn under_overlay_preserves_base_height_and_only_reveals_when_hovered_or_pinned() {
         use iced::Alignment;

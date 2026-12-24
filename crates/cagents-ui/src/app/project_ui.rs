@@ -468,14 +468,25 @@ struct Dialog {
 }
 
 impl Dialog {
-    fn deletes_branch(&self, review: &crate::worktree_deletion::Review) -> bool {
+    /// `project` knows the pull requests that would lose the branch they merge
+    /// into here, so such a branch goes only when the person says so.
+    fn deletes_branch(
+        &self,
+        review: &crate::worktree_deletion::Review,
+        project: Option<&SidebarProject>,
+    ) -> bool {
         match &self.delete_branch {
             Some((branch, delete))
                 if worktree_deletion::landed_branch(review) == Some(branch.as_str()) =>
             {
                 *delete
             }
-            _ => worktree_deletion::deletes_branch_by_default(review),
+            _ => {
+                worktree_deletion::deletes_branch_by_default(review)
+                    && !worktree_deletion::landed_branch(review)
+                        .zip(project)
+                        .is_some_and(|(branch, project)| project.pull_requests_target(branch))
+            }
         }
     }
 }
@@ -2087,9 +2098,10 @@ impl Cagents {
                 let consent = self.project_ui.dialog.as_ref().and_then(|dialog| {
                     let checks = &self.project_ui.deletion_checks;
                     let answer = checks.answer(target.worktree?)?;
-                    let delete_branch = answer
-                        .review()
-                        .is_some_and(|review| dialog.deletes_branch(review));
+                    let delete_branch = answer.review().is_some_and(|review| {
+                        let project = self.sidebar_model.project(target.project);
+                        dialog.deletes_branch(review, project)
+                    });
                     answer.consent(delete_branch)
                 });
                 let Some(consent) = consent else {
@@ -3250,7 +3262,11 @@ impl Cagents {
                 self.worktree_deletion_rows((worktree, target.path.as_path()), offered.is_some()),
             );
             if let Some((branch, review)) = offered {
-                rows.push(delete_branch_control(branch, dialog.deletes_branch(review)));
+                let project = self.sidebar_model.project(target.project);
+                rows.push(delete_branch_control(
+                    branch,
+                    dialog.deletes_branch(review, project),
+                ));
             }
         }
         if let Some(reason) = workspace_hold {

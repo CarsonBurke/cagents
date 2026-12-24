@@ -988,15 +988,38 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         options: SnapshotOptions,
         cancellation: &CancellationToken,
     ) -> Result<SnapshotListing, RepositoryError> {
+        // A folder of dependencies nobody ignored holds more files than are
+        // worth listing. What Git tracks is still worth showing then.
         let (status, status_output) =
-            self.status_with_output(worktree, options.untracked_changes, cancellation)?;
+            match self.status_with_output(worktree, options.untracked_changes, cancellation) {
+                Err(RepositoryError::Process(failure))
+                    if options.untracked_changes
+                        && failure.kind == ProcessFailureKind::OutputLimit =>
+                {
+                    let (mut status, output) =
+                        self.status_with_output(worktree, false, cancellation)?;
+                    status.untracked_overflow = true;
+                    (status, output)
+                }
+                read => read?,
+            };
 
-        let files_command = if options.untracked_files {
-            self.working_files_command(worktree)
-        } else {
-            self.git_read(worktree, ["ls-files", "-tc", "--exclude-standard", "-z"])
+        let tracked_files = || {
+            self.run_checked(
+                &self
+                    .git_read(worktree, ["ls-files", "-tc", "--exclude-standard", "-z"])
+                    .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT),
+                cancellation,
+            )
         };
-        let files = self.run_checked(&files_command, cancellation)?;
+        let files = if options.untracked_files && !status.untracked_overflow {
+            match self.run_checked(&self.working_files_command(worktree), cancellation) {
+                Err(failure) if failure.kind == ProcessFailureKind::OutputLimit => tracked_files(),
+                read => read,
+            }
+        } else {
+            tracked_files()
+        }?;
         let remotes_command = self.remotes_command(worktree);
         let remotes = self.run(&remotes_command, cancellation)?;
         let refs = self.run_checked(&self.refs_command(worktree), cancellation)?;
@@ -3473,8 +3496,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if let Some(head) = self.resolve_head(repository, cancellation)? {
             return Ok(BaseRevision::object_id(head.to_string())?);
         }
+        if refs.local.is_empty() && refs.remote.is_empty() {
+            return Err(match remote.or(remotes.first()) {
+                None => ValidationError::NoCommits,
+                Some(remote) => ValidationError::NothingFetched(remote.name.clone()),
+            }
+            .into());
+        }
         Err(ValidationError::InvalidBase(
-            "No default branch or commit exists; create an initial commit or specify a base".into(),
+            "No default branch was found; choose the branch to start from".into(),
         )
         .into())
     }

@@ -1,6 +1,15 @@
 //! Resolve the local ref that represents a repository's main branch.
 use super::*;
 
+/// Whether the full ref name `refname` is `branch`, here or on a remote.
+pub fn is_ref_of_branch(refname: &str, branch: &str) -> bool {
+    refname.strip_prefix("refs/heads/") == Some(branch)
+        || refname
+            .strip_prefix("refs/remotes/")
+            .and_then(|name| name.split_once('/'))
+            .is_some_and(|(_, name)| name == branch)
+}
+
 impl<E: ProcessExecutor> RepositoryService<E> {
     /// The remote-tracking default branch, such as `refs/remotes/origin/main`:
     /// what `refs/remotes/<remote>/HEAD` points at, preferring `upstream`

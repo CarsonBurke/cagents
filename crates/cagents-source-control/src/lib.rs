@@ -1,6 +1,8 @@
 //! Runs source-control requests against the checkout that owns them.
 #![cfg(any(feature = "host", feature = "ui"))]
 
+#[cfg(feature = "ui")]
+mod commit_all;
 #[cfg(feature = "host")]
 pub mod device;
 #[cfg(feature = "ui")]
@@ -20,6 +22,8 @@ mod isolated_git;
 #[path = "../../../tests/support/repository_scale.rs"]
 mod scale_support;
 
+#[cfg(feature = "ui")]
+pub use commit_all::{CommitAll, commit_all};
 #[cfg(feature = "ui")]
 pub use device_review::{DeviceReview, device_polling_scope, review_outdated, window_review};
 pub use history_mutations::HistoryMutations;
@@ -261,6 +265,22 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
         availability,
         head_repositories,
     }
+}
+
+/// As [`answer_repository`] for a repository on this computer, but with the
+/// usual time limit on Git's hooks, for a caller that can't cancel them.
+#[cfg(feature = "ui")]
+pub fn answer_within_limit(
+    request: RepositoryRequest,
+    cancellation: &CancellationToken,
+) -> Result<RepositoryReply, String> {
+    run(
+        request,
+        &RepositoryService::system("git"),
+        None,
+        cancellation,
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Answers a source-control request where the window's worktrees are: on

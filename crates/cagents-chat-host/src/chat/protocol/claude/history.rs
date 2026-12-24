@@ -1,5 +1,24 @@
 use super::*;
 
+/// How much of a conversation's end is indexed. Reading a longer one whole
+/// would hold up its opening for many seconds.
+const INDEXED_BYTES: u64 = 1024 * 1024 * 1024;
+/// How far into a longer conversation its opening prompt is looked for.
+const OPENING_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Why a transcript could not be indexed from where the read began.
+enum Unindexed {
+    /// The index was full at this position.
+    Full(u64),
+    Failed(super::super::SetupError),
+}
+
+impl<E: Into<super::super::SetupError>> From<E> for Unindexed {
+    fn from(error: E) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
 fn stopped_by_updates(saved_root: Option<&Path>) -> HashSet<String> {
     saved_root.map_or_else(HashSet::new, crate::update::stopped_turns::load)
 }
@@ -167,29 +186,73 @@ impl History {
     }
 
     pub(super) fn index_through(
+        file: File,
+        id: &str,
+        tool_bytes_limit: usize,
+        tool_count_limit: usize,
+        stops: Vec<StopReceipt>,
+        stopped_by_updates: &HashSet<String>,
+        through: Option<u64>,
+    ) -> Result<Self, super::super::SetupError> {
+        let unavailable =
+            |error: std::io::Error| super::super::SetupError::Unavailable(error.to_string());
+        let metadata = file.metadata().map_err(unavailable)?;
+        if !metadata.is_file() {
+            return Err("Claude transcript must be a regular file".into());
+        }
+        let end = through.unwrap_or(metadata.len());
+        let mut from = end.saturating_sub(INDEXED_BYTES);
+        loop {
+            match Self::index_from(
+                file.try_clone().map_err(unavailable)?,
+                id,
+                tool_bytes_limit,
+                tool_count_limit,
+                stops.clone(),
+                stopped_by_updates,
+                from,
+                through,
+            ) {
+                Ok(history) => return Ok(history),
+                Err(Unindexed::Failed(error)) => return Err(error),
+                // Keep the newest history: as much of the end as fits if it
+                // is like the part that filled the index.
+                Err(Unindexed::Full(at)) => from = end.max(at) - (at - from) * 3 / 4,
+            }
+        }
+    }
+
+    /// Indexes the transcript from the first record that starts at `from` or
+    /// after it.
+    #[allow(clippy::too_many_arguments)]
+    fn index_from(
         mut file: File,
         id: &str,
         tool_bytes_limit: usize,
         tool_count_limit: usize,
         mut stops: Vec<StopReceipt>,
         stopped_by_updates: &HashSet<String>,
+        from: u64,
         through: Option<u64>,
-    ) -> Result<Self, super::super::SetupError> {
+    ) -> Result<Self, Unindexed> {
         use std::io::BufRead as _;
         let read_started = SystemTime::now();
         let metadata = file
             .metadata()
             .map_err(|e| super::super::SetupError::Unavailable(e.to_string()))?;
-        if !metadata.is_file() || metadata.len() > 256 * 1024 * 1024 {
-            return Err("Claude transcript must be a regular file smaller than 256 MiB".into());
-        }
         if through.is_some_and(|end| end > metadata.len()) {
             return Err(super::super::SetupError::Unavailable(
                 "Claude transcript changed while rereading its final record".into(),
-            ));
+            )
+            .into());
         }
         let end = through.unwrap_or(metadata.len());
-        let mut reader = std::io::BufReader::new((&mut file).take(end));
+        // A record that starts at `from` is whole if the byte before it ends
+        // the previous one.
+        let before = from.saturating_sub(1).min(end);
+        file.seek(SeekFrom::Start(before))
+            .map_err(|e| super::super::SetupError::Unavailable(e.to_string()))?;
+        let mut reader = std::io::BufReader::new((&mut file).take(end - before));
         let mut nodes = HashMap::<String, HistoryNode>::new();
         let mut parents = std::collections::HashSet::new();
         let mut message_offsets = HashMap::<String, usize>::new();
@@ -202,7 +265,13 @@ impl History {
         let mut provider_stops = HashMap::new();
         let mut refused_results = HashSet::new();
         let mut main_message: Option<String> = None;
-        let mut position = 0;
+        let mut position = before;
+        if from > 0 {
+            position += reader
+                .skip_until(b'\n')
+                .map_err(|e| super::super::SetupError::Unavailable(e.to_string()))?
+                as u64;
+        }
         let mut line = Vec::new();
         let mut tool_ref_bytes = 0_usize;
         let mut tool_ref_count = 0_usize;
@@ -299,9 +368,7 @@ impl History {
             }
             if main && task_notice {
                 if task_notices.len() >= 200_000 {
-                    return Err(
-                        "Claude transcript exceeds the task notification index limit".into(),
-                    );
+                    return Err(Unindexed::Full(position));
                 }
                 task_notices.push((record_offset, count as u64, 0));
             }
@@ -346,7 +413,7 @@ impl History {
                 turn_boundary |= value["turnOrigin"] == "scheduled";
             }
             if nodes.len() >= 200_000 {
-                return Err("Claude transcript exceeds the history index limit".into());
+                return Err(Unindexed::Full(position));
             }
             let message = matches!(string(&value, "type"), "user" | "assistant");
             // Legacy messages omitted parentUuid and followed file order.
@@ -473,9 +540,7 @@ impl History {
                         tool_ref_bytes = tool_ref_bytes.saturating_add(tool.len() + 64);
                         tool_ref_count += 1;
                         if tool_ref_bytes > tool_bytes_limit || tool_ref_count > tool_count_limit {
-                            return Err(
-                                "Claude transcript exceeds the tool correlation index limit".into(),
-                            );
+                            return Err(Unindexed::Full(position));
                         }
                         tool_refs.push((tool.to_owned(), index, result));
                         if visible
@@ -507,7 +572,7 @@ impl History {
                 tool_ref_bytes = tool_ref_bytes.saturating_add(call.len() + 64);
                 tool_ref_count += 1;
                 if tool_ref_bytes > tool_bytes_limit || tool_ref_count > tool_count_limit {
-                    return Err("Claude transcript exceeds the tool correlation index limit".into());
+                    return Err(Unindexed::Full(position));
                 }
                 tool_refs.push((call.to_owned(), SKILL_INSTRUCTIONS, true));
             }
@@ -523,7 +588,7 @@ impl History {
             tool_ref_bytes =
                 tool_ref_bytes.saturating_add(history_branches::details_bytes(&agents, &result));
             if tool_ref_bytes > tool_bytes_limit {
-                return Err("Claude transcript exceeds the tool correlation index limit".into());
+                return Err(Unindexed::Full(position));
             }
             nodes.insert(
                 uuid.into(),
@@ -858,6 +923,15 @@ impl History {
         for gap in gaps {
             append_gap(&mut chain, gap);
         }
+        if from > 0 {
+            chain.insert(
+                0,
+                Link::Gap(Gap {
+                    earlier: true,
+                    ..Gap::default()
+                }),
+            );
+        }
         let (damaged, oversized) = chain
             .iter()
             .filter_map(|link| match link {
@@ -955,9 +1029,46 @@ impl History {
             marked,
             handed: (0, 0),
         };
-        history.opening_title = history.find_opening_title(&user_prompts);
+        history.opening_title = if from > 0 {
+            history.read_opening_title()
+        } else {
+            history.find_opening_title(&user_prompts)
+        };
         history_branches::index_activity(&mut history, &nodes, &ambiguous, &task_notices)?;
         Ok(history)
+    }
+
+    /// The first prompt of a conversation too long to index from its start.
+    fn read_opening_title(&mut self) -> Option<crate::chat::OpeningTitle> {
+        use std::io::BufRead as _;
+        self.file.rewind().ok()?;
+        let mut reader = std::io::BufReader::new((&mut self.file).take(OPENING_BYTES));
+        let mut line = Vec::new();
+        let mut fallback = None;
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).ok()? == 0 {
+                return fallback;
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            let main = record["isSidechain"].as_bool() != Some(true)
+                && record["teamName"].as_str().is_none_or(str::is_empty);
+            if !main
+                || record["sessionId"].as_str() != Some(&self.session_id)
+                || recorded_notification(&record).is_some()
+                || !actual_user_prompt(&record)
+            {
+                continue;
+            }
+            if let Some(title) = opening_title(&record) {
+                if !title.provisional() {
+                    return Some(title);
+                }
+                fallback.get_or_insert(title);
+            }
+        }
     }
 
     /// The earliest readable prompt on this conversation's displayed branch,
@@ -1258,7 +1369,7 @@ impl History {
                 continue;
             };
             let Ok(info) = file.metadata() else { continue };
-            if !info.is_file() || info.len() > 256 * 1024 * 1024 {
+            if !info.is_file() {
                 continue;
             }
             let offset = info.len().saturating_sub(256 * 1024);

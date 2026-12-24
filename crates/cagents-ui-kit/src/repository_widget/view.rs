@@ -2498,9 +2498,18 @@ pub(super) fn editable_document_view<'a>(
                 }
                 let action = match &press.key {
                     // Control on a Mac too, as in Xcode: Spotlight takes
-                    // Command+Space.
+                    // Command+Space. Option+Escape below is for whoever
+                    // switches input sources with Control+Space.
                     Key::Character(character)
                         if character.as_str() == " " && press.modifiers.control() =>
+                    {
+                        Some(EditorLspAction::Complete)
+                    }
+                    Key::Named(Named::Escape)
+                        if cfg!(target_os = "macos")
+                            && press.modifiers.alt()
+                            && !press.modifiers.control()
+                            && !press.modifiers.logo() =>
                     {
                         Some(EditorLspAction::Complete)
                     }
@@ -4925,8 +4934,8 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffHorizonta
         };
 
         // Child layout already includes this wrapper's real X translation.
-        // Native text ignores virtual offsets: apply the scrollable's offset
-        // once, after traversal, so gutters and nested code nodes agree.
+        // It carries no virtual offset, so apply the scrollable's once, after
+        // traversal, for gutters and nested code nodes alike.
         let offset = layout.virtual_offset();
         let clip = self.viewport.map_or_else(
             || layout.bounds(),

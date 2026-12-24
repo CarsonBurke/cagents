@@ -931,7 +931,7 @@ impl Cagents {
         // A Changes panel listing untracked files has its checkout report
         // paths the index does not track, too. Mark every open inspector's
         // worktree (primary and secondary) once, deduplicated by key.
-        if self.workspace_view_shown().is_some() && self.source_control_reads_untracked() {
+        if self.workspace_shown() && self.source_control_reads_untracked() {
             if let Some(source) = self.sidebar_model.source_control.as_ref() {
                 work.insert(
                     (source.key.project_id, source.key.worktree_id),
@@ -1222,7 +1222,7 @@ impl Cagents {
                 result,
             } => {
                 let panel = self.sidebar_model.source_control.as_ref().filter(|_| {
-                    self.workspace_view_shown().is_some()
+                    self.workspace_shown()
                         && self.sidebar_state.section_expanded(PanelSection::Untracked)
                 });
                 let Some(entry) = self
