@@ -107,6 +107,25 @@ class DraftStoreTest {
     }
 
     @Test
+    fun whatWasWrittenSinceAMessageComesOffItWhole() {
+        val photo = ImageAttachment("photo.png", "first")
+        val sent = Draft("Look \n", listOf(photo))
+        val since = Draft("\nAnd here", listOf(photo.copy(pngBase64 = "second")))
+        assertEquals("Look\n\n\nAnd here", sent.followedBy(since).text)
+        assertEquals(since, sent.followedBy(since).after(sent))
+        assertEquals(sent, sent.followedBy(Draft()))
+        assertEquals(Draft(), sent.after(sent))
+        // Only a photo went, or only one was added.
+        val alone = Draft(images = listOf(photo))
+        assertEquals(Draft("Look"), alone.followedBy(Draft("Look")).after(alone))
+        assertEquals(alone, Draft("Look").followedBy(alone).after(Draft("Look")))
+        // Changed since, it is another message.
+        assertNull(Draft("Look again").after(Draft("Look")))
+        assertNull(Draft("Look").after(sent))
+        assertNull(Draft().after(sent))
+    }
+
+    @Test
     fun aFileMovedToAnotherConversationsDraftStays() {
         val drafts = store()
         val log = drafts.takes("build.log", "warning")!!

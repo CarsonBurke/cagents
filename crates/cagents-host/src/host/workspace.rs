@@ -439,7 +439,7 @@ fn commit_then_guarded<T, G>(
     let writer = writer(host)?;
     // Always acquire this mutex outside HostState. Retain it through
     // publication so concurrent layout requests publish in commit order.
-    let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    let mut registry = Registry::lock_syncing_late(&writer);
     // Use the usual source-update admission for the chat the transfer will save.
     let update = resumed.map(|(before, session)| {
         let ModelEdit::ChangeView {
@@ -563,8 +563,10 @@ fn commit_then_guarded<T, G>(
         )?
     };
     announce_applied_edit(host, origin, &edit, &applied);
-    let then = then(&mut registry, &applied)?;
-    Ok((applied, then))
+    let then = then(&mut registry, &applied);
+    // Neither the host nor the registry waits for the disk, only the reply.
+    registry.settle().map_err(unavailable)?;
+    Ok((applied, then?))
 }
 
 /// Publish while the caller still holds the workspace writer so observers

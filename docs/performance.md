@@ -308,14 +308,24 @@ and `comparison shown MS` run from asking for a view to the first frame where
 nothing in the visible panes is still loading; opening another view first
 starts the time over. `palette shown MS` runs to the palette's first frame.
 `scripts/native-evidence start SIDE --ui-trace` sets the variable for a session;
-the lines go to its `logs/ui-SIDE.log`. Without the variable a scope reads one
-flag, and other builds compile the trace out.
+the lines go to its `logs/ui-SIDE.log`. With the variable set, one thread writes
+these and the ordinary debug lines, so no timed step includes waiting for a busy
+disk to take a line. Lines still queued when the process ends are lost, and a
+panic's report, which doesn't wait for them, can come before lines logged
+earlier. Without it a scope reads one flag, the UI thread writes its own debug
+lines, and other builds compile the trace out.
 
 Use it to tell which work keeps the UI thread busy when the app stalls. Pair it
 with `/proc/PID/task/PID/syscall` sampling to see whether the thread is ever
 blocked rather than busy: a thread in `epoll_pwait` is idle, while `futex`,
 `read` or `wait4` on the UI thread is a stall that no amount of view caching
 fixes.
+
+On fw16 the native session's compositor, and so the window, draws on the laptop's
+second graphics card, which powers down after five seconds without work. The
+first frame after such a rest waits about half a second in `ioctl` for it to
+wake. A window on a real screen draws on the card that drives the screen, so
+don't count that wait against the application.
 
 ## Native chat stage attribution
 

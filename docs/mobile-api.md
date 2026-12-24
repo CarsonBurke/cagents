@@ -65,6 +65,12 @@ cagents mobile allow PHONE [--follow-only]     # by key fingerprint, or name onc
 cagents mobile remove PHONE
 ```
 
+Removing a phone also removes it from the devices it was let in on
+[from here](#other-computers). One that can't be reached is named, and the
+desktop asks it again until it has, or the person has it forget the device. A
+device the phone was also paired with separately keeps it, and is named too.
+Allowing a phone less here doesn't change what it may do on those devices.
+
 A phone nobody allowed gets a `not_allowed` error (without an `id`) in answer
 to its `hello`, and the bridge exits. So does one whose line in
 `authorized_keys` names another phone. A phone that may not start work is served without it: its welcome lists
@@ -225,6 +231,42 @@ The server chooses the newest version both speak:
 When they share none, the server answers with an `unsupported_api` error
 (without an `id`) whose message says which side to update, and exits. Anything
 other than `hello` first gets a `bad_request` error and the bridge exits.
+
+### Other computers
+
+When the person pairs a phone, the desktop also offers to let it in on the
+devices they have saved there. The welcome then lists those that did, as
+`computers`, so the phone can connect to each as if it had paired there:
+
+```json
+{"type":"welcome","api":1,"server_version":"0.42.0","host":"workstation","computers":[{"name":"laptop","user":"person","port":22,"host_key":"SHA256:…","hosts":["laptop.tail1234.ts.net","100.101.102.104"]}]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `name` | What the person calls it on the computer they paired with. |
+| `user`, `port` | The SSH login, without control characters and never empty, and the port, 1 to 65535. |
+| `host_key` | The fingerprint of its Ed25519 host key: `SHA256:` and 43 characters of base64. Pin it, as with a pairing code's `hostkey`. |
+| `hosts` | One to 16 DNS names or IP addresses, to try in order. None is a loopback or link-local address or has a zone. |
+
+There are at most 32. A phone checks all of this itself and leaves out a
+computer that doesn't hold to it. It uses the key it paired with, which must be
+`ssh-ed25519`.
+
+`computers` is left out when there are none. It isn't a list of every computer
+the phone may reach, so one missing from it is no reason to forget it: a
+computer that no longer allows the phone says so itself. Devices usually answer
+after the phone has connected. Whenever the list changes, the computer sends a
+`computers` [event](#events) with all of it, which takes the place of the
+welcome's:
+
+```json
+{"type":"event","event":"computers","data":{"computers":[…]}}
+```
+
+A phone let in this way is known only to the devices the person ticked. None
+of them offers it further or lists `computers` for it, until the person pairs
+the phone there with a code.
 
 ### Features
 
@@ -404,6 +446,12 @@ Several conversations can be watched at once.
 A watched conversation counts as being looked at, so the computer keeps its
 history current; unwatch it when the app goes to the background.
 
+A conversation whose idle provider the computer stopped is watched, and reads,
+as any other idle one. What needs the provider, such as `send`, resumes it
+first and is answered once that is done; when it can't be resumed, the error
+says why and nothing was sent. The conversation may then go on in the session
+list under another id with the same `lineage`; the watch keeps following it.
+
 A change that the computer was still making when its watch ended, such as when
 the conversation was unwatched or watched again, is answered with
 `outcome_unknown`: it may still be made. So is one the provider took and never
@@ -436,6 +484,7 @@ or what to do instead. A note with any other action is refused with
 | `terminal_screen` | The current viewport and observed activity of a watched terminal agent. |
 | `terminal_ended` | `session`, `message` describe why a terminal watch ended. |
 | `work` | Every branch and pull request in progress. See [Work in progress](#work-in-progress). |
+| `computers` | `computers`: every [other computer](#other-computers) that let the phone in, whenever that changes. |
 | `closing` | `message`: the bridge is about to exit, such as when the daemon stops. |
 
 ### Notifications
@@ -476,8 +525,9 @@ Register the subscription on every connection:
 - `p256dh` is the subscription's uncompressed P-256 public key and `auth` its
   16-byte secret, both base64url.
 - `signature` is the pairing key's SSH signature, base64url, over the bytes
-  below. A signature by another key, or over another connection's challenge or
-  other fields, fails with `not_allowed`.
+  below. A signature by another key, one that names another algorithm than the
+  key's, or one over another connection's challenge or other fields, fails with
+  `not_allowed`.
 - A malformed endpoint, key or signature fails with `bad_request`, and a
   connection whose welcome had no `push` gets `unavailable`.
 - Registering again replaces the phone's subscription.
@@ -1504,7 +1554,7 @@ Each conversation has:
 | `id` | Names it to `history.resume`. Keep it as it is. |
 | `provider`, `provider_label` | As a session's. |
 | `title` | What it was named, or its first message; it can be empty. |
-| `project`, `project_id`, `worktree`, `branch` | Where it ran: the project's name and `id`, its worktree unless it was the main checkout, and the Git branch it was last on. |
+| `project`, `project_id`, `worktree`, `branch` | Where it ran: the project's name and `id`, its worktree unless it was the main checkout (a removed one by its folder), and the Git branch it was last on. |
 | `updated_at`, `messages` | When it last changed, in Unix milliseconds, and how many messages it holds. |
 | `model` | The model it last ran on, as people call it, such as `Opus 5.6`. Computers from before it leave it out. |
 | `last_prompt`, `last_reply` | The start of the person's last message and of the agent's last reply. |

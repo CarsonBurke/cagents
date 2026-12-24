@@ -550,6 +550,7 @@ mod tests {
                 diagnostic: None,
                 skipped_occurrences: None,
                 account: None,
+                said: None,
             };
             tx.execute("INSERT OR IGNORE INTO automation_firings(id,automation,revision,occurrence_key,record,created_ms,state,run_id)
                 VALUES(?1,?2,?3,?4,?5,?6,'interrupted',NULL)",

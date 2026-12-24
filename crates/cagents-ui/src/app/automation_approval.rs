@@ -485,11 +485,10 @@ fn approval_summary(
             .reasoning_effort
             .as_deref()
             .unwrap_or("The agent's default"),
-        definition
-            .agent
-            .permission_mode
-            .as_deref()
-            .unwrap_or("The agent's default"),
+        crate::automation_ui::permission_label(
+            definition.agent.provider,
+            definition.agent.permission_mode.as_deref(),
+        ),
         match definition.agent.surface {
             crate::agent_execution::Surface::Chat => "A chat",
             crate::agent_execution::Surface::Terminal => "A terminal",
@@ -647,7 +646,7 @@ fn command_settings(
                 .unwrap_or_else(|| "Nothing".to_owned()),
         ),
         (
-            "Session",
+            "How it runs",
             match definition.session {
                 crate::commands::Session::Foreground => "Opens as a pane in its project",
                 crate::commands::Session::Background => {
@@ -671,6 +670,9 @@ fn command_variant(
             .clone()
             .unwrap_or_else(|| "The agent's default".to_owned())
     };
+    fn permissions(variant: &crate::commands::Variant) -> &str {
+        crate::automation_ui::permission_label(variant.provider, variant.permission_mode.as_deref())
+    }
     let part = |label: &str, field: fn(&crate::commands::Variant) -> &Option<String>| {
         let changed = former.is_some_and(|former| field(former) != field(variant));
         let former = former.map(|former| choice(field(former)));
@@ -687,7 +689,18 @@ fn command_variant(
         ),
         part("Model", |variant| &variant.model),
         part("Reasoning effort", |variant| &variant.reasoning_effort),
-        part("Permissions", |variant| &variant.permission_mode),
+        format!(
+            "Permissions: {}",
+            with_former(
+                permissions(variant),
+                former.map(permissions),
+                // Two agents can give one mode different names.
+                former.is_some_and(|former| {
+                    former.permission_mode != variant.permission_mode
+                        || permissions(former) != permissions(variant)
+                }),
+            )
+        ),
     ]
     .join(" · ")
 }
@@ -3375,7 +3388,7 @@ mod tests {
         assert!(summary.contains("Runs on: A pull request\n"), "{summary}");
         assert!(summary.contains("Asks for: Focus area\n"), "{summary}");
         assert!(
-            summary.contains("Session: Runs in the background and notifies when done\n"),
+            summary.contains("How it runs: Runs in the background and notifies when done\n"),
             "{summary}"
         );
         assert!(
@@ -3407,6 +3420,22 @@ mod tests {
         assert_eq!(
             command_change_summary(&edit, &[], true),
             "An agent asked to change a command that is gone."
+        );
+    }
+
+    /// One mode under two agents is two permissions when they name it apart.
+    #[test]
+    fn a_command_moved_to_another_agent_shows_what_its_permission_was() {
+        let variant = |provider| crate::commands::Variant {
+            provider,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: Some("auto".into()),
+        };
+        let summary = command_variant(&variant(Provider::Muse), Some(&variant(Provider::Claude)));
+        assert!(
+            summary.ends_with("Permissions: Ask on request (was Auto)"),
+            "{summary}"
         );
     }
 

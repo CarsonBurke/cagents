@@ -521,12 +521,14 @@ pub enum Message {
         token: Option<String>,
     },
     OpenBrowserFromPage(Url),
-    /// Shows the window the page in pane `opener` opened, at its address.
+    /// Opens what the page in pane `opener` asked for beside it: the window
+    /// it has open at that address, or a pane that opens the address afresh.
     #[cfg(target_os = "linux")]
     OpenPageWindow {
         opener: CardId,
         url: Url,
-        window: crate::browser::PageWindow,
+        background: bool,
+        window: Option<crate::browser::PageWindow>,
     },
     /// The page in this pane closed itself, as a sign-in's window does.
     #[cfg(target_os = "linux")]
@@ -583,6 +585,9 @@ pub enum Message {
     BrowserForward(CardId),
     #[cfg(target_os = "linux")]
     BrowserReload(CardId),
+    /// Reloads from the page's servers rather than the cache.
+    #[cfg(target_os = "linux")]
+    BrowserReloadPastCache(CardId),
     #[cfg(target_os = "linux")]
     BrowserStop(CardId),
     #[cfg(target_os = "linux")]
@@ -627,7 +632,12 @@ pub enum Message {
         update: crate::browser::DownloadUpdate,
     },
     #[cfg(target_os = "linux")]
-    BrowserDocumentOpened(Result<(), String>),
+    /// A download or a browser pane's PDF opened in its application: the
+    /// file's name, and what the opener reported.
+    BrowserDocumentOpened {
+        name: String,
+        result: Result<file_manager::Opened, String>,
+    },
     #[cfg(target_os = "linux")]
     /// Which of the pane's own controls has the keyboard now.
     BrowserTyping {
@@ -762,6 +772,8 @@ pub enum Message {
     /// Collapses this pane's inspector from over its content.
     ClosePaneInspector(CardId),
     ContextSection(context_sections::Action),
+    /// The search of files in this pane's inspector.
+    FileSearch(CardId, crate::project_search_ui::Action),
     ContextInspector(InspectorAction),
     /// A quick action from the top of a pane's inspector.
     InspectorToolbar(inspector_toolbar::Action),

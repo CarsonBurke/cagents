@@ -508,7 +508,7 @@ impl Adapter for Claude {
         if self.history_only {
             self.observe_title(&mut step);
             let reason = if self.forced_history {
-                "Saved conversation history is read-only; no provider was started.".into()
+                chat::ReadOnlyReason::NOT_STARTED.into()
             } else {
                 chat::ReadOnlyReason::FolderMissing(self.cwd.clone())
             };

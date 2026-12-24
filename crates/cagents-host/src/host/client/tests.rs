@@ -7364,6 +7364,75 @@ fn only_the_persons_connection_reaches_phone_access_and_a_removed_phones_closes(
     }
 }
 
+#[test]
+fn an_agents_session_lets_in_no_phone_another_computer_introduces() {
+    use crate::{
+        agent_execution::{Authority, Lineage},
+        control::ControlClient,
+        mobile::{
+            access::Allowed,
+            introductions,
+            pairing::{self, AuthorizedKeys, PublicKey},
+            phones,
+        },
+    };
+
+    let (_, host) = panic_test_host("introduced-phone-access");
+    let home = tempfile::tempdir().unwrap();
+    let keys = AuthorizedKeys::in_home(home.path());
+    let record = home.path().join("data").join("phones.json");
+    host.phone_access().open(record, Ok(keys.clone()));
+    let connect = |client_id| {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        let daemon = thread::spawn(move || serve(peer, client_id, host));
+        (ControlClient::from_stream(client).unwrap(), daemon)
+    };
+    host.client_standing()
+        .bind_agent(1, Lineage(TerminalId::new()), Authority::default())
+        .unwrap();
+    let (mut agent, daemon) = connect(1);
+
+    let introduced = home.path().join("introduced").join("phones.json");
+    let key = PublicKey::ed25519(&[1; 32]);
+    let own: crate::device::DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    let request = serde_json::json!({
+        "version": 1, "device": own, "key": key.openssh(), "name": "Pixel 9",
+        "allowed": Allowed::asked(),
+    })
+    .to_string();
+    introductions::receive(
+        &introduced,
+        &mut agent,
+        Some(own),
+        &keys,
+        std::path::Path::new("/x/cagents"),
+        request.as_bytes(),
+        || unreachable!("it is refused before anything is read"),
+    )
+    .unwrap_err();
+    let request =
+        serde_json::json!({ "version": 1, "device": own, "key": key.openssh() }).to_string();
+    introductions::give_up(
+        &introduced,
+        &mut agent,
+        Some(own),
+        &keys,
+        request.as_bytes(),
+    )
+    .unwrap_err();
+    // Neither can it take a phone out of `authorized_keys`.
+    let line = pairing::bridge_command(std::path::Path::new("/x/cagents"), &key).unwrap();
+    keys.add_phone(&key, "Pixel 9", &line).unwrap();
+    phones::unpair(Ok(&mut agent), &keys, &key).unwrap_err();
+    assert_eq!(keys.phones().unwrap().len(), 1);
+    std::fs::remove_file(keys.path()).unwrap();
+    assert!(!introduced.parent().unwrap().exists());
+    assert!(!keys.path().exists());
+    drop(agent);
+    daemon.join().unwrap();
+}
+
 /// When something else manages `authorized_keys`, the person can still allow
 /// a phone in it and cut one off.
 #[test]

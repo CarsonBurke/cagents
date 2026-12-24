@@ -55,6 +55,7 @@ fn receipt() -> RunDetail {
             diagnostic: None,
             skipped_occurrences: None,
             account: None,
+            said: None,
         },
         agent: None,
         run: Some(run),
@@ -637,6 +638,18 @@ fn draft_targets_are_the_directories_work_can_start_in() {
         .map(|target| target.target.directory.to_str().unwrap())
         .collect();
     assert_eq!(directories, ["/own", "/worktrees/own", "/folder"]);
+    let names: Vec<_> = targets
+        .iter()
+        .map(|target| (target.project.as_str(), target.label.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("own", "Main checkout"),
+            ("own", "own"),
+            ("folder", "Main checkout")
+        ]
+    );
     assert_eq!(targets[1].defaults[&Provider::Codex], linked);
     assert_ne!(targets[2].defaults[&Provider::Codex], linked);
 }

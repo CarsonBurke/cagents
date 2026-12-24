@@ -115,9 +115,12 @@ class AppGraph(private val app: Application) {
 
     private fun follow(settings: ConnectionSettings): ComputerLink {
         val store = PushStore(app.getSharedPreferences(settings.pushFile, Context.MODE_PRIVATE))
-        return ComputerLink(app, scope, settings, hostKeys, store, agentNotifications) { name ->
-            computers.update { it.naming(settings.key, name) }
-        }
+        return ComputerLink(
+            app, scope, settings, hostKeys, store, agentNotifications,
+            onNamed = { name -> computers.update { it.naming(settings.key, name) } },
+            onReached = { host -> computers.update { it.reaching(settings.key, host) } },
+            onIntroduced = { told -> pairing.introduced(settings.key, told) },
+        )
     }
 
     /** Starts what a computer added while the app runs needs. */
@@ -225,19 +228,28 @@ class AppGraph(private val app: Application) {
 
         // A network coming back is worth more than the rest of a backoff. A
         // network lost or replaced, as on leaving Wi-Fi, leaves a connection
-        // made over it hanging, so check it at once rather than at the next keepalive.
-        app.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
+        // made over it hanging, so check it at once rather than at the next
+        // keepalive, and start one still being made over it again.
+        val connectivity = app.getSystemService(ConnectivityManager::class.java)
+        connectivity?.registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
+                private var current: Network? = connectivity.activeNetwork
+
                 override fun onAvailable(network: Network) {
-                    if (visible()) {
-                        computers.all.value.forEach {
-                            it.controller.checkConnection()
-                            it.controller.retryNow()
-                        }
+                    // Registering reports the one there is, which attempts already use.
+                    if (network == current) return
+                    current = network
+                    val visible = visible()
+                    computers.all.value.forEach {
+                        // Left behind in the background, too, an attempt would still be stuck on return.
+                        if (it.controller.restartAttempt() || !visible) return@forEach
+                        it.controller.checkConnection()
+                        it.controller.retryNow()
                     }
                 }
 
                 override fun onLost(network: Network) {
+                    current = null
                     if (visible()) computers.all.value.forEach { it.controller.checkConnection() }
                 }
 

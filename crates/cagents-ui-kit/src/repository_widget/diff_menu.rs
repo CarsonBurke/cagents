@@ -112,6 +112,7 @@ fn refused_entry<M: Clone + 'static>(label: &'static str, refusal: &'static str)
         ])
         .height(Length::Fixed(48.0)),
     ))
+    .named(format!("{label}. {refusal}"))
 }
 
 /// A command as the native menu takes one.

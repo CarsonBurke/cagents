@@ -494,11 +494,18 @@ pub fn is_trusted(
     if !plan.requires_trust() {
         return Ok(true);
     }
-    let output = git(
-        primary,
-        ["config", "--local", "--get", TRUST_KEY].map(OsString::from),
-        cancel,
-    )?;
+    check_cancel(cancel)?;
+    let spec = git_lock::git_reading("git", primary, true).args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "config",
+        "--local",
+        "--get",
+        TRUST_KEY,
+    ]);
+    let output = SystemProcessExecutor
+        .execute(&spec, cancel)
+        .map_err(error)?;
     match output.exit_code {
         Some(0) => Ok(output.stdout == format!("{}\n", plan.fingerprint).as_bytes()),
         Some(1) => Ok(false),
