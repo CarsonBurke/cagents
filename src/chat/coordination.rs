@@ -507,6 +507,12 @@ impl Coordination {
             {
                 ToolStatus::Failed
             }
+            // OMP reports a cancellation that stopped no agent as a success.
+            (Kind::Act(Act::Close { .. }), ToolStatus::Succeeded)
+                if !self.cli && outcome.error.is_some() =>
+            {
+                ToolStatus::Failed
+            }
             (_, reported) => reported,
         }
     }
@@ -1759,13 +1765,7 @@ fn omp_hub(input: &str, output: &str) -> Option<Coordination> {
         "wait" if field(&input, "name").is_empty() => {
             let ended = super::omp_task_result::completed(output).unwrap_or_default();
             let mut agents: Vec<String> = match input["ids"].as_array() {
-                Some(ids) => ids
-                    .iter()
-                    .filter_map(Value::as_str)
-                    // A shell command's job, which is no agent.
-                    .filter(|id| !id.starts_with("bg_"))
-                    .map(str::to_owned)
-                    .collect(),
+                Some(ids) => omp_agent_jobs(ids).map(str::to_owned).collect(),
                 None => Some(field(&input, "from"))
                     .filter(|from| !from.is_empty())
                     .map(str::to_owned)
@@ -1814,6 +1814,30 @@ fn omp_hub(input: &str, output: &str) -> Option<Coordination> {
                 agents,
             )
         }
+        "cancel" => {
+            let ids = input["ids"].as_array()?;
+            let mut agents: Vec<String> = omp_agent_jobs(ids).map(str::to_owned).collect();
+            if agents.is_empty() {
+                return None;
+            }
+            if let Some(cancelled) = omp_cancelled(output) {
+                let named = |agent: &String| cancelled.contains(&agent.as_str());
+                if agents.iter().any(named) {
+                    // The agents' own rows say they stopped. Only the report
+                    // says so of a command, or that an agent wasn't stopped.
+                    outcome.agent_states = agents.len() == ids.len() && agents.iter().all(named);
+                    agents.retain(named);
+                } else {
+                    outcome.error = Some(omp_not_cancelled(output, &agents));
+                }
+            }
+            (
+                Kind::Act(Act::Close {
+                    agents: agents.clone(),
+                }),
+                agents,
+            )
+        }
         "list" => (Kind::Act(Act::Agents), Vec::new()),
         "inbox" => (Kind::Act(Act::Inbox { waits: false }), Vec::new()),
         _ => return None,
@@ -1825,6 +1849,54 @@ fn omp_hub(input: &str, output: &str) -> Option<Coordination> {
         cli: false,
         sequence: None,
     })
+}
+
+/// The agents among the `ids` of OMP's background jobs: an agent's job goes by
+/// its name, and a shell command's by a number, as `bg_1`.
+fn omp_agent_jobs(ids: &[Value]) -> impl Iterator<Item = &str> {
+    ids.iter()
+        .filter_map(Value::as_str)
+        .filter(|id| !id.starts_with("bg_"))
+}
+
+/// The lines `hub` gave the jobs it was to cancel, one for each, or `None`
+/// where `output` isn't its report, as while the call still runs.
+fn omp_cancel_lines(output: &str) -> Option<impl Iterator<Item = &str>> {
+    let (_, lines) = output.strip_prefix("## Cancelled (")?.split_once("\n\n")?;
+    Some(
+        lines
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| line.strip_prefix("- ")),
+    )
+}
+
+/// The jobs `hub` did cancel: its report heads those it didn't the same way.
+fn omp_cancelled(output: &str) -> Option<Vec<&str>> {
+    Some(
+        omp_cancel_lines(output)?
+            .filter_map(|line| {
+                line.strip_prefix("Cancelled background job ")
+                    .and_then(|line| line.strip_suffix('.'))
+                    // An agent whose job had ended, but which could still be
+                    // woken: `Cancelled agent Parser (killed session, …).`
+                    .or_else(|| {
+                        let (agent, _) = line.strip_prefix("Cancelled agent ")?.split_once(" (")?;
+                        Some(agent)
+                    })
+            })
+            .collect(),
+    )
+}
+
+/// Why `hub` cancelled none of `agents`, in its words for the first of them.
+fn omp_not_cancelled(output: &str, agents: &[String]) -> String {
+    omp_cancel_lines(output)
+        .into_iter()
+        .flatten()
+        .find(|line| agents.iter().any(|agent| line.contains(agent.as_str())))
+        .unwrap_or("It wasn’t cancelled.")
+        .to_owned()
 }
 
 /// What `hub` said became of a message, a line for each agent it was for:
@@ -3347,12 +3419,71 @@ mod tests {
         // Commands and processes are no agents.
         for input in [
             serde_json::json!({"op":"wait","ids":["bg_1"]}),
+            serde_json::json!({"op":"cancel","ids":["bg_1"]}),
+            serde_json::json!({"op":"cancel"}),
             serde_json::json!({"op":"wait","name":"server","for":"ready"}),
             serde_json::json!({"op":"send","name":"server","text":"q"}),
             serde_json::json!({"op":"logs","name":"server"}),
         ] {
             assert_eq!(hub(input, "## Still Running (1)"), None);
         }
+    }
+
+    #[test]
+    fn omp_hub_names_the_agents_it_cancels() {
+        let cancel = |ids: &[&str], output: &str| {
+            let input = serde_json::json!({"i":"Stop it","op":"cancel","ids":ids});
+            omp("hub", &input.to_string(), output).unwrap()
+        };
+        let closes = |step: &Coordination, agents: &[&str]| {
+            assert!(
+                matches!(&step.kind, Kind::Act(Act::Close { agents: named }) if named == agents),
+                "{:?}",
+                step.kind
+            );
+            assert_eq!(step.subagents, agents);
+        };
+        // While it runs, it has said nothing.
+        let running = cancel(&["Parser", "bg_1"], "");
+        closes(&running, &["Parser"]);
+        assert_eq!(running.status(ToolStatus::Running), ToolStatus::Running);
+
+        let stopped = cancel(
+            &["Parser", "Docs"],
+            "## Cancelled (2)\n\n- Cancelled background job Parser.\n\
+             - Cancelled agent Docs (killed session, dropped registration).\n\n\
+             ## Completed (1)\n\n### Parser [task] — cancelled\nLabel: Parser\n",
+        );
+        closes(&stopped, &["Parser", "Docs"]);
+        assert!(stopped.output_is_agent_states());
+        assert_eq!(stopped.status(ToolStatus::Succeeded), ToolStatus::Succeeded);
+
+        // Its report is all that speaks for a command, or an agent it missed.
+        let mixed = cancel(
+            &["Parser", "bg_1"],
+            "## Cancelled (2)\n\n- Cancelled background job Parser.\n\
+             - Cancelled background job bg_1.\n",
+        );
+        closes(&mixed, &["Parser"]);
+        assert!(!mixed.output_is_agent_states());
+        let partly = cancel(
+            &["Parser", "Docs"],
+            "## Cancelled (2)\n\n- Cancelled background job Parser.\n\
+             - Background job not found: Docs\n",
+        );
+        closes(&partly, &["Parser"]);
+        assert!(!partly.output_is_agent_states());
+
+        let missed = cancel(
+            &["Parser"],
+            "## Cancelled (1)\n\n- Background job Parser is already completed.\n",
+        );
+        closes(&missed, &["Parser"]);
+        assert_eq!(
+            missed.outcome.error.as_deref(),
+            Some("Background job Parser is already completed.")
+        );
+        assert_eq!(missed.status(ToolStatus::Succeeded), ToolStatus::Failed);
     }
 
     #[test]
