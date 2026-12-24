@@ -2392,12 +2392,14 @@ impl State {
         }
     }
 
+    // Named after the composer's own id, which no other pane has: two may show
+    // the same pull request.
     fn reply_id(&self, thread: &str) -> widget::Id {
-        widget::Id::new(format!("{}.reply.{thread}", self.question_ids.composer))
+        widget::Id::new(format!("{:?}.reply.{thread}", self.question_ids.composer))
     }
 
     fn edit_id(&self, comment: &str) -> widget::Id {
-        widget::Id::new(format!("{}.edit.{comment}", self.question_ids.composer))
+        widget::Id::new(format!("{:?}.edit.{comment}", self.question_ids.composer))
     }
 
     /// Moves the keyboard to where `question` opens.
@@ -3204,7 +3206,7 @@ impl State {
                         Action::Edit(id.clone()),
                     ));
                     actions.push(control(
-                        widget::Id::new(format!("{}.delete.{id}", self.question_ids.composer)),
+                        widget::Id::new(format!("{:?}.delete.{id}", self.question_ids.composer)),
                         Icon::Delete,
                         "Delete draft comment",
                         comment.viewer_can_delete,

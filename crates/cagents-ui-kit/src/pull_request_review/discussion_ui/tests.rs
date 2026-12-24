@@ -1377,6 +1377,16 @@ fn a_comment_that_closes_returns_the_keyboard_to_what_opened_it() {
     }
 }
 
+/// Two panes may show the same pull request, whose threads and comments have
+/// the same names in both.
+#[test]
+fn the_controls_of_a_comment_are_its_own_panes() {
+    let (one, other) = (ready(), ready());
+    assert_eq!(one.reply_id("thread"), one.reply_id("thread"));
+    assert_ne!(one.reply_id("thread"), other.reply_id("thread"));
+    assert_ne!(one.edit_id("comment"), other.edit_id("comment"));
+}
+
 /// The popover opens with the keyboard in the review's summary, so Tab goes
 /// on to its choices and Submit rather than to the pane behind it.
 #[test]
