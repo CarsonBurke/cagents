@@ -1,7 +1,13 @@
-//! What a surface may show of what Git or `gh` printed: no credential.
+//! What a surface may show of what Git, `gh` or a provider printed: no
+//! credential.
 
-/// `line` with each prefixed GitHub token, `Authorization` value and address's
-/// user information replaced by `[redacted]`.
+/// The fewest characters of a key or bearer token, so that `sk-learn` and
+/// "Bearer authentication" stay readable.
+const LEAST: usize = 16;
+
+/// `line` with each prefixed GitHub token, provider key (`sk-…`), bearer
+/// token, `Authorization` value and address's user information replaced by
+/// `[redacted]`.
 pub fn without_credentials(line: &str) -> String {
     const TOKENS: [&str; 6] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
     let mut out = String::with_capacity(line.len());
@@ -33,6 +39,13 @@ pub fn without_credentials(line: &str) -> String {
             out.push_str("[redacted]");
             rest =
                 rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || "_-.".contains(c));
+        } else if let Some((said, hidden)) = (!out.ends_with(|c: char| c.is_ascii_alphanumeric()))
+            .then(|| unnamed_secret(rest))
+            .flatten()
+        {
+            out.push_str(&rest[..said]);
+            out.push_str("[redacted]");
+            rest = &rest[said + hidden..];
         } else {
             out.push(c);
             rest = &rest[c.len_utf8()..];
@@ -42,6 +55,28 @@ pub fn without_credentials(line: &str) -> String {
         out.push_str(" [redacted]");
     }
     out
+}
+
+/// Where `text` starts with a provider key or a bearer token: how many bytes
+/// before the secret may be shown, and how many the secret takes.
+fn unnamed_secret(text: &str) -> Option<(usize, usize)> {
+    const BEARER: &str = "bearer ";
+    let said = if text.starts_with("sk-") {
+        0
+    } else if text
+        .get(..BEARER.len())
+        .is_some_and(|word| word.eq_ignore_ascii_case(BEARER))
+    {
+        BEARER.len()
+    } else {
+        return None;
+    };
+    let secret = &text[said..];
+    let length = secret
+        .find(|c: char| !(c.is_ascii_alphanumeric() || "_-.~+/=".contains(c)))
+        .unwrap_or(secret.len());
+    let secret = &secret[..length];
+    (length >= LEAST && secret.contains(|c: char| c.is_ascii_digit())).then_some((said, length))
 }
 
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
@@ -74,6 +109,16 @@ mod tests {
                 "> Authorization: Bearer opaque",
                 Some("> Authorization: [redacted]"),
             ),
+            (
+                "invalid key sk-proj-a1B2c3D4_e5F6g7H8, check it",
+                Some("invalid key [redacted], check it"),
+            ),
+            (
+                "sent \"bearer eyJhbGciOi.J9abc-d_e=\" to the server",
+                Some("sent \"bearer [redacted]\" to the server"),
+            ),
+            ("pip install sk-learn; use Bearer authentication", None),
+            ("task-1234567890abcdef1234 failed", None),
         ] {
             assert_eq!(without_credentials(line), shown.unwrap_or(line));
         }
