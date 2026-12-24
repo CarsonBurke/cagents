@@ -10,34 +10,41 @@ use crate::workspace_model::{ModelEdit, views::Change};
 
 impl Registry {
     /// Names each saved browser pane whose title isn't its site by its site,
-    /// and says how many there were. Running it again changes nothing.
+    /// and says how many it named. Running it again changes nothing. A pane
+    /// that can't be changed keeps no other from it.
     pub(crate) fn forget_page_titles(&mut self) -> Result<usize, String> {
-        let titled = titled(&self.db)?;
-        for &id in &titled {
-            let Some(scope) = views::owner(&self.db, id)? else {
-                continue;
-            };
-            let view = views::read(&self.db, &scope)?;
-            let Some(before) = view.panes.iter().find(|pane| pane.id == id) else {
-                continue;
-            };
-            let CardKind::Browser(session) = &before.kind else {
-                continue;
-            };
-            let mut pane = before.clone();
-            pane.title = session.site().to_owned();
-            let change = Change::Update {
-                before: before.clone(),
-                pane,
-            };
-            self.apply_delta(&ModelEdit::ChangeView {
-                scope,
-                expected_revision: view.revision,
-                operation: uuid::Uuid::new_v4(),
-                change,
-            })?;
+        let mut named = 0;
+        for id in titled(&self.db)? {
+            match self.forget_page_title(id) {
+                Ok(changed) => named += usize::from(changed),
+                Err(error) => {
+                    tracing::warn!(pane = %id, %error, "a saved page title was not cleared");
+                }
+            }
         }
-        Ok(titled.len())
+        Ok(named)
+    }
+
+    fn forget_page_title(&mut self, id: CardId) -> Result<bool, String> {
+        let Some(scope) = views::owner(&self.db, id)? else {
+            return Ok(false);
+        };
+        let view = views::read(&self.db, &scope)?;
+        let Some(before) = view.panes.into_iter().find(|pane| pane.id == id) else {
+            return Ok(false);
+        };
+        let CardKind::Browser(session) = &before.kind else {
+            return Ok(false);
+        };
+        let mut pane = before.clone();
+        pane.title = session.site().to_owned();
+        self.apply_delta(&ModelEdit::ChangeView {
+            scope,
+            expected_revision: view.revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update { before, pane },
+        })?;
+        Ok(true)
     }
 }
 
@@ -101,6 +108,9 @@ mod tests {
         ];
         let channel = ChannelId::new();
         let scope = Scope::Channel(channel);
+        let damaged = ChannelId::new();
+        let unreadable = pane("example.test", None, "https://example.test/");
+        let beside = pane("Reset code 4711", None, "https://example.test/");
         for edit in [
             ModelEdit::OpenProject {
                 repository: "/repo".into(),
@@ -114,6 +124,19 @@ mod tests {
                 title_source: Default::default(),
                 checkout: None,
             },
+            ModelEdit::CreateChannel {
+                id: damaged,
+                repository: "/repo".into(),
+                title: String::new(),
+                title_source: Default::default(),
+                checkout: None,
+            },
+            // Seeded first, so its failure comes before the others' turn.
+            ModelEdit::SeedView {
+                scope: Scope::Channel(damaged),
+                panes: vec![unreadable.clone(), beside],
+                closed: vec![],
+            },
             ModelEdit::SeedView {
                 scope: scope.clone(),
                 panes: panes.clone(),
@@ -122,6 +145,13 @@ mod tests {
         ] {
             registry.apply(&edit).unwrap();
         }
+        registry
+            .db
+            .execute(
+                "UPDATE panes SET descriptor = 'not-json' WHERE id = ?1",
+                [unreadable.id.to_string()],
+            )
+            .unwrap();
         let view = |registry: &Registry| views::read(&registry.db, &scope).unwrap();
         let seeded = view(&registry).revision;
 

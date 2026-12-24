@@ -1184,7 +1184,7 @@ fn open_workspace(
             false
         }
     };
-    // Best effort: a title left behind goes when its page next loads.
+    // Best effort: a title left behind goes at the next start or page load.
     if let Err(error) = registry.forget_page_titles() {
         tracing::warn!(%error, "saved page titles were not cleared");
     }
