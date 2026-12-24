@@ -694,7 +694,9 @@ its turn and one's branch goes before it. With three at work an account runs out
 (`--out one`, the default) or every account does (`--out every`), the daemon restarts
 as `--restart` says, and the channel of a run it cut into is deleted. It exits 1 unless
 all ten end as they should with nothing run twice, and lists what didn't in `wrong`;
-it also fails if one of those disturbances didn't happen. `items` has each one's story.
+it also fails if one of those disturbances didn't happen. The one whose
+channel is deleted may end failed, saying so, if it was only waiting for its account.
+`items` has each one's story.
 
 ## An offline GitHub
 

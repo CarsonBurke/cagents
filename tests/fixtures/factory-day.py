@@ -131,8 +131,8 @@ and the rest is let go on. The person answers the question and does nothing else
 It exits 1 unless all ten end as they should, which `ENDS` lists, or if a step above
 didn't happen, such as no run being under way when the daemon ended. Eight end done, the
 two to be merged really merged; the one that fails and the one that is gone end failed.
-The one whose channel is deleted may end failed instead, saying so, if nothing was left
-of its agent but the wait for its account.
+If the run whose channel is deleted was only waiting for its account, with no process
+left, it may end failed instead, with a note that says so.
 Work that cagents gives back to the person because of the day counts as wrong.
 
   wrong           what didn't end as it should, item by item; empty when the day passes
@@ -1448,7 +1448,7 @@ class Stewarded(Day):
     AT_ONCE = 3
     # How each item has to end, whatever the day did: what the queue says, and how many
     # runs it took. Only the one whose agent fails and the one whose branch is gone
-    # may end otherwise than done.
+    # may end otherwise than done, and one put away while it waited (see `put_away`).
     ENDS = {**{item: ("done", 1) for item in MARKED}, BREAKS: ("failed", 1),
             MERGED_BEFORE: ("done", 0), GONE_BEFORE: ("failed", 0)}
 
@@ -1661,12 +1661,12 @@ class Stewarded(Day):
             ended = bool(entry.get("finished_at_unix_ms"))
             # One that waited for its account with no process left ends with its channel.
             put_away = item == self.channel_of["item"] and state == "failed" \
-                and "channel was deleted" in (why or "")
+                and "channel was deleted" in (why or "") \
+                and did[-1:] == ["limit"] and set(did) <= {"turn", "limit"}
             end = "failed" if put_away else end
             # What the agents and the forge say, not what the queue does.
-            really = "done" in did if end == "done" and count else \
-                "broke" in did if item == BREAKS else \
-                "done" not in did if put_away else not did
+            really = put_away or ("done" in did if end == "done" and count else
+                                  "broke" in did if item == BREAKS else not did)
             told = state == end and ended and bool(why or (end == "done" and count))
             over = next((at for at, event in enumerate(did) if event in ("done", "broke")), None)
             again = [] if over is None else did[over + 1:]
