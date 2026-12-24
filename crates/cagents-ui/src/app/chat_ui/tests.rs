@@ -4250,6 +4250,146 @@ fn a_refused_take_back_leaves_the_message_waiting_and_the_composer_alone() {
     );
 }
 
+/// Asking for a message back can go unanswered, which doesn't say whether the
+/// provider let go of it. Its text comes back if it did, also once the message
+/// has been asked for again.
+#[test]
+fn a_take_back_that_went_unanswered_still_returns_its_text() {
+    const UNANSWERED: &str = "Codex didn't answer, so that message may still be sent. If Codex lets go of it, it comes back here.";
+    for again in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target, handle) =
+            provider_queue(&mut app, vec![provider_message("queued", "still waiting")]);
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("draft"));
+        drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+        settle(
+            &mut app,
+            card,
+            Err(chat::failure::COMMAND_UNACKNOWLEDGED.into()),
+        );
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer_note(), Some(UNANSWERED));
+        assert_eq!(runtime.composer.text().trim(), "draft");
+        // Nobody waits for that answer, so the message is offered again.
+        assert!(!runtime.is_recalling("queued"));
+        assert_eq!(
+            runtime.newest_take_back(),
+            Some(QueueEntry::Provider("queued".into()))
+        );
+        if again {
+            drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+            settle(&mut app, card, Ok(()));
+            assert!(chat_runtime(&app, card).is_recalling("queued"));
+        }
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.queued_messages.clear();
+            // The second time there was nothing left to let go of.
+            for removed in [true, false].into_iter().take(1 + usize::from(again)) {
+                snapshot.queue_removals.push(chat::QueueRemoval {
+                    id: "queued".into(),
+                    removed,
+                });
+            }
+        });
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim(), "still waiting\ndraft");
+        assert_eq!(runtime.composer_note(), None);
+        assert!(runtime.recalling.is_empty());
+    }
+}
+
+/// A connection lost while a message was on its way back leaves what became
+/// of it to the next one: the same daemon still says, and one that has
+/// replaced it leaves the message to come back once with the rest it held.
+#[test]
+fn a_message_on_its_way_back_survives_a_lost_connection() {
+    for (daemon, let_go) in [("fixture", true), ("old", true), ("old", false)] {
+        let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.capabilities.queue_remove = true;
+            snapshot.queued_messages = vec![provider_message("queued", "still waiting")];
+        });
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("draft"));
+        drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+        handle.disconnect_for_test();
+        settle(&mut app, card, Err("fixture: the connection ended".into()));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(
+            runtime
+                .composer_note()
+                .is_some_and(|note| note.starts_with("Claude didn't answer")),
+            "{:?}",
+            runtime.composer_note()
+        );
+        let answer = |snapshot: &mut Snapshot| {
+            snapshot.queued_messages.clear();
+            snapshot.queue_removals.push(chat::QueueRemoval {
+                id: "queued".into(),
+                removed: true,
+            });
+        };
+        if let_go && daemon == "old" {
+            // The last the lost daemon said, not looked at yet.
+            republish(&handle, answer);
+        }
+        runtime.disconnected = true;
+        runtime.session.proof = Some(daemon_proof(daemon));
+        drop(app.handle_chat_ui(Action::Reconnect(target)));
+        let attempt = chat_runtime_attempt(&app, card);
+        let session = app.chat_ui.attempt(card).unwrap().session.clone();
+        let mut reopened = Snapshot {
+            ready: true,
+            session_id: session.launch.session_id.clone(),
+            ..Snapshot::default()
+        };
+        if daemon == "fixture" {
+            answer(&mut reopened);
+        }
+        answer_start(
+            &mut app,
+            attempt,
+            Ok(Arc::new(ClientHandle::fixture(session, reopened))),
+        );
+        let runtime = chat_runtime(&app, card);
+        assert!(app.chat_ui.attempt(card).is_none());
+        assert_eq!(
+            runtime.composer.text().trim(),
+            "still waiting\ndraft",
+            "{daemon} let_go={let_go}"
+        );
+        assert!(runtime.recalling.is_empty());
+        assert!(
+            runtime
+                .composer_note()
+                .is_none_or(|note| !note.contains("that message")),
+            "{:?}",
+            runtime.composer_note()
+        );
+    }
+}
+
+/// A message on its way back when another chat is shown comes back all the
+/// same, and the chat is followed no longer than that takes.
+#[test]
+fn a_message_taken_back_returns_to_a_chat_out_of_sight() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) =
+        provider_queue(&mut app, vec![provider_message("queued", "still waiting")]);
+    drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+    settle(&mut app, card, Ok(()));
+    app.chat_runtime_mut(target).unwrap().show(false);
+    assert!(handle.is_visible_for_test(), "its answer is still to come");
+    provider_drops(&mut app, target, &handle, "queued", Some(true));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim(), "still waiting");
+    assert!(runtime.recalling.is_empty());
+    assert!(!handle.is_visible_for_test());
+}
+
 /// A refusal at the composer answers the draft it was tried on: whatever
 /// changes that draft puts it away, typed or not, and nothing else does.
 #[test]

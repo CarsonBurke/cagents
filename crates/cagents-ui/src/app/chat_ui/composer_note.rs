@@ -543,7 +543,7 @@ impl Runtime {
     fn lasts(&self, cause: Cause) -> bool {
         match cause {
             Cause::Stopping => self.commands.stopping(),
-            Cause::Recalling => !self.recalling.is_empty(),
+            Cause::Recalling => self.awaits_recall(),
             Cause::Sending(id) => self.followup_sending(id),
             Cause::ProviderStopped => self.provider_stopped(),
             Cause::FindingOwnMessage => self.loads_for_own_message(),

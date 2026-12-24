@@ -3906,6 +3906,11 @@ struct Recall {
     /// The take-back of every waiting message it was asked back with, and
     /// its place among them, where it was.
     batch: Option<BatchMember>,
+    /// Whether what came of asking was lost, with the connection or with an
+    /// answer that never came. The provider may let go of the message yet,
+    /// so its text still has a way back, but nobody waits for it: the
+    /// message can be asked for again.
+    doubtful: bool,
 }
 
 /// One message of a [`RecallBatch`]: the batch, and where it waited among
@@ -3989,6 +3994,17 @@ impl Recall {
                 format!("Couldn't {asked}: {detail}{stop}")
             }
             None => format!("{label} couldn't {asked}, so it will still be sent."),
+        }
+    }
+
+    /// What the composer says when nothing was heard of asking.
+    fn unanswered(&self, label: &str) -> String {
+        if self.returns {
+            format!(
+                "{label} didn't answer, so that message may still be sent. If {label} lets go of it, it comes back here."
+            )
+        } else {
+            format!("{label} didn't answer, so that message may still be sent.")
         }
     }
 

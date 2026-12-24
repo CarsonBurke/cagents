@@ -241,7 +241,8 @@ impl Runtime {
 
     /// Whether something here acts on the chat's metadata while it is hidden.
     pub(in crate::app) fn sends_while_hidden(&self) -> bool {
-        self.queued.is_some() || !self.followups.is_empty()
+        // A message asked back returns only on the provider's word.
+        self.queued.is_some() || !self.followups.is_empty() || self.awaits_recall()
     }
 
     /// Whether this chat's presentation stays in place while it is hidden.

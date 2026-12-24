@@ -400,12 +400,14 @@ impl Cagents {
                         || other_daemon
                         || resumed_source.is_some()
                     {
+                        runtime.end_recalls(&previous);
                         for message in runtime.waiting_messages_in(&previous) {
                             if !waiting.iter().any(|saved| saved.id == message.id) {
                                 waiting.push(message);
                             }
                         }
                     } else {
+                        runtime.doubt_recalls();
                         waiting.clear();
                     }
                     runtime.preparation.clear();
