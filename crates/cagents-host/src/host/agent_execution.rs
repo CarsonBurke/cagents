@@ -1924,6 +1924,35 @@ fn requeue_busy(
         .release_agent_dispatch(accepted.run.id)
 }
 
+/// Puts a run the daemon goes on with back in its queue after its reopened
+/// conversation ended before it was sent anything, unless it was tried often
+/// enough. The process had nothing of the run, whose turn began in an earlier
+/// one. A run stopped by a usage limit goes on only in the process it has.
+/// The caller wakes the courier once it lets go of the agent.
+fn waits_to_reopen(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    accepted: &Accepted,
+    resumes: bool,
+    error: &str,
+) -> Result<bool, (State, String)> {
+    let before = |message| (State::Failed, message);
+    if !resumes
+        || registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .held_run_goes_on_in(accepted.run.id)
+            .map_err(before)?
+            .is_some()
+    {
+        return Ok(false);
+    }
+    Ok(
+        reopens_later(host, accepted.agent.id, accepted.run.id, error)
+            && requeue_busy(registry, accepted, resumes).map_err(before)?,
+    )
+}
+
 /// If cached idle already covers the turn's end, its wake may have arrived
 /// before the queue entry became visible. A retained cache can also lag the
 /// actor's busy refusal, so cap retries while the two disagree.
@@ -2024,21 +2053,27 @@ fn dispatch(
             .unwrap_or_else(|p| p.into_inner())
             .agent_process_ended(accepted.agent.id)
             .map_err(before)?;
-        if ended {
-            return Err(before(if resumes {
-                "its conversation's process has stopped".into()
+        let running = if ended {
+            Err(if resumes {
+                "its conversation's process has stopped"
             } else {
-                "This agent's process has stopped; reopen its conversation to resume it. The prompt was not sent".into()
-            }));
+                "This agent's process has stopped; reopen its conversation to resume it. The prompt was not sent"
+            })
+        } else {
+            host.chat_presentation()
+                .running_chat_for_process(session)
+                .ok_or("The exact hosted conversation is unavailable; its prompt was not resent")
+        };
+        match running {
+            Ok(running) => running,
+            // A provider can end as soon as it is opened again.
+            Err(error) if waits_to_reopen(host, &registry, accepted, resumes, error)? => {
+                drop(dispatch);
+                mailbox::wake(host);
+                return Ok(());
+            }
+            Err(error) => return Err(before(error.into())),
         }
-        host.chat_presentation()
-            .running_chat_for_process(session)
-            .ok_or_else(|| {
-                before(
-                    "The exact hosted conversation is unavailable; its prompt was not resent"
-                        .into(),
-                )
-            })?
     } else {
         let spec = &accepted.agent.spec;
         let accounts = account_selection::AccountSelection::current(host).map_err(before)?;
@@ -2266,22 +2301,10 @@ fn dispatch(
         wake_if_idle_after_requeue(host, &handle);
         return Ok(());
     }
-    // A provider that ended before it was ready had nothing of this run, whose
-    // turn began in an earlier one. One stopped by a usage limit goes on only
-    // in the process it has.
     if let Err((State::Failed, error)) = &ready
-        && resumes
-        && registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .held_run_goes_on_in(accepted.run.id)
-            .map_err(before)?
-            .is_none()
-        && reopens_later(host, accepted.agent.id, accepted.run.id, error)
-        && requeue_busy(&registry, accepted, resumes).map_err(before)?
+        && waits_to_reopen(host, &registry, accepted, resumes, error)?
     {
         drop(dispatch);
-        // The wake above may have come before the run was back in its queue.
         mailbox::wake(host);
         return Ok(());
     }
