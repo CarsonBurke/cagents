@@ -66,6 +66,8 @@ mod user_fixture;
 mod wake;
 mod work;
 mod workspace;
+#[cfg(test)]
+mod workspace_initialization_tests;
 mod worktree_creation;
 mod worktree_removal;
 
