@@ -807,6 +807,7 @@ def sidebar_channel_ref(observation, title):
         wanted = title.casefold().split()
         candidates = [run['ref'] for run in rows if any(
             words[:1]==wanted[:1] and words[-1:]==wanted[-1:] and visible_phrase(' '.join(words),title)
+            and re.findall(r'\d+',' '.join(words))==re.findall(r'\d+',title)
             for words in map(str.split,sidebar_labels(run.get('text',''))))]
     if len(candidates) != 1:
         # Say what the sidebar read, so a misread label can be told from a missing one.
@@ -2454,7 +2455,7 @@ class Rehearsal:
             else:
                 errors = []
                 kept = automations.listed(self)
-                if kept is None or automations.settings(kept) != saved['automation']['settings']:
+                if kept is None or not automations.keeps(saved['automation']['settings'], automations.settings(kept)):
                     errors.append(f'the automation is not as it was ({label})')
                 if (left := automations.marked(self)) != saved['marked']:
                     errors.append(f'the steward queue holds {left} instead of {saved["marked"]} ({label})')

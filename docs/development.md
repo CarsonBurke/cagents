@@ -4367,8 +4367,9 @@ happened to each.
 
 `--automation-work` creates an automation that is on, runs in the background
 and has one run waiting for the person to allow a command. After the update the
-automation must have the same prompt and schedule and still be on, and the run
-must succeed once `agent answer` answers it, or have ended. A branch is then
+automation must be set up as it was and still be on, and the run must succeed
+once `agent answer` answers it, or have ended. A run that was interrupted turns
+its automation off, so it fails the rehearsal. A branch is then
 marked for the steward queue on NEW. It must still be marked after
 `--restart-after-update`, and after `--go-back unconverted` once NEW runs
 again. A converted store has no place for the queue, so

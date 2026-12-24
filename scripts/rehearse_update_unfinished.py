@@ -195,6 +195,8 @@ def words(observation):
 def painted(rehearsal, window, phrase, visible, timeout=20):
     deadline = time.monotonic()+timeout
     while True:
+        # Away from the composer, whose tooltips cover its text.
+        rehearsal.call('drive', 'hover', '620,450', '--settle', '0', timeout=30, check=False)
         observation = rehearsal.observe_window(window)
         # OCR misreads the letter beside the text cursor, which is the first
         # once a window reopens.
@@ -292,6 +294,8 @@ def go_back(rehearsal, args, visible):
     saved = read(rehearsal.root)
     evidence = saved['go_back'] = {'how': args.go_back, 'schema': saved.get('old_schema')}
     before = evidence['before'] = inventory(rehearsal)
+    if empty := [kind for kind, names in before.items() if kind != 'exit' and not names]:
+        rehearsal.errors.append(f'going back: nothing to compare, NEW lists no {" or ".join(empty)}')
     slots = ['main', 'second']
     rehearsal.close_everything(slots)
     try:
@@ -310,8 +314,8 @@ def go_back(rehearsal, args, visible):
             if observation is not None:
                 evidence[f'shown_{slot}'] = words(observation)[:3000]
                 rehearsal.save_observed_shot(f'went-back-{slot}', observation)
-        # OLD has no steward queue, and a converted store no place to keep it.
-        dropped = () if args.go_back == 'unconverted' else ('steward queue',)
+        # A store converted to a schema before 71 has no place for the queue.
+        dropped = ('steward queue',) if args.go_back == 'converted' and saved['old_schema'] < 71 else ()
         if args.go_back == 'converted':
             if data(evidence['serving']).get('daemon_version') != args.old_version:
                 rehearsal.errors.append(f'going back: OLD {args.old_version} is not serving')

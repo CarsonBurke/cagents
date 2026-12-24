@@ -58,10 +58,15 @@ def listed(rehearsal):
 
 
 def settings(automation):
-    """What a person set, whatever fields a version adds beside it."""
-    kept = automation['definition']
-    return {'id': automation['id'], 'enabled': automation['enabled'], 'prompt': kept['prompt'],
-            'schedule': kept.get('schedule'), 'visibility': kept.get('visibility')}
+    """What a person set."""
+    return {'id': automation['id'], 'enabled': automation['enabled'], 'definition': automation['definition']}
+
+
+def keeps(before, after):
+    """Whether `after` holds all of `before`, whatever fields a version adds beside it."""
+    if isinstance(before, dict):
+        return isinstance(after, dict) and all(keeps(value, after.get(key)) for key, value in before.items())
+    return before == after
 
 
 def seed(rehearsal, project, *, timeout=60):
@@ -92,12 +97,18 @@ def verify(rehearsal, seeded, *, timeout=90):
     if automation is None:
         return {}, [f'the automation {NAME} is gone']
     evidence, errors = {'settings': settings(automation)}, []
-    if evidence['settings'] != seeded['settings']:
+    if not keeps(seeded['settings'], evidence['settings']):
         errors.append(f'the automation changed: {seeded["settings"]} became {evidence["settings"]}')
-    now = evidence['run'] = run(rehearsal, seeded['firing'])
-    if now['state'] in ENDED:
-        return evidence, errors
-    waiting = unfinished.requests(rehearsal, now['agent']) if now['agent'] else None
+    # Its agent may still be reattaching.
+    deadline = time.monotonic()+timeout
+    while True:
+        now = evidence['run'] = run(rehearsal, seeded['firing'])
+        if now['state'] in ENDED:
+            return evidence, errors
+        waiting = unfinished.requests(rehearsal, now['agent']) if now['agent'] else None
+        if waiting or time.monotonic() >= deadline:
+            break
+        time.sleep(1)
     if not waiting:
         return evidence, errors+[f'the automation\'s run is {now["state"] or "unknown"} but waits on nothing a person can answer']
     code, response = rehearsal.cli('agent', 'answer', now['agent'], waiting[0]['id'],
@@ -128,7 +139,8 @@ def mark(rehearsal, project):
 def marked(rehearsal):
     """What waits in the steward queue; nothing for a version without one."""
     _, response = rehearsal.cli('work', 'steward', check=False)
-    return sorted(json.dumps(row['item'], sort_keys=True) for row in unfinished.data(response).get('items') or [])
+    return sorted(json.dumps({key: row.get(key) for key in ('id', 'item', 'mode', 'state')}, sort_keys=True)
+                  for row in unfinished.data(response).get('items') or [])
 
 
 def inventory(rehearsal):
@@ -138,6 +150,6 @@ def inventory(rehearsal):
         return {'automations': [], 'runs': [], 'steward queue': marked(rehearsal)}
     _, response = rehearsal.cli('automation', 'history', automation['id'], check=False)
     history = unfinished.data(response).get('history') or {}
-    return {'automations': [json.dumps(settings(automation), sort_keys=True)],
+    return {'automations': [automation['id']+(' on' if automation['enabled'] else ' off')],
             'runs': sorted(row['id'] for row in history.get('firings') or []),
             'steward queue': marked(rehearsal)}
