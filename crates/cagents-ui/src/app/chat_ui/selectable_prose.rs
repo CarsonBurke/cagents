@@ -68,8 +68,9 @@ pub(super) struct State {
     pub(super) focused: bool,
     /// The pull request link the pointer rests on, and its hover card.
     link: Option<LinkCard>,
-    /// Whether a button is held over the text, as while a selection is
-    /// dragged, whoever draws the selection.
+    /// Whether a button is held, wherever it was pressed: a selection dragged
+    /// here from other text opens no card, which would take the release that
+    /// ends it.
     pressed: bool,
 }
 
@@ -1849,8 +1850,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 | mouse::Event::WheelScrolled { .. },
             )
             | Event::Window(iced::window::Event::Unfocused) => {
-                state.pressed = matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)))
-                    && cursor.is_over(layout.bounds());
+                state.pressed = matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)));
                 // The card takes what lands on it, so this landed elsewhere.
                 if state.link.take().is_some() {
                     shell.request_redraw();

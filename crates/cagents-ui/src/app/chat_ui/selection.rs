@@ -1904,6 +1904,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'a, Message, cosmic::Theme, cosmic::Renderer>> {
+        // One opened under the drag would take the release that ends it.
+        if tree.state.downcast_ref::<State>().dragging {
+            return None;
+        }
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
             layout,
