@@ -2370,7 +2370,10 @@ fn carry_picked(
             }
             // Someone went on with it, or it was put away.
             After::Over => Ok(withdrawn),
-            After::Look | After::Refused | After::Stays => Err(COULD_NOT_MOVE.into()),
+            // Only an automation's run waits for a slot, and this is none.
+            After::Look | After::Refused | After::Stays | After::Slot => {
+                Err(COULD_NOT_MOVE.into())
+            }
         };
     }
 }
