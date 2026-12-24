@@ -145,12 +145,14 @@ impl Cagents {
     /// tick, after the accounts are found again, as on opening the pane.
     /// Fresh figures, from this window, another or a running conversation,
     /// are not read again, and when nothing would be read the accounts are
-    /// not looked for either: going back and forth costs nothing.
+    /// not looked for either: going back and forth costs only the read of
+    /// which accounts there are.
     pub(in crate::app) fn accounts_pane_shown_again(&mut self) -> Task<Message> {
         if self.account_ui.focus_discovery_pending {
             // The return to the window this came with already does both.
             return Task::none();
         }
+        let registry = self.follow_registry();
         let now = now_ms();
         let focused = self.refresh_ui.watching();
         let antigravity = self.antigravity_probes_needed();
@@ -165,9 +167,9 @@ impl Cagents {
                         || state.probe.due(Trigger::Focus, now, focused))
             });
         if !due {
-            return Task::none();
+            return registry;
         }
-        Task::batch([self.locate_accounts(), self.refresh_forecasts()])
+        Task::batch([registry, self.locate_accounts(), self.refresh_forecasts()])
     }
 
     pub(super) fn antigravity_probes_needed(&self) -> bool {
@@ -444,7 +446,8 @@ impl Cagents {
 
     /// Reads the registry again while its accounts are on show: `cagents
     /// account` can change it from a terminal of this very window, which then
-    /// has no return to notice. A device's accounts come with its registry.
+    /// has no return to notice. A device's list is read with its accounts,
+    /// as the pane opens and as the window is returned to.
     fn follow_registry(&mut self) -> Task<Message> {
         if crate::device::is_remote() {
             return Task::none();
