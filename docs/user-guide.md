@@ -969,8 +969,8 @@ its account reaches a usage limit, until another session pushes or edits.
 Resuming a chat in another session moves what it holds there. Moving it
 to another account changes nothing; clearing it leaves its
 session `moved on`, with no memory of the work. `warm` and `cold` say whether the
-provider likely still has the chat cached, which cagents can tell for a
-chat but not for a terminal. Each computer's daemon knows only its own sessions:
+provider likely still has the session's context cached, which cagents can tell
+for a chat but not for a terminal. Each computer's daemon knows only its own sessions:
 `--device` asks a linked one, and nobody can answer for one that is offline.
 Work in another clone of the repository counts once it is pushed, and what a
 chat did is forgotten 180 days after it was last written to.
@@ -2078,7 +2078,7 @@ chat from disk. Missing ownership evidence within the same boot keeps
 the chat available and explains the refusal without starting a writer.
 
 A Claude or Codex chat that isn't connected, as after the computer restarts,
-still shows its saved chat. Send a message to continue it: the chat
+still shows its saved messages. Send a message to continue it: the chat
 connects first, then the message goes, once. If it can't connect, the message
 stays in the composer and a card says why. Chats with other agents
 appear once they connect.
@@ -2573,7 +2573,7 @@ across native and CLI views automatically.
   typing `codex` in a shell, keeps its chat inside its own
   process, so its switch is unavailable and says what to do instead: quit
   Codex and open the chat from **Resume chat**, which
-  continues it in chat.
+  continues it in the chat view.
   cagents never picks a thread by directory or recency.
 
 The handoff keeps the source process's provider account, environment, and trust

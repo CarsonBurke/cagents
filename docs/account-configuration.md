@@ -308,7 +308,7 @@ in again** it offers **Continue on** another account that has usage left, or
 finishes the turn, and the line in it says that the last account is signed out.
 Subagents that shared the sign-in are stopped, since they can't work on either.
 While it is on its way, **Cancel** calls that off.
-If your message never reached the saved chat, it is put back in the
+If your message never reached the agent's saved history, it is put back in the
 composer for you to send, ahead of anything you typed meanwhile. So is every
 other one refused since the last answer. If cagents can't tell, it puts the
 message back too and asks you to check first. Once you have

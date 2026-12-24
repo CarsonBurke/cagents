@@ -622,6 +622,23 @@ const partText = (tokens) => tokens.flatMap((token) => {
   return token.type === "inline" ? [token.children.map((child) => (child.type === "softbreak" ? " " : child.content)).join("")] : [];
 }).join(" ").replace(/\s+/g, " ").trim();
 
+// Headings that were renamed, as each guide's old id → its new one. Links to the
+// old ones still lead to the section, and it isn't taken for a new one.
+const RENAMED = {
+  "user-guide.md": {
+    "group-conversations-in-channels": "group-chats-in-channels",
+    "a-conversations-work": "a-chats-work",
+    "keep-one-conversation-across-runs": "keep-one-chat-across-runs",
+    "resume-a-saved-conversation": "resume-a-saved-chat",
+    "keep-and-back-up-conversation-history": "keep-and-back-up-chat-history",
+    "when-a-conversation-has-finished": "when-a-chat-has-finished",
+  },
+};
+
+// What a block says, whichever word it uses for a chat: a guide that only
+// changed the word says nothing newer.
+const sameWords = (text) => text.replace(/\bconversation(s?)\b/gi, "chat$1").toLowerCase();
+
 // Finds where a guide says what's under the heading `id`: that heading, or when
 // it has no text of its own, the next one with the same words that does.
 // Undefined when there is none.
@@ -654,22 +671,23 @@ function markNewer(page, tokens, opening, released) {
   const known = new Map();
   for (const { file, intro, sections } of Object.values(released.guides).filter(Boolean)) {
     for (const { id, tokens: part } of pageParts([...intro, ...sections.flatMap((section) => section.tokens)])) {
-      for (const text of partBlocks(part)) if (!known.has(text)) known.set(text, { file, id });
+      for (const text of partBlocks(part).map(sameWords)) if (!known.has(text)) known.set(text, { file, id });
     }
   }
   const guide = released.guides[page.file];
   if (!guide) return "page";
   const headingThen = headingFinder(guide);
   const releasedIds = guideIds(guide);
-  const newer = pageParts(tokens).filter((part) => partBlocks(part.tokens).some((text) => !known.has(text)));
+  const idThen = (id) => Object.entries(RENAMED[page.file] ?? {}).find(([, now]) => now === id)?.[0];
+  const newer = pageParts(tokens).filter((part) => partBlocks(part.tokens).some((text) => !known.has(sameWords(text))));
   for (const { at, id, tokens: part } of newer.reverse()) {
     // The same heading (for the page's opening, the one it's under in the
     // guide), or the one that had some of this text then, or the same heading
     // with nothing under it.
     const heading = id || opening;
-    const same = headingThen(heading);
+    const same = headingThen(heading) ?? headingThen(idThen(heading));
     const then = same ? { file: page.file, id: same }
-      : known.get(partBlocks(part).find((text) => known.has(text))) ?? (releasedIds.has(heading) ? { file: page.file, id: heading } : null);
+      : known.get(partBlocks(part).map(sameWords).find((text) => known.has(text))) ?? (releasedIds.has(heading) ? { file: page.file, id: heading } : null);
     tokens.splice(at, 0, note(then
       ? `Updated since ${version}. If your copy looks different, <a href="${escapeHtml(`${REPOSITORY}/blob/${released.tag}/docs/${then.file}${then.id ? `#${then.id}` : ""}`)}">read this part as of ${version}</a>.`
       : `Written since ${version}. If your copy doesn't have this, it comes with the next release.`));
@@ -716,9 +734,12 @@ export function renderDocs(root, read, released = null) {
 function movedAnchors(map) {
   const files = Object.values(docPages).map(({ file }) => file);
   const split = [...new Set(files.filter((file, at) => files.indexOf(file) !== at))];
-  return Object.fromEntries(split.map((file) => [file, Object.fromEntries([...map]
-    .filter(([from]) => from.startsWith(`${file}#`) && from !== `${file}#`)
-    .map(([from, { path, id }]) => [from.slice(file.length + 1), `/${path}${id ? `#${id}` : ""}`]))]));
+  const address = ({ path, id }) => `/${path}${id ? `#${id}` : ""}`;
+  return Object.fromEntries(split.map((file) => [file, Object.fromEntries([
+    ...[...map].filter(([from]) => from.startsWith(`${file}#`) && from !== `${file}#`)
+      .map(([from, place]) => [from.slice(file.length + 1), address(place)]),
+    ...Object.entries(RENAMED[file] ?? {}).map(([then, now]) => [then, address(map.get(`${file}#${now}`))]),
+  ])]));
 }
 
 export const guideFiles = [...new Set(Object.values(docPages).map(({ file }) => file))];
