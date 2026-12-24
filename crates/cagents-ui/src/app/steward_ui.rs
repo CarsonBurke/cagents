@@ -76,9 +76,11 @@ pub enum Action {
         place: Place,
         result: Result<Option<Queue>, String>,
     },
-    /// The work of the worktree called `label` was marked from its menu.
+    /// The work of the worktree at `path`, called `label`, was marked from its
+    /// menu.
     Marked {
         ticket: u64,
+        path: PathBuf,
         label: String,
         result: Result<(Queue, ItemRef), String>,
     },
@@ -148,15 +150,22 @@ impl Cagents {
     ) -> Task<Message> {
         const ACTIVITY: request_failure::Activity = request_failure::Activity::ChangeStewardQueue;
         let ticket = self.steward.ask();
+        self.status = Some(TransientNotice::progress(
+            Raised::Asked,
+            NoticeKey::StewardWorktree(path.clone()),
+            format!("Queuing “{label}”…"),
+        ));
         let context = transport::Context::capture();
         cosmic::task::future(async move {
+            let at = path.clone();
             let result = tokio::task::spawn_blocking(move || {
-                mark_worktree(&context, ACTIVITY, repository, &path, mode)
+                mark_worktree(&context, ACTIVITY, repository, &at, mode)
             })
             .await
             .unwrap_or_else(|error| Err(request_failure::Failure::of(ACTIVITY, error).into_text()));
             Message::Steward(Action::Marked {
                 ticket,
+                path,
                 label,
                 result,
             })
@@ -194,25 +203,25 @@ impl Cagents {
             },
             Action::Marked {
                 ticket,
+                path,
                 label,
                 result,
-            } => match result {
-                Ok((queue, item)) => {
-                    // Nothing on screen need show the queue, so it is said.
-                    self.status = Some(marked_notice(&label, &queue, &item));
-                    self.steward_queue_changed(ticket, Some(queue))
+            } => {
+                // Nothing on screen need show the queue, so it is said.
+                let notice = match &result {
+                    Ok((queue, item)) => marked_notice(&label, queue, item),
+                    Err(error) => TransientNotice::warning(
+                        Raised::Asked,
+                        format!("“{label}” couldn’t be queued for stewarding."),
+                    )
+                    .with_details(design::failure_cause(error)),
+                };
+                self.status = Some(notice.with_key(NoticeKey::StewardWorktree(path)));
+                match result {
+                    Ok((queue, _)) => self.steward_queue_changed(ticket, Some(queue)),
+                    Err(_) => Task::none(),
                 }
-                Err(error) => {
-                    self.status = Some(
-                        TransientNotice::warning(
-                            Raised::Asked,
-                            format!("“{label}” couldn’t be queued for stewarding."),
-                        )
-                        .with_details(design::failure_cause(&error)),
-                    );
-                    Task::none()
-                }
-            },
+            }
             Action::Stopped { place, result } => match result {
                 Ok(()) => self.read_steward_queue(),
                 Err(error) => {
@@ -277,22 +286,30 @@ impl Cagents {
 }
 
 /// What marking a worktree's work came to: which automation takes it, or why
-/// it isn't on its way.
+/// it isn't on its way. The daemon refuses what a run already has.
 fn marked_notice(label: &str, queue: &Queue, item: &ItemRef) -> TransientNotice {
     let warning = |text: String| TransientNotice::warning(Raised::Asked, text);
     match queue.of(item) {
-        Some(entry) if entry.is_held() => warning(format!(
-            "“{label}” wasn’t queued: an agent is already working on it."
-        )),
-        Some(entry) => match &entry.automation {
-            Some(automation) => TransientNotice::success(
-                Raised::Asked,
-                format!("Queued “{label}” for “{}”.", automation.name),
-            ),
-            None => warning(format!(
-                "Queued “{label}”, but no automation that is on takes the queue."
-            )),
-        },
+        Some(entry) => {
+            let how = match entry.mode {
+                Mode::Soft => "",
+                Mode::Merge => ", to be merged as well",
+            };
+            match (&entry.automation, &entry.note) {
+                (Some(automation), None) => TransientNotice::success(
+                    Raised::Asked,
+                    format!("Queued “{label}” for “{}”{how}.", automation.name),
+                ),
+                (Some(automation), Some(note)) => warning(format!(
+                    "Queued “{label}” for “{}”{how}, but it can’t be taken yet.",
+                    automation.name
+                ))
+                .with_details(note.clone()),
+                (None, _) => warning(format!(
+                    "Queued “{label}”{how}, but no automation that is on takes it."
+                )),
+            }
+        }
         // Taken off again before the answer was read.
         None => warning(format!("“{label}” is no longer in the steward queue.")),
     }
@@ -449,6 +466,7 @@ mod tests {
             let entries = vec![entry.clone()];
             drop(app.update_steward_ui(Action::Marked {
                 ticket,
+                path: "/src/atlas-zoom".into(),
                 label: "fix/zoom".into(),
                 result: Ok((Queue { entries }, item.clone())),
             }));
@@ -457,7 +475,7 @@ mod tests {
         };
         assert_eq!(
             said(&entry),
-            "Queued “fix/zoom”, but no automation that is on takes the queue."
+            "Queued “fix/zoom”, but no automation that is on takes it."
         );
         entry.automation = Some(Taker {
             id: uuid::Uuid::new_v4(),
@@ -467,11 +485,16 @@ mod tests {
             said(&entry),
             "Queued “fix/zoom” for “Take the marked work”."
         );
-        entry.state = At::Running;
-        entry.firing = Some(uuid::Uuid::new_v4());
+        entry.mode = Mode::Merge;
         assert_eq!(
             said(&entry),
-            "“fix/zoom” wasn’t queued: an agent is already working on it."
+            "Queued “fix/zoom” for “Take the marked work”, to be merged as well."
+        );
+        entry.note = Some("Its account is out of usage".into());
+        assert_eq!(
+            said(&entry),
+            "Queued “fix/zoom” for “Take the marked work”, to be merged as well, \
+             but it can’t be taken yet."
         );
     }
 }
