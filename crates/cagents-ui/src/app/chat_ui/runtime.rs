@@ -2574,8 +2574,9 @@ impl Runtime {
                 .is_some()
     }
 
+    /// The requests on screen that an answer can still reach.
     pub(in crate::app) fn snapshot_requests(&self) -> &[crate::chat::Request] {
-        &self.snapshot.requests
+        self.snapshot.open_requests()
     }
 
     pub(in crate::app) fn is_read_only_or_stopped(&self) -> bool {

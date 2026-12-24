@@ -1949,7 +1949,13 @@ impl Snapshot {
     /// apart from its background children: the states in which it takes no
     /// prompt, and which no usage limit from an earlier turn stops.
     pub fn turn_accepted(&self) -> bool {
-        self.busy || self.waiting || !self.requests.is_empty()
+        self.busy || self.waiting || !self.open_requests().is_empty()
+    }
+    /// The requests an answer can still reach. One whose provider exited
+    /// stays among `requests` for its reader, with whatever they typed for
+    /// it, but nothing waits on it any more.
+    pub fn open_requests(&self) -> &[Request] {
+        if self.exited { &[] } else { &self.requests }
     }
     /// Whether closing the conversation now would end or abandon something:
     /// its turn, a question to the user, or a subagent working or waiting on
