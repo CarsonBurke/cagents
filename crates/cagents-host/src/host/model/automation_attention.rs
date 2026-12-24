@@ -387,10 +387,11 @@ fn read_pending(db: &Connection, limit: usize) -> Result<Vec<PendingAutomationAt
 }
 
 /// Which automation a run is of, and what it was started for where one
-/// automation has a run for each of many items.
+/// automation has a run for each of many items, that item first: a long title is
+/// cut at its end.
 fn name_run(firing: &Firing) -> Option<Content> {
     let name = match &firing.trigger {
-        Trigger::StewardQueue { work, .. } => format!("{}: {work}", firing.name),
+        Trigger::StewardQueue { work, .. } => format!("{work} · {}", firing.name),
         _ => firing.name.clone(),
     };
     let conversation = presentation::title(&name);
@@ -545,6 +546,43 @@ mod tests {
             !record.contains("PRIVATE_"),
             "prompt, names, provider key and result stay outside attention"
         );
+        let stored: String = registry
+            .db
+            .query_row("SELECT record FROM automation_firings", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let named = |record: &str| {
+            registry
+                .db
+                .execute("UPDATE automation_firings SET record=?1", [record])
+                .unwrap();
+            let pending = registry.pending_automation_attention(100).unwrap();
+            assert_eq!(pending[0].event.target, Target::AgentRun(finished.id));
+            pending[0]
+                .event
+                .content
+                .as_ref()
+                .map(|content| content.conversation.clone())
+        };
+        let mut queued: Firing = decode(&stored).unwrap();
+        queued.trigger = Trigger::StewardQueue {
+            attempt: uuid::Uuid::new_v4(),
+            work: "fix/sidebar".into(),
+            pull_request: None,
+            mode: Default::default(),
+        };
+        assert_eq!(
+            named(&serde_json::to_string(&queued).unwrap()).as_deref(),
+            Some("fix/sidebar · PRIVATE_NAME_NOT_NOTIFICATION_CONTENT"),
+            "one automation runs for many items, so the item leads"
+        );
+        assert_eq!(
+            named("{}"),
+            None,
+            "an alert that can't be named still comes"
+        );
+        named(&stored);
         assert!(
             registry
                 .ack_automation_attention(pending[0].receipt)
