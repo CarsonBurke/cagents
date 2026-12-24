@@ -118,6 +118,10 @@ The programs go under `/usr/libexec/cagents`, with `cagents` and `ceditor` in
 adds `/etc/apparmor.d/cagents-browser` so the built-in browser's sandbox works; put
 your own additions in `/etc/apparmor.d/local/cagents-browser`.
 
+[Daemon and upgrades](daemon.md#debian-packages) says what an upgrade does to
+running agents. If you have the retired `cagents-browserless` package, install
+`cagents`, then remove the old one once its background service has stopped.
+
 ### Switch to the Debian package
 
 If you installed cagents with the AppImage or from a terminal, remove that copy
@@ -131,9 +135,8 @@ and terminal and quit cagents, then run this in your system's own terminal:
 Then install the Debian package with the command above. Your chats, settings and
 accounts stay. Don't add `--purge`, which deletes them.
 
-[Daemon and upgrades](daemon.md#debian-packages) says what an upgrade does to
-running agents. If you have the retired `cagents-browserless` package, install
-`cagents`, then remove the old one once its background service has stopped.
+The Debian package doesn't update in the app: install the next one the same way. If
+you start cagents at boot, run `cagents daemon boot enable` again afterwards.
 
 ## Install with the verified installer
 
@@ -232,8 +235,8 @@ when you log in.
 Opening the app from a newer disk image asks before it updates the cagents you have.
 Opening an older one opens the version you have.
 
-If the first launch can't install cagents, an alert says why. Fix that, then open
-Cagents again.
+If the first launch can't install cagents, an alert says so, with the reason when
+there is one. Fix that, then open Cagents again.
 
 **Install from Terminal.** This checks the files against the release's checksums
 before it runs them:

@@ -397,6 +397,20 @@ fn installation_prefix(host: &std::path::Path) -> Option<&std::path::Path> {
     }
 }
 
+/// `prefix` as the installer named it, which its uninstaller looks for in the
+/// links to remove. The window's own path has its links resolved, so a home
+/// folder reached through one reads differently there.
+#[cfg(target_os = "linux")]
+fn installed_as(prefix: &std::path::Path) -> std::path::PathBuf {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|data| data.is_absolute())
+        .or_else(|| Some(std::path::Path::new(&std::env::var_os("HOME")?).join(".local/share")));
+    data.map(|data| data.join("cagents-install"))
+        .filter(|named| std::fs::canonicalize(named).is_ok_and(|resolved| resolved == prefix))
+        .unwrap_or_else(|| prefix.to_owned())
+}
+
 /// The one-time notice that browser pages run outside Chromium's sandbox,
 /// for `why`. `host` is the browser host's executable, which an AppArmor
 /// profile names.
@@ -410,9 +424,9 @@ pub(super) fn unsandboxed_notice(
     let fix = match why {
         Unsandboxed::AppArmor => match host.and_then(installation_prefix) {
             Some(prefix) => {
-                let prefix = prefix.display().to_string();
+                let prefix = installed_as(prefix).display().to_string();
                 format!(
-                    "This system lets a browser use the sandbox only with a permission that the cagents .deb package sets up. Your menu would keep opening this copy, so remove it before you install the .deb: finish your chats and terminals, quit cagents, then run {} --prefix {} in your system's own terminal. Your chats and settings stay. The steps are at cagents.carsonburke.com/docs/installation/#switch-to-the-debian-package.",
+                    "This system lets a browser use the sandbox only with a permission that the cagents .deb package sets up. Your menu would keep opening this copy, so remove it before you install the .deb: finish or close your chats and terminals, quit cagents, then run {} --prefix {} in your system's own terminal. Your chats and settings stay. The .deb doesn't update in the app. The steps are at cagents.carsonburke.com/docs/installation/#switch-to-the-debian-package.",
                     shell_quote(&format!("{prefix}/current/bin/cagents-uninstall")),
                     shell_quote(&prefix),
                 )

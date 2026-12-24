@@ -704,6 +704,10 @@ touch "$4/.previous" "$HOME/installed"
             ("echo 'ditto: /x: No space left on device' >&2\n"
              "echo 'cagents-install: could not stage the release' >&2\nexit 1",
              "The disk is full. Free some space, then open Cagents again."),
+            ("echo 'cagents-install: the background service is running.' >&2\n"
+             "echo 'Quit cagents, then run:' >&2\necho '  cagents daemon stop' >&2\nexit 1",
+             "The installer said: the background service is running.\n"
+             "Quit cagents, then run:\n  cagents daemon stop\n\nThen open Cagents again."),
         )
         for installer, reason in cases:
             with self.subTest(reason=reason):
@@ -716,7 +720,6 @@ touch "$4/.previous" "$HOME/installed"
                 # alert follows the one that gave the reason.
                 self.assertIn("cagents-install: ", result.stderr)
                 self.assertNotIn("Cagents could not finish installation", result.stderr)
-                self.assertEqual(list(self.home.glob("cagents-first-launch.*")), [])
                 self.alerts.unlink()
 
     def test_a_failed_installation_that_cannot_show_its_reason_leaves_it_to_the_launcher(self):

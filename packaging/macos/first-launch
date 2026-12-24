@@ -325,30 +325,33 @@ export CAGENTS_ARCHIVE="$archive" CAGENTS_CHECKSUMS="$checksums"
 # The window starts or adopts the daemon after acquiring its window lease.
 # Another first launch may have finished while this installer was waiting,
 # perhaps with another release, which the person hears about as above.
-errors=$(mktemp "${TMPDIR:-/tmp}/cagents-first-launch.XXXXXX" 2>/dev/null) || errors=
-trap '[ -z "$errors" ] || rm -f "$errors"' EXIT
+# What the installer says is kept in memory, as a full disk couldn't hold it.
 install_status=0
-set -- --version "$bundled" --prefix "$prefix" --no-start --bootstrap
-if [ -n "$errors" ]; then
-    /bin/sh "$resources/install-macos.sh" "$@" 2> "$errors" || install_status=$?
-    cat "$errors" >&2
-else
-    /bin/sh "$resources/install-macos.sh" "$@" || install_status=$?
-fi
+{
+    errors=$(/bin/sh "$resources/install-macos.sh" --version "$bundled" --prefix "$prefix" \
+        --no-start --bootstrap 2>&1 >&3) || install_status=$?
+} 3>&1
+[ -z "$errors" ] || printf '%s\n' "$errors" >&2
 [ "$install_status" -ne 0 ] || exit 0
 installed && choose
 
-# The installer names the cause first. A full disk shows only in the words of
-# the tool that met it.
-reason=
-if [ -n "$errors" ]; then
-    if grep -q 'No space left on device' "$errors"; then
-        reason="The disk is full. Free some space, then open Cagents again."
-    else
-        reason=$(sed -n '/^cagents-install: /{s///p;q;}' "$errors")
-        [ -z "$reason" ] || reason="The installer said: ${reason%.}.
+# The installer names the cause first, with any lines on what to do about it
+# below. A full disk shows only in the words of the tool that met it.
+case $errors in
+    *'No space left on device'*)
+        failed "The disk is full. Free some space, then open Cagents again."
+        ;;
+esac
+reason=$(printf '%s\n' "$errors" \
+    | awk 'sub(/^cagents-install: /, "") { if (said++) exit } said')
+case $reason in
+    '') ;;
+    *"
+"*) reason="The installer said: $reason
 
-Open Cagents again to retry."
-    fi
-fi
+Then open Cagents again." ;;
+    *) reason="The installer said: ${reason%.}.
+
+Open Cagents again to retry." ;;
+esac
 failed "$reason"
