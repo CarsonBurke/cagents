@@ -2094,7 +2094,8 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::ChatModel
         | Action::ChatAccount
         | Action::Dictate
-        | Action::NewThread => "Chat",
+        | Action::NewThread
+        | Action::QuickChat => "Chat",
         Action::ReviewToggleViewed
         | Action::ReviewNextFile
         | Action::ReviewPreviousFile

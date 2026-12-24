@@ -1375,6 +1375,11 @@ Review irrelevant expanded context";
             channel_title_from_prompt("[Image 206] Please fix the spacing [Image 207]").as_deref(),
             Some("Fix the spacing")
         );
+        // As the new-chat box names its pictures.
+        assert_eq!(
+            channel_title_from_prompt("[Image 1] [Image 2]\nPlease fix the spacing").as_deref(),
+            Some("Fix the spacing")
+        );
         assert_eq!(
             channel_title_from_prompt("Compare [Image 206] with the reference").as_deref(),
             Some("Compare with the reference")

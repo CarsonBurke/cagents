@@ -1584,6 +1584,17 @@ impl Runtime {
             queued: self
                 .local_prompt()
                 .map(|local| (local.source.id, local.presentation.revision)),
+            unfolded: match &self.selected_subagent {
+                Some(child) => self.child_unfolded.get(child).map(Revised::stamp),
+                None => Some(self.unfolded.stamp()),
+            },
+            rows: [
+                self.row_expansions.stamp(),
+                self.row_unfolded.stamp(),
+                self.find_expanded_rows.stamp(),
+                self.find_unfolded_rows.stamp(),
+            ],
+            open_local_quote: self.open_local_quote,
         }
     }
 
@@ -1879,8 +1890,10 @@ impl Runtime {
             if let Some(local) = self.local_prompt()
                 && let Some(prepared) = &local.presentation.prepared
             {
-                let text = prepared.words();
-                builder.indexed("queued-prompt", &[2], text.plain(), text.plain_prefixes());
+                let open = self
+                    .open_local_quote
+                    .and_then(|(source, index)| (source == local.source.id).then_some(index));
+                select_prompt(&mut builder, "queued-prompt", prepared, open, true);
             }
         }
         builder
@@ -1918,8 +1931,8 @@ impl Runtime {
         if item.role == chat::Role::User && !matches!(item.content, ItemContent::Delivery { .. }) {
             if matches!(item.content, ItemContent::Text { .. }) {
                 if let Some(prompt) = self.prepared_prompt(item) {
-                    let text = prompt.shown(self.row_expanded(item));
-                    builder.indexed(&item.id, &[2], text.plain(), text.plain_prefixes());
+                    let expanded = self.row_expanded(item);
+                    select_prompt(builder, &item.id, prompt, self.open_quote(item), expanded);
                 }
             } else if matches!(item.content, ItemContent::Image { .. }) {
                 if let Some(text) = self
@@ -3171,7 +3184,11 @@ impl Runtime {
             );
         }
         let attachment_tray = self.attachment_tray(target, transitioning);
-        if let Some(caption) = self.attachment_loading_caption() {
+        let pictures = self.pictures_above(target, transitioning, pane_height);
+        if let Some(caption) = self
+            .attachment_loading_caption()
+            .filter(|_| !self.loads_pictures_only())
+        {
             content.push(
                 design::caption(caption)
                     .class(cosmic::theme::Text::Custom(design::muted_text))
@@ -3189,19 +3206,20 @@ impl Runtime {
         // needs the transcript's room, so the composer stands below it.
         let mut place = place;
         let scope = place.scope.take().filter(|_| selected.is_none());
-        let centred = scope.is_some()
+        let composer_alone = scope.is_some()
             && show_transcript
             && self.nothing_said()
             && self.image_viewer.is_none();
+        let fitted = composer_alone && place.fitted;
         if let Some(scope) = scope {
             content.push(self.new_chat_row(scope, transitioning));
         }
-        let transcript_slot = if centred {
+        let transcript_slot = if composer_alone {
             widget::Space::new().into()
         } else {
             transcript_slot
         };
-        let body_height = if centred {
+        let body_height = if composer_alone {
             Length::Shrink
         } else {
             Length::Fill
@@ -3314,6 +3332,11 @@ impl Runtime {
         // long paste from squeezing the transcript out, past which the editor
         // scrolls as before.
         let composer_ceiling = 12.0 * COMPOSER_LINE_HEIGHT + 2.0 * COMPOSER_INSET_Y;
+        let composer_ceiling = if place.fitted {
+            composer_ceiling.min(self.boxed_text_ceiling(pane_height))
+        } else {
+            composer_ceiling
+        };
         let suggestion = if available && !transitioning {
             self.prompt_suggestion()
         } else {
@@ -3780,6 +3803,7 @@ impl Runtime {
                             // its place for the second press.
                             .chain(self.stop_confirmation())
                             .chain(self.message_beside_plan_view(read_only))
+                            .chain(pictures)
                             .chain(attachment_tray),
                     )
                     .spacing(step::GAP_XS)
@@ -4085,11 +4109,14 @@ impl Runtime {
                 .map(|control| card_control_id(target.card, control)),
             ),
         );
-        let arrange = if centred {
+        let arrange = if fitted {
+            super::super::layout::fitted_pane
+        } else if composer_alone {
             super::super::layout::centred_pane
         } else {
             super::super::layout::pane
         };
+        let pane_height = if fitted { Length::Shrink } else { Length::Fill };
         let pane = widget::container(arrange(
             // The first block holds the transcript, which runs on down to
             // the next block when it ends that one: see `transcript` above.
@@ -4128,10 +4155,10 @@ impl Runtime {
             ),
         ))
         .width(Length::Fill)
-        .height(Length::Fill);
+        .height(pane_height);
         let pane = widget::container(pane)
             .center_x(Length::Fill)
-            .height(Length::Fill);
+            .height(pane_height);
         // The whole pane takes a drop, not just the composer: the transcript
         // is most of what a reader aims at, and a drop lands in the draft
         // wherever it was aimed.
@@ -4144,5 +4171,23 @@ impl Runtime {
             move |hovering| action(Action::DropHover(target, hovering)),
         )
         .map(move |message| capture_document_link(message, target, &document))
+    }
+}
+
+/// What a message of the reader's own shows, in the order it is drawn: the
+/// lines of the quote that is `open`, then its words.
+fn select_prompt(
+    builder: &mut selection::Source,
+    item: &str,
+    prompt: &prompt::Prepared,
+    open: Option<usize>,
+    expanded: bool,
+) {
+    if let Some((index, quote)) = open.and_then(|index| Some((index, prompt.quotes.get(index)?))) {
+        builder.plain(item, &prompt::quote_path(index), quote.code().clone());
+    }
+    if !prompt.only_quotes() {
+        let text = prompt.shown(expanded);
+        builder.indexed(item, &[2], text.plain(), text.plain_prefixes());
     }
 }

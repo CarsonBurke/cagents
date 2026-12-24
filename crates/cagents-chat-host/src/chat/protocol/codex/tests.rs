@@ -546,6 +546,29 @@ fn a_stored_image_sent_by_its_path_keeps_its_reference() {
     });
 }
 
+/// The new-chat box names its pictures on a line before the words, or after
+/// a command.
+#[test]
+fn pictures_named_beside_the_message_go_as_images() {
+    crate::chat::attachment_assets::with_test_image(|attachment| {
+        let mut adapter = adapter();
+        adapter
+            .modalities
+            .insert("model".into(), vec!["image".into()]);
+        let token = attachment.reference.as_ref().unwrap().token();
+        for text in [
+            format!("{token}\nFix the checkout"),
+            format!("/review the checkout {token}"),
+        ] {
+            let input = adapter
+                .input(text.clone(), vec![attachment.clone()])
+                .unwrap();
+            assert_eq!(input[0]["text"], text);
+            assert_eq!(input.last().unwrap()["type"], "localImage");
+        }
+    });
+}
+
 #[test]
 fn image_only_legacy_and_foreign_references_keep_their_distinct_contracts() {
     crate::chat::attachment_assets::with_test_image(|attachment| {

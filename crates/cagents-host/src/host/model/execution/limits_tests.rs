@@ -852,6 +852,70 @@ fn cuts_close_together_are_carried_on_only_so_often() {
     }
 }
 
+/// The process a run was cut off in is listed while the run waits to go on or
+/// does so in another, and no longer than that.
+#[test]
+fn a_cut_off_session_goes_on_until_its_run_ends_or_a_person_takes_over() {
+    for case in ["ends", "fails to go on", "taken over"] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        let (agent, cut) = {
+            let run = registry.agent_run(run).unwrap();
+            (run.agent, chat(&registry, run.id))
+        };
+        let going_on = |registry: &Registry| registry.cut_off_sessions_going_on().unwrap();
+        assert!(going_on(&registry).is_empty(), "{case}");
+        registry.interrupt_unproven_agent_runs(6).unwrap();
+        assert_eq!(going_on(&registry), BTreeSet::from([cut]), "{case}");
+        if case == "taken over" {
+            registry.claim_agent_interaction(agent, None).unwrap();
+            assert!(going_on(&registry).is_empty());
+            continue;
+        }
+
+        let source = registry.agent(agent).unwrap().session.unwrap();
+        let HostedSession::Chat(mut reopened) = source.clone() else {
+            panic!("the agent runs in a chat");
+        };
+        reopened.id = TerminalId::new();
+        registry
+            .bind_agent(agent, Some(&source), HostedSession::Chat(reopened))
+            .unwrap();
+        assert!(claim(&mut registry, run, 7));
+        assert_eq!(going_on(&registry), BTreeSet::from([cut]), "{case}");
+        if case == "ends" {
+            start(&mut registry, run, 8);
+            assert_eq!(going_on(&registry), BTreeSet::from([cut]));
+        }
+        let revision = registry.agent_run(run).unwrap().revision;
+        let state = if case == "ends" {
+            State::Succeeded
+        } else {
+            State::Failed
+        };
+        registry
+            .update_agent_run(
+                run,
+                revision,
+                Update::Finished {
+                    state,
+                    result: ResultSummary::default(),
+                },
+                9,
+            )
+            .unwrap();
+        assert!(going_on(&registry).is_empty(), "{case}");
+    }
+}
+
+/// An agent a usage limit stopped was not cut off.
+#[test]
+fn a_run_held_at_a_limit_is_no_cut_off_session() {
+    let (mut registry, _directory, spawn) = fixture();
+    stopped_at_limit(&mut registry, &spawn, 5);
+    assert!(registry.cut_off_sessions_going_on().unwrap().is_empty());
+}
+
 /// Whoever asked for it learns that nothing proves what it did, and why it
 /// didn't go on.
 #[test]

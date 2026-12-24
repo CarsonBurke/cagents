@@ -4807,6 +4807,44 @@ fn a_match_that_earlier_messages_keep_moving_is_still_reached() {
     assert_eq!(runtime.sought, None);
 }
 
+/// A message that was not loaded when it was found opens the quote the match
+/// is in once it arrives, as one on screen does.
+#[test]
+fn a_match_in_a_quote_still_to_be_loaded_opens_that_quote() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "needle".into(),
+    ));
+    drop(found_before_the_window(&mut app, target));
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    settle(&mut app, card, Ok(()));
+    let quoted = "About src/a.rs:3, in the staged changes:\n\n```rs\nlet hay = 1;\n```\n\n\
+                  About src/b.rs:9, in the staged changes:\n\n```rs\nlet needle = 2;\n```\n\n\
+                  Why two?";
+    let sent = item("old-100", chat::Role::User, text(quoted));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history.before = 36;
+        snapshot.history.after = 164;
+        snapshot.items = (36..164)
+            .map(|index| match index {
+                100 => sent.clone(),
+                _ => presentation_text(&format!("old-{index}"), "hay"),
+            })
+            .collect();
+    });
+    preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+    drop(find_navigation::settle_current_find_for_test(
+        &mut app, target,
+    ));
+    let runtime = chat_runtime(&app, card);
+    assert!(find_navigation::lands_on_for_test(runtime, "old-100"));
+    assert_eq!(runtime.open_quote(&sent), Some(1));
+    assert!(!runtime.row_expanded(&sent), "its question stays as it was");
+}
+
 #[test]
 fn a_match_that_is_not_reached_says_so_until_it_is_tried_again() {
     let (mut app, card, target, handle) = history_app();
@@ -10680,7 +10718,7 @@ fn child_find_ownership_follows_window_pruning_and_preserves_manual_choices() {
         + runtime
             .child_unfolded
             .get("same-child")
-            .map_or(0, HashSet::len);
+            .map_or(0, |unfolded| unfolded.len());
     assert!(
         choices <= 4098,
         "the existing choice budget prunes retired windows"
@@ -11787,6 +11825,7 @@ fn selected_presentation_bounds_child_disclosure_history_without_crossing_transc
         .child_unfolded
         .get_mut("long-running-child")
         .unwrap()
+        .edit()
         .extend((0..2048).map(|index| format!("retired-item-{index}#body")));
     snapshot.generation += 1;
     handle.publish_snapshot_for_test(snapshot);
@@ -14515,7 +14554,11 @@ pub(in crate::app) fn submit(app: &mut Cagents, card: CardId) {
     submit_target(app, target);
 }
 
-fn settle_first_start_checkpoint(app: &mut Cagents, card: CardId, mut task: Task<Message>) {
+pub(super) fn settle_first_start_checkpoint(
+    app: &mut Cagents,
+    card: CardId,
+    mut task: Task<Message>,
+) {
     if matches!(
         app.cards.get(&card),
         Some(CardRuntime::Chat(runtime)) if runtime.draft_permission.checking_start.is_some()
@@ -16984,7 +17027,7 @@ fn open_session(app: &mut Cagents, directory: &Path) {
 }
 
 /// Gives `app` a session writer on a fresh store at `path`, for `boot`.
-fn open_session_at(app: &mut Cagents, path: PathBuf, boot: &str) {
+pub(super) fn open_session_at(app: &mut Cagents, path: PathBuf, boot: &str) {
     let (writer, _) =
         crate::session::SessionRuntime::open(path, crate::model::BootId::new(boot)).unwrap();
     app.session = Some(writer);

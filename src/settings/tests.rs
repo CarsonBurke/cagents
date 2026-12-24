@@ -1694,6 +1694,8 @@ fn revision_8_moves_shortcuts_still_on_their_default_off_shift() {
         let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
         document.insert("shortcut_defaults_revision".into(), 7.into());
         let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        // Quick chat came later, onto the account picker's old default.
+        shortcuts.remove("quick_chat");
         for (action, old, _) in revision_7 {
             shortcuts.insert(action.into(), vec![old].into());
         }
@@ -2142,8 +2144,8 @@ fn turning_an_experiment_on_restores_its_unbound_shortcuts_default_where_free() 
 }
 
 /// macOS's account picker moved off `Cmd+Shift+A` at revision 9 and off
-/// `Cmd+A`, Select All, at revision 10, and neither chord it left is held
-/// in the table that replaced it.
+/// `Cmd+A`, Select All, at revision 10. Nothing holds `Cmd+A` since, and
+/// `Cmd+Shift+A` went to quick chat.
 #[test]
 fn macos_retires_the_account_pickers_earlier_chords() {
     let retired = |revision| {
@@ -2157,14 +2159,13 @@ fn macos_retires_the_account_pickers_earlier_chords() {
     assert_eq!(retired(10), ["Cmd+A"]);
     let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
     assert_eq!(mac.chat_account, ["Cmd+E"]);
-    for old in ["Cmd+Shift+A", "Cmd+A"] {
-        assert!(
-            mac.actions()
-                .iter()
-                .all(|chords| !chords.iter().any(|chord| chord == old)),
-            "no macOS default holds the retired {old}"
-        );
-    }
+    assert_eq!(mac.quick_chat, ["Cmd+Shift+A"]);
+    assert!(
+        mac.actions()
+            .iter()
+            .all(|chords| !chords.iter().any(|chord| chord == "Cmd+A")),
+        "no macOS default holds the retired Cmd+A"
+    );
     assert_eq!(
         mac.fault_on(ShortcutPlatform::MacOs).map(|f| f.action),
         None
@@ -4882,6 +4883,47 @@ fn an_older_table_keeps_its_own_use_of_the_open_candidates_chord() {
             assert!(loaded.keyboard_shortcuts.open_candidates.is_empty());
         } else {
             assert_eq!(loaded.keyboard_shortcuts.open_candidates, chord);
+        }
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+    }
+}
+
+/// Quick chat has a chord of its own on each platform. A table from before
+/// it existed keeps a chord it bound to something else, and takes the new
+/// default only where it is free.
+#[test]
+fn quick_chat_takes_its_chord_only_where_it_is_free() {
+    let linux = KeyboardShortcuts::for_platform(ShortcutPlatform::Linux);
+    let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
+    assert_eq!(linux.quick_chat, ["Ctrl+Shift+A"]);
+    assert_eq!(mac.quick_chat, ["Cmd+Shift+A"]);
+    assert_eq!(
+        linux.fault_on(ShortcutPlatform::Linux).map(|f| f.action),
+        None
+    );
+    assert_eq!(
+        mac.fault_on(ShortcutPlatform::MacOs).map(|f| f.action),
+        None
+    );
+
+    let chord = KeyboardShortcuts::default().quick_chat;
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for taken in [false, true] {
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("quick_chat");
+        if taken {
+            shortcuts.insert("new_terminal".into(), chord.clone().into());
+        }
+        fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        if taken {
+            assert_eq!(loaded.keyboard_shortcuts.new_terminal, chord);
+            assert!(loaded.keyboard_shortcuts.quick_chat.is_empty());
+        } else {
+            assert_eq!(loaded.keyboard_shortcuts.quick_chat, chord);
         }
         save(&path, &loaded).unwrap();
         assert_eq!(load(&path).unwrap(), loaded);

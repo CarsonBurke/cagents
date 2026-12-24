@@ -111,6 +111,17 @@ impl PartialEq for Highlight {
 }
 
 impl Highlight {
+    /// Draws each line of `text` whole, in the colour `tone` gives it.
+    pub fn lines(text: &str, tone: impl Fn(&str) -> Option<iced::Color>) -> Self {
+        let mut writer = Writer::default();
+        let mut end = 0;
+        for line in text.split_inclusive('\n') {
+            end += line.len();
+            writer.push(end, &Span::new("").color_maybe(tone(line)));
+        }
+        writer.finish()
+    }
+
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }

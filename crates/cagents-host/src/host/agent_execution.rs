@@ -2689,6 +2689,7 @@ pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
         Err(error) => tracing::error!(%error, "cannot publish agent execution changes"),
     }
     drop(registry);
+    super::unfinished::runs_changed(host);
     super::automations::wake(host);
     if let Some(work) = host.services().work() {
         work.agents_changed();

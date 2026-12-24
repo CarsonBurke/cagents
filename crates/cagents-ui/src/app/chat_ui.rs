@@ -159,6 +159,7 @@ mod close_refusal;
 pub(in crate::app) use close_refusal::{close_refusal_dismiss_id, close_refusal_end_id};
 mod closed_draft;
 mod commands;
+pub(in crate::app) mod composer_box;
 use commands::ChosenModel;
 mod completion;
 mod composer_history;
@@ -4564,6 +4565,10 @@ pub(super) struct Runtime {
     /// Images whose `[Image N]` reference an edit took out of the draft,
     /// which the edit that puts it back returns; see [`draft_images`].
     detached_attachments: Vec<draft_images::Detached>,
+    /// Whether the draft's images stand above its text, as they do in the
+    /// new-chat box, rather than where the text names them. The text then
+    /// names none.
+    pictures_above: bool,
     /// Occurrences of inline image tokens in the current draft.
     reference_counts: Option<draft_images::ReferenceCounts>,
     /// Undo and redo for the composer's text, and with it the images its
@@ -4596,7 +4601,7 @@ pub(super) struct Runtime {
     /// Each child's own disclosures, stamped separately so pruning departed
     /// children never disturbs the selected child's.
     child_expanded: HashMap<String, Revised<HashSet<String>>>,
-    child_unfolded: HashMap<String, HashSet<String>>,
+    child_unfolded: HashMap<String, Revised<HashSet<String>>>,
     /// Coordination card parts shown in full, as `{item id}#{part}`.
     unfolded: Revised<HashSet<String>>,
     answers: view::Answers,

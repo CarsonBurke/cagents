@@ -611,6 +611,7 @@ impl Cagents {
         if draft && self.pane_transfer_pending(target.card) {
             return self.decline_send(target, SendRefusal::PaneMoving, PANE_MOVING);
         }
+        let in_box = self.quick_chat.shown_card() == Some(target.card);
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
@@ -648,6 +649,12 @@ impl Cagents {
                 }
             }
             return Task::none();
+        }
+        // The box's pictures are all in by now, and the message goes as one
+        // written in a pane does.
+        if runtime.pictures_above && !in_box {
+            runtime.name_pictures();
+            runtime.show_pictures_above(false);
         }
         if let Some(sent) = self.send_plan_changes(target) {
             return sent;

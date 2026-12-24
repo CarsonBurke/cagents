@@ -1696,3 +1696,193 @@ fn a_navigation_without_a_slot_waits_for_it() {
     assert!(matches!(reply, Action::FindIndexed(..)));
     assert!(!navigation(&mut app).1);
 }
+
+/// Where Find goes for the match the reader is at: the block and the byte in it.
+fn landing(app: &mut Cagents, target: Target) -> Option<(u64, usize)> {
+    let intent = app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .find_navigation
+        .guard();
+    let task = app.resume_find_navigation(target, intent, false);
+    let Action::FindIndexed(_, _, _, _, result) = finish_indexing_for_test(app, task) else {
+        panic!("the catalog's reply")
+    };
+    let hit = result.unwrap().take().unwrap().unwrap()?;
+    Some((hit.identity, hit.byte))
+}
+
+/// The reader's own message as the conversation shown now holds it.
+fn asked(runtime: &Runtime) -> Arc<chat::Item> {
+    raw_items(runtime)
+        .iter()
+        .find(|item| item.id == "sent" && item.role == chat::Role::User)
+        .cloned()
+        .expect("the message is shown")
+}
+
+/// A match in what a message quotes opens that quote; one in its question
+/// opens the question. The quote the reader had open comes back.
+#[test]
+fn find_opens_the_quote_or_the_question_a_match_is_in() {
+    let quote = |file: &str, code: &str| {
+        format!("About {file}:3, in the staged changes:\n\n```diff\n{code}\n```\n\n")
+    };
+    let question = format!("{}I wonder.", "One line of a long question.\n".repeat(20));
+    let sent = Arc::new(chat::Item {
+        id: "sent".into(),
+        role: chat::Role::User,
+        content: ItemContent::Text {
+            text: format!(
+                "{}{}{question}",
+                quote("src/a.rs", "+let apple = 1;"),
+                quote("src/b.rs", " let fig = 1;\n-let pear = 2;")
+            ),
+            thinking: false,
+            phase: Default::default(),
+        },
+        at: None,
+        started_at: None,
+    });
+    let same_id = Arc::new(chat::Item {
+        id: "sent".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "echo ok".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: "ok".into(),
+        },
+        at: None,
+        started_at: None,
+    });
+    let mut earlier = (*sent).clone();
+    earlier.id = "earlier".into();
+    if let ItemContent::Text { text, .. } = &mut earlier.content {
+        *text = "Check the status.".into();
+    }
+    let earlier = Arc::new(earlier);
+    for (scope, items, child) in [
+        ("the conversation", vec![sent.clone()], false),
+        (
+            "a row that shares its ID",
+            vec![same_id.clone(), sent.clone()],
+            false,
+        ),
+        (
+            "a row of an earlier turn that shares its ID",
+            vec![earlier, same_id, sent.clone()],
+            false,
+        ),
+        ("a subagent", vec![sent.clone()], true),
+    ] {
+        let (mut app, target, handle) = runtime("unrelated");
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        if child {
+            snapshot.subagents = vec![chat::Subagent {
+                id: "child".into(),
+                kind: "reviewer".into(),
+                description: "Scoped child".into(),
+                status: chat::ToolStatus::Succeeded,
+                model: None,
+                waiting: false,
+                detail: String::new(),
+                background: true,
+                items,
+            }];
+        } else {
+            snapshot.items = items;
+        }
+        handle.publish_snapshot_for_test(snapshot);
+        app.chat_runtime_mut(target).unwrap().refresh();
+        if child {
+            drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("child".into()))));
+        }
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        preparation::drain_fixture(runtime);
+        let row = runtime.row_target(&asked(runtime));
+        let press = |app: &mut Cagents, index| {
+            let part = prompt::quote_part(index);
+            drop(app.handle_chat_ui(Action::Unfold(target, row.clone(), part)));
+        };
+        let search = |app: &mut Cagents, query: &str| {
+            drop(find_for_test(app, target, query.into()));
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            preparation::drain_fixture(runtime);
+            let sent = asked(runtime);
+            (runtime.open_quote(&sent), runtime.row_expanded(&sent))
+        };
+        let block = |path: &[u32]| selection::logical_identity("sent", path);
+        press(&mut app, 0);
+
+        assert_eq!(search(&mut app, "pear"), (Some(1), false), "{scope}");
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(runtime.find_matches.len(), 1, "{scope}");
+        let lines = runtime.prepared_prompt(&asked(runtime)).unwrap().quotes[1]
+            .code()
+            .clone();
+        let quoted = block(&prompt::quote_path(1));
+        assert!(tool_uncapped(target, quoted, &lines), "{scope}");
+        assert_eq!(
+            landing(&mut app, target),
+            Some((quoted, lines.find("pear").unwrap())),
+            "{scope}"
+        );
+
+        // The reader's own quote is back for the next query.
+        assert_eq!(search(&mut app, "wonder"), (Some(0), true), "{scope}");
+        assert_eq!(
+            landing(&mut app, target),
+            Some((block(&[2]), question.find("wonder").unwrap())),
+            "{scope}"
+        );
+
+        // The chip names what the lines are of: nothing has to open.
+        assert_eq!(search(&mut app, "staged"), (Some(0), false), "{scope}");
+        assert_eq!(search(&mut app, ""), (Some(0), false), "{scope}");
+
+        // Folding what the search opened is the reader's choice.
+        assert_eq!(search(&mut app, "pear"), (Some(1), false), "{scope}");
+        press(&mut app, 1);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(runtime.open_quote(&asked(runtime)), None, "{scope}");
+        assert_eq!(search(&mut app, ""), (None, false), "{scope}");
+    }
+}
+
+/// Going to another match folds the quote the last one was in.
+#[test]
+fn stepping_from_a_match_in_a_quote_folds_it() {
+    let (mut app, target, handle) = runtime("The apple is counted once.");
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    let mut sent = (*snapshot.items[0]).clone();
+    sent.id = "sent".into();
+    sent.role = chat::Role::User;
+    if let ItemContent::Text { text, .. } = &mut sent.content {
+        *text =
+            "About src/a.rs:3, in the staged changes:\n\n```rs\nlet apple = 1;\n```\n\nWhy one?"
+                .into();
+    }
+    snapshot.items.insert(0, Arc::new(sent));
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    drop(find_for_test(&mut app, target, "apple".into()));
+    let mut landed = Vec::new();
+    for _ in 0..4 {
+        drop(step_for_test(&mut app, target, true));
+        drop(settle_current_find_for_test(&mut app, target));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let there = lands_on_for_test(runtime, "sent");
+        assert_eq!(runtime.open_quote(&asked(runtime)), there.then_some(0));
+        landed.push(there);
+    }
+    assert!(landed.contains(&true) && landed.contains(&false));
+}

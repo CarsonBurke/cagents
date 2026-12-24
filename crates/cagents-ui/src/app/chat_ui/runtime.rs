@@ -261,6 +261,9 @@ impl Runtime {
     /// The numbers of the draft's images, which the caret and selection keep
     /// whole; `None` while it holds none.
     pub(in crate::app) fn live_references(&self) -> Option<HashSet<u64>> {
+        if self.pictures_above {
+            return None;
+        }
         let live = draft_images::live_numbers(&self.attachments);
         (!live.is_empty()).then_some(live)
     }
@@ -311,9 +314,96 @@ impl Runtime {
     }
 
     pub(in crate::app) fn refresh_reference_counts(&mut self) {
-        self.reference_counts =
-            draft_images::tracked(&self.attachments, &self.detached_attachments)
-                .then(|| draft_images::ReferenceCounts::read(&self.composer));
+        self.reference_counts = (!self.pictures_above
+            && draft_images::tracked(&self.attachments, &self.detached_attachments))
+        .then(|| draft_images::ReferenceCounts::read(&self.composer));
+    }
+
+    /// Stands the draft's images above its text, or back where the text
+    /// names them.
+    pub(in crate::app) fn show_pictures_above(&mut self, above: bool) {
+        self.pictures_above = above;
+        self.refresh_reference_counts();
+        self.thumbnails.show_pictures(above);
+        self.sync_thumbnails();
+    }
+
+    /// Names the images standing above the text in it, as every agent is
+    /// sent them: on a line before the words, or after a command, which has
+    /// to come first.
+    pub(in crate::app) fn name_pictures(&mut self) {
+        if !self.pictures_above {
+            return;
+        }
+        let text = self.composer.words();
+        let tokens: Vec<_> = self
+            .attachments
+            .iter()
+            .filter_map(|image| image.reference.as_ref())
+            .map(chat::ImageReference::token)
+            .collect();
+        let missing: Vec<_> = tokens
+            .iter()
+            .filter(|token| !text.contains(*token))
+            .map(String::as_str)
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let names = missing.join(" ");
+        // How far the names the text starts with go: one that came later
+        // follows them.
+        let mut words = &text[..];
+        while let Some(rest) = tokens
+            .iter()
+            .find_map(|token| words.trim_start_matches(' ').strip_prefix(token.as_str()))
+        {
+            words = rest;
+        }
+        let named = text.len() - words.len();
+        let started = self.composer.selection_span();
+        self.composer.perform(text_editor::Action::Move(
+            text_editor::Motion::DocumentStart,
+        ));
+        let names = if text.trim_start().starts_with(completion::COMMAND_SIGIL) {
+            self.composer
+                .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+            format!(" {names}")
+        } else if named != 0 {
+            attachment_draft::move_to(
+                &mut self.composer,
+                text_editor::Cursor {
+                    position: text_editor::Position {
+                        line: 0,
+                        column: named,
+                    },
+                    selection: None,
+                },
+            );
+            format!(" {names}")
+        } else if text.trim().is_empty() {
+            names
+        } else {
+            format!("{names}\n")
+        };
+        let Some(change) = attachment_draft::edit(
+            &mut self.composer,
+            text_editor::Edit::Paste(Arc::new(names)),
+        ) else {
+            return;
+        };
+        self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
+        if let Some(mapped) = attachment_draft::mapped(started, &change) {
+            attachment_draft::move_to(&mut self.composer, mapped);
+        }
+        self.composer_undo.record(
+            change,
+            crate::editor_history::EditKind::Other,
+            started,
+            self.composer.cursor(),
+            std::time::Instant::now(),
+        );
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Which tracked images are named before a bulk draft operation.
@@ -594,6 +684,7 @@ impl Runtime {
         let token = attachment
             .reference
             .as_ref()
+            .filter(|_| !self.pictures_above)
             .map(|reference| reference.token());
         if !token.is_some_and(|token| self.remove_image_token(&token)) {
             let Some(removed) = draft_images::remove(&mut self.attachments, index) else {
@@ -1995,6 +2086,7 @@ impl Runtime {
             revision: 0,
             attachments: Vec::new(),
             detached_attachments: Vec::new(),
+            pictures_above: false,
             reference_counts: None,
             composer_undo: draft_images::History::new(),
             caret_reference: None,
@@ -3359,7 +3451,7 @@ impl Runtime {
         }
         let key = self.cache_key(item);
         let unfolded = match &self.selected_subagent {
-            Some(child) => self.child_unfolded.get(child),
+            Some(child) => self.child_unfolded.get(child).map(|set| &**set),
             None => Some(&*self.unfolded),
         };
         unfolded.is_some_and(|set| {
@@ -3499,8 +3591,78 @@ impl Runtime {
 
     /// Which of the quotes in the reader's own message `item` shows its lines.
     pub(super) fn open_quote(&self, item: &chat::Item) -> Option<usize> {
-        let quotes = &self.prepared_prompt(item)?.quotes;
-        (0..quotes.len()).find(|index| self.row_part_unfolded(item, &prompt::quote_part(*index)))
+        let quotes = self.prepared_prompt(item)?.quotes.len();
+        // One a search opened covers the reader's own until the search ends.
+        (0..quotes)
+            .find(|index| self.find_opened_part(item, &prompt::quote_part(*index)))
+            .or_else(|| {
+                (0..quotes).find(|index| self.row_part_unfolded(item, &prompt::quote_part(*index)))
+            })
+    }
+
+    /// Whether Find, not the reader, unfolded `part` of `item`'s row.
+    fn find_opened_part(&self, item: &chat::Item, part: &str) -> bool {
+        if requires_row_identity(&self.colliding_row_ids, &item.id) {
+            return self
+                .find_unfolded_rows
+                .iter()
+                .any(|(row, open)| open == part && self.owns_row(row, item));
+        }
+        let disclosure = match &self.selected_subagent {
+            Some(child) => self.child_find_disclosure.get(child),
+            None => Some(&self.find_disclosure),
+        };
+        disclosure.is_some_and(|found| found.opened_part(&self.fold_key(item, part)))
+    }
+
+    /// Shows the lines of the `index`th quote in the reader's own message
+    /// `item`, or folds them again. A message shows one of its quotes at a
+    /// time, so any other gives way, whether the reader or a search opened it.
+    pub(super) fn toggle_quote(&mut self, item: &chat::Item, index: usize) {
+        let Some(prompt) = self.prepared_prompt(item) else {
+            return;
+        };
+        let parts: Vec<_> = (0..prompt.quotes.len()).map(prompt::quote_part).collect();
+        let opens = (self.open_quote(item) != Some(index))
+            .then(|| parts.get(index))
+            .flatten();
+        self.find_navigation.cancel();
+        if self.selected_subagent.is_none() {
+            self.ensure_disclosure_synced();
+        }
+        if requires_row_identity(&self.colliding_row_ids, &item.id) {
+            let row = self.row_target(item);
+            let quote = |(owner, part): &(RowTarget, String)| owner == &row && parts.contains(part);
+            for unfolded in [&mut self.row_unfolded, &mut self.find_unfolded_rows] {
+                if unfolded.iter().any(quote) {
+                    unfolded.edit().retain(|choice| !quote(choice));
+                }
+            }
+            if let Some(part) = opens {
+                self.row_unfolded.edit().insert((row, part.clone()));
+            }
+        } else {
+            let keys: Vec<_> = parts.iter().map(|part| self.fold_key(item, part)).collect();
+            let opens = opens.map(|part| self.fold_key(item, part));
+            let (unfolded, found) = match &self.selected_subagent {
+                Some(child) => (
+                    self.child_unfolded.entry(child.clone()).or_default(),
+                    self.child_find_disclosure.get_mut(child),
+                ),
+                None => (&mut self.unfolded, Some(&mut self.find_disclosure)),
+            };
+            if let Some(found) = found {
+                for key in &keys {
+                    found.manual_part(key);
+                }
+            }
+            let unfolded = unfolded.edit();
+            for key in &keys {
+                unfolded.remove(key);
+            }
+            unfolded.extend(opens);
+        }
+        self.note_disclosure_item(item);
     }
 
     pub(in crate::app) fn row_unfolded_parts<'a>(
@@ -3932,7 +4094,7 @@ impl Runtime {
             .and_then(|id| self.child_expanded.get(id))
             .unwrap_or(&self.expanded);
         let unfolded = match context.as_ref() {
-            Some(id) => self.child_unfolded.get(id),
+            Some(id) => self.child_unfolded.get(id).map(|set| &**set),
             None => Some(&*self.unfolded),
         };
         let is_parent = context.is_none();
