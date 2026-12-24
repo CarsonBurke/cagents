@@ -1524,6 +1524,7 @@ impl Codex {
                 };
                 let turn = &params["turn"];
                 let turn_id = string(turn, "id")?;
+                self.reroute_notice = None;
                 if method == "turn/started" {
                     self.idle_retirement.refresh_goal();
                     let same_model_turn = self.model_turn.as_deref() == Some(turn_id);
@@ -2108,7 +2109,11 @@ impl Codex {
                     );
                     self.running_model = Some(used.to_owned());
                     self.active_model_event(&mut step);
-                    step.events.push(session_notice(notice));
+                    let notice = session_notice(notice);
+                    if let Event::Item(item) = &notice {
+                        self.reroute_notice = Some(item.clone());
+                    }
+                    step.events.push(notice);
                 }
             }
             "hook/started" => self.hook_started(params),
@@ -2123,18 +2128,29 @@ impl Codex {
                     .as_str()
                     .or_else(|| params["summary"].as_str())
                     .filter(|text| !text.trim().is_empty());
-                let mut message = summary
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| params.to_string());
-                if summary.is_some() {
-                    for key in ["details", "path"] {
-                        if let Some(text) = params[key].as_str().filter(|text| !text.is_empty()) {
-                            message.push_str("\n\n");
-                            message.push_str(text);
+                if method == "warning"
+                    && let Some(mut notice) = self.reroute_notice.take()
+                    && let Some(access) = summary.and_then(regain_access)
+                    && let ItemContent::Text { text, .. } = &mut notice.content
+                {
+                    text.push(' ');
+                    text.push_str(access);
+                    step.events.push(Event::Item(notice));
+                } else {
+                    let mut message = summary
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| params.to_string());
+                    if summary.is_some() {
+                        for key in ["details", "path"] {
+                            if let Some(text) = params[key].as_str().filter(|text| !text.is_empty())
+                            {
+                                message.push_str("\n\n");
+                                message.push_str(text);
+                            }
                         }
                     }
+                    step.events.push(session_notice(message));
                 }
-                step.events.push(session_notice(message));
             }
             // The turn's cumulative diff restates the file changes its own
             // items show; only the files none of them edited are its own.

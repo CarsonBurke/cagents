@@ -765,6 +765,7 @@ fn create_inner(
             effective_model: None,
             effective_reasoning: None,
             running_model: None,
+            reroute_notice: None,
             running_reasoning: None,
             model_turn: None,
             model_turn_settled: false,
@@ -1285,6 +1286,9 @@ struct Codex {
     effective_model: Option<String>,
     effective_reasoning: Option<String>,
     running_model: Option<String>,
+    /// What this turn said of its move to another model, until the warning
+    /// Codex sends with it completes it.
+    reroute_notice: Option<Item>,
     running_reasoning: Option<String>,
     /// Exact turn owning the displayed model, independent of the pricing
     /// estimator's provisional request matching.
@@ -1552,6 +1556,22 @@ fn unloaded_notice_id(child: &str) -> String {
 /// cannot move an old notice to the end or overwrite a previous one.
 fn session_notice(text: String) -> Event {
     transcript_notice("codex-notice", text)
+}
+
+/// How to get the chosen model back, with its link, from the warning Codex
+/// sends right after it moved a turn to another model. The rest says again
+/// that it moved, naming models that are fixed in its text rather than the
+/// ones it used. `None` for any other text.
+fn regain_access(warning: &str) -> Option<&str> {
+    let (used, access) = warning
+        .strip_prefix(
+            "Your account was flagged for potentially high-risk cyber activity and this request was routed to ",
+        )?
+        .split_once(" as a fallback. ")?;
+    (!used.contains(char::is_whitespace)
+        && access.starts_with("To regain access to ")
+        && access.contains("https://"))
+    .then_some(access)
 }
 
 fn transcript_notice(id_prefix: &str, text: String) -> Event {

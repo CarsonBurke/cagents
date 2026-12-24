@@ -9768,6 +9768,72 @@ fn a_turn_codex_reroutes_to_another_model_says_so() {
     assert!(said(adapter.receive(rerouted).unwrap()).is_empty());
 }
 
+/// Codex's own warning follows a reroute and names fixed models. Only how to
+/// get the model back is taken from it, into the notice already shown; any
+/// other warning is shown whole.
+#[test]
+fn a_reroute_and_its_warning_are_one_notice() {
+    let access = "To regain access to fixed-model, apply for trusted access: https://example.com/access or learn more: https://example.com/safety";
+    let paired = format!(
+        "Your account was flagged for potentially high-risk cyber activity and this request was routed to fixed-fallback as a fallback. {access}"
+    );
+    let warning = |text: &str| json!({"method":"warning","params":{"threadId":"thread-exact","message":text}});
+    let rerouted = json!({"method":"model/rerouted","params":{
+        "threadId":"thread-exact","turnId":"chosen","fromModel":"override-model",
+        "toModel":"safer-model","reason":"highRiskCyberActivity"}});
+    let started = || {
+        let (mut adapter, request) = active_model_turn_fixture();
+        adapter
+            .receive(json!({"id":request,"result":{"turn":{"id":"chosen"}}}))
+            .unwrap();
+        adapter
+            .receive(active_model_turn_started("chosen"))
+            .unwrap();
+        adapter
+    };
+    let notice = |adapter: &mut Codex, frame: Value| {
+        let mut said = adapter
+            .receive(frame)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Item(Item {
+                    id,
+                    content: ItemContent::Text { text, .. },
+                    ..
+                }) => Some((id, text)),
+                _ => None,
+            });
+        let notice = said.next().expect("a notice");
+        assert!(said.next().is_none());
+        notice
+    };
+
+    let mut adapter = started();
+    let (moved, text) = notice(&mut adapter, rerouted.clone());
+    assert_eq!(
+        notice(&mut adapter, warning(&paired)),
+        (moved, format!("{text} {access}"))
+    );
+    // It completes one notice only.
+    assert_eq!(notice(&mut adapter, warning(&paired)).1, paired);
+
+    let mut adapter = started();
+    let (moved, _) = notice(&mut adapter, rerouted.clone());
+    let (other, text) = notice(&mut adapter, warning("Something else went wrong."));
+    assert_ne!(other, moved);
+    assert_eq!(text, "Something else went wrong.");
+
+    // Nor is it paired with an earlier turn's, or shortened without one.
+    let mut adapter = started();
+    notice(&mut adapter, rerouted);
+    adapter
+        .receive(active_model_turn_completed("chosen"))
+        .unwrap();
+    assert_eq!(notice(&mut adapter, warning(&paired)).1, paired);
+}
+
 #[test]
 fn active_model_turn_default_reset_sends_null_for_the_next_accepted_turn() {
     let (mut adapter, request) = active_model_turn_fixture();
