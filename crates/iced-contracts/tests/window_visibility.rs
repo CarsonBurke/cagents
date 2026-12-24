@@ -75,11 +75,11 @@ fn only_an_occluded_to_visible_transition_asks_for_a_draw() {
 // Several updates can arrive between two frames, as from agents that stream at
 // once. Each leaves the interface to the next frame, which builds it once.
 #[test]
-fn a_presented_window_leaves_its_interface_to_the_next_frame() {
+fn a_window_leaves_its_interface_to_the_next_frame() {
     let mut visibility = Visibility::default();
     assert!(
-        !visibility.defers_interface(false),
-        "a first frame waits for no other"
+        visibility.defers_interface(false),
+        "nothing shows an interface before the first frame"
     );
     visibility.presented();
     assert!(visibility.defers_interface(false));
@@ -114,6 +114,7 @@ fn a_presented_window_leaves_its_interface_to_the_next_frame() {
 #[test]
 fn a_window_that_fits_its_content_is_rebuilt_with_each_update() {
     let mut visibility = Visibility::default();
+    assert!(!visibility.defers_interface(true));
     visibility.presented();
     assert!(!visibility.defers_interface(true));
 
@@ -195,7 +196,8 @@ fn occluded_window_defers_rebuilds_and_preserves_cache_until_visible() {
     let mut deferred: FxHashMap<u32, Cache> = FxHashMap::default();
     let mut builds = 0u32;
 
-    // Before first present, even an occluded window must build immediately.
+    // Before its first present, even an occluded window owes a frame, which
+    // builds its interface.
     assert!(!vis.set_occluded(true));
     assert!(!vis.skips_frames());
     let mut built: FxHashMap<u32, Built> =

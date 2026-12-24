@@ -100,6 +100,8 @@ pub enum Action {
     /// none when they couldn't be found, which keeps those already listed.
     DraftSkills(Target, chat::Launch, Option<Vec<chat::Skill>>),
     DraftPermissionResolved(Target, u64, DraftPermissionReading),
+    /// The model a draft's provider settings name for this launch.
+    DraftModelConfigured(Target, chat::Launch, Result<Option<String>, String>),
     RefreshDraftPermissions,
     /// Opens or closes the account choice.
     AccountPicker(Target, bool),
@@ -199,6 +201,10 @@ pub enum Action {
         Box<LocalDraftStartPermission>,
         LocalDraftPermissionResolution,
     ),
+    /// What the project a draft is about to start in brings was read.
+    ProjectTrustChecked(Box<project_trust::Checked>),
+    /// The person chose whether to trust the project a draft asks about.
+    AnswerProjectTrust(Target, bool),
     /// Explicitly continue a settled saved-history reader in this same pane.
     /// Restoring a pane never acquires this launch permission.
     ResumeSaved(Target),
@@ -875,6 +881,7 @@ impl Action {
             | Self::DetailColoured(target, ..)
             | Self::LocalPromptPrepared(target, ..)
             | Self::DraftPermissionResolved(target, ..)
+            | Self::DraftModelConfigured(target, ..)
             | Self::ThumbnailLoaded(target, ..)
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
@@ -959,6 +966,7 @@ impl Action {
             Self::AccountRestored(..) => "AccountRestored",
             Self::DraftSkills(..) => "DraftSkills",
             Self::DraftPermissionResolved(..) => "DraftPermissionResolved",
+            Self::DraftModelConfigured(..) => "DraftModelConfigured",
             Self::RefreshDraftPermissions => "RefreshDraftPermissions",
             Self::AccountPicker(..) => "AccountPicker",
             Self::ScopePicker(..) => "ScopePicker",
@@ -1002,6 +1010,8 @@ impl Action {
             Self::DraftStartCheckpointed(..) => "DraftStartCheckpointed",
             Self::DeviceDraftStartPermissionChecked(..) => "DeviceDraftStartPermissionChecked",
             Self::LocalDraftStartPermissionChecked(..) => "LocalDraftStartPermissionChecked",
+            Self::ProjectTrustChecked(..) => "ProjectTrustChecked",
+            Self::AnswerProjectTrust(..) => "AnswerProjectTrust",
             Self::ResumeSaved(..) => "ResumeSaved",
             Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
             Self::CopyClosedDraft(..) => "CopyClosedDraft",
@@ -1286,7 +1296,9 @@ impl Action {
                 | Self::HistoryResumeCheckpointed(..)
                 | Self::DeviceDraftStartPermissionChecked(..)
                 | Self::LocalDraftStartPermissionChecked(..)
+                | Self::ProjectTrustChecked(..)
                 | Self::DraftPermissionResolved(..)
+                | Self::DraftModelConfigured(..)
                 | Self::RefreshDraftPermissions
                 | Self::FindAvailable
                 | Self::FindGroups(..)

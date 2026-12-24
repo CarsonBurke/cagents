@@ -2520,6 +2520,41 @@ pub(super) fn drain_fixture_within(runtime: &mut Runtime, limit: usize) {
     panic!("fixture preparation did not quiesce");
 }
 
+/// Parses the messages the application's parsers would take next among those
+/// `runtimes` wait for, one for each parser, for the caller to install.
+#[cfg(all(test, feature = "measurements"))]
+pub(super) fn parse_next_for_test<'a>(
+    runtimes: impl Iterator<Item = &'a Runtime>,
+) -> Vec<(Target, String, u64, Ready)> {
+    let mut waiting = runtimes
+        .flat_map(|runtime| {
+            let target = runtime.target;
+            runtime
+                .preparation
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.running)
+                .map(move |(id, entry)| {
+                    let rank = entry.shared.priority.load(Ordering::Relaxed);
+                    (rank, target, id, entry)
+                })
+        })
+        .collect::<Vec<_>>();
+    waiting
+        .sort_unstable_by(|(a, _, a_id, _), (b, _, b_id, _)| a.cmp(b).then_with(|| a_id.cmp(b_id)));
+    waiting.truncate(Pool::PARSERS);
+    waiting
+        .into_iter()
+        .map(|(_, target, id, entry)| {
+            let permit = Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .expect("a new semaphore has its permit");
+            let ready = Ready::new(execute(entry.shared.clone(), permit));
+            (target, id.clone(), entry.run, ready)
+        })
+        .collect()
+}
+
 /// Drive the production parser admission as the application's subscriptions
 /// do: every running entry starts at once, in the order the subscriptions
 /// list them. Results are installed on this thread in UI updates: each takes

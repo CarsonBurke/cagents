@@ -75,6 +75,11 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::ConfirmStageConflictMarkers { key, .. }
         | A::RequestAbortOperation { key, .. }
         | A::ConfirmAbortOperation { key, .. }
+        | A::StashesRead { key, .. }
+        | A::Stash { key }
+        | A::RestoreStash { key, .. }
+        | A::RequestDropStash { key, .. }
+        | A::ConfirmDropStash { key, .. }
         | A::ContinueOperation { key, .. }
         | A::SkipOperation { key, .. }
         | A::UndoDiscard { key }
@@ -669,6 +674,14 @@ mod tests {
         quiet(&mut app);
         assert!(app.open_resume_from(there, String::new()).is_some());
         assert!(refused(&app));
+        quiet(&mut app);
+        drop(
+            app.update(Message::Repository(RepositoryAction::OpenExternal {
+                card: there,
+                editor_id: "code".into(),
+            })),
+        );
+        assert!(refused(&app), "an editor would open this window's own copy");
         assert!(!app.resume_ui.open);
     }
 

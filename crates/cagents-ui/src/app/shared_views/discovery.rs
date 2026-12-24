@@ -973,6 +973,7 @@ mod tests {
         worktrees: 24,
         channels: 8,
         chats: 5,
+        side_by_side: 1,
         loose_terminals: 6,
         closed_cards: 16,
         historical_views: 1850,

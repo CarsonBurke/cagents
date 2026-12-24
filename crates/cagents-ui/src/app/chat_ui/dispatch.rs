@@ -838,6 +838,13 @@ impl Cagents {
                     }
                 }
             }
+            Action::DraftModelConfigured(target, launch, model) => {
+                if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                    runtime.configured_model.answer(&launch, model);
+                }
+                // What stands in for a model that isn't listed may be this.
+                self.note_draft_stand_ins(Some(target.card));
+            }
             Action::RefreshDraftPermissions => return self.refresh_draft_permissions(),
             Action::DraftSkills(target, launch, skills) => {
                 if let Some(runtime) = self.chat_card_runtime_mut(target)
@@ -1075,6 +1082,12 @@ impl Cagents {
             }
             Action::LocalDraftStartPermissionChecked(checked, result) => {
                 return self.local_draft_start_permission_checked(*checked, result);
+            }
+            Action::ProjectTrustChecked(checked) => {
+                return self.project_trust_checked(*checked);
+            }
+            Action::AnswerProjectTrust(target, trusted) => {
+                return self.answer_project_trust(target, trusted);
             }
             Action::ReadyAfterExitedQueue(target, source, messages, ready) => {
                 if matches!(self.chat_ui.phases.get(&target.card),
@@ -1380,6 +1393,7 @@ impl Cagents {
                 {
                     return self.reattach_now(target.card, Instant::now());
                 }
+                self.keep_unanswered_over_restart(target.card);
                 // Attaching again to an actor whose provider exited would only
                 // bring back the same stopped snapshot. Its conversation is
                 // resumed instead; the card keeps its transcript and draft
@@ -4282,10 +4296,7 @@ impl Cagents {
                 };
                 // The effort is a setting beside the model list, as fast mode
                 // is, so the picker stays open showing the level now chosen.
-                let Some(model) = runtime
-                    .chosen_model()
-                    .model(&runtime.snapshot)
-                    .filter(|model| model.id == model_id)
+                let Some(model) = runtime.effort_model().filter(|model| model.id == model_id)
                 else {
                     runtime.model_picker = None;
                     runtime.note_attempt(
@@ -4319,16 +4330,19 @@ impl Cagents {
                         runtime.note_attempt(refusal);
                         return Task::none();
                     }
+                    // Only the effort was chosen, so settings that name the
+                    // model go on naming it.
+                    let chosen = (!runtime.keeps_configured_model()).then(|| model.clone());
                     runtime.draft_model_chosen = true;
                     let snapshot = Arc::make_mut(&mut runtime.snapshot);
-                    snapshot.selected_model = Some(model.clone());
-                    snapshot.reasoning = reasoning.clone();
-                    draft_choice::set(
-                        &mut runtime.session,
-                        &(Some(model.clone()), reasoning.clone()),
-                    );
+                    snapshot.selected_model.clone_from(&chosen);
+                    snapshot.reasoning.clone_from(&reasoning);
+                    draft_choice::set(&mut runtime.session, &(chosen.clone(), reasoning.clone()));
                     let session = runtime.session.clone();
-                    let remember = self.remember_chat_model(provider, Some(model), reasoning);
+                    // An effort is remembered with a model, and none was chosen.
+                    let remember = chosen.map_or_else(Task::none, |model| {
+                        self.remember_chat_model(provider, Some(model), reasoning)
+                    });
                     self.replace_chat_conversation(target.card, session);
                     return Task::batch([self.save_snapshot_soon(), remember, refocus]);
                 }

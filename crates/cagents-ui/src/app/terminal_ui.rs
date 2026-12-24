@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(find.schedule_refresh(latest), None);
         assert!(find.begin_refresh(pending, latest));
         assert_eq!(find.searched_content, Some(latest));
-        assert!(find.background_results);
+        assert!(!find.unanswered);
         assert_eq!(find.schedule_refresh(latest), None);
         assert!(!find.begin_refresh(pending, latest));
         assert!(
@@ -426,7 +426,6 @@ mod tests {
                 request: 7,
                 matches: vec![matched(10), matched(20)].into(),
                 selected: 1,
-                background_results: true,
                 ..Find::default()
             },
         );
@@ -441,14 +440,123 @@ mod tests {
         assert_eq!(find.selected, 2);
         assert_eq!(find.matches[find.selected], matched(20));
         assert!(!find.focused);
-        assert!(!find.background_results);
 
         let find = app.terminal_ui.find.get_mut(&card).unwrap();
         find.request = 8;
-        find.background_results = true;
         app.terminal_search_results(card, 8, "needle".into(), vec![matched(30)], false);
         assert_eq!(app.terminal_ui.find[&card].selected, 0);
         assert_eq!(app.terminal_ui.find[&card].matches.len(), 1);
+    }
+
+    fn at(row: u64) -> crate::terminal::SearchMatch {
+        crate::terminal::SearchMatch {
+            start_row: row,
+            start_column: 0,
+            end_row: row,
+            end_column: 6,
+        }
+    }
+
+    /// A view of 20 rows from `top` in a terminal of 10,000 rows, the first
+    /// 100 of which are gone.
+    fn view(top: u64) -> crate::terminal::ScrollSnapshot {
+        crate::terminal::ScrollSnapshot {
+            total: 9_900,
+            offset: top - 100,
+            len: 20,
+            pruned: 100,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_search_starts_at_the_newest_match_in_view_or_above_it() {
+        let matches = [at(110), at(150), at(150), at(190)];
+        assert_eq!(nearest_match(&matches, 200), 3);
+        assert_eq!(nearest_match(&matches, 190), 2);
+        assert_eq!(nearest_match(&matches, 150), 0);
+        assert_eq!(nearest_match(&matches[3..], 120), 0);
+        assert_eq!(nearest_match(&[], 120), 0);
+    }
+
+    /// Asks `find` for something new with `top` the first row in view, and
+    /// answers with matches in `rows`: the row then shown.
+    fn ask(find: &mut Find, top: u64, rows: &[u64]) -> Option<u64> {
+        find.invalidate_refresh();
+        find.start_from(view(top));
+        find.matches = Arc::default();
+        find.selected = 0;
+        let matches = rows.iter().map(|row| at(*row)).collect();
+        find.take_matches(matches, 0).map(|found| found.start_row)
+    }
+
+    #[test]
+    fn each_search_starts_where_the_person_was_reading() {
+        let mut find = Find::default();
+        // The last search's word, then a slip, are only found far above.
+        assert_eq!(ask(&mut find, 9_980, &[400]), Some(400));
+        assert_eq!(ask(&mut find, 400, &[112]), Some(112));
+        assert_eq!(ask(&mut find, 112, &[112, 300, 8_900]), Some(8_900));
+
+        // Further letters move no further down than the view they began in.
+        let mut find = Find::default();
+        assert_eq!(ask(&mut find, 160, &[178, 179, 195]), Some(179));
+        assert_eq!(ask(&mut find, 179, &[178, 195]), Some(178));
+
+        // Where the person scrolls to is where they read now.
+        find.left_by(view(178));
+        assert_eq!(ask(&mut find, 5_000, &[178, 4_000, 8_900]), Some(4_000));
+    }
+
+    /// On another device the view arrives at a match a round trip later.
+    #[test]
+    fn a_view_yet_to_arrive_at_a_match_was_not_scrolled_by_the_person() {
+        let mut find = Find::default();
+        assert_eq!(ask(&mut find, 9_980, &[400]), Some(400));
+        find.left_by(view(400));
+        assert_eq!(ask(&mut find, 400, &[410, 8_900]), Some(8_900));
+        // The view still shows row 400 as the next letter comes.
+        assert_eq!(ask(&mut find, 400, &[410, 8_800]), Some(8_800));
+    }
+
+    #[test]
+    fn rewrapping_the_terminal_keeps_the_match_and_forgets_the_place() {
+        let content = |columns| SearchContent {
+            columns,
+            ..SearchContent::of(&output_snapshot(1))
+        };
+        let mut find = Find {
+            open: true,
+            query: "needle".into(),
+            ..Find::default()
+        };
+        find.start_from(view(9_980));
+        find.searched_content = Some(content(80));
+        find.take_matches(vec![at(110), at(500), at(9_000)], 0);
+        assert_eq!(find.selected, 2);
+        let pending = find.schedule_refresh(content(60)).unwrap();
+        assert!(find.begin_refresh(pending, content(60)));
+        let rows = vec![at(10_110), at(10_600), at(21_000)];
+        assert_eq!(find.take_matches(rows, 0), None);
+        assert_eq!(find.selected, 2);
+        assert_eq!((find.origin, find.shown), (None, None));
+    }
+
+    #[test]
+    fn a_refresh_shows_a_match_only_to_someone_still_waiting_for_one() {
+        let mut find = Find::default();
+        find.start_from(view(9_980));
+        // The refresh answers in place of the search it overtook.
+        assert_eq!(
+            find.take_matches(vec![at(110), at(9_000)], 0),
+            Some(at(9_000))
+        );
+        assert_eq!(find.selected, 1);
+        assert_eq!(find.take_matches(vec![at(9_000), at(9_990)], 0), None);
+        assert_eq!(find.selected, 0);
+        // The match is gone from the results: the next one stands for it.
+        assert_eq!(find.take_matches(vec![at(9_990), at(9_999)], 0), None);
+        assert_eq!(find.selected, 0);
     }
 
     #[test]
@@ -843,6 +951,14 @@ mod tests {
     }
 }
 
+/// The match a search starts at: the newest one above the row `below`, as a
+/// terminal is read from its end, or else the first one after it.
+fn nearest_match(matches: &[crate::terminal::SearchMatch], below: u64) -> usize {
+    matches
+        .partition_point(|found| found.start_row < below)
+        .saturating_sub(1)
+}
+
 /// Shows the row a match starts on, which may have moved since it was found.
 fn scroll_to_match(handle: &TerminalSurface, found: crate::terminal::SearchMatch) {
     let pruned = handle.snapshot().scroll.pruned;
@@ -865,7 +981,34 @@ pub(super) struct Find {
     searched_content: Option<SearchContent>,
     refresh_generation: u64,
     refresh_pending: Option<u64>,
-    background_results: bool,
+    /// A search the person asked for has yet to answer, so its matches, unlike
+    /// a refresh's, are to be shown.
+    unanswered: bool,
+    /// The row under the view the person was reading when they began to look,
+    /// and the match last shown to them. Each search starts from the first
+    /// though the one before it scrolled away, until they scroll themselves.
+    origin: Option<u64>,
+    shown: Option<Shown>,
+    /// The terminal's width changed since the last search, which names every
+    /// row anew.
+    rewrapped: bool,
+}
+
+/// The row of a match the view was sent to. The view gets there a round trip
+/// later, so only one that arrived and then left was scrolled by the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shown {
+    row: u64,
+    arrived: bool,
+}
+
+impl Shown {
+    fn sent_to(found: crate::terminal::SearchMatch) -> Self {
+        Self {
+            row: found.start_row,
+            arrived: false,
+        }
+    }
 }
 
 pub(super) struct PendingCopy {
@@ -900,7 +1043,61 @@ impl Find {
     fn invalidate_refresh(&mut self) {
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
         self.refresh_pending = None;
-        self.background_results = false;
+        self.unanswered = false;
+        self.rewrapped = false;
+    }
+
+    /// Notes where a search the person is to be shown starts.
+    fn start_from(&mut self, scroll: crate::terminal::ScrollSnapshot) {
+        self.unanswered = true;
+        if self.shown.is_none() || self.left_by(scroll) {
+            self.origin = Some(scroll.top().saturating_add(scroll.len));
+            self.shown = None;
+        }
+    }
+
+    /// Whether the person has scrolled the match last shown out of view.
+    fn left_by(&mut self, scroll: crate::terminal::ScrollSnapshot) -> bool {
+        let view = scroll.top()..scroll.top().saturating_add(scroll.len);
+        self.shown.as_mut().is_some_and(|shown| {
+            let in_view = view.contains(&shown.row);
+            shown.arrived |= in_view;
+            shown.arrived && !in_view
+        })
+    }
+
+    /// Takes the matches of a search or of a refresh, and says which one to
+    /// show, if the person is waiting for it.
+    fn take_matches(
+        &mut self,
+        matches: Vec<crate::terminal::SearchMatch>,
+        view_end: u64,
+    ) -> Option<crate::terminal::SearchMatch> {
+        let last = matches.len().saturating_sub(1);
+        self.selected = match self.matches.get(self.selected) {
+            // Rewrapped text has other rows but the same matches in it.
+            Some(_) if std::mem::take(&mut self.rewrapped) => self.selected.min(last),
+            Some(previous) => matches
+                .iter()
+                .position(|found| found == previous)
+                .unwrap_or_else(|| {
+                    matches
+                        .partition_point(|found| found.start_row < previous.start_row)
+                        .min(last)
+                }),
+            None => nearest_match(&matches, *self.origin.get_or_insert(view_end)),
+        };
+        self.matches = matches.into();
+        std::mem::take(&mut self.unanswered)
+            .then(|| self.matches.get(self.selected).copied())
+            .flatten()
+            .inspect(|found| self.shown = Some(Shown::sent_to(*found)))
+    }
+
+    /// Forgets where the person was reading, with the rows it named.
+    fn forget_place(&mut self) {
+        self.origin = None;
+        self.shown = None;
     }
 
     fn schedule_refresh(&mut self, content: SearchContent) -> Option<u64> {
@@ -924,9 +1121,15 @@ impl Find {
         if !self.open || self.query.is_empty() || self.searched_content == Some(content) {
             return false;
         }
-        self.searched_content = Some(content);
+        if self
+            .searched_content
+            .replace(content)
+            .is_some_and(|searched| searched.columns != content.columns)
+        {
+            self.rewrapped = true;
+            self.forget_place();
+        }
         self.request = self.request.wrapping_add(1);
-        self.background_results = true;
         true
     }
 }
@@ -1421,6 +1624,7 @@ impl Cagents {
                 find.invalidate_refresh();
                 find.open = false;
                 find.focused = false;
+                find.forget_place();
                 return iced::widget::operation::focus(workspace_widget::card_focus_id(card))
                     .map(cosmic::Action::App);
             }
@@ -1436,7 +1640,10 @@ impl Cagents {
                     } else {
                         (find.selected + 1) % find.matches.len()
                     };
-                    scroll_to_match(handle, find.matches[find.selected]);
+                    let found = find.matches[find.selected];
+                    find.origin = Some(found.start_row + 1);
+                    find.shown = Some(Shown::sent_to(found));
+                    scroll_to_match(handle, found);
                 }
                 return iced::widget::operation::focus(input_id(card)).map(cosmic::Action::App);
             }
@@ -1444,7 +1651,9 @@ impl Cagents {
             Action::Case(_) => find.case_sensitive = !find.case_sensitive,
         }
         find.invalidate_refresh();
-        find.searched_content = Some(SearchContent::of(&handle.snapshot()));
+        let snapshot = handle.snapshot();
+        find.start_from(snapshot.scroll);
+        find.searched_content = Some(SearchContent::of(&snapshot));
         find.request = find.request.wrapping_add(1);
         find.matches = Arc::default();
         find.selected = 0;
@@ -1494,6 +1703,8 @@ impl Cagents {
         // and let the regular refresh cover its new snapshot.
         find.selection_reset = find.selection_reset.wrapping_add(1);
         find.invalidate_refresh();
+        find.forget_place();
+        find.unanswered = true;
         find.searched_content = None;
         find.request = find.request.wrapping_add(1);
         find.matches = Arc::default();
@@ -1518,6 +1729,13 @@ impl Cagents {
         if find.open
             && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card)
         {
+            let snapshot = handle.snapshot();
+            let columns = find.searched_content.map(|searched| searched.columns);
+            if columns.is_some_and(|columns| columns != snapshot.columns) {
+                find.forget_place();
+            }
+            find.start_from(snapshot.scroll);
+            find.searched_content = Some(SearchContent::of(&snapshot));
             let _ = handle.search(find.request, find.query.clone(), find.case_sensitive);
         }
     }
@@ -1561,28 +1779,19 @@ impl Cagents {
         if !find.open || find.request != request || find.query != query {
             return;
         }
-        let previous = find.matches.get(find.selected).copied();
-        let background = std::mem::take(&mut find.background_results);
-        let selected = background
-            .then(|| {
-                previous.and_then(|previous| matches.iter().position(|item| *item == previous))
-            })
-            .flatten()
-            .unwrap_or_else(|| {
-                if background {
-                    find.selected.min(matches.len().saturating_sub(1))
-                } else {
-                    0
-                }
-            });
-        find.matches = matches.into();
-        find.selected = selected;
+        let handle = match self.cards.get(&card) {
+            Some(CardRuntime::Terminal(handle)) => Some(handle),
+            _ => None,
+        };
+        let view_end = handle.map_or(0, |handle| {
+            let scroll = handle.snapshot().scroll;
+            scroll.top().saturating_add(scroll.len)
+        });
         find.truncated = truncated;
-        if !background
-            && let Some(first) = find.matches.first()
-            && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card)
+        if let Some(found) = find.take_matches(matches, view_end)
+            && let Some(handle) = handle
         {
-            scroll_to_match(handle, *first);
+            scroll_to_match(handle, found);
         }
     }
 
@@ -1593,7 +1802,10 @@ impl Cagents {
         let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
             return Task::none();
         };
-        let Some(generation) = find.schedule_refresh(SearchContent::of(&handle.snapshot())) else {
+        let snapshot = handle.snapshot();
+        // Sees the view arrive at a match, to tell when it is scrolled away.
+        find.left_by(snapshot.scroll);
+        let Some(generation) = find.schedule_refresh(SearchContent::of(&snapshot)) else {
             return Task::none();
         };
         // Coalesce continuous output without postponing search indefinitely.

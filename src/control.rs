@@ -637,6 +637,10 @@ pub fn connect_control_socket(path: &Path, timeout: Duration) -> io::Result<Unix
 /// How long a window waits for the device to answer one device operation.
 pub const DEVICE_OPERATION_DEADLINE: Duration = Duration::from_secs(120);
 
+/// The same for archiving an account, which copies all of its saved chats and
+/// goes on once it has begun, whoever waits.
+const ACCOUNT_ARCHIVE_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
 /// What [`ControlClient::resident_terminals`] reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResidentTerminals {
@@ -727,7 +731,7 @@ impl ControlClient {
         read < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
     }
 
-    pub(crate) fn protocol(&self) -> u16 {
+    pub fn protocol(&self) -> u16 {
         self.protocol
     }
 
@@ -3776,9 +3780,16 @@ impl ControlClient {
         &mut self,
         operation: crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, ControlError> {
+        use crate::account::remote::Operation as Account;
+        let patience = match &operation {
+            crate::device_service::Operation::AccountLifecycle {
+                operation: Account::Archive { .. },
+            } => ACCOUNT_ARCHIVE_DEADLINE,
+            _ => DEVICE_OPERATION_DEADLINE,
+        };
         self.device_operation_by(
             operation,
-            RequestDeadline::Request(Instant::now() + DEVICE_OPERATION_DEADLINE),
+            RequestDeadline::Request(Instant::now() + patience),
         )
     }
 
