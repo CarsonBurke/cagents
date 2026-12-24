@@ -427,6 +427,7 @@ pub struct Cagents {
     /// blocks to name a pane's place without scanning every project.
     place_index: inspector_place::PlaceIndex,
     palette: palette_ui::State,
+    quick_chat: chat_ui::composer_box::State,
     recently_closed: Vec<(CardState, Option<WorkspaceDestination>)>,
     /// Where each open pane is on screen and what its runtime holds. Both
     /// describe this window's run only, so they live here rather than in the
@@ -1581,6 +1582,7 @@ impl Application for Cagents {
             card_indices: card_index::CardIndex::default(),
             place_index: inspector_place::PlaceIndex::default(),
             palette: palette_ui::State::default(),
+            quick_chat: Default::default(),
             recently_closed: Vec::new(),
             presence: HashMap::new(),
             lifecycle: LifecycleManager::new(LifecycleBudget {
@@ -2311,6 +2313,19 @@ impl Application for Cagents {
         let click_away = self.palette.is_open().then(|| {
             (!self.modal_is_open()).then_some(Message::Palette(palette_ui::Action::Dismiss))
         });
+        let quick_chat = self.quick_chat_surface().map(|surface| {
+            // In the middle, with room for its menus above and below.
+            let placed: Element<'_, Message> =
+                widget::container(crate::interaction::opaque(surface))
+                    .center(Length::Fill)
+                    .into();
+            crate::interaction::click_away::<Message>(
+                placed,
+                (!self.modal_is_open()).then_some(Message::QuickChat(
+                    chat_ui::composer_box::BoxAction::Dismiss,
+                )),
+            )
+        });
         let switcher = overlay_place
             .or_else(|| self.palette_surface().map(crate::interaction::opaque))
             .or_else(|| self.pane_rename_surface())
@@ -2324,6 +2339,7 @@ impl Application for Cagents {
                     None => placed.into(),
                 }
             })
+            .or(quick_chat)
             .or_else(|| {
                 #[cfg(target_os = "linux")]
                 return self.window_switcher();
@@ -2331,10 +2347,13 @@ impl Application for Cagents {
                 self.workspace_switcher()
             })
             .unwrap_or_else(|| iced::widget::Space::new().into());
-        // The keyboard stays with the palette or a rename, wherever it is
-        // drawn: a press beneath it gives no control there the focus.
-        let surface =
-            crate::interaction::focus_holding_layer(surface, switcher, self.window_overlay_open());
+        // The keyboard stays with the palette, a rename or the box, wherever it
+        // is drawn: a press beneath it gives no control there the focus.
+        let surface = crate::interaction::focus_holding_layer(
+            surface,
+            switcher,
+            self.window_overlay_open() || self.quick_chat.is_shown(),
+        );
         drop(bars_part);
         let surface = crate::interaction::drive_animation(
             surface,
@@ -2361,7 +2380,7 @@ impl Application for Cagents {
         // its own surface never saw, such as on its toggle, still knows
         // whether the reader is on the keyboard: see `return_focus`.
         let surface = crate::interaction::window_input_reporting_steps(
-            crate::ui_trace::root(surface),
+            crate::interaction::window_key(crate::ui_trace::root(surface), self.quick_chat_keys()),
             self.core.keyboard_nav() && !self.modal_is_open(),
             Message::FocusStepped,
         );
@@ -2433,6 +2452,9 @@ impl Application for Cagents {
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
+        if self.dispatching == 0 && !moves_only_camera && self.note_refused_starts() {
+            self.owe_projection(OwedProjection::full());
+        }
         // Whatever the update did to the strip, once every handler it ran
         // has finished, the workspace's slots follow it, and the strip
         // follows the mode. Scrolling and frames change neither.

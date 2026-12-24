@@ -2139,6 +2139,8 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             directory: "/remote/kernel".into(),
             message: "Tune the kernel".into(),
         }],
+        chat: None,
+        chat_picture: Some("b".repeat(64)),
     };
     workspace.unsent_text = unsent.clone();
     let mut lane = SaveLane::default();

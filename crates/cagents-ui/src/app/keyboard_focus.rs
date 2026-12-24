@@ -115,6 +115,22 @@ impl Cagents {
         }
     }
 
+    /// The card whose composer a shortcut or a menu key acts on.
+    pub(super) fn composing_card(&self) -> Option<CardId> {
+        self.quick_chat
+            .shown_card()
+            .or_else(|| self.workspace.focused())
+    }
+
+    /// Whether something over the window keeps input from `card`'s composer.
+    pub(super) fn composer_covered(&self, card: CardId) -> bool {
+        if self.quick_chat.shown_card() == Some(card) {
+            self.inputs_blocked_over_quick_chat()
+        } else {
+            self.workspace_inputs_blocked()
+        }
+    }
+
     /// Whether `card` is where the keyboard belongs: the focused pane, in the
     /// widget tree, with nothing over the workspace taking input instead.
     ///
@@ -123,6 +139,9 @@ impl Cagents {
     /// operation unfocuses every widget that is not its target, so one issued
     /// for a pane that is not in use takes the keyboard from the one that is.
     pub(super) fn card_holds_keyboard(&self, card: CardId) -> bool {
+        if let Some(shown) = self.quick_chat.shown_card() {
+            return shown == card && !self.inputs_blocked_over_quick_chat();
+        }
         self.workspace.focused() == Some(card)
             && self
                 .workspace
@@ -581,6 +600,9 @@ impl Cagents {
         if std::mem::take(&mut self.input_focus.escape_answered) && is_escape_press(&event) {
             return (Task::none(), Projection::Unchanged);
         }
+        if self.quick_chat_answered(&event) {
+            return (Task::none(), Projection::Unchanged);
+        }
         // An open page menu has every key until it closes.
         #[cfg(target_os = "linux")]
         if let Some(task) = self.browser_menu_key(&event) {
@@ -758,7 +780,7 @@ impl Cagents {
         // opened from; this answers it while a surface is not drawn. The
         // composer's menus return to the composer.
         if is_escape_press(&event)
-            && let Some(card) = self.workspace.focused()
+            && let Some(card) = self.composing_card()
             && !self.pane_content_inputs_blocked(card)
             && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
             && let Some(opener) = runtime.open_picker_opener()
@@ -771,19 +793,22 @@ impl Cagents {
         }
         if is_escape_press(&event)
             && self
-                .workspace
-                .focused()
+                .composing_card()
                 .is_some_and(|card| !self.pane_content_inputs_blocked(card))
             && self.dismiss_chat_picker()
         {
             return (
-                self.workspace.focused().map_or_else(Task::none, |card| {
+                self.composing_card().map_or_else(Task::none, |card| {
                     self.rest_composer_of(card);
                     iced::widget::operation::focus(card_control_id(card, "chat-composer"))
                         .map(cosmic::Action::App)
                 }),
                 Projection::Full,
             );
+        }
+        // Behind the composer's own menus, and before anything beneath.
+        if let Some(answer) = self.quick_chat_key(&event, captured) {
+            return answer;
         }
         if is_escape_press(&event) && !captured && !self.modal_is_open() {
             // A hover card or completion popup over the focused repository
@@ -992,6 +1017,9 @@ impl Cagents {
                 let projection = self.palette_projection();
                 (self.run_workspace_command(command, modifiers), projection)
             }
+            Some(workspace_widget::GlobalShortcut::QuickChat) => {
+                (self.open_quick_chat(), self.palette_projection())
+            }
             Some(command) => {
                 let modifiers = match event {
                     keyboard::Event::KeyPressed { modifiers, .. } => modifiers,
@@ -1043,7 +1071,7 @@ impl Cagents {
         {
             return None;
         }
-        let card = self.workspace.focused()?;
+        let card = self.composing_card()?;
         if !self.chat_input_drawn(card) || !self.card_holds_keyboard(card) {
             return None;
         }

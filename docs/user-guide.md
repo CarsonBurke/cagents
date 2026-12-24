@@ -95,6 +95,10 @@ are listed there too, if there are any.
   to a channel there with its message, model and permissions; **Open
   folder…** adds a project and moves the chat to it. Choosing a device opens the
   chat in [that device's window](devices.md#starting-a-chat-on-another-device).
+- **Quick chat** (`Ctrl+Shift+A`) opens the composer of a new chat over what
+  you are doing, with the picture on the clipboard already in it. **Enter**
+  starts the chat in the sidebar and puts you back where you were; **Escape**
+  closes it and keeps what you wrote.
 
 ### Move and reorder panes
 
@@ -152,6 +156,7 @@ last column.
 | --- | --- | --- |
 | Open a project folder | `Ctrl+Shift+O` | `Cmd+O` |
 | New chat | `Ctrl+T` or `Ctrl+Shift+N` | `Cmd+T` or `Cmd+Shift+N` |
+| Quick chat: write to a new agent from anywhere | `Ctrl+Shift+A` | `Cmd+Shift+A` |
 | New terminal | `Ctrl+Shift+T` | `Cmd+Shift+T` |
 | New channel | `Ctrl+Shift+G` | `Cmd+Shift+G` |
 | New editor | Unbound | Unbound |

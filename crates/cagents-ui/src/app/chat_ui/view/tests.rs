@@ -7760,6 +7760,7 @@ fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_toggles_eve
         works_in: None,
         branch: Some("feat/status-bar".into()),
         scope: None,
+        fitted: false,
     };
     let (mut runtime, _handle) = furnished_runtime();
     // A chat on a loop, every half hour.
@@ -18939,4 +18940,44 @@ fn only_a_cagents_sender_opens_as_a_session() {
         delivery_sender_session(Message, "1a2b3c4d on nvidia desktop"),
         None
     );
+}
+
+/// The × is white on its dark disc whatever the theme's own icon color is.
+#[test]
+fn an_attachments_close_shows_in_every_theme() {
+    use iced::advanced::renderer::Headless;
+    use iced::runtime::user_interface::{Cache, UserInterface};
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    for theme in [cosmic::Theme::light(), cosmic::Theme::dark()] {
+        let mut renderer = crate::app::tests::headless_renderer();
+        let side = ATTACHMENT_CLOSE as u32;
+        let close = attachment_close(Some(action(Action::RemoveAttachment(
+            target,
+            0,
+            Removal::Pointer,
+        ))));
+        let mut ui = UserInterface::build(
+            close,
+            iced::Size::new(ATTACHMENT_CLOSE, ATTACHMENT_CLOSE),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.draw(
+            &mut renderer,
+            &theme,
+            &iced::advanced::renderer::Style::default(),
+            iced::mouse::Cursor::Unavailable,
+        );
+        let pixels = renderer.screenshot(iced::Size::new(side, side), 1.0, iced::Color::BLACK);
+        assert!(
+            pixels
+                .chunks(4)
+                .any(|pixel| pixel[..3].iter().all(|part| *part > 160)),
+            "the × can't be seen, in a dark theme: {}",
+            theme.cosmic().is_dark
+        );
+    }
 }

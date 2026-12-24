@@ -2556,6 +2556,14 @@ pub struct UnsentText {
     /// Commit messages typed in a device's files.
     #[serde(default)]
     pub device_commits: Vec<UnsentDeviceCommit>,
+    /// The chat being written over the window, in no channel yet.
+    #[serde(default)]
+    pub chat: Option<UnsentChat>,
+    /// The clipboard picture last put in such a chat, by its content's hash.
+    /// It is no text of the person's: it only keeps the picture from being
+    /// put in again.
+    #[serde(default)]
+    pub chat_picture: Option<String>,
 }
 
 impl UnsentText {
@@ -2564,7 +2572,19 @@ impl UnsentText {
             && self.runs.is_empty()
             && self.commits.is_empty()
             && self.device_commits.is_empty()
+            && self.chat.is_none()
     }
+}
+
+/// A new chat a person wrote over the window and has not sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentChat {
+    /// What it starts as: its provider, account, permissions and folder.
+    pub session: crate::chat::Session,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<crate::chat::Attachment>,
 }
 
 /// A commit message a person wrote and has not committed.
