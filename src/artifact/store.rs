@@ -430,6 +430,16 @@ mod tests {
         }
         opens(&directory);
 
+        // Others who can write there could replace the page once it is checked.
+        for (path, mode) in [(&directory, 0o700), (&shown.path, 0o600)] {
+            set_mode(path, 0o777);
+            assert!(matches!(
+                kept::shown_page(&directory, &shown),
+                Err(kept::NotKept::Unreadable(_))
+            ));
+            set_mode(path, mode);
+        }
+
         // The bytes still have to be the ones kept.
         std::fs::write(&shown.path, b"<p>else</p>").unwrap();
         assert!(matches!(
