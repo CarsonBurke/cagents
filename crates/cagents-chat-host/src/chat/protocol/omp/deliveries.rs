@@ -18,7 +18,7 @@ const MAIN_AGENT: &str = "Main";
 /// How much of an opened notice's first line its row shows.
 const HEADING_BYTES: usize = 160;
 
-fn item(id: String, role: Role, content: ItemContent) -> Item {
+pub(super) fn item(id: String, role: Role, content: ItemContent) -> Item {
     Item {
         id,
         role,
@@ -286,7 +286,7 @@ fn custom(message: &Value, key: &str) -> Option<Vec<Item>> {
 
 /// What each of `jobs` came back with, from the one message that hands the
 /// agent all of them. `None` where the message is not laid out as expected.
-fn job_results<'a>(content: &'a str, jobs: &[Value]) -> Option<Vec<&'a str>> {
+pub(super) fn job_results<'a>(content: &'a str, jobs: &[Value]) -> Option<Vec<&'a str>> {
     let content = content
         .trim()
         .strip_prefix("<system-notice>")?
@@ -355,24 +355,11 @@ fn finished_job(id: String, job: &Value, result: &str) -> Item {
 }
 
 fn finished_command(id: String, command: &str, result: &str) -> Item {
-    // OMP ends the output with how the command did, where it did not go
-    // through; a stop can head it.
-    let last = result.lines().next_back().unwrap_or_default().trim();
-    let exit = last
-        .strip_prefix("Command exited with code ")
-        .and_then(|code| code.parse::<i32>().ok());
-    let marked = |mark: &str| result.starts_with(mark) || last.starts_with(mark);
-    let outcome = if let Some(code) = exit {
-        format!("failed (exit {code})")
-    } else if marked("[Command cancelled]")
-        || marked("[Command aborted]")
-        || last == "Command aborted"
-    {
-        "stopped".into()
-    } else if marked("[Command timed out") || last.starts_with("Command timed out") {
-        "failed".into()
-    } else {
-        "finished".into()
+    let outcome = match command_outcome(result) {
+        (ToolStatus::Failed, Some(code)) => format!("failed (exit {code})"),
+        (ToolStatus::Failed, None) => "failed".into(),
+        (ToolStatus::Stopped, _) => "stopped".into(),
+        _ => "finished".into(),
     };
     let body = [command, result]
         .into_iter()
@@ -380,6 +367,49 @@ fn finished_command(id: String, command: &str, result: &str) -> Item {
         .collect::<Vec<_>>()
         .join("\n\n");
     notice(id, format!("Background command {outcome}"), body)
+}
+
+/// How a shell command did, from the text OMP keeps of it, or
+/// [`ToolStatus::Ended`] where OMP cut off the end that would say so.
+pub(super) fn command_outcome(result: &str) -> (ToolStatus, Option<i32>) {
+    // OMP ends the output with how the command did, where it did not go
+    // through; a stop can head it.
+    let mut tail = result
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(3);
+    let mut cut = false;
+    let last = tail
+        .find(|line| {
+            cut |= line.starts_with("[Output truncated. Showing first ");
+            // Where the whole output is kept may be said after it.
+            !(line.starts_with("Full output: ")
+                || line.starts_with('[') && line.ends_with(']') && !line.starts_with("[Command "))
+        })
+        .unwrap_or_default();
+    let marked = |mark: &str| result.starts_with(mark) || last.starts_with(mark);
+    if let Some(code) = last
+        .strip_prefix("Command exited with code ")
+        .and_then(|code| code.parse().ok())
+    {
+        (ToolStatus::Failed, Some(code))
+    } else if marked("[Command cancelled]")
+        || marked("[Command aborted]")
+        || last == "Command aborted"
+    {
+        (ToolStatus::Stopped, None)
+    } else if marked("[Command timed out")
+        || last.starts_with("Command timed out")
+        || last.starts_with("Command failed: ")
+    {
+        (ToolStatus::Failed, None)
+    } else if cut {
+        (ToolStatus::Ended, None)
+    } else {
+        (ToolStatus::Succeeded, None)
+    }
 }
 
 /// The pictures among `content`, as items named after `owner`.

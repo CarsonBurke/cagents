@@ -1,0 +1,620 @@
+//! The shell commands Oh My Pi leaves running past the call that started
+//! them.
+//!
+//! OMP answers such a call at once, with the name of a job, and hands over
+//! what the command came to as a message of its own, or in the `hub` call
+//! with which the agent waited for the job, looked at it or cancelled it.
+//! `abort` spares these commands; the end of OMP's process doesn't.
+use super::*;
+use crate::agent::background::{Task, Tasks};
+
+/// What a reopened conversation says of a command whose result it never
+/// recorded: the process that ran the command is gone, and it with it.
+const UNRECORDED: &str =
+    "Ran in the background until the session ended. Its result was not recorded.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Running,
+    /// It ended, and what it printed may still come.
+    Ended,
+    Reported,
+}
+
+struct Job {
+    /// OMP names a later job the same once it has forgotten this one.
+    id: String,
+    /// The call that started it.
+    call: String,
+    row: ItemContent,
+    stage: Stage,
+    /// Read from a conversation an earlier process held.
+    saved: bool,
+}
+
+/// How a job ended, as far as OMP said.
+struct Outcome {
+    /// [`ToolStatus::Ended`] where it didn't say how.
+    status: ToolStatus,
+    exit_code: Option<i32>,
+    duration_ms: Option<u64>,
+    output: Option<String>,
+}
+
+impl Job {
+    fn item(&self) -> Item {
+        deliveries::item(
+            format!("tool:{}", self.call),
+            Role::Assistant,
+            self.row.clone(),
+        )
+    }
+
+    /// Settles the row, unless what it already shows says as much.
+    fn settle(&mut self, outcome: Outcome) -> Option<Item> {
+        let reported = outcome.output.is_some();
+        match self.stage {
+            Stage::Running => {}
+            Stage::Ended if reported => {}
+            Stage::Ended | Stage::Reported => return None,
+        }
+        if let Some(status) = self.row.status_mut()
+            && (status.is_live() || outcome.status != ToolStatus::Ended)
+        {
+            *status = outcome.status;
+        }
+        if let ItemContent::Command {
+            exit_code,
+            duration_ms,
+            ..
+        } = &mut self.row
+        {
+            *exit_code = outcome.exit_code.or(*exit_code);
+            *duration_ms = outcome.duration_ms.or(*duration_ms);
+        }
+        self.stage = Stage::Ended;
+        if let Some(told) = outcome.output {
+            self.stage = Stage::Reported;
+            if let Some(output) = self.output() {
+                *output = super::super::terminal_output::display(told);
+            }
+        }
+        let item = self.item();
+        if reported && let Some(output) = self.output() {
+            // Nothing is to come that would show the row again.
+            *output = String::new();
+        }
+        Some(item)
+    }
+
+    /// Settles the row of a job that ended without a word.
+    fn lose(&mut self) -> Option<Item> {
+        if self.stage != Stage::Running {
+            return None;
+        }
+        let status = if self.saved {
+            if let Some(output) = self.output() {
+                if !output.is_empty() {
+                    output.push_str("\n\n");
+                }
+                output.push_str(UNRECORDED);
+            }
+            ToolStatus::Stopped
+        } else {
+            ToolStatus::Ended
+        };
+        self.settle(Outcome {
+            status,
+            exit_code: None,
+            duration_ms: None,
+            output: None,
+        })
+    }
+
+    fn output(&mut self) -> Option<&mut String> {
+        match &mut self.row {
+            ItemContent::Command { output, .. } | ItemContent::Tool { output, .. } => Some(output),
+            _ => None,
+        }
+    }
+}
+
+/// The jobs known of, oldest first.
+#[derive(Default)]
+pub(super) struct Jobs {
+    known: VecDeque<Job>,
+    /// Whether a saved conversation is being read.
+    pub(super) replaying: bool,
+    changed: bool,
+    published: Tasks,
+    /// What [`Event::BackgroundCommands`] last said.
+    published_commands: Vec<String>,
+}
+
+impl Jobs {
+    /// The rows that change as `call` leaves job `id` running, shown as `row`.
+    fn start(&mut self, id: &str, call: &str, row: ItemContent) -> Vec<Item> {
+        // A call's result comes twice, and in a history read again.
+        if let Some(job) = self
+            .known
+            .iter()
+            .find(|job| job.id == id && job.call == call)
+        {
+            return (job.stage == Stage::Running)
+                .then(|| job.item())
+                .into_iter()
+                .collect();
+        }
+        self.changed = true;
+        let mut items = Vec::new();
+        if let Some(job) = self.known.iter_mut().rfind(|job| job.id == id) {
+            items.extend(job.lose());
+        }
+        let job = Job {
+            id: id.into(),
+            call: call.into(),
+            row,
+            stage: Stage::Running,
+            saved: self.replaying,
+        };
+        items.push(job.item());
+        self.known.push_back(job);
+        if self.known.len() > MAX_CALLS {
+            let oldest = self
+                .known
+                .iter()
+                .position(|job| job.stage != Stage::Running)
+                .unwrap_or_default();
+            if let Some(mut job) = self.known.remove(oldest) {
+                items.extend(job.lose());
+            }
+        }
+        items
+    }
+
+    fn settle(&mut self, id: &str, outcome: Outcome) -> Option<Item> {
+        let job = self.known.iter_mut().rfind(|job| job.id == id)?;
+        let item = job.settle(outcome);
+        self.changed |= item.is_some();
+        item
+    }
+
+    /// The rows settled by a message that hands over what jobs came to.
+    pub(super) fn delivered(&mut self, message: &Value) -> Vec<Item> {
+        if self.known.is_empty() || text(message, "customType") != "async-result" {
+            return Vec::new();
+        }
+        let Some(jobs) = message["details"]["jobs"].as_array() else {
+            return Vec::new();
+        };
+        let content = content_text(&message["content"]);
+        let mut results = deliveries::job_results(&content, jobs).map(Vec::into_iter);
+        jobs.iter()
+            .filter_map(|job| {
+                let result = results.as_mut().and_then(Iterator::next);
+                let (status, exit_code) =
+                    result.map_or((ToolStatus::Ended, None), deliveries::command_outcome);
+                self.settle(
+                    text(job, "jobId"),
+                    Outcome {
+                        status,
+                        exit_code,
+                        duration_ms: job["durationMs"].as_u64(),
+                        output: result.map(str::to_owned),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The rows settled by a call whose result says where jobs stand. A job
+    /// the agent waited for or cancelled this way is told of nowhere else.
+    fn reported(&mut self, details: &Value) -> Vec<Item> {
+        if self.known.is_empty() {
+            return Vec::new();
+        }
+        let mut items = Vec::new();
+        for job in details["jobs"].as_array().into_iter().flatten() {
+            let output = job["resultText"].as_str().or(job["errorText"].as_str());
+            let (told, exit_code) =
+                output.map_or((ToolStatus::Ended, None), deliveries::command_outcome);
+            let status = match text(job, "status") {
+                "completed" => ToolStatus::Succeeded,
+                "failed" if told == ToolStatus::Stopped => ToolStatus::Stopped,
+                "failed" => ToolStatus::Failed,
+                "cancelled" => ToolStatus::Stopped,
+                _ => continue,
+            };
+            items.extend(
+                self.settle(
+                    text(job, "id"),
+                    Outcome {
+                        status,
+                        exit_code: job["exitCode"]
+                            .as_i64()
+                            .and_then(|code| i32::try_from(code).ok())
+                            .or(exit_code),
+                        duration_ms: None,
+                        output: output.map(str::to_owned),
+                    },
+                ),
+            );
+        }
+        for job in details["cancelled"].as_array().into_iter().flatten() {
+            let status = match text(job, "status") {
+                "cancelled" => ToolStatus::Stopped,
+                // OMP forgets a job some time after it ended.
+                "not_found" => ToolStatus::Ended,
+                _ => continue,
+            };
+            items.extend(self.settle(
+                text(job, "id"),
+                Outcome {
+                    status,
+                    exit_code: None,
+                    duration_ms: None,
+                    output: None,
+                },
+            ));
+        }
+        items
+    }
+
+    /// The rows of the jobs an earlier process ended with, once the whole
+    /// saved conversation is read.
+    pub(super) fn replayed(&mut self) -> Vec<Item> {
+        self.lose(|job| job.saved)
+    }
+
+    /// The rows of what a finished subagent still had running, which OMP
+    /// ends with it.
+    pub(super) fn end(&mut self) -> Vec<Item> {
+        self.lose(|_| true)
+    }
+
+    fn lose(&mut self, which: impl Fn(&Job) -> bool) -> Vec<Item> {
+        let items: Vec<_> = self
+            .known
+            .iter_mut()
+            .filter(|job| which(job))
+            .filter_map(Job::lose)
+            .collect();
+        self.changed |= !items.is_empty();
+        items
+    }
+
+    /// Forgets every job, for a conversation OMP left and ended them with.
+    pub(super) fn clear(&mut self) {
+        self.known.clear();
+        self.changed = true;
+    }
+
+    /// Forgets what the conversation told, which is to be read again. A
+    /// command this process left running still runs.
+    pub(super) fn reread(&mut self) {
+        self.known
+            .retain(|job| job.stage == Stage::Running && !job.saved);
+        self.changed = true;
+    }
+
+    /// Reports what runs in the background besides subagents, once that
+    /// changes.
+    pub(super) fn publish(&mut self, step: &mut Step) {
+        if !std::mem::take(&mut self.changed) {
+            return;
+        }
+        let tasks: Vec<_> = self
+            .known
+            .iter()
+            .filter(|job| job.stage == Stage::Running && !job.saved)
+            .map(|job| {
+                let command = match &job.row {
+                    ItemContent::Command { command, .. } => command.as_str(),
+                    _ => "",
+                };
+                Task::new(Some(format!("tool:{}", job.call)), command, true)
+            })
+            .collect();
+        let commands: Vec<_> = tasks.iter().map(|task| task.label.clone()).collect();
+        let tasks = Tasks::new(tasks);
+        if tasks != self.published {
+            self.published = tasks.clone();
+            step.events.push(Event::BackgroundTasks(tasks.len()));
+            step.events.push(Event::LeftRunning(tasks));
+        }
+        if commands != self.published_commands {
+            self.published_commands.clone_from(&commands);
+            step.events.push(Event::BackgroundCommands(commands));
+        }
+    }
+}
+
+/// The job a call's result says its shell command runs on as.
+fn left_running(details: &Value) -> Option<&str> {
+    let job = &details["async"];
+    (job["type"] == "bash" && job["state"] == "running")
+        .then(|| text(job, "jobId"))
+        .filter(|id| !id.is_empty())
+}
+
+impl Omp {
+    /// The rows a finished call changes: its own, and those of the commands
+    /// whose end it tells. `result` holds the call's `content` and `details`.
+    pub(super) fn finished_call(
+        &mut self,
+        id: &str,
+        name: &str,
+        result: &Value,
+        status: ToolStatus,
+    ) -> Vec<Item> {
+        let details = &result["details"];
+        let mut output = content_text(&result["content"]);
+        if let Some(job) = left_running(details) {
+            // What it printed so far is followed by what the model is to do.
+            if let Some(told) = output.rfind(&format!("Backgrounded as job {job}")) {
+                output.truncate(told);
+                output.truncate(output.trim_end().len());
+            }
+            let row = self.result(id, name, output, &Value::Null, ToolStatus::Running);
+            return self.jobs.start(job, id, row);
+        }
+        let content = self.result(id, name, output, details, status);
+        let mut items = self.tool_items(id, content, &result["content"]);
+        items.extend(self.jobs.reported(details));
+        items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What OMP answers a call whose command it leaves running, having
+    /// printed `preview` so far.
+    fn left(call: &str, job: &str, preview: &str) -> Value {
+        let notice = format!(
+            "Backgrounded as job {job}; its output is injected into the conversation as a \
+             follow-up the moment it finishes. Do NOT poll for it (no `sleep`, `ps`, `pgrep`, \
+             `top`, `pidwait`, log tailing): every poll is a wasted turn. Do other work, or end \
+             your reply and wait to be woken."
+        );
+        let text = if preview.is_empty() {
+            notice
+        } else {
+            format!("{preview}\n\n{notice}")
+        };
+        json!({"role":"toolResult","toolCallId":call,"toolName":"bash","isError":false,
+            "content":[{"type":"text","text":text}],"timestamp":3,
+            "details":{"async":{"state":"running","jobId":job,"type":"bash"},"timeoutSeconds":300}})
+    }
+    fn called(call: &str, command: &str) -> Value {
+        json!({"role":"assistant","timestamp":2,"content":[
+            {"type":"toolCall","id":call,"name":"bash","arguments":{"command":command,"cwd":"/repo"}}
+        ]})
+    }
+    fn delivered(job: &str, command: &str, result: &str) -> Value {
+        json!({"role":"custom","customType":"async-result","display":true,"attribution":"agent",
+            "timestamp":9,
+            "content":format!("<system-notice>\nBackground job {job} has completed. Resume your \
+                work using the result below.\n\n{result}\n</system-notice>"),
+            "details":{"jobs":[{"jobId":job,"type":"bash","label":command,"durationMs":4200}]}})
+    }
+    fn hub(details: Value) -> Value {
+        json!({"role":"toolResult","toolCallId":"hub","toolName":"hub","isError":false,
+            "content":[{"type":"text","text":"## Completed (1)"}],"timestamp":5,"details":details})
+    }
+    fn end(adapter: &mut Omp, message: Value) -> Step {
+        adapter
+            .receive(json!({"type":"message_end","message":message}))
+            .unwrap()
+    }
+    /// The state, exit status and output of `call`'s row, where `step` shows it.
+    fn row(step: &Step, call: &str) -> Option<(ToolStatus, Option<i32>, String)> {
+        let id = format!("tool:{call}");
+        step.events.iter().rev().find_map(|event| match event {
+            Event::Item(Item {
+                id: shown,
+                content:
+                    ItemContent::Command {
+                        status,
+                        exit_code,
+                        output,
+                        ..
+                    },
+                ..
+            }) if *shown == id => Some((*status, *exit_code, output.clone())),
+            _ => None,
+        })
+    }
+    fn count(step: &Step) -> Option<usize> {
+        step.events.iter().rev().find_map(|event| match event {
+            Event::BackgroundTasks(count) => Some(*count),
+            _ => None,
+        })
+    }
+    /// An adapter at work whose call `call` left `make check` running.
+    fn leaving(call: &str, job: &str, preview: &str) -> (Omp, Step) {
+        let mut adapter = Omp {
+            ready: true,
+            ..Default::default()
+        };
+        adapter.activity.start_turn();
+        end(&mut adapter, called(call, "make check"));
+        let result = left(call, job, preview);
+        let step = adapter
+            .receive(json!({"type":"tool_execution_end","toolCallId":call,"toolName":"bash",
+                "isError":false,"result":{"content":result["content"],"details":result["details"]}}))
+            .unwrap();
+        end(&mut adapter, result);
+        (adapter, step)
+    }
+
+    #[test]
+    fn a_command_left_running_runs_until_its_result_settles_its_row() {
+        let (mut adapter, step) = leaving("call", "bg_1", "compiling");
+        assert_eq!(
+            row(&step, "call"),
+            Some((ToolStatus::Running, None, "compiling".into()))
+        );
+        assert_eq!(count(&step), Some(1));
+        assert!(
+            step.events
+                .contains(&Event::LeftRunning(Tasks::new([Task::new(
+                    Some("tool:call".into()),
+                    "make check",
+                    true
+                )])))
+        );
+        assert!(
+            step.events
+                .contains(&Event::BackgroundCommands(vec!["make check".into()]))
+        );
+
+        // Neither a stop nor the end of the turn ends it.
+        adapter.command(Command::Interrupt).unwrap();
+        let ended = adapter
+            .receive(json!({"type":"agent_end","isTerminal":true,"messages":[]}))
+            .unwrap();
+        assert_eq!((row(&ended, "call"), count(&ended)), (None, None));
+
+        let result = "2 failed\n\nWall time: 4.2 seconds\n\nCommand exited with code 2";
+        let told = end(&mut adapter, delivered("bg_1", "make check", result));
+        assert_eq!(
+            row(&told, "call"),
+            Some((ToolStatus::Failed, Some(2), result.into()))
+        );
+        assert_eq!(count(&told), Some(0));
+        assert!(told.events.iter().any(|event| matches!(event,
+            Event::Item(Item { content: ItemContent::Delivery { summary, .. }, .. })
+                if summary == "Background command failed (exit 2)")));
+
+        // OMP names a later job the same, whose result is its own.
+        end(&mut adapter, called("later", "true"));
+        let again = end(&mut adapter, left("later", "bg_1", ""));
+        assert_eq!(
+            row(&again, "later"),
+            Some((ToolStatus::Running, None, String::new()))
+        );
+        let told = end(
+            &mut adapter,
+            delivered("bg_1", "true", "Wall time: 0.1 seconds"),
+        );
+        assert_eq!(row(&told, "call"), None);
+        assert_eq!(row(&told, "later").unwrap().0, ToolStatus::Succeeded);
+    }
+
+    /// OMP delivers no result the agent already took through `hub`.
+    #[test]
+    fn a_hub_call_settles_the_commands_it_waited_for_or_cancelled() {
+        let job = |status: &str| {
+            json!({"id":"bg_1","type":"bash","status":status,
+            "label":"make check","durationMs":4200})
+        };
+        let (mut adapter, _) = leaving("call", "bg_1", "");
+        let running = end(
+            &mut adapter,
+            hub(json!({"op":"wait","jobs":[job("running")]})),
+        );
+        assert_eq!(row(&running, "call"), None);
+        let mut failed = job("failed");
+        failed["exitCode"] = 2.into();
+        // A look at the jobs leaves out what they printed.
+        let seen = end(&mut adapter, hub(json!({"op":"jobs","jobs":[failed]})));
+        assert_eq!(
+            row(&seen, "call"),
+            Some((ToolStatus::Failed, Some(2), String::new()))
+        );
+        assert_eq!(count(&seen), Some(0));
+        failed["errorText"] = "2 failed\n\nCommand exited with code 2".into();
+        let waited = hub(json!({"op":"wait","jobs":[failed]}));
+        assert_eq!(
+            row(&end(&mut adapter, waited.clone()), "call"),
+            Some((
+                ToolStatus::Failed,
+                Some(2),
+                "2 failed\n\nCommand exited with code 2".into()
+            ))
+        );
+        assert_eq!(row(&end(&mut adapter, waited), "call"), None);
+
+        for (details, status) in [
+            (
+                json!({"op":"cancel","jobs":[job("cancelled")],
+                    "cancelled":[{"id":"bg_1","status":"cancelled"}]}),
+                ToolStatus::Stopped,
+            ),
+            (
+                json!({"op":"cancel","jobs":[],"cancelled":[{"id":"bg_1","status":"not_found"}]}),
+                ToolStatus::Ended,
+            ),
+        ] {
+            let (mut adapter, _) = leaving("call", "bg_1", "compiling");
+            let cancelled = end(&mut adapter, hub(details));
+            assert_eq!(
+                row(&cancelled, "call"),
+                Some((status, None, "compiling".into()))
+            );
+            assert_eq!(count(&cancelled), Some(0));
+        }
+    }
+
+    #[test]
+    fn a_reopened_conversation_counts_no_command_of_the_process_before() {
+        let mut adapter = Omp::default();
+        let page = adapter.history_page(None);
+        let messages = [
+            called("told", "make check"),
+            left("told", "bg_1", ""),
+            delivered("bg_1", "make check", "Wall time: 4.2 seconds"),
+            called("untold", "npm run dev"),
+            left("untold", "bg_1", "listening"),
+        ];
+        let opened = adapter
+            .receive(
+                json!({"type":"response","id":page["id"],"command":"get_messages_page",
+                "success":true,"data":{"messages":messages,"nextCursor":null,"totalMessages":5}}),
+            )
+            .unwrap();
+        assert_eq!(row(&opened, "told").unwrap().0, ToolStatus::Succeeded);
+        assert_eq!(
+            row(&opened, "untold"),
+            Some((
+                ToolStatus::Stopped,
+                None,
+                format!("listening\n\n{UNRECORDED}")
+            ))
+        );
+        assert_eq!(count(&opened), None);
+    }
+
+    #[test]
+    fn leaving_a_conversation_leaves_nothing_counted() {
+        let (mut adapter, _) = leaving("call", "bg_1", "");
+        let left = adapter
+            .receive(
+                json!({"type":"response","id":"branch","command":"branch","success":true,
+                "data":{"text":"Check it","cancelled":false}}),
+            )
+            .unwrap();
+        assert_eq!(count(&left), Some(0));
+    }
+
+    #[test]
+    fn a_command_whose_result_was_cut_off_is_not_said_to_have_gone_through() {
+        let outcome = deliveries::command_outcome;
+        assert_eq!(
+            outcome(
+                "line\nline\n\n[Output truncated. Showing first 4,000 characters.]\n\
+                 Full output: artifact://3"
+            ),
+            (ToolStatus::Ended, None)
+        );
+        assert_eq!(
+            outcome(
+                "line\n\nWall time: 3 seconds\n\nCommand exited with code 101\n\n\
+                 [Showing lines 4-9 of 9. Read artifact://3 for full output]"
+            ),
+            (ToolStatus::Failed, Some(101))
+        );
+    }
+}

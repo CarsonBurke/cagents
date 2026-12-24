@@ -17,6 +17,7 @@ use std::{
 };
 
 mod adapter;
+mod background;
 mod deliveries;
 mod parse;
 use parse::*;
@@ -269,6 +270,7 @@ struct Omp {
     chunks: chunks::Reader,
     calls: HashMap<String, Call>,
     call_order: VecDeque<String>,
+    jobs: background::Jobs,
     usage: chat::Usage,
     direct_prompt: Option<DirectPrompt>,
     interactive_prompts: VecDeque<InteractivePrompt>,
@@ -1720,6 +1722,7 @@ impl Omp {
                 // metadata below, without retaining a copy of the history.
                 self.calls.clear();
                 self.call_order.clear();
+                self.jobs.reread();
                 // Live keys continue from the replacement snapshot, not the
                 // discarded one, so later replays reproduce them.
                 self.messages = MessageKeys::default();
@@ -1774,7 +1777,15 @@ impl Omp {
         .collect()
     }
 
+    /// The rows a message changes: its own, and those of the commands whose
+    /// results it hands over.
     fn message_items(&mut self, message: &Value, key: &str) -> Vec<Item> {
+        let mut items = self.own_items(message, key);
+        items.extend(self.jobs.delivered(message));
+        items
+    }
+
+    fn own_items(&mut self, message: &Value, key: &str) -> Vec<Item> {
         if let Some(items) = deliveries::items(message, key) {
             return items;
         }
@@ -1785,20 +1796,17 @@ impl Omp {
             _ => Role::System,
         };
         if role_name == "toolResult" {
-            let id = text(message, "toolCallId").to_owned();
             let status = if message["isError"].as_bool() == Some(true) {
                 ToolStatus::Failed
             } else {
                 ToolStatus::Succeeded
             };
-            let content = self.result(
-                &id,
+            return self.finished_call(
+                text(message, "toolCallId"),
                 text(message, "toolName"),
-                content_text(&message["content"]),
-                &message["details"],
+                message,
                 status,
             );
-            return self.tool_items(&id, content, &message["content"]);
         }
         if let Some(content) = message["content"].as_str() {
             let mut items = vec![Item {

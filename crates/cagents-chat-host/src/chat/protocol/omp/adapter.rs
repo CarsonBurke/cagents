@@ -708,6 +708,7 @@ impl Adapter for Omp {
                             self.requests.clear();
                             self.calls.clear();
                             self.call_order.clear();
+                            self.jobs.clear();
                             self.clear_children();
                             self.branch_request = None;
                             self.configured_reasoning = None;
@@ -966,6 +967,7 @@ impl Adapter for Omp {
                             step.events.push(Event::Ready(false));
                             self.clear_history();
                             self.branch_request = None;
+                            self.jobs.clear();
                             self.clear_children();
                             step.writes.push(self.request("get_state"));
                             self.branch_draft = data["text"].as_str().map(str::to_owned);
@@ -981,6 +983,7 @@ impl Adapter for Omp {
                                 saved.clear_history();
                             }
                         }
+                        self.jobs.replaying = true;
                         for message in messages.into_iter().flatten() {
                             // A later prompt starts a new exchange, so an
                             // earlier failure no longer explains the last one.
@@ -1001,9 +1004,12 @@ impl Adapter for Omp {
                             }
                             step.events.extend(items.into_iter().map(Event::Item));
                         }
+                        self.jobs.replaying = false;
                         if let Some(cursor) = cursor.as_str() {
                             step.writes.push(self.history_page(Some(cursor)));
                         } else {
+                            step.events
+                                .extend(self.jobs.replayed().into_iter().map(Event::Item));
                             self.history_messages = MessageOccurrences::default();
                             if self.history_recovery_deadline.take().is_some() {
                                 step.events.push(Event::HistoryRecovered);
@@ -1138,15 +1144,8 @@ impl Adapter for Omp {
                         ToolStatus::Succeeded
                     };
                     let result = &frame["result"];
-                    let content = self.result(
-                        &id,
-                        name,
-                        content_text(&result["content"]),
-                        &result["details"],
-                        status,
-                    );
                     step.events.extend(
-                        self.tool_items(&id, content, &result["content"])
+                        self.finished_call(&id, name, result, status)
                             .into_iter()
                             .map(Event::Item),
                     );
@@ -1491,6 +1490,7 @@ impl Adapter for Omp {
         {
             saved.settle();
         }
+        self.jobs.publish(&mut step);
         Ok(step)
     }
 }

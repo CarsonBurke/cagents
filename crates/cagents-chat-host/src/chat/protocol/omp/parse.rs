@@ -639,6 +639,12 @@ impl Child {
         if status == ToolStatus::Running {
             return;
         }
+        let ended = self.adapter.jobs.end();
+        step.events
+            .extend(ended.into_iter().map(|item| Event::SubagentItem {
+                id: id.into(),
+                item,
+            }));
         self.pending_overlaps.clear();
         // Finished histories already rendered provider failures, including
         // replies saved before a child was stopped.
