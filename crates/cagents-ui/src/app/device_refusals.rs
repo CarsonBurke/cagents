@@ -86,6 +86,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::ContinueOperation { key, .. }
         | A::SkipOperation { key, .. }
         | A::UndoDiscard { key }
+        | A::DismissDiscardUndo { key, .. }
         | A::CommitMessageChanged { key, .. }
         | A::CommitSubjectEditorCursor { key, .. }
         | A::CommitEditorCursor { key, .. }
@@ -220,7 +221,6 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::NextFailed
         | A::SetWorktreePanel { .. }
         | A::CancelDiscard
-        | A::DismissDiscardUndo { .. }
         | A::CancelGitConfirmation
         | A::CancelPublish
         | A::Resize { .. }

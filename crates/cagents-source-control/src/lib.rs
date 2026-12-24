@@ -135,6 +135,20 @@ fn run<E: ProcessExecutor>(
             saved.truncate(OFFERED_DISCARDS);
             RepositoryReply::SavedDiscards(saved)
         }
+        RepositoryRequest::KeptDiscards { worktree } => {
+            let mut kept = index
+                .kept_discards(&worktree)
+                .map_err(|error| ValidationError::Io(error.to_string()))?;
+            kept.undoable.truncate(OFFERED_DISCARDS);
+            kept.stranded.truncate(OFFERED_DISCARDS);
+            RepositoryReply::KeptDiscards(kept)
+        }
+        RepositoryRequest::DismissDiscard { worktree, recovery } => {
+            index
+                .dismiss_discard(&worktree, checkout, &recovery)
+                .map_err(|error| ValidationError::Io(error.to_string()))?;
+            RepositoryReply::DiscardDismissed
+        }
         RepositoryRequest::Commit {
             request,
             amend,

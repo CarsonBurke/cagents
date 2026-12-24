@@ -749,13 +749,16 @@ pub(super) fn source_control_notices<'a>(
                 .then(|| pull_choice(source, refused, modal_open, scope))
                 .flatten(),
         ))
-        .push(slot(state.discard_undo(&source.key).map(|undo| {
-            discard_undo_offer(undo, source, modal_open, scope)
-        })))
+        .push(slot(match state.discard_undo(&source.key) {
+            Some(undo) => Some(discard_undo_offer(undo, source, modal_open, scope)),
+            None => state
+                .stranded_discard(&source.key)
+                .map(|stranded| stranded_discard_notice(stranded, source, modal_open, scope)),
+        }))
 }
 
-/// The offer stays until it is used, dismissed, or the window closes, since
-/// a mistaken discard is often noticed only later.
+/// The offer stays until it is used or dismissed, since a mistaken discard is
+/// often noticed only later. A window that opens later makes it again.
 fn discard_undo_offer<'a>(
     undo: &SavedDiscard,
     source: &SourceControlModel,
@@ -763,16 +766,10 @@ fn discard_undo_offer<'a>(
     scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let key = &source.key;
-    let said = match undo.paths.as_slice() {
-        [] => "Some files were discarded.".to_owned(),
-        [path] => format!(
-            "Discarded {}.",
-            path.as_path()
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-        ),
-        paths => format!("Discarded {} files.", paths.len()),
+    let said = if undo.paths.is_empty() {
+        "Some files were discarded.".to_owned()
+    } else {
+        format!("Discarded {}.", discarded_files(undo))
     };
     // Each offer has controls of its own, though they share their IDs, so the
     // keyboard doesn't go on to the offer behind this one.
@@ -803,33 +800,88 @@ fn discard_undo_offer<'a>(
                     .unwrap_or_default(),
             },
         ),
-        passing_control(
-            icon_action(
-                Icon::Close,
-                "Dismiss",
-                gated(
-                    SidebarAction::DismissDiscardUndo {
-                        key: key.clone(),
-                        recovery: undo.recovery.clone(),
-                    },
-                    modal_open,
-                ),
-                scope.id(
-                    &Id::new(format!("panel.discard-undo.dismiss.{}", key.worktree_id)),
-                    "panel.discard-undo.dismiss",
-                    key.worktree_id,
-                ),
-            ),
-            Passing {
-                about,
-                scope: mark_hash(key),
-                wanted: Vec::new(),
-            },
-        ),
+        dismiss_discard(undo, key, modal_open, scope),
     ])
     .spacing(space::XS)
     .align_y(Alignment::Center)
     .into()
+}
+
+/// Names one file, and counts more.
+fn discarded_files(discard: &SavedDiscard) -> String {
+    match discard.paths.as_slice() {
+        [path] => path
+            .as_path()
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned(),
+        paths => format!("{} files", paths.len()),
+    }
+}
+
+/// Says where the copies of a discard are that can't be undone here.
+fn stranded_discard_notice<'a>(
+    stranded: &StrandedDiscard,
+    source: &SourceControlModel,
+    modal_open: bool,
+    scope: PanelScope,
+) -> Element<'a, SidebarAction> {
+    let files = discarded_files(&stranded.saved);
+    let copies = stranded.copies.display();
+    let kept = if stranded.saved.paths.len() == 1 {
+        format!("A copy is kept at {copies}")
+    } else {
+        format!(
+            "Numbered copies are kept in {copies}, where the file original-paths has their names \
+             in the same order"
+        )
+    };
+    widget::row::with_children(vec![
+        widget::selectable_text(format!(
+            "Can’t undo discarding {files} here: this folder may have been moved or replaced \
+             since. {kept}"
+        ))
+        .size(design::TEXT_CAPTION)
+        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .into(),
+        dismiss_discard(&stranded.saved, &source.key, modal_open, scope),
+    ])
+    .spacing(space::XS)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn dismiss_discard<'a>(
+    discard: &SavedDiscard,
+    key: &ActiveWorktreeKey,
+    modal_open: bool,
+    scope: PanelScope,
+) -> Element<'a, SidebarAction> {
+    passing_control(
+        icon_action(
+            Icon::Close,
+            "Dismiss",
+            gated(
+                SidebarAction::DismissDiscardUndo {
+                    key: key.clone(),
+                    recovery: discard.recovery.clone(),
+                },
+                modal_open,
+            ),
+            scope.id(
+                &Id::new(format!("panel.discard-undo.dismiss.{}", key.worktree_id)),
+                "panel.discard-undo.dismiss",
+                key.worktree_id,
+            ),
+        ),
+        Passing {
+            about: mark_hash(&discard.recovery),
+            scope: mark_hash(key),
+            wanted: Vec::new(),
+        },
+    )
 }
 
 pub fn discard_undo_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
@@ -1017,6 +1069,7 @@ fn panel_parts<'a>(
     let has_notices = source.error.is_some()
         || (state.asks_how_to_pull(key) && source.can_ask_how_to_pull())
         || state.discard_undo(key).is_some()
+        || state.stranded_discard(key).is_some()
         || (source.busy() && source.mutation_wait != MutationWait::Brief)
         || matches!(source.data_state, SidebarDataState::Error(_));
     let content = match (&source.data_state, view) {

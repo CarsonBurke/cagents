@@ -17162,6 +17162,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         refresh_ui: refresh_ui::State::default(),
         source_control_mutations: HashMap::new(),
         lost_discards: HashMap::new(),
+        kept_discards_asked: HashSet::new(),
         inspector_sources: source_control_ui::InspectorSources::default(),
         inspector_action_card: None,
         operation_recovery: Default::default(),

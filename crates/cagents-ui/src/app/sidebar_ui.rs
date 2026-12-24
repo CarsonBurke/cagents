@@ -873,8 +873,10 @@ impl Cagents {
             // `apply` already cleared the pending discard, and the
             // dialog it was driving is gone with it.
             | SidebarAction::CancelDiscard
-            | SidebarAction::DismissDiscardUndo { .. }
             | SidebarAction::CancelGitConfirmation => Task::none(),
+            SidebarAction::DismissDiscardUndo { key, recovery } => {
+                source_control_binding::dismiss_kept_discard(key.canonical_path, recovery)
+            }
             SidebarAction::RequestStageConflictMarkers { .. }
             | SidebarAction::RequestAbortOperation { .. }
             | SidebarAction::RequestDropStash { .. } => {
