@@ -226,6 +226,10 @@ pub(super) struct WindowView {
     pub(super) settings_search: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<crate::model::WorktreeId, String>,
+    /// Whether the person saw here that the disk is almost full, since it
+    /// last had room.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) saw_disk_is_full: bool,
     /// Absent from a window saved before it had a workspace.
     #[serde(default, skip_serializing_if = "slots::Slots::is_empty")]
     pub(super) slots: slots::Slots,

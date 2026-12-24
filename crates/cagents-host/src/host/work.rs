@@ -21,6 +21,9 @@
 mod board;
 mod census;
 mod conversations;
+#[cfg(target_os = "linux")]
+mod dead_locks;
+pub(in crate::host) mod finished;
 mod forge;
 mod holders;
 mod items;
@@ -994,6 +997,8 @@ struct Inner {
     holders: holders::Holders,
     /// Sends problems of pull requests back to the agents that hold them.
     send_back: send_back::Shared,
+    #[cfg(target_os = "linux")]
+    dead_locks: dead_locks::Held,
     cancellation: CancellationToken,
 }
 
@@ -1449,6 +1454,8 @@ impl Handle {
             unmeasured: Jobs::default(),
             holders: holders::Holders::new(store.is_some()),
             send_back: send_back::Shared::default(),
+            #[cfg(target_os = "linux")]
+            dead_locks: dead_locks::Held::default(),
             store: Mutex::new(store),
             conversations: conversations::Conversations::default(),
             cancellation: CancellationToken::new(),
@@ -2123,6 +2130,10 @@ impl Handle {
         while let Some(job) = self.0.jobs.next() {
             let started = Instant::now();
             let result = super::service::attempt("Work board scan", || {
+                #[cfg(target_os = "linux")]
+                self.0
+                    .dead_locks
+                    .clear(&job.repository, job.previous.is_none());
                 scan::scan(scan::Input {
                     id: job.id,
                     repository: &job.repository,

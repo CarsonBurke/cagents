@@ -643,6 +643,9 @@ pub(super) fn admit(
             | ClientRequest::ShutdownV1 { .. }
     ) {
         let running = if !scopes(host).is_empty() {
+            // Those nobody asked for give way, so that asking again works.
+            // One whose deletion Git has begun still finishes.
+            host.unattended_removals().cancel();
             "removal"
         } else if host.worktree_restores().running() {
             "restore"
@@ -866,4 +869,4 @@ fn skippable(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

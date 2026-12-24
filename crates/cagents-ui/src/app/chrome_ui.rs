@@ -398,7 +398,7 @@ pub enum Action {
     ToggleProjects,
     ToggleNewTab,
     ToggleNotices,
-    MergedWorktreeNoticeVisible(u64),
+    NoticeVisible(u64),
     /// Opens or closes the waiting update's popover.
     ToggleUpdate,
     ShowNoticesFor(CardId),
@@ -644,6 +644,10 @@ pub(super) fn notice_device_copy_id(id: u64, choice: &str) -> String {
 
 pub(super) fn notice_restore_id(id: u64) -> String {
     format!("chrome.notices.restore.{id}")
+}
+
+pub(super) fn notice_disk_settings_id(id: u64) -> String {
+    format!("chrome.notices.disk-settings.{id}")
 }
 
 pub(super) fn notice_open_pane_id(id: u64) -> String {
@@ -1302,12 +1306,12 @@ impl Cagents {
                 self.set_projects_collapsed(!self.chrome_ui.projects_collapsed);
                 self.save_settings_task(false)
             }
-            Action::MergedWorktreeNoticeVisible(id) => {
+            Action::NoticeVisible(id) => {
                 if self.chrome_ui.popup == Some(Popup::Notices)
                     && self.refresh_ui.focused
                     && !self.modal_is_open()
                 {
-                    self.acknowledge_merged_worktree_notices(Some(id))
+                    self.acknowledge_notices(Some(id))
                 } else {
                     Task::none()
                 }
@@ -2097,6 +2101,14 @@ impl Cagents {
                     body,
                     entry.id,
                     self.refresh_ui.focused && unread && !self.modal_is_open(),
+                )
+            } else if entry.notice.key == Some(super::NoticeKey::DiskFull) {
+                notice_visibility::observe(
+                    body,
+                    entry.id,
+                    self.refresh_ui.focused
+                        && !self.device_ui.disk_notice.seen
+                        && !self.modal_is_open(),
                 )
             } else {
                 body

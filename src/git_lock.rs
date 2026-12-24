@@ -161,7 +161,8 @@ pub(crate) fn primary_checkout(
 }
 
 /// Never publish file bytes or remove a foreign/stale lock. A crash leaves
-/// the same stale-lock evidence Git itself leaves, requiring explicit recovery.
+/// the same lock file Git itself leaves. The daemon removes one only when it
+/// is from before the computer started; any other needs a person to delete it.
 pub struct GitFileLock {
     pub(crate) parent: fs_safety::Root,
     pub(crate) name: OsString,
