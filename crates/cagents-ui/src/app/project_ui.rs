@@ -714,10 +714,9 @@ impl Cagents {
         Task::none()
     }
 
-    pub(super) fn acknowledge_merged_worktree_notices(
-        &mut self,
-        entry_id: Option<u64>,
-    ) -> Task<Message> {
+    /// Records that the person saw or dismissed the notice, or all of them, so
+    /// that those said once aren't said again after a restart.
+    pub(super) fn acknowledge_notices(&mut self, entry_id: Option<u64>) -> Task<Message> {
         let daemon_ids: Vec<uuid::Uuid> = self
             .notices
             .recent()
@@ -739,6 +738,14 @@ impl Cagents {
                 acknowledged.insert(worktree, fingerprint.to_owned());
                 changed = true;
             }
+        }
+        if self
+            .notices
+            .recent()
+            .filter(|entry| entry_id.is_none_or(|id| entry.id == id))
+            .any(|entry| entry.notice.key == Some(NoticeKey::DiskFull))
+        {
+            changed |= !std::mem::replace(&mut self.device_ui.disk_notice.seen, true);
         }
         if changed && self.session.is_some() && !self.settings_write_blocked {
             return self.save_settings_task(false);

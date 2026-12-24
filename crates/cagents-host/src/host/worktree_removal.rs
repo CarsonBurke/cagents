@@ -615,6 +615,9 @@ pub(super) fn admit(
             | ClientRequest::ShutdownV1 { .. }
     ) && !scopes(host).is_empty()
     {
+        // Those nobody asked for give way, so that asking again works. One
+        // whose deletion Git has begun still finishes.
+        host.unattended_removals().cancel();
         return Err(refusal(
             "A worktree removal is still finishing. Wait for it before shutting down or upgrading this daemon.",
         ));
@@ -832,4 +835,4 @@ fn skippable(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

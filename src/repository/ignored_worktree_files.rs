@@ -4,6 +4,10 @@ use super::*;
 
 const DISPOSABLE_CONFIG: &str = "cagents.cleanupDisposableDirectories";
 
+/// Git prints a hint when it expands a sparse index, and an inventory that
+/// prints anything counts as incomplete.
+const NO_SPARSE_HINT: &str = "advice.sparseIndexExpanded=false";
+
 pub fn default_disposable_ignored_directories() -> Vec<String> {
     [
         "node_modules",
@@ -30,20 +34,31 @@ pub fn default_disposable_ignored_directories() -> Vec<String> {
 }
 
 /// The ignored entries of a removal's inspection that a person may have made,
-/// and how many of the `total` the inspection counted without listing. Only a
-/// directory by a `disposable` name is left out. Git lists the files in one by
-/// themselves, such as `build/.env`, unless it ignores that directory.
+/// and how many of the `total` the inspection counted without listing. A
+/// directory by a `disposable` name is left out, and so is one listed only
+/// because all it holds is ignored: Git then lists what that is as well, such
+/// as `build/.env`, and each of those is judged by itself. A name that isn't
+/// text could stand for another's, so nothing is left out by one.
 pub fn ignored_beyond<'a>(
     disposable: &[String],
     ignored: &'a [crate::worktree_content::IgnoredEntry],
     total: u32,
 ) -> (Vec<&'a str>, usize) {
+    let holders: HashSet<&Path> = ignored
+        .iter()
+        .flat_map(|entry| Path::new(&entry.path).ancestors().skip(1))
+        .collect();
     let made = ignored
         .iter()
         .filter(|entry| {
-            let name = Path::new(&entry.path).file_name();
-            !(entry.directory
-                && name.is_some_and(|name| disposable.iter().any(|other| name == other.as_str())))
+            if entry.path.contains(char::REPLACEMENT_CHARACTER) {
+                return true;
+            }
+            let path = Path::new(&entry.path);
+            let named = path
+                .file_name()
+                .is_some_and(|name| disposable.iter().any(|other| name == other.as_str()));
+            !(entry.directory && (named || holders.contains(path)))
         })
         .map(|entry| entry.path.as_str())
         .collect();
@@ -126,6 +141,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let command = self.git_read(
             worktree,
             [
+                "-c",
+                NO_SPARSE_HINT,
                 "ls-files",
                 "--others",
                 "--ignored",
@@ -139,12 +156,28 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .without_disposable(worktree, listed, &names, cancellation)?
             .into_iter()
             .partition(|(_, directory)| *directory);
+        // Git lists the folders inside an ignored one as well. Expanding the
+        // outermost names everything in them.
+        let listed: HashSet<&Path> = directories.iter().map(|(path, _)| path.as_path()).collect();
+        let directories: Vec<_> = directories
+            .iter()
+            .map(|(path, _)| path)
+            .filter(|path| {
+                !path
+                    .as_path()
+                    .ancestors()
+                    .skip(1)
+                    .any(|parent| listed.contains(parent))
+            })
+            .collect();
         // Expand only non-disposable directories, keeping exact file counts
         // and fingerprints rather than treating a whole folder as one file.
         // Small batches also keep ignored-prefix queries below argv limits.
         let mut expanded = Vec::new();
         for batch in directories.chunks(64) {
             let mut arguments: Vec<OsString> = [
+                "-c",
+                NO_SPARSE_HINT,
                 "ls-files",
                 "--others",
                 "--ignored",
@@ -155,7 +188,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .into_iter()
             .map(OsString::from)
             .collect();
-            arguments.extend(batch.iter().map(|(path, _)| path.as_os_str().to_owned()));
+            arguments.extend(batch.iter().map(|path| path.as_os_str().to_owned()));
             expanded.extend(
                 self.ignored_records(&self.git_literal_read(worktree, arguments), cancellation)?,
             );
@@ -279,6 +312,31 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .iter()
                 .all(|probe| ignored.contains(probe.as_slice()))
         });
+        // One that holds tracked files is part of the project, whatever the
+        // patterns say of new ones, and what else is in it may be somebody's.
+        // The index also has the files, and the ignore files, that a sparse
+        // checkout leaves out.
+        let mut paths = directories
+            .iter()
+            .enumerate()
+            .map(|(index, directory)| {
+                let path = directory.as_os_str().as_encoded_bytes();
+                repo_path_field(path, "ignored directories", index)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        paths.sort();
+        for batch in bounded_pathspec_batches(&paths) {
+            let arguments = ["-c", NO_SPARSE_HINT, "ls-files", "--cached", "-z", "--"]
+                .into_iter()
+                .map(OsString::from)
+                .chain(batch.iter().map(|path| path.as_os_str().to_owned()));
+            let command = self.git_literal_read(worktree, arguments);
+            for (tracked, _) in self.ignored_records(&command, cancellation)? {
+                for directory in tracked.as_path().ancestors() {
+                    directories.remove(directory);
+                }
+            }
+        }
         Ok(directories)
     }
 }
@@ -463,6 +521,15 @@ mod tests {
             write(path, "secret");
         }
         assert_eq!(notable(), made);
+        // Patterns that ignore the folder say nothing of one that holds
+        // tracked files, whether they came first or name what to keep.
+        write("whole/build/Dockerfile", "tracked");
+        git(root, &["add", "--force", "whole/build/Dockerfile"]);
+        git(root, &["commit", "-m", "forced"]);
+        write(".git/info/exclude", "/whole/build/\n");
+        write("whole/build/.env", "secret");
+        let made: Vec<_> = made.into_iter().chain(["whole/build/.env"]).collect();
+        assert_eq!(notable(), made);
         // Git prints hints when it has to expand a sparse index.
         git(
             root,
@@ -473,10 +540,17 @@ mod tests {
                 "--sparse-index",
                 "assets",
                 "tracked",
+                "whole",
             ],
         );
         assert!(!root.join("outside").exists());
         assert_eq!(notable(), made);
+        // An ignored folder outside the sparse cone makes listing expand it.
+        write("outside/.kept.local/deep/plan", "secret");
+        write("outside/target/output", "generated");
+        let mut outside = notable();
+        outside.retain(|path| path.starts_with("outside/"));
+        assert_eq!(outside, ["outside/.kept.local/deep/plan"]);
     }
 
     #[test]

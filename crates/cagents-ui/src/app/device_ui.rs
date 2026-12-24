@@ -155,6 +155,7 @@ pub(super) struct State {
     /// How loaded this window's device is, for the status bar.
     pub load: super::device_load_ui::SharedDeviceLoad,
     pub(super) load_watch: Option<super::device_load_ui::LoadWatch>,
+    pub(super) disk_notice: super::device_load_ui::DiskNotice,
     generation: u64,
     pending: Option<Operation>,
     directory_read: Option<DirectoryRead>,
@@ -630,6 +631,7 @@ impl Default for State {
             ready_switch: None,
             load: Default::default(),
             load_watch: None,
+            disk_notice: Default::default(),
             generation: 0,
             pending: None,
             directory_read: None,

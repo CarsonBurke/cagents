@@ -23,6 +23,7 @@ mod census;
 mod conversations;
 #[cfg(target_os = "linux")]
 mod dead_locks;
+pub(in crate::host) mod finished;
 mod forge;
 mod holders;
 mod items;
