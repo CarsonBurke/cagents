@@ -125,7 +125,7 @@ internal fun ComposerSheet(
     ModalBottomSheet(onDismissRequest = close, sheetState = sheet) {
         Column(Modifier.keepSheetInView(sheet).verticalScroll(rememberScrollState()).windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth).padding(bottom = 16.dp)) {
             AddActions(
-                watch.attached, photoLimit.takeIf { offer.photo } ?: 0, offer.files, enabled = !watch.sending, photos,
+                watch.attached, photoLimit.takeIf { offer.photo } ?: 0, offer.files, enabled = true, photos,
                 chooseFiles = chooseFiles, onChosen = close,
             )
             if (offer.typed) {

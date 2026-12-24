@@ -50,6 +50,7 @@ class UnconfirmedMessagesTest {
         }
     }
     private val said = mutableListOf<String>()
+    private val takenOff = mutableListOf<Pair<String, Draft>>()
     private var keys = 0
     private var now = 1_000L
 
@@ -67,7 +68,7 @@ class UnconfirmedMessagesTest {
     private fun TestScope.app(computer: String = DESK): App {
         val writer = StandardTestDispatcher(testScheduler)
         val drafts = Drafts(DraftStore(dir), this, known = { it == computer }, writer = writer)
-        val messages = UnconfirmedMessages(SendsUnderWay(store, this, { now }, writer), drafts, { "key ${++keys}" }, { now }, writer, said::add)
+        val messages = UnconfirmedMessages(SendsUnderWay(store, this, { now }, writer), drafts, { "key ${++keys}" }, { now }, writer, said::add) { session, sent -> takenOff += session to sent }
         messages.load(computer)
         return App(messages, drafts)
     }
@@ -134,6 +135,28 @@ class UnconfirmedMessagesTest {
         app().messages.resolve { _, _ -> MessageOutcome.Sent }
         advanceUntilIdle()
         assertEquals(Draft("hello again"), kept())
+    }
+
+    /** The app ended while the message was on its way and another was being written. */
+    @Test
+    fun onlyTheMessageThatArrivedLeavesWhatWasWrittenAfterIt() = runTest {
+        val before = app()
+        before.messages.goes(before.begin(Draft("hello")), "service")
+        before.drafts.save(DESK, S, Draft("hello\n\nand the tests"))
+        val app = app()
+        assertTrue(app.messages.inChat(app.only.message))
+        app.messages.resolve { _, _ -> MessageOutcome.Sent }
+        advanceUntilIdle()
+        assertEquals(Draft("and the tests"), kept())
+        assertEquals(listOf(S to Draft("hello")), takenOff)
+    }
+
+    @Test
+    fun aMessageThatMayHaveArrivedDoesNotGoAgainWithWhatWasWrittenAfterIt() = runTest {
+        val app = app()
+        val first = app.lose(Draft("hello"))
+        val both = Draft("hello\n\nand the tests")
+        assertEquals(Before.Doubt(first), app.before(both) { MessageOutcome.Unknown })
     }
 
     @Test

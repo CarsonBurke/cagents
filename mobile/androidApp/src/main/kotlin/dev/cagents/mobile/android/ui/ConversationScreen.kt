@@ -399,6 +399,8 @@ private fun Transcript(
             ),
         ).asReversed()
     }
+    // In the same frame as the computer's own copy of it, which takes its place.
+    val sending = vm.outgoing.message(session)?.takeUnless { it.draft.isEmpty || it.shownIn(conversation) }
     val rowContext = remember(details, updateOn, conversation.streamingTextId, pictures, noPictures) {
         TimelineContext(
             if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId,
@@ -412,7 +414,7 @@ private fun Transcript(
     // A lazy list keeps the item it shows in place when another is inserted
     // before it, so a new newest item would otherwise slide in out of view.
     // Asked for in the same frame, before layout, so it never shows the gap.
-    val newest = reversed.firstOrNull()?.key
+    val newest = sending?.key ?: reversed.firstOrNull()?.key
     val seenNewest = remember { arrayOf(newest) }
     SideEffect {
         if (newest != seenNewest[0]) {
@@ -442,6 +444,9 @@ private fun Transcript(
             contentPadding = PaddingValues(vertical = 8.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
+            sending?.let { message ->
+                item(key = message.key) { SendingMessage(message, onCancel = { vm.stopSending(session) }) }
+            }
             items(reversed, key = { it.key }, contentType = { row ->
                 when (row) {
                     is TimelineRow.Prose -> row.item.body::class
@@ -460,7 +465,7 @@ private fun Transcript(
                     }
                 }
             }
-            if (conversation.items.isEmpty() && !state.hasEarlier) {
+            if (conversation.items.isEmpty() && !state.hasEarlier && sending == null) {
                 item(key = "empty") {
                     Text(
                         "Nothing here yet.",
@@ -711,7 +716,13 @@ private fun SendAgainDialog(vm: MainViewModel, watch: ConversationWatch, enabled
         title = { Text("Send it again?") },
         text = { Text("This message may have been sent already. Check the chat first: if it is there, your agent would get it twice.") },
         confirmButton = {
-            TextButton(onClick = { watch.sendAgain { delivered -> if (delivered) onSent() } }, enabled = enabled) { Text("Send again") }
+            TextButton(
+                onClick = {
+                    watch.sendAgain()
+                    onSent()
+                },
+                enabled = enabled,
+            ) { Text("Send again") }
         },
         dismissButton = { TextButton(onClick = watch::dontSendAgain) { Text("Don’t send") } },
     )

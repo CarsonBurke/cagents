@@ -37,6 +37,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -121,6 +122,10 @@ internal fun Composer(
     LaunchedEffect(watch.focusRequests) { if (watch.focusRequests > 0) runCatching { focus.requestFocus() } }
 
     val dictating = rememberDictating(watch, { watch.input }) { watch.input = it }
+    DisposableEffect(watch, dictating) {
+        watch.onReplace = dictating::stop
+        onDispose { watch.onReplace = {} }
+    }
 
     val busy = state.busy
     val hasDraft = text.isNotBlank() || images.isNotEmpty() || files.isNotEmpty()
@@ -144,13 +149,8 @@ internal fun Composer(
         dictating.stop()
         stopArmed = false
         lastSend++
-        watch.send(how) { delivered ->
-            if (delivered) {
-                onSent()
-                // Count the delay from when the text cleared.
-                lastSend++
-            }
-        }
+        watch.send(how)
+        onSent()
     }
 
     Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
@@ -210,7 +210,7 @@ internal fun Composer(
                 },
             )
         }
-        if (loadedCommand && !sending) Hint("Send photos and files with a message, not a command.")
+        if (loadedCommand) Hint("Send photos and files with a message, not a command.")
         watch.attached.error?.let { Note(it, error = true, onDismiss = watch.attached::dismissError) }
         DictationNote(dictating)
         MessageBox(
@@ -228,16 +228,15 @@ internal fun Composer(
             readOnly = !watch.restored,
             attachments = {
                 if (images.isNotEmpty() || preparing) {
-                    PhotoStrip(images, watch.attached.preparing, removable = !sending, onRemove = watch.attached::remove)
+                    PhotoStrip(images, watch.attached.preparing, removable = true, onRemove = watch.attached::remove)
                 }
                 if (files.isNotEmpty() || readingFiles) {
-                    FileStrip(files, watch.attached.preparingFiles, removable = !sending, onRemove = watch.attached::remove)
+                    FileStrip(files, watch.attached.preparingFiles, removable = true, onRemove = watch.attached::remove)
                 }
-                watch.filesSent?.let { SendingFiles(it, onCancel = watch::cancelSending) }
             },
             add = {
                 if (more) {
-                    IconButton(onClick = { watch.sheet = ChatSheet.Add }, enabled = !sending, modifier = Modifier.size(48.dp)) {
+                    IconButton(onClick = { watch.sheet = ChatSheet.Add }, modifier = Modifier.size(48.dp)) {
                         Icon(Icons.Outlined.Add, if (canAttachFiles) "Add photos, files, commands and more" else if (canAttach) "Add photos, commands and more" else "Commands and permissions")
                     }
                 } else if (photosOn != null) {

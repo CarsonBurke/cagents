@@ -70,10 +70,10 @@ internal class Attachments(private val drafts: Drafts, private val scope: Corout
         return true
     }
 
-    /** Takes off what went with [sent], each once: the same photo may have been added again since. */
-    fun takeOff(sent: Draft) {
-        images = sent.images.fold(images) { left, image -> left - image }
-        files = files - sent.files.toSet()
+    /** Has just what [draft] has, as a message leaves the box or comes back to it. */
+    fun replace(draft: Draft) {
+        images = draft.images
+        files = draft.files
     }
 
     fun clear() {

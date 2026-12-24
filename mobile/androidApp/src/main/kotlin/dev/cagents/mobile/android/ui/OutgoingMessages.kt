@@ -1,33 +1,79 @@
 package dev.cagents.mobile.android.ui
 
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.cagents.mobile.android.data.Draft
+import dev.cagents.mobile.client.Conversation
+import dev.cagents.mobile.protocol.ItemBody
+import dev.cagents.mobile.protocol.Role
 import kotlinx.coroutines.Job
+
+/** A message the person sent, which its chat shows until it has the computer's own copy. */
+@Stable
+internal class OutgoingMessage(
+    /** Tells it from the others in a list. */
+    val key: String,
+    draft: Draft,
+    /** The messages and items its chat had before it. */
+    private val known: Set<String>,
+) {
+    /** What is on its way; not what turns out to have arrived from an earlier try. */
+    var draft by mutableStateOf(draft)
+
+    /** How much of its files the computer has, from 0 to 1, while they go ahead of the message. */
+    var filesSent by mutableStateOf(if (draft.files.isEmpty()) null else 0f)
+
+    /** Whether the computer has it. */
+    var delivered by mutableStateOf(false)
+    var job: Job? = null
+
+    /**
+     * Whether [conversation] shows it, in its transcript or among what is
+     * queued. Until it is [delivered], only by its words: what else is new
+     * there may have come from the computer or the queue. After that by any
+     * new message, as the computer spells a skill its provider's way.
+     */
+    fun shownIn(conversation: Conversation): Boolean {
+        val text = draft.text.trim()
+        fun same(other: String) = delivered || other.trim() == text
+        // Earlier items may have been loaded meanwhile.
+        val since = conversation.items.run { drop(indexOfFirst { it.id in known }.coerceAtLeast(0)) }
+        return conversation.state.queued.any { it.id !in known && same(it.text) } || since.any { item ->
+            item.id !in known && item.role == Role.User && when (val body = item.body) {
+                is ItemBody.Text -> same(body.text)
+                is ItemBody.Image -> same("")
+                else -> false
+            }
+        }
+    }
+}
+
+/** A screen of a conversation, whose message box holds what isn't on its way. */
+internal interface WritingScreen {
+    /** [sent] is on its way, or arrived after all: it leaves the box, if that begins with it. */
+    fun takeOff(sent: Draft)
+
+    /** Sending is over: [unsent], empty once delivered, is back in the box, ahead of what was written since. */
+    fun putBack(unsent: Draft)
+}
 
 /**
  * The message on its way to each conversation, for as long as sending it
  * takes, which can be longer than the screen it was sent from lasts: a
- * screen opened meanwhile shows it, can stop it, and can't send it again.
+ * screen opened meanwhile shows it, can stop it, and can't send another.
  * A conversation that goes on as another session meanwhile, as when it moves
  * to another account, takes its message along: either session's screens show
  * it. Call it from the main thread.
  */
 internal class OutgoingMessages {
-    private class Message(val draft: Draft) {
-        var filesSent by mutableStateOf<Float?>(null)
-        var job: Job? = null
-    }
+    /** Those on their way, and those delivered that their chat may not show yet. */
+    private val messages = mutableStateMapOf<String, OutgoingMessage>()
+    private var begun = 0
 
-    private val messages = mutableStateMapOf<String, Message>()
-
-    /** What takes a delivered draft off each open screen of a conversation. */
-    private val screens = mutableMapOf<String, List<(Draft) -> Unit>>()
-
-    /** The same for the last screen to go while a message was on its way, whose draft is the one kept. */
-    private val gone = mutableMapOf<String, (Draft) -> Unit>()
+    private val screens = mutableMapOf<String, List<WritingScreen>>()
 
     /** Sessions that went on as another: from the old one to the new. */
     private val went = mutableStateMapOf<String, String>()
@@ -43,62 +89,76 @@ internal class OutgoingMessages {
         went[from] = to
         messages.remove(from)?.let { messages[to] = it }
         screens.remove(from)?.let { screens[to] = screens[to].orEmpty() + it }
-        gone.remove(from)?.let { if (to !in screens) gone[to] = it }
     }
 
-    /** A screen of [session] opened; [takeOff] takes a draft the computer has off what it shows. */
-    fun opened(session: String, takeOff: (Draft) -> Unit) {
+    fun opened(session: String, screen: WritingScreen) {
         val now = now(session)
-        gone -= now
-        screens[now] = screens[now].orEmpty() + takeOff
+        screens[now] = screens[now].orEmpty() + screen
     }
 
-    fun closed(session: String, takeOff: (Draft) -> Unit) {
+    fun closed(session: String, screen: WritingScreen) {
         val now = now(session)
-        val left = screens[now].orEmpty() - takeOff
-        if (left.isNotEmpty()) {
-            screens[now] = left
-            return
-        }
-        screens -= now
-        if (now in messages) gone[now] = takeOff
+        val left = screens[now].orEmpty() - screen
+        if (left.isEmpty()) screens -= now else screens[now] = left
     }
 
-    fun sending(session: String): Boolean = now(session) in messages
+    /** The last message to [session], until [shown]. */
+    fun message(session: String): OutgoingMessage? = messages[now(session)]
 
-    /** How much of its files the computer has, from 0 to 1, while they go ahead of the message. */
-    fun filesSent(session: String): Float? = messages[now(session)]?.filesSent
+    /** The message on its way to [session], which the computer may not have yet. */
+    fun going(session: String): OutgoingMessage? = message(session)?.takeUnless { it.delivered }
 
-    /** [draft] is on its way to [session], unless another message is: one goes at a time. */
-    fun begin(session: String, draft: Draft): Boolean {
+    /**
+     * [draft] is on its way to [session], which stood as [conversation], and
+     * leaves the message box, unless another message is on its way: one goes
+     * at a time.
+     */
+    fun begin(session: String, draft: Draft, conversation: Conversation? = null): Boolean {
+        if (going(session) != null) return false
         val now = now(session)
-        if (now in messages) return false
-        messages[now] = Message(draft)
+        val known = conversation?.run { items.map { it.id } + state.queued.map { it.id } }.orEmpty().toSet()
+        messages[now] = OutgoingMessage("sending/${++begun}", draft, known)
+        screens[now].orEmpty().forEach { it.takeOff(draft) }
         return true
     }
 
     fun progress(session: String, filesSent: Float?) {
-        messages[now(session)]?.filesSent = filesSent
+        going(session)?.filesSent = filesSent
     }
 
     /** What [cancel] stops, unless sending has ended already. */
     fun stoppedBy(session: String, job: Job) {
-        messages[now(session)]?.job = job
+        going(session)?.job = job
     }
 
     /** Stops sending while the files are still on their way, before the message goes; whether it did. */
     fun cancel(session: String): Boolean {
-        val job = messages[now(session)]?.takeIf { it.filesSent != null }?.job ?: return false
+        val job = going(session)?.takeIf { it.filesSent != null }?.job ?: return false
         job.cancel()
         return true
     }
 
-    /** The message to [session] was [delivered] or not. Its draft goes before Send comes back. */
+    /** The computer has [sent] from an earlier try: it doesn't go again, nor stay in the message box. */
+    fun arrived(session: String, sent: Draft) {
+        val going = going(session)
+        if (going == null) {
+            screens[now(session)].orEmpty().forEach { it.takeOff(sent) }
+        } else {
+            going.draft.after(sent)?.let { going.draft = it }
+        }
+    }
+
+    /** The message to [session] was [delivered], or goes back to the message box. */
     fun ended(session: String, delivered: Boolean) {
+        val message = going(session) ?: return
         val now = now(session)
-        val message = messages[now] ?: return
-        val last = gone.remove(now)
-        if (delivered) (screens[now] ?: listOfNotNull(last)).forEach { it(message.draft) }
-        messages -= now
+        if (delivered) message.delivered = true else messages -= now
+        screens[now].orEmpty().forEach { it.putBack(if (delivered) Draft() else message.draft) }
+    }
+
+    /** The chat of [session] shows [message], which was delivered, by itself. */
+    fun shown(session: String, message: OutgoingMessage) {
+        val now = now(session)
+        if (messages[now] === message) messages -= now
     }
 }

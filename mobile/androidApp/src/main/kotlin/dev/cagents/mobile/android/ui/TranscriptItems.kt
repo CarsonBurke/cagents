@@ -65,6 +65,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.LinkAnnotation
@@ -348,6 +351,30 @@ private fun UserMessage(id: String, text: String) {
 }
 
 private const val USER_FOLD_LINES = 12
+
+/** The person's message as it goes, until the computer's own copy of it takes its place; its files can be stopped by [onCancel]. */
+@Composable
+internal fun SendingMessage(message: OutgoingMessage, onCancel: () -> Unit) {
+    val draft = message.draft
+    val filesSent = message.filesSent
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+        UserMessage(
+            message.key,
+            listOfNotNull(draft.text.trim().ifEmpty { null }, attachments(draft.images.size, draft.files)).joinToString("\n\n"),
+        )
+        when {
+            message.delivered -> Unit
+            filesSent != null -> Box(Modifier.padding(start = 48.dp)) { SendingFiles(filesSent, onCancel) }
+            // Read out once, as it appears.
+            else -> Text(
+                "Sending",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(end = 16.dp, bottom = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+    }
+}
 
 @Composable
 private fun AssistantText(item: Item, body: ItemBody.Text, context: TimelineContext) {

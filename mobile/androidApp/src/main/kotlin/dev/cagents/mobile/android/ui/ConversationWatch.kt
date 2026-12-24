@@ -25,27 +25,28 @@ import kotlinx.coroutines.withContext
  * Follows one conversation from when its screen opens until it leaves the
  * back stack, and holds what the person is writing to it: its words and the
  * photos and files going with them. That draft is kept on the phone, so it is there
- * again after leaving the conversation or Android ending the app.
+ * again after leaving the conversation or Android ending the app. A message
+ * on its way is kept ahead of it until the computer has it.
  */
-internal class ConversationWatch(private val vm: MainViewModel, private val session: String) : ViewModel() {
+internal class ConversationWatch(private val vm: MainViewModel, private val session: String) : ViewModel(), WritingScreen {
     var input by mutableStateOf(TextFieldValue())
     val text: String get() = input.text
 
     /** The photos and files going with the next message. */
     val attached = Attachments(vm.drafts, viewModelScope, restored = { restored })
 
-    /** Whether a message is on its way, from here or from a screen of this conversation gone since. */
-    val sending: Boolean get() = vm.outgoing.sending(session)
-
-    /** How much of the message's files the computer has, from 0 to 1, while they go ahead of the message. */
-    val filesSent: Float? get() = vm.outgoing.filesSent(session)
+    /** Whether a message is on its way, from here or from another screen of this conversation. */
+    val sending: Boolean get() = vm.outgoing.going(session) != null
 
     private val draft: Draft get() = Draft(text, attached.images, files = attached.files)
 
-    /** Whether [message] is what the person has here to send, unchanged since. */
+    /** What the phone keeps: the message on its way, then what is in the box. */
+    private val kept: Draft get() = vm.outgoing.going(session)?.draft?.followedBy(draft) ?: draft
+
+    /** Whether what the person has here to send begins with [message]. */
     suspend fun holds(message: SentMessage): Boolean {
         val draft = this.draft
-        return withContext(Dispatchers.Default) { message.isOf(draft) }
+        return withContext(Dispatchers.Default) { message.partOf(draft) != null }
     }
 
     /** Whether the draft kept before has been read back. Until then the field waits, so nothing typed is lost to it. */
@@ -59,24 +60,19 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     private val computer = vm.settings.value.computer
     private val keeper = DraftKeeper(vm.drafts, computer, session, viewModelScope)
 
-    private val delivered: (Draft) -> Unit = { takeOff(it) }
-
     private val keeping: Pair<String, () -> Unit> = session to ::keep
 
     init {
         vm.openConversation(session)
-        vm.outgoing.opened(session, delivered)
+        vm.outgoing.opened(session, this)
         vm.openDrafts += keeping
-        // Sent from a screen of this conversation gone since: no longer a draft here either.
         viewModelScope.launch {
-            keeper.deliveries.collect { sent -> if (draft == sent) cleared() }
-        }
-        viewModelScope.launch {
-            val kept = keeper.restore()
-            if (text.isEmpty()) input = TextFieldValue(kept.text, TextRange(kept.text.length))
-            attached.restore(kept)
+            val before = keeper.restore()
+            val unsent = vm.outgoing.going(session)?.let { before.after(it.draft) } ?: before
+            if (text.isEmpty()) input = TextFieldValue(unsent.text, TextRange(unsent.text.length))
+            attached.restore(unsent)
             restored = true
-            snapshotFlow { draft }.collect(keeper::edited)
+            snapshotFlow { kept }.collect(keeper::edited)
         }
     }
 
@@ -96,13 +92,12 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
 
     /**
      * Adds what other apps shared for this chat to the draft: the words after
-     * any there, and the files as [attachFiles] does. A message on its way
-     * goes first, as it was, so what is added isn't taken for part of it.
-     * Until it is added it waits, also for the chat to show again.
+     * any there, and the files as [attachFiles] does. Until it is added it
+     * waits, also for the chat to show again.
      */
     fun addShared(context: Context, photoLimit: Int) {
         viewModelScope.launch {
-            snapshotFlow { restored && !sending }.first { it }
+            snapshotFlow { restored }.first { it }
             vm.takeShared(session).forEach {
                 add(context, it, photoLimit)
                 showDraft = true
@@ -112,7 +107,7 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
 
     private fun add(context: Context, shared: Shared, photoLimit: Int) {
         if (shared.text.isNotEmpty()) {
-            val all = listOf(text.trimEnd(), shared.text).filter(String::isNotEmpty).joinToString("\n\n")
+            val all = draft.followedBy(Draft(shared.text)).text
             input = TextFieldValue(all, TextRange(all.length))
         }
         keep()
@@ -133,60 +128,67 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     }
 
     /** Sends what [doubt] is about, which the person chose knowing that it may arrive twice. */
-    fun sendAgain(done: (Boolean) -> Unit) {
+    fun sendAgain() {
         val doubt = doubt ?: return
         this.doubt = null
-        send(doubt.mode, again = doubt.key, done)
+        send(doubt.mode, again = doubt.key)
     }
 
     /**
-     * Sends the draft in [mode]; [done] says whether the computer has it.
-     * The computer decides, as the desktop does, whether it runs a command.
+     * Sends the draft in [mode]. It leaves the box at once, for the chat to
+     * show, and comes back to it if it can't be sent. The computer decides,
+     * as the desktop does, whether it runs a command.
      * One that may have been sent before becomes a [doubt] instead, unless
      * the person chose to send it [again], by its key.
      */
-    fun send(mode: SendMode, again: String? = null, done: (Boolean) -> Unit) {
+    fun send(mode: SendMode, again: String? = null) {
         val draft = this.draft
-        if (!vm.outgoing.begin(session, draft)) return done(false)
+        // Written as it leaves the box, to send again from should the app end meanwhile.
+        if (!vm.outgoing.begin(session, draft, vm.conversation(session))) return
         // It was about what goes with this message, which the person sends without it.
         attached.dismissError()
-        val ended = { how: Sending ->
+        val progress = { filesSent: Float? -> vm.outgoing.progress(session, filesSent) }
+        val sending = vm.send(computer, session, draft, mode, again, progress) { how ->
             val delivered = how == Sending.Delivered
             if (how is Sending.Doubted) doubt = Doubt(how.key, mode)
-            // Also once this screen has gone: the draft kept as it went is forgotten.
+            // Also once this screen has gone: it is taken off the draft kept as it went.
             if (delivered) keeper.delivered(draft)
             vm.outgoing.ended(session, delivered)
-            done(delivered)
         }
-        // Written before it goes, to send again from should the app end meanwhile.
-        keep()
-        val progress = { filesSent: Float? -> vm.outgoing.progress(session, filesSent) }
-        vm.outgoing.stoppedBy(session, vm.send(computer, session, draft, mode, again, progress, held = { this.draft == draft }, ended))
+        vm.outgoing.stoppedBy(session, sending)
     }
 
-    /** Stops sending while the files are still on their way, before the message goes; the draft stays. */
-    fun cancelSending() = vm.stopSending(session)
+    /** Runs before the box's words change other than by the person's hand, as to stop dictating into them. */
+    var onReplace: () -> Unit = {}
 
-    /** Takes [sent], which the computer has, off the draft. What was written or added since stays for the next message. */
-    private fun takeOff(sent: Draft) {
-        if (text == sent.text) input = TextFieldValue()
-        attached.takeOff(sent)
-        // Now, so neither an earlier pause's write nor one due lingers as the draft.
+    override fun takeOff(sent: Draft) {
+        replace(draft.after(sent) ?: return)
         keep()
     }
 
-    private fun cleared() {
-        input = TextFieldValue()
-        attached.clear()
+    override fun putBack(unsent: Draft) {
+        // Until then it is still to come, from the phone.
+        if (!restored) return
+        if (!unsent.isEmpty) replace(unsent.followedBy(draft))
+        // Now, so no write due lingers as the draft.
         keep()
+    }
+
+    /** Has [draft] in the box, which gained or lost what comes first: the caret stays by the words it was at. */
+    private fun replace(draft: Draft) {
+        onReplace()
+        val by = draft.text.length - text.length
+        fun moved(at: Int) = (at + by).coerceIn(0, draft.text.length)
+        input = TextFieldValue(draft.text, TextRange(moved(input.selection.start), moved(input.selection.end)))
+        attached.replace(draft)
     }
 
     /** Writes the draft now rather than once typing pauses. */
-    fun keep() = keeper.keep(draft)
+    fun keep() = keeper.keep(kept)
 
     override fun onCleared() {
         keep()
-        vm.outgoing.closed(session, delivered)
+        vm.outgoing.closed(session, this)
         vm.openDrafts -= keeping
         vm.closeConversation(session)
     }
