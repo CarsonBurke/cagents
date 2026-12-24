@@ -2964,17 +2964,18 @@ impl Registry {
             }
         }
         let mut capacity_full = false;
-        if automation.active_firing.is_none() && automation.definition.precheck.is_some() {
-            if precheck_slots_full(&tx)? {
-                // A merge waits for a slot rather than being used up.
-                if matches!(
-                    trigger,
-                    Trigger::Manual { .. } | Trigger::PullRequestMerged { .. }
-                ) {
-                    return Err("All precheck slots are occupied; wait for running checks or resolve interrupted owners".into());
-                }
-                capacity_full = true;
+        if automation.active_firing.is_none()
+            && automation.definition.precheck.is_some()
+            && precheck_slots_full(&tx)?
+        {
+            // A merge waits for a slot rather than being used up.
+            if matches!(
+                trigger,
+                Trigger::Manual { .. } | Trigger::PullRequestMerged { .. }
+            ) {
+                return Err("All precheck slots are occupied; wait for running checks or resolve interrupted owners".into());
             }
+            capacity_full = true;
         }
         // As with prompts and merges, the caller waits for an earlier run to
         // finish rather than skipping a merge or an item of the steward queue.
