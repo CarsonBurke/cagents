@@ -18,6 +18,10 @@ use crate::{
     model::TerminalId,
 };
 
+/// How long after a session's last work on one card it still counts as on it,
+/// though it has worked on another since.
+const BACK_AND_FORTH_MS: u64 = 10 * 60 * 1_000;
+
 /// The cards of a board that sessions hold.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Holders {
@@ -47,6 +51,26 @@ impl Holders {
             .iter()
             .find(|held| held.key == *key && held.project == project)
             .map(|held| &held.holder)
+    }
+
+    /// Who holds that card and is still on it. A session that opens one pull
+    /// request after another holds each of them, but what it does now is
+    /// about the last.
+    pub fn still_on(
+        &self,
+        project: &Path,
+        key: &ItemKey,
+        now_unix_ms: u64,
+    ) -> Option<&Contributor> {
+        let holder = self.of(project, key)?;
+        // It can go back and forth between two, as with a subagent on each.
+        let lately = now_unix_ms.saturating_sub(holder.last_at_unix_ms) < BACK_AND_FORTH_MS;
+        let went_on = !lately
+            && self.cards.iter().any(|other| {
+                other.holder.lineage == holder.lineage
+                    && other.holder.last_at_unix_ms > holder.last_at_unix_ms
+            });
+        (!went_on).then_some(holder)
     }
 }
 
@@ -312,6 +336,42 @@ mod tests {
             holder(Standing::Working, Some(cache)).cold_at_unix_ms(),
             None
         );
+    }
+
+    #[test]
+    fn a_session_is_on_the_last_card_it_worked_on() {
+        let project = Path::new("/src/atlas/.git");
+        let key = |branch: &str| ItemKey::Branch(branch.to_owned());
+        let agent = holder(Standing::Working, None);
+        let held = |branch: &str, holder: &Contributor, last_at_unix_ms| Held {
+            project: project.to_owned(),
+            key: key(branch),
+            holder: Contributor {
+                last_at_unix_ms,
+                ..holder.clone()
+            },
+        };
+        let hour = 60 * 60 * 1_000;
+        let holders = Holders {
+            cards: vec![
+                held("first", &agent, hour),
+                held("second", &agent, 2 * hour),
+                held("of another", &holder(Standing::Working, None), 1),
+            ],
+            ..Holders::default()
+        };
+        let on = |branch: &str, now| holders.still_on(project, &key(branch), now).is_some();
+        let now = 2 * hour;
+        assert!(!on("first", now), "it went on to the second");
+        assert!(on("second", now) && on("second", 9 * hour));
+        assert!(on("of another", now), "another session's work is its own");
+        assert!(!on("not held", now));
+        assert!(
+            on("first", hour + BACK_AND_FORTH_MS - 1),
+            "it can be on both"
+        );
+        assert!(!on("first", hour + BACK_AND_FORTH_MS));
+        assert!(holders.of(project, &key("first")).is_some());
     }
 
     #[test]

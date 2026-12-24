@@ -388,6 +388,19 @@ Post job cleanup."""))
         self.assertEqual(self.read()[0][RUST]["lanes"], ["cli"])
         self.assertEqual(len(self.read()[1]), 1)
 
+    def test_a_rerun_that_ended_off_the_list_is_asked_for_until_its_jobs_are_read(self):
+        self.run_at(1, "failure")
+        self.job(1)
+        self.read()
+        self.run_at(1, None, status="in_progress", attempt=2)
+        self.read()
+        ended = self.runs[0] | {"status": "completed", "conclusion": "failure"}
+        self.runs = []
+        self.answers = [["runs/101/jobs", 502, {}, ""], ["actions/runs/101", 200, {}, json.dumps(ended)]]
+        self.assertEqual(self.read()[0][RUST]["attempt"], 1)
+        self.job(1)
+        self.assertEqual(self.read()[0][RUST]["attempt"], 2)
+
     def test_a_workflow_nobody_answers_for_leaves_the_others_their_turn(self):
         self.run_at(1, "failure")
         self.run_at(2, "failure", path=SCRIPTS)

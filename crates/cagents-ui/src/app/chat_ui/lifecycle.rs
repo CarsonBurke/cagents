@@ -953,6 +953,12 @@ impl Cagents {
         Arc::new(saved)
     }
 
+    /// Makes `card` an ordinary pane if it is an unused default chat, so it
+    /// no longer gives way to the next pane that opens.
+    pub(in crate::app) fn keep_default_chat(&mut self, card: CardId) {
+        self.chat_ui.default_chats.remove(&card);
+    }
+
     /// Runs `change` without its discarding any of `cards` as an unused
     /// default chat. They are as disposable afterwards as they were before.
     pub(in crate::app) fn sparing_default_chats<T>(
@@ -2503,14 +2509,19 @@ impl Cagents {
     pub(in crate::app) fn chat_start_matches(&self, card: CardId, session: &chat::Session) -> bool {
         matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(attempt)) if &attempt.session == session)
     }
-    /// Whether `session` is the conversation an unfinished resume of `card`
-    /// is starting in place of the one the card holds.
+    /// Whether `session` is the conversation an unfinished resume or account
+    /// change of `card` is starting in place of the one the card holds.
     pub(in crate::app) fn chat_resume_in_flight(
         &self,
         card: CardId,
         session: &chat::Session,
     ) -> bool {
-        matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(attempt)) if chat::is_retained_resume_commit(&attempt.session, session))
+        matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(attempt))
+            if chat::is_retained_resume_commit(&attempt.session, session)
+                || attempt
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|recovery| recovery.opened(&attempt.session, session)))
     }
 
     /// The daemon may publish a managed pane's new surface before replying.

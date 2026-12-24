@@ -257,6 +257,10 @@ impl Cagents {
 
     /// Hands the view the Work board as it is now, while the pane shows it.
     pub(super) fn show_candidates_board(&mut self) {
+        let read = |runtime: &CardRuntime| matches!(runtime, CardRuntime::PullRequests(pane) if pane.from_candidates.is_some());
+        if !self.cards.values().any(read) {
+            self.candidates_ui.done_reading();
+        }
         if self.candidates_enabled() && self.work_ui.shows_candidates() {
             self.candidates_ui.show_board(self.work_ui.board());
         }
@@ -500,22 +504,16 @@ impl Cagents {
             let worktree = item?.worktree.as_ref()?;
             Some(Destination::Worktree(worktree.path.clone()))
         });
-        // Opened with a key, a pull request leaves the keyboard on its row, so
-        // the next one is an arrow away.
-        let list = self
-            .workspace
-            .focused()
-            .filter(|list| self.candidates_row_for_keys(*list).is_some());
-        if let (Some(list), Some(Destination::PullRequest { number, .. })) = (list, &destination)
-            && let Some(project) = self
-                .sidebar_model
-                .projects
-                .iter()
-                .find(|project| project.repository == card.project)
-                .map(|project| project.id)
-            && self.reviews_pull_request(project, *number)
+        if let Some(Destination::PullRequest { number, .. }) = destination
+            && let Some(project) = self.reviewed_here(&card.project, number)
         {
-            return self.review_pull_request_from(Some(list), project, *number, false);
+            // Opened with a key, a pull request leaves the keyboard on its
+            // row, so the next one is an arrow away.
+            let list = self
+                .workspace
+                .focused()
+                .filter(|list| self.candidates_row_for_keys(*list).is_some());
+            return self.review_candidate(list, project, card, number);
         }
         match destination {
             Some(destination) => {
@@ -523,6 +521,79 @@ impl Cagents {
             }
             None => Task::none(),
         }
+    }
+
+    /// The open project at `repository`, where its pull request `number`
+    /// opens in a review pane.
+    fn reviewed_here(&self, repository: &Path, number: u64) -> Option<ProjectId> {
+        (self.sidebar_model.projects.iter())
+            .find(|project| project.repository == repository)
+            .map(|project| project.id)
+            .filter(|project| self.reviews_pull_request(*project, number))
+    }
+
+    /// Reviews a row's pull request, with the keyboard staying in `list` if
+    /// given, and has steps from it go through the candidates.
+    fn review_candidate(
+        &mut self,
+        list: Option<CardId>,
+        project: ProjectId,
+        card: CardRef,
+        number: u64,
+    ) -> Task<Message> {
+        let opened = self.review_pull_request_from(list, project, number, false);
+        // It stays on another whose comment is being sent.
+        if let Some(pane) = self.pull_requests_card(&card.project)
+            && let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&pane)
+            && pane.review.is_on(number)
+        {
+            pane.from_candidates = Some(number);
+            self.candidates_ui.go_on_from(card);
+        }
+        opened
+    }
+
+    /// [`Self::step_pull_request`] through the candidates, for a pull request
+    /// that was opened from there. None for any other.
+    pub(super) fn step_candidate(&mut self, card: CardId, forward: bool) -> Option<Task<Message>> {
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+            return None;
+        };
+        // A Work pane closed since has forgotten its list.
+        let shown = (pane.from_candidates)
+            .filter(|_| self.candidates_enabled() && self.candidates_ui.ready())?;
+        let next = self
+            .candidates_ui
+            .pull_requests_beside(&pane.repository, shown, forward)
+            .into_iter()
+            .find_map(|(card, number)| {
+                let project = (self.sidebar_model.projects.iter())
+                    .find(|project| project.repository == card.project)?;
+                Some((project.id, card, number))
+            });
+        let said = match next {
+            // One GitHub's last answer doesn't list opens by its number, but
+            // only once it is known which repository it is in.
+            Some((project, _, number))
+                if self.repository_load.read_repository(project).is_none() =>
+            {
+                let why = (self.repository_load.github_availability.get(&project))
+                    .map(GitHubAvailability::guidance)
+                    .unwrap_or_else(|| "Its project is still loading.".into());
+                format!("Pull request #{number} can’t be opened yet. {why}")
+            }
+            Some((project, card, number)) => {
+                return Some(self.review_candidate(None, project, card, number));
+            }
+            None if forward && self.candidates_ui.folds_pull_requests() => {
+                "That’s the last pull request in Candidates, but for the older ones folded away."
+                    .into()
+            }
+            None if forward => "That’s the last pull request in Candidates.".into(),
+            None => "That’s the first pull request in Candidates.".into(),
+        };
+        self.status = Some(TransientNotice::success(Raised::Asked, said));
+        Some(Task::none())
     }
 
     /// Has the daemon remember the commit a pull request pane shows, once for
