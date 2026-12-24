@@ -1273,6 +1273,8 @@ fn a_tip_inside_another_takes_its_place() {
     tips.point(Point::new(590.0, 190.0));
 
     let reached = |tips: &mut Tips<'_>, id: &'static str, from: Duration| {
+        // The clock first: focus is a key's doing only just after the key.
+        tips.frame(from);
         tips.key(Named::Tab);
         tips.focus(id);
         tips.frame(from);
@@ -1290,8 +1292,11 @@ fn a_tip_inside_another_takes_its_place() {
 #[test]
 fn a_control_inside_without_a_tip_to_show_leaves_the_rows_open() {
     let row = |inner: Element<'static, u8>| {
+        let open = cosmic::widget::button::text("Channel")
+            .on_press(1u8)
+            .width(Length::Fixed(100.0));
         tooltip(
-            widget::container(inner).padding([0.0, 0.0, 0.0, 100.0]),
+            widget::row::with_children(vec![open.into(), inner]),
             "Channel",
         )
     };
@@ -1305,7 +1310,7 @@ fn a_control_inside_without_a_tip_to_show_leaves_the_rows_open() {
         tooltip(button(None), "Open the status"),
     ] {
         let mut tips = Tips::new(row(inner));
-        let at = tips.node.children()[0].bounds().center();
+        let at = tips.node.children()[1].bounds().center();
         tips.point(at);
         tips.frame(2 * TOOLTIP_DELAY);
         assert_eq!(tips.shown(), [true, false]);
