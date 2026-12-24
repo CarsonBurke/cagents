@@ -190,6 +190,7 @@ printf '%s\n' "$@" > "$HOME/../claude-arguments"
 [ ! -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/refuse-start" ] || exit 4
 n=0
 held=0
+lifecycles=0
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 # Confirms the mode it was launched in, as Claude's initialize reply does.
 confirmed='{}'
@@ -203,6 +204,11 @@ while [ "$#" -gt 0 ]; do
 done
 if [ -e "$HOME/../runtime-settings" ]; then
   confirmed='{"current_permission_mode":"manual","model":"launch-model","models":[{"value":"updated-model","supportedEffortLevels":["high"]}],"fast_mode_state":"off"}'
+fi
+# A version that takes messages during a turn.
+if [ -e "$HOME/../takes-steers" ]; then
+  confirmed='{"claude_code_version":"2.1.325"}'
+  lifecycles=1
 fi
 while IFS= read -r frame; do
   case "$frame" in
@@ -309,6 +315,10 @@ while IFS= read -r frame; do
       printf 'prompt\n' >> "$HOME/../prompts"
       if [ -e "$HOME/../capture-user-frames" ]; then
         printf '%s\n' "$frame" >> "$HOME/../user-frames"
+      fi
+      if [ "$lifecycles" = 1 ]; then
+        id=${frame#*'"uuid":"'}
+        printf '{"type":"command_lifecycle","command_uuid":"%s","state":"started","session_id":"%s"}\n' "${id%%'"'*}" "$session"
       fi
       # Refuses whatever it is asked, as an account that is out does.
       [ ! -e "$HOME/../out-of-usage" ] || frame="$frame USAGE_LIMIT"
@@ -10280,6 +10290,7 @@ fn an_interrupting_prompt_stops_a_turn_no_run_started_or_says_it_did_not() {
     }
     let (host, request, path) = fixture();
     let root = path.parent().unwrap();
+    std::fs::write(root.join("takes-steers"), "").unwrap();
     let (first, handle) = settled_agent_before_resume(&host, request.clone());
     resume_provider_turn(root, &handle);
     let prompt = |key: &str| {
