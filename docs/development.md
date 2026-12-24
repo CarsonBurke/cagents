@@ -1206,19 +1206,26 @@ tell nobody when they fail. For each of the Rust, Rust compile, Script contracts
 Script contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
 newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
 WORKFLOW failed**, with a link to the run, the commits since the last run that
-passed, the jobs and steps that failed, and their failed tests or errors. A later
+passed, the jobs and steps that failed, and their failed tests or errors. For
+Rust and Rust compile, whose lanes end up to half an hour apart, it does so once
+the first job fails, says that the run hasn't finished, and updates the issue as
+more jobs fail and when the run ends. What a run says before its end clears no
+lane and closes no issue. A later
 run that passes closes it; a cancelled or replaced run changes nothing, and
 neither does a push that a workflow doesn't run for, such as one that leaves the
 website alone. It reads at the start of a tick and after each lane, at most once
 in five minutes, with one conditional request that covers every workflow and one
-more for a failed run's jobs and each failed job's log. When GitHub limits
+more for a failed run's jobs and each failed job's log. While a Rust or Rust
+compile run goes on, it also reads its jobs, as conditionally. When GitHub limits
 requests, it waits as long as the answer says. What it last read is in
 `github-runs.json` in the state directory. See `scripts/github_runs.py`. The
 Rust workflow's issue lists each lane whose code failed, and `scripts/land-pr`
 [holds landings into those](#landing-a-pull-request). A lane stopped by
 something else, such as a full disk or a step that ran out of time before any
 test had failed, is named only in what the run said. It holds no landing unless
-its code had failed before: a lane that failed holds them until it passes.
+its code had failed before: a lane that failed holds them until it passes. Where
+the run the issue names hasn't judged a lane, the list has the commit the lane
+failed at, and a fix that landed after that commit counts.
 
 When GitHub has said nothing for four hours, the sentinel opens **Main GitHub
 sentinel: no word on main**: either its runs could not be read, or no Rust run

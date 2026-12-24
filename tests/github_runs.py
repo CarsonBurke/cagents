@@ -53,7 +53,7 @@ RUST_LOG = stamped("""##[group]Run python3 -I -B scripts/rust-ci test cli
 {"sha": "abc", "lane": "cli", "result": "failed", "step": "tests", "diagnostics": [{"level": "warning", "message": "unused", "path": "src/a.rs", "line": 3}], "failed_tests": [{"target": "-p cagents --lib", "test": "one::breaks"}], "failed_targets": ["-p cagents --lib", "--test crashed"], "skipped_tests": [], "hidden_scripts": []}""")
 
 
-class Reading(unittest.TestCase):
+class GitHub(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="github-runs-")
         self.addCleanup(temporary.cleanup)
@@ -111,6 +111,8 @@ class Reading(unittest.TestCase):
             known = github_runs.read(self.repo, self.state, REPOSITORY, **options)
         return known, [json.loads(line)[-1].split("/", 3)[-1] for line in (self.root / "asked").read_text().splitlines()]
 
+
+class Reading(GitHub):
     def test_a_failed_run_says_what_failed_and_what_changed_since_the_last_pass(self):
         self.run_at(0, "success")
         self.run_at(1, "success")
@@ -507,6 +509,140 @@ Post job cleanup."""))
         with patch.object(github_runs, "ask", side_effect=github_runs.Refused("no network")):
             self.assertEqual(self.read()[0], known)
         self.assertIn("no network", self.said.getvalue())
+
+
+class UnderWay(GitHub):
+    """A Rust run on main whose lanes end one after another."""
+    def lanes(self, number, etag=None, prefix="Rust ", **ended):
+        """How run NUMBER's jobs stand: lane=None goes on, "success", or the log it failed with."""
+        self.answers = [answer for answer in self.answers if f"runs/{100 + number}/" not in answer[0]]
+        jobs = []
+        for index, (lane, log) in enumerate(ended.items()):
+            conclusion = log if log in (None, "success", "cancelled") else "failure"
+            jobs.append({"id": number * 1000 + index, "name": prefix + lane, "conclusion": conclusion,
+                         "steps": [{"name": "Test", "conclusion": conclusion}]})
+            if conclusion == "failure":
+                self.answers.insert(0, [f"jobs/{number * 1000 + index}/logs", 200, {}, log])
+        body = json.dumps({"jobs": jobs})
+        self.answers.insert(0, [f"runs/{100 + number}/jobs", 200, {"Etag": f'W/"{hash(body)}"'}, body])
+
+    @staticmethod
+    def failed(lane, test):
+        return stamped(json.dumps({"sha": "a", "lane": lane, "result": "failed", "step": "tests", "diagnostics": [],
+                                   "failed_tests": [{"target": None, "test": test}], "failed_targets": [], "skipped_tests": []}))
+
+    def test_a_job_that_failed_is_told_before_its_run_ends(self):
+        self.run_at(0, "success")
+        self.run_at(1, None, status="in_progress")
+        self.lanes(1, cli=None, host=None, ui=None)
+        self.assertIsNone(self.read()[0][RUST]["detail"])
+        # The list of runs stays as it was when only a job ends.
+        self.lanes(1, cli=self.failed("cli", "a::one"), host=None, ui="success")
+        known, asked = self.read()
+        self.assertEqual(asked, ["actions/runs?branch=main&per_page=100", "actions/runs/101/jobs?per_page=100", "actions/jobs/1000/logs"])
+        entry = known[RUST]
+        self.assertIn(f"of main failed at `{self.commits[1]}`. It has not finished, so more may fail.", entry["opening"])
+        self.assertTrue(entry["detail"].startswith(f"Run 1, attempt 1, at {self.commits[1]}, not finished\n"), entry["detail"])
+        self.assertIn("\nRust cli: failed in Test\n  test a::one", entry["detail"])
+        self.assertEqual(entry["lanes"], ["cli"])
+        # Nothing new costs two conditional requests.
+        self.assertEqual(self.read(), (known, asked[:2]))
+        # Another job, then the end.
+        self.lanes(1, cli=self.failed("cli", "a::one"), host=self.failed("host", "b::two"), ui="success")
+        entry = self.read()[0][RUST]
+        self.assertIn("test b::two", entry["detail"])
+        self.assertEqual(entry["lanes"], ["cli", "host"])
+        self.run_at(1, "failure")
+        entry = self.read()[0][RUST]
+        self.assertNotIn("not finished", entry["opening"] + entry["detail"])
+        self.assertEqual(entry["lanes"], ["cli", "host"])
+        self.assertEqual(len(self.read()[1]), 1)
+
+    def test_a_run_that_goes_on_clears_no_lane_and_hides_no_failure(self):
+        self.run_at(0, "failure")
+        self.lanes(0, cli=self.failed("cli", "a::one"), host="success")
+        self.read()
+        self.run_at(1, None, status="in_progress")
+        self.lanes(1, cli="success", host=None)
+        self.assertEqual(self.read()[0][RUST]["lanes"], ["cli"])
+        self.lanes(1, cli="success", host=self.failed("host", "b::two"))
+        entry = self.read()[0][RUST]
+        self.assertEqual(entry["failed_at"], {"cli": self.commits[0], "host": self.commits[1]})
+        self.assertIn("test a::one", entry["detail"])
+        self.assertLess(entry["detail"].index("test b::two"), entry["detail"].index("test a::one"))
+        self.run_at(1, "failure")
+        self.assertEqual(self.read()[0][RUST]["failed_at"], {"host": self.commits[1]})
+
+    def test_an_earlier_run_that_passes_leaves_what_a_later_one_said(self):
+        self.run_at(0, "success")
+        for number in (1, 2):
+            self.run_at(number, None, status="in_progress")
+        self.lanes(1, cli=None)
+        self.lanes(2, cli=self.failed("cli", "a::one"), ui=None)
+        self.assertIn(f"Commits since {self.commits[0][:12]}", self.read()[0][RUST]["detail"])
+        self.run_at(1, "success")
+        # The commits it cleared are suspected no more.
+        self.assertIn(f"Commits since {self.commits[1][:12]}", self.read()[0][RUST]["detail"])
+        self.run_at(3, "success")
+        self.assertIsNone(self.read()[0][RUST]["detail"])
+        self.assertEqual(len(self.read()[1]), 1, "a run that no longer matters is still read")
+
+    def test_what_a_run_said_stands_when_it_is_cancelled_or_goes_again(self):
+        self.run_at(0, "success")
+        self.run_at(1, None, status="in_progress")
+        self.lanes(1, cli=self.failed("cli", "a::one"), ui=None)
+        said = self.read()[0][RUST]
+        self.run_at(1, "cancelled")
+        self.assertEqual(self.read()[0][RUST], said)
+        self.assertEqual(len(self.read()[1]), 1)
+        self.run_at(1, None, status="in_progress", attempt=2)
+        self.lanes(1, cli=None, ui=None)
+        self.assertEqual(self.read()[0][RUST], said)
+        self.run_at(1, "success", attempt=2)
+        self.assertIsNone(self.read()[0][RUST]["detail"])
+
+    def test_a_failure_whose_run_ended_unread_stands_until_it_is(self):
+        self.run_at(0, "success")
+        self.run_at(1, None, status="in_progress")
+        self.lanes(1, cli=self.failed("cli", "a::one"), ui=None)
+        said = self.read()[0][RUST]
+        self.run_at(1, "failure")
+        read, self.answers = self.answers, [["runs/101/jobs", 502, {}, ""]]
+        self.assertEqual(self.read()[0][RUST], said)
+        self.answers = read
+        self.assertNotIn("not finished", self.read()[0][RUST]["detail"])
+
+    def test_a_log_not_there_yet_is_asked_for_again(self):
+        self.run_at(1, None, status="in_progress")
+        self.lanes(1, cli=self.failed("cli", "a::one"))
+        read = self.answers
+        self.answers = [["jobs/1000/logs", 404, {}, ""], *read]
+        self.assertEqual(self.read()[0], {})
+        self.answers = read
+        self.assertIn("test a::one", self.read()[0][RUST]["detail"])
+
+    def test_a_limit_met_while_a_run_goes_on_is_waited_out(self):
+        self.run_at(1, None, status="in_progress")
+        self.answers = [["runs/101/jobs", 429, {"Retry-After": "900"}, ""]]
+        self.read()
+        self.assertEqual(self.read(wait=899)[1], [])
+        self.lanes(1, cli=None)
+        self.assertEqual(self.read(wait=1)[1], ["actions/runs?branch=main&per_page=100", "actions/runs/101/jobs?per_page=100"])
+
+    def test_the_state_of_an_earlier_sentinel_is_read_on(self):
+        self.run_at(0, "failure")
+        self.lanes(0, cli=self.failed("cli", "a::one"))
+        self.read()
+        path = self.state / "github-runs.json"
+        state = json.loads(path.read_text())
+        del state["under_way"], state["workflows"][RUST]["failed_at"], state["workflows"][RUST]["sha"]
+        path.write_text(json.dumps(state))
+        self.run_at(1, None, status="in_progress")
+        self.lanes(1, host=self.failed("host", "b::two"))
+        entry = self.read()[0][RUST]
+        self.assertEqual(entry["failed_at"], {"cli": None, "host": self.commits[1]})
+        # An earlier sentinel, which knows only `workflows`, judges the run once it ends.
+        self.assertEqual(json.loads(path.read_text())["workflows"][RUST]["number"], 0)
 
 
 class Failures(unittest.TestCase):

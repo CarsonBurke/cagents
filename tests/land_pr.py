@@ -1211,6 +1211,14 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.run_land(), 0, self.output)
         self.assertIn("a fix for the host lane (#3839) is on main, awaiting the sentinel's retest", self.output)
 
+    def test_a_fix_counts_for_a_lane_the_newest_run_has_yet_to_judge(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        failing = self.land_fix_on_main("crates/host/src/fix.rs", "fix: restore the host lane\n\nRepairs #3839")
+        newest = {"state": "open", "sha": self.git(self.origin, "rev-parse", "main"), "red_lanes": ["host", "ui"]}
+        self.sentinel(snapshot=newest | {"failed_at": {"host": failing}})
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("a fix for the host lane (#3839) is on main", self.output)
+
     def test_a_landed_fix_only_covers_the_lanes_it_touches(self):
         self.cargo_feature("crates/host/src/lib.rs")
         failing = self.land_fix_on_main("crates/dictate/src/fix.rs", "fix: the dictate lane\n\nFixes #3839")

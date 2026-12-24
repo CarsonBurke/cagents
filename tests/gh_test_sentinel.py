@@ -36,7 +36,7 @@ class ParseTests(unittest.TestCase):
                                        "body": body})
         self.assertEqual(snapshot, {"state": "open", "sha": SHA,
                                     "lanes": {"cli": 0, "host": 101, "ui": 101, "browser": 0},
-                                    "red_lanes": ["host", "ui"]})
+                                    "red_lanes": ["host", "ui"], "failed_at": {}})
 
     def test_a_recovered_issue_lists_no_red_lanes(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(sentinel, "github", return_value=""):
@@ -46,7 +46,7 @@ class ParseTests(unittest.TestCase):
             body = (state / "test-issue.md").read_text()
         snapshot = reader.issue(3839)({"number": 3839, "title": sentinel.TEST_TITLE, "state": "closed",
                                        "body": body})
-        self.assertEqual(snapshot, {"state": "closed", "sha": SHA, "lanes": {}, "red_lanes": []})
+        self.assertEqual(snapshot, {"state": "closed", "sha": SHA, "lanes": {}, "red_lanes": [], "failed_at": {}})
 
     def test_refuses_an_issue_that_is_not_the_sentinels(self):
         parse = reader.issue(3839)
@@ -68,8 +68,11 @@ class ParseTests(unittest.TestCase):
         # subjects in its code block can read like a lane.
         run = {"opening": f"GitHub's [Rust run 9](https://github.example/9) of main failed at `{SHA}`.",
                "detail": "Run 9\n\nRust host: failed in Test\n\nCommits:\n- cli: failed\n- ui: exit 1 in 3 s",
-               "lanes": ["host"], "recovery": f"GitHub's Rust run 10 passed at `{SHA}`."}
-        for said, red in ((run, {"host": 1}), (run | {"detail": None}, {})):
+               "sha": SHA, "lanes": ["host"], "failed_at": {"host": SHA}, "recovery": f"GitHub's Rust run 10 passed at `{SHA}`."}
+        # A lane this run has yet to judge comes with the commit it failed at, where that is known.
+        earlier = run | {"lanes": ["cli", "host", "ui"], "failed_at": {"cli": "d" * 40, "host": SHA, "ui": None}}
+        for said, red, failed_at in ((run, {"host": 1}, {}), (run | {"detail": None}, {}, {}),
+                                     (earlier, {"cli": 1, "host": 1, "ui": 1}, {"cli": "d" * 40})):
             with self.subTest(red=red), tempfile.TemporaryDirectory() as directory:
                 (Path(directory) / f"github-run-{Path(sentinel.github_runs.RUST).stem}.json").write_text(
                     json.dumps({"error": "Run 8", "reported": False, "github_repository": "o/r", "issue": 9098}
@@ -80,7 +83,7 @@ class ParseTests(unittest.TestCase):
                 [body] = [call.args[-1] for call in sent.call_args_list if call.args[2:4] == ("issue", "edit")]
                 snapshot = reader.issue(9098, reader.GITHUB_TITLE)(
                     {"number": 9098, "title": reader.GITHUB_TITLE, "state": "open", "body": body})
-                self.assertEqual(snapshot, {"state": "open", "sha": SHA, "lanes": red, "red_lanes": sorted(red)})
+                self.assertEqual(snapshot, {"state": "open", "sha": SHA, "lanes": red, "red_lanes": sorted(red), "failed_at": failed_at})
 
 
 class ReadTests(unittest.TestCase):

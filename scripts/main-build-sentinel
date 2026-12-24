@@ -1720,6 +1720,17 @@ def report_prebuild(repository, directory, github_repository):
                     "fw16's release bundles need no attention any more.", problem)
 
 
+def failing_lanes(said):
+    """The lanes failing by what is SAID of a workflow, as scripts/gh-test-sentinel reads
+    them: where the run it names has yet to judge one, with the commit it failed at."""
+    lines = []
+    for lane, at in github_runs.last_failures(said).items():
+        lines.append(f"\n- {lane}: failed")
+        if at and at != said.get("sha"):
+            lines.append(f"\n  at `{at}`; no finished run has judged it since")
+    return "".join(lines)
+
+
 def report_github_runs(repository, directory, github_repository, *, locked=False):
     """Keeps an issue on each GitHub workflow whose newest run on main failed."""
     try:
@@ -1733,8 +1744,7 @@ def report_github_runs(repository, directory, github_repository, *, locked=False
         said = {}
     for path, title in github_runs.TITLES.items():
         if entry := said.get(path):
-            # scripts/gh-test-sentinel reads the lanes, which only an unrepaired failure lists.
-            red = "".join(f"\n- {lane}: failed" for lane in entry.get("lanes", [])) if entry["detail"] else ""
+            red = failing_lanes(entry) if entry["detail"] else ""
             report_incident(directory, github_repository, f"github-run-{Path(path).stem}.json", title,
                             entry.get("opening", "") + (f"\n{red}" if red else ""), entry.get("recovery", ""), entry["detail"], locked=locked)
     report_incident(directory, github_repository, "github-quiet.json", github_runs.QUIET_TITLE,

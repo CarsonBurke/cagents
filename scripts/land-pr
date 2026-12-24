@@ -899,7 +899,10 @@ def check_red_lanes(root, repository, number, description, head, base, lanes, re
     if not red:
         return None
     failing = snapshot.get("sha") or ""
-    if failing and (awaiting := landed_fixes(root, repository, issue, failing, base, red)):
+    # A lane the newest run has yet to judge failed earlier, and may be fixed since.
+    since = {lane: (snapshot.get("failed_at") or {}).get(lane, failing) for lane in red}
+    if awaiting := set().union(*(landed_fixes(root, repository, issue, commit, base, {lane for lane in red if since[lane] == commit})
+                                 for commit in set(since.values()) if commit)):
         say(f"a fix for the {lane_list(sorted(awaiting))} lane{'s' if len(awaiting) > 1 else ''} "
             f"(#{issue}) is on main, awaiting the sentinel's retest")
         red -= awaiting

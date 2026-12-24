@@ -9,6 +9,7 @@ asks for the newest finished runs, at most once an INTERVAL, and keeps in
   opening, detail  what to say of the last failed run; `detail` is null once it passed
   lanes            the Rust lanes whose code that run, or one before it, found
                    failing and that have not passed since
+  failed_at        the commit each of those lanes last failed at
   recovery         what to say of the run that passed
 
 A cancelled run, or one GitHub replaced with a newer one, says nothing. Each run
@@ -22,8 +23,13 @@ one GitHub's list no longer reaches is still judged. `quiet` says when GitHub
 has said nothing new for too long, from `answered`, when all of it was last read,
 `error`, the first one since, and `judged`, the newest Rust run that ended.
 
+A Rust run's lanes end up to half an hour apart, so `under_way` has, by ID, those
+that go on, with what their failed jobs `said` so far. That stands beside what
+WORKFLOWS last said until the run or a later one is judged, and clears nothing.
+
 One request lists every workflow's runs, conditionally, so that an unchanged
-answer costs no quota. Only a failed run is asked for its jobs and their logs.
+answer costs no quota. Only a failed run is asked for its jobs and their logs,
+and a Rust run that goes on for its jobs, as conditionally.
 """
 import contextlib
 import json
@@ -54,6 +60,8 @@ CODE_STEPS = {"Build and lint", "Test", "Check and lint every target", "Check th
 RUST_IGNORES = ("docs/**.md", "website/**", "mobile/**")
 # How many of its runs are remembered.
 RUST_KEPT = 200
+# What is kept of a run that goes on.
+UNDER_WAY = ("id", "path", "run_number", "run_attempt", "head_sha", "html_url", "status")
 FAILED = ("failure", "timed_out", "startup_failure")
 # The least time between two readings, also after one that failed.
 INTERVAL = 5 * 60
@@ -98,6 +106,11 @@ def ask(path, *options):
     if status in (403, 429):
         raise Refused(f"{path}: HTTP {status}", limited_until(headers, body))
     return status, headers, body
+
+
+def unless_still(etag):
+    """Options to `ask` for an answer only if it is no longer the one ETAG names."""
+    return ["-H", f"If-None-Match: {etag}"] if etag else []
 
 
 def limited_until(headers, body):
@@ -238,18 +251,18 @@ def failure_lines(log):
     return [line[:LINE_CHARACTERS] for line in found]
 
 
-def failed_jobs(repository, run, red):
-    """What failed in RUN: each job, the step it failed in, and what that said;
-    and the Rust lanes whose code failed, not those stopped by something else.
-    A lane of RED, which failed before, stays among them until it passes."""
-    every = fetch(f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
+def jobs_of(repository, run):
+    return f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100"
+
+
+def failed_jobs(repository, run, every):
+    """What failed among EVERY job of RUN: each job, the step it failed in, and what
+    that said; and the Rust lanes whose code failed, not those stopped by something else."""
     jobs = [job for job in every if job["conclusion"] in FAILED]
-    passed = {job["name"] for job in every if job["conclusion"] == "success"}
     prefix = LANE_JOBS.get(run["path"], "Rust ")
-    lanes = [lane for lane in red if prefix + lane not in passed]
     if not jobs:
-        return ["No job failed: GitHub could not start the run."], lanes
-    said_of = []
+        return ["No job failed: GitHub could not start the run."], []
+    said_of, lanes = [], []
     for job in jobs[:JOBS_SHOWN]:
         steps = [step["name"] for step in job.get("steps") or [] if step["conclusion"] in FAILED]
         said_of.append(f"{job['name']}: {'timed out' if job['conclusion'] == 'timed_out' else 'failed'}"
@@ -257,6 +270,9 @@ def failed_jobs(repository, run, red):
         status = verdict = lane = None
         try:
             status, _, log = ask(f"repos/{repository}/actions/jobs/{job['id']}/logs")
+            if status != 200 and run["status"] != "completed":
+                # Worth asking again for as long as the run goes on.
+                raise Refused(f"the log of {job['name']}: HTTP {status}")
             lines = failure_lines(log) if status == 200 else [f"its log could not be read: HTTP {status}"]
             verdict = rust_verdict(log) if status == 200 else None
             if (verdict and verdict.get("result") == "failed" and verdict.get("step") == "lint"
@@ -264,7 +280,7 @@ def failed_jobs(repository, run, red):
                 # The job fails in its test step, which reads as a failed test.
                 said_of[-1] = f"{job['name']}: failed only for warnings" + ("; its tests passed" if run["path"] == RUST else "")
         except Refused as error:
-            if error.retry_at:
+            if error.retry_at or run["status"] != "completed":
                 raise
             lines = [f"its log could not be read: {error}"]
         # Passed, where a test skipped what it is for or changed the source.
@@ -299,21 +315,34 @@ def commits_since(checkout, passed, failed):
             *(f"  {commit[:LINE_CHARACTERS]}" for commit in commits[:COMMITS_SHOWN]), *more]
 
 
-def judge(checkout, repository, name, run, passed, red):
-    """What to keep of RUN, the newest that passed or failed, where PASSED is
-    the last commit known to have passed and RED the lanes failing since."""
-    sha, url = run["head_sha"], run["html_url"]
-    entry = {"number": run["run_number"], "attempt": run["run_attempt"], "passed": passed}
-    link = f"[{name} run {run['run_number']}]({url})"
-    if run["conclusion"] == "success":
-        return entry | {"passed": sha, "detail": None,
-                        "recovery": f"GitHub's {link} passed at `{sha}`."}
+def link_to(run):
+    return f"[{WORKFLOWS[run['path']]} run {run['run_number']}]({run['html_url']})"
+
+
+def failure(checkout, repository, run, jobs, passed, red):
+    """What to say of RUN, of whose JOBS some failed, where PASSED is the last
+    commit known to have passed and RED has the lanes failing since, each with
+    the commit it last failed at. They stay until their job passes."""
+    sha, going = run["head_sha"], run["status"] != "completed"
     compare = f" [Changes since it last passed](https://github.com/{repository}/compare/{passed}...{sha})." if passed else ""
-    failed, lanes = failed_jobs(repository, run, red)
+    said_of, lanes = failed_jobs(repository, run, jobs)
+    green = {job["name"] for job in jobs if job["conclusion"] == "success"}
+    failed_at = {lane: at for lane, at in red.items() if LANE_JOBS.get(run["path"], "") + lane not in green} | dict.fromkeys(lanes, sha)
     # What failed can be long, and an issue keeps only the start.
-    detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}", "", *commits_since(checkout, passed, sha), "", *failed]
-    return entry | {"opening": f"GitHub's {link} of main failed at `{sha}`.{compare} This closes once a later run passes.",
-                    "detail": "\n".join(detail), "lanes": lanes}
+    detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}" + (", not finished" if going else ""), "",
+              *commits_since(checkout, passed, sha), "", *said_of]
+    return {"sha": sha, "detail": "\n".join(detail), "lanes": list(failed_at), "failed_at": failed_at,
+            "opening": f"GitHub's {link_to(run)} of main failed at `{sha}`.{' It has not finished, so more may fail.' if going else ''}"
+                       f"{compare} This closes once a later run passes."}
+
+
+def judge(checkout, repository, run, passed, red):
+    """What to keep of RUN, the newest that passed or failed; PASSED and RED as for `failure`."""
+    entry = {"number": run["run_number"], "attempt": run["run_attempt"], "passed": passed}
+    if run["conclusion"] == "success":
+        return entry | {"passed": run["head_sha"], "detail": None,
+                        "recovery": f"GitHub's {link_to(run)} passed at `{run['head_sha']}`."}
+    return entry | failure(checkout, repository, run, fetch(jobs_of(repository, run))["jobs"], passed, red)
 
 
 def on_main(repository, runs, path):
@@ -381,11 +410,17 @@ def unread(repository, runs, known):
     return {run["id"] for run, said in newest if run and later(run, said)}
 
 
+def last_failures(said):
+    """The lanes failing by what is SAID, each with the commit it last failed at,
+    or None where that was not kept yet."""
+    return {lane: said.get("failed_at", {}).get(lane) for lane in said.get("lanes", [])}
+
+
 def update(checkout, repository, runs, known, keep):
     """Brings KNOWN up to date with RUNS, calling KEEP after each change. A
     workflow GitHub does not answer for leaves the others their turn."""
     refused = None
-    for path, name in WORKFLOWS.items():
+    for path in WORKFLOWS:
         if not (newest := newest_judged(repository, runs, path)):
             continue
         before = known.get(path) or {}
@@ -396,8 +431,8 @@ def update(checkout, repository, runs, known, keep):
         passed = max(passes, key=lambda run: run["run_number"])["head_sha"] if passes else before.get("passed")
         # A pass keeps the failure's opening, for a report that has yet to be made.
         try:
-            found = judge(checkout, repository, name, newest, passed,
-                          before.get("lanes", []) if before.get("detail") and not passes else [])
+            found = judge(checkout, repository, newest, passed,
+                          last_failures(before) if before.get("detail") and not passes else {})
         except Refused as error:
             if error.retry_at:
                 raise
@@ -407,6 +442,59 @@ def update(checkout, repository, runs, known, keep):
         keep()
     if refused:
         raise refused
+
+
+def note_under_way(repository, runs, known, noted):
+    """NOTED, the Rust runs that go on by ID, brought up to date with RUNS. One that
+    ended without being judged, as when cancelled, keeps what it said until a later one is."""
+    for run in [run for path in LANE_JOBS for run in on_main(repository, runs, path)]:
+        before = noted.get(key := str(run["id"]), {})
+        if run["status"] == "in_progress" and before.get("run", {}).get("run_attempt") != run["run_attempt"]:
+            noted[key] = {"run": {name: run[name] for name in UNDER_WAY}} | ({"said": before["said"]} if "said" in before else {})
+        elif run["status"] == "completed" and before:
+            before["ended"] = True
+    return {key: entry for key, entry in noted.items()
+            if later(entry["run"], known.get(entry["run"]["path"], {})) and ("said" in entry or not entry.get("ended"))}
+
+
+def read_under_way(checkout, repository, known, noted, keep):
+    """Has each run of NOTED that goes on say what has failed in it so far, calling
+    KEEP after each change. A run nobody answers for is asked again next time."""
+    for entry in noted.values():
+        if entry.get("ended"):
+            continue
+        run, passed = entry["run"], known.get(entry["run"]["path"], {}).get("passed")
+        # An earlier run may have passed meanwhile, which leaves fewer commits to name.
+        etag = entry.get("etag") if entry.get("passed") == passed else None
+        try:
+            status, headers, body = ask(jobs_of(repository, run), *unless_still(etag))
+            if status != 200:
+                continue
+            jobs = json.loads(body).get("jobs", [])
+            failed = sorted(job["id"] for job in jobs if job["conclusion"] in FAILED)
+            if failed and (failed != entry.get("failed") or entry.get("passed") != passed):
+                entry["said"] = failure(checkout, repository, run, jobs, passed, {})
+        except Refused as error:
+            if error.retry_at:
+                raise
+            continue
+        entry.update(etag=headers.get("etag"), failed=failed, passed=passed)
+        keep()
+
+
+def standing(known, noted):
+    """What is KNOWN of each workflow, with what the runs of NOTED said since."""
+    stands = dict(known)
+    for entry in sorted(noted.values(), key=lambda entry: entry["run"]["run_number"]):
+        path = entry["run"]["path"]
+        if "said" not in entry or not later(entry["run"], known.get(path, {})):
+            continue
+        before, said = stands.get(path, {}), entry["said"]
+        fails = bool(before.get("detail"))
+        failed_at = (last_failures(before) if fails else {}) | last_failures(said)
+        stands[path] = before | said | {"lanes": list(failed_at), "failed_at": failed_at,
+                                        "detail": said["detail"] + (f"\n\n{before['detail']}" if fails else "")}
+    return stands
 
 
 def quiet(checkout, directory):
@@ -449,6 +537,7 @@ def read(checkout, directory, repository, not_before=0):
     if state.get("repository") != repository:
         state = {"repository": repository}
     known, now = state.setdefault("workflows", {}), time.time()
+    under_way = state.setdefault("under_way", {})
 
     def keep():
         temporary = path.with_suffix(".new")
@@ -456,14 +545,13 @@ def read(checkout, directory, repository, not_before=0):
         temporary.replace(path)
 
     if now < not_before or now < state.get("again", 0) <= now + LONGEST_WAIT:
-        return known
+        return standing(known, under_way)
     # Saved first, so that it also bounds restarts.
     state["again"] = now + INTERVAL
     keep()
     try:
-        etag = state.get("etag")
         status, headers, body = ask(f"repos/{repository}/actions/runs?branch=main&per_page=100",
-                                    *(["-H", f"If-None-Match: {etag}"] if etag else []))
+                                    *unless_still(state.get("etag")))
         if status == 200:
             listed, going = json.loads(body)["workflow_runs"], state.setdefault("going", [])
             runs = listed + ended_since(repository, listed, going)
@@ -481,6 +569,7 @@ def read(checkout, directory, repository, not_before=0):
                 # What could not be read is asked for again.
                 done = {run["id"] for run in runs if run["status"] == "completed"} - unread(repository, runs, known)
                 state["going"] = [number for number in going if number not in done]
+                state["under_way"] = under_way = note_under_way(repository, runs, known, under_way)
                 keep()
             # Only now, so that what a failure here left unread is listed again;
             # and not while a run that has left the list goes on, which ends
@@ -491,10 +580,11 @@ def read(checkout, directory, repository, not_before=0):
         state["answered"] = now
         state.pop("error", None)
         keep()
+        read_under_way(checkout, repository, known, under_way, keep)
     except Refused as error:
         state["again"] = max(state["again"], error.retry_at)
         state.setdefault("error", str(error))
         state.setdefault("answered", now)
         keep()
         print(f"main-build-sentinel: GitHub's runs on main could not be read: {error}", file=sys.stderr, flush=True)
-    return known
+    return standing(known, under_way)

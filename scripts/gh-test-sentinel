@@ -8,12 +8,13 @@ lists each lane's exit status at the last commit tested while a lane fails,
 and no lanes once every lane passes again. This prints what it says as JSON:
 
   {"issue": 3839, "snapshot": {"state": "open", "sha": "...", "lanes": {"host": 101, ...},
-   "red_lanes": ["host"]}, "fetched_at": ..., "error": null, "retry_at": ...,
+   "red_lanes": ["host"], "failed_at": {}}, "fetched_at": ..., "error": null, "retry_at": ...,
    "github": {"issue": 9098, "snapshot": {...}, ...}}
 
 `github` says the same of the issue the sentinel keeps on GitHub's own Rust run
 of main, whose lanes fw16 doesn't test again. `red_lanes` comes from the body, whatever the issue's state, which anyone can
-change. `issue` is null when the repository has no sentinel issue. Like
+change. `failed_at` has the commit of each one that failed before `sha`, where no
+finished run has judged it since. `issue` is null when the repository has no sentinel issue. Like
 scripts/gh-pr-status, every local caller shares the issue's one GitHub read per
 two minutes and honors the host's REST cooldown; a failed read keeps the
 previous snapshot and names the error. The issue's number is found once by a
@@ -45,6 +46,7 @@ GITHUB_TITLE = sentinel.github_runs.TITLES[sentinel.github_runs.RUST]
 COMPILE_TITLE = sentinel.github_runs.TITLES[sentinel.github_runs.COMPILES]
 MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
 LANE = re.compile(r"^- ([\w-]+): (?:exit (\d+) in |failed$)", re.MULTILINE)
+EARLIER = re.compile(r"^- ([\w-]+): failed\n  at `([0-9a-f]{7,64})`", re.MULTILINE)
 TESTED_AT = re.compile(r"(?:Main's tests (?:fail|pass)|of main failed) at `([0-9a-f]{7,64})`")
 
 
@@ -68,7 +70,7 @@ def issue(number, title=TITLE):
         lanes = {lane: int(code or 1) for lane, code in LANE.findall(text)}
         sha = TESTED_AT.search(text)
         return {"state": body.get("state"), "sha": sha and sha[1], "lanes": lanes,
-                "red_lanes": sorted(lane for lane, code in lanes.items() if code)}
+                "red_lanes": sorted(lane for lane, code in lanes.items() if code), "failed_at": dict(EARLIER.findall(text))}
     return parse
 
 
