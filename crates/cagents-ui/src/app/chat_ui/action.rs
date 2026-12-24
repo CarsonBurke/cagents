@@ -578,7 +578,17 @@ pub enum Action {
         Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ),
     Find(Target, String),
+    /// To the next newer match where it says so, or the next older one.
     FindNext(Target, bool),
+    /// The same with an arrow key, which opens the list of matches.
+    FindArrow(Target, bool),
+    /// Takes the match the list is at, or goes on to the next older one.
+    FindEnter(Target),
+    /// Goes to the listed match in this item.
+    FindChoose(Target, String),
+    /// Lists the matches in commands and their output too.
+    FindSteps(Target),
+    FindListScrolled(Target, iced::mouse::ScrollDelta),
     FindAvailable,
     FindRetry(Target),
     FindGroups(Target, u64, u64, u64, Option<find_navigation::RawResult>),
@@ -1132,6 +1142,11 @@ impl Action {
             Self::Files(..) => "Files",
             Self::Find(..) => "Find",
             Self::FindNext(..) => "FindNext",
+            Self::FindArrow(..) => "FindArrow",
+            Self::FindEnter(..) => "FindEnter",
+            Self::FindChoose(..) => "FindChoose",
+            Self::FindSteps(..) => "FindSteps",
+            Self::FindListScrolled(..) => "FindListScrolled",
             Self::FindAvailable => "FindAvailable",
             Self::FindRetry(..) => "FindRetry",
             Self::FindGroups(..) => "FindGroups",

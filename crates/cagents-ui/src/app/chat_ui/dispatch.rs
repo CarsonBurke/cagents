@@ -2002,6 +2002,29 @@ impl Cagents {
                         .map(cosmic::Action::App),
                 ]);
             }
+            Action::FindArrow(target, forward) => return self.find_arrow(target, forward),
+            Action::FindEnter(target) => return self.find_enter(target),
+            // The list is pressed with the pointer, and the keyboard stays in
+            // the field for the same reason.
+            Action::FindChoose(target, item) => {
+                return Task::batch([
+                    self.find_choose(target, &item),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
+            Action::FindSteps(target) => {
+                return Task::batch([
+                    self.find_steps(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
+            Action::FindListScrolled(target, delta) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.scroll_find_list(delta);
+                }
+            }
             Action::FindRetry(target) => return self.retry_find(target),
             Action::FindTryAgain(target) => return self.try_whole_find_again(target),
             Action::FindWhole(target, epoch, ask, found) => {

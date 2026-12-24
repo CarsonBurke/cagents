@@ -4,6 +4,7 @@
 //! known, and where the next one is as soon as nothing nearer can turn up.
 use crate::chat::find::{Author, Earlier, Found, Passage, Place, Start};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap, btree_map::Entry},
     ops::Range,
     sync::Arc,
@@ -136,7 +137,10 @@ enum Adrift {
     Placed,
 }
 
-/// Which match the reader is at, from one, and of how many.
+/// How many rows the list of matches shows where there is room.
+pub(in crate::app::chat_ui) const ROWS: usize = 8;
+
+/// Which match the reader is at, from one at the newest, and of how many.
 pub(in crate::app::chat_ui) type Count = (Option<usize>, usize);
 
 /// What to ask the daemon next, and how long to wait before it.
@@ -158,6 +162,19 @@ pub(in crate::app::chat_ui) struct Whole {
     said: usize,
     /// Whether only what they wrote is listed.
     said_only: bool,
+    /// Whether going on past the oldest of those lists the rest, as the last
+    /// line of the list does, rather than going around to the newest.
+    into_steps: bool,
+    /// How far down the rows the list shows the current match is. It stays
+    /// there while others arrive above and below it.
+    slot: usize,
+    /// The match the list was scrolled to show first, until the reader goes
+    /// to one.
+    top: Option<u64>,
+    /// How many rows there was room for when the list was last drawn.
+    fits: Cell<Option<usize>>,
+    /// How many rows to keep room for until a new search has an answer.
+    held: usize,
     current: Option<u64>,
     want: Option<Want>,
     /// The first and last item on screen when the reader began to type, or
@@ -209,6 +226,8 @@ impl Whole {
             known: self.known.take(),
             asked: self.asked,
             said_only: self.said_only,
+            fits: self.fits.clone(),
+            held: self.rows(),
             ..Self::default()
         };
     }
@@ -217,6 +236,127 @@ impl Whole {
     pub(super) fn list_steps(&mut self, steps: bool) {
         self.said_only = !steps;
         self.list();
+        let start = self.shown().start;
+        self.show_from(start);
+    }
+    /// How many matches in commands and their output are left out.
+    pub(in crate::app::chat_ui) fn more(&self) -> Option<usize> {
+        let (_, steps) = self.apart();
+        (self.said_only && steps > 0).then_some(steps)
+    }
+
+    /// Which of the listed matches the list shows, from the newest.
+    pub(in crate::app::chat_ui) fn shown(&self) -> Range<usize> {
+        let start = match (self.top, self.current) {
+            (Some(top), _) => self.newer_than(top),
+            (None, Some(current)) => self.newer_than(current).saturating_sub(self.slot),
+            (None, None) => 0,
+        };
+        start..self.listed.len().min(start + self.fits())
+    }
+    /// How many rows the list takes, some of them empty while a new search
+    /// has no answer yet.
+    pub(in crate::app::chat_ui) fn rows(&self) -> usize {
+        let held = if self.progress == Progress::Unasked {
+            self.held.min(self.fits())
+        } else {
+            0
+        };
+        self.shown().len().max(held)
+    }
+    /// The listed match `index` from the newest.
+    pub(in crate::app::chat_ui) fn listed(&self, index: usize) -> Option<&Hit> {
+        self.hits.get(self.listed.get(index)?)
+    }
+    /// Where the current match is in the list, from the newest.
+    pub(in crate::app::chat_ui) fn index(&self) -> Option<usize> {
+        let current = self.current?;
+        let index = self.newer_than(current);
+        (self.listed.get(index) == Some(&current)).then_some(index)
+    }
+    fn newer_than(&self, at: u64) -> usize {
+        self.listed.partition_point(|listed| *listed > at)
+    }
+    fn fits(&self) -> usize {
+        self.fits.get().unwrap_or(ROWS)
+    }
+    /// Takes how many rows there is room for.
+    pub(in crate::app::chat_ui) fn fit(&self, rows: usize) {
+        self.fits.set(Some(rows));
+    }
+    /// Whether the pane has room for a list at all.
+    pub(in crate::app::chat_ui) fn has_room(&self) -> bool {
+        self.fits() > 0
+    }
+    /// Has the list show the rows from `start` on, or as many before it as
+    /// fill the list, and the current match among them where it is listed.
+    fn show_from(&mut self, start: usize) {
+        self.top = None;
+        let Some(index) = self.index() else {
+            return;
+        };
+        let fits = self.fits().max(1);
+        let start = if (start..start + fits).contains(&index) {
+            start
+        } else if index + 1 == start {
+            index
+        } else if index == start + fits {
+            start + 1
+        } else {
+            index.saturating_sub(fits / 2)
+        };
+        self.slot = index - start.min(self.listed.len().saturating_sub(fits));
+    }
+    /// Scrolls the list by so many rows, down where `by` is positive. The
+    /// reader stays at their match.
+    pub(super) fn scroll(&mut self, by: isize) {
+        let last = self.listed.len().saturating_sub(self.fits());
+        let start = self.shown().start.saturating_add_signed(by).min(last);
+        self.top = self.listed.get(start).copied();
+    }
+    /// Goes to the listed match in `item`.
+    pub(super) fn choose(&mut self, item: &str) {
+        let at = self.listed.iter().copied().find(|at| {
+            let hit = self.hits.get(at);
+            hit.is_some_and(|hit| hit.item == item)
+        });
+        let Some(at) = at else {
+            return;
+        };
+        let start = self.shown().start;
+        self.again = None;
+        self.last = None;
+        self.want = None;
+        self.unreached = false;
+        self.origin = Some(Some((at, at)));
+        self.current = Some(at);
+        self.show_from(start);
+        self.return_to_match();
+    }
+    /// Takes the match the reader is at, which they may have scrolled away
+    /// from, or the first one where they are at none.
+    pub(super) fn take(&mut self) {
+        if self.want.is_some() {
+            return;
+        }
+        if self.current.is_some() {
+            self.unreached = false;
+            self.return_to_match();
+        } else {
+            self.step(false);
+        }
+    }
+    /// Has the current match brought in view where the list has come to
+    /// cover it, unless the reader left it themselves.
+    pub(super) fn uncover(&mut self) {
+        if self.current.is_some()
+            && self.want.is_none()
+            && self.arriving.is_none()
+            && !self.unreached
+            && !self.needs_origin()
+        {
+            self.return_to_match();
+        }
     }
     /// Lists the matches anew.
     fn list(&mut self) {
@@ -237,12 +377,10 @@ impl Whole {
     /// The listed match at `at` or the nearest before it, and the nearest
     /// after it.
     fn listed_from(&self, at: u64) -> Option<u64> {
-        let next = self.listed.partition_point(|listed| *listed > at);
-        self.listed.get(next).copied()
+        self.listed.get(self.newer_than(at)).copied()
     }
     fn listed_after(&self, at: u64) -> Option<u64> {
-        let next = self.listed.partition_point(|listed| *listed > at);
-        self.listed[..next].last().copied()
+        self.listed[..self.newer_than(at)].last().copied()
     }
     /// Searches for the same query again, keeping the reader's match.
     pub(super) fn restart(&mut self) {
@@ -260,6 +398,9 @@ impl Whole {
             last: self.last,
             pause: self.pause,
             said_only: self.said_only,
+            slot: self.slot,
+            fits: self.fits.clone(),
+            held: self.rows(),
             ..Self::default()
         };
         self.list();
@@ -286,6 +427,9 @@ impl Whole {
             last,
             pause,
             said_only: self.said_only,
+            slot: self.slot,
+            fits: self.fits.clone(),
+            held: self.rows(),
             ..Self::default()
         };
     }
@@ -334,7 +478,9 @@ impl Whole {
     pub(super) fn set_origin(&mut self, seen: Option<(u64, u64)>) {
         self.origin = Some(seen);
     }
+    /// Goes to the next newer match, or the next older one.
     pub(super) fn step(&mut self, forward: bool) {
+        self.into_steps = false;
         self.arriving = None;
         self.unreached = false;
         let next = if forward { Want::Next } else { Want::Previous };
@@ -346,6 +492,31 @@ impl Whole {
             self.origin = Some(Some((at, at)));
         }
         self.want = Some(self.current.map_or(Want::First, |_| next));
+    }
+    /// Goes to the next newer or older row of the list, whose last line is
+    /// after the oldest match.
+    pub(super) fn step_in_list(&mut self, forward: bool) {
+        self.step(forward);
+        self.into_steps = !forward;
+    }
+    /// Lists the rest where the reader went on to the list's last line.
+    /// Whether nothing older than their match came of it.
+    fn step_into_rest(&mut self) -> bool {
+        if !self.into_steps
+            || !matches!(self.want, Some(Want::First | Want::Previous))
+            || self.more().is_none()
+        {
+            return false;
+        }
+        let oldest = self.listed.last().copied();
+        match self.current {
+            Some(current) if oldest.is_some_and(|oldest| oldest < current) => return false,
+            None if oldest.is_some() => return false,
+            _ => {}
+        }
+        self.into_steps = false;
+        self.list_steps(true);
+        (self.current).is_some_and(|at| self.listed.last().is_some_and(|oldest| *oldest >= at))
     }
 
     /// Brings what is known up to `places`, the window's, where earlier
@@ -465,6 +636,7 @@ impl Whole {
             *at = move_(*at);
         }
         self.current = self.current.map(move_);
+        self.top = self.top.map(move_);
         // What was asked for before is not where the match is now.
         self.arriving = self.arriving.map(|(at, _)| (move_(at), 0));
         self.searched = self.searched.map(move_);
@@ -718,9 +890,14 @@ impl Whole {
     pub(super) fn go(&mut self) -> Option<u64> {
         self.found_again();
         let want = self.want?;
+        let settled = self.settled();
+        if settled && self.step_into_rest() {
+            // They stay at the match they are at, now with others around it.
+            self.want = None;
+            return None;
+        }
         let first = self.listed.last().copied();
         let last = self.listed.first().copied();
-        let settled = self.settled();
         let to = match want {
             Want::First => {
                 let end = self.window.items.end.saturating_sub(1);
@@ -768,7 +945,9 @@ impl Whole {
         self.want = None;
         self.last = None;
         self.unreached = false;
+        let start = self.shown().start;
         self.current = to;
+        self.show_from(start);
         to
     }
 
@@ -852,11 +1031,10 @@ impl Whole {
     pub(in crate::app::chat_ui) fn apart(&self) -> (usize, usize) {
         (self.said, self.hits.len() - self.said)
     }
-    /// Which of the listed matches the current one is, from one.
+    /// Which of the listed matches the current one is, from one at the
+    /// newest: its row in the list.
     pub(in crate::app::chat_ui) fn rank(&self) -> Option<usize> {
-        let current = self.current?;
-        let newer = self.listed.partition_point(|listed| *listed > current);
-        (self.listed.get(newer) == Some(&current)).then(|| self.listed.len() - newer)
+        self.index().map(|index| index + 1)
     }
 
     /// What this search leaves out, if anything.

@@ -2577,7 +2577,14 @@ impl Runtime {
                 .into(),
             );
         }
+        // The bar's field names the row the list is at, so the list says
+        // first how many it has room for.
+        let find_list = self.find_list_view(pane_height, content_width);
         content.extend(self.find_bar());
+        let covered = find_list.map_or(0.0, |(list, height)| {
+            content.push(list);
+            height + space::S
+        });
         // The scroll viewport spans the pane, so its scrollbar follows the
         // pane edge, while the rows keep the reading column the composer
         // shares and its leading inset. The trailing side keeps extra
@@ -2726,6 +2733,7 @@ impl Runtime {
                         history_earlier_failure,
                         history_window_layout,
                         history_awaiting_navigation,
+                        history_covered_bits: covered.to_bits(),
                         scroll_memory_revision,
                         selection_catalog: catalog.as_ref().map(|cat| ArcIdentity(Arc::clone(cat))),
                         selection_document: self.find_navigation.document_epoch(),
@@ -2755,6 +2763,7 @@ impl Runtime {
                             earlier_failure: history_earlier_failure,
                             window_layout: history_window_layout,
                             awaiting_navigation: history_awaiting_navigation,
+                            covered,
                         },
                         catalog,
                         request_context,
@@ -2843,7 +2852,10 @@ impl Runtime {
                                     restoration_pending,
                                     preparing,
                                     Some(self.find_navigation.guard()),
-                                    scroll::History::default(),
+                                    scroll::History {
+                                        covered,
+                                        ..scroll::History::default()
+                                    },
                                 ),
                                 target,
                                 self.selected_subagent.as_deref().map(Cow::Borrowed),

@@ -201,6 +201,7 @@ impl Memory {
             top,
             rows: context.shown_rows().cloned().collect(),
             spaced: context.spaced,
+            covered: context.covered,
             at_end,
             item: None,
         })
@@ -616,6 +617,9 @@ pub(super) struct History<'a> {
     pub window_layout: Option<view::HistoryLayout>,
     /// A reader's request to hold history can now resume on a new layout.
     pub awaiting_navigation: bool,
+    /// How much of the pane's top a list over the transcript takes. The rows
+    /// under it stay where they are on screen as it comes, grows and goes.
+    pub covered: f32,
 }
 
 /// The item a page slides the window around, by its place among the
@@ -1442,6 +1446,7 @@ pub(super) struct Reading {
     top: f32,
     rows: Vec<Row>,
     spaced: bool,
+    covered: f32,
     /// They were at its end, following what is added.
     pub(super) at_end: bool,
     /// The first of the conversation's items they saw, by which the window
@@ -1550,8 +1555,21 @@ struct Context {
     /// was placed, so their distance from the top is a place in the whole
     /// conversation.
     spaced: bool,
+    /// What [`History::covered`] was when the reader was placed.
+    covered: f32,
 }
 impl Context {
+    /// Has the viewport begin under the first `covered` pixels of the pane,
+    /// at the rows that are there.
+    fn cover(&mut self, covered: f32) {
+        let by = covered - std::mem::replace(&mut self.covered, covered);
+        if by != 0.0
+            && let Some((geometry, top)) = self.geometry.as_mut().zip(self.top.as_mut())
+        {
+            geometry.viewport.height -= by;
+            *top += by;
+        }
+    }
     /// The saved rows that intersected the saved viewport.
     fn shown_rows(&self) -> impl Iterator<Item = &Row> {
         // A row outside the painted viewport cannot anchor what the reader
@@ -1986,6 +2004,7 @@ impl Anchor {
             context.top = Some(reading.top);
             context.rows = reading.rows;
             context.spaced = reading.spaced;
+            context.covered = reading.covered;
             context.follow_end = false;
             context.edge = None;
             context.preserve = None;
@@ -2000,6 +2019,7 @@ impl Anchor {
             context.top = Some(seed.offset_from_top());
             context.follow_end = seed.at_bottom() && follow_end;
         }
+        context.cover(history.covered);
         let switched = previous_active != Some(index) || context.geometry.is_none();
         let old_bottom = context
             .geometry

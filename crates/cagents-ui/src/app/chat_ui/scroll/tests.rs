@@ -4963,6 +4963,57 @@ fn a_reader_brought_back_sees_the_rows_they_saw() {
     assert_eq!(memory.returning(), None);
 }
 
+/// A list that comes over the top of the transcript, grows and goes covers
+/// rows rather than moving them, except at the start, where there is nothing
+/// to cover. One who follows the end stays there.
+#[test]
+fn a_list_over_the_transcript_leaves_its_rows_where_they_are() {
+    // The list takes its height from the viewport, which begins under it.
+    fn settle(memory: &Memory, covered: f32, top: Option<f32>) -> f32 {
+        let mut next = geometry(4_000.0);
+        next.viewport.height -= covered;
+        let history = History {
+            covered,
+            ..History::default()
+        };
+        let window = rows(&[("a", 0.0, 1_000.0), ("b", 1_000.0, 3_000.0)]);
+        memory.0.borrow_mut().layout_following(
+            None,
+            &window,
+            &Names::default(),
+            next,
+            top,
+            true,
+            true,
+            &history,
+        );
+        memory.0.borrow().contexts[0].top.unwrap()
+    }
+    // How far down the pane the reader sees the conversation's start.
+    let place = |covered: f32, top: f32| covered - top;
+    let memory = Memory::default();
+    settle(&memory, 0.0, None);
+    let read = settle(&memory, 0.0, Some(1_500.0));
+    let reading = memory.reading(None).unwrap();
+    for covered in [100.0, 260.0, 40.0, 0.0, 180.0] {
+        let top = settle(&memory, covered, None);
+        assert_eq!(place(covered, top), place(0.0, read), "{covered}");
+    }
+    // Going back to what was read before the list came puts it back there.
+    settle(&memory, 180.0, Some(3_000.0));
+    memory.go_back(reading);
+    assert_eq!(settle(&memory, 0.0, None), read);
+
+    // The first rows can be read under the list, and it goes from there.
+    settle(&memory, 180.0, None);
+    assert_eq!(settle(&memory, 180.0, Some(20.0)), 20.0);
+    assert_eq!(settle(&memory, 0.0, None), 0.0);
+
+    settle(&memory, 0.0, Some(3_600.0));
+    assert_eq!(settle(&memory, 180.0, None), 4_000.0 - 220.0);
+    assert_eq!(settle(&memory, 0.0, None), 3_600.0);
+}
+
 /// A reader taken to the conversation's start while its earliest history is
 /// still on its way, as the top of the track or Home take them, stays at the
 /// top as each page arrives, rather than with the rows they saw there (#3102).

@@ -379,6 +379,16 @@ pub mod find {
         RichTip::new("Next match").shortcut("Enter")
     }
 
+    /// Where the matches are listed from the newest, which is up.
+    pub fn newer() -> RichTip<'static> {
+        RichTip::new("Newer match").shortcut("Shift+Enter")
+    }
+
+    /// See [`newer`].
+    pub fn older() -> RichTip<'static> {
+        RichTip::new("Older match").shortcut("Enter")
+    }
+
     pub fn close() -> RichTip<'static> {
         RichTip::new("Close find").shortcut("Escape")
     }

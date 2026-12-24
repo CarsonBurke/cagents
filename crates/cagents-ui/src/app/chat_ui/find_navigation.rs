@@ -44,6 +44,22 @@ pub(super) struct State {
     left: Option<scroll::Reading>,
     /// What was searched for when Find was last closed.
     last: String,
+    list: List,
+    /// How much of the transcript's place the list of matches took when the
+    /// reader was last brought to one.
+    covers: usize,
+    /// How far the wheel turned over the list towards its next row.
+    wheel: f32,
+}
+/// The list of matches under the field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum List {
+    /// Find is closed.
+    #[default]
+    Away,
+    Open,
+    /// The reader took a match from it. It opens again as they type.
+    Taken,
 }
 impl State {
     #[cfg(test)]
@@ -564,6 +580,8 @@ impl Cagents {
             return Task::none();
         };
         let last = std::mem::take(&mut runtime.find_navigation.last);
+        runtime.find_navigation.list = List::Open;
+        runtime.find_navigation.whole.list_steps(false);
         runtime.search_for(last);
         runtime.find_navigation.whole.stay();
         self.find_wanted(target)
@@ -603,16 +621,67 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        if runtime.find_navigation.list == List::Taken {
+            runtime.find_navigation.list = List::Open;
+        }
         runtime.search_for(query);
         self.find_wanted(target)
     }
-    /// Goes to the next match, or the one before.
+    /// Goes to the next newer match, or the next older one, as the list shows
+    /// them where it is open.
     pub(super) fn find_step(&mut self, target: Target, forward: bool) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
         runtime.refresh_find();
-        runtime.find_navigation.whole.step(forward);
+        if runtime.find_list_open() {
+            runtime.find_navigation.whole.step_in_list(forward);
+        } else {
+            runtime.find_navigation.whole.step(forward);
+        }
+        self.find_wanted(target)
+    }
+    /// Moves through the list, which an arrow key opens again.
+    pub(super) fn find_arrow(&mut self, target: Target, forward: bool) -> Task<Message> {
+        if let Some(runtime) = self.chat_runtime_mut(target)
+            && runtime.find_navigation.list == List::Taken
+        {
+            runtime.find_navigation.list = List::Open;
+        }
+        self.find_step(target, forward)
+    }
+    /// Takes the match the reader is at and closes the list, and goes on to
+    /// the next older match where it is closed.
+    pub(super) fn find_enter(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        // With no match listed, the last line is the only one there is.
+        if !runtime.find_list_open() || runtime.find_navigation.whole.len() == 0 {
+            return self.find_step(target, false);
+        }
+        runtime.refresh_find();
+        runtime.find_navigation.list = List::Taken;
+        runtime.find_navigation.whole.take();
+        self.find_wanted(target)
+    }
+    /// Goes to the match in `item`, which was pressed in the list, and closes
+    /// the list.
+    pub(super) fn find_choose(&mut self, target: Target, item: &str) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.refresh_find();
+        runtime.find_navigation.list = List::Taken;
+        runtime.find_navigation.whole.choose(item);
+        self.find_wanted(target)
+    }
+    /// Lists matches in commands and their output as well.
+    pub(super) fn find_steps(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.find_navigation.whole.list_steps(true);
         self.find_wanted(target)
     }
     fn find_wanted(&mut self, target: Target) -> Task<Message> {
@@ -639,6 +708,15 @@ impl Cagents {
     /// goes to the match the reader wants once it is known.
     fn follow_whole_find(&mut self, target: Target) -> Task<Message> {
         let ask = self.ask_whole_find(target);
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            // A list that has grown may cover the match they are at.
+            let covers =
+                (runtime.find_list()).map_or(0, |(rows, more)| rows + usize::from(more.is_some()));
+            let navigation = &mut runtime.find_navigation;
+            if std::mem::replace(&mut navigation.covers, covers) < covers {
+                navigation.whole.uncover();
+            }
+        }
         let go = self.go_to_match(target);
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.find_navigation.mark();
@@ -1529,6 +1607,38 @@ impl Runtime {
             }
         }
     }
+    /// How many rows of matches the list shows, and how many matches in
+    /// commands and their output its last line offers. `None` while there is
+    /// no list.
+    pub(super) fn find_list(&self) -> Option<(usize, Option<usize>)> {
+        let whole = &self.find_navigation.whole;
+        if self.find_navigation.list != List::Open
+            || self.find.as_ref().is_none_or(String::is_empty)
+            || !whole.has_room()
+        {
+            return None;
+        }
+        let (rows, more) = (whole.rows(), whole.more());
+        (rows > 0 || more.is_some()).then_some((rows, more))
+    }
+    fn find_list_open(&self) -> bool {
+        self.find_list().is_some()
+    }
+    /// Scrolls the list by `delta` of the wheel.
+    pub(super) fn scroll_find_list(&mut self, delta: iced::mouse::ScrollDelta) {
+        let rows = match delta {
+            iced::mouse::ScrollDelta::Lines { y, .. } => 2.0 * y,
+            iced::mouse::ScrollDelta::Pixels { y, .. } => y / design::ROW_HEIGHT,
+        };
+        let navigation = &mut self.find_navigation;
+        // Turning back starts from the row in view.
+        if navigation.wheel * rows < 0.0 {
+            navigation.wheel = 0.0;
+        }
+        let turned = navigation.wheel + rows;
+        navigation.wheel = turned.fract();
+        navigation.whole.scroll(-(turned.trunc() as isize));
+    }
     /// Has everything searched for `query` anew.
     fn search_for(&mut self, query: String) {
         self.find_navigation.cancel_all();
@@ -1538,6 +1648,7 @@ impl Runtime {
         }
         self.find = Some(query);
         self.find_navigation.whole.begin();
+        self.find_navigation.wheel = 0.0;
         self.find_navigation.mark();
         self.refresh_find();
     }
@@ -1547,6 +1658,8 @@ impl Runtime {
         self.cancel_find_jump();
         self.find_navigation.whole.clear();
         self.find_navigation.left = None;
+        self.find_navigation.list = List::Away;
+        self.find_navigation.covers = 0;
         self.restore_find_disclosures();
         if let Some(query) = self.find.take().filter(|query| !query.is_empty()) {
             self.find_navigation.last = query;
