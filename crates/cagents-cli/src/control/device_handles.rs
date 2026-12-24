@@ -105,12 +105,7 @@ pub(super) fn elsewhere(message: &mut String, devices: &[String]) {
     let Some(first) = devices.first() else {
         return;
     };
-    // As `cagents::control::remote_display` words a refusal.
-    let said = message
-        .strip_prefix("daemon rejected the request (")
-        .and_then(|rest| rest.split_once("): "))
-        .map_or(message.as_str(), |(_, said)| said);
-    if !NOT_HERE.iter().any(|start| said.starts_with(start)) {
+    if !NOT_HERE.iter().any(|start| message.starts_with(start)) {
         return;
     }
     let mut names = devices
@@ -228,7 +223,6 @@ mod tests {
 
     #[test]
     fn a_name_this_computer_lacks_says_how_to_reach_another() {
-        use cagents::{control::remote_display, terminal_ipc::ProtocolErrorCode};
         let devices = ["studio".to_owned(), "lab".to_owned()];
         let told = |message: &str, devices: &[String]| {
             let mut message = message.to_owned();
@@ -236,17 +230,14 @@ mod tests {
             message
         };
         let missing = "No recipient matches \"tests\". Use an agent name.";
-        let refused = remote_display(ProtocolErrorCode::InvalidRequest, missing, false);
-        for message in [missing, refused.as_str()] {
-            let hinted = told(message, &devices);
-            assert!(
-                hinted.contains(
-                    "agent name. If it is on another computer (studio, lab), write `studio:`"
-                ),
-                "{hinted}"
-            );
-            assert_eq!(told(message, &[]), message);
-        }
+        let hinted = told(missing, &devices);
+        assert!(
+            hinted.contains(
+                "agent name. If it is on another computer (studio, lab), write `studio:`"
+            ),
+            "{hinted}"
+        );
+        assert_eq!(told(missing, &[]), missing);
         let other = "The background service is stopping";
         assert_eq!(told(other, &devices), other);
     }
