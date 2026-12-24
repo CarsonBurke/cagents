@@ -10510,6 +10510,7 @@ fn an_interrupting_prompt_stops_a_turn_no_run_started_or_says_it_did_not() {
     }
     let (host, request, path) = fixture();
     let root = path.parent().unwrap();
+    std::fs::write(root.join("takes-steers"), "").unwrap();
     let (first, handle) = settled_agent_before_resume(&host, request.clone());
     resume_provider_turn(root, &handle);
     let prompt = |key: &str| {
