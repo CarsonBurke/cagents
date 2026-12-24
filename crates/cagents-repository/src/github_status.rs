@@ -217,7 +217,7 @@ impl StatusError {
 
 /// A failure as this reports and keeps it: its first line, bounded, without
 /// any credential `gh` or GitHub quoted.
-fn reported(detail: &str) -> String {
+pub(crate) fn reported(detail: &str) -> String {
     let line = detail.lines().map(str::trim).find(|line| !line.is_empty());
     let line = line.unwrap_or_default();
     let line = cagents_os::credentials::without_credentials(line);
@@ -609,7 +609,7 @@ fn add_digest(digest: &mut Sha256, bytes: &[u8]) {
     digest.update(bytes);
 }
 
-fn digest(parts: &[&str]) -> String {
+pub(crate) fn digest(parts: &[&str]) -> String {
     let mut digest = Sha256::new();
     for part in parts {
         add_digest(&mut digest, part.as_bytes());

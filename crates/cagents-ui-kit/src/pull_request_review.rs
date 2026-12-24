@@ -428,6 +428,16 @@ pub enum Effect {
     DescriptionsOpen(bool),
     /// Ask the person about merging it.
     Merge(crate::github::merging::Asked),
+    /// Put what the person wrote about it in an agent's chat.
+    AskAgent(AgentAsk),
+}
+
+/// What a person has to say to an agent about a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentAsk {
+    pub target: ReviewTarget,
+    /// Their own words, which may be none.
+    pub text: String,
 }
 
 /// One row of the rendered tree: a directory or a file.
@@ -994,40 +1004,28 @@ impl State {
         self.land();
     }
 
-    fn persist_cache(&mut self) -> ActionTask {
-        if !std::mem::take(&mut self.cache_dirty) {
-            return ActionTask::none();
-        }
-        let (Some(cache), Some(target), Some(range)) =
-            (self.cache.clone(), &self.target, self.range.clone())
-        else {
-            return ActionTask::none();
+    /// What the cache is to hold of this review, once it is known whose it
+    /// is. Its drafts are what is written here, not yet marked as changed.
+    fn snapshot(&self) -> Option<cache::Snapshot> {
+        let (Some(target), Some(range)) = (&self.target, &self.range) else {
+            return None;
         };
-        let Ok(key) = PullRequestKey::new(target.repository.clone(), target.pull_request.number)
-        else {
-            return ActionTask::none();
-        };
+        let key =
+            PullRequestKey::new(target.repository.clone(), target.pull_request.number).ok()?;
         let mut pull_request = (*target.pull_request).clone();
         pull_request.head_ref_oid = range.head.as_str().to_owned();
         pull_request.base_ref_oid = Some(range.base_tip.as_str().to_owned());
         let viewer = if let Some(context) = &self.context {
             pull_request.id = Some(context.pull_request_id.clone());
             context.viewer.clone()
-        } else if let Some(viewer) = &self.cached_viewer {
-            viewer.clone()
         } else {
-            return ActionTask::none();
+            self.cached_viewer.clone()?
         };
-        let write_order = cache::WriteOrder::capture();
-        self.forget_discarded_draft();
-        let draft_version = self
-            .drafts_need_save()
-            .then(|| uuid::Uuid::new_v4().to_string());
-        let snapshot = cache::Snapshot {
+        Some(cache::Snapshot {
             key,
             viewer,
             pull_request,
-            range,
+            range: range.clone(),
             files: self
                 .files
                 .iter()
@@ -1045,9 +1043,9 @@ impl State {
                 .collect(),
             selected: self.selected.clone(),
             drafts: self.local_drafts(),
-            drafts_changed: self.drafts_need_save(),
+            drafts_changed: false,
             drafts_owner: Some(self.cache_owner.clone()),
-            drafts_version: draft_version.clone(),
+            drafts_version: None,
             drafts_basis: self.draft_cache_basis(),
             saved_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1055,10 +1053,34 @@ impl State {
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX),
-        };
+        })
+    }
+
+    /// Orders a cache write after those before it, whose answers no longer
+    /// say what is saved.
+    fn next_cache_order(&mut self) -> u64 {
         static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let order = ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.cache_order = order;
+        self.cache_order = ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.cache_order
+    }
+
+    fn persist_cache(&mut self) -> ActionTask {
+        // A draft saved as being sent stays so until GitHub answers, and a
+        // save that overtook that one would have it refused.
+        if self.discussion.has_receipt() || !std::mem::take(&mut self.cache_dirty) {
+            return ActionTask::none();
+        }
+        let (Some(cache), Some(mut snapshot)) = (self.cache.clone(), self.snapshot()) else {
+            return ActionTask::none();
+        };
+        let write_order = cache::WriteOrder::capture();
+        self.forget_discarded_draft();
+        let draft_version = self
+            .drafts_need_save()
+            .then(|| uuid::Uuid::new_v4().to_string());
+        snapshot.drafts_changed = draft_version.is_some();
+        snapshot.drafts_version = draft_version.clone();
+        let order = self.next_cache_order();
         let generation = self.generation;
         ActionTask::perform(
             async move {
@@ -1474,6 +1496,8 @@ pub struct AppliedRepositoryEffects {
     pub descriptions_open: Option<bool>,
     /// The pull request the person asked to merge, if any (last wins).
     pub merge: Option<crate::github::merging::Asked>,
+    /// What the person wants to ask an agent, if anything (last wins).
+    pub ask_agent: Option<AgentAsk>,
 }
 
 impl State {
@@ -1499,6 +1523,7 @@ impl State {
             selection_changed: None,
             descriptions_open: None,
             merge: None,
+            ask_agent: None,
         };
         for effect in self.take_effects() {
             match effect {
@@ -1532,6 +1557,7 @@ impl State {
                 Effect::SelectionChanged(number) => applied.selection_changed = Some(number),
                 Effect::DescriptionsOpen(open) => applied.descriptions_open = Some(open),
                 Effect::Merge(asked) => applied.merge = Some(asked),
+                Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
             }
         }
         applied
@@ -1838,6 +1864,7 @@ impl State {
                         self.force_conversation = false;
                         self.loaded_snapshot = Some(loaded.clone());
                         self.adopt(&loaded);
+                        self.look_for_pictures_again();
                         if unchanged_conversation {
                             return ActionTask::none();
                         }
@@ -4902,6 +4929,9 @@ pub struct ScriptedApi {
     pub page: std::sync::Mutex<Option<crate::github::PullRequestFilePage>>,
     pub batch_calls: std::sync::atomic::AtomicUsize,
     pub replies: std::sync::Mutex<Vec<crate::github::ReplyToThreadRequest>>,
+    /// Each comment on a pull request itself, with the pull request's ID.
+    pub comments: std::sync::Mutex<Vec<(String, String)>>,
+    pub comment_outcome: std::sync::Mutex<ReviewMutationOutcome<()>>,
     pub discarded: std::sync::Mutex<Vec<String>>,
     pub merge_base: std::sync::Mutex<Option<String>>,
     pub search_pages: std::sync::Mutex<std::collections::VecDeque<PullRequestPage>>,
@@ -4922,6 +4952,8 @@ impl ScriptedApi {
             page: Default::default(),
             batch_calls: Default::default(),
             replies: Default::default(),
+            comments: Default::default(),
+            comment_outcome: std::sync::Mutex::new(ReviewMutationOutcome::Applied(())),
             discarded: Default::default(),
             merge_base: Default::default(),
             search_pages: Default::default(),
@@ -5050,6 +5082,20 @@ impl GitHubReviewApi for ScriptedApi {
         crate::github::GitHubError,
     > {
         unreachable!()
+    }
+
+    fn add_comment(
+        &self,
+        _repository: &GitHubRepoKey,
+        pull_request_id: &str,
+        body: &str,
+        _cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, crate::github::GitHubError> {
+        self.comments
+            .lock()
+            .unwrap()
+            .push((pull_request_id.to_owned(), body.to_owned()));
+        Ok(self.comment_outcome.lock().unwrap().clone())
     }
 
     fn reply_to_thread(

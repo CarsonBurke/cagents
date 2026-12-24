@@ -160,6 +160,16 @@ impl Cagents {
         directory: PathBuf,
         text: &str,
     ) -> Task<Message> {
+        self.draft_new_chat_at(directory, text).1
+    }
+
+    /// [`Self::draft_native_thread_at`], saying which card has the text,
+    /// unless a new chat is refused.
+    pub(super) fn draft_new_chat_at(
+        &mut self,
+        directory: PathBuf,
+        text: &str,
+    ) -> (Option<CardId>, Task<Message>) {
         let (card, opened) =
             self.place_new_chat(self.preferred_chat_provider(), Some(directory), false);
         if let Some(CardRuntime::Chat(runtime)) = card.and_then(|card| self.cards.get_mut(&card)) {
@@ -168,7 +178,7 @@ impl Cagents {
             runtime.replace_draft(composer);
             self.persist();
         }
-        opened
+        (card, opened)
     }
 
     pub(super) fn preferred_chat_provider(&self) -> Provider {

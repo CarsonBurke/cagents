@@ -752,6 +752,13 @@ pub enum Message {
         card: CardId,
         action: pull_request_review::Action,
     },
+    /// Whose work the pull request an agent is asked about on `card` is, the
+    /// session that has it now first.
+    AgentAsked {
+        card: CardId,
+        ask: Box<pull_request_review::AgentAsk>,
+        workers: Vec<TerminalId>,
+    },
     NativeWindowAction(cosmic::app::Action),
     ChatUi(chat_ui::Action),
     UpdateUi(update_ui::Action),
