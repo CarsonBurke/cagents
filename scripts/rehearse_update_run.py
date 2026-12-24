@@ -804,8 +804,10 @@ def sidebar_channel_ref(observation, title):
     candidates = [run['ref'] for run in rows if title.casefold() in sidebar_labels(run.get('text',''))]
     if not candidates:
         # OCR can read a neighbor's letter twice ("Seeded d console").
-        candidates = [run['ref'] for run in rows if visible_phrase(run.get('text',''),title)
-                      and len(run['text'].split()) <= len(title.split())+2]
+        wanted = title.casefold().split()
+        candidates = [run['ref'] for run in rows if any(
+            words[:1]==wanted[:1] and words[-1:]==wanted[-1:] and visible_phrase(' '.join(words),title)
+            for words in map(str.split,sidebar_labels(run.get('text',''))))]
     if len(candidates) != 1:
         # Say what the sidebar read, so a misread label can be told from a missing one.
         sidebar = [run.get('text','') for run in rows]
