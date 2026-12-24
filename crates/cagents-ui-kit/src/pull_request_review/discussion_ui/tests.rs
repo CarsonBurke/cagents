@@ -37,6 +37,38 @@ async fn discussion_load_reports_the_redacted_github_error_detail() {
     );
 }
 
+/// GitHub says nothing changed since the discussion that couldn't be read, so
+/// only what is owed brings it.
+#[test]
+fn a_discussion_that_was_not_read_is_read_with_the_next_refresh() {
+    let mut state = ready();
+    let refresh = |state: &mut State| {
+        let mut next = loaded(vec![entry("file.rs", ChangeKind::Modified)], vec![]);
+        next.discussion_stamp = Some("same".into());
+        drop(state.update_inner(super::super::Action::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            result: Ok(Arc::new(next)),
+        }));
+        std::mem::take(&mut state.discussion.loading)
+    };
+    assert!(refresh(&mut state));
+    read_discussion(&mut state, pending_comment());
+    assert!(!refresh(&mut state), "nothing changed");
+
+    state.force_conversation = true;
+    assert!(refresh(&mut state));
+    drop(state.update_discussion(Action::Loaded {
+        generation: state.generation,
+        load: state.load_generation,
+        result: Err("The connection was lost.".into()),
+    }));
+    assert!(state.notice.is_some());
+    assert!(refresh(&mut state), "it is owed");
+    read_discussion(&mut state, pending_comment());
+    assert!(!refresh(&mut state));
+}
+
 fn anchor() -> Anchor {
     Anchor {
         path: "file.rs".into(),

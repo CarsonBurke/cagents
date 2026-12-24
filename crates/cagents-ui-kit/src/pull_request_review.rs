@@ -972,6 +972,8 @@ pub struct State {
     refreshing: bool,
     context: Option<ReviewContext>,
     loaded_snapshot: Option<Arc<Loaded>>,
+    /// The next read brings the discussion too, whether or not GitHub says it
+    /// changed.
     force_conversation: bool,
     authority_revision: u64,
     range: Option<PullRequestRange>,
@@ -2006,7 +2008,6 @@ impl State {
                                     && loaded.discussion_stamp == previous.discussion_stamp
                                     && same_diff_authority(&loaded.context, &previous.context)
                             });
-                        self.force_conversation = false;
                         self.loaded_snapshot = Some(loaded.clone());
                         self.adopt(&loaded);
                         self.look_for_pictures_again();
@@ -2968,6 +2969,7 @@ impl State {
         self.review_catch_up_due = None;
         self.load_generation = self.load_generation.wrapping_add(1);
         self.pages.hidden_reread = true;
+        self.discussion.loading = false;
         self.viewed_after_load.clear();
         self.pages.loading = false;
         let generation = self.generation;

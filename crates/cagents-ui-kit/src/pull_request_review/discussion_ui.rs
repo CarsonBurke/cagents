@@ -542,6 +542,8 @@ impl State {
         let api = Arc::clone(&self.api);
         let cancellation = self.cancellation.clone();
         self.discussion.loading = true;
+        // Owed until it is read, however this one ends.
+        self.force_conversation = true;
         ActionTask::perform(
             async move {
                 let result = tokio::task::spawn_blocking(move || {
@@ -816,6 +818,7 @@ impl State {
                 self.discussion.loading = false;
                 match result {
                     Ok(conversation) => {
+                        self.force_conversation = false;
                         self.discussion.threads.clear();
                         for (index, thread) in conversation.threads.iter().enumerate() {
                             let file = self
