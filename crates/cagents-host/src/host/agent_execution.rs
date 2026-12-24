@@ -1947,16 +1947,33 @@ fn waits_to_reopen(
 ) -> Result<bool, (State, String)> {
     let before = |message| (State::Failed, message);
     let run = accepted.run.id;
-    let goes_on = resumes && {
+    if !resumes {
+        return Ok(false);
+    }
+    {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        registry.held_run_goes_on_in(run).map_err(before)?.is_none()
-            && !registry
-                .agent_run_continuation_forgone(run)
-                .map_err(before)?
+        if registry
+            .agent_run_continuation_forgone(run)
+            .map_err(before)?
+        {
+            return Err((State::Cancelled, "its owner interrupted it".into()));
+        }
+        // What settles a lost helper can have put it back already.
+        if registry.agent_run_is_queued(run).map_err(before)? {
+            return Ok(true);
+        }
+        if registry.held_run_goes_on_in(run).map_err(before)?.is_some() {
+            return Ok(false);
+        }
+    }
+    if error != SHUT_DOWN && !reopens_later(host, accepted.agent.id, run, error) {
+        return Ok(false);
+    }
+    let queued_already = || {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry.agent_run_is_queued(run).map_err(before)
     };
-    Ok(goes_on
-        && (error == SHUT_DOWN || reopens_later(host, accepted.agent.id, run, error))
-        && requeue_busy(registry, accepted, resumes).map_err(before)?)
+    Ok(requeue_busy(registry, accepted, resumes).map_err(before)? || queued_already()?)
 }
 
 /// If cached idle already covers the turn's end, its wake may have arrived

@@ -281,8 +281,15 @@ fn an_agent_goes_on_when_the_helper_that_reopened_it_dies_too() {
         || work.root.join("start-held").exists(),
         "its conversation was never opened again",
     );
-    let first = std::mem::replace(&mut work.owner, owner_of(&work.host, work.agent));
-    assert_ne!(first, work.owner);
+    let mut reopened = None;
+    eventually(
+        || {
+            reopened = Some(owner_of(&work.host, work.agent));
+            reopened.as_ref() != Some(&work.owner)
+        },
+        "the agent never moved to the reopened conversation",
+    );
+    work.owner = reopened.unwrap();
     work.lose_helper();
     let ended = settled(&work.host, work.run);
     assert_eq!(ended.state, State::Succeeded, "{ended:?}");
