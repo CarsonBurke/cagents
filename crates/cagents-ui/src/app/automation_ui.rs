@@ -358,7 +358,11 @@ impl Cagents {
         } else {
             Task::none()
         };
+        let sends = matches!(action, Action::Save);
         let task = self.apply_automation_ui(action, None, None);
+        if sends {
+            self.save_unsent_text();
+        }
         // Decisions name the sessions open here that they answered.
         if self.automation_ui.shows_decisions() {
             let titles = self
@@ -387,7 +391,7 @@ impl Cagents {
         open_from: Option<(CardId, u64)>,
     ) -> Task<Message> {
         let task = self.apply_automation_ui(action, receipt_source, open_from);
-        let task = Task::batch([task, self.save_unsent_text_soon()]);
+        self.save_unsent_text();
         if self.automation_ui.take_unlisted_account() {
             Task::batch([task, self.reload_registry()])
         } else {

@@ -66,6 +66,14 @@ impl Cagents {
         }
     }
 
+    /// As [`Self::save_unsent_text_soon`], but at once: as what was typed is
+    /// sent, and once it is answered, so that it doesn't come back.
+    pub(super) fn save_unsent_text(&mut self) {
+        if self.unsent_text() != self.durable.unsent_text {
+            self.persist();
+        }
+    }
+
     /// Saves the workspace and publishes its views, reported titles included.
     pub(super) fn persist(&mut self) {
         let _ = self.persist_workspace();

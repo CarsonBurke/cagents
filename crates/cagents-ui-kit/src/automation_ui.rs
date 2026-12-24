@@ -634,6 +634,9 @@ pub struct Draft {
     timeout: String,
     provider: usize,
     account: DraftAccount,
+    /// The one meant by [`DraftAccount::Gone`] where it isn't the saved one:
+    /// chosen before the window went, and no longer listed.
+    unlisted_account: Option<AccountId>,
     /// Whether that was picked for it here or before, rather than only saved
     /// with it; see [`Definition::account_chosen`].
     account_chosen: bool,
@@ -694,6 +697,7 @@ impl Draft {
             timeout: "30".into(),
             provider: 0,
             account: DraftAccount::Auto,
+            unlisted_account: None,
             account_chosen: false,
             target: (!targets.is_empty()).then_some(0),
             trigger: 0,
@@ -3269,6 +3273,12 @@ impl State {
                     }
                     self.last_firings
                         .retain(|id, _| self.rows.iter().any(|row| row.id == *id));
+                    let listed: BTreeSet<Uuid> = self.rows.iter().map(|row| row.id).collect();
+                    let (more, through) = (self.more, self.after);
+                    self.forget_unsent(|id| {
+                        !listed.contains(&id)
+                            && (!more || through.is_some_and(|through| id <= through))
+                    });
                     if matches!(pending, Pending::RefreshList) {
                         let complete = !self.more;
                         let through = self.after;
@@ -3492,8 +3502,7 @@ impl State {
                     if let Some(selected) = self.selected.take() {
                         self.rows.retain(|row| row.id != selected.id);
                         self.last_firings.remove(&selected.id);
-                        self.unsent
-                            .retain(|left| left.base.is_none_or(|(id, _)| id != selected.id));
+                        self.forget_unsent(|id| id == selected.id);
                     }
                     self.notice = Some("Automation removed. Past runs remain in history.".into());
                 }
@@ -3741,12 +3750,22 @@ impl State {
                     None => self.set_error("Open a project to add this automation to".into(), true),
                 }
             }
+            // Changes left when the window went are shown before they go.
+            Action::RestoreDefault
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| self.left_unsent(selected.id)) =>
+            {
+                let effect = self.update(Action::Edit);
+                self.notice = Some("Discard these unsaved changes to restore the default.".into());
+                return effect;
+            }
             Action::RestoreDefault => {
                 if let Some(selected) = &self.selected {
                     let mut draft = Draft::new(&self.targets, &self.accounts, Some(selected));
                     if draft.restore_default() {
                         self.notice = None;
-                        self.take_unsent(&draft);
                         self.draft = Some(draft);
                     }
                 }

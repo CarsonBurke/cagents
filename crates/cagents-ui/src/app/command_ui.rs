@@ -168,7 +168,14 @@ impl Cagents {
                 ) {
                     self.refresh_command_choices();
                 }
+                let settles = matches!(
+                    action,
+                    crate::command_ui::Action::Save | crate::command_ui::Action::Received { .. }
+                );
                 let effect = self.commands.pane.update(action);
+                if settles {
+                    self.save_unsent_text();
+                }
                 let saved = self.save_unsent_text_soon();
                 Task::batch([self.command_pane_effect(effect), saved])
             }

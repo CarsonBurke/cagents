@@ -163,6 +163,40 @@ fn what_was_written_in_an_automation_comes_back_with_its_form() {
     assert_eq!(draft.base, base);
     assert_eq!(draft.saved, None);
 }
+/// A project and an account that aren't offered any more are chosen again
+/// before the form can be saved: no other takes their place, however often the
+/// window goes.
+#[test]
+fn what_was_written_for_a_project_that_is_gone_goes_to_no_other() {
+    let (mut state, existing) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.update(Action::New);
+    state.update(Action::Field(Field::Name, "Morning review".into()));
+    let draft = state.draft.as_mut().unwrap();
+    draft.provider = provider_index(Provider::Codex).unwrap();
+    draft.account = DraftAccount::Listed(0);
+    let account = existing.definition.agent.account.clone();
+    let mut left = state.unsent();
+    assert_eq!(left[0].account, account);
+    assert_eq!(left[0].target, Some(existing.definition.agent.target));
+    let mut elsewhere = state.targets.clone();
+    elsewhere[0].target.directory = "/elsewhere".into();
+    for _ in 0..2 {
+        let mut state = State {
+            targets: elsewhere.clone(),
+            ..State::default()
+        };
+        state.restore_unsent(left);
+        state.update(Action::New);
+        let draft = state.draft.as_ref().unwrap();
+        assert_eq!(draft.name, "Morning review");
+        assert_eq!(draft.target, None);
+        assert!(draft.account == DraftAccount::Gone);
+        assert!(draft.definition(&state.models).is_err());
+        left = state.unsent();
+        assert_eq!(left[0].account, account);
+    }
+}
 #[test]
 fn automation_draft_navigation_requires_generation_fenced_discard() {
     let mut state = State::default();

@@ -23,10 +23,11 @@ impl Draft {
                 DraftAccount::Listed(index) => {
                     self.accounts.get(index).map(|account| account.id.clone())
                 }
-                DraftAccount::Gone => self
-                    .saved
-                    .as_ref()
-                    .and_then(|saved| saved.agent.account.clone()),
+                DraftAccount::Gone => self.unlisted_account.clone().or_else(|| {
+                    self.saved
+                        .as_ref()
+                        .and_then(|saved| saved.agent.account.clone())
+                }),
             },
             account_chosen: self.account_chosen,
             // JSON, which keeps it, can't name any other path.
@@ -71,7 +72,8 @@ impl Draft {
         }
     }
 
-    /// What is no longer offered stays as the form opened with it.
+    /// A project or account no longer offered has to be chosen again: nothing
+    /// takes its place unasked.
     fn put_back(&mut self, unsent: UnsentAutomation) {
         if self.base != unsent.base {
             // Changed elsewhere since, it is not replaced unasked.
@@ -89,22 +91,23 @@ impl Draft {
                 effort: unsent.agent.effort,
             };
             self.permission = unsent.agent.permission;
-            // One no longer listed has to be chosen again, or left to Auto.
-            self.account = unsent.account.map_or(DraftAccount::Auto, |written| {
-                self.accounts
-                    .iter()
-                    .position(|account| account.id == written)
-                    .map_or(DraftAccount::Gone, DraftAccount::Listed)
-            });
+            self.account = unsent
+                .account
+                .as_ref()
+                .map_or(DraftAccount::Auto, |written| {
+                    self.accounts
+                        .iter()
+                        .position(|account| account.id == *written)
+                        .map_or(DraftAccount::Gone, DraftAccount::Listed)
+                });
+            self.unlisted_account = unsent.account;
             self.account_chosen = unsent.account_chosen;
         }
-        if let Some(index) = unsent.target.and_then(|written| {
+        self.target = unsent.target.and_then(|written| {
             self.targets
                 .iter()
                 .position(|choice| choice.target == written)
-        }) {
-            self.target = Some(index);
-        }
+        });
         if let Some(index) = TRIGGERS.iter().position(|name| *name == unsent.trigger) {
             self.trigger = index;
         }
@@ -147,17 +150,26 @@ impl State {
         self.unsent = unsent;
     }
 
-    /// Takes out what was left in the form `draft` opens.
-    pub(super) fn take_unsent(&mut self, draft: &Draft) -> Option<UnsentAutomation> {
-        let index = self.unsent.iter().position(|left| draft.takes_back(left))?;
-        Some(self.unsent.remove(index))
-    }
-
-    /// Opens a form, with what was left in it.
-    pub(super) fn open_draft(&mut self, mut draft: Draft) {
-        if let Some(left) = self.take_unsent(&draft) {
-            draft.put_back(left);
+    /// Opens a form, with what was left in it. Says whether anything was.
+    pub(super) fn open_draft(&mut self, mut draft: Draft) -> bool {
+        let left = self.unsent.iter().position(|left| draft.takes_back(left));
+        if let Some(index) = left {
+            draft.put_back(self.unsent.remove(index));
         }
         self.draft = Some(draft);
+        left.is_some()
+    }
+
+    /// Whether changes to the automation `id` wait for its form to open.
+    pub(super) fn left_unsent(&self, id: Uuid) -> bool {
+        self.unsent
+            .iter()
+            .any(|left| left.base.is_some_and(|(written, _)| written == id))
+    }
+
+    /// Forgets what was written in the forms of automations that are gone.
+    pub(super) fn forget_unsent(&mut self, gone: impl Fn(Uuid) -> bool) {
+        self.unsent
+            .retain(|left| left.base.is_none_or(|(id, _)| !gone(id)));
     }
 }
