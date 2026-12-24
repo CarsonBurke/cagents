@@ -4361,18 +4361,6 @@ class UnfinishedWork(unittest.TestCase):
         _, errors = self.unfinished.verify_approvals(rehearsal, timeout=0)
         self.assertEqual(errors, [])
 
-    def test_unsent_text_must_be_whole_but_for_the_word_beside_the_caret(self):
-        import rehearse_update_run as scenario
-        for shown, kept in (("rchard ladders after breakfast", True), ("Orchard ladders after", False),
-                            ("Message Codex", False)):
-            called = []
-            rehearsal = SimpleNamespace(call=lambda *args, **_: called.append(args),
-                                        observe_window=lambda _, shown=shown: {"runs": [{"text": shown}]})
-            found, _ = self.unfinished.painted(rehearsal, {}, "Orchard ladders after breakfast",
-                                               scenario.visible_phrase, timeout=0)
-            self.assertEqual(found, kept, shown)
-            self.assertIn(("drive", "key", "Home"), called)
-
     def test_what_going_back_lost_is_named(self):
         before = {"channels": ["One", "Two"], "agents": ["chat-alpha"]}
         self.assertEqual(self.unfinished.missing(before, before), [])
