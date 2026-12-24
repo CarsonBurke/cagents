@@ -3,6 +3,7 @@
 //! and follows the same order, but never asks a remote.
 
 use super::*;
+use std::collections::BTreeSet;
 
 /// The branches a repository had when it was asked about a new worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,7 +16,7 @@ pub struct WorktreeRefs {
     remotes: Vec<RemoteRecord>,
     default_base: Option<BaseRevision>,
     /// The local branches some worktree has checked out.
-    in_use: HashSet<String>,
+    in_use: BTreeSet<String>,
 }
 
 /// What a request would create.
@@ -70,7 +71,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             Err(error) if cancellation.is_cancelled() => return Err(error),
             Err(error) => {
                 tracing::debug!(%error, "the branches in use could not be read");
-                HashSet::new()
+                BTreeSet::new()
             }
         };
         Ok(WorktreeRefs {

@@ -21,14 +21,12 @@ pub(in crate::app) enum SidebarRoute {
     },
     /// The project's repository opens on GitHub.
     GitHub { project_id: ProjectId },
-    /// Not available on a device yet. The reason is shown as it is.
-    Unavailable(&'static str),
 }
 
 /// Routes a sidebar action in a device window, or `None` to run it as
 /// locally. Nothing here opens the device tools for an action that has
-/// nothing to do with them: a command either runs, uses its device
-/// equivalent, or says why it can't.
+/// nothing to do with them: a command either runs or uses its
+/// device equivalent.
 pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
     use crate::sidebar::ProjectCommand;
     // Exhaustive, so a new action has to be classified here.

@@ -2575,11 +2575,9 @@ impl Cagents {
                     .map_or_else(Task::none, |dialog| dialog.pick_branch(field, name));
                 Task::batch([picked, self.compare_worktree_base()])
             }
-            Message::WorktreeRefsLoaded {
-                project_id,
-                repository,
-                result,
-            } => self.finish_worktree_refs_load(project_id, &repository, result),
+            Message::WorktreeRefsLoaded { dialog, result } => {
+                self.finish_worktree_refs_load(dialog, result)
+            }
             Message::WorktreeBaseCompared { copy, counts } => {
                 self.finish_worktree_base_comparison(*copy, counts);
                 Task::none()

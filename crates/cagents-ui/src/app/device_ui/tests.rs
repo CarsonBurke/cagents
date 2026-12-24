@@ -2462,29 +2462,6 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
     );
 }
 
-#[test]
-fn a_device_window_menu_offers_nothing_its_routing_refuses() {
-    let project_id = ProjectId::new();
-    for worktree_id in [None, Some(crate::model::WorktreeId::new())] {
-        let editors = [sidebar::SidebarEditor {
-            id: "code".into(),
-            name: "VS Code".into(),
-            icon: "code".into(),
-        }];
-        for command in sidebar::device_menu_commands(project_id, worktree_id, "amd", &editors) {
-            let action = SidebarAction::ProjectCommand {
-                project_id,
-                worktree_id,
-                command,
-            };
-            assert!(
-                !matches!(sidebar_route(&action), Some(SidebarRoute::Unavailable(_))),
-                "{action:?} is offered but refused"
-            );
-        }
-    }
-}
-
 /// A device window keeps a pull request pane on screen current as a
 /// local window does: on the cadence's tick and at once on a return to
 /// the window, through the same pacing.

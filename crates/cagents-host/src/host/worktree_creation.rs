@@ -158,8 +158,21 @@ impl Creations {
         Ok(())
     }
 
+    /// Takes what the journal says about every creation it has.
     fn adopt(&self, reports: Vec<WorktreeOperationReport>) {
         let mut creations = lock(&self.creations);
+        // Nothing is done before the journal has it, so one it doesn't have
+        // did nothing.
+        for (operation, creation) in creations.iter_mut() {
+            if creation.unsettled()
+                && !reports
+                    .iter()
+                    .any(|report| report.operation_id == *operation)
+                && let Creation::Finished { report, .. } = creation
+            {
+                report.state = WorktreeOperationState::NotCreated;
+            }
+        }
         for report in reports {
             // The journal can't say whether a setup still waits for a window,
             // so what is settled here keeps what it knows.
@@ -625,6 +638,33 @@ mod tests {
         ]);
         assert!(creations.take_setup(created));
         assert!(!lock(&creations.creations)[&unknown].unsettled());
+    }
+
+    /// The journal couldn't be written, so Git was never run, and no later
+    /// reading would find how that ended.
+    #[test]
+    fn a_creation_the_journal_never_had_was_not_created() {
+        let directory = tempfile::tempdir().unwrap();
+        let creations = Creations::at(directory.path().join(FILE_NAME));
+        let operation = OperationId::new();
+        lock(&creations.creations).insert(
+            operation,
+            Creation::finished(WorktreeOperationReport {
+                operation_id: operation,
+                generation: GENERATION,
+                request: None,
+                state: WorktreeOperationState::JournalWriteFailed,
+                outcome: None,
+                detail: "disk full".into(),
+                created_at_unix_ms: 1,
+            }),
+        );
+        assert!(creations.operations(false).unwrap().is_empty());
+        let Progress::Finished(report) = creations.progress(operation) else {
+            panic!("it finished");
+        };
+        assert_eq!(report.state, WorktreeOperationState::NotCreated);
+        assert_eq!(report.detail, "disk full");
     }
 
     #[test]

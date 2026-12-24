@@ -1102,6 +1102,7 @@ impl Cagents {
                     // Not entered later, by a reload the user didn't ask for.
                     self.device_ui.entering = None;
                 }
+                let mut was_disconnected = false;
                 let reason = failure.to_string();
                 // The transport's own words are kept for a bug report,
                 // beneath the notice, rather than given as the reason.
@@ -1136,7 +1137,7 @@ impl Cagents {
                         })
                     }
                     ReadFailure::Failed(_) => {
-                        self.device_ui.disconnected.remove(&project_id);
+                        was_disconnected = self.device_ui.disconnected.remove(&project_id);
                         self.device_ui.probe.forget(project_id);
                         Some(TransientNotice::warning(Raised::Background, reason.clone()))
                     }
@@ -1147,7 +1148,13 @@ impl Cagents {
                 if notice.is_some() {
                     self.status = notice;
                 }
-                return Task::none();
+                // The device answered, if not about this project, so it can
+                // say how the creations it was lost during went.
+                return if matches!(failure, ReadFailure::Failed(_)) {
+                    self.catch_up_device_creations(was_disconnected)
+                } else {
+                    Task::none()
+                };
             }
         };
         project.device_primary = navigation.worktrees.first().map(|row| row.path.clone());
@@ -1868,10 +1875,6 @@ impl Cagents {
                 }
             }
             SidebarRoute::GitHub { project_id } => self.open_device_github(project_id),
-            SidebarRoute::Unavailable(reason) => {
-                self.status = Some(TransientNotice::warning(Raised::Asked, reason));
-                Task::none()
-            }
         }
     }
 

@@ -464,7 +464,7 @@ impl Cagents {
             None => WorktreeField::Branch.focus(),
         };
         let refs = load_worktree_refs_task(
-            project_id,
+            dialog.id,
             dialog.repository.clone(),
             dialog.refs_probe.clone(),
         );
@@ -476,14 +476,14 @@ impl Cagents {
 
     pub(super) fn finish_worktree_refs_load(
         &mut self,
-        project_id: ProjectId,
-        repository: &Path,
+        dialog: uuid::Uuid,
         result: Result<Box<WorktreeRefs>, String>,
     ) -> Task<Message> {
-        let Some(dialog) =
-            self.dialogs.worktree.as_mut().filter(|dialog| {
-                dialog.project_id == project_id && dialog.repository == repository
-            })
+        let Some(dialog) = self
+            .dialogs
+            .worktree
+            .as_mut()
+            .filter(|open| open.id == dialog)
         else {
             return Task::none();
         };
@@ -1296,7 +1296,7 @@ pub(super) fn worktree_dialog_focus_id() -> widget::Id {
 }
 
 fn load_worktree_refs_task(
-    project_id: ProjectId,
+    dialog: uuid::Uuid,
     repository: PathBuf,
     token: CancellationToken,
 ) -> Task<Message> {
@@ -1304,18 +1304,13 @@ fn load_worktree_refs_task(
         return Task::none();
     }
     cosmic::task::future(async move {
-        let asked = repository.clone();
         let result = tokio::task::spawn_blocking(move || {
-            worktree_creation::load_branches(&asked, &token).map(Box::new)
+            worktree_creation::load_branches(&repository, &token).map(Box::new)
         })
         .await
         .map_err(|error| error.to_string())
         .and_then(|result| result);
-        Message::WorktreeRefsLoaded {
-            project_id,
-            repository,
-            result,
-        }
+        Message::WorktreeRefsLoaded { dialog, result }
     })
 }
 
@@ -2276,9 +2271,9 @@ mod tests {
         let git = RepositoryService::system("git");
         let token = CancellationToken::new();
         let refs = git.worktree_refs(&clone, &token).unwrap();
+        let id = dialog(app).id;
         drop(app.update(Message::WorktreeRefsLoaded {
-            project_id: fixture.project,
-            repository: clone,
+            dialog: id,
             result: Ok(Box::new(refs.clone())),
         }));
         let said = |app: &Cagents| {

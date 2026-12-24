@@ -51,8 +51,10 @@ impl ActiveWorktreeOperation {
         self.token.as_ref()
     }
 
+    /// One a device was lost during goes on there, and is found again without
+    /// the pane.
     pub(super) fn pr_creation_running(&self, card: CardId) -> bool {
-        !self.finished && self.pr_origin().is_some_and(|origin| origin.card == card)
+        !self.finished && !self.lost && self.pr_origin().is_some_and(|origin| origin.card == card)
     }
 
     pub(super) fn pr_origin(&self) -> Option<&super::pr_checkout_ui::PrCheckoutOrigin> {

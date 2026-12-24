@@ -5743,7 +5743,7 @@ mod tests {
             |text| worktree_creation::Request::decode(text)?.encode(),
             &[
                 r#"{"Project":{"managed_directory":".worktrees","setup":{"Ok":null}}}"#,
-                r#"{"Branches":{"directory":"/project","refs":{"local":[{"name":"refs/heads/main","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","upstream":"refs/remotes/origin/main","head":true}],"remote":[{"name":"refs/remotes/origin/main","oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","remote":"origin","branch":"main"}],"remote_heads":[{"remote":"origin","target":"refs/remotes/origin/main"}]},"remotes":[{"name":"origin","fetch_url":null,"push_url":null}],"default_base":{"kind":"remote_ref","value":"refs/remotes/origin/main"}}}"#,
+                r#"{"Branches":{"directory":"/project","refs":{"local":[{"name":"refs/heads/main","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","upstream":"refs/remotes/origin/main","head":true}],"remote":[{"name":"refs/remotes/origin/main","oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","remote":"origin","branch":"main"}],"remote_heads":[{"remote":"origin","target":"refs/remotes/origin/main"}]},"remotes":[{"name":"origin","fetch_url":null,"push_url":null}],"default_base":{"kind":"remote_ref","value":"refs/remotes/origin/main"},"in_use":["main"]}}"#,
                 r#"{"Compared":{"ahead":0,"behind":2}}"#,
                 r#""Trusted""#,
                 r#"{"Resolved":{"Err":{"Other":"No such branch."}}}"#,
