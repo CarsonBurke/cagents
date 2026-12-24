@@ -126,7 +126,7 @@ host without that login runtime directory must configure an owned private
 
 On Linux, SSH runs the bridge command without your login startup files, such
 as `~/.profile`, so its `PATH` can lack directories they add, such as
-`~/.local/bin`. Every daemon on Linux reads your login shell once at startup,
+`~/.local/bin`. Every daemon reads your login shell once at startup,
 as `ssh build-host` would start it, allowing 5 seconds for its startup files,
 unless the daemon that started it already did. It then uses that shell's
 `PATH`, after any directories only the `PATH` it was given names, such as a

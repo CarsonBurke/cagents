@@ -3567,7 +3567,6 @@ fn replace_paragraph(
 mod platform {
     use iced_core::keyboard;
 
-    #[inline]
     /// `key`, or on macOS the Home or End that Command and a sideways arrow
     /// stand for there.
     pub fn line_key(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> keyboard::Key {
@@ -3583,6 +3582,7 @@ mod platform {
         }
     }
 
+    #[inline]
     pub fn is_jump_modifier_pressed(modifiers: keyboard::Modifiers) -> bool {
         if cfg!(target_os = "macos") {
             modifiers.alt()

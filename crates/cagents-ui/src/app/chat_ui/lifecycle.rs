@@ -84,7 +84,10 @@ impl Cagents {
         else {
             return None;
         };
-        if !modifiers.is_empty() && *modifiers != keyboard::Modifiers::COMMAND {
+        let primary =
+            crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo());
+        let chord = modifiers.control() || modifiers.alt() || modifiers.logo();
+        if modifiers.shift() || (chord && !primary) {
             return None;
         }
         let card = self.workspace.focused()?;
@@ -101,16 +104,14 @@ impl Cagents {
         use keyboard::key::Named;
         let id = card_control_id(card, "chat-transcript");
         let task = match key {
-            Named::PageUp | Named::PageDown if modifiers.is_empty() => {
-                iced::widget::scrollable::scroll_by(
-                    id,
-                    iced::widget::scrollable::AbsoluteOffset {
-                        x: 0.0,
-                        y: runtime.active_scroll().page_height()
-                            * if *key == Named::PageUp { 1.0 } else { -1.0 },
-                    },
-                )
-            }
+            Named::PageUp | Named::PageDown if !chord => iced::widget::scrollable::scroll_by(
+                id,
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: 0.0,
+                    y: runtime.active_scroll().page_height()
+                        * if *key == Named::PageUp { 1.0 } else { -1.0 },
+                },
+            ),
             // End of a window that is not the conversation's newest is not
             // the end: it is the newest history the reader wants.
             Named::End if runtime.selected_subagent.is_none() && runtime.snapshot.has_later => {

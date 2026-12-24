@@ -3504,8 +3504,15 @@ impl Runtime {
                     // with Ctrl, or Cmd on macOS, for the conversation all the
                     // same.
                     if !viewing
-                        && (press.modifiers == keyboard::Modifiers::COMMAND
-                            || (press.modifiers.is_empty() && self.composer.is_empty()))
+                        && !press.modifiers.shift()
+                        && (crate::settings::primary_alone(
+                            press.modifiers.control(),
+                            press.modifiers.alt(),
+                            press.modifiers.logo(),
+                        ) || (self.composer.is_empty()
+                            && !(press.modifiers.control()
+                                || press.modifiers.alt()
+                                || press.modifiers.logo())))
                         && matches!(
                             press.key,
                             keyboard::Key::Named(

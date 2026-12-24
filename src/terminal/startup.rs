@@ -839,6 +839,9 @@ fn daemon_command(
         Command::new(daemon_binary)
     };
     crate::install_guard::sanitize_child_environment(&mut command);
+    if let Some(path) = crate::account::probe::login_path::before_adoption() {
+        command.env("PATH", path);
+    }
     command.args(arguments);
     command
         .stdin(Stdio::null())

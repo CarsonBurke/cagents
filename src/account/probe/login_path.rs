@@ -54,6 +54,13 @@ pub const ADOPTED_ENV: &str = "CAGENTS_LOGIN_PATH_ADOPTED";
 #[cfg(target_os = "linux")]
 static DAEMON_LAUNCHER_PATH: std::sync::OnceLock<Option<OsString>> = std::sync::OnceLock::new();
 
+/// See [`before_adoption`].
+static BEFORE_ADOPTION: std::sync::OnceLock<OsString> = std::sync::OnceLock::new();
+
+/// How long the shell gets when no window waits for it.
+#[cfg(target_os = "macos")]
+const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Gives this process the login shell's `PATH`, whichever launcher started
 /// it. Directories only the inherited `PATH` names, such as a script's or a
 /// test's own, keep their order ahead of it; the rest follow the login's
@@ -126,17 +133,28 @@ pub unsafe fn adopt_in_window() -> Option<impl FnOnce() + Send + 'static> {
     let remembered = remembered(&file);
     let ask = {
         let inherited = inherited.clone();
-        move || ask_and_remember(&shell, &home, inherited.as_deref(), &file, SHELL_TIMEOUT)
+        move |timeout| ask_and_remember(&shell, &home, inherited.as_deref(), &file, timeout)
     };
     let (login, later) = match remembered {
         Some(login) => (login, Some(ask)),
-        None => (ask(), None),
+        None => (ask(SHELL_TIMEOUT), None),
     };
     if let Some(path) = merged(inherited.as_deref(), &login) {
         // SAFETY: the caller guarantees the process is still single-threaded.
         unsafe { std::env::set_var("PATH", path) };
     }
-    later.map(|ask| move || drop(ask()))
+    if let Some(inherited) = inherited {
+        BEFORE_ADOPTION.get_or_init(|| inherited);
+    }
+    later.map(|ask| move || drop(ask(BACKGROUND_TIMEOUT)))
+}
+
+/// The `PATH` this window was started with, for the daemon it starts: that one
+/// reads the shell itself, and would keep a directory the shell has since
+/// dropped if it were handed what the window remembered. `None` where the
+/// window kept its own.
+pub fn before_adoption() -> Option<&'static OsStr> {
+    BEFORE_ADOPTION.get().map(OsString::as_os_str)
 }
 
 /// Whether `path` is the one launchd gives what it starts: no directory but
@@ -165,6 +183,9 @@ fn ask_and_remember(
 ) -> OsString {
     use std::os::unix::ffi::OsStrExt;
     let answer = read(shell, home, inherited, timeout);
+    if answer.is_none() {
+        tracing::warn!(shell = %shell.display(), "the login shell did not say its PATH");
+    }
     let known = remembered(file);
     let login = answer
         .or_else(|| known.clone())

@@ -2499,8 +2499,18 @@ pub(super) fn editable_document_view<'a>(
                 let action = match &press.key {
                     Key::Character(character)
                         // Ctrl on macOS too, where Spotlight has Cmd+Space.
+                        // Its Option+Escape below is for whoever switches
+                        // input sources with Ctrl+Space.
                         if character.as_str() == " "
                             && press.modifiers.control()
+                            && !press.modifiers.logo() =>
+                    {
+                        Some(EditorLspAction::Complete)
+                    }
+                    Key::Named(Named::Escape)
+                        if cfg!(target_os = "macos")
+                            && press.modifiers.alt()
+                            && !press.modifiers.control()
                             && !press.modifiers.logo() =>
                     {
                         Some(EditorLspAction::Complete)

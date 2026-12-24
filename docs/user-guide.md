@@ -1957,7 +1957,7 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   the affected text. They stay visible while you edit and follow inserted or
   removed lines until the server publishes a new set. **F8** / **Shift+F8**
   move to the next or previous diagnostic and show its message; the command
-  palette offers the same actions. **Ctrl+Space** requests completion, on macOS too; arrow keys choose a
+  palette offers the same actions. **Ctrl+Space** requests completion, as does **Option+Escape** on macOS; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
 - **Alt+Left**, or the mouse's back button, returns to where you were before a
@@ -2554,7 +2554,8 @@ across native and CLI views automatically.
   Client Protocol server, `agy acp`, which cagents always runs with telemetry
   off. A terminal offers **Switch to chat** only once its command names its
   conversation, as `agy --conversation ID` does, since `agy` reports no other
-  sign of which conversation it is in. Antigravity has no accounts of its own
+  sign of which conversation it is in. On macOS that isn't proof enough, and
+  the terminal can't switch. Antigravity has no accounts of its own
   in cagents: chats use the Google sign-in `agy` keeps in `~/.gemini`, and
   **Sign in** in the Accounts pane runs `agy acp --login`.
 - **Muse** uses the same stop-and-resume handoff. Before returning to the
