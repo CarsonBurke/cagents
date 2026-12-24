@@ -2,6 +2,12 @@ use super::*;
 
 impl Cagents {
     pub(super) fn handle_chat_switch(&mut self, card: CardId) -> Task<Message> {
+        self.switch_chat(card, false)
+    }
+
+    /// Switches `card` between its chat and its terminal. One whose turn that
+    /// would end asks first, unless `confirmed`.
+    pub(in crate::app) fn switch_chat(&mut self, card: CardId, confirmed: bool) -> Task<Message> {
         if let Some(reason) = self.chat_switch_blocker(card) {
             self.status = Some(
                 if self.chat_start_pending(card) || self.pending_terminal_spawn(card) {
@@ -124,6 +130,9 @@ impl Cagents {
                     .is_none_or(|state| !state.existence.is_open())
                 {
                     return Task::none();
+                }
+                if !confirmed && let Some(asked) = self.ask_before_chat_switch(card) {
+                    return asked;
                 }
                 // Only a connected conversation with a confirmed
                 // identity can ask the daemon for its exact terminal;

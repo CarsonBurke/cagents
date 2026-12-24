@@ -9,6 +9,7 @@
 //! that message, which nothing brings back, so those questions are always
 //! asked and open on their dismissal: one whose message is still on its way,
 //! and one whose message couldn't start and is kept unsent in the composer.
+//! Switching a chat to its terminal stops it too, so that asks here as well.
 
 use super::*;
 
@@ -136,6 +137,40 @@ impl Cagents {
         Some(self.open_question(question, widget::Id::new(CANCEL), widget::Id::new(CONFIRM)))
     }
 
+    /// The conversation whose turn, or whatever it left running, switching
+    /// `card` to its terminal is known to end. A Codex thread goes on in its
+    /// terminal, so nothing of it ends.
+    fn chat_switch_would_end(&self, card: CardId) -> Option<TerminalId> {
+        let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| &state.kind) else {
+            return None;
+        };
+        if chat_ui::retains_source_pty(session) {
+            return None;
+        }
+        self.chat_working_session(card)
+            .and_then(|(session, certain)| certain.then_some(session))
+    }
+
+    /// The task holding this switch behind the question, if it must wait for
+    /// an answer.
+    pub(super) fn ask_before_chat_switch(&mut self, card: CardId) -> Option<Task<Message>> {
+        let session = self.chat_switch_would_end(card)?;
+        if self.dialogs.chat_close_confirm.is_some() {
+            return Some(Task::none());
+        }
+        let question = dialog_ui::Question::SwitchWorkingChat;
+        self.dialogs.chat_close_confirm = Some(ChatCloseConfirm {
+            card,
+            session,
+            question,
+            keeps_unsent: false,
+            restore_card: self.workspace.focused(),
+            restore_keyboard_nav: self.core.keyboard_nav(),
+        });
+        self.core.set_keyboard_nav(false);
+        Some(self.open_question(question, widget::Id::new(CANCEL), widget::Id::new(CONFIRM)))
+    }
+
     /// Whether the conversation asked about is still the one on the card. One
     /// closed or replaced meanwhile leaves nothing to answer.
     fn chat_close_target_current(&self, intent: &ChatCloseConfirm) -> bool {
@@ -196,6 +231,11 @@ impl Cagents {
         };
         self.dismiss_confirmation(QUESTION);
         self.shared_views.removals.remove(&intent.card);
+        self.leave_chat_close_question(&intent)
+    }
+
+    /// Returns the keyboard to the pane it was in when `intent` was asked.
+    fn leave_chat_close_question(&mut self, intent: &ChatCloseConfirm) -> Task<Message> {
         let card = intent
             .restore_card
             .filter(|card| self.workspace.order().any(|id| id == *card))
@@ -209,7 +249,11 @@ impl Cagents {
         let Some(intent) = self.finish_chat_close_question() else {
             return Task::none();
         };
-        if current {
+        if current && intent.question == dialog_ui::Question::SwitchWorkingChat {
+            let back = self.leave_chat_close_question(&intent);
+            let switched = self.switch_chat(intent.card, true);
+            Task::batch([back, switched, self.next_queued_card_close()])
+        } else if current {
             // Only a close that goes ahead keeps a tick in "Don't ask again";
             // one whose conversation changed meanwhile answered nothing.
             // A question about losing a message has no "Don't ask again".
@@ -231,6 +275,11 @@ impl Cagents {
 
     pub(super) fn chat_close_dialog(&self) -> Element<'_, Message> {
         let intent = self.dialogs.chat_close_confirm.as_ref();
+        if let Some(intent) =
+            intent.filter(|intent| intent.question == dialog_ui::Question::SwitchWorkingChat)
+        {
+            return self.chat_switch_dialog(intent);
+        }
         // Several closes can ask in turn, so each says which conversation it means.
         // A conversation still sending its first message has no name of its
         // own yet; that message is what the reader knows it by.
@@ -340,6 +389,58 @@ impl Cagents {
                         "Close"
                     } else {
                         "Stop and close"
+                    })
+                    .id(widget::Id::new(CONFIRM))
+                    .on_press(Message::ConfirmChatClose),
+                ),
+                560.0,
+            ),
+            Some(Message::CancelChatClose),
+            1.0,
+        )
+    }
+    fn chat_switch_dialog(&self, intent: &ChatCloseConfirm) -> Element<'_, Message> {
+        let agent = match self.card_state(intent.card).map(|state| &state.kind) {
+            Some(CardKind::Chat(session)) => session.launch.provider.label(),
+            _ => "The agent",
+        };
+        // Read as the dialog is drawn, as for a close.
+        let working = self.chat_working_session(intent.card);
+        let background = self.chat_background_sentence(intent.card);
+        let finished = background.as_ref().is_some_and(|(_, finished)| *finished);
+        let body = if self.chat_waits_on_person(intent.card) {
+            format!("{agent} is waiting for your answer. Switching ends this turn.")
+        } else if let Some((sentence, _)) = background {
+            format!("{sentence}. Switching stops that.")
+        } else {
+            match working {
+                Some((_, true)) => format!("{agent} is still working. Switching ends this turn."),
+                Some((_, false)) => {
+                    format!("{agent} may still be working. Switching ends its turn if it is.")
+                }
+                None => format!("{agent} has finished, so switching ends nothing."),
+            }
+        };
+        dialog_ui::overlay(
+            dialog_ui::confirmation_surface(
+                intent.question,
+                widget::column::with_children([
+                    crate::design::title("Switch to the terminal?").into(),
+                    crate::design::body(body).into(),
+                    crate::design::body("The conversation carries on in the terminal.").into(),
+                ])
+                .spacing(space::M),
+                dialog_ui::confirmation_actions_beside(
+                    None,
+                    crate::ui_controls::button::secondary("Stay in chat")
+                        .id(widget::Id::new(CANCEL))
+                        .on_press(Message::CancelChatClose),
+                    crate::ui_controls::button::destructive(if working.is_none() {
+                        "Switch"
+                    } else if finished {
+                        "Stop it and switch"
+                    } else {
+                        "End turn and switch"
                     })
                     .id(widget::Id::new(CONFIRM))
                     .on_press(Message::ConfirmChatClose),
