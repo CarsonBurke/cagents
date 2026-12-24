@@ -57,11 +57,12 @@ pub(crate) fn reads_stdin(argv: &[String]) -> bool {
 /// shell line shows it reading. `None` for a command the CLI would reject.
 pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
     let cli = parse_cli(argv)?;
-    // As the CLI's `read_text` reads it: standard input only for a lone `-`
-    // given as the text itself; a file is opened by its name, `-` included.
+    // As the CLI's `read_text` reads it: standard input for a lone `-`, given
+    // as the text itself or as the file's name.
     let text = |inline: Option<String>, file: Option<PathBuf>| match (inline, file) {
         (Some(inline), _) if standard_input(&inline) => stdin.clone(),
         (Some(inline), _) => Text::Inline(inline),
+        (None, Some(path)) if standard_input(&path) => stdin.clone(),
         (None, Some(path)) => Text::File(path.display().to_string()),
         (None, None) => Text::Unseen,
     };

@@ -76,7 +76,7 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
         line = lines
             .find(|line| !starts(line, PROXIED_END) && !starts(line, PASSED_OVER))
             .unwrap_or(line);
-    } else if !OWN.iter().any(|own| line.contains(own)) {
+    } else if !OWN.iter().any(|own| line.contains(own)) && !ended_by_timeout(line) {
         return None;
     }
     // SSH ends alike for a key it never saw and one that differs, which call
@@ -97,6 +97,17 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
         end -= 1;
     }
     Some(reason[..end].to_owned())
+}
+
+/// How SSH ends, naming the address, when a device accepted the connection and
+/// then said nothing.
+fn ended_by_timeout(line: &str) -> bool {
+    line.split_once("Connection to ")
+        .and_then(|(_, rest)| rest.split_once(" port "))
+        .is_some_and(|(_, rest)| {
+            rest.trim_start_matches(|c: char| c.is_ascii_digit())
+                .starts_with(" timed out")
+        })
 }
 
 const HOST_KEY_REFUSED: &str = "Host key verification failed";
@@ -140,10 +151,21 @@ pub(super) fn network_failure(reason: &str) -> bool {
         "Operation timed out",
         "Connection refused",
         "No route to host",
+        // macOS, for a computer asleep on the same network.
+        "Host is down",
         "Network is unreachable",
+        "Network is down",
         "Could not resolve hostname",
     ];
-    NETWORK.iter().any(|network| reason.contains(network))
+    NETWORK.iter().any(|network| reason.contains(network)) || ended_by_timeout(reason)
+}
+
+/// Whether SSH, which wrote `stderr` as it failed, never got through to the
+/// device. Only the reason it ended for counts: a fallback it tried first may
+/// have failed for another.
+#[cfg(feature = "ui")]
+pub(super) fn never_answered(stderr: &str) -> bool {
+    ssh_reason(stderr).is_some_and(|reason| network_failure(&reason))
 }
 
 #[cfg(test)]
@@ -255,6 +277,9 @@ mod tests {
             "connect to host studio port 22: Connection refused",
             "connect to host studio port 22: No route to host",
             "connect to host studio port 22: Network is unreachable",
+            "connect to host studio port 22: Host is down",
+            "connect to host studio port 22: Network is down",
+            "Connection to 192.0.2.1 port 22 timed out",
             "Could not resolve hostname studio: Name or service not known",
         ] {
             assert!(network_failure(reason), "{reason}");
@@ -266,6 +291,38 @@ mod tests {
             "Received disconnect from 192.0.2.1 port 22:2: Too many authentication failures",
         ] {
             assert!(!network_failure(reason), "{reason}");
+        }
+    }
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_look_and_a_failed_connection_agree_on_what_a_sleeping_device_says() {
+        use crate::device::{Reachability, may_be_asleep};
+        for (stderr, asleep) in [
+            (
+                "ssh: connect to host studio port 22: Host is down\r\n",
+                true,
+            ),
+            (
+                "Connection timed out during banner exchange\r\nConnection to 192.0.2.1 port 22 timed out\r\n",
+                true,
+            ),
+            ("me@studio: Permission denied (publickey).\r\n", false),
+            // The first way there failed, and the second refused the login.
+            (
+                "connect to host studio port 22: Connection refused\r\nme@studio: Permission denied (publickey).\r\n",
+                false,
+            ),
+        ] {
+            assert_eq!(never_answered(stderr), asleep, "{stderr}");
+            let reason = ssh_reason(stderr).unwrap();
+            assert_eq!(
+                may_be_asleep(
+                    Some(Reachability::Unreachable),
+                    &format!("studio can't be reached over SSH: {reason}. Try again.")
+                ),
+                asleep,
+                "{reason}"
+            );
         }
     }
 }

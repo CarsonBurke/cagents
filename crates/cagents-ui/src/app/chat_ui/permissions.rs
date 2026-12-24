@@ -162,7 +162,7 @@ impl Runtime {
                 .align_y(Alignment::Center),
             )
             .padding(iced::Padding {
-                top: space::XXS,
+                top: space::S,
                 right: space::XXS,
                 bottom: 0.0,
                 left: design::POPOVER_ROW_INSET_X,

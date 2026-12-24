@@ -276,6 +276,10 @@ impl Cagents {
             .unfinished_chats()
             .map(|(chat, fact)| (chat, Halt::Stopped(fact.clone())))
             .collect();
+        halts.extend(
+            self.waiting_facts()
+                .map(|(_, chat, fact)| (chat, Halt::OutOfUsage(fact.words))),
+        );
         // A turn its limit failed is over for want of usage.
         halts.extend(self.cards.values().filter_map(|runtime| {
             let CardRuntime::Chat(runtime) = runtime else {

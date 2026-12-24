@@ -213,6 +213,32 @@ fn a_panes_own_answer_updates_the_offer() {
     assert!(buttons(&app).is_empty());
 }
 
+/// A chat reopened by a restart hasn't hit its limit again, but its row still
+/// says that it waits.
+#[test]
+fn a_row_says_that_a_reopened_chat_waits_for_usage() {
+    let (mut app, [card], [chat]) = app_with(["chat"]);
+    let soon = crate::chat::now_ms().unwrap() + 3_600_000;
+    let waiting = LimitWaitView {
+        until_ms: Some(soon),
+        back: false,
+        ..wait(chat, LimitWaitState::Waiting)
+    };
+    assert!(app.window_facts().is_empty());
+    app.limit_waits_told(vec![waiting.clone()]);
+    let facts = app.window_facts();
+    let fact = &facts[&card];
+    assert_eq!(fact.kind, crate::sidebar::OUT_OF_USAGE);
+    assert!(fact.words.starts_with("Out of usage until "), "{fact:?}");
+    // It went on, or the person stopped it.
+    app.limit_waits_told(Vec::new());
+    assert!(app.window_facts().is_empty());
+    app.limit_wait_told(chat, Some(waiting));
+    assert!(app.window_facts().contains_key(&card));
+    app.limit_wait_told(chat, Some(wait(chat, LimitWaitState::Overdue)));
+    assert!(app.window_facts().is_empty());
+}
+
 #[test]
 fn a_notice_names_every_conversation_that_was_not_started() {
     let labels = ["login", "ci", "notes"].map(str::to_owned);

@@ -139,14 +139,6 @@ impl Drop for TestChild {
         }
     }
 }
-struct EvidenceDirectory(Option<tempfile::TempDir>);
-impl Drop for EvidenceDirectory {
-    fn drop(&mut self) {
-        if let Some(root) = self.0.take() {
-            let _ = root.keep();
-        }
-    }
-}
 
 fn private_runtime(name: &str) -> Option<PathBuf> {
     private_runtime_case(name, None)
@@ -174,7 +166,7 @@ pub(super) fn private_runtime_case(name: &str, case: Option<&str>) -> Option<Pat
     }
     let directory = tempfile::Builder::new().prefix("ed-").tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
-    let _retained = EvidenceDirectory(Some(directory));
+    let _retained = crate::test_fixture::KeptOnFailure::new(directory);
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     for name in ["home", "run", "data", "config", "cache", "tmp"] {
         fs::create_dir(root.join(name)).unwrap();

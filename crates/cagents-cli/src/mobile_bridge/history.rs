@@ -367,7 +367,25 @@ pub fn search(control: &mut ControlClient, query: Query) -> Result<Done, api::Er
     }))
 }
 
+/// Where agents and cagents keep a project's worktrees within a checkout.
+const WORKTREES: [&str; 2] = [".worktrees", ".claude/worktrees"];
+
+/// The worktree of the checkout at `root` that `directory` was in, by its
+/// folder. Once removed it is no place of its own, and what ran in it is
+/// found in the checkout that held it.
+fn removed_worktree(root: &Path, directory: &Path) -> Option<String> {
+    WORKTREES.iter().find_map(|kept| {
+        let within = directory.strip_prefix(root.join(kept)).ok()?;
+        let name = within.components().next()?;
+        Some(name.as_os_str().to_string_lossy().into_owned())
+    })
+}
+
 fn conversation(hit: Hit, checkout: &Checkout, open: Option<&Open>) -> api::SavedConversation {
+    let removed = hit
+        .directory_gone
+        .then(|| removed_worktree(&checkout.root, &hit.directory))
+        .flatten();
     api::SavedConversation {
         id: format!("{}:{}", hit.account, hit.conversation),
         provider: translate::provider_id(hit.provider).into(),
@@ -379,7 +397,7 @@ fn conversation(hit: Hit, checkout: &Checkout, open: Option<&Open>) -> api::Save
         title: hit.title,
         project: checkout.project.clone(),
         project_id: translate::path_text(&checkout.repository),
-        worktree: checkout.worktree.clone(),
+        worktree: removed.or_else(|| checkout.worktree.clone()),
         branch: hit.branch,
         updated_at: u64::try_from(hit.updated_at_unix_ms).unwrap_or_default(),
         messages: hit.messages,

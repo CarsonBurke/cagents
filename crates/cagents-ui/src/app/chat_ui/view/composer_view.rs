@@ -998,7 +998,7 @@ impl Runtime {
             let must_choose = self.must_choose_permission_mode();
             // A Codex draft whose launch pairs a policy and sandbox that no
             // offered mode names still runs in that pair.
-            let label = modes
+            let mode = modes
                 .iter()
                 .map(String::as_str)
                 .find(|mode| Some(*mode) == chosen)
@@ -1007,14 +1007,12 @@ impl Runtime {
                         provider == Provider::Codex && chat::permission_mode::is_codex_pair(mode)
                     })
                 })
-                .map_or(
-                    if must_choose {
-                        "Choose permissions"
-                    } else {
-                        "Permissions"
-                    },
-                    |mode| chat::permission_mode::label(provider, mode),
-                );
+                .map(|mode| chat::permission_mode::label(provider, mode));
+            let label = mode.unwrap_or(if must_choose {
+                "Choose permissions"
+            } else {
+                "Permissions"
+            });
             if transitioning {
                 controls.push(footer_cell(design::caption(label)));
             } else {
@@ -1034,7 +1032,10 @@ impl Runtime {
                         step::GAP_XS,
                     ),
                 )
-                .name("Choose permissions")
+                .name(mode.map_or_else(
+                    || "Choose permissions".to_owned(),
+                    |mode| format!("Choose permissions, now {mode}"),
+                ))
                 .id(card_control_id(
                     target.card,
                     super::super::PERMISSION_PICKER_CONTROL,
@@ -1175,14 +1176,14 @@ impl Runtime {
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center),
         )
-        .name(match (fit == FooterFit::Wide, gauge) {
-            (true, None) => Cow::Borrowed("Choose an account"),
-            (true, Some(gauge)) => Cow::Owned(format!("Choose an account, {}", gauge.label)),
-            (false, None) => Cow::Owned(format!("Choose an account, now {}", accounts.current)),
-            (false, Some(gauge)) => Cow::Owned(format!(
+        // The control's name replaces the caption inside it for a screen
+        // reader, so it says the account at every width.
+        .name(match gauge {
+            None => format!("Choose an account, now {}", accounts.current),
+            Some(gauge) => format!(
                 "Choose an account, now {}, {}",
                 accounts.current, gauge.label
-            )),
+            ),
         })
         .id(card_control_id(
             target.card,
@@ -1412,17 +1413,16 @@ impl Runtime {
             "Choose a model",
         );
         // The tightest footer shows the provider's icon alone, and says the
-        // model on hover and to assistive technology.
+        // model on hover.
         let named = fit != FooterFit::Tight;
         let limit = fit.label_limit();
-        let (mut tooltip, name) = if !named || label.chars().count() > limit {
-            (
-                tip.row(crate::interaction::TipRow::new("Model", label.to_string())),
-                Cow::Owned(format!("Choose a model, now {label}")),
-            )
+        let mut tooltip = if !named || label.chars().count() > limit {
+            tip.row(crate::interaction::TipRow::new("Model", label.to_string()))
         } else {
-            (tip, Cow::Borrowed("Choose a model"))
+            tip
         };
+        // As the account picker's, the name says the choice at every width.
+        let name = format!("Choose a model, now {label}");
         if !self.is_draft()
             && let Some(choice) = staged_model_choice(&self.snapshot, self.chosen_model())
         {

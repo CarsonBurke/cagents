@@ -1544,9 +1544,12 @@ impl Cagents {
                 if latest.exited && !runtime.snapshot.exited {
                     runtime.refresh();
                 }
-                let stopped = latest.exited && !runtime.can_send_after_idle_resume();
+                let resumes =
+                    runtime.can_send_after_idle_resume() || runtime.sends_by_resuming_saved();
                 if !runtime.composer_submit_available()
-                    || (!runtime.is_draft() && (stopped || latest.read_only_reason.is_some()))
+                    || (!runtime.is_draft()
+                        && !resumes
+                        && (latest.exited || latest.read_only_reason.is_some()))
                 {
                     let refusal = self.decline_send(
                         target,
