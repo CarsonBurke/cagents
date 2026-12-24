@@ -1063,7 +1063,8 @@ the single `cagents` crate is most of each.
 
 No CI runs on pull requests: `main` is built and tested after changes land, by
 [GitHub](#rust-lanes-in-ci) and by fw16, each doing what the other doesn't.
-GitHub lints and tests the `cli`, `editor`, `ui` and `host` lanes. fw16 checks
+GitHub lints and tests the `cli`, `editor`, `ui` and `host` lanes, and says
+sooner whether they compile. fw16 checks
 the lanes GitHub has no equal of, tests the engines, and builds the release
 bundles and the executables native evidence uses.
 
@@ -1097,7 +1098,7 @@ The dictation and CEF lanes select their engines.
 GitHub's lanes check all targets at once, and test targets turn on features
 such as the shared library's `test-support` for the whole build. Code that only
 those features have, or a warning in it, shows only in a build without them. So
-each lane on GitHub also checks its executable with `cargo check --package
+GitHub's `Rust compile` also checks each lane's executable with `cargo check --package
 PACKAGE --bin EXECUTABLE`, as a release selects it. It compiles the workspace's
 code without debug assertions, as a release does, so code that needs an item
 under `cfg(debug_assertions)` fails there. fw16 checks the libraries without test
@@ -2697,8 +2698,7 @@ for integration targets, broader suites and explicit ignored-test workflows.
 and `host` lanes on GitHub's hosted runners, taking no build slot on fw16. The
 `dictate` and `cef` lanes, native evidence and every measurement still need
 fw16. Each lane is one job, `Rust LANE`, that runs what `mise run test:LANE`
-runs, so it also fails on a warning from the workspace's crates. It then checks
-the lane's executable as a release builds it, which the verdict calls `shipped`. The `host` lane
+runs, so it also fails on a warning from the workspace's crates. The `host` lane
 runs the daemon's own unit tests beside its other test programs, which take about
 as long together. Those tests must not share a port, a fixed path or other machine
 state with another program's. The artifact described below has a log for each part,
@@ -2710,6 +2710,13 @@ reads; `tests/lane_reads.py` holds the workflow to that. One run goes at a time
 and always finishes. Pushes made meanwhile wait as one: GitHub keeps only the
 newest queued run, so it tests everything that landed since the last. A failure
 therefore belongs to one of the commits after the last run that passed.
+
+`.github/workflows/rust-compile.yml`, `Rust compile`, answers first whether `main`
+compiles. For each lane it checks and lints every target, then the executable as a
+release selects it, which its verdict calls `shipped`. It links and runs nothing,
+and has its own queue, so it doesn't wait for tests. When it fails, the issue
+"Main GitHub sentinel: Rust compile failed" names the errors, and `Rust` may still
+be testing an earlier commit. A pass doesn't say that the tests link or pass.
 
 A file under `scripts/` counts only for lanes that build Rust which uses it:
 `scripts/script_reads.py` finds the scripts Rust names as a whole string literal,
@@ -2750,13 +2757,14 @@ releases, Pages and the script contracts.
 A lane starts from what `main`'s last run of it built, so Cargo compiles only what
 changed since. Each run of `main` keeps its target directory as an artifact for
 a day, `rust-warm-LANE`; a branch's run keeps none, so no branch can put
-anything into another's build. Cargo goes by the files' times, which a new checkout
+anything into another's build. `Rust compile` keeps its own, `rust-warm-compile-LANE`. Cargo goes by the files' times, which a new checkout
 doesn't have: `scripts/warm_target.py` gives each file the time its content first
 appeared in that chain of runs. Cargo can't see a change to the machine's own
 libraries, or a `m/mod.rs` added beside `m.rs`, so once a day a run of `main` builds everything again. When the output
 is missing or can't be read, the lane does too; its "Start from main's build
 output" step says which it was. To rule the warm start out as the cause of a
-failure, delete the repository's `rust-warm-LANE` artifacts and run the lane again.
+failure, delete the repository's `rust-warm-LANE` or `rust-warm-compile-LANE`
+artifacts and run the lane again.
 
 #### Script contracts
 
