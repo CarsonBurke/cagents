@@ -118,12 +118,18 @@ impl Drop for AtWork {
 }
 
 fn owner_of(host: &SharedHost, agent: AgentId) -> crate::daemon::holder_registry::Record {
+    current_owner(host, agent).expect("the agent's conversation is open")
+}
+
+/// None between a lost conversation's removal and the next one's binding.
+fn current_owner(
+    host: &SharedHost,
+    agent: AgentId,
+) -> Option<crate::daemon::holder_registry::Record> {
     let chat = resume::session_of(host, agent).id;
-    host.lock().unwrap().chats[&chat]
-        .handle()
-        .actor_identity()
-        .expect("the fixture runs the real helper")
-        .record
+    let host = host.lock().unwrap();
+    let identity = host.chats.get(&chat)?.handle().actor_identity();
+    Some(identity.expect("the fixture runs the real helper").record)
 }
 
 #[test]
@@ -284,8 +290,8 @@ fn an_agent_goes_on_when_the_helper_that_reopened_it_dies_too() {
     let mut reopened = None;
     eventually(
         || {
-            reopened = Some(owner_of(&work.host, work.agent));
-            reopened.as_ref() != Some(&work.owner)
+            reopened = current_owner(&work.host, work.agent);
+            reopened.as_ref().is_some_and(|owner| *owner != work.owner)
         },
         "the agent never moved to the reopened conversation",
     );
