@@ -21,7 +21,7 @@ use crate::{
 #[path = "end_codex_tests.rs"]
 mod tests;
 
-const WORKING: &str = "Codex is working in this terminal. Switch once it has finished.";
+const WORKING: &str = "Codex is working in this terminal. Switch again to end its turn, or wait until it has finished.";
 const OPTIONS: &str = "This Codex was started with options chat can't use, so it stays a terminal.";
 /// Options that decide what Codex may do or how it is set up. Chat resumes a
 /// conversation under the account's own configuration, which can allow more.

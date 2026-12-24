@@ -13,6 +13,7 @@
 //! agent's terminal to chat, so those ask here as well.
 
 use super::*;
+use crate::{agent::Provider, chat};
 
 const CANCEL: &str = "dialog.chat-close.cancel";
 const CONFIRM: &str = "dialog.chat-close.confirm";
@@ -171,7 +172,7 @@ impl Cagents {
     /// What the agent in `card`'s terminal does that switching to chat ends:
     /// its turn, or what it left running. The terminal stops for its chat,
     /// except one that is a view of a Codex thread the daemon serves.
-    fn terminal_switch_would_end(&self, card: CardId) -> Option<crate::agent::Activity> {
+    pub(super) fn terminal_switch_would_end(&self, card: CardId) -> Option<crate::agent::Activity> {
         let Some(CardKind::Terminal(terminal)) = self.card_state(card).map(|state| &state.kind)
         else {
             return None;
@@ -447,6 +448,9 @@ impl Cagents {
     fn chat_switch_dialog(&self, intent: &ChatCloseConfirm) -> Element<'_, Message> {
         let kind = self.card_state(intent.card).map(|state| &state.kind);
         let to_chat = matches!(kind, Some(CardKind::Terminal(_)));
+        // An agent that ended meanwhile may have left no conversation to go on.
+        let ended = matches!(kind, Some(CardKind::Terminal(terminal))
+            if terminal.continuity.live_proof().is_none());
         let agent = match kind {
             Some(CardKind::Chat(session)) => session.launch.provider.label(),
             Some(CardKind::Terminal(terminal)) => chat_ui::conversion(terminal)
@@ -496,21 +500,30 @@ impl Cagents {
         dialog_ui::overlay(
             dialog_ui::confirmation_surface(
                 intent.question,
-                widget::column::with_children([
-                    crate::design::title(if to_chat {
-                        "Switch to chat?"
-                    } else {
-                        "Switch to the terminal?"
-                    })
-                    .into(),
-                    crate::design::body(body).into(),
-                    crate::design::body(if to_chat {
-                        "The conversation carries on in chat."
-                    } else {
-                        "The chat carries on in the terminal."
-                    })
-                    .into(),
-                ])
+                widget::column::with_children(
+                    [
+                        Some(
+                            crate::design::title(if to_chat {
+                                "Switch to chat?"
+                            } else {
+                                "Switch to the terminal?"
+                            })
+                            .into(),
+                        ),
+                        Some(crate::design::body(body).into()),
+                        (!ended).then(|| {
+                            crate::design::body(if to_chat {
+                                "The conversation carries on in chat."
+                            } else {
+                                "The chat carries on in the terminal."
+                            })
+                            .into()
+                        }),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>(),
+                )
                 .spacing(space::M),
                 dialog_ui::confirmation_actions_beside(
                     None,

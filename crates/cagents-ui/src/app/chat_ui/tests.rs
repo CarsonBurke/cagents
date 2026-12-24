@@ -45167,6 +45167,38 @@ fn switching_a_working_terminal_to_chat_asks_before_ending_its_turn() {
         assert!(app.codex_ending_for_chat(card), "{state:?}");
     }
 
+    // Over before the person answers, its turn leaves nothing they agreed to
+    // end.
+    let (mut over, card) = working(&["resume", KNOWN_THREAD], ActivityState::Working);
+    drop(over.update(Message::ChatUi(Action::Switch(card))));
+    assert!(over.terminal_switch_would_end(card).is_some());
+    over.sidebar_state.set_card_activity(
+        card,
+        crate::agent::Activity::new(Provider::Codex, ActivityState::Idle),
+    );
+    assert!(over.chat_close_dialog_visible());
+    drop(over.chat_close_dialog());
+    assert!(over.terminal_switch_would_end(card).is_none());
+    drop(over.update(Message::ConfirmChatClose));
+    assert!(over.codex_ending_for_chat(card));
+
+    let (mut claude, card) = live_codex_app(&[]);
+    let CardKind::Terminal(terminal) = &mut claude.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    terminal.launch.program = "claude".into();
+    terminal.resume_hint =
+        Some(serde_json::json!({"version": 2, "recipe": terminal.launch}).to_string());
+    claude.sidebar_state.set_card_activity(
+        card,
+        crate::agent::Activity::new(Provider::Claude, ActivityState::Question),
+    );
+    drop(claude.update(Message::ChatUi(Action::Switch(card))));
+    assert!(claude.chat_close_dialog_visible());
+    assert!(!claude.chat_start_pending(card));
+    drop(claude.update(Message::ConfirmChatClose));
+    assert!(claude.chat_start_pending(card));
+
     let (mut idle, card) = working(&["resume", KNOWN_THREAD], ActivityState::Idle);
     drop(idle.update(Message::ChatUi(Action::Switch(card))));
     assert!(!idle.chat_close_dialog_visible());

@@ -2799,13 +2799,13 @@ across native and CLI views automatically.
 - **OMP and Claude** use a stop-and-resume handoff: active work is interrupted,
   the CLI stops, and the chat goes on in the chat view. Returning to
   the terminal interrupts active work and stops the native writer before
-  resuming the CLI, preserving the confirmed Claude permission mode. Every switch,
-  either way, that would stop work asks first, whether a turn is running, waiting
-  for your answer, or has left something running in the background. Unsent drafts,
-  attachments, and pending commands block the return so they are not lost.
-  This is a handoff, not a simultaneous live view: only one side runs at a
-  time, and available history depends on the provider. The original launch
-  recipe and terminal descriptor are kept for the return.
+  resuming the CLI, preserving the confirmed Claude permission mode. A switch
+  either way asks first when cagents sees that it would stop work: a turn that
+  is running or waits for your answer, or something left running in the
+  background. Unsent drafts, attachments, and pending commands block the return
+  so they are not lost. This is a handoff, not a simultaneous live view: only
+  one side runs at a time, and available history depends on the provider. The
+  original launch recipe and terminal descriptor are kept for the return.
 - **Antigravity** uses the same stop-and-resume handoff, through its Agent
   Client Protocol server, `agy acp`, which cagents always runs with telemetry
   off. A terminal offers **Switch to chat** only once its command names its
@@ -2828,11 +2828,11 @@ across native and CLI views automatically.
   in the chat view. It is refused, and Codex keeps running, before its first
   message, while the terminal runs something else, or when Codex was given its own
   sandbox, approval, profile or configuration options, or credentials or a proxy
-  its chat wouldn't have. Commands Codex left
-  running in the background end with it, and so does text you typed but didn't
-  send. A Codex started without approvals asks for them in chat, and
-  you choose again there the permissions or model you chose inside Codex. cagents
-  never picks a thread by directory or recency.
+  its chat wouldn't have. Commands Codex left running in the background end with
+  it, without a question, and so does text you typed but didn't send. A Codex
+  started without approvals asks for them in chat, and you choose again there
+  the permissions or model you chose inside Codex. cagents never picks a thread
+  by directory or recency.
 
 The handoff keeps the source process's provider account, environment, and trust
 store paths. If credentials or provider settings cannot be transferred safely,
