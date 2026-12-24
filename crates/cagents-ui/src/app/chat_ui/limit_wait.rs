@@ -42,6 +42,15 @@ impl Waits {
     }
 }
 
+/// Which accounts the line above the composer says are out of usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum SaidOut {
+    /// The conversation's own.
+    Own,
+    /// Every one of its provider's.
+    Every,
+}
+
 /// Where a conversation can go on while its account is out of usage.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(super) struct Ways {
@@ -202,6 +211,66 @@ impl Runtime {
         self.limit_wait.view.is_some() && !self.is_draft() && !self.snapshot.busy
     }
 
+    /// Whether that line is drawn: not while a subagent's transcript is in
+    /// the pane's place.
+    pub(in crate::app) fn limit_line_in_view(&self) -> bool {
+        self.limit_wait_shown() && self.parent_transcript_selected()
+    }
+
+    /// Whether the line says that this conversation goes on by itself once
+    /// there is usage again: it is held up then, and nothing failed.
+    pub(super) fn goes_on_after_limit(&self) -> bool {
+        self.limit_wait_shown()
+            && self
+                .limit_wait
+                .view
+                .as_ref()
+                .is_some_and(|view| matches!(view.state, LimitWaitState::Waiting))
+    }
+
+    /// Whose usage the line in view says is gone, if it says that of an
+    /// account rather than of one model.
+    pub(in crate::app) fn said_out_of_usage(&self) -> Option<SaidOut> {
+        let view = self.limit_wait.view.as_ref()?;
+        let model = self
+            .limit_summary()
+            .and_then(chat::failure::named_limit)
+            .is_some_and(chat::failure::model_limit);
+        (self.limit_line_in_view()
+            && !model
+            && matches!(view.state, LimitWaitState::Waiting | LimitWaitState::Ended))
+        .then_some(if view.own {
+            SaidOut::Own
+        } else {
+            SaidOut::Every
+        })
+    }
+
+    /// The summary of the limit the line tells of.
+    fn limit_summary(&self) -> Option<&str> {
+        self.limit_told()
+            .map(|incident| incident.summary.as_str())
+            .or_else(|| {
+                self.usage_limit
+                    .as_ref()
+                    .map(|limit| limit.summary.as_str())
+            })
+    }
+
+    /// Has this conversation wait for usage, of its own account or of every
+    /// one of its provider's.
+    #[cfg(test)]
+    pub(in crate::app) fn wait_for_usage_for_test(&mut self, out: SaidOut) {
+        self.limit_wait.view = Some(LimitWaitView {
+            chat: self.session.id,
+            state: LimitWaitState::Waiting,
+            until_ms: None,
+            back: false,
+            own: out == SaidOut::Own,
+            account: None,
+        });
+    }
+
     /// When a limit resets that a `summary` reports, written at `reported`.
     /// What the daemon read of the account comes before the provider's words,
     /// for the limit that `holds` now.
@@ -350,13 +419,7 @@ impl Runtime {
         let view = waits.view.as_ref()?;
         let incident = self.limit_told();
         let enabled = !waits.changing && !self.disconnected;
-        let limit = incident
-            .map(|incident| incident.summary.as_str())
-            .or_else(|| {
-                self.usage_limit
-                    .as_ref()
-                    .map(|limit| limit.summary.as_str())
-            });
+        let limit = self.limit_summary();
         let reported = incident.map(|incident| {
             self.limit_resets(
                 &incident.summary,

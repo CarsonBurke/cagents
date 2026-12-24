@@ -119,6 +119,8 @@ SCENES = (
 )
 
 NOT_APPLICABLE = {
+    "ambition-forge.py": "reads and writes only under AMBITION_ROOT, which it refuses without the marker",
+    "ambition-run.py": "writes only in the new, empty root it makes; the Claude folder is only handed to the programs it runs",
     "agent-browser-scene.sh": "all writes go through native-evidence env, behind the shared guard",
     "agent-browser-pages.py": "loopback page server; writes only in the directory the guarded scene gives it",
     "agent-browser-drive.py": "CDP client an agent runs; writes only the output path the guarded scene gives it",

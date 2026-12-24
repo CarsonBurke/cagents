@@ -241,7 +241,8 @@ impl Runtime {
     /// The card for a reply that failed without saying why, which no notice
     /// in the transcript stands for.
     pub(super) fn unexplained_failure(&self) -> Option<FailedReply> {
-        if self.failure_closes() {
+        // Nor is it one while the chat goes on by itself after a usage limit.
+        if self.failure_closes() || self.goes_on_after_limit() {
             return None;
         }
         self.failed_reply()
