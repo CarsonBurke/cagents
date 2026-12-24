@@ -1161,7 +1161,6 @@ impl IdleRetirement {
     }
 }
 
-#[derive(Default)]
 /// A message the courier steered into `turn`, which Codex holds until its model
 /// is asked next. Codex then adds it to the turn and says so, naming it
 /// `message`. A turn that is stopped first drops what it holds.
@@ -1172,6 +1171,7 @@ struct CourierSteer {
     run: Option<crate::model::RunId>,
 }
 
+#[derive(Default)]
 struct Codex {
     idle_retirement: IdleRetirement,
     /// The thread's permission mode, as [`permission_mode`] names it.
