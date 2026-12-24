@@ -1435,8 +1435,8 @@ conversation stays in run history, and in the window while its pane is open.
 **Never** keeps it for as long as it stays open. Changing it keeps the
 automation on. A ready provider still finishing ordinary work retains the run’s
 slot until verified idle. The schedule stays enabled, overlapping occurrences
-are skipped, and the finished prompt is never resent. History shows “session
-release pending” during cleanup. Explicitly pausing the schedule stays effective
+are skipped, and the finished prompt is never resent. History shows
+“Session still closing” during cleanup. Explicitly pausing the schedule stays effective
 after cleanup. Permission requests and uncertain ownership still require attention.
 If you take over the conversation, automatic cleanup and reuse
 stop until ownership is resolved. Closing the automation's conversation does not
@@ -1684,8 +1684,8 @@ automation for one project takes that project's items before one for every
 project does, and each run uses an account as the automation's other runs would.
 An item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
-One marked **Steward and merge** whose run ended while its pull request is still
-open says **Finished · not merged**. Once it merges, its work leaves the list,
+One marked **Steward and merge** whose run finished without merging its pull
+request says **Finished · not merged**. Once it merges, its work leaves the list,
 and its pull request says **Merged**.
 A run that waits for your answer doesn't count towards **At once**, so one
 question doesn't hold up the items after it; an automation still has at most 8

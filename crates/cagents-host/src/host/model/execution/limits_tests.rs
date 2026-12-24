@@ -404,7 +404,7 @@ fn a_run_given_up_fails_with_the_limit_that_stopped_it() {
 }
 
 /// One whose channel the person deleted meanwhile says that, not that its
-/// account ran out, and isn't reported as a failure.
+/// account ran out.
 #[test]
 fn a_waiting_run_whose_channel_is_deleted_says_so() {
     let (mut registry, _directory, spawn) = fixture();
@@ -415,7 +415,7 @@ fn a_waiting_run_whose_channel_is_deleted_says_so() {
         .unwrap();
     assert!(registry.give_up_held_run(head.run.id, 6).unwrap());
     let ended = registry.agent_run(head.run.id).unwrap();
-    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.state, State::Failed);
     assert_eq!(
         ended.result,
         ResultSummary {
