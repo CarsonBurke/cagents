@@ -2288,6 +2288,7 @@ fn channel_move_reaches_open_projects_and_reports_host_refusal_without_rehoming(
         &crate::daemon_health::State::Unresponsive {
             since: std::time::SystemTime::UNIX_EPOCH,
             timeout: std::time::Duration::from_secs(30),
+            disk: false,
         },
     );
     let notice = &app.notices.recent().next().unwrap().notice;
