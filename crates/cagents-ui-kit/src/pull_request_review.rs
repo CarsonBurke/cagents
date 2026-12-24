@@ -441,6 +441,9 @@ pub enum Effect {
     Steward(crate::steward_ui::Command),
     /// Put what the person wrote about it in an agent's chat.
     AskAgent(AgentAsk),
+    /// Say that viewed marks on a pull request the person has left were
+    /// refused.
+    MarksRefused(String),
 }
 
 /// What a person has to say to an agent about a pull request.
@@ -1542,6 +1545,9 @@ pub struct AppliedRepositoryEffects {
     pub steward: Option<crate::steward_ui::Command>,
     /// What the person wants to ask an agent, if anything (last wins).
     pub ask_agent: Option<AgentAsk>,
+    /// Which viewed marks were refused after the person left, if any (last
+    /// wins).
+    pub marks_refused: Option<String>,
 }
 
 impl State {
@@ -1569,6 +1575,7 @@ impl State {
             merge: None,
             steward: None,
             ask_agent: None,
+            marks_refused: None,
         };
         for effect in self.take_effects() {
             match effect {
@@ -1604,6 +1611,7 @@ impl State {
                 Effect::Merge(asked) => applied.merge = Some(asked),
                 Effect::Steward(command) => applied.steward = Some(command),
                 Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
+                Effect::MarksRefused(said) => applied.marks_refused = Some(said),
             }
         }
         applied
@@ -2083,7 +2091,11 @@ impl State {
                 shortfall,
                 total,
             } => {
-                if sending == self.viewed.id() && !shortfall.is_empty() {
+                if sending != self.viewed.id() {
+                    if shortfall.refused > 0 {
+                        self.refused_after_leaving(sending, &shortfall.summary(total));
+                    }
+                } else if !shortfall.is_empty() {
                     // One summary for the whole operation, replacing the
                     // notices of its batches.
                     self.notice = Some(shortfall.summary(total));

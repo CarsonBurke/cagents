@@ -317,6 +317,10 @@ impl State {
         results: Vec<(RepoPath, bool, ViewedOutcome)>,
     ) {
         if sending != self.viewed.id() {
+            // Several are summed up once all of them are answered.
+            if let [(path, sent, ViewedOutcome::NotApplied(message))] = &results[..] {
+                self.refused_after_leaving(sending, &refused_mark(path, *sent, message));
+            }
             return;
         }
         let reading = self.refreshing || self.load == LoadState::Loading;
@@ -335,11 +339,7 @@ impl State {
                     // was asked, so the notice names no actor.
                     ViewedOutcome::NotApplied(message) => {
                         if index.is_some_and(|index| self.files[index].viewed == sent) {
-                            self.notice = Some(format!(
-                                "Could not mark {} as {}. {message}",
-                                path.display(),
-                                if sent { "viewed" } else { "not viewed" }
-                            ));
+                            self.notice = Some(refused_mark(&path, sent, &message));
                         }
                         (!sent, ViewedSync::Settled)
                     }
@@ -385,6 +385,20 @@ impl State {
         self.viewed_after_load.clear();
     }
 
+    /// Has the shell say that marks of a review since left were refused, as
+    /// nothing shows them any more. One that may have landed is read again
+    /// when that review is opened.
+    pub(super) fn refused_after_leaving(&mut self, sending: u64, said: &str) {
+        let left = self
+            .left_viewed
+            .iter()
+            .find(|(_, _, left)| left.id() == sending);
+        if let Some((_, number, _)) = left {
+            let said = format!("Pull request #{number}: {said}");
+            self.effects.push(Effect::MarksRefused(said));
+        }
+    }
+
     /// Takes back the marks still on their way for the review being opened.
     pub(super) fn return_to_viewed(&mut self) {
         if let Some(target) = &self.target
@@ -406,4 +420,12 @@ impl State {
             self.viewed_after_load.clear();
         }
     }
+}
+
+fn refused_mark(path: &Path, viewed: bool, message: &str) -> String {
+    format!(
+        "Could not mark {} as {}. {message}",
+        path.display(),
+        if viewed { "viewed" } else { "not viewed" }
+    )
 }
