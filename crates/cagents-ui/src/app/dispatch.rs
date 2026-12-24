@@ -2535,9 +2535,7 @@ impl Cagents {
                 result,
             } => self.finish_worktree_refs_load(project_id, &repository, result),
             Message::WorktreeBaseCompared { copy, counts } => {
-                if let Some(dialog) = &mut self.dialogs.worktree {
-                    dialog.compared.insert(*copy, counts);
-                }
+                self.finish_worktree_base_comparison(*copy, counts);
                 Task::none()
             }
             Message::WorktreeDestinationChanged(value) => {

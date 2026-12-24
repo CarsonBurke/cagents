@@ -265,7 +265,7 @@ pub fn compare(
     cancel: &CancellationToken,
 ) -> Result<(u64, u64), String> {
     RepositoryService::system("git")
-        .ahead_behind(repository, commit, with, cancel)
+        .ahead_behind_here(repository, commit, with, cancel)
         .map_err(|error| error.to_string())
 }
 
