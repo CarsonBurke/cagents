@@ -1964,11 +1964,18 @@ impl Codex {
         self.ready = false;
         self.attached = false;
         self.subagent_waiting = false;
-        self.subagent_detail = "Agent disconnected".into();
+        self.subagent_detail = if method == "thread/deleted" {
+            "Removed by Codex"
+        } else {
+            "Agent disconnected"
+        }
+        .into();
         step.events.push(Event::Ready(false));
         let interrupted = self.activity.is_busy();
         self.activity.end_turn();
         self.activity.set_reserved(false);
+        // Nothing more comes of what it had under way.
+        self.stop_active_items(step);
         self.compaction_starting = false;
         if scoped
             && self
@@ -1989,7 +1996,12 @@ impl Codex {
         self.invalidate(step);
         if !self.is_child {
             step.events.push(Event::Error {
-                message: format!("Codex {method}; reconnect explicitly"),
+                message: if method == "thread/deleted" {
+                    "Codex deleted this conversation."
+                } else {
+                    "Codex closed this conversation. Reconnect to go on with it."
+                }
+                .into(),
                 fatal: true,
             });
         } else if interrupted {
@@ -2182,15 +2194,18 @@ impl Codex {
             }
             return Ok(());
         }
-        if self.requests.len() < MAX_PENDING {
+        if self.requests.is_empty() {
             self.request_limit_notified = false;
-        } else if !self.requests.contains_key(&id) {
+        }
+        if self.requests.len() >= MAX_PENDING && !self.requests.contains_key(&id) {
             step.writes.push(json!({"id":frame["id"],"error":{
                 "code":SERVER_OVERLOADED,"message":"Too many pending Codex requests"
             }}));
             if !std::mem::replace(&mut self.request_limit_notified, true) {
                 step.events.push(session_notice(
-                    "Codex couldn’t show a new request because too many are pending.".into(),
+                    "Codex asked for more than can wait at once, so its newest requests were \
+                     declined. Answer the ones here to make room."
+                        .into(),
                 ));
             }
             return Ok(());

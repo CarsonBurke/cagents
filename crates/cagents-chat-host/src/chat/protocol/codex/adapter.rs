@@ -339,6 +339,7 @@ impl Adapter for Codex {
                     _ => {}
                 }
                 for attachment in &attachments { crate::chat::attachment_assets::retain(attachment)?; }
+                if !matches!(mode, PromptMode::Queue) { self.unrecorded_input = Some(input.clone()); }
                 match mode {
                     PromptMode::Send => {
                         self.held_stop = HeldStop::None;

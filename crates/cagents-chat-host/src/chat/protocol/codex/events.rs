@@ -1787,6 +1787,9 @@ impl Codex {
             }
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
+                if params["item"]["type"] == "userMessage" {
+                    self.unrecorded_input = None;
+                }
                 if thread.is_some()
                     && !step.suppress_current_notification
                     && params["item"]["type"] == "contextCompaction"
@@ -2056,6 +2059,12 @@ impl Codex {
                     });
                 }
             }
+            "hook/completed" => self.hook_completed(params, &mut step)?,
+            // Each call its reviewer let through, which its row shows running.
+            "guardianWarning"
+                if params["message"].as_str().is_some_and(|message| {
+                    message.starts_with("Automatic approval review approved (")
+                }) => {}
             "warning" | "configWarning" | "guardianWarning" | "deprecationNotice" => {
                 let summary = params["message"]
                     .as_str()
