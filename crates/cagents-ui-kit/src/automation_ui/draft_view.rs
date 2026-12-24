@@ -47,12 +47,13 @@ impl Draft {
         models: &'a Models,
         turned_off: &BTreeSet<Provider>,
         error: Option<&'a str>,
+        width: f32,
     ) -> Element<'a, Action> {
         let what = crate::ui_controls::field::editor("What the agent should do", &self.prompt)
             .id(draft_editor_focus_id())
             .on_action(Action::Prompt)
             .on_cursor(Action::PromptCursor)
-            .height(220)
+            .height(120)
             .into();
         let mut schedule = widget::column::with_children(vec![
             crate::design::caption("Starts").into(),
@@ -154,10 +155,25 @@ impl Draft {
         if self.base.is_some() {
             fields = fields.push(self.name_field());
         }
+        let when = form_section("When", "", schedule.into());
+        let place = form_section("Where", "", place);
+        let when_and_where: Element<'a, Action> = if width >= 820.0 {
+            widget::row::with_children(vec![
+                widget::container(when).width(Length::FillPortion(3)).into(),
+                widget::container(place)
+                    .width(Length::FillPortion(2))
+                    .into(),
+            ])
+            .spacing(space::L)
+            .into()
+        } else {
+            widget::column::with_children(vec![when, place])
+                .spacing(space::L)
+                .into()
+        };
         fields = fields.extend([
-            form_section("What", "", what),
-            form_section("When", "", schedule.into()),
-            form_section("Where", "", place),
+            form_section("What the agent should do", "", what),
+            when_and_where,
             crate::ui_controls::button::disclosure(
                 "Show more settings",
                 "Hide more settings",
@@ -202,7 +218,7 @@ impl Draft {
             .wrap(),
         );
         widget::container(fields)
-            .max_width(720)
+            .max_width(1040)
             .width(Length::Fill)
             .into()
     }

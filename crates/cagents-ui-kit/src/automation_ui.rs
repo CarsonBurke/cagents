@@ -4080,6 +4080,7 @@ impl State {
                 &self.models,
                 &self.turned_off,
                 self.error.as_deref(),
+                width,
             ));
         } else {
             if self.run.is_none() {

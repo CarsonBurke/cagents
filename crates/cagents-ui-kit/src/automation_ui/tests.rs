@@ -2934,7 +2934,8 @@ fn the_form_asks_what_then_when_then_where() {
     let (state, _) = editing(None, None);
     for width in [560.0, 1200.0] {
         let outline = Outline::of(&state, width, 2400.0);
-        let [what, when, place] = ["What", "When", "Where"].map(|title| outline.text(title));
+        let [what, when, place] =
+            ["What the agent should do", "When", "Where"].map(|title| outline.text(title));
         assert!(what.y < when.y && what.x == when.x, "{width}");
         assert!(when.y < place.y || when.x < place.x, "{width}");
     }
@@ -2960,6 +2961,9 @@ fn a_new_automation_shows_what_when_and_where_first() {
     );
     state.update(Action::New);
     let hidden = ["Agent", "Account", "Name", "Continue in the same chat"];
+    // All of it, down to saving, fits a pane without scrolling.
+    let save = Outline::of(&state, 1130.0, 2400.0).text("Save automation");
+    assert!(save.y + save.height < 780.0, "{save:?}");
     let shown = |state: &State, label: &str| {
         Outline::of(state, 1200.0, 2400.0)
             .texts
