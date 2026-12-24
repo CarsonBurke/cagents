@@ -690,7 +690,7 @@ fn offline_creation_uses_last_fetched_remote_default_and_hides_managed_trees() {
         matches!(&report.outcome, Some(WorktreeCreationOutcome::Created { warnings, .. })
             if warnings.len() == 1
                 && warnings[0].message
-                    == "Couldn't fetch origin/main, so this starts from it as last fetched"),
+                    == "Couldn't fetch origin/main, so this starts from the copy fetched earlier"),
         "{report:?}"
     );
     assert!(fixture.git(&["status", "--porcelain", "-uall"]).is_empty());
@@ -889,7 +889,7 @@ fn unavailable_remote_branch_refresh_falls_back_to_cached_ref_with_warning() {
         matches!(&report.outcome, Some(WorktreeCreationOutcome::Created {warnings, ..})
             if warnings.len() == 1
                 && warnings[0].message
-                    == "Couldn't fetch origin/topic, so this starts from it as last fetched")
+                    == "Couldn't fetch origin/topic, so this starts from the copy fetched earlier")
     );
 }
 

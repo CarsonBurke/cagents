@@ -18,7 +18,7 @@ pub struct RemoteRecord {
 
 fn folder_note(missing: &bool) -> &'static str {
     if *missing {
-        ", but that folder is gone"
+        ", but that folder is gone. `git worktree prune` frees the branch"
     } else {
         ""
     }

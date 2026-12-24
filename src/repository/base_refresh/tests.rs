@@ -1,5 +1,3 @@
-use std::os::fd::AsRawFd as _;
-
 use super::super::test_fixture::git::{IsolatedExecutor, git, git_output};
 use super::*;
 
@@ -21,7 +19,7 @@ impl ProcessExecutor for Fetches {
 }
 
 struct Fixture {
-    directory: tempfile::TempDir,
+    _directory: tempfile::TempDir,
     work: PathBuf,
     origin: PathBuf,
     executor: Arc<Fetches>,
@@ -46,7 +44,7 @@ impl Fixture {
         git(directory.path(), &arguments);
         git(&origin, &["commit", "-q", "--allow-empty", "-m", "third"]);
         Self {
-            directory,
+            _directory: directory,
             work,
             origin,
             executor: Arc::default(),
@@ -59,12 +57,10 @@ impl Fixture {
         track: bool,
     ) -> Result<Option<ProcessFailure>, RepositoryError> {
         let service = RepositoryService::new("git", self.executor.clone());
-        let lease = fs::File::create(self.directory.path().join("lease")).unwrap();
         service.refresh_base(
             &self.work,
             &self.work.join(".git"),
             &RemoteBase { reference, track },
-            lease.as_raw_fd(),
             &CancellationToken::new(),
         )
     }
@@ -124,9 +120,12 @@ fn nobody_is_asked_to_sign_in_for_a_base_that_is_here() {
         command.environment.get(OsStr::new("SSH_ASKPASS_REQUIRE")) != Some(&"never".into())
     };
     assert!(!asks(recent));
-    assert_eq!(recent.timeout, Some(LIMIT));
+    assert!(recent.timeout.is_some_and(|timeout| timeout <= LIMIT));
     assert!(asks(tracked));
-    assert_ne!(tracked.timeout, Some(LIMIT));
+    assert!(tracked.timeout.is_none_or(|timeout| timeout > LIMIT));
+    // What Git starts to remember a password outlives the fetch, and must not
+    // keep the operation's lease.
+    assert!(fetches.iter().all(|fetch| fetch.inherited_lease.is_none()));
 }
 
 #[test]

@@ -29,7 +29,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         repository: &Path,
         common_dir: &Path,
         base: &RemoteBase<'_>,
-        lease: i32,
         cancellation: &CancellationToken,
     ) -> Result<Option<ProcessFailure>, RepositoryError> {
         // A tag with a remote ref's spelling is not a cached branch.
@@ -109,12 +108,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 &format!("+{source}:{reference}"),
             ],
         );
-        fetch.inherited_lease = Some(lease);
+        // The operation's lease isn't handed on: a credential helper that Git
+        // starts here may stay for minutes, and would hold it all that time.
+        // A fetch that outlives this process moves only a remote-tracking ref.
         let _turn = if optional {
-            fetch = push_preview::asking_nobody(fetch).timeout(LIMIT);
+            let started = Instant::now();
             // Without a turn Git may refuse to update the ref, for which the
             // copy here serves as well.
-            REMOTE_FETCHES.lock_within(common_dir, LIMIT, cancellation)
+            let turn = REMOTE_FETCHES.lock_within(common_dir, LIMIT / 2, cancellation);
+            fetch = push_preview::asking_nobody(fetch)
+                .timeout(LIMIT.saturating_sub(started.elapsed()));
+            turn
         } else {
             REMOTE_FETCHES.lock_unless_cancelled(common_dir, cancellation)
         };

@@ -835,7 +835,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 self.fetch_reviewed_pr_creation_head(
                     &journal.request,
                     consent,
-                    &lease,
                     cancellation,
                 )?;
             } else if let BaseRevision::RemoteRef(reference) = &journal.request.base {
@@ -847,7 +846,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     &journal.request.repository,
                     &journal.common_dir,
                     &base,
-                    inherited_worktree_lease(&lease)?,
                     cancellation,
                 )? {
                     remote_refresh_warning = Some(format!(
@@ -855,8 +853,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                         failure.reported_detail()
                     ));
                     let name = reference.strip_prefix("refs/remotes/").unwrap_or(reference);
+                    let reason = if failure.kind == ProcessFailureKind::TimedOut {
+                        // What Git said until then isn't why it was stopped.
+                        failure.stderr.clear();
+                        format!("Fetching {name} took too long")
+                    } else {
+                        format!("Couldn't fetch {name}")
+                    };
                     failure.message =
-                        format!("Couldn't fetch {name}, so this starts from it as last fetched");
+                        format!("{reason}, so this starts from the copy fetched earlier");
                     // The app shows the first in its notice and the rest on
                     // demand, and this one says what the worktree holds.
                     journal.warnings.insert(0, failure);
