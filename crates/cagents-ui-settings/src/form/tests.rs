@@ -252,12 +252,17 @@ fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
         (
             SettingsField::BrowserSearchUrl,
             "https://example.com/search",
-            "Enter a web address with {query} where the search words go.",
+            "Enter an address that starts with https:// or http:// and has {query} where the search words go.",
+        ),
+        (
+            SettingsField::BrowserSearchUrl,
+            "example.com/search?q={query}",
+            "Enter an address that starts with https:// or http:// and has {query} where the search words go.",
         ),
         (
             SettingsField::BrowserSearchUrl,
             "file:///{query}",
-            "Enter a web address with {query} where the search words go.",
+            "Enter an address that starts with https:// or http:// and has {query} where the search words go.",
         ),
         (
             SettingsField::ManagedWorktreeDirectory,

@@ -2075,7 +2075,8 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
         }
         SettingsField::EditorFontFamily => format!("{label} must be at most 128 bytes."),
         SettingsField::BrowserSearchUrl => {
-            "Enter a web address with {query} where the search words go.".to_owned()
+            "Enter an address that starts with https:// or http:// and has {query} where the search words go."
+                .to_owned()
         }
         SettingsField::ManagedWorktreeDirectory
             if attempted.managed_worktree_directory.trim().is_empty() =>
