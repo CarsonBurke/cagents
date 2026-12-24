@@ -482,8 +482,9 @@ Register the subscription on every connection:
 - `p256dh` is the subscription's uncompressed P-256 public key and `auth` its
   16-byte secret, both base64url.
 - `signature` is the pairing key's SSH signature, base64url, over the bytes
-  below. A signature by another key, or over another connection's challenge or
-  other fields, fails with `not_allowed`.
+  below. A signature by another key, one that names another algorithm than the
+  key's, or one over another connection's challenge or other fields, fails with
+  `not_allowed`.
 - A malformed endpoint, key or signature fails with `bad_request`, and a
   connection whose welcome had no `push` gets `unavailable`.
 - Registering again replaces the phone's subscription.
