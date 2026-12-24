@@ -502,12 +502,14 @@ impl Whole {
         self.again = None;
     }
     /// Forgets the matches. Where a reader it moved was is still kept up to
-    /// date, until [`Self::leave`] forgets that as well.
+    /// date, until [`Self::leave`] forgets that as well, and what is listed is
+    /// chosen for as long as Find is open.
     pub(in crate::app::chat_ui) fn clear(&mut self) {
         *self = Self {
             left: self.left,
             known: self.known.take().filter(|_| self.left.is_some()),
             asked: self.asked,
+            said_only: self.said_only,
             listing: self.listing + 1,
             ..Self::default()
         };
