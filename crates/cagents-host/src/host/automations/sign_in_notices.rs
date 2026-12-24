@@ -1,0 +1,122 @@
+//! Tells the reader, once, of a signed-out account that automations wait
+//! for. As with the other automation attention, nothing waits for the
+//! notification journal under the registry's lock, and what the journal
+//! hasn't confirmed is sent again after a restart.
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use super::notifications::{RECEIPT_POLL, RETRY};
+use crate::{
+    host::{
+        agent_execution::SharedRegistry, model::automation_sign_ins::Untold, notifications::Handle,
+    },
+    notifications::{Content, Event, Evidence, Kind, Target, presentation},
+};
+
+/// Which account isn't said: the desktop shows this outside the app. The
+/// automation, which the notice opens, says it.
+const PREVIEW: &str =
+    "Its account is signed out. Sign in to it under Accounts, and it goes on by itself.";
+
+#[derive(Default)]
+pub(super) struct Transfer {
+    sent: Option<(Untold, mpsc::Receiver<Result<(), String>>)>,
+    retry_at: Option<Instant>,
+    /// The notices last seen to be over, which the notification broker was
+    /// asked to withdraw. After a restart it looks by itself.
+    over: Vec<(String, u64)>,
+}
+
+impl Transfer {
+    /// Sends one notice, or takes the journal's answer to one. Returns when
+    /// to look again, where something is outstanding.
+    pub(super) fn advance(
+        &mut self,
+        registry: &SharedRegistry,
+        notifications: &Handle,
+    ) -> Result<Option<Duration>, String> {
+        let now = Instant::now();
+        if let Some(at) = self.retry_at.filter(|at| *at > now) {
+            return Ok(Some(at - now));
+        }
+        self.retry_at = None;
+        let result = self.advance_ready(registry, notifications);
+        if result.is_err() {
+            self.sent = None;
+            self.retry_at = Some(now + RETRY);
+        }
+        result
+    }
+
+    fn advance_ready(
+        &mut self,
+        registry: &SharedRegistry,
+        notifications: &Handle,
+    ) -> Result<Option<Duration>, String> {
+        if let Some((told, receipt)) = &self.sent {
+            match receipt.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return Ok(Some(RECEIPT_POLL)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err("The notification journal's reply was lost".into());
+                }
+                Ok(committed) => committed?,
+            }
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .told_of_sign_in(told)?;
+            self.sent = None;
+        }
+        let over = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sign_in_notices_over()?;
+        if over != self.over {
+            if !over.is_empty() {
+                notifications.reconcile_automation_attention();
+            }
+            self.over = over;
+        }
+        let untold = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            registry.untold_sign_in()?.map(|untold| {
+                let name = registry
+                    .automation(untold.automation)
+                    .map(|automation| automation.definition.name)
+                    .unwrap_or_default();
+                (untold, name)
+            })
+        };
+        let Some((untold, name)) = untold else {
+            return Ok(None);
+        };
+        let receipt = notifications.record_committed(event(&untold, &name))?;
+        self.sent = Some((untold, receipt));
+        Ok(Some(RECEIPT_POLL))
+    }
+}
+
+fn event(untold: &Untold, name: &str) -> Event {
+    let conversation = presentation::title(name);
+    Event {
+        target: Target::Automation {
+            id: untold.automation,
+            sequence: untold.sequence,
+        },
+        source_session: None,
+        provider: None,
+        directory: None,
+        destination: None,
+        evidence: Evidence {
+            key: untold.evidence_key(),
+            kind: Kind::Waiting,
+        },
+        content: (!conversation.is_empty()).then(|| Content {
+            conversation,
+            preview: presentation::plain_preview(PREVIEW),
+            request: None,
+        }),
+    }
+}

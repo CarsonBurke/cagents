@@ -627,7 +627,7 @@ fn a_listing_names_the_session_that_holds_each_card() {
     assert!(cells[1].starts_with("1a2b3c4d-6 idle, warm  "), "{human}");
     assert!(cells[2].starts_with("-  "), "{human}");
     assert!(
-        human.contains("still reading what earlier sessions did"),
+        human.contains("still reading what earlier chats did"),
         "{human}"
     );
     let json = board_json(&board, &Scope::All, &held, &[], NOW);

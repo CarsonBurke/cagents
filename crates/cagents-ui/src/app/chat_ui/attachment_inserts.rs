@@ -1099,6 +1099,12 @@ impl Cagents {
         let on = self.card_elsewhere_device(target.card).map(computer_name);
         let elsewhere = on.is_some();
         let Some(runtime) = self.chat_runtime_mut(target) else {
+            // The chat dropped on gave way to another as the drop landed, or
+            // its pane is gone.
+            self.say_in_chat(
+                target.card,
+                "That chat closed before the drop landed, so nothing was attached.",
+            );
             return Task::none();
         };
         let focus = cosmic::task::message(Message::FocusCard(target.card));

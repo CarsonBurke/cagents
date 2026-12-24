@@ -3629,6 +3629,12 @@ impl Cagents {
                     &runtime.session.launch.recipe,
                 );
                 let limit_wait = runtime.limit_wait_view(reset_controls.as_ref());
+                if runtime.may_show_patches() {
+                    runtime.show_patches_of(
+                        self.worktree_scope_for(runtime.working_directory()),
+                        self.takes_messages(card),
+                    );
+                }
                 let view = runtime.view_with_resets(
                     self.chat_auth_recovery(runtime),
                     self.chat_pane_transition(card),
@@ -3671,22 +3677,12 @@ impl Cagents {
                         self.settings.ui_scale,
                     ),
                 );
-                let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(3);
-                if let Some(triage_bar) =
-                    self.decision_triage_bar(card, runtime, trailing_clearance)
+                match self
+                    .account_recovery_controls(card)
+                    .filter(|_| !runtime.closed_elsewhere)
                 {
-                    layers.push(triage_bar);
-                }
-                if !runtime.closed_elsewhere
-                    && let Some(recovery) = self.account_recovery_controls(card)
-                {
-                    layers.push(recovery);
-                }
-                if layers.is_empty() {
-                    view
-                } else {
-                    layers.push(view);
-                    widget::column::with_children(layers).into()
+                    Some(recovery) => widget::column::with_children(vec![recovery, view]).into(),
+                    None => view,
                 }
             }
             _ => widget::row::with_children(vec![

@@ -225,6 +225,7 @@ pub(super) struct History {
 pub(super) struct Source {
     rows: Arc<[Row]>,
     columns: u16,
+    pruned: u64,
 }
 
 #[cfg(test)]
@@ -249,7 +250,7 @@ impl History {
     /// The budget accounts for owned capacities, including indices and styles.
     pub(super) fn capture(
         terminal: &mut Terminal<'static>,
-        _base: &RenderSnapshot,
+        pruned: u64,
         budget: usize,
         minimum_contrast: crate::terminal::TerminalMinimumContrast,
     ) -> Result<Self, String> {
@@ -308,6 +309,7 @@ impl History {
             base.cursor = None;
             base.activity = None;
             base.scroll.total = rows.len() as u64;
+            base.scroll.pruned = pruned.saturating_add(omitted);
             base.scroll.len = u64::from(base.rows).min(base.scroll.total);
             base.scroll.offset = scroll
                 .offset
@@ -419,6 +421,7 @@ impl History {
         self.meaningful_end = self.meaningful_end.saturating_sub(first);
         self.active_start = self.active_start.saturating_sub(first as u64);
         self.base.scroll.total = self.rows.len() as u64;
+        self.base.scroll.pruned += first as u64;
         self.base.scroll.len = self.base.scroll.total;
         self.base.scroll.offset = 0;
     }
@@ -463,6 +466,7 @@ impl History {
         Source {
             rows: self.rows.clone(),
             columns: self.base.columns,
+            pruned: self.base.scroll.pruned,
         }
     }
 }
@@ -482,7 +486,7 @@ impl Source {
             if index % 128 == 0 && cancelled() {
                 return None;
             }
-            row.append_search(&mut matcher, index as u64);
+            row.append_search(&mut matcher, self.pruned + index as u64);
             if !matcher.finish_row(row.wrapped && index + 1 < self.rows.len()) {
                 break;
             }
@@ -491,7 +495,9 @@ impl Source {
     }
 
     pub(super) fn copy(&self, range: SearchMatch) -> Result<String, String> {
-        let unavailable = || "The selected terminal output is no longer available".to_owned();
+        let range = range
+            .among_kept(self.pruned)
+            .ok_or_else(search::unavailable)?;
         if range.start_row > range.end_row
             || range.end_row >= self.rows.len() as u64
             || range.start_column >= self.columns
@@ -499,7 +505,7 @@ impl Source {
             || range.end_column > self.columns
             || (range.start_row == range.end_row && range.start_column >= range.end_column)
         {
-            return Err(unavailable());
+            return Err(search::unavailable());
         }
         let mut text = String::new();
         let mut line = String::new();
@@ -562,7 +568,7 @@ mod tests {
         }
         let history = History::capture(
             &mut terminal,
-            &RenderSnapshot::empty(),
+            0,
             super::super::holder::MAX_SCREEN,
             crate::terminal::TerminalMinimumContrast::default(),
         )
@@ -614,7 +620,7 @@ mod tests {
         terminal.scroll_viewport(ScrollViewport::Top);
         let history = History::capture(
             &mut terminal,
-            &RenderSnapshot::empty(),
+            0,
             super::super::holder::MAX_SCREEN,
             crate::terminal::TerminalMinimumContrast::default(),
         )
@@ -671,7 +677,7 @@ mod tests {
         terminal.vt_write(text.as_bytes());
         History::capture(
             &mut terminal,
-            &RenderSnapshot::empty(),
+            0,
             super::super::holder::MAX_SCREEN,
             crate::terminal::TerminalMinimumContrast::default(),
         )
@@ -789,7 +795,7 @@ mod tests {
         terminal.scroll_viewport(ScrollViewport::Row(2));
         let history = History::capture(
             &mut terminal,
-            &RenderSnapshot::empty(),
+            0,
             2000,
             crate::terminal::TerminalMinimumContrast::default(),
         )
@@ -853,7 +859,7 @@ mod tests {
 
         let mut history = History::capture(
             &mut terminal,
-            &RenderSnapshot::empty(),
+            0,
             1024 * 1024,
             TerminalMinimumContrast::Standard,
         )

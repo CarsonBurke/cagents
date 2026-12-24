@@ -99,6 +99,23 @@ fn a_patch_of_some_lines_leaves_the_others_as_they_were() {
     assert_eq!(patched(BEFORE, AFTER, &["five", "six"]), None);
 }
 
+/// Changes far apart are blocks of their own, each with the lines around it.
+#[test]
+fn a_patch_leaves_out_the_lines_between_distant_changes() {
+    let model = build_diff(BEFORE, AFTER);
+    let path = Path::new("list.txt");
+    let patch = Lines::new(&model, DiffMode::Inline, 0..model.inline_rows.len())
+        .patch(path, path)
+        .unwrap();
+    assert!(
+        patch.ends_with(
+            "@@ -1,6 +1,6 @@\n one\n-two\n-three\n+TWO\n+THREE\n four\n five\n six\n\
+             @@ -8,5 +8,6 @@\n eight\n nine\n ten\n-eleven\n+ELEVEN\n+ELEVEN AND A HALF\n twelve\n"
+        ),
+        "{patch}"
+    );
+}
+
 /// A line kept at the end of a file without a final newline needs one once
 /// something follows it.
 #[test]

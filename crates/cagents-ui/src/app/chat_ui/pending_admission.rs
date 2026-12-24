@@ -395,6 +395,9 @@ impl Runtime {
             .map(Attachment::label)
             .collect::<Vec<_>>();
         let mut children = Vec::new();
+        // What was just tried here, answered where the composer will be read
+        // once the pane is open, and so ahead of what the pane says of itself.
+        children.extend(self.composer_note_view(None, false));
         // Why the pane waits leads: an update restore the daemon is still
         // running or holds, when that is the reason, above the draft it kept.
         if let PendingPane::Waiting { held, retry } = pending {
@@ -663,15 +666,7 @@ impl Cagents {
         // It may have asked since it was attached.
         runtime.follow_waiting(activity.state);
         runtime.refresh();
-        let reconnected_requests = runtime.snapshot.requests.clone();
-        let reconnected_hydrated = runtime.is_hydrated_live();
         self.decision_inbox.clear_disconnected(replacement_id);
-        self.decision_inbox.note_reconnected(
-            card,
-            replacement_id,
-            &reconnected_requests,
-            reconnected_hydrated,
-        );
         self.sync_decision_inbox_summary();
         self.lifecycle.remove(card);
         self.set_residency(card, Residency::Hot);

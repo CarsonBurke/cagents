@@ -3428,6 +3428,135 @@ fn parser_metadata_storm_is_collapsed_before_semantic_delivery() {
 }
 
 #[test]
+fn a_program_can_write_the_clipboards_but_never_read_or_clear_them() {
+    use crate::terminal::ProgramClipboard::{Primary, Standard};
+    let (mut worker, events) = capture_worker();
+    let written = |events: &Receiver<TerminalEvent>| {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                TerminalEvent::ClipboardWrite { clipboard, text } => Some((clipboard, text)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // "c29vbg==" is "soon", "eWFuaw==" is "yank".
+    worker.process_output(
+        b"\x1b]52;c;c29vbg==\x07\x1b]52;p;c29vbg==\x07\x1b]52;c;eWFuaw==\x1b\\".to_vec(),
+    );
+    worker.publish_program_copies();
+    let mut copies = written(&events);
+    worker.program_copies.next = None;
+    worker.publish_program_copies();
+    copies.extend(written(&events));
+    copies.dedup();
+    assert_eq!(copies.last(), Some(&(Standard, "yank".into())));
+    assert!(copies.contains(&(Primary, "soon".into())));
+
+    worker.program_copies.next = None;
+    let replies = worker.effects.borrow().ordered.len();
+    worker.process_output(
+        b"\x1b]52;c;?\x07\x1b]52;c;\x07\x1b]52;c;!\x07\x1b]5522;type=read;dGV4dC9wbGFpbg==\x1b\\"
+            .to_vec(),
+    );
+    worker.publish_program_copies();
+    assert!(written(&events).is_empty());
+    assert_eq!(worker.effects.borrow().ordered.len(), replies);
+    assert!(
+        !worker.reply_pending(),
+        "a read must get no answer with contents"
+    );
+    worker.run();
+}
+
+#[test]
+fn rapid_program_copies_leave_only_the_newest() {
+    use crate::terminal::ProgramClipboard::{Primary, Standard};
+    let now = std::time::Instant::now();
+    let mut copies = ProgramCopies::default();
+    copies.push(Standard, "first".into());
+    assert_eq!(copies.take_ready(now), [(Standard, "first".to_owned())]);
+    for index in 0..100 {
+        copies.push(Standard, format!("copy {index}"));
+        copies.push(Primary, "selected".into());
+        assert!(
+            copies
+                .take_ready(now + PROGRAM_CLIPBOARD_INTERVAL / 2)
+                .is_empty()
+        );
+    }
+    assert!(copies.release_after().is_some());
+    assert_eq!(
+        copies.take_ready(now + PROGRAM_CLIPBOARD_INTERVAL),
+        [
+            (Standard, "copy 99".to_owned()),
+            (Primary, "selected".to_owned())
+        ]
+    );
+    assert!(copies.release_after().is_none());
+}
+
+#[test]
+fn a_copy_takes_its_text_after_older_rows_are_dropped() {
+    let (mut worker, events) = capture_worker();
+    let write = |worker: &mut Worker, lines: std::ops::Range<usize>| {
+        for start in lines.step_by(1_000) {
+            let text = (start..start + 1_000)
+                .fold(String::new(), |text, line| text + &format!("{line:07}\r\n"));
+            worker.process_output(text.into_bytes());
+        }
+    };
+    let latest = Arc::new(AtomicU64::new(1));
+    let copy = |worker: &mut Worker, selection| {
+        worker.handle_command(Command::CopySelection {
+            request: uuid::Uuid::new_v4(),
+            selection,
+        });
+        events
+            .try_iter()
+            .find_map(|event| match event {
+                TerminalEvent::ClipboardText { result, .. } => Some(result),
+                _ => None,
+            })
+            .unwrap()
+    };
+    // Fill the history until it drops rows, then name a row near its end.
+    let mut line = 0;
+    while worker.pruned_rows.measure(&worker.terminal).unwrap() == 0 {
+        write(&mut worker, line..line + 1_000);
+        line += 1_000;
+        assert!(line < 5_000_000, "the history never reached its limit");
+    }
+    let wanted = format!("{:07}", line - 1);
+    worker.handle_command(Command::Search {
+        owner: None,
+        request: 1,
+        query: wanted.clone(),
+        case_sensitive: true,
+        latest,
+    });
+    let found = events
+        .try_iter()
+        .find_map(|event| match event {
+            TerminalEvent::SearchResults { matches, .. } => matches.first().copied(),
+            _ => None,
+        })
+        .unwrap();
+    let before = worker.pruned_rows.last();
+    while worker.pruned_rows.measure(&worker.terminal).unwrap() == before {
+        write(&mut worker, line..line + 1_000);
+        line += 1_000;
+    }
+    assert_eq!(copy(&mut worker, found), Ok(wanted));
+    while worker.pruned_rows.measure(&worker.terminal).unwrap() <= found.start_row {
+        write(&mut worker, line..line + 1_000);
+        line += 1_000;
+    }
+    assert_eq!(copy(&mut worker, found), Err(search::unavailable()));
+    worker.run();
+}
+
+#[test]
 fn bells_publish_promptly_then_keep_one_pending_reminder() {
     let now = std::time::Instant::now();
     let mut bell = Bell {
@@ -5400,8 +5529,8 @@ fn wheel_key_tap_does_not_release_a_physical_arrow_key() {
 }
 
 #[test]
-fn wheel_key_repeat_keeps_the_physical_release_obligation_after_a_mode_change() {
-    let (mut worker, _) = capture_worker();
+fn a_key_held_through_a_mode_change_ends_with_its_one_release() {
+    let (mut worker, events) = capture_worker();
     worker.test_write_budget = Some(0);
     worker.terminal.vt_write(b"\x1b[?1049h");
 
@@ -5415,17 +5544,57 @@ fn wheel_key_repeat_keeps_the_physical_release_obligation_after_a_mode_change() 
     assert_eq!(worker.pending_input.front(), b"\x1b[1;1:2B");
     worker.pending_input.consume(b"\x1b[1;1:2B".len());
 
-    // Legacy encoding can no longer express the release owed by the repeat.
+    // Legacy encoding has no release, so the one the view sends is the last
+    // of the hold, and the child is told nothing.
     worker.terminal.vt_write(b"\x1b[<u");
     worker.handle_command(arrow(KeyAction::Release));
-    assert!(worker.pending_input.has_held_input());
-    assert!(worker.input_drained_for_handoff().is_err());
-
-    worker.terminal.vt_write(b"\x1b[>2u");
-    worker.handle_command(arrow(KeyAction::Release));
-    assert_eq!(worker.pending_input.front(), b"\x1b[1;1:3B");
-    worker.pending_input.consume(b"\x1b[1;1:3B".len());
+    assert!(worker.pending_input.is_empty());
+    assert!(!worker.pending_input.has_held_input());
     assert!(worker.input_drained_for_handoff().is_ok());
+    assert!(
+        !events
+            .try_iter()
+            .any(|event| matches!(event, TerminalEvent::Error { .. }))
+    );
+    worker.run();
+}
+
+/// As when a click on a full-screen program's own Quit button ends it: the
+/// button comes up after the program stopped asking for the mouse.
+#[test]
+fn a_mouse_button_released_after_reporting_ends_is_no_failure() {
+    let (mut worker, events) = capture_worker();
+    worker.test_write_budget = Some(0);
+    worker.terminal.vt_write(b"\x1b[?1000h\x1b[?1006h");
+    let click = |action| {
+        Command::Mouse(MouseInput {
+            action,
+            button: Some(MouseButton::Left),
+            modifiers: KeyModifiers::default(),
+            x: 25.0,
+            y: 45.0,
+            screen_width: 800,
+            screen_height: 600,
+            cell_width: 10,
+            cell_height: 20,
+            any_button_pressed: action != MouseAction::Release,
+        })
+    };
+    worker.handle_command(click(MouseAction::Press));
+    let sent = worker.pending_input.len();
+    assert_ne!(sent, 0);
+    worker.pending_input.consume(sent);
+    assert!(worker.pending_input.owes_release());
+
+    worker.terminal.vt_write(b"\x1b[?1006l\x1b[?1000l");
+    worker.handle_command(click(MouseAction::Release));
+    assert!(worker.pending_input.is_empty());
+    assert!(!worker.pending_input.has_held_input());
+    assert!(
+        !events
+            .try_iter()
+            .any(|event| matches!(event, TerminalEvent::Error { .. }))
+    );
     worker.run();
 }
 

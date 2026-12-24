@@ -421,6 +421,24 @@ impl GitHubReviewApi for DeviceReview {
         )
     }
 
+    fn add_comment(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_request_id: &str,
+        body: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        self.change(
+            ReviewOperation::AddComment {
+                repository: repository.clone(),
+                pull_request_id: pull_request_id.into(),
+                body: body.into(),
+            },
+            cancellation,
+            answer!(Done),
+        )
+    }
+
     fn delete_comment(
         &self,
         repository: &GitHubRepoKey,

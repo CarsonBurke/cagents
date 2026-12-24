@@ -61,6 +61,9 @@ enum State {
     /// the provider stopped or the deadline passed. An answer that arrives
     /// after all still takes its place.
     Lost(String),
+    /// Sending it was never confirmed. Its answer is still taken, and once
+    /// nothing is left to give one, that is said instead.
+    Unconfirmed(String),
 }
 
 impl Thread {
@@ -112,7 +115,10 @@ impl Thread {
     /// window's question, or one this card has moved on from, is not.
     fn answer(&mut self, answer: chat::SideAnswer, theme: crate::settings::SyntaxTheme) -> bool {
         if answer.id != self.current.id
-            || !matches!(self.current.state, State::Asking | State::Lost(_))
+            || !matches!(
+                self.current.state,
+                State::Asking | State::Lost(_) | State::Unconfirmed(_)
+            )
         {
             return false;
         }
@@ -157,6 +163,22 @@ impl Thread {
         }
     }
 
+    /// Says that question `id` may not have been sent, while its answer is
+    /// still looked for.
+    fn unconfirm(&mut self, id: &str, reason: String) {
+        if id == self.current.id && matches!(self.current.state, State::Asking) {
+            self.current.state = State::Unconfirmed(reason);
+        }
+    }
+
+    /// Settles the question once nothing is left to answer it, including one
+    /// whose answer was still looked for though its sending wasn't confirmed.
+    fn abandon(&mut self, reason: impl Into<String>) {
+        if matches!(self.current.state, State::Asking | State::Unconfirmed(_)) {
+            self.current.state = State::Lost(reason.into());
+        }
+    }
+
     fn answer_text(&self) -> Option<Arc<str>> {
         match &self.current.state {
             State::Answered { text, .. } => Some(text.clone()),
@@ -168,12 +190,9 @@ impl Thread {
 /// Whether a send that failed with `reason` may still have reached the
 /// provider: its acknowledgement was lost, not refused.
 fn unconfirmed(reason: &str) -> bool {
-    // The client's and the daemon's own words for an acknowledgement that
-    // never came; neither says the request went unread. One whose
-    // conversation stopped meanwhile has no one left to answer it.
-    reason.ends_with("acknowledgement timed out; do not retry blindly")
-        || chat::failure::DeliveryOutcome::parse(reason)
-            .is_some_and(|outcome| outcome.unknown && outcome.notice)
+    // One whose conversation stopped meanwhile has no one left to answer it.
+    chat::failure::unacknowledged(reason)
+        && chat::failure::DeliveryOutcome::parse(reason).is_none_or(|outcome| outcome.notice)
 }
 
 impl Runtime {
@@ -309,8 +328,8 @@ impl Cagents {
             // The question may have reached the provider all the same, so
             // its answer is still taken if it comes.
             Err(reason) if unconfirmed(&reason) => {
-                thread.lose(
-                    Some(&id),
+                thread.unconfirm(
+                    &id,
                     format!("{provider} hasn't confirmed it got this question. If it answers, the answer shows here."),
                 );
                 Task::none()
@@ -387,8 +406,7 @@ impl Runtime {
     /// A question that will get no answer now that the connection is gone.
     pub(super) fn side_question_lost(&mut self) {
         if let Some(thread) = &mut self.side_question {
-            thread.lose(
-                None,
+            thread.abandon(
                 "The chat disconnected before the answer arrived. Ask again once it reconnects.",
             );
         }
@@ -398,7 +416,7 @@ impl Runtime {
     pub(super) fn side_question_stopped(&mut self) {
         let provider = self.session.launch.provider.label();
         if let Some(thread) = &mut self.side_question {
-            thread.lose(None, format!("{provider} stopped before it answered."));
+            thread.abandon(format!("{provider} stopped before it answered."));
         }
     }
 
@@ -454,17 +472,19 @@ impl Runtime {
             )
             .max_height(ANSWER_HEIGHT)
             .into(),
-            State::Failed(reason) | State::Lost(reason) => widget::row::with_children(vec![
-                crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
-                design::caption(reason.as_str())
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .wrapping(iced::widget::text::Wrapping::Word)
-                    .width(Length::Fill)
-                    .into(),
-            ])
-            .spacing(step::GAP_S)
-            .align_y(Alignment::Center)
-            .into(),
+            State::Failed(reason) | State::Lost(reason) | State::Unconfirmed(reason) => {
+                widget::row::with_children(vec![
+                    crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
+                    design::caption(reason.as_str())
+                        .class(cosmic::theme::Text::Custom(design::warning_text))
+                        .wrapping(iced::widget::text::Wrapping::Word)
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .spacing(step::GAP_S)
+                .align_y(Alignment::Center)
+                .into()
+            }
         };
         let mut column: Vec<Element<'_, Message>> = vec![
             widget::row::with_children(header)
@@ -803,20 +823,33 @@ mod tests {
             (target, id)
         };
         for unconfirmed in [
-            "Chat request acknowledgement timed out; do not retry blindly",
-            "Provider command acknowledgement timed out; do not retry blindly",
+            chat::failure::REQUEST_UNACKNOWLEDGED,
+            chat::failure::COMMAND_UNACKNOWLEDGED,
             chat::failure::delivery::UNACKNOWLEDGED_INPUT,
         ] {
             let (target, id) = ask(&mut app, Err(unconfirmed.into()));
             let thread = chat_runtime(&app, card).side_question.as_ref().unwrap();
             assert!(
-                matches!(&thread.current.state, State::Lost(reason) if reason.contains("hasn't confirmed")),
+                matches!(&thread.current.state, State::Unconfirmed(reason) if reason.contains("hasn't confirmed")),
                 "{unconfirmed}"
             );
             app.side_answered(target, chat::SideAnswer::answered(id, "because"));
             let thread = chat_runtime(&app, card).side_question.as_ref().unwrap();
             assert_eq!(thread.answer_text().as_deref(), Some("because"));
         }
+        // Once the agent has stopped, no answer is coming, and the card stops
+        // waiting for one.
+        let (_, _) = ask(
+            &mut app,
+            Err(chat::failure::COMMAND_UNACKNOWLEDGED.to_owned()),
+        );
+        if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) {
+            runtime.side_question_stopped();
+        }
+        let thread = chat_runtime(&app, card).side_question.as_ref().unwrap();
+        assert!(
+            matches!(&thread.current.state, State::Lost(reason) if reason == "Claude Code stopped before it answered.")
+        );
         let (target, id) = ask(&mut app, Err("Claude Code refused it".into()));
         app.side_answered(target, chat::SideAnswer::answered(id, "late"));
         let thread = chat_runtime(&app, card).side_question.as_ref().unwrap();

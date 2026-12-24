@@ -1,7 +1,7 @@
 //! Find's bar above the transcript: the text, which match the reader is at
 //! of how many, and, where a search leaves something out, a line saying so.
 use super::*;
-use find_navigation::whole::Missing;
+use find_navigation::whole::{Held, Missing};
 
 impl Runtime {
     pub(super) fn find_bar(&self) -> Option<Element<'_, Message>> {
@@ -105,7 +105,9 @@ impl Runtime {
 
     /// What the search leaves out, or where a match that is not drawn is, and
     /// what can be done about it.
-    pub(super) fn find_note(&self) -> Option<(String, Option<(&'static str, Action)>)> {
+    pub(in crate::app::chat_ui) fn find_note(
+        &self,
+    ) -> Option<(String, Option<(&'static str, Action)>)> {
         if self.find.as_ref().is_none_or(|query| query.is_empty()) {
             return None;
         }
@@ -117,6 +119,20 @@ impl Runtime {
             ));
         }
         let whole = &self.find_navigation.whole;
+        let again = Some(("Try again", Action::FindTryAgain(target)));
+        if whole.unreached() {
+            return Some((
+                "This match couldn't be brought into view.".to_owned(),
+                again,
+            ));
+        }
+        if let Some(held) = whole.held() {
+            let says = match held {
+                Held::Next => "This is the last match. Reading earlier messages to find the first…",
+                Held::Previous => "Reading earlier messages to find the match before this…",
+            };
+            return Some((says.to_owned(), None));
+        }
         if let Some(hit) = whole.current()
             && let Some(words) = &hit.hidden
         {
@@ -126,7 +142,6 @@ impl Runtime {
                     .map(|copy| ("Copy output", copy)),
             ));
         }
-        let again = Some(("Try again", Action::FindTryAgain(target)));
         let missing = whole.missing(Instant::now()).map(|missing| match missing {
             Missing::Reading => ("Reading earlier messages…".to_owned(), None),
             Missing::Unread(since) => (

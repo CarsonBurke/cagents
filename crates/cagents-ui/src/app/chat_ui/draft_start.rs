@@ -2878,8 +2878,17 @@ impl Cagents {
         step: Option<QueuedStep>,
         latest_reader: LatestReader,
     ) -> Task<Message> {
-        self.enqueue_chat_command(target, command, carrying, step, latest_reader)
-            .unwrap_or_else(Task::none)
+        // A draft says itself why it wasn't sent, and a first message's step
+        // is not the person's press.
+        let pressed =
+            (step.is_none() && matches!(carrying, Carrying::Nothing)).then(|| command.clone());
+        let sent = self.enqueue_chat_command(target, command, carrying, step, latest_reader);
+        if sent.is_none()
+            && let Some(command) = pressed
+        {
+            self.say_command_refused(target, &command);
+        }
+        sent.unwrap_or_else(Task::none)
     }
 
     /// Wakes a silently parked conversation and queues `pending` to run once
@@ -2903,21 +2912,8 @@ impl Cagents {
             if let Some(runtime) = self.chat_runtime_mut(target) {
                 runtime.idle_resume = Some((attempted, pending));
             }
-        } else if matches!(pending, IdleResumeAction::Submit { .. }) {
-            let connecting = self
-                .chat_ui
-                .deferred_pane_resumes
-                .contains_key(&target.card);
-            if let Some(runtime) = self.chat_runtime_mut(target) {
-                if connecting {
-                    // It connects once its pane is saved, without the message.
-                    runtime.note_attempt(
-                        "This chat is still connecting. Send again once it's back; your message is kept.",
-                    );
-                } else if runtime.composer_note().is_none() {
-                    runtime.note_attempt(NOT_CONNECTED_NOT_SENT);
-                }
-            }
+        } else {
+            self.say_wake_refused(target, &pending);
         }
         reconnect
     }

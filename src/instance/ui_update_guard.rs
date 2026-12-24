@@ -1017,7 +1017,7 @@ impl UiUpdateGuard {
                     reason,
                     closing: None,
                 }) => eprintln!(
-                    "Window {slot} is still open after {}s and {reason}; it keeps running beside the restarted terminal service.",
+                    "Window {slot} is still open after {}s and {reason}; it keeps running beside the restarted background service.",
                     timeout.as_secs()
                 ),
             }
@@ -1058,10 +1058,10 @@ impl UiUpdateGuard {
                     .iter()
                     .map(|(slot, pid)| match pid {
                         Some(pid) => format!(
-                            "Window {slot} (pid {pid}) is still closing, so the terminal service was not restarted. To continue now, end it: kill {pid}, then run: cagents daemon start"
+                            "Window {slot} (pid {pid}) is still closing, so the background service was not restarted. To continue now, end it: kill {pid}, then run: cagents daemon start"
                         ),
                         None => format!(
-                            "Window {slot} is still closing, so the terminal service was not restarted. Once it exits, run: cagents daemon start"
+                            "Window {slot} is still closing, so the background service was not restarted. Once it exits, run: cagents daemon start"
                         ),
                     })
                     .collect();
@@ -1074,10 +1074,10 @@ impl UiUpdateGuard {
                 for (slot, pid) in &waiting {
                     match pid {
                         Some(pid) => eprintln!(
-                            "Window {slot} (pid {pid}) is still closing; the terminal service restarts as soon as it exits. To continue now, end it: kill {pid}"
+                            "Window {slot} (pid {pid}) is still closing; the background service restarts as soon as it exits. To continue now, end it: kill {pid}"
                         ),
                         None => eprintln!(
-                            "Window {slot} is still closing; the terminal service restarts as soon as it exits."
+                            "Window {slot} is still closing; the background service restarts as soon as it exits."
                         ),
                     }
                 }

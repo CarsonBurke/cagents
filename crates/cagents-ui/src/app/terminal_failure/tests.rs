@@ -267,12 +267,12 @@ fn each_missing_terminal_says_what_applies_to_it() {
         (
             TERMINAL_DAEMON_RESTARTED,
             "terminal_daemon_restarted",
-            after_check_consequence(&restarted),
+            &after_check_consequence(&restarted),
         ),
         (
             TERMINAL_SUPERSEDED,
             "terminal_superseded",
-            blocked_consequence(&restarted),
+            &blocked_consequence(&restarted),
         ),
     ] {
         let (mut app, card, _) = app_and_session();
@@ -663,6 +663,66 @@ fn a_pane_that_retry_cant_help_does_not_make_it_the_main_action() {
         let (mut app, card, _) = app_and_session();
         app.fail_runtime(card, message.into());
         assert_eq!(app.terminal_retry_is_blocked(card), blocked, "{message}");
+    }
+}
+#[test]
+fn a_pane_that_says_to_open_a_new_terminal_offers_one() {
+    let refused = || {
+        let (mut app, card, _) = app_and_session();
+        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+            unreachable!()
+        };
+        session.launch.program = "claude".into();
+        session.launch.arguments = vec![
+            "--resume".into(),
+            "a1b2c3d4-1111-4111-8111-123456789abc".into(),
+            "--unknown-option".into(),
+        ];
+        session.resume_hint =
+            Some(serde_json::json!({"version": 2, "recipe": session.launch}).to_string());
+        (app, card)
+    };
+    let shell = || {
+        let (app, card, _) = app_and_session();
+        (app, card)
+    };
+    for ((mut app, card), message, consequence, offered) in [
+        (shell(), TERMINAL_RETIRED, RETRY_BLOCKED_RETIRED, true),
+        (refused(), TERMINAL_SUPERSEDED, RETRY_BLOCKED_REFUSED, true),
+        (shell(), TERMINAL_SUPERSEDED, RETRY_BLOCKED_FRESH, false),
+    ] {
+        app.fail_runtime(card, message.into());
+        assert_eq!(app.terminal_details(card).unwrap().consequence, consequence);
+        assert_eq!(
+            rendered_button(&app, card, "Open new terminal"),
+            offered.then_some((true, None)),
+            "{consequence}"
+        );
+        // What stands in Retry's way can still go away.
+        assert_eq!(rendered_button(&app, card, "Retry"), Some((true, None)));
+    }
+}
+#[test]
+fn a_picker_is_named_wherever_retry_opens_one() {
+    let (mut app, card, _) = app_and_session();
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    session.launch.program = "claude".into();
+    session.launch.arguments = vec![
+        "--resume".into(),
+        "a1b2c3d4-1111-4111-8111-123456789abc".into(),
+    ];
+    session.resume_hint =
+        Some(serde_json::json!({"version": 2, "recipe": session.launch}).to_string());
+    for (message, launches) in [
+        (TERMINAL_DAEMON_RESTARTED, true),
+        (TERMINAL_SUPERSEDED, false),
+    ] {
+        app.fail_runtime(card, message.into());
+        let details = app.terminal_details(card).unwrap();
+        assert!(details.consequence.contains("opens Claude"), "{details:?}");
+        assert_eq!(details.expects_no_launch(), !launches);
     }
 }
 #[test]

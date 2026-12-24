@@ -581,8 +581,9 @@ pub enum Update {
         generation: u64,
         schedule: super::Schedule,
     },
-    /// The commands the provider runs in the background changed; see
-    /// [`super::Snapshot::background_commands`]. For the daemon alone, which
+    /// The commands the provider runs in the background changed, or what
+    /// ended there; see [`super::Snapshot::background_commands`] and
+    /// [`super::Snapshot::background_ends`]. For the daemon alone, which
     /// reads a retained helper's from its resident metadata.
     #[serde(skip)]
     BackgroundCommands(Vec<String>),
@@ -1166,6 +1167,8 @@ struct Actor {
     published_schedule: super::Schedule,
     /// The commands last published with [`Update::BackgroundCommands`].
     published_commands: Vec<String>,
+    /// The ends last published with them.
+    published_ends: Vec<crate::agent::background::End>,
     published_error: Option<String>,
     last_present: Instant,
     first_frame: bool,

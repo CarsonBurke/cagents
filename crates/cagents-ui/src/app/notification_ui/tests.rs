@@ -2609,6 +2609,32 @@ fn no_run_notice_opens_only_exact_read_only_receipt_and_keeps_unavailable_attent
     }
 }
 
+/// What an automation waits for is on its own page, not in the lifecycle
+/// entry that happens to be its newest.
+#[test]
+fn a_notice_that_paused_nothing_opens_the_automation() {
+    let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
+    drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
+    let generation = app.notification_ui.lifecycle_read.unwrap();
+    let mut page = exact_notice_page(id, sequence);
+    page.events[0].cause = crate::automations::LifecycleCause::Enabled;
+    page.events[0].actor = crate::automations::LifecycleActor::UserManagement;
+    page.events[0].enabled = true;
+    page.events[0].blocked = false;
+    drop(app.update_notifications(Action::LifecycleResolved {
+        generation,
+        result: Ok(page),
+    }));
+    assert!(
+        app.durable
+            .cards
+            .iter()
+            .any(|card| card.kind == CardKind::Automations && card.existence.is_open())
+    );
+    // Seeing the automation is seeing what it waits for.
+    assert!(app.notification_ui.acknowledged_for_test(notice));
+}
+
 #[test]
 fn lifecycle_notice_does_not_open_over_dirty_modal_or_changed_backend_and_old_generation() {
     for changed in [

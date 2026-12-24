@@ -1,0 +1,185 @@
+//! Runs of automations whose prompt was never sent. Nothing happened yet, so
+//! the same run is tried again rather than failed: its firing, its agent and,
+//! for a merge, its one start are all kept.
+
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+use super::{Registry, decode, encode, read_automation, read_firing, still_current, write_firing};
+use crate::{
+    agent_execution::{Accepted, Agent, Origin, Run, State},
+    automations::{AWAITING_RETRY, Firing},
+};
+
+/// The run of an active firing that waits for its scheduler to send it.
+pub(crate) struct Unsent {
+    pub accepted: Accepted,
+    /// Whether its automation would still start it. One that would not is
+    /// cancelled when it is dispatched.
+    pub current: bool,
+}
+
+impl Registry {
+    /// Takes back the dispatch of a run that could not start for `why`,
+    /// before its prompt was sent, for its scheduler to try again. False
+    /// where the run is not an automation's to try again: it did start, its
+    /// agent was closed or taken over, or its automation changed.
+    pub(in crate::host) fn take_back_unsent_automation_run(
+        &mut self,
+        run: &Run,
+        why: &str,
+    ) -> Result<bool, String> {
+        if run.state != State::Accepted
+            || run.started_ms.is_some()
+            || !self.agent_dispatch_is_authorized(run.agent, run.id)?
+        {
+            return Ok(false);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let Some(mut firing) = firing_of(&tx, run)? else {
+            return Ok(false);
+        };
+        let automation = read_automation(&tx, firing.automation)?;
+        // A prompt somebody waits on an answer for is not worth a late one;
+        // the next prompt starts a run of its own.
+        if automation.active_firing != Some(firing.id)
+            || automation.blocked.is_some()
+            || automation.definition.when.answers_prompts()
+            || !still_current(&automation, &firing)
+            || super::agent_closed(&tx, run.agent)?
+            || super::super::execution::run_was_held(&tx, run.id)?
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM agent_dispatches WHERE run=?1",
+            [run.id.to_string()],
+        )
+        .map_err(|error| error.to_string())?;
+        say(&tx, &mut firing, why)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
+    /// The run of `firing`, where it waits for its scheduler to send it. One
+    /// that waits for its account goes on from the agent's queue instead.
+    pub(crate) fn unsent_automation_run(&self, firing: &Firing) -> Result<Option<Unsent>, String> {
+        let Some(id) = firing.run else {
+            return Ok(None);
+        };
+        if !self.agent_run_is_queued(id)? || super::super::execution::run_was_held(&self.db, id)? {
+            return Ok(None);
+        }
+        let run = self.agent_run(id)?;
+        let agent = self.agent(run.agent)?;
+        if agent.closed || run.started_ms.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(Unsent {
+            accepted: Accepted {
+                agent,
+                run,
+                created: true,
+            },
+            current: still_current(&read_automation(&self.db, firing.automation)?, firing),
+        }))
+    }
+
+    /// Has a firing whose run is still unsent say what keeps it.
+    pub(crate) fn unsent_firing_says(
+        &mut self,
+        firing: uuid::Uuid,
+        why: &str,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut firing = read_firing(&tx, firing)?;
+        if firing.state != crate::automations::FiringState::Accepted {
+            return Ok(());
+        }
+        say(&tx, &mut firing, why)?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
+    /// Lets go of the conversation of an automation's agent that ended before
+    /// anything was sent to it, so the agent's first run can start in a new
+    /// one: there is nothing in the old one to reopen. `None` where the agent
+    /// had any other run, or its conversation changed.
+    pub(in crate::host) fn forget_unused_conversation(
+        &mut self,
+        accepted: &Accepted,
+    ) -> Result<Option<Agent>, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let id = accepted.agent.id.to_string();
+        let mut agent: Agent = decode(
+            &tx.query_row("SELECT record FROM agents WHERE id=?1", [&id], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|error| error.to_string())?,
+        )?;
+        let unused: bool = tx
+            .query_row(
+                "SELECT count(*)=1 AND NOT EXISTS(SELECT 1 FROM agent_policies
+                     WHERE agent=?1 AND interactive=1)
+                 FROM agent_runs WHERE agent=?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if !unused
+            || accepted.run.started_ms.is_some()
+            || !matches!(agent.origin, Origin::Automation { .. })
+            || agent.closed
+            || agent.session != accepted.agent.session
+        {
+            return Ok(None);
+        }
+        super::super::views::hide_automation_pane(&tx, &agent)?;
+        agent.session = None;
+        agent.console = None;
+        tx.execute(
+            "UPDATE agents SET record=?2,session_id=NULL WHERE id=?1",
+            params![id, encode(&agent)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+            .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(Some(agent))
+    }
+}
+
+fn firing_of(db: &Connection, run: &Run) -> Result<Option<Firing>, String> {
+    db.query_row(
+        "SELECT record FROM automation_firings WHERE run_id=?1",
+        [run.id.to_string()],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|error| error.to_string())?
+    .map(|record| decode(&record))
+    .transpose()
+}
+
+fn say(tx: &Transaction<'_>, firing: &mut Firing, why: &str) -> Result<(), String> {
+    let mut diagnostic = format!("{AWAITING_RETRY}: {why}");
+    crate::agent_execution::truncate(
+        &mut diagnostic,
+        crate::agent_execution::MAX_DIAGNOSTIC_BYTES,
+    );
+    if firing.diagnostic.as_ref() == Some(&diagnostic) {
+        return Ok(());
+    }
+    firing.diagnostic = Some(diagnostic);
+    write_firing(tx, firing)?;
+    tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+        .map(drop)
+        .map_err(|error| error.to_string())
+}

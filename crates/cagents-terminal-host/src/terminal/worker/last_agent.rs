@@ -112,12 +112,34 @@ impl LastAgent {
     }
 }
 
+/// Whether `found` names a conversation its agent is known to have left.
+///
+/// A command line never changes, so what it says of a conversation is all
+/// there is until the agent shows another, or that it is in none that is
+/// saved. Once `last` says something else of the same process, an agent on
+/// its way out, which has let go of that evidence, can't bring back the
+/// conversation it was started in.
+pub(super) fn names_a_conversation_it_left(
+    last: Option<(&str, &AgentProcessIdentity)>,
+    found: Option<&str>,
+    source: HintSource,
+) -> bool {
+    last.zip(found).is_some_and(|((last, process), found)| {
+        !source.shown
+            && *process == source.process
+            && last != found
+            && recipe_from_hint(found).is_some()
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{LastAgent, LastAgentHint};
+    use super::{LastAgent, LastAgentHint, names_a_conversation_it_left};
     use crate::model::{
         LaunchRecipe,
-        agent_recovery::{AgentProcessIdentity, HintSource, observed_hint_from_launch},
+        agent_recovery::{
+            AgentProcessIdentity, HintSource, observed_hint_from_launch, recipe_from_hint,
+        },
     };
 
     fn hint(arguments: &[&str]) -> String {
@@ -144,6 +166,35 @@ mod tests {
 
     fn look(last: &mut LastAgent, hint: &str, source: HintSource) {
         last.look(Some(source.process), Some((hint, source)));
+    }
+
+    #[test]
+    fn a_leaving_agent_does_not_bring_back_the_conversation_it_was_started_in() {
+        let launched = hint(&["--conversation", "45b36806-695e-4c11-a704-bccc3406e757"]);
+        let shown = hint(&["--conversation", "5f0f4c3e-0b0b-4b7e-9d1c-3a0f7d1f7a55"]);
+        let cleared = serde_json::json!({
+            "version": 2,
+            "recipe": recipe_from_hint(&launched).unwrap(),
+        })
+        .to_string();
+        let agent = source(7, 5, false).process;
+        let left = |last: &str, found: &str, source| {
+            names_a_conversation_it_left(Some((last, &agent)), Some(found), source)
+        };
+        for last in [&cleared, &shown] {
+            assert!(left(last, &launched, source(7, 5, false)));
+            // It went back there itself.
+            assert!(!left(last, &launched, source(7, 5, true)));
+            // Another agent was started there.
+            assert!(!left(last, &launched, source(8, 5, false)));
+        }
+        assert!(!left(&launched, &launched, source(7, 5, false)));
+        assert!(!left(&launched, &cleared, source(7, 5, false)));
+        assert!(!names_a_conversation_it_left(
+            None,
+            Some(&launched),
+            source(7, 5, false)
+        ));
     }
 
     #[test]
