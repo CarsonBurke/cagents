@@ -10,7 +10,7 @@ use crate::{
         cache::{Cache, RoutingEntry},
         capacity, forecasts,
         home::Homes,
-        observations::CatalogObservation,
+        observations::{CatalogObservation, passed_over},
         probe,
         registry::{Registry, Store, released_sign_in},
         reported_limits::ReportedLimits,
@@ -1059,6 +1059,16 @@ impl AccountSelection {
             model,
             reasoning_effort,
         )
+    }
+
+    /// Which of `among` are known not to offer `model` where another is known
+    /// to.
+    pub(in crate::host) fn lacking(&self, among: &[Account], model: Option<&str>) -> Vec<bool> {
+        let offers: Vec<_> = among
+            .iter()
+            .map(|account| self.reading(account)?.offers(model?, self.now))
+            .collect();
+        passed_over(&offers)
     }
 
     /// The model `account` runs work in `directory` on that names none, where

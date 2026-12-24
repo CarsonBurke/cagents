@@ -110,16 +110,29 @@ fn place(accounts: &AccountSelection, spec: &Spec, allowed: &Accounts) -> Placed
             // One that isn't the login it was chosen as, or is on a key now,
             // takes nothing over from the others. Chosen alone it still runs.
             let alone = placed.among.len() == 1 && placed.refused.is_empty();
-            for account in &placed.among {
-                if !alone && accounts.replaced(account) {
-                    placed.refused.push((Some(account.id()), None));
-                    continue;
-                }
-                match stop(accounts, spec, account) {
-                    Some(stop) => placed.refused.push((Some(account.id()), Some(stop))),
-                    None => open.push(account.clone()),
+            let (replaced, chosen): (Vec<_>, Vec<_>) = placed
+                .among
+                .iter()
+                .cloned()
+                .partition(|account| !alone && accounts.replaced(account));
+            placed
+                .refused
+                .extend(replaced.iter().map(|account| (Some(account.id()), None)));
+            // An account that is out still shows that the model is offered, so
+            // the others don't start without it. Why that one is out helps more
+            // than that they lack the model, so it is recorded first.
+            let lacks = accounts.lacking(&chosen, spec.model.as_deref());
+            let mut lacking = Vec::new();
+            for (account, lacks) in chosen.into_iter().zip(lacks) {
+                if lacks {
+                    lacking.push((Some(account.id()), Some(AdmissionBlock::ModelNotOffered)));
+                } else if let Some(stop) = stop(accounts, spec, &account) {
+                    placed.refused.push((Some(account.id()), Some(stop)));
+                } else {
+                    open.push(account);
                 }
             }
+            placed.refused.append(&mut lacking);
             placed.selected = accounts.decide_among(
                 &open,
                 spec.model.as_deref(),
@@ -931,6 +944,93 @@ mod tests {
         }
         // Neither stands in for the other: one of them is billed for each use.
         assert!(run(vec![another.id(), key.id()]).is_err());
+    }
+
+    /// Only the account that is out lists the command's model. The other one
+    /// has room but would refuse it.
+    #[test]
+    fn a_command_does_not_start_on_a_chosen_account_without_its_model() {
+        let fixture = crate::fixture_tempdir().unwrap();
+        let store = registry::Store::at(fixture.path().join("registry"));
+        let cache = cache::Cache::at(fixture.path().join("cache"));
+        let lists_it = linked(&store, fixture.path(), Provider::Claude, 1);
+        let lacks_it = linked(&store, fixture.path(), Provider::Claude, 2);
+        // The cache drops a list as old as `NOW`. Resets are in whole seconds.
+        let now = crate::chat::now_ms().unwrap() / 1_000 * 1_000;
+        measured(&cache, &lists_it, UsageStatus::Ok, 0.2, 1.0, now);
+        measured(&cache, &lacks_it, UsageStatus::Ok, 0.2, 0.0, now);
+        for (account, models) in [
+            (&lists_it, &["fable", "sonnet"][..]),
+            (&lacks_it, &["sonnet"][..]),
+        ] {
+            let catalog = cache::Catalog {
+                models: models
+                    .iter()
+                    .map(|id| crate::chat::Model {
+                        id: (*id).into(),
+                        label: (*id).into(),
+                        reasoning: Vec::new(),
+                    })
+                    .collect(),
+                observed_at: now,
+                default_model: None,
+                reasoning_defaults: Default::default(),
+            };
+            cache
+                .store_account_catalog(
+                    &account.cache_key().unwrap(),
+                    account.provider,
+                    None,
+                    cache::CatalogObservation {
+                        probed: true,
+                        ..catalog.into()
+                    },
+                )
+                .unwrap();
+        }
+        let accounts = AccountSelection::load(store, None, Some(cache), now).unwrap();
+        let mut command = definition(
+            vec![
+                variant(Provider::Claude, None),
+                variant(Provider::Claude, None),
+            ],
+            Accounts::Pinned(vec![lacks_it.id(), lists_it.id()]),
+        );
+        command.variants[0].model = Some("fable".into());
+        command.variants[1].model = Some("sonnet".into());
+        let Selection { spec, decision, .. } =
+            select_from(&command, &target(), None, None, &accounts).unwrap();
+        assert_eq!(spec.model.as_deref(), Some("sonnet"));
+        let reset_ms = now + 86_400_000;
+        let refused: Vec<_> = decision
+            .refused
+            .into_iter()
+            .map(|refused| (refused.account, refused.reason))
+            .collect();
+        assert_eq!(
+            refused,
+            [
+                (
+                    Some(lists_it.id()),
+                    RefusalReason::Limited {
+                        reset_ms: Some(reset_ms),
+                    },
+                ),
+                (Some(lacks_it.id()), RefusalReason::ModelNotOffered),
+            ]
+        );
+
+        command.variants.truncate(1);
+        assert_eq!(
+            select_from(&command, &target(), None, None, &accounts),
+            Err(RunError::NoEligibleAccount {
+                earliest: Some(AccountReset {
+                    provider: Provider::Claude,
+                    account: lists_it.id(),
+                    reset_ms,
+                }),
+            })
+        );
     }
 
     /// The default account's own model is Fable, which both have used up. The

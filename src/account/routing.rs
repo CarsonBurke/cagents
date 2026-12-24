@@ -1464,7 +1464,8 @@ fn pass_over_for_model(
 
 /// The account among those someone chose for this work, `among`, that has the
 /// most room for it, and the first of them where nothing tells them apart.
-/// Leave out the ones known to refuse the work. `None` only without any.
+/// Leave out the ones known to refuse the work or to lack its model. `None`
+/// only without any.
 #[cfg(feature = "host")]
 #[allow(clippy::too_many_arguments)]
 pub fn select_among<'e>(
@@ -1478,12 +1479,10 @@ pub fn select_among<'e>(
     model: Option<&str>,
     reasoning_effort: Option<&str>,
 ) -> Option<Selected> {
-    let mut candidates = among.to_vec();
-    pass_over_for_model(&mut candidates, entries, now, model);
-    let first = candidates.first()?.clone();
-    if candidates.len() > 1
+    let first = among.first()?.clone();
+    if among.len() > 1
         && let Some(best) = best(
-            &candidates,
+            among,
             entries,
             load,
             expected_subagents,
