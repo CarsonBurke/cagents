@@ -13416,6 +13416,7 @@ fn notification_callback_sees_the_failed_result_diagnosis() {
 fn a_follow_up_stops_the_turn_under_way_unless_the_person_queued_a_message() {
     let mut adapter = Claude {
         ready: true,
+        async_input: true,
         ..Claude::default()
     };
     assert!(adapter.interrupt_interactive_turn().is_err());
