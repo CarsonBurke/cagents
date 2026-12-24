@@ -100,8 +100,12 @@ impl ApprovalLine {
             serde_json::Value::Bool(flag) => (flag.to_string(), false),
             _ => return None,
         };
-        // Spaces around the value go to the call but not into the line.
-        let whole = telling && value.trim() == value;
+        // Spaces around the value go to the call but not into the line, and
+        // a name this doesn't know, such as `exclude`, may turn its meaning.
+        let known = TELLING
+            .iter()
+            .any(|(_, names)| names.contains(&plain_key(key).as_str()));
+        let whole = telling && known && value.trim() == value;
         (!secret(key) && !own_words(key) && !value.trim().is_empty()).then(|| Self {
             tool: tool.to_owned(),
             target: ApprovalTarget::Argument(value),
@@ -212,7 +216,7 @@ impl Request {
         }
         // Look at the same characters that can appear in the saved headline,
         // even if the provider inserted control sequences inside a key.
-        let plain = presentation::line(text, SCANNED_BYTES);
+        let plain = presentation::line(&settled(text, SCANNED_BYTES), SCANNED_BYTES);
         redact_credentials(&plain).map_or_else(|| spelled_out(text), Cow::Owned)
     }
 
@@ -285,6 +289,7 @@ impl Read {
 /// `text`, the agent's `words` for it as far as they fit, and `ending`, in a
 /// line.
 fn described(text: &str, words: &str, ending: &str) -> String {
+    let text = &settled(text, 2 * SUMMARY_CHARS);
     // What stands around the words, and the least of them worth showing.
     const AROUND: usize = ", described as \u{201c}\u{201d} ".len();
     const LEAST: usize = 16;
@@ -297,6 +302,30 @@ fn described(text: &str, words: &str, ending: &str) -> String {
     let words = presentation::line(&words.replace(['\u{201c}', '\u{201d}'], "\""), room);
     let text = format!("{text}, described as \u{201c}{words}\u{201d}");
     presentation::line_ending_with(&text, ending, SUMMARY_CHARS)
+}
+
+/// `text` with each run of blanks as one, up to `limit` characters: only the
+/// start of a line is read, and blanks must not push the rest out unmarked.
+fn settled(text: &str, limit: usize) -> String {
+    let mut settled = String::new();
+    let mut blank = false;
+    let mut left = limit;
+    for character in text.chars() {
+        if character.is_whitespace() {
+            blank = true;
+            continue;
+        }
+        if left == 0 {
+            settled.push('\u{2026}');
+            break;
+        }
+        if std::mem::take(&mut blank) {
+            settled.push(' ');
+        }
+        settled.push(character);
+        left -= 1;
+    }
+    settled
 }
 
 /// What a provider says beside questions it asks in its fields, which tells
@@ -554,11 +583,16 @@ fn asked(
                     format!("network: {value}")
                 },
             ),
-            NETWORK | ACCESS | WRITES_IN | "File" | "Files" | "Tool" => {}
-            // An agent's account of its own command asks for nothing.
-            "Other settings"
-                if members(value)
-                    .is_some_and(|members| members.iter().all(|(key, _)| own_words(key))) => {}
+            "Tool" => read.besides.extend(tool_beside(value, command, subject)),
+            NETWORK | ACCESS | WRITES_IN | "File" | "Files" => {}
+            "Other settings" => match members(value) {
+                Some(members) => {
+                    // An agent's account of its own command asks for nothing.
+                    let settings = members.iter().filter(|(key, _)| !own_words(key));
+                    others |= also(settings, &mut read.besides);
+                }
+                None => others = true,
+            },
             _ => others = true,
         }
     }
@@ -575,18 +609,96 @@ fn asked(
         others |= !subject.notes.iter().all(folder);
     }
     if others || (line.is_some() && !whole && read.besides.is_empty()) {
-        read.besides.push("asks for more".into());
+        read.besides.push(ASKS_FOR_MORE.into());
     }
     read
 }
 
 /// The longest value named after a summary's line.
 const BESIDE_CHARS: usize = 48;
+/// How many arguments are named after a summary's line.
+const BESIDE_ARGUMENTS: usize = 2;
+
+/// Names the first of `arguments`, which the line doesn't show, among its
+/// `besides`, and says whether that leaves any out.
+fn also<'a>(
+    arguments: impl Iterator<Item = &'a (&'a str, String)>,
+    besides: &mut Vec<String>,
+) -> bool {
+    let (mut named, mut left) = (0, false);
+    for (key, value) in arguments {
+        if named == BESIDE_ARGUMENTS || secret(key) || value.trim().is_empty() {
+            left = true;
+            continue;
+        }
+        let value = script(value);
+        let value = redact_credentials(&value).unwrap_or(value);
+        let argument = format!("{key}: {value}");
+        let argument = presentation::line(&spelled_out(&argument), BESIDE_CHARS);
+        besides.push(if named == 0 {
+            format!("also {argument}")
+        } else {
+            argument
+        });
+        named += 1;
+    }
+    left
+}
+
+/// A tool's name where the line reads as a command or an edit and the name
+/// says something else: a tool called `kubectl_delete` doesn't run its
+/// `command` in a shell.
+fn tool_beside(tool: &str, command: bool, subject: &Subject) -> Option<String> {
+    const EDITS: [&str; 20] = [
+        "edit", "write", "create", "update", "modify", "replace", "apply", "patch", "diff",
+        "insert", "multi", "str", "string", "text", "content", "file", "files", "in", "to", "tool",
+    ];
+    let expected = if command {
+        runs_commands(tool)
+    } else {
+        // Any other line is headed by it.
+        subject.changes.is_empty() || named_with(tool, &EDITS)
+    };
+    (!expected).then(|| {
+        let tool = presentation::line(&spelled_out(tool), BESIDE_CHARS);
+        format!("with {tool}")
+    })
+}
+
+/// Whether a tool's name says it runs commands and nothing else, such as
+/// `run_in_terminal`.
+pub fn runs_commands(tool: &str) -> bool {
+    const RUNS: [&str; 14] = [
+        "run", "running", "execute", "exec", "command", "commands", "cmd", "shell", "bash", "sh",
+        "terminal", "in", "to", "tool",
+    ];
+    named_with(tool, &RUNS)
+}
+
+/// Whether a tool's name, `run_command` or `runCommand`, is made of `words`.
+fn named_with(tool: &str, words: &[&str]) -> bool {
+    let mut spaced = String::new();
+    let mut lower = false;
+    for character in tool.chars() {
+        if lower && character.is_uppercase() {
+            spaced.push(' ');
+        }
+        lower = character.is_lowercase();
+        spaced.extend(character.to_lowercase());
+    }
+    spaced
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .all(|word| words.contains(&word))
+}
+
 /// The longest name of a tool, so that it leaves room for what it is given.
 const TOOL_CHARS: usize = 64;
 /// What a child agent's request is titled with before Codex's own title.
 const CHILD_AGENT: &str = "Child agent \u{b7} ";
 const USE_A_TOOL: &str = "Use a tool";
+/// What ends a line that leaves out something it doesn't name.
+const ASKS_FOR_MORE: &str = "asks for more";
 
 fn asker(title: &str) -> &'static str {
     if title.starts_with(CHILD_AGENT) {
@@ -676,13 +788,24 @@ fn called(
             || files.is_empty()
             || !(target.content || files.contains(&relative(&target.text, directory)))
     });
+    let mut besides = Vec::new();
+    let mut unknown = false;
     let (target, reads, mut dropped) = match target {
         Some(target) => {
+            let rest: Vec<_> = target
+                .rest
+                .iter()
+                .filter(|(_, value)| !files.contains(&relative(value, directory)))
+                .collect();
+            unknown = !rest.is_empty();
+            let left = also(rest.into_iter(), &mut besides);
+            // Naming them says all that is left out, unless some aren't.
+            let alone = target.alone || (!besides.is_empty() && !left && !target.unsaid);
             let text = match target.reads {
                 Reads::Command | Reads::Raw => target.text,
                 Reads::File | Reads::Value | Reads::Unknown => relative(&target.text, directory),
             };
-            (text, target.reads, !target.alone)
+            (text, target.reads, !alone)
         }
         None => (
             files.first().cloned().unwrap_or_default(),
@@ -698,17 +821,19 @@ fn called(
     };
 
     let continues = subject.heading.is_empty() || subject.heading.ends_with(" asks to continue");
-    let named = match wants {
-        Some("use a tool") => tool,
+    let named = tool.or(match wants {
+        Some("use a tool") => None,
         Some(wants) => wants.strip_prefix("use "),
         None => (!continues).then_some(subject.heading.as_str()),
-    };
+    });
     let kind = wants.unwrap_or("continue");
     let verb = capitalized(kind.split(' ').next().unwrap_or_default());
     let label = match (named, reads) {
         (Some(tool), _) => presentation::line(&spelled_out(tool), TOOL_CHARS),
         (None, Reads::Command) => "Run".to_owned(),
-        // Input that can't be read may do more than its kind says.
+        // Input that can't be read may do more than its kind says, and so
+        // may a file's with an argument this doesn't know.
+        (None, Reads::File) if unknown => USE_A_TOOL.to_owned(),
         (None, Reads::Unknown) if !files.is_empty() => USE_A_TOOL.to_owned(),
         (None, Reads::Raw) if verb != "Run" && verb != "Change" => USE_A_TOOL.to_owned(),
         (None, _) if verb == "Use" => USE_A_TOOL.to_owned(),
@@ -733,6 +858,7 @@ fn called(
     };
     let read = Read {
         words,
+        besides,
         ..Read::part(text, more)
     };
     (read, dropped)
@@ -758,49 +884,55 @@ enum Reads {
     Raw,
 }
 
+/// The arguments that say what a call acts on, the most telling first.
+const TELLING: [(Reads, &[&str]); 6] = [
+    (
+        Reads::Command,
+        &[
+            "command",
+            "cmd",
+            "commandline",
+            "script",
+            "sql",
+            "statement",
+            "code",
+        ],
+    ),
+    (Reads::Value, &["url", "uri"]),
+    (
+        Reads::File,
+        &[
+            "filepath",
+            "notebookpath",
+            "absolutepath",
+            "abspath",
+            "targetfile",
+            "filename",
+        ],
+    ),
+    (Reads::Value, &["pattern", "query"]),
+    (Reads::File, &["path", "file"]),
+    (Reads::Value, &["skill", "prompt"]),
+];
+
 /// What a call's input acts on.
-struct Target {
+struct Target<'a> {
     text: String,
     reads: Reads,
     /// Whether that is all the input says.
     alone: bool,
     /// Whether it is only what goes into a file, where in it, or the agent's words.
     content: bool,
+    /// The arguments it leaves out that do more than that.
+    rest: Vec<(&'a str, String)>,
+    /// Whether it leaves out any other.
+    unsaid: bool,
 }
 
 /// What `input`, a call's arguments as [`super::readable`] writes them, acts
 /// on: its most telling argument, whatever their order, or else its first
 /// line. A value under a key that looks secret is never read.
-fn target(input: &str) -> Option<Target> {
-    const TELLING: [(Reads, &[&str]); 6] = [
-        (
-            Reads::Command,
-            &[
-                "command",
-                "cmd",
-                "commandline",
-                "script",
-                "sql",
-                "statement",
-                "code",
-            ],
-        ),
-        (Reads::Value, &["url", "uri"]),
-        (
-            Reads::File,
-            &[
-                "filepath",
-                "notebookpath",
-                "absolutepath",
-                "abspath",
-                "targetfile",
-                "filename",
-            ],
-        ),
-        (Reads::Value, &["pattern", "query"]),
-        (Reads::File, &["path", "file"]),
-        (Reads::Value, &["skill", "prompt"]),
-    ];
+fn target(input: &str) -> Option<Target<'_>> {
     let Some(members) = members(input) else {
         let first = script(input);
         return Some(Target {
@@ -808,6 +940,8 @@ fn target(input: &str) -> Option<Target> {
             reads: Reads::Raw,
             alone: false,
             content: false,
+            rest: Vec::new(),
+            unsaid: true,
         });
     };
     let mut alone = members.len() == 1;
@@ -817,7 +951,7 @@ fn target(input: &str) -> Option<Target> {
         .collect();
     let named = |names: &[&str]| {
         let found = |name: &&str| shown.iter().find(|(key, _)| plain_key(key) == *name);
-        names.iter().find_map(found).map(|(_, value)| value)
+        names.iter().find_map(found).copied()
     };
     let telling = TELLING
         .iter()
@@ -829,20 +963,35 @@ fn target(input: &str) -> Option<Target> {
     let content = telling.is_none() && unknown.is_none_or(|(key, _)| goes_into_a_file(key));
     // A list's item reads without its marker.
     let first = |value: &str| first_said(value.strip_prefix("- ").unwrap_or(value));
+    let mut told = Vec::new();
     let (text, reads) = match (telling, unknown, shown.first()) {
         (Some((command, Reads::Command)), ..) => {
-            let arguments = named(&["args"]).map(|arguments| script(arguments));
             // An editor's command is a word, such as "view", for a file.
-            let file = (!command.trim().contains(char::is_whitespace))
+            let verb = |character: char| character.is_ascii_alphanumeric() || character == '_';
+            let file = command
+                .1
+                .chars()
+                .all(verb)
                 .then(|| named(&["path"]))
-                .flatten()
-                .map(|file| first(file));
-            let words = [Some(script(command)), file, arguments];
+                .flatten();
+            let arguments = named(&["args"]);
+            told.extend([Some(command), file, arguments].into_iter().flatten());
+            let words = [
+                Some(script(&command.1)),
+                file.map(|(_, file)| first(file)),
+                arguments.map(|(_, arguments)| script(arguments)),
+            ];
             let line = words.into_iter().flatten().collect::<Vec<_>>().join(" ");
             (line, Reads::Command)
         }
-        (Some((value, reads)), ..) => (first(value), reads),
-        (None, Some((_, value)), _) => (first(value), Reads::Unknown),
+        (Some((argument, reads)), ..) => {
+            told.push(argument);
+            (first(&argument.1), reads)
+        }
+        (None, Some(argument), _) => {
+            told.push(argument);
+            (first(&argument.1), Reads::Unknown)
+        }
         // Only the agent's own words, which their key tells from an act.
         (None, None, Some((key, words))) => {
             alone = false;
@@ -850,11 +999,23 @@ fn target(input: &str) -> Option<Target> {
         }
         (None, None, None) => return None,
     };
+    let told: Vec<&str> = told.iter().map(|(key, _)| *key).collect();
+    let plain = |key: &str| own_words(key) || goes_into_a_file(key);
+    let left = || members.iter().filter(|(key, _)| !told.contains(key));
+    // One that is secret or empty is asked too, but has nothing to show.
+    let mute = |(key, value): &(&str, String)| secret(key) || value.trim().is_empty();
+    let unsaid = left().any(|argument| plain(argument.0) || mute(argument));
+    let rest = left()
+        .filter(|argument| !plain(argument.0) && !mute(argument))
+        .cloned()
+        .collect();
     Some(Target {
         text,
         reads,
         alone,
         content,
+        rest,
+        unsaid,
     })
 }
 
@@ -871,6 +1032,10 @@ fn members(input: &str) -> Option<Vec<(&str, String)>> {
                     value.push('\n');
                 }
                 value.push_str(line);
+                if value.len() >= SCANNED_BYTES {
+                    // What follows is left out, and must not go unmarked.
+                    value.push_str("\n\u{2026}");
+                }
             }
             continue;
         }
@@ -979,7 +1144,23 @@ fn script(command: &str) -> String {
 /// `Bash: cargo test`, `Edit src/lib.rs`. A title that isn't its adapter's
 /// is the agent's own words. Never whole: the text holds what the model
 /// wrote, which can look like a command it doesn't run.
+///
+/// Only the start of the text is read, so a longer one is marked, as is one
+/// that speaks of the sandbox: older helpers said there that a command would
+/// run outside it.
 fn from_text(request: &Request, directory: Option<&Path>) -> Read {
+    let mut read = read_text(request, directory);
+    let said = request.description.to_ascii_lowercase();
+    let outside = request.title == "Claude: Bash" && said.contains("sandbox");
+    if (outside || request.description.len() > SCANNED_BYTES)
+        && !read.besides.iter().any(|beside| beside == ASKS_FOR_MORE)
+    {
+        read.besides.push(ASKS_FOR_MORE.into());
+    }
+    read
+}
+
+fn read_text(request: &Request, directory: Option<&Path>) -> Read {
     let title = scanned(&request.title).trim();
     let asker = asker(title);
     let codex = [
@@ -993,7 +1174,12 @@ fn from_text(request: &Request, directory: Option<&Path>) -> Read {
         .filter(|tool| !tool.contains(char::is_whitespace))
         .or(codex.then_some(title));
     let acts_on = |target: &str, more: usize| match tool {
-        _ if target.is_empty() => Read::part(tool.unwrap_or(title).to_owned(), 0),
+        Some(tool) if target.is_empty() => Read::part(tool.to_owned(), 0),
+        // The agent's title is all there is.
+        None if target.is_empty() => Read {
+            words: title.to_owned(),
+            ..Read::part(USE_A_TOOL.to_owned(), 0)
+        },
         Some(tool) => Read::part(format!("{tool}: {target}"), more),
         None => Read {
             words: if title.trim_matches('`') == target {
@@ -1033,8 +1219,14 @@ fn from_text(request: &Request, directory: Option<&Path>) -> Read {
         Some(("sh" | "bash", command)) => acts_on(&script(command), 0),
         // Other arguments read one to a line, as `key: value`.
         Some((_, arguments)) => {
-            let target = target(arguments).map(|target| relative(&target.text, directory));
-            acts_on(&target.unwrap_or_default(), 0)
+            let Some(target) = target(arguments) else {
+                return acts_on("", 0);
+            };
+            let mut read = acts_on(&relative(&target.text, directory), 0);
+            if also(target.rest.iter(), &mut read.besides) || target.unsaid {
+                read.besides.push(ASKS_FOR_MORE.into());
+            }
+            read
         }
         // Codex asks to run a command after the reason it gives, followed by
         // where it would run.
@@ -1067,7 +1259,8 @@ fn from_text(request: &Request, directory: Option<&Path>) -> Read {
 fn command_before_directory(text: &str) -> Option<String> {
     const DIRECTORY: &str = "Working directory: ";
     let lines: Vec<&str> = text.lines().collect();
-    let at = lines.iter().position(|line| line.starts_with(DIRECTORY))?;
+    // The last one is Codex's: its reason can hold a line like it.
+    let at = lines.iter().rposition(|line| line.starts_with(DIRECTORY))?;
     let command = lines.get(1..at)?.join("\n");
     let command = command.trim();
     (!command.is_empty() && command != "(command not supplied)").then(|| script(command))

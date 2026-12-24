@@ -47,7 +47,7 @@ pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CH
 pub use request_summary::{
     ApprovalLine, ApprovalTarget, CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION,
     CODEX_QUESTION_WAITING, CONFIRM, QUESTION_WAITING, RequestReading, RequestSummary,
-    SUMMARY_CHARS, redact_credentials,
+    SUMMARY_CHARS, redact_credentials, runs_commands,
 };
 pub use schedule::{Schedule, ScheduledJob, Wakeup};
 pub use subject::{Detail, Subject};

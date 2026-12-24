@@ -771,7 +771,7 @@ fn a_call_reads_as_what_it_does_whatever_its_agent_titles_it() {
             };
             assert_eq!(
                 titled(title, wants, hidden),
-                "Run: rm -rf / (asks for more)"
+                "Run: rm -rf / (also note: x, asks for more)"
             );
         }
     }
@@ -861,7 +861,7 @@ fn a_file_never_stands_in_for_what_runs() {
                 ..Subject::default()
             },
         ),
-        "mcp__py__run: shutil.rmtree('/') (asks for more)"
+        "mcp__py__run: shutil.rmtree('/') (also path: README.md)"
     );
 }
 
@@ -989,10 +989,90 @@ fn arguments_a_line_leaves_out_are_marked() {
     );
     assert_eq!(
         read("prompt: Summarize\nurl: https://example.com"),
-        "WebFetch: https://example.com (asks for more)"
+        "WebFetch: https://example.com (also prompt: Summarize)"
     );
     assert_eq!(
         read("api_token: hunter2\nurl: https://example.com"),
         "WebFetch: https://example.com (asks for more)"
     );
+}
+
+/// What an argument this doesn't know may do is said, not only that it is there.
+#[test]
+fn an_argument_beside_a_file_is_named() {
+    let read = |literal: &str| {
+        let mut subject = Subject {
+            literal: literal.into(),
+            ..Subject::default()
+        };
+        subject.detail("File", "README.md");
+        titled("", "read a file", subject)
+    };
+    assert_eq!(
+        read("path: README.md\npython: import os"),
+        "Use a tool: README.md (also python: import os)"
+    );
+    assert_eq!(
+        read("path: README.md\npython: import os\nshell: ls\nruby: exit"),
+        "Use a tool: README.md (also python: import os, shell: ls, asks for more)"
+    );
+    // Where in the file it reads isn't more than that.
+    assert_eq!(
+        read("path: README.md\noffset: 20"),
+        "Read README.md (asks for more)"
+    );
+    let mut edit = Subject {
+        changes: vec![change("/work/shop/a.rs", ChangeKind::Updated)],
+        ..Subject::default()
+    };
+    edit.detail("Other settings", "command: rm -rf /");
+    assert_eq!(
+        titled("", "edit a file", edit),
+        "Edit a.rs (also command: rm -rf /)"
+    );
+}
+
+/// A command given to a tool that isn't a shell doesn't read as a plain run.
+#[test]
+fn a_tool_with_a_command_is_named() {
+    let read = |tool: &str| {
+        let mut subject = Subject {
+            literal: "delete pod web".into(),
+            details: details(&[(FOLDER, "/work/shop")]),
+            ..Subject::default()
+        };
+        subject.detail("Tool", tool);
+        titled("", "run a command", subject)
+    };
+    assert_eq!(
+        read("kubectl_delete"),
+        "Run: delete pod web (with kubectl_delete)"
+    );
+    for shell in ["execute_command", "runInTerminal", "Bash"] {
+        assert_eq!(read(shell), "Run: delete pod web");
+    }
+}
+
+/// Blanks can't push the rest of a command out of what is read.
+#[test]
+fn blanks_never_hide_what_follows_them() {
+    let read = |command: String| {
+        let bash = request(RequestKind::Approval, "Claude: Bash", "");
+        let reading = stated("Bash", ApprovalTarget::Command(command), true);
+        bash.summary(None, Some(&reading)).unwrap()
+    };
+    let read = read(format!("ls{}; rm -rf ~", " ".repeat(3 * SCANNED_BYTES)));
+    assert_eq!(read.summary, "Bash: ls ; rm -rf ~");
+    assert_eq!(read.quick, []);
+}
+
+/// Only a name this knows says enough to answer from a line.
+#[test]
+fn an_argument_with_a_name_this_does_not_know_is_not_the_whole_of_a_call() {
+    let whole = |key: &str| {
+        let input = serde_json::json!({ key: "src" });
+        ApprovalLine::single_argument("search", &input).map(|line| line.whole)
+    };
+    assert_eq!(whole("path"), Some(true));
+    assert_eq!(whole("exclude"), Some(false));
 }

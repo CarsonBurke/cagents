@@ -480,7 +480,8 @@ impl Calls {
         {
             said.push(call.title.as_str());
         }
-        if command.is_none() && !call.name.is_empty() {
+        // A tool that isn't a shell may do anything with a command.
+        if !call.name.is_empty() && (command.is_none() || !chat::runs_commands(&call.name)) {
             subject.detail("Tool", call.name.as_str());
         }
         if let Some(output) = body.output.as_deref().map(str::trim)
