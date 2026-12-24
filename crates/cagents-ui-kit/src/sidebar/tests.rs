@@ -3840,6 +3840,7 @@ fn left_fact(words: &str, detail: Option<&str>) -> crate::chat::unfinished::Fact
         unfinished: true,
         at_ms: None,
         detail: detail.map(str::to_owned),
+        restarted_at_ms: None,
         pull_request: None,
     }
 }
@@ -19581,7 +19582,7 @@ fn too_many_untracked_files_are_said_and_never_called_clean() {
         );
         assert!(says("No tracked changes"), "{texts:?}");
         assert!(
-            !says("Working tree clean") && !says("No changes"),
+            !says("Nothing to commit") && !says("No changes"),
             "{texts:?}"
         );
     }

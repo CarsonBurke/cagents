@@ -3,14 +3,14 @@
 use super::*;
 use crate::terminal_ipc::named::{
     AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
-    AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentsLost, AgentsLostReply,
-    ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide,
-    AttendedSideReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
-    AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
-    AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
-    CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
-    ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply, ChatLatest,
-    ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
+    AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentStanding,
+    AgentStandings, AgentStandingsReply, AgentsLost, AgentsLostReply, ArtifactShow,
+    AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide, AttendedSideReply,
+    AutomationJson, AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply,
+    AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems,
+    CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
+    ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
+    ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
     ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
     ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel, HostedChat, InterruptAgent, LimitWaits,
@@ -22,7 +22,7 @@ use crate::terminal_ipc::named::{
     StartAgent, StartAgentReply, StartAttached, StartAttachedReply, StewardQueue,
     StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
     UsageReportReply, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow,
-    WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -216,6 +216,7 @@ fn dispatch(
         Some(AgentSchedule::CAPABILITY) => agents::schedule(host, client_id, frame, proof),
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
         Some(InterruptAgent::CAPABILITY) => agents::interrupt(host, client_id, frame, proof),
+        Some(AgentStandings::CAPABILITY) => agents::standings(host, client_id, frame, proof),
         Some(AgentsLost::CAPABILITY) => agents::lost(host, client_id, frame, proof),
         Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),
         Some(StartAttached::CAPABILITY) => {
@@ -276,6 +277,11 @@ fn dispatch(
             worktrees::delete(host, client_id, frame, proof)
         }
         Some(crate::work::Restore::CAPABILITY) => worktrees::restore(host, client_id, frame, proof),
+        Some(WorktreeCreation::CAPABILITY) => {
+            let WorktreeCreation(request) = payload::<WorktreeCreation>(frame)?;
+            let answer = worktree_creation::answer(host, client_id, stream, &request)?;
+            reply::<WorktreeCreation>(frame, proof, answer, Vec::new())
+        }
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
         }

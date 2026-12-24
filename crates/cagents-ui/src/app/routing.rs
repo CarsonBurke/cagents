@@ -23,6 +23,19 @@ pub(super) fn is_enter_press(event: &keyboard::Event) -> bool {
     )
 }
 
+/// A Space with nothing held beside it, which presses the focused control
+/// where no field takes it as typing.
+pub(super) fn is_space_press(event: &keyboard::Event) -> bool {
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(key),
+            modifiers,
+            ..
+        } if key.as_str() == " " && modifiers.is_empty()
+    )
+}
+
 pub(super) fn is_save_press(event: &keyboard::Event) -> bool {
     matches!(
         event,
@@ -584,6 +597,7 @@ pub(super) fn completion_navigates(message: &Message) -> bool {
         message,
         Message::PullRequestCheckoutReady { .. }
             | Message::AgentAsked { .. }
+            | Message::LinesAsked { .. }
             | Message::RepositoryLoaded {
                 open_cards: true,
                 result: Ok(_),

@@ -1667,6 +1667,14 @@ impl Cagents {
                 return None;
             }
         };
+        let handed_to = handoff
+            .map(|handoff| handoff.target)
+            .filter(|target| !replacing && *target != crate::workspace::FocusTarget::Unchanged);
+        if handed_to.is_some() {
+            // Answered below, where a control chosen since the close began
+            // keeps the keyboard; the strip's own request would take it.
+            self.workspace.take_widget_focus_request();
+        }
         // Read before anything persists the scope, which prunes the
         // closed card from its channel's membership.
         let emptied = if replacing {
@@ -1770,18 +1778,9 @@ impl Cagents {
         } else {
             self.complete_closed_projects()
         };
-        let focus = if !replacing
-            && handoff
-                .is_some_and(|handoff| handoff.target != crate::workspace::FocusTarget::Unchanged)
-        {
-            match self.workspace.focused() {
-                Some(card) => self.focus_pane_keyboard(card),
-                None => iced::widget::operation::focus(widget::Id::new(TOOLBAR_FOCUS_ID))
-                    .map(cosmic::Action::App),
-            }
-        } else {
-            Task::none()
-        };
+        let focus = handed_to.map_or_else(Task::none, |target| {
+            self.focus_pane_keyboard_after_close(target)
+        });
         Some(
             Task::batch([
                 closed,

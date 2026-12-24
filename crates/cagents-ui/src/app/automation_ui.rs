@@ -188,7 +188,7 @@ impl Cagents {
 
     /// Whether the automations themselves are in view: an Automations card
     /// showing its Commands tab shows the commands instead.
-    fn automations_visible(&self) -> bool {
+    pub(super) fn automations_visible(&self) -> bool {
         !self.automation_ui.shows_commands()
             && self.durable.cards.iter().any(|card| {
                 card.kind == CardKind::Automations
@@ -292,7 +292,6 @@ impl Cagents {
     /// wait on the pane's own dialog.
     pub(super) fn open_automation(&mut self, id: uuid::Uuid) -> Task<Message> {
         self.automation_ui.leave_commands();
-        self.automation_ui.close_receipt();
         let open = self.open_utility_card(CardKind::Automations);
         self.automation_ui.read_list_later();
         Task::batch([open, self.update_automation_ui(Action::Select(id))])

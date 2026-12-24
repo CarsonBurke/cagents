@@ -2480,6 +2480,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
     automated.origin = Origin::Automation { id: automation };
     let detail = RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: Definition {
             name: "Mailbox".into(),
             prompt: "Review".into(),
@@ -2519,6 +2520,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             skipped_occurrences: None,
             account: None,
             said: None,
+            stopped_by: None,
             diagnostic: None,
         },
         agent: Some(automated),

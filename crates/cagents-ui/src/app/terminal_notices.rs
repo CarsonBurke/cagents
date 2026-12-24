@@ -585,7 +585,7 @@ mod tests {
         app.resolve_terminal_notices(card);
         assert_eq!(reports(&app), 0, "it recovered");
         assert!(
-            app.notices.has(typing),
+            app.notices.has(typing.clone()),
             "what was typed is still to be checked"
         );
 

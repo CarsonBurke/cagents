@@ -1692,9 +1692,11 @@ fn closing_a_linked_device_image_returns_to_the_pane() {
     ));
     let task = app.update(Message::ChatUi(Action::CloseImage(ViewerHost::Dialog)));
     assert!(app.chat_ui.image_dialog.is_none());
+    let pane = app.card_keyboard_focus(card);
+    let control = widget::text_input("", "").id(pane.clone());
     assert_eq!(
-        task_focuses(task, &app.card_keyboard_focus(card)),
-        (true, false)
+        crate::app::tests::focused_element(control.into(), task),
+        Some(pane)
     );
 }
 

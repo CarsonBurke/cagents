@@ -14,6 +14,7 @@
 
 use super::{
     super::{
+        agent_execution,
         delivery::{DeliveryQueue, Outbound},
         state::{ClientId, SharedHost},
     },
@@ -35,7 +36,7 @@ use crate::{
     },
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::File,
     io,
     os::unix::fs::{FileExt as _, MetadataExt as _},
@@ -701,6 +702,10 @@ struct Located {
 struct Edit {
     by_subagent: bool,
     seen: u64,
+    /// How deep the root of the worktree it was made in lies, once known.
+    /// Without that worktree its directory lies in the one around it, which
+    /// the edit wasn't made in.
+    depth: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -826,7 +831,10 @@ impl Watched {
     /// Records what a read found. A command run on "the current branch" is
     /// pinned to the branch checked out now, so a later switch does not move
     /// it to another branch's pull request.
-    fn apply(&mut self, scanned: Scanned, facts: Option<&Facts>) {
+    ///
+    /// Work read only later is left out where `places` can't say that this is
+    /// the branch it was done on.
+    fn apply(&mut self, scanned: Scanned, facts: Option<&Facts>, places: &Places) {
         for mut found in scanned.found {
             let Some(facts) = facts else {
                 self.record(found);
@@ -836,18 +844,23 @@ impl Watched {
                 self.record(found);
                 continue;
             };
-            let directory = match directory {
-                Some(directory) => normalize(&facts.directory.join(directory)),
-                None => facts.directory.clone(),
-            };
-            if found.signal.relation == Relation::Edited {
-                self.edited_in(directory.clone(), found.by_subagent);
+            let directory = facts.directory_of(directory.as_deref());
+            let place = places.0.get(&directory);
+            if matches!(place, Some(Place::Gone)) {
+                continue;
             }
-            if let Some(branch) = facts
+            let worktree = facts
                 .project
                 .as_ref()
-                .and_then(|project| project.worktree(&directory)?.branch.clone())
-            {
+                .and_then(|project| project.worktree(&directory));
+            if found.signal.relation == Relation::Edited {
+                let depth = worktree.map(|worktree| worktree.path.components().count());
+                self.edited_in(directory, found.by_subagent, depth);
+            }
+            if place.is_some_and(|place| place.switched_since(&found)) {
+                continue;
+            }
+            if let Some(branch) = worktree.and_then(|worktree| worktree.branch.clone()) {
                 found.signal.reference = Reference::Branch {
                     repository: None,
                     name: branch,
@@ -908,15 +921,17 @@ impl Watched {
         }
     }
 
-    fn edited_in(&mut self, directory: PathBuf, by_subagent: bool) {
+    fn edited_in(&mut self, directory: PathBuf, by_subagent: bool, depth: Option<usize>) {
         self.sequence += 1;
         let seen = self.sequence;
-        let entry = self
-            .edited
-            .entry(directory)
-            .or_insert(Edit { by_subagent, seen });
+        let entry = self.edited.entry(directory).or_insert(Edit {
+            by_subagent,
+            seen,
+            depth,
+        });
         entry.by_subagent &= by_subagent;
         entry.seen = seen;
+        entry.depth = depth;
         if self.edited.len() > EDITED_DIRECTORIES {
             let oldest = self
                 .edited
@@ -963,6 +978,82 @@ struct Facts {
     directory: PathBuf,
     project: Option<ProjectFacts>,
     project_known: bool,
+}
+
+impl Facts {
+    /// Where work was done: in `directory` from the conversation's own.
+    fn directory_of(&self, directory: Option<&str>) -> PathBuf {
+        directory.map_or_else(
+            || self.directory.clone(),
+            |directory| normalize(&self.directory.join(directory)),
+        )
+    }
+}
+
+/// How the directories stand that newly read work on "the current branch" was
+/// done in. Read before any lock is taken.
+#[derive(Default)]
+struct Places(HashMap<PathBuf, Place>);
+
+enum Place {
+    /// Removed since. What held it, such as the checkout around a worktree,
+    /// is not where the work was done.
+    Gone,
+    /// Since when its branch is checked out, where that can be told.
+    On { since_unix_ms: Option<u64> },
+}
+
+impl Places {
+    fn of(found: &[transcript::Found], facts: &Facts) -> Self {
+        let mut places = HashMap::new();
+        for found in found {
+            if let Reference::CurrentBranch { directory } = &found.signal.reference {
+                places
+                    .entry(facts.directory_of(directory.as_deref()))
+                    .or_insert_with_key(|directory| Place::at(directory));
+            }
+        }
+        Self(places)
+    }
+}
+
+impl Place {
+    fn at(directory: &Path) -> Self {
+        if !directory.is_dir() {
+            return Self::Gone;
+        }
+        Self::On {
+            since_unix_ms: directory
+                .ancestors()
+                .find_map(crate::project_location::git_directories)
+                .and_then(|git| std::fs::metadata(git.private.join("HEAD")).ok())
+                .as_ref()
+                .and_then(crate::host::file_revision::modified_unix_ms),
+        }
+    }
+
+    /// Whether its branch was checked out only after `found` was done, so that
+    /// says nothing about the branch it was done on.
+    fn switched_since(&self, found: &transcript::Found) -> bool {
+        /// A command may switch branches itself before the work it is known
+        /// for, and when each was done is known only roughly.
+        const COMMAND_RUNS_MS: u64 = 2 * 60 * 1000;
+        let Self::On {
+            since_unix_ms: Some(since),
+        } = self
+        else {
+            return false;
+        };
+        let slack = if found.signal.relation == Relation::Edited {
+            0
+        } else {
+            COMMAND_RUNS_MS
+        };
+        found
+            .origin
+            .at_unix_ms
+            .is_some_and(|at| *since > at.saturating_add(slack))
+    }
 }
 
 #[derive(Clone)]
@@ -1302,7 +1393,9 @@ impl Handle {
         conversation: TerminalId,
         delivery: Weak<DeliveryQueue>,
     ) -> Result<(u64, ConversationPullRequests), ProtocolError> {
-        let proof = if host.chat_presentation().contains(conversation) {
+        let proof = if host.chat_presentation().contains(conversation)
+            || ended_run(host, conversation).is_some()
+        {
             host.proof_arc()
         } else {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -1615,7 +1708,22 @@ impl Handle {
                     };
                     (scanned, retry)
                 }
-                Source::Pending => (scan(&source, &mut cursors), None),
+                Source::Pending => {
+                    let mut scanned = scan(&source, &mut cursors);
+                    // One that ended writes no transcript any more, so what
+                    // it did is not known rather than nothing.
+                    if host
+                        .chat_presentation()
+                        .locate_info(*conversation)
+                        .is_none()
+                        && ended_run(host, *conversation).is_some()
+                    {
+                        scanned.coverage = TranscriptCoverage::Unavailable {
+                            reason: "This chat's transcript could not be found.".into(),
+                        };
+                    }
+                    (scanned, None)
+                }
             };
             // Work on "the current branch" is pinned to the branch checked
             // out as it is read.
@@ -1630,6 +1738,9 @@ impl Handle {
                     self.facts(host, *conversation, false).map(Arc::new),
                 );
             }
+            let facts = facts.get(conversation).and_then(Option::as_deref);
+            let places =
+                facts.map_or_else(Places::default, |facts| Places::of(&scanned.found, facts));
             let mut state = self.conversations();
             if let Some(watched) = state.watched.get_mut(conversation)
                 && watched.source == source
@@ -1637,7 +1748,7 @@ impl Handle {
                 watched.files = cursors;
                 watched.items = items;
                 watched.input.complete(again);
-                watched.apply(scanned, facts.get(conversation).and_then(Option::as_deref));
+                watched.apply(scanned, facts, &places);
             }
         }
         for conversation in &conversations {
@@ -1721,7 +1832,7 @@ impl Handle {
         else {
             return;
         };
-        let Some((provider, ..)) = host.chat_presentation().locate_info(conversation) else {
+        let Some((provider, ..)) = locate_info(host, conversation) else {
             return;
         };
         let Some(touches) = self.store(|store| store.edits_on(provider, &id, &project)) else {
@@ -1837,7 +1948,10 @@ impl Handle {
     /// shows is not read that way: it takes what the board already knows of
     /// its project, if the board tracks it, and adds no forge poll.
     fn facts(&self, host: &SharedHost, conversation: TerminalId, read: bool) -> Option<Facts> {
-        let directory = host.chat_presentation().working_directory(conversation)?;
+        let directory = host
+            .chat_presentation()
+            .working_directory(conversation)
+            .or_else(|| Some(ended_run(host, conversation)?.recipe.working_directory))?;
         let directory = std::fs::canonicalize(&directory).unwrap_or(directory);
         let resolved = self.trackable_projects(read, || {
             let projects = super::open_projects(host)?;
@@ -2715,10 +2829,7 @@ fn resolve_using<'a>(
             let Some(project) = project else {
                 return Resolved::Nothing;
             };
-            let directory = match directory {
-                Some(directory) => normalize(&facts.directory.join(directory)),
-                None => facts.directory.clone(),
-            };
+            let directory = facts.directory_of(directory.as_deref());
             match project
                 .worktree(&directory)
                 .and_then(|worktree| worktree.branch.as_deref())
@@ -3220,6 +3331,13 @@ fn edited<'a>(
         let Some(worktree) = project.worktree(directory) else {
             continue;
         };
+        // Its own was removed since.
+        if edit
+            .depth
+            .is_some_and(|depth| worktree.path.components().count() < depth)
+        {
+            continue;
+        }
         worktrees
             .entry(worktree.path.as_path())
             .and_modify(|(_, found)| {
@@ -3275,6 +3393,38 @@ pub(super) fn search_backoff(missed: u32) -> Duration {
         .min(Duration::from_secs(120))
 }
 
+/// How the chat of an automation's run was launched, from what the automation
+/// saved of it: the daemon stops hosting the chat when the run ends. `None`
+/// for a provider whose transcript cagents records itself, whose record goes
+/// with the chat.
+fn ended_run(host: &SharedHost, conversation: TerminalId) -> Option<crate::chat::Launch> {
+    agent_execution::registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .automation_chat(conversation)
+        })
+        .inspect_err(|error| tracing::debug!(%error, "an ended run's chat could not be read"))
+        .ok()?
+        .map(|session| session.launch)
+        .filter(|launch| !recorded_provider(launch.provider))
+}
+
+/// The conversation's provider, launch and ID there: from its chat while the
+/// daemon hosts it, else from the automation whose run it was.
+fn locate_info(
+    host: &SharedHost,
+    conversation: TerminalId,
+) -> Option<(Provider, crate::model::LaunchRecipe, Option<String>)> {
+    host.chat_presentation()
+        .locate_info(conversation)
+        .or_else(|| {
+            let launch = ended_run(host, conversation)?;
+            Some((launch.provider, launch.recipe, launch.session_id))
+        })
+}
+
 /// Finds the conversation's transcript when its provider ID is new. A
 /// Codex search runs only while `search_due`.
 fn locate(
@@ -3283,8 +3433,7 @@ fn locate(
     known: Option<&str>,
     search_due: bool,
 ) -> Location {
-    let Some((provider, recipe, session_id)) = host.chat_presentation().locate_info(conversation)
-    else {
+    let Some((provider, recipe, session_id)) = locate_info(host, conversation) else {
         return Location::Unchanged;
     };
     // cagents is the client of these providers, so its own record of the
@@ -3389,7 +3538,7 @@ fn codex_rollout(sessions: &Path, id: &str) -> Option<PathBuf> {
 #[cfg(test)]
 fn read(watched: &mut Watched) {
     let scanned = scan(&watched.source, &mut watched.files);
-    watched.apply(scanned, None);
+    watched.apply(scanned, None, &Places::default());
 }
 
 /// Reads what cagents' own record of the conversation gained since the last

@@ -2139,6 +2139,18 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             directory: "/remote/kernel".into(),
             message: "Tune the kernel".into(),
         }],
+        pull_requests: vec![crate::model::UnsentPullRequest {
+            project: crate::model::ProjectId::new(),
+            worktree: Some("/work/app".into()),
+            branch: "topic".into(),
+            base: "main".into(),
+            head: "topic".into(),
+            title: "Fix startup".into(),
+            body: "The daemon answers first.".into(),
+            draft: true,
+            candidate: None,
+            sent: true,
+        }],
         chat: None,
         chat_picture: Some("b".repeat(64)),
     };

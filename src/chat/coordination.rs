@@ -1631,14 +1631,19 @@ fn codex(name: &str, input: &str, output: &str) -> Option<Coordination> {
         );
     // Why an agent the call reached failed, where Codex said, which is the
     // one thing in the map a reader should see. A wait collects it as the
-    // agent's last words instead.
-    let agent_error = (name != "wait")
-        .then(|| states.as_ref().and_then(Value::as_object))
-        .flatten()
+    // agent's last words instead, and says apart from them why the wait
+    // itself failed. A call that failed before it reached any leaves its
+    // reason in the map's place, which a map too long to be kept whole isn't.
+    let wait = name == "wait";
+    let unreached = (agent_states && states.is_none() && !output.trim_start().starts_with('{'))
+        .then_some(output);
+    let agent_error = states
+        .as_ref()
+        .and_then(Value::as_object)
         .into_iter()
         .flat_map(|states| states.values())
         .filter(|state| {
-            matches!(
+            wait || matches!(
                 state["status"]
                     .as_str()
                     .or_else(|| state["status"]["type"].as_str()),
@@ -1646,7 +1651,8 @@ fn codex(name: &str, input: &str, output: &str) -> Option<Coordination> {
             )
         })
         // One line, as a failure's reason is, however many agents failed.
-        .filter_map(|state| state["message"].as_str())
+        .filter_map(|state| state[if wait { "waitError" } else { "message" }].as_str())
+        .chain(unreached)
         .map(|said| said.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|said| !said.is_empty())
         .collect::<Vec<_>>()
@@ -3449,6 +3455,15 @@ mod tests {
             Some("Model quota exceeded; No such agent"),
             "several agents' reasons are one line"
         );
+        // A call that failed before it reached an agent leaves its reason
+        // alone; a map cut short is not one.
+        for (output, said) in [
+            ("no such agent", Some("no such agent")),
+            (r#"{"thread-a":{"status":"errored","mess"#, None),
+        ] {
+            let read = native(Provider::Codex, "call", "wait", "", output).unwrap();
+            assert_eq!(read.outcome.agent_error.as_deref(), said);
+        }
         // An output that is no such map, as an error's words, is for a
         // reader, and no other provider's output is a state map.
         assert!(

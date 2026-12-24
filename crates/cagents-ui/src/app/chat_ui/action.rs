@@ -735,6 +735,9 @@ pub enum Action {
     RequestKeyboard(Target, u64, Option<super::request_keys::CardFocus>),
     /// Scrolls the answer with the keyboard into view.
     RevealRequestAnswer(Target),
+    /// Escape closed the card of a link in the conversation, so a second
+    /// press of it neither refuses a request nor stops the turn.
+    LinkCardClosed(Target),
     /// A key that must not answer a request or act in its place: one held
     /// down, pressed with others, or pressed again right after it did.
     RequestKeyIgnored,
@@ -1246,6 +1249,7 @@ impl Action {
             Self::RefuseRequest(..) => "RefuseRequest",
             Self::RequestKeyboard(..) => "RequestKeyboard",
             Self::RevealRequestAnswer(..) => "RevealRequestAnswer",
+            Self::LinkCardClosed(..) => "LinkCardClosed",
             Self::RequestKeyIgnored => "RequestKeyIgnored",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",

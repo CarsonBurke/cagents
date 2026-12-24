@@ -2239,6 +2239,163 @@ fn reconcile_settled(host: &SharedHost, run: &Run, retire: bool) -> Reconciliati
     }
 }
 
+/// Runs an automation whose agent leaves a subagent at work. Its turn stays
+/// open until `courier-release` is there.
+fn delegating_run(host: &SharedHost, spec: Spec) -> Accepted {
+    let automation = crate::host::automations::service::create(
+        host,
+        crate::automations::Definition {
+            name: "Subagent fixture".into(),
+            prompt: "COURIER_BACKGROUND".into(),
+            agent: spec,
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
+                pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
+                timezone: "UTC".into(),
+            }),
+            builtin: None,
+            visibility: Some(crate::automations::Visibility::Headless),
+            session_mode: crate::automations::SessionMode::Fresh,
+            reuse_minutes: None,
+            account_chosen: false,
+            precheck: None,
+        },
+    )
+    .unwrap();
+    let accepted = registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: uuid::Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            now(),
+        )
+        .unwrap()
+        .accepted
+        .unwrap();
+    dispatch_accepted(host, accepted.clone()).unwrap();
+    accepted
+}
+
+/// A run's turn can end with a subagent still at work. That is no agent that
+/// couldn't be closed: the run is let go of once the subagent ends.
+#[test]
+fn a_fresh_run_is_let_go_of_once_its_subagents_end() {
+    if isolated("a_fresh_run_is_let_go_of_once_its_subagents_end").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("courier-release"), "").unwrap();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let accepted = delegating_run(&host, spec);
+    let agent = accepted.agent.id;
+    let run = settled(&host, accepted.run.id);
+    let agent = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(agent)
+        .unwrap();
+    let Some(HostedSession::Chat(session)) = agent.session else {
+        panic!("expected the automation's chat");
+    };
+    let handle = host.lock().unwrap().chats[&session.id].handle();
+    eventually(
+        || !handle.background_stops().turn,
+        "the turn never came to rest",
+    );
+    let release = || {
+        let control = host.lock().unwrap().control_gate.clone();
+        let _control = control.shared();
+        reconcile_agent_run_under_control(&host, &run, AutomationRelease::Fresh)
+    };
+    for _ in 0..3 {
+        assert_eq!(release(), Ok(Reconciliation::LeftAtWork));
+    }
+
+    stop_subagents(&handle, handle.background_stops().subagents).unwrap();
+    let hang_guard = Instant::now() + Duration::from_secs(60);
+    let released = loop {
+        match release().unwrap() {
+            Reconciliation::Busy | Reconciliation::LeftAtWork => {
+                assert!(Instant::now() < hang_guard, "the run was never let go of");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            released => break released,
+        }
+    };
+    assert_eq!(released, Reconciliation::Idle);
+}
+
+/// Stopping a run leaves its subagent changing files for no one, so it is
+/// stopped as well before the run is let go of.
+#[test]
+fn a_stopped_run_takes_its_subagents_with_it() {
+    if isolated("a_stopped_run_takes_its_subagents_with_it").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let accepted = delegating_run(&host, spec);
+    let store = registry(&host).unwrap();
+    let left = || {
+        let session = store.lock().unwrap().agent(accepted.agent.id).unwrap();
+        let Some(HostedSession::Chat(session)) = session.session else {
+            return Vec::new();
+        };
+        let state = host.lock().unwrap();
+        state
+            .chats
+            .get(&session.id)
+            .map_or_else(Vec::new, |chat| chat.handle().background_stops().subagents)
+    };
+    eventually(|| left() == ["courier-child"], "no subagent started");
+    assert!(finish_failure_registry(
+        &store,
+        accepted.run.id,
+        State::Cancelled,
+        "Stopped".into()
+    ));
+    std::fs::write(root.join("courier-release"), "").unwrap();
+    let hang_guard = Instant::now() + Duration::from_secs(60);
+    loop {
+        let run = store.lock().unwrap().agent_run(accepted.run.id).unwrap();
+        let control = host.lock().unwrap().control_gate.clone();
+        let _control = control.shared();
+        match reconcile_agent_run_under_control(&host, &run, AutomationRelease::Fresh).unwrap() {
+            Reconciliation::Busy | Reconciliation::LeftAtWork => {
+                assert!(Instant::now() < hang_guard, "the run was never let go of");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            released => {
+                assert_eq!(released, Reconciliation::Idle);
+                break;
+            }
+        }
+    }
+    // Asked again while it was stopping, perhaps.
+    let stopped = std::fs::read_to_string(root.join("stopped-tasks")).unwrap();
+    assert!(stopped.starts_with("stopped\n"), "{stopped}");
+    assert!(
+        host.execution()
+            .none_left_at_work(accepted.run.id)
+            .is_some()
+    );
+}
+
 /// A reused agent idle past its automation's reuse time is stopped as a
 /// fresh run's is, and the automation's next run starts a new agent.
 #[test]
@@ -6997,6 +7154,55 @@ fn an_owner_answers_and_interrupts_only_its_own_active_run() {
     );
 }
 
+/// The person may have had it finish the work, which its owner would otherwise
+/// start again.
+#[test]
+fn an_interrupted_runs_owner_is_told_that_a_person_took_the_agent_over() {
+    use crate::agent_execution::TAKEN_OVER_AFTER_INTERRUPTION;
+    if isolated("an_interrupted_runs_owner_is_told_that_a_person_took_the_agent_over").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let owner = Authority::default();
+    let accepted = submit(&host, &owner, request.clone()).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let agent = accepted.agent.id;
+    std::fs::write(path.parent().unwrap().join("exit-before-result"), "").unwrap();
+    let cut_short = submit(
+        &host,
+        &owner,
+        Submit {
+            destination: Destination::Existing(agent),
+            idempotency_key: "cut-short".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    let ended = settled(&host, cut_short.run.id);
+    assert_eq!(ended.state, State::Interrupted, "{ended:?}");
+    let reason = ended.result.diagnostic.unwrap_or_default();
+    let said = |operation| match process(&host, owner.clone(), operation) {
+        Ok(Reply::Status { run, .. }) => run.result.diagnostic.unwrap_or_default(),
+        reply => panic!("{reply:?}"),
+    };
+    let reads = [Operation::Status(agent), Operation::Run(ended.id)];
+    for read in reads.clone() {
+        assert_eq!(said(read), reason);
+    }
+
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .claim_agent_interaction(agent, None)
+        .unwrap();
+    for read in reads {
+        let said = said(read);
+        assert!(said.starts_with(TAKEN_OVER_AFTER_INTERRUPTION), "{said}");
+        assert!(said.ends_with(&reason), "{said}");
+    }
+}
+
 #[test]
 fn a_project_is_found_by_its_name() {
     if isolated("a_project_is_found_by_its_name").is_some() {
@@ -9925,12 +10131,26 @@ fn prompts(root: &Path) -> usize {
 thread_local! {
     static BEFORE_DISPATCH_INPUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_REOPENING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn before_dispatch_input() {
     if let Some(action) = BEFORE_DISPATCH_INPUT.with(|slot| slot.borrow_mut().take()) {
         action();
     }
+}
+
+pub(super) fn before_reopening() {
+    if let Some(action) = BEFORE_REOPENING.with(|slot| slot.borrow_mut().take()) {
+        action();
+    }
+}
+
+/// Runs `action` once this thread is about to open an agent's conversation
+/// again.
+pub(super) fn when_reopening(action: impl FnOnce() + 'static) {
+    BEFORE_REOPENING.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
 }
 
 #[test]
@@ -10767,16 +10987,112 @@ fn an_interrupt_withdraws_a_prompt_that_waits_for_a_slot_without_a_process() {
     assert_eq!(ended.result.diagnostic, None);
 }
 
+/// As while its conversation is opened again, with a slot to run in.
+#[test]
+fn an_interrupt_withdraws_a_prompt_while_no_process_runs() {
+    if isolated("an_interrupt_withdraws_a_prompt_while_no_process_runs").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let idle = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    super::super::finish_chat_shutdown(&host).unwrap();
+    let waiting = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .submit_agent_next(
+            &Origin::User,
+            &Submit {
+                destination: Destination::Existing(idle.agent.id),
+                idempotency_key: "waits".into(),
+                ..request
+            },
+            now(),
+        )
+        .unwrap();
+    process(
+        &host,
+        Authority::default(),
+        Operation::Control {
+            agent: idle.agent.id,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    )
+    .unwrap();
+    let ended = settled(&host, waiting.run.id);
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.diagnostic.as_deref(), Some(super::WITHDRAWN));
+    assert_eq!(start(&host, &waiting).unwrap_err(), super::WITHDRAWN);
+    assert_eq!(prompts(path.parent().unwrap()), 1);
+}
+
+/// It has no turn to stop, but what cagents wrote to it must not start one.
+#[test]
+fn an_interrupt_stands_while_no_process_runs() {
+    if isolated("an_interrupt_stands_while_no_process_runs").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let _chats = records_chats(&host, root);
+    let idle = submit(&host, &Authority::default(), request).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    super::super::finish_chat_shutdown(&host).unwrap();
+    let agent = idle.agent.id;
+    let message = cagents_says(&host, agent);
+    let interrupt = || {
+        process(
+            &host,
+            Authority::default(),
+            Operation::Control {
+                agent,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        )
+        .unwrap_err()
+    };
+    assert_eq!(
+        interrupt(),
+        "The agent has no active run; its latest is Succeeded"
+    );
+    let courier = mailbox::Courier::start(&host).unwrap();
+    courier.wake_and_wait_for_scan();
+    assert_stays_stopped(&host, agent, message);
+    assert_eq!(prompts(root), 1);
+    drop(courier);
+
+    close(&host, &Authority::default(), agent).unwrap();
+    assert_eq!(interrupt(), "The agent is closed");
+}
+
 /// The provider of a held agent still runs, so an interrupt that takes back
 /// what waits for a slot says that it stopped nothing else.
 #[test]
 fn an_interrupt_of_a_held_agent_withdraws_what_waits_and_says_it_reached_nothing() {
-    use crate::host::state::HeldAgent;
     if isolated("an_interrupt_of_a_held_agent_withdraws_what_waits_and_says_it_reached_nothing")
         .is_some()
     {
         return;
     }
+    interrupts_a_held_agent(true);
+}
+
+/// So does one that takes back what waits only for the agent.
+#[test]
+fn an_interrupt_of_a_held_agent_withdraws_its_queue() {
+    if isolated("an_interrupt_of_a_held_agent_withdraws_its_queue").is_some() {
+        return;
+    }
+    interrupts_a_held_agent(false);
+}
+
+fn interrupts_a_held_agent(waits_for_slot: bool) {
+    use crate::host::state::HeldAgent;
     let (host, request, _path) = fixture();
     let idle = submit(&host, &Authority::default(), request.clone()).unwrap();
     assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
@@ -10800,7 +11116,9 @@ fn an_interrupt_of_a_held_agent_withdraws_what_waits_and_says_it_reached_nothing
         );
         state.chats.remove(&session.id).unwrap()
     };
-    take_the_only_slot(&host, &request);
+    if waits_for_slot {
+        take_the_only_slot(&host, &request);
+    }
     let registry = registry(&host).unwrap();
     let waiting = registry
         .lock()
@@ -12430,6 +12748,88 @@ fn a_message_to_a_stopped_agent_that_cannot_reopen_waits_and_says_why() {
             "{attempt}: {error}"
         );
     }
+}
+
+/// The parent's provider ended and the person then closed its pane, which leaves
+/// its record open.
+#[test]
+fn a_childs_report_does_not_start_a_parent_the_person_closed() {
+    use crate::agent_execution::mailbox::{Handoff, Outgoing, State as Delivery, To};
+    if isolated("a_childs_report_does_not_start_a_parent_the_person_closed").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let parent = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
+    let agent = parent.agent.id;
+    let session = chat_of(&host, agent);
+    let handle = host.lock().unwrap().chats[&session].handle();
+    let pid: libc::pid_t = std::fs::read_to_string(root.join("provider-pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let child = submit(
+        &host,
+        &agent_authority(&host, agent),
+        Submit {
+            idempotency_key: "child".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    // SAFETY: the PID names the parent's own provider, which is still running
+    // until this signal ends it.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    eventually(|| handle.is_completed(), "the provider never exited");
+    let registry = registry(&host).unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::SeedView {
+            scope: parent.agent.placement.clone(),
+            panes: Vec::new(),
+            closed: vec![crate::model::CardId::from_uuid(agent.as_uuid())],
+        })
+        .unwrap();
+    let latest = || registry.lock().unwrap().latest_agent_run(agent).unwrap().id;
+
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let Reply::Handed(report) = process(
+        &host,
+        agent_authority(&host, child.agent.id),
+        Operation::Deliver(Outgoing {
+            to: To::Session(agent.to_string()),
+            body: "The work is done".into(),
+            wait_ms: None,
+        }),
+    )
+    .unwrap() else {
+        panic!("expected a handed receipt");
+    };
+    assert!(
+        matches!(&report.agent, Some(Handoff::Held { reason, .. }) if reason.contains("closed")),
+        "{report:?}"
+    );
+    courier.wake_and_wait_for_scan();
+    let message = registry
+        .lock()
+        .unwrap()
+        .message(report.delivery.sent.message.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(message.state, Delivery::Pending);
+    assert_eq!(latest(), parent.run.id);
+
+    // The person sets it to work again by writing to it.
+    deliver(&host, agent.to_string(), "Carry on");
+    eventually(
+        || latest() != parent.run.id,
+        "the person's message never became a run",
+    );
+    drop(courier);
 }
 
 enum MailboxStart {

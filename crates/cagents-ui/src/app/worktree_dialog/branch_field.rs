@@ -58,7 +58,7 @@ impl WorktreeDialog {
         field: WorktreeField,
         name: String,
     ) -> Task<Message> {
-        if self.resolving.is_some() {
+        if self.busy() {
             return Task::none();
         }
         let asked = if field == WorktreeField::Branch {

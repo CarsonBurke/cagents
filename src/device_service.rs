@@ -328,6 +328,22 @@ pub fn recreate_outdated(device: Option<&str>) -> String {
             .to_owned(),
     }
 }
+
+/// What a window says when the daemon it works with predates what was asked
+/// of it. `cannot` follows "runs an older cagents that". Without a device,
+/// the daemon is this computer's, older than this window.
+pub fn device_outdated(device: Option<&str>, cannot: &str) -> String {
+    match device {
+        Some(device) => format!(
+            "{device} runs an older cagents that {cannot}. Run `cagents device update {device}`."
+        ),
+        None => format!(
+            "This computer's cagents service is older than this window and {cannot}. Restart \
+             cagents."
+        ),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub name: String,
@@ -2747,6 +2763,57 @@ pub enum Unanswered {
     Unreached(String),
 }
 
+#[cfg(feature = "ui")]
+impl From<Unanswered> for String {
+    fn from(error: Unanswered) -> Self {
+        let (Unanswered::Outdated(message)
+        | Unanswered::Refused(message)
+        | Unanswered::Unreached(message)) = error;
+        message
+    }
+}
+
+#[cfg(feature = "ui")]
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Outdated(message) | Self::Refused(message) | Self::Unreached(message)) = self;
+        formatter.write_str(message)
+    }
+}
+
+/// Asks the selected daemon for a named operation on a connection of its own,
+/// which `cancel` closes. `cannot` is what a daemon without the operation
+/// can't do, as [`device_outdated`] says it.
+#[cfg(feature = "ui")]
+pub(crate) fn request_named<R: crate::terminal_ipc::named::Operation>(
+    request: R,
+    within: std::time::Duration,
+    cancel: &crate::process::CancellationToken,
+    cannot: &str,
+) -> Result<R::Reply, Unanswered> {
+    let mut client = connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        read_failure,
+    )
+    .map_err(|error| Unanswered::Unreached(error.to_string()))?;
+    match client.request_named_unless(request, std::time::Instant::now() + within, cancel) {
+        Ok(Some(reply)) => Ok(reply),
+        Ok(None) => Err(Unanswered::Outdated(device_outdated(
+            crate::device::selected().map(|device| device.name.as_str()),
+            cannot,
+        ))),
+        Err(crate::control::ControlError::Remote {
+            code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+            message,
+            ..
+        }) => Err(Unanswered::Refused(message)),
+        Err(error) => Err(Unanswered::Unreached(read_failure(error).to_string())),
+    }
+}
+
 /// [`request_for_reader`] for an operation appended at protocol `since`. An
 /// older daemon could not decode it, so it is not sent, and the error is
 /// what `outdated` says for the device's name, or for none when the daemon
@@ -3063,7 +3130,7 @@ fn antigravity_draft_bypass(account: &crate::account::Account) -> bool {
 
 /// Whether `account`'s last reading shows it can work: signed in, whether or
 /// not it has usage left, or set up and answering without saying who is
-/// signed in, as Codex does on an API key.
+/// signed in, as Codex does with a model provider of its own.
 #[cfg(feature = "host")]
 fn proven(account: &crate::account::Account, entry: &crate::account::cache::Entry) -> bool {
     use crate::account::UsageStatus;
