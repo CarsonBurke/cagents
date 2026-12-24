@@ -417,23 +417,26 @@ impl Cagents {
             Message::NewEditor => self.add_editor(),
             Message::TerminalHandoffsCommitted { result } => {
                 self.terminal_recovery.handoff_commit_inflight = false;
+                let since = std::mem::take(&mut self.terminal_recovery.handoffs_since_commit);
                 let notice = match result {
                     Ok(results) => {
                         let mut failures = Vec::new();
                         for (terminal, result) in results {
                             // The flush came first, so these are saved even
                             // when the daemon has yet to take the receipt.
-                            if let Some(card) = self.terminal_recovery.unsaved_chat_returns.remove(&terminal.id) {
+                            if let Some(card) = self.terminal_recovery.unsaved_chat_returns.remove(&terminal) {
                                 self.resolve_notice(NoticeKey::ChatReturn(card));
                             }
-                            if self.terminal_recovery.pending_handoffs.get(&terminal.id) != Some(&terminal) {
+                            if since.contains(&terminal)
+                                || !self.terminal_recovery.pending_handoffs.contains_key(&terminal)
+                            {
                                 continue;
                             }
                             match result {
                                 Ok(()) => {
-                                    self.terminal_recovery.pending_handoffs.remove(&terminal.id);
+                                    self.terminal_recovery.pending_handoffs.remove(&terminal);
                                 }
-                                Err(error) => failures.push((terminal.id, error)),
+                                Err(error) => failures.push((terminal, error)),
                             }
                         }
                         failures.first().map(|(_, error)| {
