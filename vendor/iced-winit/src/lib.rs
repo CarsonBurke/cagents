@@ -2651,20 +2651,45 @@ where
             clipboard::Action::Write { target, contents } => {
                 clipboard.write(target, contents);
             }
-            clipboard::Action::WriteIf { contents, is_current } => {
+            clipboard::Action::WriteIf {
+                contents,
+                is_current,
+                written,
+            } => {
                 if is_current() {
-                    clipboard.write(core::clipboard::Kind::Standard, contents);
+                    match written {
+                        Some(written) => {
+                            clipboard.write_result(contents, move |result| {
+                                let _ = written.send(result);
+                            });
+                        }
+                        None => clipboard
+                            .write(core::clipboard::Kind::Standard, contents),
+                    }
                 }
             }
             clipboard::Action::WriteData(contents, kind) => {
                 clipboard.write_data(kind, ClipboardStoreData(contents))
             }
-            clipboard::Action::WriteDataIf { contents, is_current } => {
+            clipboard::Action::WriteDataIf {
+                contents,
+                is_current,
+                written,
+            } => {
                 if is_current() {
-                    clipboard.write_data(
-                        core::clipboard::Kind::Standard,
-                        ClipboardStoreData(contents),
-                    );
+                    let contents = ClipboardStoreData(contents);
+                    match written {
+                        Some(written) => clipboard.write_data_result(
+                            contents,
+                            move |result| {
+                                let _ = written.send(result);
+                            },
+                        ),
+                        None => clipboard.write_data(
+                            core::clipboard::Kind::Standard,
+                            contents,
+                        ),
+                    }
                 }
             }
             clipboard::Action::ReadData(allowed, tx, kind) => {

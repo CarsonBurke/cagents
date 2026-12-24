@@ -36,7 +36,7 @@ thread, so every later Copy was silently dropped.
 - `new_capability` and `remove_capability` ignore a seat that is already
   removed. Before, a capability change queued after the seat's removal
   panicked.
-- `store_selection` returns `None` when the seat has no selection device. The
+- `store_selection` returns an error when the seat has no selection device. The
   focus changes above already make that state unreachable.
 - `lib.rs` keeps the cagents checkout identity anchor (see
   `scripts/qualify-checkout-cache.py`).
@@ -51,6 +51,15 @@ four outstanding reads to bound the number of pipes and buffers during a
 burst of pastes. Iced uses `load_mime_async` for text and MIME data, including
 the primary selection. The synchronous methods wait for the same reply with
 an independent deadline. A drag-and-drop peek has its own reply channel.
+
+## Clipboard writes
+
+A store without keyboard focus was dropped without a word. `store_async`
+passes on what `store_selection` returns: `ErrorKind::NotConnected` without
+focus, and another error when the worker has stopped or the compositor has no
+selection support. Success means that the client had focus and asked the
+compositor to set the selection. Wayland doesn't answer that request, so focus
+lost while it is on its way still goes unnoticed.
 
 ## Manifest and tests
 

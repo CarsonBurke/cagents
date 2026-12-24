@@ -19,6 +19,7 @@ use sctk::reexports::client::protocol::{
     wl_compositor as client_compositor, wl_registry, wl_surface as client_surface,
 };
 use sctk::reexports::client::{delegate_noop, Connection, EventQueue};
+use smithay_clipboard::text::Text;
 use smithay_clipboard::SimpleClipboard;
 use wayland_server::backend::{ClientData, GlobalId};
 use wayland_server::protocol::wl_keyboard::{self, KeyState};
@@ -153,6 +154,27 @@ fn keyboard_enter_queued_after_keyboard_release() {
     session.assert_released_keyboard_cannot_authorize_copy();
 }
 
+/// A store that asks says whether the client could set the selection.
+#[test]
+fn reported_store_needs_keyboard_focus() {
+    let mut session = Session::start();
+    session.run(|compositor| {
+        compositor.keyboard_enter(1);
+        compositor.key(2);
+    });
+    session.barrier();
+    session.reported_store("with focus").unwrap();
+    assert_eq!(session.server.next_selection().0, 2);
+
+    session.run(|compositor| compositor.keyboard_leave(3));
+    session.barrier();
+    let refusal = session.reported_store("without focus").unwrap_err();
+    assert_eq!(refusal.kind(), std::io::ErrorKind::NotConnected);
+
+    session.run(|compositor| compositor.keyboard_enter(4));
+    session.assert_copy_after_key(5);
+}
+
 struct Session {
     clipboard: Option<SimpleClipboard>,
     server: Server,
@@ -227,6 +249,14 @@ impl Session {
         let (selection_serial, mime_types) = self.server.next_selection();
         assert_eq!(selection_serial, serial, "selection authorized by another input event");
         assert!(mime_types.iter().any(|mime| mime == "text/plain;charset=utf-8"), "{mime_types:?}");
+    }
+
+    fn reported_store(&self, text: &str) -> std::io::Result<()> {
+        let (reply, stored) = mpsc::channel();
+        self.clipboard().store_async(Text(text.to_owned()), move |result| {
+            reply.send(result).unwrap();
+        });
+        stored.recv_timeout(TIMEOUT).expect("the store was not answered")
     }
 
     /// Copy while the seat cannot authorize a selection.
@@ -487,6 +517,10 @@ impl Compositor {
 
     fn keyboard_enter(&self, serial: u32) {
         self.keyboard().enter(serial, self.surface(), Vec::new());
+    }
+
+    fn keyboard_leave(&self, serial: u32) {
+        self.keyboard().leave(serial, self.surface());
     }
 
     fn key(&self, serial: u32) {
