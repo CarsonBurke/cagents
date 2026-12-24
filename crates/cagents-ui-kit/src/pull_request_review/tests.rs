@@ -3060,6 +3060,52 @@ async fn the_last_viewed_press_is_sent_after_leaving() {
     }
 }
 
+/// Nothing shows a mark of a review that was left, so the shell says that it
+/// was refused, once for a whole folder.
+#[test]
+fn marks_refused_after_leaving_are_said() {
+    let (mut state, _) = state();
+    let entries = ["a.rs", "b.rs"].map(|name| entry(name, ChangeKind::Modified));
+    let read = ["a.rs", "b.rs"].map(|name| remote_file(name, false));
+    open_with(&mut state, loaded(entries.into(), read.into()));
+    drop(state.update(Action::ToggleViewed(path("a.rs"))));
+    drop(state.update(Action::ToggleViewed(path("b.rs"))));
+    let sending = state.viewed.id();
+    let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
+    // The task takes GitHub's answers before the review hears of them.
+    let answers = [
+        (path("a.rs"), true, ViewedOutcome::Applied),
+        (path("b.rs"), true, refused.clone()),
+    ];
+    assert!(state.viewed.settle(&answers).is_empty());
+    drop(state.update(Action::Open(target(2))));
+    drop(state.take_effects());
+    let answered = |name: &str, outcome| Action::ViewedApplied {
+        sending,
+        number: 1,
+        results: vec![(path(name), true, outcome)],
+    };
+    drop(state.update(answered("a.rs", ViewedOutcome::Applied)));
+    assert!(state.take_effects().is_empty());
+    drop(state.update(answered("b.rs", refused.clone())));
+    let said = "Pull request #1: Could not mark b.rs as viewed. GitHub refused.";
+    assert_eq!(state.take_effects(), [Effect::MarksRefused(said.into())]);
+    assert!(state.notice.is_none(), "it isn't about the one now open");
+
+    let mut shortfall = ViewedShortfall::default();
+    shortfall.record(&refused);
+    shortfall.record(&ViewedOutcome::Applied);
+    let total = 2;
+    drop(state.update(Action::ViewedBatchSummary {
+        sending,
+        number: 1,
+        shortfall,
+        total,
+    }));
+    let said = "Pull request #1: 1 of 2 files could not be marked. GitHub refused.";
+    assert_eq!(state.take_effects(), [Effect::MarksRefused(said.into())]);
+}
+
 /// A read that started before GitHub answered doesn't undo a mark made before
 /// leaving, and one still on its way shows as such.
 #[test]

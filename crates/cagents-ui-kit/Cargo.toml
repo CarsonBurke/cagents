@@ -91,6 +91,8 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 libcosmic = { workspace = true, features = ["wayland", "x11"] }
 # Only Linux enables the portal's Wayland handle integration.
 ashpd = { workspace = true, features = ["tokio", "wayland", "open_uri", "settings", "trash"] }
+# Reads the command line of a desktop entry; already in the lockfile through cc.
+shlex = "2.0.1"
 
 [dev-dependencies]
 cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }

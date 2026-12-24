@@ -14,14 +14,7 @@ use crate::{
 const FIXTURE: &str = "CAGENTS_INPUT_UPGRADE_FIXTURE";
 const FIXTURE_TEST: &str = "CAGENTS_INPUT_UPGRADE_TEST";
 const FIXTURE_SCOPE: &str = "CAGENTS_INPUT_UPGRADE_SCOPE";
-struct EvidenceDirectory(Option<tempfile::TempDir>);
-impl Drop for EvidenceDirectory {
-    fn drop(&mut self) {
-        if let Some(directory) = self.0.take() {
-            let _ = directory.keep();
-        }
-    }
-}
+
 fn isolated(name: &str) -> bool {
     if let Some(root) = std::env::var_os(FIXTURE) {
         assert_eq!(std::env::var(FIXTURE_TEST).as_deref(), Ok(name));
@@ -43,7 +36,7 @@ fn isolated(name: &str) -> bool {
     }
     let directory = fixture_test::root("ic-", &std::env::temp_dir());
     let root = directory.path().to_owned();
-    let _evidence = EvidenceDirectory(Some(directory));
+    let _evidence = crate::test_fixture::KeptOnFailure::new(directory);
     crate::secure_file::prepare_private_directory(&root.join("tmp")).unwrap();
     let selector = format!("host::state::bounded_input_upgrade_tests::{name}");
     let command = fixture_test::exact(

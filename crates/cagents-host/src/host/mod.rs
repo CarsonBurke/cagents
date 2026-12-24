@@ -1363,7 +1363,15 @@ fn initialize_serving_host(
         }
     };
     collect_transcript_caches(&paths.directory);
-    if let Err(error) = daemon::codex_temp::sweep() {
+    // There can be thousands, and nothing waits for them.
+    let swept = std::thread::Builder::new()
+        .name("cagents-codex-temp".into())
+        .spawn(|| {
+            if let Err(error) = daemon::codex_temp::sweep() {
+                tracing::warn!(%error, "stale Codex temporary directories could not be swept");
+            }
+        });
+    if let Err(error) = swept {
         tracing::warn!(%error, "stale Codex temporary directories could not be swept");
     }
     if let Err(error) = start_scope_collection() {

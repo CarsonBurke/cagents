@@ -95,7 +95,7 @@ pub fn carry_out(request: &Request, cancel: &CancellationToken) -> Result<Reply,
     Ok(Reply::Names(found))
 }
 
-pub const CANCELLED: &str = "The search was stopped.";
+const CANCELLED: &str = "The search was stopped.";
 
 #[cfg(test)]
 mod tests {

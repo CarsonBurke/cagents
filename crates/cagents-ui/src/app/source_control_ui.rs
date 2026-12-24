@@ -261,7 +261,7 @@ impl Cagents {
     /// them another read for when it doesn't: soon at first, then less often
     /// while nothing changes, and rarely once it reports.
     pub(super) fn schedule_device_source_read(&mut self) -> Task<Message> {
-        if self.workspace_view_shown().is_none() {
+        if !self.workspace_shown() {
             self.reset_device_source_poll();
             self.refresh_ui.source_reload.forget();
             self.refresh_ui.device_source_watch.release();
@@ -332,7 +332,7 @@ impl Cagents {
     /// Changes restore the normal interval, without delaying a sooner read
     /// or interrupting one in flight.
     pub(super) fn device_source_activity(&mut self, regained_focus: bool) {
-        if !crate::device::is_remote() || self.workspace_view_shown().is_none() {
+        if !crate::device::is_remote() || !self.workspace_shown() {
             return;
         }
         self.reset_device_source_poll();
