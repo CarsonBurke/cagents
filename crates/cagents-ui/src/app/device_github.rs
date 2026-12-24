@@ -309,8 +309,8 @@ impl Cagents {
                 row.replace_pull_requests(
                     pull_requests
                         .iter()
-                        .map(|(pr, checks)| {
-                            SidebarPullRequest::from_github(project_id, pr, checks).read_by(*read)
+                        .map(|(pr, _)| {
+                            SidebarPullRequest::from_github(project_id, pr).read_by(*read)
                         })
                         .collect(),
                 );

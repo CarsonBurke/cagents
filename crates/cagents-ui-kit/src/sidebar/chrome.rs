@@ -1469,35 +1469,6 @@ pub(super) fn search_label_font(weight: TitleWeight) -> cosmic::iced::Font {
     }
 }
 
-pub(crate) fn is_check_failure(value: &str) -> bool {
-    matches!(
-        value,
-        "fail"
-            | "failure"
-            | "failed"
-            | "error"
-            | "cancel"
-            | "cancelled"
-            | "canceled"
-            | "timed_out"
-            | "action_required"
-    )
-}
-
-pub(crate) fn is_check_pending(value: &str) -> bool {
-    matches!(
-        value,
-        "pending" | "queued" | "in_progress" | "waiting" | "expected"
-    )
-}
-
-pub(crate) fn is_check_success(value: &str) -> bool {
-    matches!(
-        value,
-        "pass" | "success" | "successful" | "skipping" | "skipped" | "neutral"
-    )
-}
-
 pub(super) fn toggle_membership<T: Ord + Copy>(set: &mut BTreeSet<T>, value: T) {
     if !set.remove(&value) {
         set.insert(value);
