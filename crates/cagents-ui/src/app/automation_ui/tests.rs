@@ -55,6 +55,7 @@ fn receipt() -> RunDetail {
             diagnostic: None,
             skipped_occurrences: None,
             account: None,
+            said: None,
         },
         agent: None,
         run: Some(run),
