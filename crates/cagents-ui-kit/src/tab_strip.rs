@@ -462,6 +462,38 @@ mod tests {
     }
 
     #[test]
+    fn a_strip_built_for_its_width_names_its_tabs() {
+        let strip = laid_out(
+            widget::Id::unique(),
+            Hover {
+                held: false,
+                on_hover: Box::new(|_| ()),
+            },
+            |_| (),
+            |_| {
+                horizontal(
+                    widget::Id::unique(),
+                    ["First chat", "Second chat"]
+                        .map(|name| {
+                            widget::button::custom(widget::text(name))
+                                .name(name)
+                                .on_press(())
+                                .into()
+                        })
+                        .into(),
+                    24.0,
+                    32.0,
+                )
+            },
+        );
+        let names: Vec<_> = crate::ui_controls::accessibility_probe::control_bounds(strip, 600.0)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["First chat", "Second chat"]);
+    }
+
+    #[test]
     fn view_tab_click_survives_rebuild_between_press_and_release_inside_horizontal_strip() {
         use cosmic::iced::advanced::{Shell, clipboard};
         use cosmic::iced::{Event, Point, mouse};
