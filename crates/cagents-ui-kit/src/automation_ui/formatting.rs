@@ -33,6 +33,7 @@ pub(super) fn launch_description<'a>(
     automation: &'a Automation,
     mut accounts: impl Iterator<Item = &'a AccountChoice>,
     calendar: &Calendar,
+    now: bool,
 ) -> Element<'a, Action> {
     let definition = &automation.definition;
     let account = match &definition.agent.account {
@@ -44,9 +45,17 @@ pub(super) fn launch_description<'a>(
             }),
     };
     let agent = &definition.agent;
-    let mut lines = vec![
-        // When a run follows an event, the question or the page says so.
-        match &definition.when {
+    let checkout = crate::workspace_model::primary_checkout(&agent.target.repository);
+    let directory = crate::ui_controls::display_path(&agent.target.directory);
+    let place = if checkout == agent.target.directory {
+        directory
+    } else {
+        format!("{directory}, a worktree of {}", folder_name(checkout))
+    };
+    let mut lines = Vec::new();
+    // One started by hand starts now, whatever starts the others.
+    if !now {
+        lines.push(match &definition.when {
             When::Schedule(_) => {
                 format!("Starts: {}", when_description(&definition.when, calendar))
             }
@@ -57,11 +66,14 @@ pub(super) fn launch_description<'a>(
                 definition.when.event_summary().unwrap_or_default(),
                 scope.label().to_lowercase()
             ),
+        });
+    }
+    lines.extend([
+        if definition.when.stewards() {
+            format!("Runs in: Each item's worktree, or {place}")
+        } else {
+            format!("Runs in: {place}")
         },
-        format!(
-            "Runs in: {}",
-            crate::ui_controls::display_path(&agent.target.directory)
-        ),
         format!(
             "Agent: {}{} · Account: {account}",
             provider_index(agent.provider).map_or(agent.provider.label(), |index| {
@@ -90,7 +102,7 @@ pub(super) fn launch_description<'a>(
                 )
             }
         ),
-    ];
+    ]);
     if definition.session_mode == SessionMode::Reuse {
         lines.push(match definition.reuse_minutes {
             None => "Runs continue in the same agent.".to_owned(),
@@ -117,7 +129,16 @@ pub(super) fn launch_description<'a>(
 /// What an agent of `provider` started with permission `mode` is said to have.
 pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
     mode.map_or("The agent's default", |mode| {
-        permission_mode::label(provider, mode)
+        match (provider, mode) {
+            // An approval policy alone leaves the sandbox to Codex's settings.
+            (Provider::Codex, "never") => "Never ask",
+            (Provider::Codex, "on-request") => "Ask when the agent requests it",
+            (Provider::Codex, "on-failure") => "Ask on failure",
+            (Provider::Codex, "untrusted") => "Ask before unknown commands",
+            (Provider::Omp, "always-ask") => "Always ask",
+            (Provider::Omp, "write") => "Allow writes",
+            _ => permission_mode::label(provider, permission_mode::meaning(provider, mode)),
+        }
     })
 }
 
@@ -139,13 +160,18 @@ pub(super) fn while_asking(stewards: bool, merges: bool) -> &'static str {
 pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhile: &str) -> String {
     let allows = match mode {
         None => format!("What {}'s own settings allow", provider.label()),
-        Some(mode) => permission_mode::description(provider, mode).to_owned(),
+        Some(mode) => match (provider, mode) {
+            (Provider::Codex, "never" | "on-request" | "on-failure" | "untrusted") => {
+                "What Codex's own sandbox setting allows".to_owned()
+            }
+            (Provider::Omp, "always-ask") => "Review every tool request".to_owned(),
+            (Provider::Omp, "write") => "Allow file changes; review other tool requests".to_owned(),
+            _ => permission_mode::description(provider, permission_mode::meaning(provider, mode))
+                .to_owned(),
+        },
     };
-    let never_asks = mode.is_some_and(|mode| {
-        permission_mode::skips_approvals(mode) || mode == "dontAsk" || mode.starts_with("never/")
-    });
-    if never_asks {
-        format!("{allows}. A run never stops to ask you.")
+    if mode.is_some_and(|mode| permission_mode::never_asks(provider, mode)) {
+        format!("{allows}. A run never stops for approval.")
     } else {
         format!("{allows}. A run that has to ask stops until you answer it, {meanwhile}.")
     }

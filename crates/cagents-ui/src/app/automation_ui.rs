@@ -322,8 +322,16 @@ impl Cagents {
         }
         if let Action::OpenLink(link) = &action {
             return match url::Url::parse(link) {
-                Ok(url) if matches!(url.scheme(), "https" | "http") => self.open_clicked_link(url),
-                _ => Task::none(),
+                Ok(url) if matches!(url.scheme(), "https" | "http" | "file") => {
+                    self.open_clicked_link(url)
+                }
+                _ => {
+                    self.status = Some(TransientNotice::error(
+                        Raised::Asked,
+                        "Only web links and files can be opened from here.",
+                    ));
+                    Task::none()
+                }
             };
         }
         // Turning on an automation that answers permission prompts changes
@@ -414,6 +422,7 @@ impl Cagents {
         // What the pane reads after a reply belongs with that reply; anything
         // else it reads must not be answered from before it was asked for.
         let follows = matches!(action, Action::Received { .. });
+        let wrote_placeholder = matches!(action, Action::Placeholder(_));
         let effect = self.automation_ui.update(action);
         if let Some(automation) = self.automation_ui.take_opened() {
             self.acknowledge_automation_pauses(automation);
@@ -444,6 +453,11 @@ impl Cagents {
             },
             None if !was_draft_dialog && self.automation_ui.draft_dialog_open() => {
                 iced::widget::operation::focus(crate::automation_ui::draft_dialog_focus_id())
+                    .map(cosmic::Action::App)
+            }
+            // What was pressed into the instructions is typed on from there.
+            None if wrote_placeholder => {
+                iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
                     .map(cosmic::Action::App)
             }
             None if was_draft_dialog

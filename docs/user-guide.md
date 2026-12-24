@@ -1299,13 +1299,14 @@ entered runs next, in its timezone and, if that differs, in yours.
 
 **Permissions** lists what the chosen agent can be allowed, and says what
 becomes of a run that has to ask: nobody may be there, so it stops until you
-answer it, and later scheduled runs are skipped until then. Changing the agent sets it
-back to that agent's default.
+answer it, and later scheduled runs are skipped until then. Changing the agent
+sets it back to that agent's default.
 
-**Show more settings** has the agent, its account, model and effort, the name, how runs are started and shown, and a command to run
-first. A saved automation's name is at the top of its form instead. Left empty,
-the name is made from how the instructions begin. These settings open by
-themselves when one of them was chosen or still has to be.
+**Show more settings** has the agent, its account, model and effort, the name,
+how runs are started and shown, and a command to run first. A saved automation's
+name is at the top of its form instead. Left empty, the name is made from how
+the instructions begin. These settings open by themselves when one of them was
+chosen or still has to be.
 
 The account starts as **Auto**: cagents picks each run's account by the usage
 each has left. Your default account, if you set one, comes first until it is out

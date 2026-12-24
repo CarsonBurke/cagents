@@ -631,6 +631,8 @@ pub struct Draft {
     /// The built-in it began as, which saving keeps.
     builtin: Option<builtin::Reference>,
     prompt: text_editor::Content<cosmic::Renderer>,
+    /// Whether the person has put the cursor somewhere in the prompt.
+    cursor_placed: bool,
     shell: text_editor::Content<cosmic::Renderer>,
     // Indices are frozen against the options with which this draft opened.
     targets: Vec<TargetChoice>,
@@ -677,6 +679,7 @@ impl Draft {
             precheck: false,
             advanced: false,
             prompt: text_editor::Content::new(),
+            cursor_placed: false,
             shell: text_editor::Content::new(),
             targets: targets.to_vec(),
             accounts: accounts.to_vec(),
@@ -914,20 +917,22 @@ impl Draft {
     fn permission_choices(&self) -> Vec<String> {
         let provider = provider(self.provider);
         let mut choices = vec![String::new()];
-        choices.extend(
-            permission_mode::draft_modes(provider)
-                .into_iter()
-                .filter(|mode| permission_mode::spec_takes(provider, mode))
-                .map(|mode| permission_mode::spec_mode(provider, &mode).to_owned()),
-        );
+        choices.extend(permission_mode::unattended_modes(provider));
         let saved = self
             .baseline
             .as_ref()
             .filter(|values| values.provider == self.provider)
             .map(|values| &values.permission);
         for mode in saved.into_iter().chain([&self.permission]) {
-            if !choices.contains(mode) {
-                choices.push(mode.clone());
+            if choices.contains(mode) {
+                continue;
+            }
+            // Another spelling of one offered takes its place, so that what
+            // was saved stays as it was.
+            let meaning = permission_mode::meaning(provider, mode);
+            match choices.iter_mut().find(|choice| choice.as_str() == meaning) {
+                Some(choice) => choice.clone_from(mode),
+                None => choices.push(mode.clone()),
             }
         }
         choices
@@ -3125,6 +3130,7 @@ impl State {
                         self.history_status = HistoryStatus::Unrequested;
                         self.history_next = None;
                         let enabled = self.selected.as_ref().is_some_and(|saved| saved.enabled);
+                        self.requested_run = None;
                         self.notice = Some(
                             if enabled {
                                 "Saved."
@@ -3741,6 +3747,23 @@ impl State {
                 if let Some(draft) = &mut self.draft
                     && let Some((name, _)) = crate::candidates::steward::PLACEHOLDERS.get(index)
                 {
+                    let text = draft.prompt.text();
+                    // A saved prompt opens with the cursor before its first
+                    // word, where nobody has put it.
+                    if !draft.cursor_placed {
+                        draft
+                            .prompt
+                            .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                        if text
+                            .trim_end_matches('\n')
+                            .ends_with(|last: char| !last.is_whitespace())
+                        {
+                            draft
+                                .prompt
+                                .perform(text_editor::Action::Edit(text_editor::Edit::Insert(' ')));
+                        }
+                    }
+                    draft.cursor_placed = true;
                     draft
                         .prompt
                         .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
@@ -3799,6 +3822,7 @@ impl State {
             }
             Action::PromptCursor(cursor) => {
                 if let Some(draft) = &mut self.draft {
+                    draft.cursor_placed = true;
                     draft.prompt.move_to(cursor);
                 }
             }
@@ -3809,6 +3833,7 @@ impl State {
             }
             Action::Prompt(action) => {
                 if let Some(draft) = &mut self.draft {
+                    draft.cursor_placed = true;
                     draft.prompt.perform(action);
                 }
             }
@@ -4290,7 +4315,6 @@ impl State {
             let answers = when.answers_prompts();
             let merges = matches!(when, When::PullRequestMerged { .. });
             let stewards = when.stewards();
-            let agent = &confirmation.automation.definition.agent;
             let confirm = if remove {
                 crate::ui_controls::button::destructive("Remove automation")
             } else {
@@ -4331,6 +4355,7 @@ impl State {
                             &confirmation.automation,
                             self.accounts.iter().chain(&self.archived_accounts),
                             calendar,
+                            question == Question::RunAutomationNow,
                         )
                     },
                     crate::design::body(if remove {
@@ -4370,6 +4395,8 @@ impl State {
                             crate::candidates::steward::Mode::Merge.label(),
                             crate::candidates::steward::Mode::Merge.word(),
                         )
+                    } else if question == Question::RunAutomationNow {
+                        "It runs once now. Its schedule stays as it is.".into()
                     } else {
                         "A run is skipped if the one before is still going, or if it's missed by more than 15 minutes.".into()
                     })
@@ -4747,6 +4774,7 @@ impl State {
                                 selected,
                                 self.accounts.iter().chain(&self.archived_accounts),
                                 calendar,
+                                false,
                             ));
                         }
                     }

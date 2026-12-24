@@ -1409,7 +1409,7 @@ fn removal_names_what_goes_without_reviewing_the_launch_again() {
         !outline
             .texts
             .iter()
-            .any(|(text, _)| text.contains("Provider:") || text == "Review changes"),
+            .any(|(text, _)| text.contains("Permissions:") || text == "Review changes"),
         "removal does not repeat the launch review"
     );
     state.update(Action::CancelConfirmation);
@@ -1419,7 +1419,7 @@ fn removal_names_what_goes_without_reviewing_the_launch_again() {
         outline
             .texts
             .iter()
-            .any(|(text, _)| text.contains("Provider:")),
+            .any(|(text, _)| text.contains("Permissions:")),
         "running still shows the launch it confirms"
     );
     outline.text("Review changes");
@@ -7371,11 +7371,13 @@ fn permissions_are_chosen_from_those_the_agent_has() {
         [
             "",
             "on-request/read-only",
+            "never/read-only",
             "on-request/workspace-write",
+            "never/workspace-write",
             "never/danger-full-access",
         ]
     );
-    state.update(Action::Permission(2));
+    state.update(Action::Permission(3));
     assert_eq!(saved(&state).as_deref(), Some("on-request/workspace-write"));
     assert!(state.draft.as_ref().unwrap().dirty());
     let outline = Outline::of(&state, 900.0, 1600.0);
@@ -7396,14 +7398,14 @@ fn permissions_are_chosen_from_those_the_agent_has() {
         .unwrap()
         .definition
         .agent
-        .permission_mode = Some("never/workspace-write".into());
+        .permission_mode = Some("on-failure/workspace-write".into());
     state.update(Action::Edit);
     state.update(Action::Permission(0));
     assert_eq!(saved(&state), None);
     let choices = state.draft.as_ref().unwrap().permission_choices();
-    assert_eq!(choices.last().unwrap(), "never/workspace-write");
+    assert_eq!(choices.last().unwrap(), "on-failure/workspace-write");
     state.update(Action::Permission(choices.len() - 1));
-    assert_eq!(saved(&state).as_deref(), Some("never/workspace-write"));
+    assert_eq!(saved(&state).as_deref(), Some("on-failure/workspace-write"));
     assert!(!state.draft.as_ref().unwrap().dirty());
 }
 
@@ -7459,7 +7461,7 @@ fn a_place_is_a_project_then_one_of_its_checkouts() {
 fn a_placeholder_is_written_into_the_prompt_by_a_press() {
     let (mut state, _) = editing(None, None);
     state.update(Action::Trigger(STEWARD_QUEUE));
-    state.draft.as_mut().unwrap().prompt = text_editor::Content::with_text("");
+    state.draft.as_mut().unwrap().prompt = text_editor::Content::new();
     state.update(Action::Prompt(text_editor::Action::Edit(
         text_editor::Edit::Paste(Arc::new("Steward ".into())),
     )));
@@ -7473,4 +7475,46 @@ fn a_placeholder_is_written_into_the_prompt_by_a_press() {
     assert!(lack(&state).unwrap().starts_with("Without {mode}"));
     state.update(Action::Placeholder(3));
     assert_eq!(lack(&state), None);
+}
+
+/// Muse's terminal calls allowing everything `never`: a saved one is shown as
+/// what it is, in place of the same choice under its other name.
+#[test]
+fn a_permission_saved_by_another_name_is_shown_as_what_it_allows() {
+    assert_eq!(
+        permission_label(Provider::Muse, Some("never")),
+        permission_label(Provider::Muse, Some("bypassPermissions"))
+    );
+    for (provider, mode) in [
+        (Provider::Muse, "never"),
+        (Provider::Codex, "never"),
+        (Provider::Claude, "dontAsk"),
+        (Provider::Omp, "yolo"),
+    ] {
+        let effect = permission_effect(provider, Some(mode), "then");
+        assert!(effect.ends_with("never stops for approval."), "{effect}");
+    }
+    let (mut state, _) = editing(None, None);
+    state.draft = None;
+    let agent = &mut state.selected.as_mut().unwrap().definition.agent;
+    agent.provider = Provider::Claude;
+    agent.account = None;
+    agent.permission_mode = Some("default".into());
+    state.update(Action::Edit);
+    let choices = state.draft.as_ref().unwrap().permission_choices();
+    assert!(choices.contains(&"default".to_owned()));
+    assert!(!choices.contains(&"manual".to_owned()));
+}
+
+/// A saved prompt opens with its cursor before the first word: a placeholder
+/// goes after the last instead, until the person has put the cursor somewhere.
+#[test]
+fn a_placeholder_goes_after_a_saved_prompt() {
+    let (mut state, _) = editing(None, None);
+    let before = state.draft.as_ref().unwrap().prompt.text();
+    state.update(Action::Placeholder(1));
+    assert_eq!(
+        state.draft.as_ref().unwrap().prompt.text().trim_end(),
+        format!("{} {{branch}}", before.trim_end())
+    );
 }

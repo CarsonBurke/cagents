@@ -52,6 +52,55 @@ pub fn spec_mode(provider: Provider, mode: &str) -> &str {
     }
 }
 
+/// The permissions an agent started with nobody there can be given, as a
+/// launch spec names them: the draft's, and the ones a chat has no use for.
+/// Codex's sandboxes without questions let such a run go on inside them, and
+/// Oh My Pi's modes are given as its launch takes them.
+pub fn unattended_modes(provider: Provider) -> Vec<String> {
+    let mut modes: Vec<String> = draft_modes(provider)
+        .iter()
+        .map(|mode| spec_mode(provider, mode).to_owned())
+        .collect();
+    match provider {
+        Provider::Codex => {
+            modes.insert(1, "never/read-only".into());
+            modes.insert(3, "never/workspace-write".into());
+        }
+        Provider::Omp => modes.extend(
+            provider
+                .permission_modes()
+                .iter()
+                .map(|mode| (*mode).to_owned()),
+        ),
+        _ => {}
+    }
+    modes.retain(|mode| provider.check_permission_mode(mode).is_ok());
+    modes
+}
+
+/// What `mode` of `provider` means, for one its terminal calls by a name of
+/// its own, such as Muse's `never`.
+pub fn meaning(provider: Provider, mode: &str) -> &str {
+    if provider == Provider::Claude && mode == "default" {
+        return "manual";
+    }
+    provider
+        .acp()
+        .into_iter()
+        .flat_map(|acp| acp.modes)
+        .find(|(name, _)| *name == mode)
+        .map_or(mode, |(_, meaning)| meaning)
+}
+
+/// Whether an agent of `provider` in `mode` never stops to have an action
+/// approved: it runs them all, or goes on without those it may not run.
+pub fn never_asks(provider: Provider, mode: &str) -> bool {
+    let mode = meaning(provider, mode);
+    skips_approvals(mode)
+        || mode == "dontAsk"
+        || (provider == Provider::Codex && (mode == "never" || mode.starts_with("never/")))
+}
+
 /// Whether a new agent's launch spec can start `provider` in its draft mode
 /// `mode`, translated by [`spec_mode`], as the phone's start does.
 pub fn spec_takes(provider: Provider, mode: &str) -> bool {
