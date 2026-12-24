@@ -131,6 +131,8 @@ and the rest is let go on. The person answers the question and does nothing else
 It exits 1 unless all ten end as they should, which `ENDS` lists, or if a step above
 didn't happen, such as no run being under way when the daemon ended. Eight end done, the
 two to be merged really merged; the one that fails and the one that is gone end failed.
+The one whose channel is deleted may end failed instead, saying so, if nothing was left
+of its agent but the wait for its account.
 Work that cagents gives back to the person because of the day counts as wrong.
 
   wrong           what didn't end as it should, item by item; empty when the day passes
@@ -1657,9 +1659,14 @@ class Stewarded(Day):
             did = [row["event"] for row in events if row.get("thing") == item]
             state, why = entry.get("state"), entry.get("note")
             ended = bool(entry.get("finished_at_unix_ms"))
+            # One that waited for its account with no process left ends with its channel.
+            put_away = item == self.channel_of["item"] and state == "failed" \
+                and "channel was deleted" in (why or "")
+            end = "failed" if put_away else end
             # What the agents and the forge say, not what the queue does.
             really = "done" in did if end == "done" and count else \
-                "broke" in did if item == BREAKS else not did
+                "broke" in did if item == BREAKS else \
+                "done" not in did if put_away else not did
             told = state == end and ended and bool(why or (end == "done" and count))
             over = next((at for at, event in enumerate(did) if event in ("done", "broke")), None)
             again = [] if over is None else did[over + 1:]
@@ -1673,7 +1680,7 @@ class Stewarded(Day):
                     f"it was worked on after it was over: {again}": not again,
                     f"its agent worked in {folders}": folders <= {str(place)},
                     "whether it was merged isn't what was asked":
-                        (item in merged) == (item in (*TO_MERGE, MERGED_BEFORE)),
+                        (item in merged) == (item in (*TO_MERGE, MERGED_BEFORE) and not put_away),
                     "it was committed or merged twice":
                         max(did.count("commit"), did.count("merged")) <= 1}.items():
                 if not stands:
