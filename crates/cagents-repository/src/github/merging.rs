@@ -371,11 +371,12 @@ fn unpassed(pull_request: &serde_json::Value) -> Option<Vec<Against>> {
         .saturating_sub(u64::try_from(listed).unwrap_or(u64::MAX));
     let link = Url::parse("https://github.com").expect("an address");
     let mut last: BTreeMap<(String, String), PullRequestCheck> = BTreeMap::new();
-    for check in decode_value::<Vec<PullRequestCheckRollup>>(&row["statusCheckRollup"])
+    let checks = decode_value::<Vec<PullRequestCheckRollup>>(&row["statusCheckRollup"])
         .unwrap_or_default()
         .iter()
         .map(|check| check.summary(&link))
-    {
+        .collect();
+    for check in without_replaced(checks) {
         let name = (check.workflow.clone(), check.name.clone());
         // GitHub writes every time in UTC, so their text orders them.
         if (last.get(&name)).is_none_or(|earlier| earlier.started_at <= check.started_at) {

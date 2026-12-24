@@ -593,9 +593,22 @@ impl Cagents {
                 .is_some_and(|close| close.card == blocker || close.remaining.contains(&blocker))
     }
 
+    /// The close `card`'s, just asked for, has to wait for. Asked again while it
+    /// waits on a reservation nothing will commit, as its notice says it may
+    /// be, it waits no longer: the stranded pane stays open.
+    pub(super) fn close_to_wait_for(&mut self, card: CardId) -> Option<CardId> {
+        let blocker = self.close_blocking(card)?;
+        if !self.terminal_close_state.queued.contains(card) || !self.removal_stranded(blocker) {
+            return Some(blocker);
+        }
+        tracing::warn!(%blocker, "gave up a pane removal that was never committed");
+        self.abandon_removal(blocker);
+        self.close_blocking(card)
+    }
+
     /// Queues `card`'s close behind `blocker`'s and tells the reader what it
     /// waits for, so a Close that can't start yet is never silent.
-    fn queue_card_close_behind(&mut self, card: CardId, blocker: CardId, unasked: bool) {
+    pub(super) fn queue_card_close_behind(&mut self, card: CardId, blocker: CardId, unasked: bool) {
         self.queue_card_close(card, unasked);
         let name = self.pane_name(blocker);
         let me = self.pane_name(card);
@@ -632,6 +645,25 @@ impl Cagents {
         } else {
             format!("{me} closes once {name} has finished closing.")
         };
+        self.report_close_waiting(card, message);
+    }
+
+    /// Queues `card`'s close behind the question a closing chat is asking,
+    /// and says so.
+    pub(super) fn queue_card_close_behind_question(&mut self, card: CardId, unasked: bool) {
+        self.queue_card_close(card, unasked);
+        let me = self.pane_name(card);
+        let asked = self
+            .chat_close_asking()
+            .and_then(|chat| self.notice_pane_name(chat))
+            .unwrap_or_else(|| "the chat that is closing".to_owned());
+        self.report_close_waiting(
+            card,
+            format!("{me} closes once you answer the question about {asked}."),
+        );
+    }
+
+    fn report_close_waiting(&mut self, card: CardId, message: String) {
         self.status = Some(
             TransientNotice::warning(Raised::Asked, message)
                 .with_key(NoticeKey::CloseWaiting(card)),
@@ -655,27 +687,29 @@ impl Cagents {
         self.report_close_kept(card, notice.while_close_kept(condition));
     }
 
-    /// A pane's title in quotes for a notice, which is read away from the
-    /// pane, or "another pane" when it has none.
+    /// [`Self::notice_pane_name`], or "another pane" for one without a name.
     pub(super) fn pane_name(&self, card: CardId) -> String {
-        self.card_state(card)
-            .map(|state| self.card_display_title(state).to_owned())
-            .filter(|name| !name.is_empty())
-            .map_or_else(|| "another pane".to_owned(), |name| format!("“{name}”"))
+        self.notice_pane_name(card)
+            .unwrap_or_else(|| "another pane".to_owned())
     }
 
     /// Whether `card`'s close only waits its turn behind another pane's, with
     /// nothing of its own started. Its Close stays available: pressed again,
-    /// it says what it waits for, or stops waiting on a stranded removal. A
-    /// chat's close has its own question and queue, so it is left out.
+    /// it says what it waits for, or stops waiting on a stranded removal.
     pub(super) fn close_waiting_its_turn(&self, card: CardId) -> bool {
         self.terminal_close_state.queued.contains(card)
             && !self.closes_under_way().any(|running| running == card)
             && !self.chat_close_owned(card)
             && !self.chat_has_parked_runtime(card)
-            && !self
-                .card_state(card)
-                .is_some_and(|state| matches!(state.kind, CardKind::Chat(_)))
+    }
+
+    /// `card`'s close starts now, so it no longer waits its turn: the queue
+    /// must not start it a second time.
+    pub(super) fn stop_waiting_to_close(&mut self, card: CardId) {
+        self.terminal_close_state
+            .queued
+            .update(Transition::Withdraw(card));
+        self.resolve_notice(NoticeKey::CloseWaiting(card));
     }
 
     /// Whether the next queued pane has to wait: for a close under way, or for
@@ -1066,17 +1100,7 @@ impl Cagents {
             return Task::none();
         }
         if self.chat_close_dialog_visible() {
-            self.queue_card_close(card, unasked);
-            let me = self.pane_name(card);
-            self.status = Some(
-                TransientNotice::warning(
-                    Raised::Asked,
-                    format!(
-                        "{me} closes once you answer the question about the chat that is closing."
-                    ),
-                )
-                .with_key(NoticeKey::CloseWaiting(card)),
-            );
+            self.queue_card_close_behind_question(card, unasked);
             return Task::none();
         }
         if let Some(closed) = self.close_fenced_card(card) {
@@ -1103,26 +1127,11 @@ impl Cagents {
         }
         // Wait for the close under way, rather than have it refuse this pane at
         // the end of its own close.
-        if let Some(blocker) = self.close_blocking(card) {
-            // Asked again while it waits on a reservation nothing will
-            // commit, the reader is told they may stop waiting: the stranded
-            // pane stays open and this close goes ahead.
-            let asked_again = self.terminal_close_state.queued.contains(card);
-            if asked_again && self.removal_stranded(blocker) {
-                tracing::warn!(%blocker, "gave up a pane removal that was never committed");
-                self.abandon_removal(blocker);
-            }
-            if let Some(blocker) = self.close_blocking(card) {
-                self.queue_card_close_behind(card, blocker, unasked);
-                return Task::none();
-            }
+        if let Some(blocker) = self.close_to_wait_for(card) {
+            self.queue_card_close_behind(card, blocker, unasked);
+            return Task::none();
         }
-        // Starting now, it no longer waits its turn: the queue must not start
-        // it a second time.
-        self.terminal_close_state
-            .queued
-            .update(Transition::Withdraw(card));
-        self.resolve_notice(NoticeKey::CloseWaiting(card));
+        self.stop_waiting_to_close(card);
         // This pane's own close is already running or asking, or the daemon has
         // answered and only its removal is left.
         if self

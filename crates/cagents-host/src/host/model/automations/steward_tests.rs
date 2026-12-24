@@ -210,7 +210,7 @@ mod steward {
             Mode::Soft,
         );
         let mut started = Vec::new();
-        for turn in 0..10 {
+        for (turn, name) in names.iter().enumerate() {
             let next = queue.registry.waiting_for_steward().unwrap().remove(0);
             started.push(branch(&next));
             let claim = queue.claim(&next).unwrap();
@@ -232,7 +232,7 @@ mod steward {
             // The same item isn't started twice, nor another beside it.
             assert!(!queue.claim(&next).unwrap().created);
             assert!(!queue.registry.stewards().unwrap()[0].has_room);
-            let entry = queue.entry(&names[turn]);
+            let entry = queue.entry(name);
             assert_eq!(entry.state, State::Running);
             assert!(entry.is_held());
             assert_eq!(entry.agent, Some(accepted.agent.id));
@@ -253,7 +253,7 @@ mod steward {
                 queue.restart();
                 let again = queue.claim(&next).unwrap();
                 assert!(!again.created, "a restart starts nothing again");
-                let entry = queue.entry(&names[turn]);
+                let entry = queue.entry(name);
                 assert_eq!(entry.state, State::Running, "its run may go on");
                 assert_eq!(entry.firing, Some(accepted_firing));
                 queue.settle_cut(accepted.run.id, accepted.agent.id);
@@ -319,6 +319,60 @@ mod steward {
     }
 
     #[test]
+    fn a_run_that_waits_for_the_person_leaves_its_place_to_the_next_item() {
+        let mut queue = Queue::new(1);
+        let names: Vec<String> = (0..10).map(|n| format!("branch-{n}")).collect();
+        queue.mark(
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+            Mode::Soft,
+        );
+        for asked in 1..=8 {
+            let accepted = queue.take().accepted.expect("the run starts");
+            assert!(!queue.registry.stewards().unwrap()[0].has_room);
+            let next = queue.registry.waiting_for_steward().unwrap().remove(0);
+            assert!(queue.claim(&next).is_err(), "one works at a time");
+            bind_fixture_agent(&mut queue.registry, &accepted.agent);
+            let started = crate::agent_execution::Update::Started {
+                provider_key: format!("turn-{asked}"),
+            };
+            let mut revision = accepted.run.revision;
+            for update in [started, crate::agent_execution::Update::Waiting] {
+                queue.now += 1;
+                revision = queue
+                    .registry
+                    .update_agent_run(accepted.run.id, revision, update, queue.now)
+                    .unwrap()
+                    .revision;
+            }
+            queue
+                .registry
+                .reconcile_automation_run(accepted.run.id, queue.now)
+                .unwrap();
+            assert_eq!(queue.entry(&names[asked - 1]).state, State::NeedsMe);
+            // As many as an automation can have at all are left waiting.
+            assert_eq!(queue.registry.stewards().unwrap()[0].has_room, asked < 8);
+        }
+        let next = queue.registry.waiting_for_steward().unwrap().remove(0);
+        assert!(queue.claim(&next).is_err());
+        assert_eq!(queue.waiting(), names[8..]);
+    }
+
+    #[test]
+    fn an_item_says_what_its_run_waits_for() {
+        let mut queue = Queue::new(1);
+        queue.mark(&["a"], Mode::Soft);
+        let firing = queue.take().firing.id;
+        assert_eq!(queue.entry("a").note, None);
+        queue
+            .registry
+            .unsent_firing_says(firing, "its account is signed out")
+            .unwrap();
+        let entry = queue.entry("a");
+        assert_eq!(entry.state, State::Running);
+        assert!(entry.note.unwrap().contains("signed out"));
+    }
+
+    #[test]
     fn marking_moving_and_removing_change_only_what_waits() {
         let mut queue = Queue::new(1);
         queue.mark(&["a", "b", "c"], Mode::Soft);
@@ -337,16 +391,16 @@ mod steward {
         let refused = queue.registry.move_in_steward_queue(a, None);
         assert!(refused.is_err());
         assert!(queue.registry.move_in_steward_queue(b, Some(a)).is_err());
-        assert!(queue.registry.remove_from_steward_queue(&[b, a]).is_err());
-        assert_eq!(queue.waiting(), ["b", "c"], "all or none");
+        assert!(queue.registry.remove_from_steward_queue(&[a]).is_err());
         let again = queue
             .registry
             .mark_for_steward(&[queue.item("a")], Mode::Merge, queue.now);
         assert!(again.is_err());
         assert_eq!(queue.entry("a").mode, Mode::Soft);
-        queue.registry.remove_from_steward_queue(&[b]).unwrap();
+        queue.registry.remove_from_steward_queue(&[b, a]).unwrap();
         queue.registry.remove_from_steward_queue(&[b]).unwrap();
         assert_eq!(queue.waiting(), ["c"]);
+        assert_eq!(queue.entry("a").state, State::Running, "taken meanwhile");
 
         // Done, it can be queued again, after what waits.
         placement_finish(&mut queue.registry, running, queue.now + 1);
@@ -442,7 +496,7 @@ mod steward {
         assert_eq!(target.repository, other.repository);
         assert_eq!(
             queue.registry.steward_folders().unwrap(),
-            [other.main.clone()]
+            std::slice::from_ref(&other.main)
         );
         placement_finish(&mut queue.registry, claim, queue.now + 1);
         assert!(queue.registry.steward_folders().unwrap().is_empty());
@@ -473,6 +527,10 @@ mod steward {
             .registry
             .block_automation_release(stuck.id, "It can't be closed".into(), queue.now)
             .unwrap();
+        // What waits names it, and is told what keeps it from its turn.
+        let stewards = queue.registry.stewards().unwrap();
+        assert!(stewards[0].blocked && !stewards[0].has_room);
+        assert!(queue.entry("c").automation.is_some());
         queue.let_go(runs[0].run.id, runs[0].agent.id);
         assert!(blocked(&queue), "the other is still stuck");
         queue.let_go(runs[1].run.id, runs[1].agent.id);
@@ -491,12 +549,12 @@ mod steward {
         assert_eq!(queue.entry("a").note.as_deref(), Some("Waits"));
         queue
             .registry
-            .steward_items_unsay(&["Something else"], Some(attempt))
+            .steward_items_unsay(&["Something else"])
             .unwrap();
         assert_eq!(queue.entry("a").note.as_deref(), Some("Waits"));
         queue
             .registry
-            .steward_items_unsay(&["Something else", "Waits"], None)
+            .steward_items_unsay(&["Something else", "Waits"])
             .unwrap();
         assert_eq!(queue.entry("a").note, None);
         queue

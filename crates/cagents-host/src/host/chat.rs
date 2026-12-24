@@ -644,6 +644,7 @@ fn launch_account_error(failure: crate::account::registry::LaunchAccountError) -
             provider,
             key,
             restorable_home,
+            ..
         } => ProtocolError::new(
             ProtocolErrorCode::ManagedAccountRemoved(crate::terminal_ipc::RemovedAccount {
                 provider,
@@ -1191,9 +1192,10 @@ fn changed_for_instance(
     if withdraw_deliberate_close {
         super::state::forget_deliberate_close(&host, id);
     }
-    if completed {
+    if completed || handle.lost_helper() {
         // A completed conversation leaves the live mailbox directory even
-        // when its failed owner still holds work for recovery.
+        // when its failed owner still holds work for recovery. One whose
+        // helper died is the courier's to settle.
         super::agent_execution::mailbox::wake(&host);
     }
     if instance.is_some() && released {

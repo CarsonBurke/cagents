@@ -129,7 +129,15 @@ pub enum Message {
     RetainedTerminalAttached {
         card: CardId,
         terminal: TerminalId,
-        result: Result<Option<TerminalSurface>, String>,
+        result: Result<Option<TerminalSurface>, terminal_end_ui::NoRetainedOutput>,
+    },
+    /// A card whose final screen could not be had may ask for it again.
+    RetainedOutputDue(CardId),
+    /// A terminal's program finished a moment ago, and what still used the
+    /// terminal then has had time to end too.
+    TerminalProgramExited {
+        card: CardId,
+        worker: Option<uuid::Uuid>,
     },
     /// A background restore either attached a terminal or checked that its
     /// saved recipe is available to relaunch when someone opens the card.
@@ -317,6 +325,16 @@ pub enum Message {
         saved: Result<SettingsSaved, String>,
         result: Result<(), String>,
     },
+    /// What a read of the settings file found wrong with it, ahead of the
+    /// settings it holds.
+    SettingsFileChecked {
+        generation: u64,
+        problem: Option<settings::FileProblem>,
+    },
+    /// The settings file was copied so that a reset may replace it.
+    SettingsCopyKept(Result<Option<PathBuf>, String>),
+    /// The settings file exists and can be opened.
+    SettingsFileReady(Result<PathBuf, String>),
     SharedPreferencesObserved {
         generation: u64,
         settings: Box<AppSettings>,

@@ -181,7 +181,7 @@ cagents daemon stop --confirm
 | Command | Purpose |
 | --- | --- |
 | `ui [--new-window \| --window NAME]` | Launch the UI, open another window, or open a named window |
-| `daemon start` | Start the background service if it is not already running |
+| `daemon start` | Start the background service if it is not already running; one that is still closing is waited for, up to 30 seconds |
 | `daemon status` | Report whether the background service runs, with `cli_version` and `daemon_version` |
 | `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the background service at boot through a systemd user unit, and optionally resume stopped chats and agents when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
 | `daemon upgrade [--yes] [--wait-for-idle]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |

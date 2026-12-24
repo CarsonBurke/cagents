@@ -441,6 +441,18 @@ impl<'a> View<'a> {
             } else {
                 placeholder(format!("Nothing matches “{query}”")).icon(Icon::Search.handle())
             };
+            if !query.is_empty() && hidden {
+                nothing = nothing.detail(match state.filter.pull_requests {
+                    PullRequestFilter::With if !state.filter.narrows_otherwise() => {
+                        if state.misses_pull_requests() {
+                            "The pull requests couldn’t be read. Some branches match."
+                        } else {
+                            "Branches without a pull request are left out."
+                        }
+                    }
+                    _ => "Your filters hide work that matches.",
+                });
+            }
             if hidden {
                 nothing = nothing.action(
                     ui_controls::button::secondary("Show all")
@@ -463,6 +475,9 @@ impl<'a> View<'a> {
                     self.gated(Action::Work(Box::new(work_ui::Action::OpenFolder))),
                 ))
                 .into();
+        }
+        if state.misses_pull_requests() {
+            return placeholder(self.hiding()).icon(Icon::Inbox.handle()).into();
         }
         placeholder("No candidates")
             .icon(Icon::DraftPullRequest.handle())

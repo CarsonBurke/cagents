@@ -12,9 +12,10 @@ use crate::{
         home::Homes,
         observations::CatalogObservation,
         probe,
-        registry::{Registry, Store},
+        registry::{Registry, Store, released_sign_in},
         reported_limits::ReportedLimits,
         routing::{self, AdmissionBlock, Hold, Proposal, Reach},
+        workload,
     },
     agent::Provider,
     agent_execution::Spec,
@@ -39,6 +40,10 @@ pub(in crate::host) const LOGIN_RECHECK: u64 = 5 * 60_000;
 /// that, in milliseconds, while it can't be read again.
 const STOP_HOLDS: u64 = 24 * 60 * 60_000;
 
+/// How long after its start an agent may have yet to start its subagents, in
+/// milliseconds.
+const STARTING_MS: u64 = 10 * 60_000;
+
 /// How long a native chat's reservation outlives a start that never
 /// produced its conversation, in milliseconds. A window starts the chat
 /// within seconds of routing it, unless it refuses the send instead.
@@ -51,6 +56,30 @@ pub(in crate::host) type SharedReservations = Arc<Mutex<Reservations>>;
 
 /// What hosted conversations reported of their accounts' limits.
 pub(in crate::host) type SharedReportedLimits = Arc<Mutex<ReportedLimits>>;
+
+/// Has `host` know the limits that conversations of earlier daemons ran into.
+pub(in crate::host) fn recall_reported_limits(host: &SharedHost) {
+    if let Some(cache) = Cache::installation() {
+        *host
+            .reported_limits()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = cache.reported_limits();
+    }
+}
+
+/// Keeps what `host`'s conversations reported for a daemon that starts later.
+pub(in crate::host) fn keep_reported_limits(host: &SharedHost) {
+    let limits = host
+        .reported_limits()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(cache) = Cache::installation()
+        && let Err(error) = cache.keep_reported_limits(limits)
+    {
+        tracing::debug!(%error, "the limits that conversations ran into could not be kept");
+    }
+}
 
 #[derive(Debug, Default)]
 pub(in crate::host) struct Reservations {
@@ -296,9 +325,8 @@ pub(in crate::host) fn route_chat(
         return Err(abandoned());
     }
     routing.forget_chat(request.chat);
-    accounts = accounts.with_load(host, &mut routing);
     // Someone is in this conversation, replying between its turns.
-    accounts.proposal = Proposal { autonomous: false };
+    accounts = accounts.unattended(false).with_load(host, &mut routing);
     let mut selected = accounts.select_chat(request).map_err(invalid)?;
     if let Some(refresh) = accounts.prepare_chat_routing_refresh(host, request, &selected.account) {
         drop(routing);
@@ -309,8 +337,7 @@ pub(in crate::host) fn route_chat(
             return Err(abandoned());
         }
         routing.forget_chat(request.chat);
-        accounts = accounts.with_load(host, &mut routing);
-        accounts.proposal = Proposal { autonomous: false };
+        accounts = accounts.unattended(false).with_load(host, &mut routing);
         selected = accounts.select_chat(request).map_err(invalid)?;
     }
     let routing::Selected {
@@ -361,7 +388,74 @@ pub(in crate::host) fn route_chat(
     })
 }
 
-type Evidence = BTreeMap<String, capacity::learning::AccountEvidence>;
+/// Work that needs an account; see [`AccountSelection::decide`].
+#[derive(Debug, Clone, Copy)]
+pub(in crate::host) enum Work<'a> {
+    /// A new agent, command or automation.
+    Start(&'a Spec),
+    /// Work under way that can't go on under the accounts `left`.
+    GoOn {
+        provider: Provider,
+        left: &'a BTreeSet<AccountId>,
+        model: Option<&'a str>,
+        reasoning_effort: Option<&'a str>,
+    },
+}
+
+/// An account chosen for work and held for it.
+pub(in crate::host) struct Taken {
+    pub(in crate::host) account: Account,
+    /// Why it was chosen, where its capacity decided.
+    pub(in crate::host) score: Option<routing::CapacityScore>,
+    /// What the account was chosen from.
+    pub(in crate::host) accounts: AccountSelection,
+    /// Hand this to the run or chat the work starts; dropped, it gives the
+    /// account up again.
+    pub(in crate::host) reservation: ReservationGuard,
+}
+
+/// Decides where `work` goes, as [`AccountSelection::decide`] does given all
+/// that runs now, and holds that account for it. Both happen in one step, so
+/// pieces of work that arrive together count each other. `unattended` says
+/// whether an agent does the work rather than someone's own chat.
+///
+/// Reads no usage: what is known of the accounts now decides.
+pub(in crate::host) fn take(
+    host: &SharedHost,
+    work: &Work<'_>,
+    unattended: bool,
+) -> Result<Taken, String> {
+    let accounts = AccountSelection::current(host)?.unattended(unattended);
+    let reservations = Arc::clone(host.account_reservations());
+    let mut routing = Routing::lock(&reservations);
+    let accounts = accounts.with_load(host, &mut routing);
+    let routing::Selected {
+        account,
+        score,
+        decision,
+    } = accounts.decide(work)?;
+    let reservation = routing.reserve(
+        &account,
+        accounts.proposal.autonomous,
+        accounts.now,
+        decision,
+    );
+    Ok(Taken {
+        account,
+        score,
+        accounts,
+        reservation,
+    })
+}
+
+/// What each account's past work says of its next.
+#[derive(Debug, Default)]
+struct Evidence {
+    /// How fast it draws on the account's windows, by cache key.
+    consumption: BTreeMap<String, capacity::learning::AccountEvidence>,
+    /// How many subagents it runs.
+    delegation: workload::Delegation,
+}
 
 /// Identifies one version of a file replaced whole: its inode changes with
 /// every replacement.
@@ -394,29 +488,46 @@ fn learned(cache: &Cache, now: u64) -> Arc<Evidence> {
         return Arc::clone(evidence);
     }
     // Learned outside the lock: two launches may both learn, never wait.
-    let evidence = Arc::new(cache.consumption(now));
+    let evidence = Arc::new(Evidence {
+        consumption: cache.consumption(now),
+        delegation: cache.delegation(now),
+    });
     *LEARNED.lock().unwrap_or_else(|p| p.into_inner()) = Some((stamp, Arc::clone(&evidence)));
     evidence
 }
+
+/// How many subagents the work on an account has run so far, or, asked about
+/// none, all work here. `None` where that is unknown.
+type Delegated<'a> = dyn Fn(Option<&AccountId>) -> Option<f64> + 'a;
 
 /// What each account's hosted conversations are doing, for the capacity
 /// model, plus the launches reserved on it.
 #[derive(Debug, Default)]
 pub(in crate::host) struct Load(BTreeMap<AccountId, Vec<capacity::Session>>);
 
+/// Work found on an account.
+struct Found {
+    account: AccountId,
+    session: capacity::Session,
+    /// Whether it is an agent that may have yet to start its subagents.
+    starting: bool,
+}
+
 impl Load {
     /// Reads the hosted conversations without holding the host while
-    /// resolving their accounts' homes.
+    /// resolving their accounts' homes. With `delegated`, agents that start
+    /// now or just did count for the subagents they are likely to run.
     pub(in crate::host) fn observe(
         host: &SharedHost,
         accounts: Vec<Account>,
         reservations: &mut Reservations,
         now: u64,
+        delegated: Option<&Delegated<'_>>,
     ) -> Self {
         let chats = host.chat_presentation().running_provider_handles();
         // An agent's conversation works through its prompts without anyone
         // replying in between; any other is someone's interactive chat.
-        let autonomous: BTreeSet<_> = super::registry(host)
+        let agents: BTreeMap<_, _> = super::registry(host)
             .and_then(|registry| {
                 registry
                     .lock()
@@ -425,37 +536,83 @@ impl Load {
             })
             .unwrap_or_default()
             .iter()
-            .filter_map(|agent| agent.session.as_ref().map(|session| session.id()))
+            .filter_map(|agent| Some((agent.session.as_ref()?.id(), agent.created_ms)))
             .collect();
         let running: BTreeSet<TerminalId> = chats.iter().map(|(id, ..)| *id).collect();
         let candidates = super::account_info::Candidates::new(accounts);
-        let mut load = Self::default();
+        let mut found = Vec::new();
         for (id, provider, handle) in chats {
             let Some(account) = candidates.select_running(provider, &handle) else {
                 continue;
             };
-            load.0
-                .entry(account.id())
-                .or_default()
-                .push(capacity::Session {
-                    working: handle.activity().goes_on(),
+            let created = agents.get(&id);
+            let working = handle.activity().goes_on();
+            found.push(Found {
+                account: account.id(),
+                session: capacity::Session {
+                    working,
                     began_at: None,
                     finished_at: handle.finished_at(),
-                    autonomous: autonomous.contains(&id),
+                    autonomous: created.is_some(),
                     subagents: u32::try_from(handle.background_subagents().len())
                         .unwrap_or(u32::MAX),
-                });
+                },
+                starting: working
+                    && created.is_some_and(|created| now.saturating_sub(*created) < STARTING_MS),
+            });
         }
         // A routed chat the daemon now hosts counts above for itself.
         reservations.settle_chats(host, &running);
         reservations.retain_current(now);
-        for entry in &reservations.entries {
-            load.0
-                .entry(entry.account.clone())
-                .or_default()
-                .push(capacity::Session::proposed(entry.at, entry.autonomous));
+        found.extend(reservations.entries.iter().map(|entry| Found {
+            account: entry.account.clone(),
+            session: capacity::Session::proposed(entry.at, entry.autonomous),
+            starting: entry.autonomous,
+        }));
+        Self::counting(found, delegated)
+    }
+
+    /// Counts what was `found`, and with `delegated` an agent that is starting
+    /// for no fewer subagents than those here are likely to run, so that agents
+    /// started one after another count as much as ones started together.
+    fn counting(found: Vec<Found>, delegated: Option<&Delegated<'_>>) -> Self {
+        let mut known = Self::default();
+        for one in &found {
+            // One that has yet to start any says nothing of how many it will.
+            if !one.starting || one.session.subagents > 0 {
+                known.add(one.account.clone(), one.session);
+            }
+        }
+        let mut load = Self::default();
+        for mut one in found {
+            if one.starting
+                && let Some(delegated) = delegated
+            {
+                let expected = known.expected_subagents(&one.account, delegated);
+                one.session.subagents = one.session.subagents.max(expected);
+            }
+            load.add(one.account, one.session);
         }
         load
+    }
+
+    fn add(&mut self, account: AccountId, session: capacity::Session) {
+        self.0.entry(account).or_default().push(session);
+    }
+
+    /// How many subagents an agent about to start on `account` is likely to
+    /// run: as many as those at work there do now, or as its work did so far
+    /// where that is more, since one that just started has yet to start its
+    /// own. Where neither is known the other accounts' work tells in the same
+    /// order, and with nothing to go by it is none.
+    fn expected_subagents(&self, account: &AccountId, delegated: &Delegated<'_>) -> u32 {
+        let now = self.0.get(account).and_then(capacity::subagents_per_agent);
+        now.into_iter()
+            .chain(delegated(Some(account)))
+            .reduce(f64::max)
+            .or_else(|| capacity::subagents_per_agent(self.0.values().flatten()))
+            .or_else(|| delegated(None))
+            .map_or(0, |subagents| subagents.round() as u32)
     }
 
     pub(in crate::host) fn sessions(&self, account: &AccountId) -> Vec<capacity::Session> {
@@ -475,6 +632,8 @@ pub(in crate::host) struct AccountSelection {
     /// What the host's conversations reported since those were taken.
     reported: Option<SharedReportedLimits>,
     evidence: OnceCell<Arc<Evidence>>,
+    /// The cache keys of the accounts `load` counts.
+    keys: BTreeMap<AccountId, String>,
     load: Load,
     proposal: Proposal,
 }
@@ -569,6 +728,7 @@ impl AccountSelection {
             readings: OnceCell::new(),
             reported: None,
             evidence: OnceCell::new(),
+            keys: BTreeMap::new(),
             load: Load::default(),
             // Launches the daemon routes run agents and commands, which
             // work without someone replying between turns.
@@ -576,10 +736,13 @@ impl AccountSelection {
         })
     }
 
-    /// For a conversation someone may answer between its turns, rather than
-    /// an agent that works through its prompts alone.
-    pub(in crate::host) fn for_conversation(mut self) -> Self {
-        self.proposal = Proposal { autonomous: false };
+    /// Whether the work to place runs unattended, as an agent that works
+    /// through its prompts alone does, or is a conversation someone may
+    /// answer between its turns.
+    pub(in crate::host) fn unattended(mut self, unattended: bool) -> Self {
+        self.proposal = Proposal {
+            autonomous: unattended,
+        };
         self
     }
 
@@ -630,11 +793,18 @@ impl AccountSelection {
         host: &SharedHost,
         routing: &mut Routing<'_>,
     ) -> Self {
+        let accounts = self.registry.all_accounts(self.homes.as_ref());
+        self.keys = accounts
+            .iter()
+            .filter_map(|account| Some((account.id(), account.cache_key()?)))
+            .collect();
+        let delegated: &Delegated<'_> = &|account| self.delegated(account);
         self.load = Load::observe(
             host,
-            self.registry.all_accounts(self.homes.as_ref()),
+            accounts,
             &mut routing.held,
             self.now,
+            self.proposal.autonomous.then_some(delegated),
         );
         self
     }
@@ -675,7 +845,7 @@ impl AccountSelection {
 
     /// Whether the account at `key` was read recently enough to go by, and no
     /// conversation reported otherwise since.
-    fn freshly_read(&self, key: &str) -> bool {
+    pub(in crate::host) fn freshly_read(&self, key: &str) -> bool {
         let known = self.known();
         !known.reported.contains(key)
             && known
@@ -697,25 +867,68 @@ impl AccountSelection {
         CatalogObservation::for_account(own.as_ref(), latest.as_ref()).cloned()
     }
 
-    /// What each account's history says about how fast its work draws on
-    /// its windows, read only once routing compares accounts.
+    /// What each account's history says about its work, read only once
+    /// routing compares accounts or counts an agent about to start.
+    fn learned(&self) -> &Evidence {
+        self.evidence.get_or_init(|| {
+            self.cache
+                .as_ref()
+                .map_or_else(Default::default, |cache| learned(cache, self.now))
+        })
+    }
+
+    /// See [`Delegated`].
+    fn delegated(&self, account: Option<&AccountId>) -> Option<f64> {
+        let delegation = &self.learned().delegation;
+        match account {
+            Some(account) => delegation.on(self.keys.get(account)?),
+            None => delegation.overall,
+        }
+    }
+
+    /// How many subagents an agent placed on `account` is likely to run.
+    fn expected_subagents(&self, account: &AccountId) -> u32 {
+        if !self.proposal.autonomous {
+            return 0;
+        }
+        self.load
+            .expected_subagents(account, &|account| self.delegated(account))
+    }
+
+    /// How fast the work of the account at `key` draws on its windows.
     fn evidence(&self, key: &str) -> Option<&capacity::learning::AccountEvidence> {
-        self.evidence
-            .get_or_init(|| {
-                self.cache
-                    .as_ref()
-                    .map_or_else(Default::default, |cache| learned(cache, self.now))
-            })
-            .get(key)
+        self.learned().consumption.get(key)
     }
 
     pub(in crate::host) fn select(&self, spec: &Spec) -> Result<Account, String> {
-        self.select_scored(spec).map(|selected| selected.account)
+        self.start(spec).map(|selected| selected.account)
     }
 
-    /// [`Self::select`], with the capacity the account was chosen by where
-    /// it was routed among several.
-    pub(in crate::host) fn select_scored(&self, spec: &Spec) -> Result<routing::Selected, String> {
+    /// Which account `work` goes on. The one place that decides it for
+    /// agents, commands and automations, whether they start, move on at a
+    /// limit or wait for a reset; [`take`] also holds the account.
+    ///
+    /// An account someone named, chose for the project or made the default
+    /// comes first, as they left it. Otherwise the allowance lost soonest is
+    /// used first, and no account is given more than it lasts while another
+    /// has room. One whose usage can't be read now takes work once those that
+    /// can are full, by what it last had.
+    /// With no account to go on under, the error says so.
+    pub(in crate::host) fn decide(&self, work: &Work<'_>) -> Result<routing::Selected, String> {
+        match *work {
+            Work::Start(spec) => self.start(spec),
+            Work::GoOn {
+                provider,
+                left,
+                model,
+                reasoning_effort,
+            } => self
+                .elsewhere(provider, left, model, reasoning_effort)
+                .ok_or_else(|| routing::NO_ALTERNATE.into()),
+        }
+    }
+
+    fn start(&self, spec: &Spec) -> Result<routing::Selected, String> {
         let unrouted = |account| routing::Selected {
             account,
             score: None,
@@ -738,16 +951,19 @@ impl AccountSelection {
                 .ok_or_else(|| {
                     // A home a lost account list no longer names is not removed:
                     // the daemon restores it if its provider confirms the login.
-                    let restorable = id
+                    let home = id
                         .as_str()
                         .split_once('/')
                         .and_then(|(_, key)| uuid::Uuid::parse_str(key).ok())
-                        .zip(homes)
-                        .is_some_and(|(key, homes)| {
-                            homes.is_restorable(&self.registry, spec.provider, key)
-                        });
-                    if restorable {
+                        .zip(homes);
+                    if home.is_some_and(|(key, homes)| {
+                        homes.is_restorable(&self.registry, spec.provider, key)
+                    }) {
                         "The selected provider account isn't in the account list, but its files are still on this device. cagents restores it if its provider still reports a sign-in to it, so try again shortly; otherwise choose another account.".into()
+                    } else if home.is_some_and(|(key, homes)| {
+                        homes.sign_in_was_released(&self.registry, spec.provider, key)
+                    }) {
+                        released_sign_in(spec.provider)
                     } else {
                         "The selected provider account was removed".into()
                     }
@@ -792,6 +1008,7 @@ impl AccountSelection {
             preferred,
             self.readings(),
             &|account| self.load.sessions(account),
+            &|account| self.expected_subagents(account),
             &|key| self.evidence(key),
             self.proposal,
             self.now,
@@ -802,7 +1019,7 @@ impl AccountSelection {
 
     /// Where a conversation goes on once the accounts `left` can take no more
     /// of it. `None` where no other account is known to have room.
-    pub(in crate::host) fn select_elsewhere(
+    fn elsewhere(
         &self,
         provider: Provider,
         left: &BTreeSet<AccountId>,
@@ -816,6 +1033,7 @@ impl AccountSelection {
             left,
             self.readings(),
             &|account| self.load.sessions(account),
+            &|account| self.expected_subagents(account),
             &|key| self.evidence(key),
             self.proposal,
             self.now,
@@ -1127,7 +1345,8 @@ impl AccountSelection {
 
     /// Provider reads that could change where work goes: the other accounts'
     /// where `selected` refuses it, and `selected`'s own where it did when it
-    /// was last read.
+    /// was last read. Where cagents chose it for unattended work among
+    /// several, also those of accounts last read too long ago to go by.
     pub(in crate::host) fn prepare_refresh(
         &self,
         host: &SharedHost,
@@ -1137,12 +1356,42 @@ impl AccountSelection {
     ) -> Option<RoutingRefresh> {
         let refuses = self.refuses(selected, model, reasoning_effort);
         if !refuses && !self.refused(selected, model, reasoning_effort) {
-            return None;
+            return self.prepare_refresh_of_old(host, selected, model, reasoning_effort);
         }
         let known = selected
             .cache_key()
             .filter(|key| refuses && !self.known().reported.contains(key));
         self.refresh_of(host, selected.provider, known.into_iter().collect())
+    }
+
+    /// Reads of the accounts unattended work could go to but for an old
+    /// reading. One never read, or that still can't take the work by that
+    /// reading, isn't waited for. Nor is any while the reader's default,
+    /// `selected`, takes the work.
+    fn prepare_refresh_of_old(
+        &self,
+        host: &SharedHost,
+        selected: &Account,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Option<RoutingRefresh> {
+        let provider = selected.provider;
+        if !self.proposal.autonomous
+            || !self.registry.automatic(provider) && self.registry.is_default(selected)
+            || self.of(provider).nth(1).is_none()
+        {
+            return None;
+        }
+        let known = self
+            .of(provider)
+            .filter(|account| {
+                self.reading(account)
+                    .is_none_or(|reading| routing::fresh(reading.snapshot(), self.now))
+                    || self.refused(account, model, reasoning_effort)
+            })
+            .filter_map(|account| account.cache_key())
+            .collect();
+        self.refresh_of(host, provider, known)
     }
 
     /// Provider reads that could show an account outside `left` to have room
@@ -1215,8 +1464,8 @@ impl AccountSelection {
         )
     }
 
-    /// What `account` lacks to take this work, where
-    /// [`Self::select_elsewhere`] doesn't choose it.
+    /// What `account` lacks to take this work, where [`Self::decide`] doesn't
+    /// choose it.
     pub(in crate::host) fn lacks(
         &self,
         account: &Account,
@@ -1387,39 +1636,44 @@ pub(in crate::host) mod tests {
 
         pub(in crate::host) fn of(provider: Provider) -> Self {
             let now = super::super::now();
-            let homes = Homes::installation().unwrap();
-            let register = || {
-                let key = uuid::Uuid::new_v4();
-                let path = homes.path(provider, key);
-                std::fs::create_dir_all(&path).unwrap();
-                Store::installation()
-                    .unwrap()
-                    .update(|registry| {
-                        registry
-                            .register(
-                                Registered {
-                                    key,
-                                    provider,
-                                    linked_home: None,
-                                    label: None,
-                                    email: Some(format!("{key}@example.invalid")),
-                                    organization: None,
-                                    added_at: now,
-                                },
-                                &[],
-                            )
-                            .unwrap();
-                    })
-                    .unwrap();
-                Account::managed(provider, key, path)
-            };
             let accounts = Self {
                 now,
-                default: register(),
-                other: register(),
+                default: Self::register(provider, now),
+                other: Self::register(provider, now),
             };
             accounts.edit(|registry| registry.set_default(&accounts.default));
             accounts
+        }
+
+        /// One more account of the same provider.
+        pub(in crate::host) fn another(&self) -> Account {
+            Self::register(self.default.provider, self.now)
+        }
+
+        fn register(provider: Provider, now: u64) -> Account {
+            let key = uuid::Uuid::new_v4();
+            let path = Homes::installation().unwrap().path(provider, key);
+            std::fs::create_dir_all(&path).unwrap();
+            Store::installation()
+                .unwrap()
+                .update(|registry| {
+                    registry
+                        .register(
+                            Registered {
+                                key,
+                                provider,
+                                linked_home: None,
+                                label: None,
+                                email: Some(format!("{key}@example.invalid")),
+                                organization: None,
+                                added_at: now,
+                            },
+                            &[],
+                        )
+                        .unwrap();
+                })
+                .unwrap();
+            Account::managed(provider, key, path)
         }
 
         pub(in crate::host) fn edit(&self, change: impl FnOnce(&mut Registry)) {
@@ -1805,6 +2059,116 @@ pub(in crate::host) mod tests {
         accounts.reported(default, UsageStatus::Limited, 1.0, 0.0, stale);
         accounts.keep(other, UsageStatus::Ok, 0.0);
         assert_eq!(read_first(), Some(BTreeSet::from([default.id(), system])));
+    }
+
+    /// With no default, an agent starts only once an old reading was taken
+    /// again: on its own it says neither that the account has plenty nor that
+    /// it hasn't. A chat waits for none, nor does an agent for one that was
+    /// never taken.
+    #[test]
+    fn old_readings_are_taken_again_before_an_agent_is_spread() {
+        if isolated("old_readings_are_taken_again_before_an_agent_is_spread").is_none() {
+            return;
+        }
+        let (host, request, _) = fixture();
+        let spec = Accounts::spec(request);
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        accounts.keep(default, UsageStatus::Ok, 0.5);
+        let nine_hours_ago = accounts.now - 9 * 3_600_000;
+        accounts.reported(other, UsageStatus::Ok, 0.0, 0.0, nine_hours_ago);
+        let reads = |unattended| {
+            let selection = AccountSelection::installation()
+                .unwrap()
+                .unattended(unattended);
+            let selected = selection.select(&spec).unwrap();
+            assert_eq!(selected.id(), default.id());
+            selection
+                .prepare_routing_refresh(&host, &spec, &selected)
+                .map(|refresh| {
+                    let accounts = refresh.candidates.iter().map(Account::id);
+                    accounts.collect::<Vec<_>>()
+                })
+        };
+        assert_eq!(reads(true), None, "the reader's default takes it anyway");
+        accounts.edit(|registry| registry.set_automatic(Accounts::PROVIDER));
+        assert_eq!(reads(true), Some(vec![other.id()]));
+        assert_eq!(reads(false), None);
+
+        // The default is out, and only the old reading says where to go.
+        accounts.edit(|registry| registry.set_default(default));
+        accounts.keep(default, UsageStatus::Limited, 1.0);
+        let selection = AccountSelection::installation().unwrap();
+        let selected = selection.select(&spec).unwrap();
+        assert_eq!(selected.id(), other.id());
+        let refresh = selection
+            .prepare_routing_refresh(&host, &spec, &selected)
+            .unwrap();
+        let read: Vec<_> = refresh.candidates.iter().map(Account::id).collect();
+        assert_eq!(read, [other.id()]);
+
+        accounts.edit(|registry| registry.set_automatic(Accounts::PROVIDER));
+        accounts.keep(default, UsageStatus::Ok, 0.5);
+        accounts.keep(other, UsageStatus::Ok, 0.9);
+        assert_eq!(reads(true), None, "all are known now");
+    }
+
+    /// Agents that arrive at once each count the others, although none has
+    /// started, and none goes to an account nothing is known of. Giving one
+    /// up frees its place.
+    #[test]
+    fn ten_agents_at_once_share_the_accounts_with_room() {
+        if isolated("ten_agents_at_once_share_the_accounts_with_room").is_none() {
+            return;
+        }
+        let (host, request, _) = fixture();
+        let spec = Accounts::spec(request);
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        accounts.edit(|registry| registry.set_automatic(Accounts::PROVIDER));
+        accounts.keep(default, UsageStatus::Ok, 0.5);
+        accounts.keep(other, UsageStatus::Ok, 0.5);
+        let taken: Vec<_> = thread::scope(|scope| {
+            let starts: Vec<_> = (0..10)
+                .map(|_| scope.spawn(|| take(&host, &Work::Start(&spec), true).unwrap()))
+                .collect();
+            starts
+                .into_iter()
+                .map(|start| start.join().unwrap())
+                .collect()
+        });
+        let on = |account: &Account| {
+            taken
+                .iter()
+                .filter(|taken| taken.account.id() == account.id())
+                .count()
+        };
+        assert_eq!((on(default), on(other)), (5, 5));
+        let held = || host.account_reservations().lock().unwrap().len();
+        assert_eq!(held(), 10);
+        drop(taken);
+        assert_eq!(held(), 0);
+
+        // One that moves on at a limit is held the same way.
+        let left = BTreeSet::from([default.id()]);
+        let on = |left| {
+            take(
+                &host,
+                &Work::GoOn {
+                    provider: Accounts::PROVIDER,
+                    left,
+                    model: None,
+                    reasoning_effort: None,
+                },
+                true,
+            )
+        };
+        let moved = on(&left).unwrap();
+        assert_eq!(moved.account.id(), other.id());
+        assert_eq!(held(), 1);
+        let left = BTreeSet::from([default.id(), other.id()]);
+        assert!(on(&left).is_err());
+        assert_eq!(held(), 1, "nothing is held where nothing has room");
     }
 
     /// Chats sent together spread across equally measured accounts: each
@@ -2937,5 +3301,193 @@ done
             &cache.load(super::super::now())[&throttled.cache_key().unwrap()].snapshot,
             super::super::now()
         ));
+    }
+    /// An account that can't be read any more still takes agents, but not
+    /// before the work on one that can uses that up. A conversation that
+    /// can't go on where it is finds it as well, unless someone is in it.
+    #[test]
+    fn an_account_last_read_long_ago_takes_agents_once_the_others_are_full() {
+        if isolated("an_account_last_read_long_ago_takes_agents_once_the_others_are_full").is_none()
+        {
+            return;
+        }
+        let (host, request, _) = fixture();
+        let spec = Accounts::spec(request);
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        accounts.edit(|registry| registry.set_automatic(Accounts::PROVIDER));
+        accounts.keep(default, UsageStatus::Ok, 0.5);
+        let nine_hours_ago = accounts.now - 9 * 3_600_000;
+        accounts.reported(other, UsageStatus::Ok, 0.05, 0.0, nine_hours_ago);
+        let taken: Vec<_> = (0..10)
+            .map(|_| take(&host, &Work::Start(&spec), true).unwrap())
+            .collect();
+        let old = |taken: &&Taken| taken.account.id() == other.id();
+        let first = taken.iter().take_while(|taken| !old(taken)).count();
+        assert!((1..10).contains(&first), "{first}");
+        assert_eq!(taken.iter().filter(old).count(), 10 - first);
+
+        let left = BTreeSet::from([default.id()]);
+        let on = |unattended| {
+            let work = Work::GoOn {
+                provider: Accounts::PROVIDER,
+                left: &left,
+                model: None,
+                reasoning_effort: None,
+            };
+            take(&host, &work, unattended).map(|taken| taken.account.id())
+        };
+        assert_eq!(on(true), Ok(other.id()));
+        assert!(on(false).is_err());
+
+        // So does one that leaves a default which has run out.
+        accounts.edit(|registry| registry.set_default(default));
+        accounts.keep(default, UsageStatus::Limited, 1.0);
+        assert_eq!(on(true), Ok(other.id()));
+        let start = take(&host, &Work::Start(&spec), true).unwrap();
+        assert_eq!(start.account.id(), other.id());
+    }
+
+    /// Two accounts that refused work, and can't be read since, don't hand an
+    /// agent back and forth on what each showed before, also after the daemon
+    /// restarts.
+    #[test]
+    fn accounts_that_refused_work_since_they_were_read_are_not_tried_in_turn() {
+        if isolated("accounts_that_refused_work_since_they_were_read_are_not_tried_in_turn")
+            .is_none()
+        {
+            return;
+        }
+        let (host, ..) = fixture();
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        let minutes_ago = |minutes: u64| accounts.now - minutes * 60_000;
+        for account in [default, other] {
+            accounts.reported(account, UsageStatus::Ok, 0.05, 0.0, minutes_ago(9 * 60));
+        }
+        let on_from = |account: &Account| {
+            let left = BTreeSet::from([account.id()]);
+            let work = Work::GoOn {
+                provider: Accounts::PROVIDER,
+                left: &left,
+                model: None,
+                reasoning_effort: None,
+            };
+            take(&host, &work, true)
+                .ok()
+                .map(|taken| taken.account.id())
+        };
+        assert_eq!(on_from(default), Some(other.id()));
+        for account in [default, other] {
+            host.reported_limits().lock().unwrap().report(
+                Accounts::PROVIDER,
+                &account.id(),
+                "Codex usage limit reached",
+                minutes_ago(30),
+                None,
+                || None,
+            );
+        }
+        keep_reported_limits(&host);
+        for restarted in [false, true] {
+            if restarted {
+                *host.reported_limits().lock().unwrap() = Default::default();
+                recall_reported_limits(&host);
+            }
+            assert_eq!(on_from(default), None, "{restarted}");
+            assert_eq!(on_from(other), None, "{restarted}");
+        }
+        // Read since, though not lately.
+        accounts.reported(other, UsageStatus::Ok, 0.05, 0.0, minutes_ago(25));
+        assert_eq!(on_from(default), Some(other.id()));
+        assert_eq!(on_from(other), None);
+    }
+
+    /// One that started moments ago still counts for the subagents it is
+    /// likely to run, and doesn't make agents look like ones that run none.
+    #[test]
+    fn an_agent_that_just_started_counts_the_subagents_it_has_yet_to_start() {
+        let accounts = [1, 2].map(|id| {
+            Account::managed(
+                Provider::Claude,
+                uuid::Uuid::from_u128(id),
+                std::path::PathBuf::from(format!("/nonexistent/{id}")),
+            )
+            .id()
+        });
+        let found = |account: usize, subagents, starting| Found {
+            account: accounts[account].clone(),
+            session: capacity::Session {
+                working: true,
+                began_at: None,
+                finished_at: None,
+                autonomous: true,
+                subagents,
+            },
+            starting,
+        };
+        let counts = |found: Vec<Found>, delegated: Option<&Delegated<'_>>| {
+            let load = Load::counting(found, delegated);
+            accounts.each_ref().map(|account| {
+                let sessions = load.sessions(account).into_iter();
+                sessions
+                    .map(|session| session.subagents)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let work = || {
+            vec![
+                found(0, 6, false),
+                found(0, 0, true),
+                found(0, 9, true),
+                found(1, 0, true),
+                found(1, 0, false),
+            ]
+        };
+        let (unknown, twelve): (&Delegated<'_>, &Delegated<'_>) = (&|_| None, &|_| Some(12.0));
+        // By those at work there, or by all work so far where that is more.
+        assert_eq!(counts(work(), Some(unknown)), [vec![6, 8, 9], vec![0, 0]]);
+        assert_eq!(counts(work(), Some(twelve)), [vec![6, 12, 12], vec![12, 0]]);
+        // A person's own chat goes by what runs now.
+        assert_eq!(counts(work(), None), [vec![6, 0, 9], vec![0, 0]]);
+    }
+
+    /// An agent that has yet to start counts for the subagents it is likely
+    /// to run, by what ran before.
+    #[test]
+    fn an_agent_about_to_start_counts_the_subagents_agents_here_run() {
+        if isolated("an_agent_about_to_start_counts_the_subagents_agents_here_run").is_none() {
+            return;
+        }
+        let (host, request, _) = fixture();
+        let accounts = Accounts::new();
+        let Accounts { default, .. } = &accounts;
+        let spec = Spec {
+            account: Some(default.id()),
+            ..Accounts::spec(request)
+        };
+        let _taken = take(&host, &Work::Start(&spec), true).unwrap();
+        let expected = || {
+            let reservations = Arc::clone(host.account_reservations());
+            let accounts = AccountSelection::current(&host).unwrap();
+            let accounts = accounts.with_load(&host, &mut Routing::lock(&reservations));
+            let sessions = accounts.load.sessions(&default.id());
+            sessions
+                .iter()
+                .map(|session| session.subagents)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(expected(), [0], "nothing is known yet");
+        let hour = 3_600_000;
+        Cache::installation()
+            .unwrap()
+            .record_workload(|workload, now| {
+                let key = default.cache_key().unwrap();
+                let series = workload.accounts.entry(key).or_default();
+                let load = workload::Load::default();
+                series.advance(now - hour, now, hour, 8 * hour, None, load)
+            })
+            .unwrap();
+        assert_eq!(expected(), [8]);
     }
 }

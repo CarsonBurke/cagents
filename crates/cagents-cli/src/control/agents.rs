@@ -414,6 +414,17 @@ impl Handles {
         Self(super::format::abbreviation(ids.iter().map(String::as_str)))
     }
 
+    /// The handles for output about `agent`. One the caller doesn't own, such
+    /// as an automation's, is in no list a prefix is looked up in, so only the
+    /// whole ID is accepted back.
+    fn about(self, agent: AgentId, listed: Option<&[Summary]>) -> Self {
+        let known = listed
+            .unwrap_or_default()
+            .iter()
+            .any(|summary| summary.agent.id == agent);
+        if known { self } else { Self(usize::MAX) }
+    }
+
     fn name(self, id: impl std::fmt::Display) -> String {
         super::format::prefix(&id.to_string(), self.0).to_owned()
     }
@@ -1043,6 +1054,14 @@ impl Session {
         Handles::among(self.summaries.as_deref().unwrap_or_default(), also)
     }
 
+    /// [`Self::handles`] for output about one agent and its `run`.
+    fn handles_about(&mut self, agent: AgentId, run: Option<RunId>) -> Handles {
+        let also: Vec<_> = std::iter::once(agent.to_string())
+            .chain(run.map(|run| run.to_string()))
+            .collect();
+        self.handles(&also).about(agent, self.summaries.as_deref())
+    }
+
     /// An agent handle, or the agent of a run handle. A whole ID outside the
     /// caller's open agents is taken as an agent, for the daemon to judge.
     fn agent(&mut self, handle: &str) -> Result<AgentId, AppError> {
@@ -1512,8 +1531,7 @@ pub(super) fn execute_with_context(
                     .iter()
                     .find(|summary| summary.agent.id == agent && summary.run == status.run.id),
             );
-            let handles =
-                session.handles(&[status.agent.id.to_string(), status.run.id.to_string()]);
+            let handles = session.handles_about(status.agent.id, Some(status.run.id));
             let members = session.members(&[status.agent.id]);
             let member = member_of(&members, status.agent.id);
             let now = super::sessions::now_ms();
@@ -1658,7 +1676,7 @@ pub(super) fn execute_with_context(
             let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
             Ok(CommandOutput {
                 command: "agent.requests",
-                human: requests_lines(agent, &requests, session.handles(&[agent.to_string()])),
+                human: requests_lines(agent, &requests, session.handles_about(agent, None)),
                 data: json!({"agent": agent, "requests": requests}),
             })
         }
@@ -1684,7 +1702,7 @@ pub(super) fn execute_with_context(
                 human.push_str(&requests_lines(
                     agent,
                     &requests,
-                    session.handles(&[agent.to_string()]),
+                    session.handles_about(agent, None),
                 ));
             }
             Ok(CommandOutput {

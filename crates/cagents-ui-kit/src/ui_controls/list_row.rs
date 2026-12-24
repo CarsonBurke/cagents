@@ -85,9 +85,25 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
     /// Adds a second line under the label, on the same text column, in the
     /// caption role. The row grows to [`list::TWO_LINE_HEIGHT`] and stays
     /// centred; a dense row stays dense only while it has one line.
-    pub fn caption(mut self, caption: impl Into<Cow<'a, str>> + 'a) -> Self {
+    pub fn caption(self, caption: impl Into<Cow<'a, str>> + 'a) -> Self {
+        self.caption_fading(caption, super::FadeEdge::End)
+    }
+
+    /// Like [`ListRow::caption`], for a path: one too long for the row loses
+    /// its start, which its neighbours share, and keeps the end that tells
+    /// them apart.
+    pub fn caption_path(self, path: impl Into<Cow<'a, str>> + 'a) -> Self {
+        self.caption_fading(path, super::FadeEdge::Start)
+    }
+
+    fn caption_fading(
+        mut self,
+        caption: impl Into<Cow<'a, str>> + 'a,
+        edge: super::FadeEdge,
+    ) -> Self {
         self.caption = Some(
             super::FadeText::caption(caption)
+                .edge(edge)
                 .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
                     list::CAPTION_LINE.into(),
                 ))

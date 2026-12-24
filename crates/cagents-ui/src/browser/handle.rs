@@ -413,6 +413,7 @@ enum EventKind {
     Cursor,
     Error,
     ClipboardMutation,
+    PrimarySelection,
     Ready,
     Crashed,
     Closed,
@@ -441,6 +442,9 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
         BrowserEvent::AgentConnected(_) => Some(EventKind::AgentConnected),
         BrowserEvent::PdfFetch { job, update } if !update.is_edge() => {
             Some(EventKind::PdfFetch(*job))
+        }
+        BrowserEvent::Delegate(DelegateRequest::ClipboardWrite { primary: true, .. }) => {
+            Some(EventKind::PrimarySelection)
         }
         BrowserEvent::Delegate(
             DelegateRequest::ClipboardClear | DelegateRequest::ClipboardWrite { .. },
@@ -998,7 +1002,7 @@ impl BrowserHandle {
         // cannot discard the previous device's still-pending movement.
         let input = super::input::normalize_wheel(input);
         match input {
-            BrowserInput::MouseMove { .. } => self
+            BrowserInput::MouseMove { .. } | BrowserInput::DragFiles { at: Some(_) } => self
                 .mailbox
                 .update_coalesced(|state| state.pointer_motion = Some(input)),
             BrowserInput::Wheel { .. } => self.mailbox.update_coalesced(|state| {
@@ -1659,6 +1663,7 @@ mod tests {
             events.semantic(BrowserEvent::Delegate(
                 super::super::DelegateRequest::ClipboardRead {
                     id: DelegateRequestId(sequence as u64),
+                    primary: false,
                 },
             ));
         }
@@ -1721,6 +1726,7 @@ mod tests {
             assert!(events.semantic(BrowserEvent::Delegate(
                 super::super::DelegateRequest::ClipboardRead {
                     id: DelegateRequestId(sequence as u64 + 100),
+                    primary: false,
                 },
             )));
         }
@@ -1728,6 +1734,7 @@ mod tests {
         assert!(events.semantic(BrowserEvent::Delegate(
             super::super::DelegateRequest::ClipboardRead {
                 id: DelegateRequestId(7),
+                primary: false,
             },
         )));
         assert!(events.semantic(BrowserEvent::Ready {
@@ -1759,6 +1766,7 @@ mod tests {
             event,
             BrowserEvent::Delegate(super::super::DelegateRequest::ClipboardRead {
                 id: DelegateRequestId(7),
+                primary: false,
             })
         )));
         assert!(
@@ -1796,6 +1804,7 @@ mod tests {
             assert!(events.semantic(BrowserEvent::Delegate(
                 super::super::DelegateRequest::ClipboardRead {
                     id: DelegateRequestId(sequence as u64),
+                    primary: false,
                 },
             )));
         }
@@ -1816,6 +1825,7 @@ mod tests {
         assert!(!events.semantic(BrowserEvent::Delegate(
             super::super::DelegateRequest::ClipboardRead {
                 id: DelegateRequestId(EVENT_CAPACITY as u64),
+                primary: false,
             },
         )));
         assert_eq!(

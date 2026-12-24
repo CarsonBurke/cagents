@@ -1463,6 +1463,14 @@ impl State {
         }
     }
 
+    /// The pull request asked for by number that the source hasn't given:
+    /// still looked up, or not found there.
+    pub fn unfound(&self) -> Option<u64> {
+        self.opening
+            .or_else(|| self.open_error.as_ref().map(|(number, _)| *number))
+            .filter(|_| self.target.is_none())
+    }
+
     /// Whether the pane is on a pull request rather than its list.
     pub fn is_open(&self) -> bool {
         self.subject().is_some()
@@ -2585,6 +2593,7 @@ impl State {
             return ActionTask::none();
         }
         let was_open = self.target.is_some();
+        self.open_error = None;
         self.reset_target();
         if was_open {
             self.effects.push(Effect::SelectionChanged(None));

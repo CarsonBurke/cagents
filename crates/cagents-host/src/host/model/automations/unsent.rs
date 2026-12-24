@@ -6,8 +6,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 use super::{
     Registry, automation_chat_detached, decode, encode, keep_channel, open_launch, read_automation,
-    read_definition, read_firing, steward_queue, still_current, work_target, write_automation,
-    write_firing,
+    read_definition, read_firing, settle_item, steward_queue, still_current, work_target,
+    write_automation, write_firing,
 };
 use crate::{
     agent_execution::{Accepted, Agent, Origin, Run, State},
@@ -288,6 +288,7 @@ fn say(tx: &Transaction<'_>, firing: &mut Firing, why: &str) -> Result<(), Strin
     }
     firing.diagnostic = Some(diagnostic);
     write_firing(tx, firing)?;
+    settle_item(tx, firing)?;
     tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
         .map(drop)
         .map_err(|error| error.to_string())

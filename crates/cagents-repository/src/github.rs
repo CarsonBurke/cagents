@@ -520,14 +520,33 @@ impl PullRequest {
 
     /// Local projection only: the list response already contains every check.
     /// Detailed workflow/description data remains an inspector-only request.
+    ///
+    /// GitHub lists a cancelled run's checks beside those of the run that
+    /// replaced it at the same commit. Those say nothing any more, so they are
+    /// left out.
     pub fn check_summaries(&self) -> Vec<PullRequestCheck> {
-        self.status_check_rollup
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|check| check.summary(&self.url))
-            .collect()
+        without_replaced(
+            self.status_check_rollup
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|check| check.summary(&self.url))
+                .collect(),
+        )
     }
+}
+
+/// These checks of one commit, less each a later run replaced.
+fn without_replaced(checks: Vec<PullRequestCheck>) -> Vec<PullRequestCheck> {
+    let replaced: Vec<_> = checks
+        .iter()
+        .map(|check| checks.iter().any(|other| other.replaces(check)))
+        .collect();
+    checks
+        .into_iter()
+        .zip(replaced)
+        .filter_map(|(check, replaced)| (!replaced).then_some(check))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -550,6 +569,20 @@ pub struct PullRequestCheck {
 }
 
 impl PullRequestCheck {
+    /// Whether this is a later run of `cancelled`, a check that was. One that
+    /// failed counts however often it runs again, and one that was skipped ran
+    /// nothing in its place.
+    fn replaces(&self, cancelled: &Self) -> bool {
+        // GitHub writes every time in UTC, so their text orders them. A run
+        // still to finish is the later one, and may have no start yet.
+        cancelled.state.0 == "CANCELLED"
+            && !matches!(self.state.0.as_str(), "CANCELLED" | "SKIPPED")
+            && !self.workflow.is_empty()
+            && self.workflow == cancelled.workflow
+            && self.name == cancelled.name
+            && (self.bucket.0 == "pending" || self.started_at > cancelled.started_at)
+    }
+
     /// The check's actual state. gh's coarse buckets treat cancellation as
     /// failure and skips as passes, so inspect those conclusions first.
     pub fn work_state(&self) -> Option<crate::work::CheckState> {

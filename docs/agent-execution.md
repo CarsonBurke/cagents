@@ -74,6 +74,11 @@ column shows each directory relative to it, leaving it out when every agent
 works in the checkout itself. Agents from several projects get a PROJECT
 column and full directories instead.
 
+You can also read and answer an agent one of your automations started: `agent
+status`, `requests` and `answer` take the ID that `cagents automation run` or
+`cagents work steward` gives while a run waits for you. Stop its run with `cagents automation cancel`. An
+agent can answer only the agents it started.
+
 A run that needs something from you adds a `hint:` line to the output of
 `spawn`, `send`, `status` and `wait`, after the run's notes and before its
 result: `agent requests` while it waits for input, and `transcript` after it
@@ -778,7 +783,7 @@ A message body is at most 64 KiB, and a lineage holds at most 64 undelivered mes
 - `/quit` detaches the console; the provider remains hosted.
 - Closing the terminal card follows normal active-work confirmation and retires the exact paired actor.
 
-A console lasts as long as the provider process it was opened with. When a usage limit moves the agent to another account, or a prompt or a run that goes on by itself reopens the agent after its provider ended, by itself, with cagents or with the computer, cagents opens a new console, and the card that showed the old one shows it. While the old console or the provider may still run, nothing is started in its place, and the agent says what to do. Until then the card shows the agent's conversation, where you can read and write as in any chat. The same goes for an agent whose cagents was killed between the two consoles: it is taken over without a console, and its next prompt opens one. The old console's scrollback goes with it; `cagents transcript AGENT` has the whole conversation. `cagents resume` and `resume_sessions_after_reboot` leave such an agent alone, since only its next prompt opens a console. Until the computer restarts, only a Claude agent can go on after its provider ended by itself or was killed together with cagents; after a restart, every agent can.
+A console lasts as long as the provider process it was opened with. When a usage limit moves the agent to another account, or a prompt or a run that goes on by itself reopens the agent after its provider ended, by itself, with cagents or with the computer, cagents opens a new console, and the card that showed the old one shows it. While the old console or the provider may still run, nothing is started in its place, and the agent says what to do. Until then the card shows the agent's conversation, where you can read and write as in any chat. The same goes for an agent whose cagents was killed between the two consoles: it is taken over without a console, and its next prompt opens one. The old console's scrollback goes with it; `cagents transcript AGENT` has the whole conversation. After the computer restarts, `cagents resume` and `resume_sessions_after_reboot` reopen such an agent as they do a chat, and its next prompt opens a console. They leave alone one whose console no pane showed, and an automation's run, whose pane keeps its last output: only its next prompt reopens either. Until the computer restarts, only a Claude agent can go on after its provider ended by itself or was killed together with cagents; after a restart, every agent can.
 
 ## Delegation and bundled skill
 

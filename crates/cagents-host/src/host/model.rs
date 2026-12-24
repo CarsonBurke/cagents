@@ -90,6 +90,7 @@ pub(crate) use pane_chat_starts::Succession;
 pub(super) use pane_chat_starts::{
     Binding as PaneChatBinding, in_succession, is_saved_resume_source,
 };
+pub(super) use views::shows_resumed;
 mod device_relay;
 mod navigation;
 mod project_order;
@@ -335,7 +336,7 @@ pub(crate) struct DeltaApplied {
 /// cannot establish which allocations belong to the same draft.
 pub(super) enum ChatSourceEdit<'a> {
     FirstSend,
-    RetainedResume {
+    Resumed {
         previous: &'a crate::chat::Session,
         started: &'a crate::chat::Session,
     },

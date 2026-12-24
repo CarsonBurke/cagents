@@ -3920,7 +3920,7 @@ fn a_stop_between_turns_does_not_stop_the_held_courier_turn() {
             adapter.receive(previous_answer).unwrap();
         }
         let next = adapter.receive(lifecycle("started")).unwrap();
-        assert_eq!(last_status(&next), Some((true, "Claude command started")));
+        assert_eq!(last_status(&next), Some((true, WORKING)));
         assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
 
         let second = adapter

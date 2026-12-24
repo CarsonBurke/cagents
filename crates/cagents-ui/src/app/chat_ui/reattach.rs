@@ -322,7 +322,7 @@ impl Cagents {
         use crate::daemon_health::State;
         let reattach = &mut self.chat_ui.reattach;
         let task = match self.daemon_health_ui.health {
-            State::Unreachable { .. } | State::Incompatible { .. } => {
+            State::Unreachable { .. } | State::Incompatible { .. } | State::Stopping { .. } => {
                 reattach.away = true;
                 Task::none()
             }
@@ -373,7 +373,7 @@ impl Cagents {
         use crate::daemon_health::State;
         matches!(
             self.daemon_health_ui.health,
-            State::Unreachable { .. } | State::Unresponsive { .. }
+            State::Unreachable { .. } | State::Unresponsive { .. } | State::Stopping { .. }
         )
     }
 

@@ -684,7 +684,11 @@ fn preview_details(preview: &crate::update::impact::Preview) -> String {
                 session.reason
             ));
         }
-        for notice in daemon.review_notices() {
+        for notice in daemon
+            .task_wait_notice()
+            .into_iter()
+            .chain(daemon.review_notices())
+        {
             details.push_str(&format!("\n{notice}\n"));
         }
     }
@@ -1035,6 +1039,8 @@ impl Cagents {
                 self.update_ui.job.as_ref(),
             )));
         } else if let Some(daemon) = &preview.daemon {
+            // Beside the summary: it changes when every row below happens.
+            body.extend(daemon.task_wait_notice().map(notice_body));
             if let Some(attention) = attention_summary(daemon) {
                 body.push(
                     widget::selectable_text(attention)
