@@ -1091,15 +1091,15 @@ impl<'a> View<'a> {
             Entry::Empty { project, id } => self.project(project, id).map_or_else(skipped, |p| {
                 // On the name column, under the project's name.
                 widget::container(
-                    design::caption(match p.stand_in() {
-                        Some(crate::sidebar::StandIn::Unreadable(reason)) => {
+                    design::caption(match (p.read_failure(), p.stand_in()) {
+                        (Some(reason), _) => {
                             format!("This project could not be read: {reason}")
                         }
-                        Some(crate::sidebar::StandIn::Waiting(device)) => {
+                        (None, Some(crate::sidebar::StandIn::Waiting(device))) => {
                             format!("This project loads once {device} is back.")
                         }
-                        None if p.reloading => "Reading worktrees…".to_owned(),
-                        None => "No worktrees listed yet.".to_owned(),
+                        (None, _) if p.reloading => "Reading worktrees…".to_owned(),
+                        (None, _) => "No worktrees listed yet.".to_owned(),
                     })
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .width(Length::Fill),

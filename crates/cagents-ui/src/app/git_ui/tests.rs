@@ -834,6 +834,99 @@ fn failed_status_read_keeps_its_freshness_and_retries_without_spinning() {
     );
 }
 
+/// What a whole read of `project`'s checkouts answers, once it has run.
+fn finished_read(app: &mut Cagents, project: ProjectId) -> Action {
+    app.refresh_ui.git.changed(
+        project,
+        git_watch::Change {
+            topology: true,
+            ..Default::default()
+        },
+    );
+    let task = app.start_git_reads();
+    let Message::GitUi(action) = super::super::tests::task_app_message(task) else {
+        panic!("expected a Git read result");
+    };
+    action
+}
+
+/// A project moved while the app runs says so on its row, once, and nothing
+/// goes on reading or watching the folder it left (#1114).
+#[test]
+fn a_moved_project_says_so_on_its_row_and_is_read_no_more() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repo");
+    let snapshot = fixture(&root);
+    let (mut app, project) = catalog_app(&snapshot);
+    // The watcher noticed first, and the window said what it could.
+    app.status = Some(git_watch_unavailable(&project.name, "watch lost"));
+    fs::rename(&root, directory.path().join("moved")).unwrap();
+
+    let action = finished_read(&mut app, project.id);
+    assert!(matches!(action, Action::Gone { .. }), "{action:?}");
+    drop(app.update_git(action));
+
+    let row = app.sidebar_model.project(project.id).unwrap();
+    let reason = row.unreachable.as_deref().unwrap();
+    assert!(reason.starts_with("No folder found at "), "{reason}");
+    assert_eq!(row.worktrees.len(), 1, "its checkouts are not forgotten");
+    assert!(app.status.is_none(), "a notice repeats the row");
+    assert!(app.refresh_ui.gone.contains_key(&project.id));
+    assert!(!app.refresh_ui.git.entries.contains_key(&project.id));
+    app.refresh_ui.git.changed(
+        project.id,
+        git_watch::Change {
+            topology: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(app.start_git_reads().units(), 0, "it is still read");
+}
+
+/// A read that fails while the folder is there is tried again as ever, and
+/// so is one of a folder that cannot be looked at.
+#[test]
+fn a_failed_read_of_a_folder_still_there_leaves_its_row_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repo");
+    let snapshot = fixture(&root);
+    let (mut app, project) = catalog_app(&snapshot);
+    fs::remove_file(root.join(".git/HEAD")).unwrap();
+
+    let action = finished_read(&mut app, project.id);
+    assert!(matches!(action, Action::Read { .. }), "{action:?}");
+    drop(app.update_git(action));
+
+    let row = app.sidebar_model.project(project.id).unwrap();
+    assert_eq!(row.unreachable, None);
+    assert!(app.refresh_ui.gone.is_empty());
+    let entry = &app.refresh_ui.git.entries[&project.id];
+    assert!(entry.read_failure.is_some() && entry.read_retry_at.is_some());
+
+    let missing = |path: PathBuf| repository_load::missing_root(&path).is_some();
+    assert!(missing(directory.path().join("nothing")));
+    assert!(!missing(root.join(".git")));
+    // Not a folder to look in, which is no answer to whether it is there.
+    assert!(!missing(root.join("tracked.txt").join("repo")));
+}
+
+/// A read that began before the project was read anew says nothing about it.
+#[test]
+fn a_stale_report_of_a_gone_folder_is_ignored() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = fixture(&directory.path().join("repo"));
+    let (mut app, project) = catalog_app(&snapshot);
+    app.repository_load.generations.insert(project.id, 2);
+    drop(app.update_git(Action::Gone {
+        project: project.id,
+        generation: 1,
+        reason: "No folder found at /repo".into(),
+    }));
+    let row = app.sidebar_model.project(project.id).unwrap();
+    assert_eq!(row.unreachable, None);
+    assert!(app.refresh_ui.gone.is_empty());
+}
+
 #[test]
 fn stale_remote_completion_preserves_the_current_poll_fence() {
     let mut app = super::super::tests::context_inspector_test_app(false);

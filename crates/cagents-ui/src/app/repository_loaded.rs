@@ -696,7 +696,10 @@ impl Cagents {
                     &error,
                 ));
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
-                task = self.apply_closed_project_tombstones();
+                task = Task::batch([
+                    self.apply_closed_project_tombstones(),
+                    self.look_for_unread_project(project_id),
+                ]);
             }
         }
         ControlFlow::Continue(task)
