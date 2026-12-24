@@ -3,7 +3,7 @@
 //! left for a decision about that worktree alone.
 use super::{Handle, SharedHost, analysis};
 use crate::{
-    repository::{RepoPath, RepositoryService},
+    repository::{RepositoryService, ignored_beyond},
     work::{
         ACTIVE_WINDOW_MS, ActivitySource, ClearingPlan, Item, PlanClearing, PullRequestState,
         RemovalPlan,
@@ -34,11 +34,11 @@ impl Handle {
         let stays = loses(&plan, default.as_deref())
             .or_else(|| in_recent_use(&subject.item, now_ms))
             .or_else(
-                // Read after the inspection, whose token covers every ignored
-                // file: one made since then stops the removal.
-                || match repository.notable_ignored_files(path, cancellation) {
-                    Ok(notable) => holds_ignored(&notable),
-                    Err(error) => Some(format!("its ignored files can't be checked: {error}")),
+                || match repository.disposable_ignored_directories(path, cancellation) {
+                    Ok(disposable) => holds_ignored(&plan, &disposable),
+                    Err(error) => Some(format!(
+                        "the project's list of disposable folders can't be read: {error}"
+                    )),
                 },
             )
             // Last, since it reads every process.
@@ -99,19 +99,23 @@ fn in_recent_use(item: &Item, now_ms: u64) -> Option<String> {
     })
 }
 
-/// The ignored files that go with the worktree and that no tool is known to
-/// make again.
-fn holds_ignored(notable: &[RepoPath]) -> Option<String> {
-    if notable.is_empty() {
+/// The ignored files that go with the planned worktree and that no tool is
+/// known to make again.
+fn holds_ignored(plan: &RemovalPlan, disposable: &[String]) -> Option<String> {
+    let inspection = &plan.inspection;
+    let (made, unlisted) =
+        ignored_beyond(disposable, &inspection.ignored, inspection.ignored_total);
+    if made.is_empty() && unlisted == 0 {
         return None;
     }
-    let mut names = notable
-        .iter()
+    let more = made.len().saturating_sub(NAMED) + unlisted;
+    let mut names = made
+        .into_iter()
         .take(NAMED)
-        .map(ToString::to_string)
+        .map(str::to_owned)
         .collect::<Vec<_>>();
-    if notable.len() > NAMED {
-        names.push(format!("{} more", notable.len() - NAMED));
+    if more > 0 {
+        names.push(format!("{more} more"));
     }
     Some(format!("it holds ignored files: {}", names.join(", ")))
 }
