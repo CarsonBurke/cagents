@@ -588,6 +588,7 @@ impl From<WireTerminalEvent> for TerminalEvent {
                     "encode mouse" => "encode mouse",
                     "resize terminal" => "resize terminal",
                     "wait for child" => "wait for child",
+                    "wait for processes left running" => "wait for processes left running",
                     "terminate child" => "terminate child",
                     "reap child" => "reap child",
                     "write transcript" => "write transcript",
