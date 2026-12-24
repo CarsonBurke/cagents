@@ -679,11 +679,15 @@ data class StartChoices(
             ?: used?.takeIf { it.model == null && offer.models.isNotEmpty() || offer.models.any { model -> model.id == it.model } }
         val pick = chosenModel?.let { pick -> pick.copy(reasoning = pick.reasoning?.takeIf { it in offer.modelRow(pick.model).reasoning }) }
             ?: offer.pick
-        // Each says why a default isn't what was chosen for new chats, until the person chooses here.
+        // Each says why a default isn't what was chosen for new chats, until the person chooses here,
+        // or that what they chose here is gone, as once the computer has read its models again.
         val replaced = listOfNotNull(
             options.defaultProviderReplaced.takeIf { agent != named && agent?.id == options.defaultProvider },
-            offer.modelReplaced.takeIf { chosenModel == null },
-            offer.permissionModeReplaced.takeIf { picked == null },
+            offer.modelReplaced.takeIf { chosenModel == null }
+                ?: "The model you chose isn't offered here now.".takeIf { model != null && chosenModel?.model != model.model },
+            offer.permissionModeReplaced.takeIf { picked == null }
+                ?: "The permissions you chose aren't offered here now.".takeIf { permissionMode != null && picked == null },
+            "The account you chose isn't offered here now.".takeIf { this.account != null && account?.id != this.account },
         )
         val checkout = when (checkout) {
             CheckoutChoice.Main -> CheckoutChoice.Main

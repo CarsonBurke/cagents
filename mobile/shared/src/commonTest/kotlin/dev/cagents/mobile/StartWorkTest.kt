@@ -941,6 +941,21 @@ class StartWorkTest {
     }
 
     @Test
+    fun aChoiceThatIsGoneIsNeverSwappedInSilence() {
+        val before = WorkOptions(listOf(claude.copy(models = listOf(opus))), defaultProvider = "claude")
+        val chosen = StartChoices(model = ModelPick("opus", null))
+        assertEquals(emptyList(), chosen.resolve(before).replaced)
+        val renewed = WorkOptions(listOf(claude.copy(models = emptyList())), defaultProvider = "claude")
+        assertEquals(listOf("The model you chose isn't offered here now."), chosen.resolve(renewed).replaced)
+        assertEquals(
+            listOf("The permissions you chose aren't offered here now.", "The account you chose isn't offered here now."),
+            StartChoices(permissionMode = ModePick("gone"), account = "gone").resolve(before).replaced,
+        )
+        // Choosing again settles it.
+        assertEquals(emptyList(), StartChoices().resolve(renewed).replaced)
+    }
+
+    @Test
     fun nothingStartsWhileOnlyFreerPermissionsAreLeft() {
         val freer = WorkOptions(listOf(claude.copy(defaultPermissionMode = null, permissionModeReplaced = "Choose.", mustChoosePermissionMode = true)))
         val shown = StartChoices().resolve(freer)
