@@ -17734,6 +17734,102 @@ fn a_discard_offers_undo_until_its_files_are_back() {
 }
 
 #[test]
+fn stashes_are_listed_this_branch_s_first_and_deleted_only_once_confirmed() {
+    let key = main_key();
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    let mut without_conflict = snapshot();
+    without_conflict.status.entries.pop();
+    let mut source = SourceControlModel::ready(key.clone(), &without_conflict);
+    let stash = |seed: u8, branch: &str, message: &str| Stash {
+        oid: oid_of(seed),
+        branch: Some(branch.into()),
+        message: message.into(),
+        unix_seconds: 0,
+    };
+    let (elsewhere, here) = (stash(1, "elsewhere", "theirs"), stash(2, "main", "ours"));
+    fn body<'a>(
+        model: &'a SidebarModel,
+        state: &'a SidebarState,
+        source: &'a SourceControlModel,
+    ) -> Element<'a, SidebarAction> {
+        git_inspector_panel_for(model, state, Some(source), PanelScope::Standalone, false).body
+    }
+    let texts = |state: &SidebarState, source: &SourceControlModel| {
+        laid_out_texts(body(&model, state, source), Size::new(400.0, 4_000.0))
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>()
+    };
+    let presses = |state: &SidebarState, source: &SourceControlModel| {
+        frame_enter_presses(&headless_renderer(), body(&model, state, source))
+    };
+    assert!(!texts(&state, &source).contains(&"Stashes".to_owned()));
+
+    for stashes in [Some(vec![elsewhere.clone(), here.clone()]), None] {
+        // The second read failed, which says nothing about what is there.
+        state.apply(&SidebarAction::StashesRead {
+            key: key.clone(),
+            stashes,
+        });
+        let texts = texts(&state, &source);
+        let at = |wanted: &str| texts.iter().position(|text| text == wanted).unwrap();
+        assert!(at("Stashes") < at("ours") && at("ours") < at("theirs"));
+        assert!(texts.iter().any(|text| text.starts_with("elsewhere · ")));
+    }
+
+    let restore = SidebarAction::RestoreStash {
+        key: key.clone(),
+        stash: here.oid.clone(),
+    };
+    let request = SidebarAction::RequestDropStash {
+        key: key.clone(),
+        stash: here.clone(),
+    };
+    let offered = presses(&state, &source);
+    assert!(offered.contains(&restore) && offered.contains(&request));
+    source.set_mutation(Some(MutationKind::Stage));
+    let offered = presses(&state, &source);
+    assert!(!offered.contains(&restore) && !offered.contains(&request));
+
+    let confirm = SidebarAction::ConfirmDropStash {
+        key,
+        stash: here.oid,
+    };
+    assert!(!state.accepts_confirmation(&confirm));
+    state.apply(&request);
+    assert!(state.accepts_confirmation(&confirm));
+    state.apply(&confirm);
+    assert!(!state.accepts_confirmation(&confirm));
+}
+
+#[test]
+fn a_stash_is_named_after_its_files_and_never_made_over_conflicts() {
+    let key = main_key();
+    assert!(!source_control().can_stash(), "it has a conflict");
+    let mut snapshot = snapshot();
+    snapshot.status.entries.pop();
+    let source = SourceControlModel::ready(key.clone(), &snapshot);
+    assert!(source.can_stash());
+    assert_eq!(source.stash_message().as_deref(), Some("app.rs and 2 more"));
+
+    // One staged and changed again is one file.
+    snapshot.status.entries.truncate(1);
+    snapshot.status.entries.push(changed(
+        repo_path("src/app.rs"),
+        ChangeArea::Unstaged,
+        ChangeKind::Modified,
+        None,
+    ));
+    let source = SourceControlModel::ready(key.clone(), &snapshot);
+    assert_eq!(source.stash_message().as_deref(), Some("app.rs"));
+
+    snapshot.status.entries.clear();
+    let source = SourceControlModel::ready(key, &snapshot);
+    assert_eq!(source.stash_message(), None);
+}
+
+#[test]
 fn sidebar_worktree_and_tab_headers_share_the_same_separator_baseline() {
     use cosmic::iced::Point;
     let renderer = headless_renderer();

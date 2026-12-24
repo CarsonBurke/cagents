@@ -818,6 +818,7 @@ impl Cagents {
             | SidebarAction::CommitSubjectEditorCursor { .. }
             | SidebarAction::CommitEditorCursor { .. }
             | SidebarAction::AmendedMessageRead { .. }
+            | SidebarAction::StashesRead { .. }
             | SidebarAction::PublishRemoteChanged { .. }
             | SidebarAction::PublishBranchChanged { .. }
             | SidebarAction::CancelPublish
@@ -827,7 +828,8 @@ impl Cagents {
             | SidebarAction::DismissDiscardUndo { .. }
             | SidebarAction::CancelGitConfirmation => Task::none(),
             SidebarAction::RequestStageConflictMarkers { .. }
-            | SidebarAction::RequestAbortOperation { .. } => {
+            | SidebarAction::RequestAbortOperation { .. }
+            | SidebarAction::RequestDropStash { .. } => {
                 self.sidebar_state
                     .pending_git_confirmation()
                     .map_or_else(Task::none, |pending| {
@@ -899,6 +901,43 @@ impl Cagents {
                         false,
                     )
                 })
+            }
+            SidebarAction::Stash { key } => {
+                let Some(message) = self
+                    .source_control_model(&key)
+                    .and_then(SourceControlModel::stash_message)
+                else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let request = RepositoryRequest::Stash {
+                    worktree: key.canonical_path.clone(),
+                    message,
+                };
+                self.stash_task(key, MutationKind::Stash, MutationOperation::Stash, request)
+            }
+            SidebarAction::RestoreStash { key, stash } => {
+                let request = RepositoryRequest::RestoreStash {
+                    worktree: key.canonical_path.clone(),
+                    stash,
+                };
+                self.stash_task(
+                    key,
+                    MutationKind::RestoreStash,
+                    MutationOperation::RestoreStash,
+                    request,
+                )
+            }
+            SidebarAction::ConfirmDropStash { key, stash } => {
+                let request = RepositoryRequest::DropStash {
+                    worktree: key.canonical_path.clone(),
+                    stash,
+                };
+                self.stash_task(
+                    key,
+                    MutationKind::DropStash,
+                    MutationOperation::DropStash,
+                    request,
+                )
             }
             SidebarAction::ContinueOperation { key, kind } => {
                 // A rebase step commits with the message in the commit box,

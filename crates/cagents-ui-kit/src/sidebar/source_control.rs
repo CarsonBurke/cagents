@@ -606,6 +606,42 @@ impl SourceControlModel {
         self.groups.iter().any(|group| !group.is_empty())
     }
 
+    /// Whether changes can be put aside or taken back now. Git does neither
+    /// before the first commit, or while it stopped at conflicts.
+    pub fn can_stash(&self) -> bool {
+        !self.busy()
+            && self.head_oid.is_some()
+            && self.operation.is_none()
+            && self
+                .group(ChangeArea::Conflict)
+                .is_none_or(ChangeGroup::is_empty)
+    }
+
+    /// What a stash of the changes is called: the first file and how many
+    /// more, as in `notes.md and 3 more`.
+    pub fn stash_message(&self) -> Option<String> {
+        let mut paths = self
+            .groups
+            .iter()
+            .flat_map(ChangeGroup::rows)
+            .map(|row| &row.entry.path);
+        let first = paths.next()?;
+        let more = paths
+            .filter(|path| *path != first)
+            .collect::<HashSet<_>>()
+            .len();
+        let name = first
+            .as_path()
+            .file_name()
+            .unwrap_or(first.as_os_str())
+            .to_string_lossy()
+            .replace(char::is_control, " ");
+        Some(match more {
+            0 => name,
+            more => format!("{name} and {more} more"),
+        })
+    }
+
     /// Whether this panel is bound to a Git worktree, so Changes can load.
     pub fn offers_changes(&self) -> bool {
         self.branch.is_some() || self.unborn || self.detached || self.head_oid.is_some()
@@ -874,6 +910,9 @@ pub enum MutationOperation {
     Abort(Option<crate::repository::OperationKind>),
     Continue(Option<crate::repository::OperationKind>),
     Skip,
+    Stash,
+    RestoreStash,
+    DropStash,
 }
 
 impl MutationOperation {
@@ -891,6 +930,9 @@ impl MutationOperation {
             Self::Abort(_) => "Abort",
             Self::Continue(_) => "Continue",
             Self::Skip => "Skip",
+            Self::Stash => "Stashing",
+            Self::RestoreStash => "Restoring the stash",
+            Self::DropStash => "Deleting the stash",
         }
     }
 }
@@ -1250,6 +1292,11 @@ impl MutationReport {
                         format!("Couldn't continue the {}{in_loc}.", operation_noun(kind))
                     }
                     MutationOperation::Skip => format!("Couldn't skip the step{in_loc}."),
+                    MutationOperation::Stash => format!("Couldn't stash the changes{in_loc}."),
+                    MutationOperation::RestoreStash => {
+                        format!("Couldn't restore the stash{in_loc}.")
+                    }
+                    MutationOperation::DropStash => format!("Couldn't delete the stash{in_loc}."),
                 }
             }
             MutationReportOutcome::SucceededWithWarnings { warnings } => {
@@ -1340,6 +1387,9 @@ impl MutationReport {
                         MutationOperation::Pull => {
                             format!("The pull{in_loc} didn't finish cleanly.")
                         }
+                        MutationOperation::Stash | MutationOperation::RestoreStash => {
+                            format!("{}{in_loc} didn't finish cleanly.", self.operation.noun())
+                        }
                         _ => format!("Only part of the operation finished{in_loc}."),
                     }
                 }
@@ -1371,7 +1421,11 @@ impl MutationReport {
                 MutationOperation::Commit => format!(
                     "Commit{in_loc} may or may not have been created. Checking what Git holds now."
                 ),
-                MutationOperation::Fetch | MutationOperation::Pull => format!(
+                MutationOperation::Fetch
+                | MutationOperation::Pull
+                | MutationOperation::Stash
+                | MutationOperation::RestoreStash
+                | MutationOperation::DropStash => format!(
                     "{}{in_loc} may or may not have finished. Checking what Git holds now.",
                     self.operation.noun()
                 ),

@@ -3382,6 +3382,7 @@ impl Cagents {
             } => {
                 let read = key.clone();
                 let answered = result.is_ok();
+                let changed = matches!(result, Ok(SourceControlRead::Changed(_)));
                 let loaded = self.source_control_loaded(key, request, result);
                 if loaded.is_break() {
                     self.drop_unread_review(&read);
@@ -3392,7 +3393,12 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([loaded, found, self.review_read_changes(&read)])
+                let stashes = if changed {
+                    self.load_stashes(&read)
+                } else {
+                    Task::none()
+                };
+                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
             }
             Message::SecondarySourceControlLoaded {
                 key,
@@ -3401,6 +3407,7 @@ impl Cagents {
             } => {
                 let read = key.clone();
                 let answered = result.is_ok();
+                let changed = matches!(result, Ok(SourceControlRead::Changed(_)));
                 let loaded = self.secondary_source_control_loaded(key, request, result);
                 if loaded.is_break() {
                     self.drop_unread_review(&read);
@@ -3411,7 +3418,12 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([loaded, found, self.review_read_changes(&read)])
+                let stashes = if changed {
+                    self.load_stashes(&read)
+                } else {
+                    Task::none()
+                };
+                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
             }
             Message::SecondaryDirectoryFilesLoaded {
                 key,

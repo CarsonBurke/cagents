@@ -487,7 +487,10 @@ impl Cagents {
             | MutationKind::RestoreDiscarded
             | MutationKind::Abort
             | MutationKind::Continue
-            | MutationKind::Skip => None,
+            | MutationKind::Skip
+            | MutationKind::Stash
+            | MutationKind::RestoreStash
+            | MutationKind::DropStash => None,
         };
         self.source_control_mutations.remove(&key.canonical_path);
         if committed && let Some(revision) = mutation.commit_revision {
