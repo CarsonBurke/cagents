@@ -1492,6 +1492,9 @@ class QueuedWork(unittest.TestCase):
         self.assertEqual(parser.parse_args(scenario.seed_flags(args)), args)
 
     def test_the_desktop_outlasts_the_queued_turns(self):
+        spec = importlib.util.spec_from_file_location('rehearsal_desktop', REPOSITORY/'scripts/rehearse_update_run.py')
+        scenario = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scenario)
         seconds = lambda **run: scenario.desktop_seconds(
             SimpleNamespace(**{'go_back': None, 'queue_behind': 0, 'turn_seconds': 0, **run}))
         self.assertEqual(seconds(), 900)
