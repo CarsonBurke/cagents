@@ -3481,7 +3481,11 @@ impl Runtime {
     pub(in crate::app) fn defer_history_hold(&mut self) {
         // When the live window already holds Latest, a wheel away from its
         // end replaces the deferred snap to the bottom.
-        if self.deferred_page == Some(HistoryNavigation::Latest) && !self.needs_latest_history() {
+        if matches!(
+            self.deferred_page,
+            Some(HistoryNavigation::Latest | HistoryNavigation::CatchUp)
+        ) && !self.needs_latest_history()
+        {
             self.deferred_page = None;
         }
         self.deferred_hold = true;
@@ -3986,12 +3990,16 @@ impl Runtime {
             self.dirty_transcript_items.borrow_mut().mark_all();
         }
         // Paging toward a reader waiting in the main transcript's
-        // history waits while they read a subagent, and resumes
-        // once they are back there; paging at an edge they
-        // scrolled to does not.
+        // history, or left behind there, waits while they read a
+        // subagent, and resumes once they are back there; paging at an
+        // edge they scrolled to does not.
         if !matches!(
             self.deferred_page,
-            Some(HistoryNavigation::Seek | HistoryNavigation::ContinueSeek)
+            Some(
+                HistoryNavigation::Seek
+                    | HistoryNavigation::ContinueSeek
+                    | HistoryNavigation::CatchUp
+            )
         ) {
             self.deferred_page = None;
         }

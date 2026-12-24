@@ -148,6 +148,27 @@ impl Runtime {
         Some(self.snapshot.items[row].id.as_str())
     }
 
+    /// The message the agent has said last, once it is drawn and while
+    /// nothing follows it: neither more work nor a message to the agent. One
+    /// said in several parts is named by its first.
+    pub(in crate::app::chat_ui) fn newest_answer(&self) -> Option<&str> {
+        let turn = self.turns.last()?;
+        let worked = turn.steps.iter().map(|placed| placed.index).max();
+        let said = turn.prose.last().filter(|placed| {
+            placed.slot == turn::Slot::Prose && worked.is_none_or(|worked| placed.index > worked)
+        })?;
+        let mut first = said.index;
+        while first > 0 && self.prose_layout.continuations.contains_key(&first) {
+            first -= 1;
+        }
+        let item = self.snapshot.items.get(first)?;
+        let drawn = self
+            .cache
+            .get(row_cache_key(&self.parent_cache_keys, item))
+            .is_some_and(|cached| !cached.placeholder);
+        (drawn && matches!(item.content, ItemContent::Text { .. })).then_some(item.id.as_str())
+    }
+
     /// The row of `snapshot` that [`Self::landing_item`] is once it is shown.
     fn landing_row(&self, snapshot: &Snapshot) -> Option<usize> {
         let index = self.scroll_memory.landing()?;
@@ -2739,6 +2760,7 @@ impl Runtime {
                         items: snapshot.items.len(),
                     });
                     let history_landing = self.landing_item().map(str::to_owned);
+                    let history_answer = self.newest_answer().map(str::to_owned);
                     let history_earlier_failure =
                         self.earlier_page_failed.then_some(snapshot.history);
                     let history_window_layout = Some(self.history_layout());
@@ -2767,6 +2789,7 @@ impl Runtime {
                         history_pivot,
                         history_unloaded: (unloaded.before.to_bits(), unloaded.after.to_bits()),
                         history_landing: history_landing.clone(),
+                        history_answer: history_answer.clone(),
                         history_earlier_failure,
                         history_window_layout,
                         history_awaiting_navigation,
@@ -2797,6 +2820,7 @@ impl Runtime {
                             pivot: history_pivot,
                             unloaded,
                             landing: history_landing.map(Cow::Owned),
+                            answer: history_answer.map(Cow::Owned),
                             earlier_failure: history_earlier_failure,
                             window_layout: history_window_layout,
                             awaiting_navigation: history_awaiting_navigation,
