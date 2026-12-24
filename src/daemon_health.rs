@@ -360,8 +360,9 @@ const SILENCE_POLL: Duration = Duration::from_secs(2);
 /// How many looks in a row must find no wait before the disk no longer seems
 /// to be why. A struggling disk ends one wait only for the next to begin.
 const CLEAR_LOOKS: u32 = 3;
-/// Looks for why the primary daemon doesn't answer until it does. Nothing is
-/// asked of the daemon or the disk.
+/// Looks for why the primary daemon doesn't answer until it does. The daemon
+/// is asked nothing. Finding its process stats the files it has open, so one on
+/// a network drive that is gone can hold this thread, and no other, up.
 fn follow_silence() {
     if !cfg!(target_os = "linux") || crate::device::is_remote() || !monitor().claim_silence() {
         return;
