@@ -50,6 +50,7 @@ impl Fixture {
         app.settings_path = Some(root.join("settings.toml"));
         app.settings_write_blocked = false;
         app.settings.trust_projects_in_chats = false;
+        Arc::make_mut(&mut app.settings_persistence.base).trust_projects_in_chats = false;
         app.workspace_model.projects.push(ModelProject {
             repository: checkout.repository.clone(),
             name: "example".into(),

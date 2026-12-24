@@ -318,7 +318,8 @@ fn a_choice_that_cannot_be_used_is_not_taken_for_trust() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("settings.toml");
     let read = |text: &str| {
-        fs::write(&path, text).unwrap();
+        let version = crate::settings::SETTINGS_SCHEMA_VERSION;
+        fs::write(&path, format!("schema_version = {version}\n{text}")).unwrap();
         readable(crate::settings::read_file(&path))
     };
     assert!(readable(crate::settings::read_file(&path)).is_some_and(|s| s.trust_projects_in_chats));

@@ -3710,6 +3710,7 @@ fn fresh_codex_execution_uses_owned_listener_and_correlated_provider_result() {
     spec.model = Some("fixture-model".into());
     spec.permission_mode = Some("on-request".into());
     spec.reasoning_effort = Some("low".into());
+    let project = std::fs::canonicalize(root.join("project")).unwrap();
     let server_root = root.clone();
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -3780,7 +3781,13 @@ fn fresh_codex_execution_uses_owned_listener_and_correlated_provider_result() {
                     assert_eq!(frame["params"]["approvalPolicy"], "on-request");
                     assert_eq!(
                         frame["params"]["config"],
-                        json!({"model_reasoning_effort": "low"})
+                        // The person started it, in a project of theirs.
+                        json!({
+                            "model_reasoning_effort": "low",
+                            "projects": {
+                                project.to_str().unwrap(): {"trust_level": "trusted"}
+                            }
+                        })
                     );
                     json!({"thread":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"fixture-model"})
                 }

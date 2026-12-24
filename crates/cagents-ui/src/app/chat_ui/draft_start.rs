@@ -853,7 +853,7 @@ impl Cagents {
     ) -> Task<Message> {
         match self.check_project_trust(pending) {
             Ok(checking) => checking,
-            Err(pending) => self.save_draft_start(pending),
+            Err(pending) => self.save_draft_start(*pending),
         }
     }
 

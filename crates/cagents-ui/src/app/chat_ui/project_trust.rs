@@ -72,7 +72,7 @@ impl Cagents {
     pub(super) fn check_project_trust(
         &mut self,
         pending: DraftStartCheckpoint,
-    ) -> Result<Task<Message>, DraftStartCheckpoint> {
+    ) -> Result<Task<Message>, Box<DraftStartCheckpoint>> {
         if self.settings.trust_projects_in_chats
             || pending.backend.is_some()
             || !matches!(
@@ -80,7 +80,7 @@ impl Cagents {
                 Provider::Claude | Provider::Codex | Provider::Muse
             )
         {
-            return Err(pending);
+            return Err(Box::new(pending));
         }
         let projects = self.workspace_model.projects.clone();
         let settings = self.settings.clone();
