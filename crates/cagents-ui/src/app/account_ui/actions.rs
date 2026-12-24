@@ -4638,6 +4638,24 @@ impl Cagents {
         }
     }
 
+    /// The account that work saved for later in the project at `repository`
+    /// has where nobody chose one for it: the project's own or the reader's
+    /// default, even while that is out, or the one cagents would choose now.
+    pub(in crate::app) fn lasting_account_for_repository(
+        &self,
+        provider: Provider,
+        repository: &Path,
+    ) -> Account {
+        self.project_account(provider, repository)
+            .unwrap_or_else(|| {
+                if self.account_ui.registry.automatic(provider) {
+                    self.default_account(provider)
+                } else {
+                    self.account_ui.chosen_account(provider)
+                }
+            })
+    }
+
     /// The account the project at `repository` chose for `provider`.
     fn project_account(&self, provider: Provider, repository: &Path) -> Option<Account> {
         let account = self.account_ui.registry.fixed_account(

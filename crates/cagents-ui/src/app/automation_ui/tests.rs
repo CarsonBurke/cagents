@@ -583,7 +583,8 @@ fn opening_shows_the_list_read_ahead_without_waiting() {
     assert_ne!(app.automation_subscription().units(), 0, "read again");
 }
 
-/// A draft offers each project's directories but one being removed.
+/// A draft offers each project's directories but one being removed, each with
+/// the accounts that work started there by itself would use.
 #[test]
 fn draft_targets_are_the_directories_work_can_start_in() {
     use crate::sidebar::RowDeletion;
@@ -617,6 +618,12 @@ fn draft_targets_are_the_directories_work_can_start_in() {
     let mut folder = project("folder", &["/folder"]);
     folder.kind = crate::model::ProjectKind::Folder;
     *app.sidebar_model.projects = vec![own, folder];
+    let home = tempfile::tempdir().unwrap();
+    let linked = app.account_ui.link_project_default_fixture(
+        Provider::Codex,
+        Path::new("/own"),
+        home.path(),
+    );
 
     drop(app.update_automation_ui(Action::Tick));
     assert!(
@@ -630,6 +637,8 @@ fn draft_targets_are_the_directories_work_can_start_in() {
         .map(|target| target.target.directory.to_str().unwrap())
         .collect();
     assert_eq!(directories, ["/own", "/worktrees/own", "/folder"]);
+    assert_eq!(targets[1].defaults[&Provider::Codex], linked);
+    assert_ne!(targets[2].defaults[&Provider::Codex], linked);
 }
 
 /// The pane's own next read joins the one made ahead for it, once, and

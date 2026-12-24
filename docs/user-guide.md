@@ -1351,9 +1351,9 @@ each has left. Your default account, if you set one, comes first until it is out
 of usage or signed out, and an account set for the project is always used.
 Choose an account to keep every run on it. An automation saved before Auto was
 offered works as it did: on your default account, a run may move to another
-while that one can't take it, and on any other account it waits. The form says
-so where runs may move; choose Auto, or choose the account again to keep every
-run on it.
+while that one can't take it, and on any other account it waits. A line under
+the account says so where runs may move; choose Auto, or choose the account
+again to keep every run on it.
 
 New automations are paused. **Enable…** and **Run now…** show the exact saved
 launch settings before confirmation; changing those settings or the schedule

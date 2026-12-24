@@ -5003,7 +5003,8 @@ fn project_choice_routes_new_shells_and_chats_without_changing_other_projects() 
 }
 
 /// New work leaves the reader's default while it is out, but never the
-/// account chosen for its project.
+/// account chosen for its project. Work saved for later keeps the account
+/// chosen for it either way.
 #[test]
 fn only_the_readers_default_is_left_while_it_is_out() {
     let mut app = app_in_repo();
@@ -5024,8 +5025,17 @@ fn only_the_readers_default_is_left_while_it_is_out() {
     let now = |app: &Cagents, directory: &str| {
         app.default_account_for_directory(provider, Path::new(directory))
     };
+    let later = |app: &Cagents, repository: &str| {
+        app.lasting_account_for_repository(provider, Path::new(repository))
+    };
     assert_eq!(now(&app, "/other"), spare);
+    assert_eq!(later(&app, "/other"), default);
     assert_eq!(now(&app, "/repo/subdir"), own);
+    assert_eq!(later(&app, "/repo"), own);
+
+    // With no default, it is what cagents would choose now.
+    app.choose_accounts_for_test(|registry| registry.set_automatic(provider));
+    assert_eq!(later(&app, "/other"), now(&app, "/other"));
 }
 
 #[test]

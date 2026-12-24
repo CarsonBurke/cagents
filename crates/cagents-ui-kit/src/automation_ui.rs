@@ -113,6 +113,10 @@ const WEEKDAYS: [&str; 7] = [
 pub struct TargetChoice {
     pub label: String,
     pub target: Target,
+    /// The account each provider's new work in this directory uses: the
+    /// project's own choice, or else the application default. It is what an
+    /// automation was saved with before anyone had to choose one for it.
+    pub defaults: BTreeMap<Provider, AccountId>,
     /// The accounts that a run here may leave although its automation names
     /// them, where nobody chose them for it.
     pub may_leave: Arc<[AccountId]>,
@@ -690,18 +694,21 @@ impl Draft {
         // next save/enable is revalidated by the daemon and can fail.
         if self.target.is_none() {
             self.target = Some(self.targets.len());
+            // A project's directories all start work on its own accounts.
+            let (defaults, may_leave) = self
+                .targets
+                .iter()
+                .find(|entry| entry.target.repository == definition.agent.target.repository)
+                .map(|entry| (entry.defaults.clone(), Arc::clone(&entry.may_leave)))
+                .unwrap_or_default();
             self.targets.push(TargetChoice {
                 label: format!(
                     "{} (saved target)",
                     crate::ui_controls::display_path(&definition.agent.target.directory)
                 ),
                 target: definition.agent.target.clone(),
-                may_leave: self
-                    .targets
-                    .iter()
-                    .find(|entry| entry.target.repository == definition.agent.target.repository)
-                    .map(|entry| Arc::clone(&entry.may_leave))
-                    .unwrap_or_default(),
+                defaults,
+                may_leave,
             });
         }
         self.visibility = definition.visibility.unwrap_or_default();
@@ -948,6 +955,20 @@ impl Draft {
                 .is_some_and(|(target, account)| target.may_leave.contains(&account.id))
     }
 
+    /// Whether it names an account that somebody chose for it, as far as can
+    /// be told: an older automation on its target's default was only saved with
+    /// it.
+    fn names_chosen_account(&self) -> bool {
+        let DraftAccount::Listed(account) = self.account else {
+            return false;
+        };
+        let default = self
+            .target
+            .and_then(|index| self.targets.get(index))
+            .and_then(|target| target.defaults.get(&provider(self.provider)));
+        self.account_chosen || self.accounts.get(account).map(|account| &account.id) != default
+    }
+
     /// The accounts offered for the chosen provider, after Auto.
     fn account_choices(&self) -> Vec<DraftAccount> {
         let listed = self
@@ -972,7 +993,7 @@ impl Draft {
     fn reveal_hidden_settings(&mut self) {
         self.advanced = self.needs_hidden_choice()
             || self.provider != 0
-            || self.account != DraftAccount::Auto
+            || self.names_chosen_account()
             || !self.launch.model.is_empty()
             || self.launch.effort.is_some()
             || (!self.permission.is_empty() && !self.answers_prompts())

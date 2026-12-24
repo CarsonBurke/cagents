@@ -349,6 +349,7 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
         let target = TargetChoice {
             label: "Original target".into(),
             target: existing.definition.agent.target.clone(),
+            defaults: BTreeMap::new(),
             may_leave: Arc::default(),
         };
         let mut state = State {
@@ -2858,6 +2859,7 @@ fn editing(model: Option<&str>, effort: Option<&str>) -> (State, Automation) {
         vec![TargetChoice {
             label: "Fixture".into(),
             target: agent.target.clone(),
+            defaults: BTreeMap::new(),
             may_leave: Arc::default(),
         }],
         vec![AccountChoice {
@@ -3032,6 +3034,7 @@ fn a_new_automation_shows_what_when_and_where_first() {
         vec![TargetChoice {
             label: "Fixture".into(),
             target: automation().definition.agent.target,
+            defaults: BTreeMap::new(),
             may_leave: Arc::default(),
         }],
         vec![AccountChoice {
@@ -3093,15 +3096,40 @@ fn more_settings_open_for_what_was_chosen_or_is_missing() {
             .any(|(text, _)| text == "Name")
     );
 
-    // The account it was saved with is gone: another has to be chosen.
-    let mut gone = automation();
-    gone.definition.agent.account = Some(account("Gone", Provider::Claude).id);
-    let mut state = State {
-        selected: Some(gone),
-        ..State::default()
+    // Its account is there to see where someone chose it, or may have. An older
+    // automation was saved with the default one whether or not anyone did.
+    let [default, other, gone] =
+        ["Default", "Other", "Gone"].map(|label| account(label, Provider::Claude));
+    let opens = |saved: Option<&AccountChoice>, account_chosen| {
+        let mut selected = automation();
+        let definition = &mut selected.definition;
+        definition.visibility = None;
+        definition.agent.account = saved.map(|account| account.id.clone());
+        definition.account_chosen = account_chosen;
+        let target = definition.agent.target.clone();
+        let mut state = State {
+            selected: Some(selected),
+            ..State::default()
+        };
+        state.set_choices(
+            vec![TargetChoice {
+                label: "Fixture".into(),
+                target,
+                defaults: BTreeMap::from([(Provider::Claude, default.id.clone())]),
+                may_leave: Arc::from([default.id.clone()]),
+            }],
+            vec![default.clone(), other.clone()],
+            Models::default(),
+        );
+        state.update(Action::Edit);
+        open(&state)
     };
-    state.update(Action::Edit);
-    assert!(open(&state));
+    assert!(!opens(None, false));
+    assert!(!opens(Some(&default), false));
+    assert!(opens(Some(&default), true));
+    assert!(opens(Some(&other), false));
+    // Another has to be chosen for one that is no longer listed.
+    assert!(opens(Some(&gone), false));
 
     // A new one has nothing that must be chosen: its account is left to cagents.
     let (mut state, _) = editing(None, None);
@@ -3344,6 +3372,7 @@ fn a_new_automation_leaves_its_account_to_each_run() {
     let target = TargetChoice {
         label: "Work project".into(),
         target: automation().definition.agent.target,
+        defaults: BTreeMap::new(),
         may_leave: Arc::default(),
     };
     let mut state = State::default();
@@ -3524,6 +3553,7 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
                     directory: "/elsewhere".into(),
                     ..existing.definition.agent.target.clone()
                 },
+                defaults: BTreeMap::new(),
                 may_leave: may_leave.into(),
             }],
             vec![AccountChoice {
