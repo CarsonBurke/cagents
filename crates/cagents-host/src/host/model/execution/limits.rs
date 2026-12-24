@@ -865,6 +865,27 @@ impl Registry {
         Ok(sessions)
     }
 
+    /// The run of `agent` that waits to go on after it was cut off, while its
+    /// result has yet to have what that turn said and used.
+    pub(in crate::host) fn uncounted_cut_run(
+        &self,
+        agent: AgentId,
+    ) -> Result<Option<RunId>, String> {
+        self.db
+            .query_row(
+                &format!(
+                    "SELECT r.id FROM agent_run_limits l JOIN agent_runs r ON r.id = l.run
+                     WHERE r.agent = ?1 AND r.state = 'accepted' AND l.cut = {CUT}"
+                ),
+                [agent.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .map(|run| run.parse().map_err(|_| "Invalid stored run ID".into()))
+            .transpose()
+    }
+
     /// The key of the turn `run` was cut off in, while its result has yet to
     /// have what that turn said and used.
     pub(in crate::host) fn uncounted_cut_turn(&self, run: RunId) -> Result<Option<String>, String> {

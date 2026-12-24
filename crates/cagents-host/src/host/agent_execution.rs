@@ -3,7 +3,7 @@
 //! RunId rather than consulting whichever turn happens to be current.
 use super::{
     control_gate::OwnedShared,
-    model::{Registry, Selection},
+    model::{Forgone, Registry, Selection},
     state::{ClientId, HostState, SharedHost},
     unfinished::Who,
 };
@@ -1065,14 +1065,8 @@ fn start_with_interrupt(
     // A prompt that interrupts takes over from a turn a confirmed update
     // stopped too: that turn stays stopped, and a run waiting to carry it on
     // ends rather than keep its place ahead of this one.
-    if interrupt
-        && registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .forgo_update_continuations(accepted.agent.id, now())?
-            .ended
-    {
-        announce(host, &registry);
+    if interrupt {
+        forgo_continuations(host, &registry, accepted.agent.id)?;
     }
     let (agent, run, queued, behind, dispatched_head, blocked, held, goes_on_in, resumes, cut_off) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -1181,6 +1175,16 @@ fn start_with_interrupt(
         run: run.clone(),
         created: true,
     };
+    // Ends a run that can't go on with the turn it was cut off in.
+    let give_up = |chat: Option<&chat::Session>, error: String| {
+        if cut_off
+            && let Some(chat) = chat
+            && settle_cut_turn(host, &registry, id, chat, CutTurn::Over)
+        {
+            return Ok((Start::Sent { resumed: false }, None));
+        }
+        Err(fail(error))
+    };
     match provider(host, &registry, &agent, interrupt)? {
         Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
         None | Some(Provider::Ready) => {
@@ -1195,7 +1199,9 @@ fn start_with_interrupt(
             }
             if cut_off {
                 // It was opened again without this, as for a person to read.
-                continuation::owe_chosen_mode(host, &agent).map_err(&fail)?;
+                if let Err(error) = continuation::owe_chosen_mode(host, &agent) {
+                    return give_up(hosted_chat(&agent), error);
+                }
             }
             dispatch_accepted(host, current(agent))?;
             Ok((Start::Sent { resumed: false }, None))
@@ -1227,17 +1233,16 @@ fn start_with_interrupt(
                 if resumes && reopens_later(host, agent.id, id, &error) {
                     return Ok((Start::Queued { behind: None }, None));
                 }
-                if cut_off && settle_cut_turn(host, &registry, id, &source, CutTurn::Over) {
-                    return Ok((Start::Sent { resumed: false }, None));
-                }
-                return Err(fail(error));
+                return give_up(Some(&source), error);
             }
             let agent = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .agent(agent.id)?;
-            if cut_off || (unseen && !resumes) {
-                continuation::owe_chosen_mode(host, &agent).map_err(&fail)?;
+            if (cut_off || (unseen && !resumes))
+                && let Err(error) = continuation::owe_chosen_mode(host, &agent)
+            {
+                return give_up(hosted_chat(&agent), error);
             }
             dispatch_accepted(host, current(agent))?;
             host.execution().remember_reopened_run(id, REOPENED_KEPT);
@@ -1496,14 +1501,8 @@ fn interrupt_ahead(
             }
             // The follow-up takes over from the turn it interrupts, even one
             // a confirmed update stops too.
-            let forgone = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .forgo_update_continuations(agent, now())
-                .map_err(Rejection::Refused)?;
-            if forgone.ended {
-                announce(host, &registry);
-            }
+            let forgone =
+                forgo_continuations(host, &registry, agent).map_err(Rejection::Refused)?;
             // A dispatcher that claimed the run to carry on the update's
             // stopped turn sends nothing now, so there is nothing to stop.
             let settled = || -> Result<bool, Rejection> {
@@ -1836,6 +1835,7 @@ fn withdraw_undelivered(
     if claim.admission.is_some() {
         let registry = registry(host)?;
         let _admission = claim.admission.take();
+        keep_cut_turn(host, &registry, claim.run);
         // A failed write still leaves the claim withdrawn: the dispatcher
         // then reports this cancellation and finish_failure retries it.
         if finish_failure_registry(
@@ -2501,13 +2501,67 @@ fn fail_dispatch(host: &SharedHost, accepted: &Accepted, state: State, diagnosti
         _ if diagnostic == SHUT_DOWN => CutTurn::MayGoOn,
         _ => CutTurn::Over,
     };
-    if let Some(HostedSession::Chat(session)) = &accepted.agent.session
+    if let Some(session) = hosted_chat(&accepted.agent)
         && let Ok(registry) = registry(host)
         && settle_cut_turn(host, &registry, accepted.run.id, session, turn)
     {
         return;
     }
     finish_failure(host, accepted.run.id, state, diagnostic);
+}
+
+/// Keeps what the turn `run` was cut off in said and used, before something
+/// stops the run.
+fn keep_cut_turn(host: &SharedHost, registry: &SharedRegistry, run: RunId) {
+    let agent = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry
+            .agent_run(run)
+            .and_then(|run| registry.agent(run.agent))
+    };
+    if let Ok(agent) = agent
+        && let Some(session) = hosted_chat(&agent)
+    {
+        settle_cut_turn(host, registry, run, session, CutTurn::Stopped);
+    }
+}
+
+/// As [`keep_cut_turn`], for the run `agent` waits to go on with, if any.
+fn keep_cut_turn_of(host: &SharedHost, registry: &SharedRegistry, agent: AgentId) {
+    let cut = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .uncounted_cut_run(agent);
+    match cut {
+        Ok(Some(run)) => keep_cut_turn(host, registry, run),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%agent, %error, "cannot find a run that was cut off"),
+    }
+}
+
+/// Gives up carrying on what `agent` was stopped in, as whoever may stop it
+/// does.
+fn forgo_continuations(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: AgentId,
+) -> Result<Forgone, String> {
+    keep_cut_turn_of(host, registry, agent);
+    let forgone = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .forgo_update_continuations(agent, now())?;
+    if forgone.ended {
+        announce(host, registry);
+    }
+    Ok(forgone)
+}
+
+fn hosted_chat(agent: &Agent) -> Option<&chat::Session> {
+    match &agent.session {
+        Some(HostedSession::Chat(session)) => Some(session),
+        _ => None,
+    }
 }
 
 /// What is known of the turn a run was cut off in.
@@ -3914,6 +3968,7 @@ pub(super) fn close_owned(
     // No dispatch can race this proof: it uses this same per-agent gate and
     // revalidates the durable open/accepted record before creating any child.
     // That includes every prompt still waiting behind the current run.
+    keep_cut_turn_of(host, &registry, id);
     let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
     for current in store.unfinished_agent_runs(id)? {
         store.cancel_agent_run_at_close(&current, now())?;
@@ -4468,15 +4523,7 @@ fn control(
     // too, and a run waiting to carry on such a turn ends with it, whether or
     // not a provider is running to interrupt.
     let forgone = matches!(command, Control::Interrupt { .. }) && {
-        let registry = registry(host)?;
-        let forgone = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .forgo_update_continuations(id, now())?;
-        if forgone.ended {
-            announce(host, &registry);
-        }
-        forgone.any()
+        forgo_continuations(host, &registry(host)?, id)?.any()
     };
     // With no provider live to interrupt, the interrupt still withdraws
     // what the owner queued behind the run it ended.
@@ -4994,13 +5041,7 @@ fn console(
             let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
             // The person's interrupt stands, even over a turn a confirmed
             // update stops too or one waiting to carry on.
-            let forgone = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .forgo_update_continuations(id, now())?;
-            if forgone.ended {
-                announce(host, &registry);
-            }
+            let forgone = forgo_continuations(host, &registry, id)?;
             let provider = agent.spec.provider;
             // A prompt still on its way, or a run that waited to carry on,
             // ended with no turn to stop.

@@ -672,8 +672,11 @@ fn cut_and_read(registry: &mut Registry, run: RunId, now_ms: u64, turn: Option<R
     registry.interrupt_unproven_agent_runs(now_ms).unwrap();
     let key = registry.uncounted_cut_turn(run).unwrap().unwrap();
     if let Some(turn) = turn {
+        let agent = registry.agent_run(run).unwrap().agent;
+        assert_eq!(registry.uncounted_cut_run(agent).unwrap(), Some(run));
         assert!(registry.count_cut_turn(run, &key, turn.clone()).unwrap());
         assert_eq!(registry.uncounted_cut_turn(run).unwrap(), None);
+        assert_eq!(registry.uncounted_cut_run(agent).unwrap(), None);
         // Once, however often the run is tried.
         assert!(!registry.count_cut_turn(run, &key, turn).unwrap());
     }

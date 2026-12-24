@@ -70,7 +70,7 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, Cause, EARLIER_MESSAGES, HeldRun, RESUMED_SIGN_IN_KEY, Selection,
+    AgentRunUpdateRisk, Cause, EARLIER_MESSAGES, Forgone, HeldRun, RESUMED_SIGN_IN_KEY, Selection,
     UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(in crate::host) use late_sync::LateSync;
