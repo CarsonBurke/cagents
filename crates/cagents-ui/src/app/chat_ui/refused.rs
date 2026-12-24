@@ -83,6 +83,7 @@ impl Action {
             Self::SignIn(..) => "the sign-in didn't start",
             Self::Command(_, command) => return command_undone(command),
             Self::NewChatOnAvailableAccount(_)
+            | Self::MoveDraftToNewChat(_)
             | Self::RemoveAttachment(..)
             | Self::RemoveQuote(..)
             | Self::ComposerUndo(..)

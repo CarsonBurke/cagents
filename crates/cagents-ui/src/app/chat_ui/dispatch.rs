@@ -752,6 +752,9 @@ impl Cagents {
             Action::NewChatOnAvailableAccount(target) => {
                 return self.new_chat_on_available_account(target);
             }
+            Action::MoveDraftToNewChat(target) => {
+                return self.move_draft_to_new_chat(target);
+            }
             Action::RecoverAccount(card, id) => return self.recover_chat_account(card, id),
             Action::RestoreAccount(card) => return self.restore_chat_account(card),
             Action::AccountRestored(card, request, result) => {
