@@ -77,11 +77,8 @@ fn draft_runtime(app: &Cagents, card: CardId) -> &Runtime {
     }
 }
 
-/// A window showing a draft that another window published.
-fn peer() -> Peer {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    app.workspace.resize_viewport(1280.0);
-    let directory = tempfile::tempdir().unwrap();
+/// Opens a shared channel, with no panes yet.
+fn shared_channel(app: &mut Cagents) -> crate::model::ChannelId {
     let channel = crate::model::ChannelId::new();
     Arc::make_mut(&mut app.durable)
         .channels
@@ -126,6 +123,15 @@ fn peer() -> Peer {
         ..View::empty(channel)
     });
     app.acknowledge_view_edit(Scope::Channel(channel), None);
+    channel
+}
+
+/// A window showing a draft that another window published.
+fn peer() -> Peer {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1280.0);
+    let directory = tempfile::tempdir().unwrap();
+    let channel = shared_channel(&mut app);
     let card = CardId::new();
     let draft = draft_session(directory.path());
     drop(project(
@@ -458,6 +464,87 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
             } else {
                 vec![]
             }
+        );
+    }
+}
+
+/// The daemon saves an agent's pane with its new process before it answers the
+/// account change that a send asked for. The message still goes, and one whose
+/// answer was lost stays with the conversation.
+#[test]
+fn a_send_that_changes_account_survives_its_pane_changing_before_the_answer() {
+    use super::tests::{
+        account_commit_reply, chat_runtime, chat_runtime_attempt, fixture_handle, flush_session,
+        limited_automatic_chat, open_session_at,
+    };
+    const THREAD: &str = super::tests::KNOWN_THREAD;
+    for answered in [true, false] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.workspace.resize_viewport(1280.0);
+        let directory = tempfile::tempdir().unwrap();
+        open_session_at(
+            &mut app,
+            directory.path().join("state.sqlite3"),
+            "account-change",
+        );
+        let channel = shared_channel(&mut app);
+        let (card, target) = limited_automatic_chat(&mut app, "Carry this over");
+        let source = app.card_state(card).unwrap().kind.clone();
+        drop(project(&mut app, channel, card, source.clone()));
+        assert_eq!(chat_runtime(&app, card).target, target);
+        app.persist();
+        flush_session(&app);
+
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert!(app.chat_account_move_pending(card));
+        let switch = chat_runtime_attempt(&app, card);
+        let handle = fixture_handle(&app, card, Some(THREAD));
+        let moved = handle.session();
+        drop(project(
+            &mut app,
+            channel,
+            card,
+            CardKind::Chat(moved.clone()),
+        ));
+        assert_eq!(chat_runtime_attempt(&app, card), switch, "it still waits");
+        assert_eq!(app.card_state(card).unwrap().kind, source);
+
+        if answered {
+            let saved = app.update(Message::ChatUi(Action::Ready(
+                switch,
+                Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+            )));
+            drop(app.update(account_commit_reply(saved)));
+            assert_eq!(
+                chat_runtime(&app, card)
+                    .commands
+                    .in_flight()
+                    .and_then(|pending| pending.sent.as_deref())
+                    .map(str::trim),
+                Some("Carry this over")
+            );
+        } else {
+            super::tests::answer_start(
+                &mut app,
+                switch,
+                Err(chat::StartFailure {
+                    recovery: chat::Recovery::Unresponsive,
+                    message: "The connection ended".into(),
+                }),
+            );
+            let attach = chat_runtime_attempt(&app, card);
+            assert_ne!(attach, switch);
+            super::tests::answer_start(&mut app, attach, Ok(handle));
+            assert_eq!(
+                chat_runtime(&app, card).composer.text().trim(),
+                "Carry this over"
+            );
+        }
+        assert!(!app.chat_start_pending(card));
+        assert_eq!(chat_runtime(&app, card).session.id, moved.id);
+        assert_eq!(
+            app.card_state(card).unwrap().kind,
+            CardKind::Chat(moved.clone())
         );
     }
 }

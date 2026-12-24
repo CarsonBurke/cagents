@@ -39,6 +39,20 @@ impl Cagents {
         else {
             return Task::none();
         };
+        if result.is_err()
+            && let Some(recovery) = &attempt.recovery
+            && self.workspace_model.views.iter().any(|view| {
+                view.panes.iter().any(|pane| {
+                    pane.id == target.card
+                        && matches!(&pane.kind, CardKind::Chat(shown)
+                            if recovery.opened(&attempt.session, shown))
+                })
+            })
+        {
+            // The conversation did move, and only the answer was lost. Attach
+            // to it, with what is typed here.
+            return self.reconcile_shared_views();
+        }
         let (account_source, account_committed, automatic_submit) = match attempt.recovery.take() {
             Some(recovery) => (Some(recovery.source), recovery.committed, recovery.submit),
             None => (None, false, None),

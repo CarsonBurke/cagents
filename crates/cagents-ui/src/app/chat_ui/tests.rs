@@ -17756,7 +17756,7 @@ pub(super) fn open_session_at(app: &mut Cagents, path: PathBuf, boot: &str) {
 }
 
 /// Waits up to ten seconds for `app`'s session writer to save what it holds.
-fn flush_session(app: &Cagents) {
+pub(super) fn flush_session(app: &Cagents) {
     app.session
         .as_ref()
         .unwrap()
@@ -17897,7 +17897,7 @@ fn an_open_chat_menu_holds_focus_against_the_hovering_pointer() {
     assert_eq!(app.workspace.focused(), Some(second));
 }
 
-fn account_commit_reply(task: Task<Message>) -> Message {
+pub(super) fn account_commit_reply(task: Task<Message>) -> Message {
     use cosmic::iced::futures::StreamExt;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
