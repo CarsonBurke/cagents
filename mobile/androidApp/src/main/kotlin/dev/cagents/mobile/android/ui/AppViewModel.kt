@@ -174,14 +174,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var handovers = emptyList<Handover>()
 
     /**
-     * [target]'s sheet goes on with on [computer], with what was written in
-     * it, which stays here until it is kept there. Null when that computer is
+     * [target]'s sheet goes on with in [project] on [computer], with what was
+     * written in it, which stays here until it is kept there. Null when that computer is
      * no longer on the phone.
      */
-    internal fun startOn(target: NewWorkTarget, computer: String): NewWorkTarget? {
+    internal fun startOn(target: NewWorkTarget, computer: String, project: String): NewWorkTarget? {
         val to = byId(computer) ?: return null
         val from = byId(target.computer)
-        val next = NewWorkTarget.of(to.projectToStartIn(), kind = target.kind, computer = computer)
+        val next = NewWorkTarget.of(project, computer = computer)
         val left = from?.newWork(target)
         val run = to.newWork(next)
         // Back where a message hasn't left yet, it stays there.

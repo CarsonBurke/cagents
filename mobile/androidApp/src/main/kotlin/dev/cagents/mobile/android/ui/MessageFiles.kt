@@ -100,8 +100,8 @@ internal val fileLimitNote = "Up to $MAX_UPLOAD_FILES files go with one message.
 internal fun FileStrip(files: List<DraftFile>, preparing: Int, removable: Boolean, onRemove: (DraftFile) -> Unit) {
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(horizontal = 4.dp),
-        modifier = Modifier.padding(bottom = 8.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp),
+        modifier = Modifier.padding(top = 8.dp),
     ) {
         items(files, key = { it.id }) { file ->
             FileCard {
@@ -137,7 +137,7 @@ private fun FileCard(content: @Composable () -> Unit) {
 @Composable
 internal fun SendingFiles(sent: Float, onCancel: () -> Unit) {
     val percent = (sent * 100).toInt()
-    Row(Modifier.fillMaxWidth().padding(start = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(start = 14.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).semantics(mergeDescendants = true) { contentDescription = "Sending files, $percent percent" }) {
             Text("Sending files… $percent%", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             LinearProgressIndicator(progress = { sent }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))

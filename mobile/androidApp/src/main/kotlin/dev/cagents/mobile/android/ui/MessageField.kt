@@ -52,8 +52,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 
-// The field a message is written in, typed or spoken, shared by a
-// conversation's composer and a new chat's, so both read and work alike.
+// Speaking into a field, and the field for words that aren't a message to a
+// running chat or a new one, which have [MessageBox].
 
 /** Speaking into a field: its [dictation], and asking for the microphone it needs. */
 @Stable
@@ -96,6 +96,13 @@ internal fun rememberDictating(owner: Any, field: () -> TextFieldValue, onField:
 /** Above the field: why dictating stopped or couldn't start, and how it is listening while it does. */
 @Composable
 internal fun DictationStatus(dictating: Dictating) {
+    DictationNote(dictating)
+    if (dictating.dictation.on) DictationStrip(dictating.dictation)
+}
+
+/** Why dictating stopped or couldn't start. */
+@Composable
+internal fun DictationNote(dictating: Dictating) {
     val context = LocalContext.current
     val dictation = dictating.dictation
     dictation.note?.let { note ->
@@ -106,10 +113,9 @@ internal fun DictationStatus(dictating: Dictating) {
             onDismiss = { dictation.tell(null) },
         )
     }
-    if (dictation.on) DictationStrip(dictation)
 }
 
-/** The rounded field a message is written in, with the microphone that dictates into it. */
+/** A rounded field for a few words, with the microphone that dictates into it. */
 @Composable
 internal fun MessageField(
     value: TextFieldValue,
@@ -157,7 +163,7 @@ internal fun MessageField(
 
 /** The microphone in the field: Dictate, or, while listening, Stop dictating. */
 @Composable
-private fun MicButton(dictating: Dictating) {
+internal fun MicButton(dictating: Dictating) {
     val dictation = dictating.dictation
     if (dictation.on) {
         IconButton(
@@ -174,7 +180,7 @@ private fun MicButton(dictating: Dictating) {
 
 /** While dictating, as the desktop's strip above the draft: how it is listening, and Discard and Done. */
 @Composable
-private fun DictationStrip(dictation: Dictation) {
+internal fun DictationStrip(dictation: Dictation) {
     val level by animateFloatAsState(dictation.level, label = "level")
     Row(
         Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(start = 16.dp),

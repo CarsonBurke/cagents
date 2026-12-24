@@ -18,6 +18,7 @@ import dev.cagents.mobile.android.ComputerLink
 import dev.cagents.mobile.android.Shared
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.push.PushRegistrar
+import dev.cagents.mobile.client.LastStart
 import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.AgentStates
 import dev.cagents.mobile.client.AgentsTree
@@ -737,6 +738,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             describe = { failure -> failure.describe(computer(), withheld = remote.value.withholds(Feature.StartWork)) },
             onStarted = ::followStart,
             keep = keep,
+            onUsed = { agent -> startedWith.write(settings.value.computerId, lastStart().then(agent).encode()) },
         )
     }
 
@@ -758,6 +760,12 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     /** A chat was started in [project]; see [projectToStartIn]. */
     internal fun startedIn(project: String) = startedIn.write(settings.value.computerId, project)
+
+    /** The agent, model and permissions a chat was last started with from this phone, by computer. */
+    private val startedWith = PreferencesTextStore(app.getSharedPreferences("started-with", android.content.Context.MODE_PRIVATE))
+
+    /** What the next chat there starts as, unless the person chooses otherwise. */
+    internal fun lastStart(): LastStart = startedWith.read(settings.value.computerId)?.let(LastStart::decode) ?: LastStart()
 
     private val _starting = MutableStateFlow<Map<String, PendingStart>>(emptyMap())
 

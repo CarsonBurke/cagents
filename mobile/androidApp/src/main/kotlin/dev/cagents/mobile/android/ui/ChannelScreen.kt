@@ -144,8 +144,8 @@ fun ChannelScreen(
     val channel = place?.channel
     val project = place?.project?.takeIf { link.startWork && link.projects.orEmpty().any { listed -> listed.id == it.id } }
     var newWork by rememberSaveable(route.place, stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
-    val startHere: ((SessionSurface?) -> Unit)? = if (project != null && channel != null) {
-        { kind -> newWork = NewWorkTarget.of(project.id, channel.id, kind, vm.id) }
+    val startHere: (() -> Unit)? = if (project != null && channel != null) {
+        { newWork = NewWorkTarget.of(project.id, channel.id, vm.id) }
     } else {
         null
     }
@@ -163,7 +163,7 @@ fun ChannelScreen(
     CompositionLocalProvider(LocalLive provides link.live, LocalClockAhead provides link.clockAhead) {
         when {
             place != null && place.tabs.isNotEmpty() -> key(place.key) {
-                Tabs(frame, place, route, dismissed, stores, pending, onNewTab = startHere?.let { { it(null) } })
+                Tabs(frame, place, route, dismissed, stores, pending, onNewTab = startHere)
             }
             else -> PlaceScaffold(frame, place, route.place, chat = false, bannerHasData = link.loaded) { _ ->
                 when {
@@ -184,7 +184,7 @@ fun ChannelScreen(
                         DesktopMark.Channel,
                         "Nothing open in ${placeTitle(place)}",
                         when {
-                            startHere != null -> "Start an agent here, or open one in this channel on $computer. Each shows here as a tab."
+                            startHere != null -> "Start a chat here, or open one in this channel on $computer. Each shows here as a tab."
                             link.startWorkWithheld && place.channel != null ->
                                 "Agents and terminals opened in this channel on $computer show here as tabs. ${pairAgainToStartWork(computer)}"
                             else -> "Agents and terminals opened in this channel on $computer show here as tabs."
@@ -353,8 +353,6 @@ private fun Tabs(
     } ?: current
     SideEffect { slid[0] = if (pager.isScrollInProgress) sliding else null }
     val terminal = remember(vm) { vm.remote.map { it.terminal } }.collectAsStateWithLifecycle(null).value
-    // What the bar asks of the tab showing, such as opening its settings.
-    val asks = remember { ChannelChrome() }
     var showingTabs by rememberSaveable { mutableStateOf(false) }
     val showing = tabs.firstOrNull { it.id == selected } ?: tabs.first()
     val showingView by remember(vm, showing.id) {
@@ -400,7 +398,6 @@ private fun Tabs(
                 onBack = frame.onBack,
                 live = if (conversation != null) showingView.live && !conversation.stale else frame.link.live,
                 plan = conversation?.state?.plan.orEmpty(),
-                onSettings = { asks.settingsFor = showing.id }.takeIf { conversation != null && showingView.settingsOpen },
                 onChanges = changes?.let { item -> { frame.onOpenWork(item) } },
                 tabs = TabsBadge(
                     // A tab still starting counts, as the strip of tabs showed it.
@@ -424,7 +421,7 @@ private fun Tabs(
                             onBack = null,
                             onSettings = frame.onSettings,
                             onUsage = frame.onUsage,
-                            inChannel = InChannel(above = chrome, shown = shown, chrome = asks),
+                            inChannel = InChannel(above = chrome, shown = shown),
                         )
                     }
                 } else {
