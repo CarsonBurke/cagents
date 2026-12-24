@@ -14,6 +14,7 @@ import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.MessageOutcome
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -64,7 +65,7 @@ internal class UnconfirmedMessages(
     private val now: () -> Long = System::currentTimeMillis,
     private val digesting: CoroutineDispatcher = Dispatchers.Default,
     private val say: (String) -> Unit,
-    private val takenOff: (session: String, sent: Draft) -> Unit = { _, _ -> },
+    private val takenOff: (session: String, sent: Draft) -> Unit,
 ) {
     /** Those on their way now, by key. */
     private val going = mutableMapOf<String, SentMessage>()
@@ -260,8 +261,9 @@ internal class UnconfirmedMessages(
         val left = all.firstOrNull { it.message.key == key && it.askable } ?: return
         val chat = left.message.chat
         when (outcome) {
-            MessageOutcome.Sent -> {
-                if (!arrived.add(key)) return
+            // Whole, even as the person stops the message that asked: half done, nobody would finish it.
+            MessageOutcome.Sent -> withContext(NonCancellable) {
+                if (!arrived.add(key)) return@withContext
                 takeOff(left.message)
                 dismiss(key)
                 say("Your message to “$chat” was sent.")

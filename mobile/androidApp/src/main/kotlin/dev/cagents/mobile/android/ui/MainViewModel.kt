@@ -596,17 +596,21 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             }
             return@launch
         }
+        val message = outgoing.going(session)
         done(Sending.Delivered)
-        val message = outgoing.message(session)
         // Only once the draft is gone from the phone: one that came back without this would go twice.
         withContext(NonCancellable) {
             drafts.written()
             unconfirmed.ended(key)
         }
-        // A command may never show.
         if (message != null) {
-            withTimeoutOrNull(SENT_SHOWS) { remote.first { state -> state.conversations[now(session)]?.let(message::shownIn) == true } }
-            outgoing.shown(session, message)
+            untilShown(
+                remote.map { state ->
+                    state.conversations[now(session)]?.takeIf { state.live && it.loaded && !it.stale && it.ended == null }
+                        ?.let { message !in outgoing.unshown(session, it) }
+                },
+            )
+            outgoing.shown(session, message, conversation(session))
         }
     }
 
@@ -1036,9 +1040,6 @@ private val AWAY_AFTER = 3.seconds
 
 /** How long a started agent waits to be listed before its channel stops showing it as starting. */
 private val STARTING_WAIT = 30.seconds
-
-/** How long the chat shows a message the computer has before it must have it from there. */
-private val SENT_SHOWS = 5.seconds
 
 /** How long an answered request may take to leave the list. */
 private val ANSWER_SETTLES = 10.seconds

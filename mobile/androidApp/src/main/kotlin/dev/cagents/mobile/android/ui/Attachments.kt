@@ -70,8 +70,12 @@ internal class Attachments(private val drafts: Drafts, private val scope: Corout
         return true
     }
 
+    /** Photos that came back to the box while others were being made ready, which don't take their place. */
+    private var returned = emptyList<ImageAttachment>()
+
     /** Has just what [draft] has, as a message leaves the box or comes back to it. */
     fun replace(draft: Draft) {
+        if (preparing > 0) returned = returned + draft.images.filter { image -> images.none { it === image } }
         images = draft.images
         files = draft.files
     }
@@ -107,6 +111,7 @@ internal class Attachments(private val drafts: Drafts, private val scope: Corout
     internal fun <T> addPhotos(uris: List<T>, limit: Int, done: (T) -> Unit, read: suspend (T) -> ImageAttachment) {
         if (uris.isEmpty()) return
         error = null
+        if (preparing == 0) returned = emptyList()
         // Held as being made ready until the kept draft is back, which a photo
         // from a camera that outlived the app can arrive before.
         preparing += uris.size
@@ -122,7 +127,7 @@ internal class Attachments(private val drafts: Drafts, private val scope: Corout
             for (uri in taken) {
                 try {
                     val image = read(uri)
-                    images = if (replacing) listOf(image) else images + image
+                    images = images.filter { kept -> !replacing || returned.any { it === kept } } + image
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {

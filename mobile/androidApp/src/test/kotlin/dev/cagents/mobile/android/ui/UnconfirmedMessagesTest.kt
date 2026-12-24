@@ -17,6 +17,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -51,6 +52,9 @@ class UnconfirmedMessagesTest {
     }
     private val said = mutableListOf<String>()
     private val takenOff = mutableListOf<Pair<String, Draft>>()
+
+    /** Runs while a message that arrived is being taken off its draft. */
+    private var whileTakingOff: () -> Unit = {}
     private var keys = 0
     private var now = 1_000L
 
@@ -68,7 +72,10 @@ class UnconfirmedMessagesTest {
     private fun TestScope.app(computer: String = DESK): App {
         val writer = StandardTestDispatcher(testScheduler)
         val drafts = Drafts(DraftStore(dir), this, known = { it == computer }, writer = writer)
-        val messages = UnconfirmedMessages(SendsUnderWay(store, this, { now }, writer), drafts, { "key ${++keys}" }, { now }, writer, said::add) { session, sent -> takenOff += session to sent }
+        val messages = UnconfirmedMessages(SendsUnderWay(store, this, { now }, writer), drafts, { "key ${++keys}" }, { now }, writer, said::add) { session, sent ->
+            takenOff += session to sent
+            whileTakingOff()
+        }
         messages.load(computer)
         return App(messages, drafts)
     }
@@ -263,6 +270,19 @@ class UnconfirmedMessagesTest {
         assertEquals(Before.Arrived, app.before(Draft("hello")) { MessageOutcome.Sent })
         assertNull(kept(), "its draft goes before it is forgotten")
         assertEquals(emptyList(), app.left)
+        assertEquals(listOf("Your message to “Fix login” was sent."), said)
+    }
+
+    @Test
+    fun stoppingAMessageAsAnEarlierTryTurnsOutToHaveArrivedStillSettlesIt() = runTest {
+        val app = app()
+        app.lose(Draft("hello"))
+        val sending = launch { app.before(Draft("hello")) { MessageOutcome.Sent } }
+        whileTakingOff = { sending.cancel() }
+        sending.join()
+        advanceUntilIdle()
+        assertEquals(emptyList(), app.left)
+        assertNull(kept())
         assertEquals(listOf("Your message to “Fix login” was sent."), said)
     }
 

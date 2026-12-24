@@ -399,8 +399,8 @@ private fun Transcript(
             ),
         ).asReversed()
     }
-    // In the same frame as the computer's own copy of it, which takes its place.
-    val sending = vm.outgoing.message(session)?.takeUnless { it.draft.isEmpty || it.shownIn(conversation) }
+    // In the same frame as the computer's own copy of each, which takes its place.
+    val sending = vm.outgoing.unshown(session, conversation).filterNot { it.draft.isEmpty }
     val rowContext = remember(details, updateOn, conversation.streamingTextId, pictures, noPictures) {
         TimelineContext(
             if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId,
@@ -414,7 +414,7 @@ private fun Transcript(
     // A lazy list keeps the item it shows in place when another is inserted
     // before it, so a new newest item would otherwise slide in out of view.
     // Asked for in the same frame, before layout, so it never shows the gap.
-    val newest = sending?.key ?: reversed.firstOrNull()?.key
+    val newest = sending.lastOrNull()?.key ?: reversed.firstOrNull()?.key
     val seenNewest = remember { arrayOf(newest) }
     SideEffect {
         if (newest != seenNewest[0]) {
@@ -444,7 +444,7 @@ private fun Transcript(
             contentPadding = PaddingValues(vertical = 8.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            sending?.let { message ->
+            sending.asReversed().forEach { message ->
                 item(key = message.key) { SendingMessage(message, onCancel = { vm.stopSending(session) }) }
             }
             items(reversed, key = { it.key }, contentType = { row ->
@@ -465,7 +465,7 @@ private fun Transcript(
                     }
                 }
             }
-            if (conversation.items.isEmpty() && !state.hasEarlier && sending == null) {
+            if (conversation.items.isEmpty() && !state.hasEarlier && sending.isEmpty()) {
                 item(key = "empty") {
                     Text(
                         "Nothing here yet.",

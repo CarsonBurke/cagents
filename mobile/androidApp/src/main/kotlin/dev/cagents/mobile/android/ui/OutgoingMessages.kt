@@ -9,7 +9,22 @@ import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.Role
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.transformLatest
+import kotlin.time.Duration.Companion.seconds
+
+/** How long a chat that is up to date may take to show a message the computer has; a command never shows. */
+private val SENT_SHOWS = 5.seconds
+
+/** The computer's copy of a message, in a transcript or [queued]; [text] is empty for a picture. */
+private data class Copy(val id: String, val text: String, val queued: Boolean)
+
+private fun Conversation.waiting(): List<Copy> = state.queued.map { Copy(it.id, it.text.trim(), queued = true) }
 
 /** A message the person sent, which its chat shows until it has the computer's own copy. */
 @Stable
@@ -17,8 +32,7 @@ internal class OutgoingMessage(
     /** Tells it from the others in a list. */
     val key: String,
     draft: Draft,
-    /** The messages and items its chat had before it. */
-    private val known: Set<String>,
+    before: Conversation?,
 ) {
     /** What is on its way; not what turns out to have arrived from an earlier try. */
     var draft by mutableStateOf(draft)
@@ -30,25 +44,82 @@ internal class OutgoingMessage(
     var delivered by mutableStateOf(false)
     var job: Job? = null
 
-    /**
-     * Whether [conversation] shows it, in its transcript or among what is
-     * queued. Until it is [delivered], only by its words: what else is new
-     * there may have come from the computer or the queue. After that by any
-     * new message, as the computer spells a skill its provider's way.
-     */
-    fun shownIn(conversation: Conversation): Boolean {
-        val text = draft.text.trim()
-        fun same(other: String) = delivered || other.trim() == text
+    /** What was queued before it, which shows in the transcript once its turn comes. */
+    private var queued = before?.waiting().orEmpty()
+
+    /** The items and queued messages that aren't it. */
+    private var known = before?.items.orEmpty().map { it.id }.toSet() + queued.map { it.id }
+
+    /** [copy] is an earlier message's. */
+    private fun follows(copy: Copy) {
+        known = known + copy.id
+        // One whose turn has come accounts for the queued message it was.
+        queued = if (copy.queued) queued + copy else queued - listOfNotNull(queued.firstOrNull { it.text == copy.text })
+    }
+
+    /** What is new in [conversation] since this went, oldest first. */
+    private fun new(conversation: Conversation): List<Copy> {
+        val waiting = conversation.waiting()
+        val there = conversation.items.map { it.id }.toSet() + waiting.map { it.id }
+        val left = queued.filter { it.id !in there }.mapTo(mutableListOf()) { it.text }
         // Earlier items may have been loaded meanwhile.
         val since = conversation.items.run { drop(indexOfFirst { it.id in known }.coerceAtLeast(0)) }
-        return conversation.state.queued.any { it.id !in known && same(it.text) } || since.any { item ->
-            item.id !in known && item.role == Role.User && when (val body = item.body) {
-                is ItemBody.Text -> same(body.text)
-                is ItemBody.Image -> same("")
-                else -> false
+        val said = since.filter { it.role == Role.User && it.id !in known }.mapNotNull { item ->
+            when (val body = item.body) {
+                is ItemBody.Text -> Copy(item.id, body.text.trim(), queued = false)
+                is ItemBody.Image -> Copy(item.id, "", queued = false)
+                else -> null
             }
         }
+        return said.filterNot { left.remove(it.text) } + waiting.filter { it.id !in known }
     }
+
+    companion object {
+        /**
+         * Which of [messages], in the order they went, [conversation] shows,
+         * each by a copy of its own: one with its words, or once it is
+         * delivered any new one left, as the computer spells a skill its
+         * provider's way. Until then another may be from the computer.
+         */
+        private fun copies(messages: List<OutgoingMessage>, conversation: Conversation): Map<OutgoingMessage, Copy> {
+            val new = messages.associateWith { it.new(conversation) }
+            val copies = LinkedHashMap<OutgoingMessage, Copy>()
+            fun match(message: OutgoingMessage, fits: (Copy) -> Boolean) {
+                val taken = copies.values.map { it.id }
+                new.getValue(message).firstOrNull { it.id !in taken && fits(it) }?.let { copies[message] = it }
+            }
+            messages.forEach { message -> match(message) { it.text == message.draft.text.trim() } }
+            messages.filter { it.delivered && it !in copies }.forEach { message ->
+                // The pictures of another message aren't this one.
+                match(message) { it.text.isNotEmpty() || message.draft.text.isBlank() }
+            }
+            return copies
+        }
+
+        /** Those of [messages] that [conversation] doesn't show yet. */
+        fun unshown(messages: List<OutgoingMessage>, conversation: Conversation): List<OutgoingMessage> =
+            messages - copies(messages, conversation).keys
+
+        /** [messages] without [message], whose copy in [conversation], if any, is none of theirs. */
+        fun without(message: OutgoingMessage, messages: List<OutgoingMessage>, conversation: Conversation?): List<OutgoingMessage> {
+            val copy = conversation?.let { copies(messages, it)[message] }
+            val others = messages - message
+            if (copy != null) others.forEach { it.follows(copy) }
+            return others
+        }
+    }
+}
+
+/**
+ * Waits until a delivered message is [shown] in its chat, or isn't although
+ * the chat has been up to date for a while; null says that it isn't now.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal suspend fun untilShown(shown: Flow<Boolean?>) {
+    shown.distinctUntilChanged().transformLatest {
+        if (it == false) delay(SENT_SHOWS)
+        if (it != null) emit(Unit)
+    }.first()
 }
 
 /** A screen of a conversation, whose message box holds what isn't on its way. */
@@ -69,8 +140,8 @@ internal interface WritingScreen {
  * it. Call it from the main thread.
  */
 internal class OutgoingMessages {
-    /** Those on their way, and those delivered that their chat may not show yet. */
-    private val messages = mutableStateMapOf<String, OutgoingMessage>()
+    /** The message on its way to each, last, after those delivered that the chat may not show yet. */
+    private val messages = mutableStateMapOf<String, List<OutgoingMessage>>()
     private var begun = 0
 
     private val screens = mutableMapOf<String, List<WritingScreen>>()
@@ -83,11 +154,11 @@ internal class OutgoingMessages {
 
     /** The conversation of [from] goes on as [to], with the message on its way to it and the screens that show it. */
     fun moved(from: String, to: String) {
-        if (from == to || (from in messages && to in messages)) return
+        if (from == to || listOf(from, to).all { messages[it]?.last()?.delivered == false }) return
         // One that is back under an earlier id is there, so following never leads round in a circle.
         went -= to
         went[from] = to
-        messages.remove(from)?.let { messages[to] = it }
+        messages.remove(from)?.let { along -> messages[to] = (messages[to].orEmpty() + along).sortedBy { !it.delivered } }
         screens.remove(from)?.let { screens[to] = screens[to].orEmpty() + it }
     }
 
@@ -102,11 +173,12 @@ internal class OutgoingMessages {
         if (left.isEmpty()) screens -= now else screens[now] = left
     }
 
-    /** The last message to [session], until [shown]. */
-    fun message(session: String): OutgoingMessage? = messages[now(session)]
+    /** The messages to [session] that [conversation] doesn't show yet, oldest first. */
+    fun unshown(session: String, conversation: Conversation): List<OutgoingMessage> =
+        messages[now(session)]?.let { OutgoingMessage.unshown(it, conversation) }.orEmpty()
 
     /** The message on its way to [session], which the computer may not have yet. */
-    fun going(session: String): OutgoingMessage? = message(session)?.takeUnless { it.delivered }
+    fun going(session: String): OutgoingMessage? = messages[now(session)]?.last()?.takeUnless { it.delivered }
 
     /**
      * [draft] is on its way to [session], which stood as [conversation], and
@@ -116,8 +188,7 @@ internal class OutgoingMessages {
     fun begin(session: String, draft: Draft, conversation: Conversation? = null): Boolean {
         if (going(session) != null) return false
         val now = now(session)
-        val known = conversation?.run { items.map { it.id } + state.queued.map { it.id } }.orEmpty().toSet()
-        messages[now] = OutgoingMessage("sending/${++begun}", draft, known)
+        messages[now] = messages[now].orEmpty() + OutgoingMessage("sending/${++begun}", draft, conversation)
         screens[now].orEmpty().forEach { it.takeOff(draft) }
         return true
     }
@@ -152,13 +223,17 @@ internal class OutgoingMessages {
     fun ended(session: String, delivered: Boolean) {
         val message = going(session) ?: return
         val now = now(session)
-        if (delivered) message.delivered = true else messages -= now
+        if (delivered) message.delivered = true else keep(now, messages[now].orEmpty() - message)
         screens[now].orEmpty().forEach { it.putBack(if (delivered) Draft() else message.draft) }
     }
 
-    /** The chat of [session] shows [message], which was delivered, by itself. */
-    fun shown(session: String, message: OutgoingMessage) {
+    /** The chat of [session], as [conversation] has it, shows [message], which was delivered, or never will. */
+    fun shown(session: String, message: OutgoingMessage, conversation: Conversation?) {
         val now = now(session)
-        if (messages[now] === message) messages -= now
+        keep(now, OutgoingMessage.without(message, messages[now].orEmpty(), conversation))
+    }
+
+    private fun keep(now: String, left: List<OutgoingMessage>) {
+        if (left.isEmpty()) messages -= now else messages[now] = left
     }
 }
