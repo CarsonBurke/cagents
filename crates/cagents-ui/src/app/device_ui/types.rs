@@ -245,6 +245,13 @@ pub enum Action {
         fragment: Option<String>,
     },
     Configure,
+    /// Opens the page a saved device's address is changed on, by its place
+    /// in the device list.
+    EditDevice(usize),
+    /// Asks whether to remove the device being edited, or stops asking.
+    AskRemoveDevice(bool),
+    RemoveDevice,
+    DeviceRemoved(Result<(), String>),
     ConfigName(String),
     ConfigHost(String),
     ConfigExecutable(String),

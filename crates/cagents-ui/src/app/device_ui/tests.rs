@@ -4092,6 +4092,7 @@ fn unsaved_file_blocks_navigation_and_close_until_explicit_save_or_discard() {
             panel: Panel::Changes,
         },
         Action::Configure,
+        Action::EditDevice(1),
         Action::Browse,
         Action::Visit("/elsewhere".into()),
         Action::Read("second".into()),
@@ -6698,6 +6699,92 @@ fn connecting_waits_for_an_address_and_a_name_the_device_list_takes() {
     enter("me@studio", "local");
     drop(app.update(Message::Device(Action::ConfigSave)));
     assert!(!app.device_ui.busy);
+}
+
+/// A saved device's address can be corrected and the device removed, except
+/// the one the window is on.
+#[test]
+fn a_saved_device_can_be_edited_and_removed() {
+    const CHILD: &str = "CAGENTS_TEST_EDIT_DEVICE";
+    const TEST: &str = "app::device_ui::tests::a_saved_device_can_be_edited_and_removed";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let device = |name: &str, host: &str| crate::device::Device {
+        name: name.into(),
+        host: host.into(),
+        executable: "cagents".into(),
+    };
+    crate::device::save(device("here", "here-host")).unwrap();
+    crate::device::save(device("studio", "me@10.0.0.4")).unwrap();
+    crate::device::select(Some("here")).unwrap();
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.device_ui.set_devices(crate::device::list().unwrap());
+    let shown = |app: &Cagents| {
+        super::super::chat_ui::tests::texts(app.device_dialog(), iced::Size::new(1200.0, 800.0))
+    };
+    let at = |app: &Cagents, name: &str| {
+        let devices = &app.device_ui.devices;
+        devices.iter().position(|device| device == name).unwrap()
+    };
+
+    let studio = at(&app, "studio");
+    drop(app.update(Message::Device(Action::EditDevice(studio))));
+    assert_eq!(app.device_ui.config_host, "me@10.0.0.4");
+    let texts = shown(&app);
+    assert!(texts.iter().any(|text| text == "Edit studio"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text == "Name"), "{texts:?}");
+    drop(app.update(Message::Device(Action::ConfigHost("me@10.0.0.9".into()))));
+    drop(app.update(Message::Device(Action::ConfigSave)));
+    assert!(app.device_ui.busy);
+    crate::device::change(device("studio", "me@10.0.0.9")).unwrap();
+    drop(app.update(Message::Device(Action::ConfigSaved(Ok(())))));
+    assert!(!app.device_ui.open && !app.device_ui.busy);
+    assert_eq!(app.device_ui.host("studio"), Some("me@10.0.0.9"));
+
+    drop(app.update(Message::Device(Action::EditDevice(studio))));
+    drop(app.update(Message::Device(Action::RemoveDevice)));
+    assert!(!app.device_ui.busy, "nobody was asked yet");
+    drop(app.update(Message::Device(Action::AskRemoveDevice(true))));
+    let texts = shown(&app);
+    assert!(
+        texts.iter().any(|text| text == "Remove studio?"),
+        "{texts:?}"
+    );
+    drop(app.update(Message::Device(Action::RemoveDevice)));
+    assert!(app.device_ui.busy);
+    // What can't be unlinked stays, and says why.
+    drop(app.update(Message::Device(Action::DeviceRemoved(Err(
+        "no answer".into(),
+    )))));
+    assert!(app.device_ui.open && !app.device_ui.busy);
+    assert_eq!(app.device_ui.notice.as_deref(), Some("no answer"));
+    crate::device::remove("studio").unwrap();
+    drop(app.update(Message::Device(Action::DeviceRemoved(Ok(())))));
+    assert!(!app.device_ui.open);
+    assert_eq!(app.device_ui.devices, ["local", "here"]);
+
+    let here = at(&app, "here");
+    drop(app.update(Message::Device(Action::EditDevice(here))));
+    drop(app.update(Message::Device(Action::AskRemoveDevice(true))));
+    assert!(!app.device_ui.removing);
 }
 
 /// While a save is on its way the open file says so, in place of the

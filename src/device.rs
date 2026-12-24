@@ -541,6 +541,28 @@ impl DeviceRegistry {
         DeviceEndpoint(Some(*entry))
     }
 
+    /// Puts `context` in the place of `stale`, whose profile was changed
+    /// since. Whoever still holds the old endpoint finds it closed.
+    fn replace(
+        &self,
+        stale: &'static ConnectionContext,
+        context: ConnectionContext,
+    ) -> DeviceEndpoint {
+        let mut remotes = self.remotes.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(current) = remotes.get(&context.device.name)
+            && !std::ptr::eq(*current, stale)
+        {
+            // Another caller was first.
+            return DeviceEndpoint(Some(*current));
+        }
+        let context: &'static ConnectionContext = Box::leak(Box::new(context));
+        remotes.insert(context.device.name.clone(), context);
+        // Closing waits for the bridge's transport.
+        drop(remotes);
+        stale.close();
+        DeviceEndpoint(Some(context))
+    }
+
     pub fn primary(&self) -> DeviceEndpoint {
         DeviceEndpoint(self.primary.get().copied())
     }
@@ -548,15 +570,29 @@ impl DeviceRegistry {
     /// The endpoint of the saved device `name`, connecting it to this process
     /// if it is not already. Its first handshake binds or verifies the
     /// profile's device ID, as the primary's does. Starting no bridge, this
-    /// reads only the profile.
+    /// reads only the profile. One connected before its profile was changed
+    /// is connected anew, except the primary, which the process stays with.
     pub fn connect_saved(&self, name: &str) -> io::Result<DeviceEndpoint> {
         self.connect_saved_from(configuration_path()?, name)
     }
 
     fn connect_saved_from(&self, configuration: PathBuf, name: &str) -> io::Result<DeviceEndpoint> {
         validate_name(name)?;
-        if let Some(context) = self.remotes().get(name) {
-            return Ok(DeviceEndpoint(Some(*context)));
+        let connected = self.remotes().get(name).copied();
+        if let Some(context) = connected {
+            let primary = self
+                .primary
+                .get()
+                .is_some_and(|primary| std::ptr::eq(*primary, context));
+            let changed = !primary
+                && read_devices(&configuration).is_ok_and(|devices| {
+                    devices.iter().any(|saved| {
+                        saved.device.name == name && !saved.connects_with(&context.device)
+                    })
+                });
+            if !changed {
+                return Ok(DeviceEndpoint(Some(context)));
+            }
         }
         let loaded = read_configuration(&configuration)?;
         let saved = loaded
@@ -570,7 +606,11 @@ impl DeviceRegistry {
         let binding =
             identity::Binding::with_mirror_state(configuration, saved.device_id, mirrored);
         let device = saved.into_connectable()?;
-        let endpoint = self.insert(ConnectionContext::with_binding(device, Some(binding)));
+        let context = ConnectionContext::with_binding(device, Some(binding));
+        let endpoint = match connected {
+            Some(stale) => self.replace(stale, context),
+            None => self.insert(context),
+        };
         crate::descriptor_limit::raise();
         Ok(endpoint)
     }
@@ -3105,6 +3145,19 @@ pub fn save(device: Device) -> io::Result<()> {
     save_to_path(&configuration_path()?, device)
 }
 
+/// Changes how the saved device of `device`'s name is reached. A process
+/// already connected to it keeps its connection.
+pub fn change(device: Device) -> io::Result<()> {
+    change_at_path(&configuration_path()?, device)
+}
+
+/// Forgets the saved device `name`, its identity with it, so that the name
+/// can be given to another. Nothing happens if it isn't saved. End its link
+/// first: a link goes by the name.
+pub fn remove(name: &str) -> io::Result<()> {
+    remove_at_path(&configuration_path()?, name)
+}
+
 // Profiles can be read through a symlink. Writers must lock the file they
 // replace so that a symlink and a direct path share one read/modify/write lock.
 fn configuration_target(path: &Path) -> io::Result<PathBuf> {
@@ -3274,10 +3327,64 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
         .sort_by(|a, b| a.device.name.cmp(&b.device.name));
     if config.document.devices.len() > MAX_DEVICES {
         return Err(io::Error::other(
-            "cagents keeps at most 64 devices; remove one from devices.json before adding another.",
+            "cagents keeps at most 64 devices. Remove one before adding another.",
         ));
     }
-    let binding_bytes = pending_bindings_bytes(&config)?;
+    write_configuration(path, &mut config)
+}
+
+/// Gives the saved device of `device`'s name another address or location.
+/// It keeps its identity, so a daemon found there that isn't that device's
+/// is refused.
+fn change_at_path(path: &Path, device: Device) -> io::Result<()> {
+    validate(&device)?;
+    let target = configuration_target(path)?;
+    let path = target.as_path();
+    let _lock = lock_configuration(path)?;
+    let mut config = read_configuration(path)?;
+    let saved = config
+        .document
+        .devices
+        .iter_mut()
+        .find(|saved| saved.device.name == device.name)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is no longer saved here.", device.name),
+            )
+        })?;
+    if let Some(kind) = saved.other_carrier() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{} connects over {kind}, which this version of cagents can't change.",
+                device.name
+            ),
+        ));
+    }
+    saved.device = device;
+    write_configuration(path, &mut config)
+}
+
+fn remove_at_path(path: &Path, name: &str) -> io::Result<()> {
+    let target = configuration_target(path)?;
+    let path = target.as_path();
+    let _lock = lock_configuration(path)?;
+    let mut config = read_configuration(path)?;
+    let before = config.document.devices.len();
+    config
+        .document
+        .devices
+        .retain(|saved| saved.device.name != name);
+    if config.document.devices.len() == before {
+        return Ok(());
+    }
+    write_configuration(path, &mut config)
+}
+
+/// Publishes `config` while the caller holds the configuration lock.
+fn write_configuration(path: &Path, config: &mut LoadedConfiguration) -> io::Result<()> {
+    let binding_bytes = pending_bindings_bytes(config)?;
     let registry_bytes = match encode_devices_within_limit(&config.document)? {
         Some(bytes) => bytes,
         None => {

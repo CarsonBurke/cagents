@@ -35,7 +35,7 @@ impl std::str::FromStr for DeviceId {
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
     #[error(
-        "Device {name:?} reported ID {actual}, but its saved ID is {expected}. Check where its SSH alias points. Use a new device name to connect to a different daemon."
+        "Device {name:?} reported ID {actual}, but its saved ID is {expected}. Check where its SSH address leads. If it is meant to be another computer now, remove the device and connect to it again."
     )]
     Mismatch {
         name: String,

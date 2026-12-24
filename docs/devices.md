@@ -29,6 +29,15 @@ stays `~/.local/bin/cagents`, where the installer links it, unless it was
 installed somewhere else. Then choose **Connect**. When SSH would have asked
 for a password or about a host key, the error names which and the command to
 run in a terminal.
+
+The pencil beside a device changes its address, for example after it got another
+one, or the location of cagents on it. It stays the same device: cagents refuses
+to connect if another computer answers there. A window that is on the device uses
+the new address once you close it and open it again. **Remove…** on the same page
+takes the device off the list and ends its link, so agents here can no longer use
+it. Nothing on the device changes, and its name is free for another. A device can't
+be removed from a window that is on it.
+
 The profiles are stored in `devices.json` beside `settings.toml` in the desktop's cagents configuration
 directory (`~/.config/cagents/devices.json` on Linux; the development instance uses
 its own configuration directory):
@@ -49,8 +58,8 @@ its own configuration directory):
 body. It is quoted as one executable name; a leading `~/` is the device user's
 home, read by the device's shell. Device names contain 1–16 letters,
 digits, hyphens, or underscores. `local` is reserved for this computer. A saved
-name keeps its connection: saving the same name with another host or executable
-is refused. The file holds at most 64 devices and 64 KiB, and a save that would
+name keeps its connection: connecting to a new device under a name already saved
+with another host or executable is refused. The file holds at most 64 devices and 64 KiB, and a save that would
 exceed either is refused. Windows saving at the same time each keep their device.
 
 A profile can also have a `carrier`, whose `kind` says what the connection runs

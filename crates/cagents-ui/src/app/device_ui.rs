@@ -110,6 +110,11 @@ pub(super) struct State {
     config_name: String,
     config_host: String,
     config_executable: String,
+    /// The saved device whose address is being changed, rather than a new
+    /// one connected.
+    editing: Option<String>,
+    /// The page asks whether to remove it.
+    removing: bool,
     pub path: String,
     directory: PathBuf,
     entries: Vec<crate::device_service::Entry>,
@@ -255,6 +260,13 @@ impl State {
         } else {
             self.connection_name_problem()
         }
+    }
+
+    /// Why the device being edited can't be removed now.
+    fn removal_refusal(&self) -> Option<&'static str> {
+        let selected = crate::device::selected()?;
+        (self.editing.as_ref() == Some(&selected.name))
+            .then_some("This window is on this device. Switch it to This computer first.")
     }
 
     /// Why the typed name can't be used.
@@ -604,6 +616,8 @@ impl Default for State {
             config_name: String::new(),
             config_host: String::new(),
             config_executable: DEFAULT_EXECUTABLE.into(),
+            editing: None,
+            removing: false,
             path: String::new(),
             directory: PathBuf::new(),
             entries: Vec::new(),
@@ -2082,6 +2096,7 @@ impl Cagents {
                     | Action::DeviceOpened { .. }
                     | Action::SwitchDestinationChecked { .. }
                     | Action::ConfigSaved(_)
+                    | Action::DeviceRemoved(_)
             )
             && !matches!(
                 (&action, &self.device_ui.pending),
@@ -2103,6 +2118,7 @@ impl Cagents {
                 | Action::OpenIn { .. }
                 | Action::OpenFile { .. }
                 | Action::Configure
+                | Action::EditDevice(_)
                 | Action::Browse
                 | Action::Visit(_)
                 | Action::Read(_)
@@ -2125,6 +2141,7 @@ impl Cagents {
                 | Action::OpenIn { .. }
                 | Action::OpenFile { .. }
                 | Action::Configure
+                | Action::EditDevice(_)
                 | Action::ChooseProject
         ) {
             self.device_ui.comparison = None;
@@ -2190,12 +2207,82 @@ impl Cagents {
                 self.device_ui.connecting_for = None;
                 self.device_ui.open = true;
                 self.device_ui.configure = true;
+                self.device_ui.editing = None;
+                self.device_ui.removing = false;
                 self.device_ui.notice = None;
                 self.device_ui.config_name.clear();
                 self.device_ui.config_host.clear();
                 self.device_ui.config_executable = DEFAULT_EXECUTABLE.into();
                 return iced::widget::operation::focus(self.device_dialog_focus())
                     .map(cosmic::Action::App);
+            }
+            Action::EditDevice(index) => {
+                let Some(name) = self.device_ui.devices.get(index).cloned() else {
+                    return Task::none();
+                };
+                let device = match crate::device::list() {
+                    Ok(devices) => devices.into_iter().find(|device| device.name == name),
+                    Err(error) => {
+                        self.status = Some(
+                            TransientNotice::warning(
+                                Raised::Asked,
+                                "Couldn't read your saved devices.",
+                            )
+                            .with_cause(error),
+                        );
+                        return Task::none();
+                    }
+                };
+                let Some(device) = device else {
+                    self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
+                        format!("{name} is no longer saved here."),
+                    ));
+                    return Task::none();
+                };
+                self.device_ui.connecting_for = None;
+                self.device_ui.open = true;
+                self.device_ui.configure = true;
+                self.device_ui.editing = Some(name);
+                self.device_ui.removing = false;
+                self.device_ui.notice = None;
+                self.device_ui.config_name = device.name;
+                self.device_ui.config_host = device.host;
+                self.device_ui.config_executable = device.executable;
+                return iced::widget::operation::focus(self.device_dialog_focus())
+                    .map(cosmic::Action::App);
+            }
+            Action::AskRemoveDevice(ask) => {
+                self.device_ui.removing = ask && self.device_ui.removal_refusal().is_none();
+                self.device_ui.notice = None;
+                return iced::widget::operation::focus(self.device_dialog_focus())
+                    .map(cosmic::Action::App);
+            }
+            Action::RemoveDevice => {
+                let Some(name) = self
+                    .device_ui
+                    .editing
+                    .clone()
+                    .filter(|_| self.device_ui.removing)
+                else {
+                    return Task::none();
+                };
+                self.device_ui.busy = true;
+                self.device_ui.notice = None;
+                return cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || remove_saved_device(&name))
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()));
+                    Message::Device(Action::DeviceRemoved(result))
+                });
+            }
+            Action::DeviceRemoved(result) => {
+                self.device_ui.busy = self.device_ui.pending.is_some();
+                if let Err(error) = result {
+                    self.device_ui.notice = Some(error);
+                    return Task::none();
+                }
+                return self.saved_devices_changed();
             }
             Action::ConfigName(value) => {
                 self.device_ui.config_name = value;
@@ -2221,7 +2308,9 @@ impl Cagents {
                 ] {
                     *value = value.trim().to_owned();
                 }
+                let editing = self.device_ui.editing.is_some();
                 if let Some(current) = crate::device::selected()
+                    && !editing
                     && current.name == self.device_ui.config_name
                     && (current.host != self.device_ui.config_host
                         || current.executable != self.device_ui.config_executable)
@@ -2237,7 +2326,12 @@ impl Cagents {
                 self.device_ui.busy = true;
                 return cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        crate::device::save(device).map_err(|error| error.to_string())
+                        if editing {
+                            crate::device::change(device)
+                        } else {
+                            crate::device::save(device)
+                        }
+                        .map_err(|error| error.to_string())
                     })
                     .await
                     .unwrap_or_else(|error| Err(error.to_string()));
@@ -2247,6 +2341,22 @@ impl Cagents {
             Action::ConfigSaved(result) => {
                 self.device_ui.busy = self.device_ui.pending.is_some();
                 match result {
+                    Ok(()) if self.device_ui.editing.is_some() => {
+                        if let Some(current) = crate::device::selected()
+                            && self.device_ui.editing.as_ref() == Some(&current.name)
+                            && (current.host != self.device_ui.config_host
+                                || current.executable != self.device_ui.config_executable)
+                        {
+                            self.status = Some(TransientNotice::success(
+                                Raised::Asked,
+                                format!(
+                                    "Saved. This window uses {}'s new address once you close it and open it again.",
+                                    current.name
+                                ),
+                            ));
+                        }
+                        return self.saved_devices_changed();
+                    }
                     Ok(()) => {
                         self.device_mirrors.relist();
                         match crate::device::list() {
@@ -3782,6 +3892,25 @@ impl Cagents {
         .into()
     }
 
+    /// Closes the page a saved device was changed or removed on, with the
+    /// device list as it is now.
+    fn saved_devices_changed(&mut self) -> Task<Message> {
+        self.device_mirrors.relist();
+        match crate::device::list() {
+            Ok(devices) => self.device_ui.set_devices(devices),
+            Err(error) => {
+                self.device_ui.notice = Some(format!(
+                    "That worked, but the device list could not be read: {error}"
+                ));
+                return Task::none();
+            }
+        }
+        self.device_ui.open = false;
+        self.device_ui.editing = None;
+        self.device_ui.removing = false;
+        self.focus_after_dialog()
+    }
+
     /// The device chooser: every saved device as a row that switches this
     /// window to it, with the open one checked, and the device actions
     /// beneath the list.
@@ -3860,7 +3989,13 @@ impl Cagents {
                     format!("Open {label} in a new window"),
                 )
                 .on_press_maybe(enabled.then(|| Message::Device(Action::OpenDeviceWindow(index))));
-                widget::row::with_children(vec![row_element, pop_out.into()])
+                let edit = (name != "local").then(|| {
+                    crate::ui_controls::icon_button(Icon::Edit, format!("Edit or remove {label}…"))
+                        .on_press_maybe(enabled.then(|| Message::Device(Action::EditDevice(index))))
+                        .into()
+                });
+                let controls = [Some(row_element), edit, Some(pop_out.into())];
+                widget::row::with_children(controls.into_iter().flatten().collect::<Vec<_>>())
                     .align_y(Alignment::Center)
                     .spacing(space::XXS)
                     .into()
@@ -3940,6 +4075,8 @@ impl Cagents {
             super::device_copy::comparison_focus()
         } else if state.image.is_some() {
             widget::Id::new(IMAGE_CANCEL_ID)
+        } else if state.configure && state.removing {
+            widget::Id::new(KEEP_DEVICE_ID)
         } else if state.configure {
             widget::Id::new(CONNECT_ADDRESS_ID)
         } else if state.choosing {
@@ -3998,7 +4135,41 @@ impl Cagents {
             }
             Element::from(button)
         };
+        if state.configure
+            && state.removing
+            && let Some(name) = &state.editing
+        {
+            let mut rows = vec![
+                design::title(format!("Remove {name}?")).into(),
+                design::body(format!(
+                    "{name} leaves your devices, and agents on this computer can no longer use it. Nothing on {name} changes: its projects and chats stay there, and you can connect to it again.",
+                ))
+                .into(),
+            ];
+            if let Some(notice) = &state.notice {
+                rows.push(error_note(notice));
+            }
+            return dialog_ui::scrolling_surface_with_actions(
+                widget::column::with_children(rows).spacing(space::M),
+                dialog_ui::confirmation_actions(
+                    crate::ui_controls::button::secondary("Cancel")
+                        .id(widget::Id::new(KEEP_DEVICE_ID))
+                        .on_press_maybe(
+                            (!state.busy)
+                                .then_some(Message::Device(Action::AskRemoveDevice(false))),
+                        ),
+                    crate::ui_controls::button::destructive("Remove device")
+                        .disabled_reason("Removing…")
+                        .on_press_maybe(
+                            (!state.busy).then_some(Message::Device(Action::RemoveDevice)),
+                        ),
+                ),
+                560.0,
+                dialog_ui::MAX_HEIGHT,
+            );
+        }
         if state.configure {
+            let editing = state.editing.as_deref();
             let missing = state.connection_missing();
             let submit = || {
                 (!state.busy && missing.is_none()).then_some(Message::Device(Action::ConfigSave))
@@ -4008,7 +4179,15 @@ impl Cagents {
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into()
             };
-            let mut rows = vec![
+            let mut rows = match editing {
+                Some(name) => vec![
+                    design::title(format!("Edit {name}")).into(),
+                    design::body(format!(
+                        "Change where cagents finds {name}, for example after it got another address. To use another computer instead, remove {name} and connect to that one.",
+                    ))
+                    .into(),
+                ],
+                None => vec![
                 design::title("Connect to a device").into(),
                 design::body(
                     "Work on another computer from this window. Agents run there, with its files and its sign-ins.",
@@ -4019,6 +4198,9 @@ impl Cagents {
                 )
                 .class(cosmic::theme::Text::Custom(design::muted_text))
                 .into(),
+                ],
+            };
+            rows.push(
                 field(
                     "SSH address",
                     crate::ui_controls::field::text("you@192.168.1.20", &state.config_host)
@@ -4030,7 +4212,10 @@ impl Cagents {
                         "What you'd type after ssh in a terminal: user@host, or a name from ~/.ssh/config.",
                     )),
                 ),
-                field(
+            );
+            // What is linked and saved for a device goes by its name.
+            if editing.is_none() {
+                rows.push(field(
                     "Name",
                     crate::ui_controls::field::text("build-box", &state.config_name)
                         .name("Name")
@@ -4038,33 +4223,49 @@ impl Cagents {
                         .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
                     Some(match state.connection_name_problem() {
                         Some(problem) => error_note(problem),
-                        None => note(
-                            "How cagents lists it. Up to 16 letters, digits, - or _.",
-                        ),
+                        None => note("How cagents lists it. Up to 16 letters, digits, - or _."),
                     }),
-                ),
-                field(
-                    "Location of cagents on that device",
-                    crate::ui_controls::field::text(DEFAULT_EXECUTABLE, &state.config_executable)
-                        .name("Location of cagents on that device")
-                        .on_input(|value| Message::Device(Action::ConfigExecutable(value)))
-                        .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
-                    Some(note(
-                        "Leave this as it is unless you installed it somewhere else.",
-                    )),
-                ),
-            ];
+                ));
+            }
+            rows.push(field(
+                "Location of cagents on that device",
+                crate::ui_controls::field::text(DEFAULT_EXECUTABLE, &state.config_executable)
+                    .name("Location of cagents on that device")
+                    .on_input(|value| Message::Device(Action::ConfigExecutable(value)))
+                    .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
+                Some(note(
+                    "Leave this as it is unless you installed it somewhere else.",
+                )),
+            ));
             // What went wrong with saving it sits above the actions it is
             // about; a long one scrolls with the fields.
             if let Some(notice) = &state.notice {
                 rows.push(error_note(notice));
             }
-            let connect = crate::ui_controls::button::primary("Connect")
-                .disabled_reason(missing.unwrap_or("Connecting…"))
+            let (action, working) = match editing {
+                Some(_) => ("Save", "Saving…"),
+                None => ("Connect", "Connecting…"),
+            };
+            let submit_button = crate::ui_controls::button::primary(action)
+                .disabled_reason(missing.unwrap_or(working))
                 .on_press_maybe(submit());
+            let remove = editing.map(|_| {
+                let refusal = state.removal_refusal();
+                crate::ui_controls::button::destructive("Remove…")
+                    .disabled_reason(refusal.unwrap_or(working))
+                    .on_press_maybe(
+                        (!state.busy && refusal.is_none())
+                            .then_some(Message::Device(Action::AskRemoveDevice(true))),
+                    )
+                    .into()
+            });
             return dialog_ui::scrolling_surface_with_actions(
                 widget::column::with_children(rows).spacing(space::M),
-                dialog_ui::confirmation_actions(button("Cancel", Action::Close), connect),
+                dialog_ui::confirmation_actions_beside(
+                    remove,
+                    button("Cancel", Action::Close),
+                    submit_button,
+                ),
                 560.0,
                 dialog_ui::MAX_HEIGHT,
             );
@@ -4755,6 +4956,7 @@ impl Cagents {
 
 /// The first field of the Connect dialog, focused when it opens.
 const CONNECT_ADDRESS_ID: &str = "device.connect.address";
+const KEEP_DEVICE_ID: &str = "device.connect.keep";
 const WORKTREE_BRANCH_ID: &str = "device.worktree.branch";
 /// The focus identity of the field naming the directory the dialog lists.
 pub(super) const DIRECTORY_ID: &str = "device.directory";
@@ -4780,6 +4982,30 @@ fn relay_state_detail(state: &crate::device_trust::RelayState) -> Option<String>
         RelayState::NeedsUpdate => Some("Update cagents on this device to relay agent mail".into()),
         _ => None,
     }
+}
+
+/// Ends the link to the saved device `name` and forgets the device. In this
+/// order: a link goes by the device's name, and one left behind would let
+/// agents use whichever computer is given that name next.
+fn remove_saved_device(name: &str) -> Result<(), String> {
+    use crate::device_trust::Request;
+    let unlinked = crate::device::DeviceEndpoint::LOCAL
+        .existing_socket_path()
+        .map_err(|error| error.to_string())
+        .and_then(|socket| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            crate::control::ControlClient::connect_before(&socket, deadline)
+                .and_then(|mut client| {
+                    client.device_trust(Request::RemoveLink {
+                        device: name.to_owned(),
+                    })
+                })
+                .map_err(|error| error.to_string())
+        });
+    unlinked.map_err(|error| {
+        format!("{name} was not removed, because this computer's background service couldn't end agents' access to it: {error}")
+    })?;
+    crate::device::remove(name).map_err(|error| error.to_string())
 }
 
 /// Reads current mail-relay link states from this computer's local daemon
