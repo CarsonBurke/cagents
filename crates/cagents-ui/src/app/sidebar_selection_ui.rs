@@ -209,6 +209,8 @@ pub(in crate::app) mod tests {
         assert!(app.visible_sidebar_rows().is_empty());
         app.sidebar_model.searches_files = true;
         let task = app.update(Message::Sidebar(SidebarAction::FocusFirstSearchResult));
+        // No worktree is in front here, which the update has seen.
+        app.sidebar_model.searches_files = true;
         assert_eq!(
             super::super::tests::focused(&app, task),
             Some(sidebar::search_files_id())

@@ -537,6 +537,12 @@ mod tests {
         }
     }
 
+    /// Shows a match as an update does, which projects what it changed.
+    fn show(app: &mut Cagents, from: CardId, index: usize, focus: bool) -> Task<Message> {
+        let task = app.show_file_match(from, index, focus);
+        Task::batch([task, app.project_workspace(true)])
+    }
+
     /// The match of "tide" on `line`, between empty lines or the file's ends
     /// except for `before`.
     fn found(path: &str, line: usize, before: &str, text: &str) -> Match {
@@ -601,7 +607,7 @@ mod tests {
             },
         );
 
-        let task = app.show_file_match(from, 0, false);
+        let task = show(&mut app, from, 0, false);
         settle(&mut app, task).await;
         let panes: Vec<_> = app.workspace.order().collect();
         let [search, preview] = panes[..] else {
@@ -612,7 +618,7 @@ mod tests {
         let text = |app: &Cagents, card| runtime(app, card).editor_text();
         assert_eq!(text(&app, preview).as_deref(), Some("tide one\n"));
 
-        let task = app.show_file_match(from, 1, false);
+        let task = show(&mut app, from, 1, false);
         settle(&mut app, task).await;
         assert_eq!(app.workspace.order().count(), 2);
         assert_eq!(text(&app, preview).as_deref(), Some("first\ntide two\n"));
@@ -629,7 +635,7 @@ mod tests {
                 ),
             })),
         );
-        let task = app.show_file_match(from, 2, false);
+        let task = show(&mut app, from, 2, false);
         settle(&mut app, task).await;
         assert_eq!(app.workspace.order().count(), 3);
         assert_eq!(text(&app, preview).as_deref(), Some("first\nT two\n"));
@@ -649,7 +655,7 @@ mod tests {
                 focus: true
             }]
         );
-        let task = app.show_file_match(from, 2, true);
+        let task = show(&mut app, from, 2, true);
         settle(&mut app, task).await;
         let went = app.workspace.focused().unwrap();
         assert_ne!(went, from);
@@ -661,6 +667,7 @@ mod tests {
             }),
         );
         app.workspace.focus(went).unwrap();
+        drop(app.project_workspace(true));
         let escape = || KeyPress::named(keyboard::key::Named::Escape).message(false);
         drop(app.update(escape()));
         assert_eq!(app.workspace.focused(), Some(from));
@@ -669,12 +676,13 @@ mod tests {
         assert!(search.found(2).is_some() && !search.is_searching());
         // It was answered, so Escape in the editor is its own again.
         app.workspace.focus(went).unwrap();
+        drop(app.project_workspace(true));
         drop(app.update(escape()));
         assert_eq!(app.workspace.focused(), Some(went));
 
         // The match typed over is gone, and saying so moves nothing.
         app.status = None;
-        let task = app.show_file_match(from, 1, false);
+        let task = show(&mut app, from, 1, false);
         settle(&mut app, task).await;
         assert_eq!(app.workspace.order().count(), 3);
         assert_eq!(text(&app, preview).as_deref(), Some("first\nT two\n"));
