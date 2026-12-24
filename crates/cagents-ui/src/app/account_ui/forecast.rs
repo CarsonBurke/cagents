@@ -41,12 +41,25 @@ pub enum ChartRange {
 impl ChartRange {
     pub const ALL: [Self; 2] = [Self::ThreeDays, Self::SevenDays];
 
+    /// The span either side of now, in days.
+    pub const fn days(self) -> u32 {
+        match self {
+            Self::ThreeDays => 3,
+            Self::SevenDays => 7,
+        }
+    }
+
+    /// The range that reaches `days`, or the default where none does.
+    pub fn from_days(days: u32) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|range| range.days() == days)
+            .unwrap_or_default()
+    }
+
     /// The span either side of now, in seconds.
     pub const fn seconds(self) -> u64 {
-        match self {
-            Self::ThreeDays => 3 * 86_400,
-            Self::SevenDays => 7 * 86_400,
-        }
+        self.days() as u64 * 86_400
     }
 
     pub const fn label(self) -> &'static str {

@@ -24866,7 +24866,8 @@ fn first_cold_limit_hydration_reads_current_rejections_but_not_unseen_historical
 }
 
 /// A disconnected conversation's close request failed before it was sent,
-/// and the failure only set a status: the card stayed forever.
+/// and the failure only set a status: the card stayed forever. Its agent may
+/// still be at work, so the close button only takes the tab, and End chat asks.
 #[test]
 fn a_disconnected_chat_closes() {
     let (mut app, card, _) = live_app(Some("thread"));
@@ -24879,6 +24880,16 @@ fn a_disconnected_chat_closes() {
         Wake::Disconnected("fixture: daemon went away".into()),
     )));
     app.notices.entries.clear();
+    let _ = app.update(Message::CloseCard(card));
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert_eq!(
+        app.chat_working_session(card).map(|(_, certain)| certain),
+        Some(false)
+    );
+
+    let _ = app.update(Message::EndCard(card));
+    assert!(app.chat_close_asked(card));
+    let _ = app.update(Message::ConfirmChatClose);
     close_chat(&mut app, card);
     assert!(
         app.chat_ui.retiring.is_empty(),

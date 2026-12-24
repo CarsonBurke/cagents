@@ -17,15 +17,13 @@ only for a push that touches what they cover: no other push has a run, and what
 the last one said stands, also once GitHub's list no longer reaches it.
 
 Beside them, `rust` keeps by commit how the Rust workflow's runs stand; see
-`rust`. A run that is still testing already says in `built` whether its commit
-compiled, and `compiled` is the newest commit known to. `going` has the runs on main that had yet to end, by their IDs, so that
+`rust`. `going` has the runs on main that had yet to end, by their IDs, so that
 one GitHub's list no longer reaches is still judged. `quiet` says when GitHub
 has said nothing new for too long, from `answered`, when all of it was last read,
 `error`, the first one since, and `judged`, the newest Rust run that ended.
 
 One request lists every workflow's runs, conditionally, so that an unchanged
-answer costs no quota. Only a failed run is asked for its jobs and their logs,
-and a Rust run for its jobs until each has compiled.
+answer costs no quota. Only a failed run is asked for its jobs and their logs.
 """
 import contextlib
 import json
@@ -35,6 +33,7 @@ import sys
 import time
 
 WORKFLOWS = {
+    ".github/workflows/rust-compile.yml": "Rust compile",
     ".github/workflows/rust.yml": "Rust",
     ".github/workflows/script-contracts.yml": "Script contracts",
     ".github/workflows/script-contracts-more.yml": "Script contracts, more",
@@ -43,13 +42,14 @@ WORKFLOWS = {
 }
 TITLES = {path: f"Main GitHub sentinel: {name} failed" for path, name in WORKFLOWS.items()}
 QUIET_TITLE = "Main GitHub sentinel: no word on main"
-RUST = ".github/workflows/rust.yml"
+RUST, COMPILES = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml"
+# What a job of theirs is called before its lane.
+LANE_JOBS = {RUST: "Rust ", COMPILES: "Compile "}
 # Whose runs on main count when started by hand or by a release as well as by a
 # push: each builds and deploys main as it then is.
 DISPATCHED = {".github/workflows/pages.yml"}
 # The steps of its jobs that fail for the code, when no log says why.
-BUILD_STEP = "Build and lint"
-CODE_STEPS = {BUILD_STEP, "Test", "Check the executable as it ships"}
+CODE_STEPS = {"Build and lint", "Test", "Check and lint every target", "Check the executable as it ships"}
 # The files a push may change without a Rust run, as its workflow has them.
 RUST_IGNORES = ("docs/**.md", "website/**", "mobile/**")
 # How many of its runs are remembered.
@@ -245,7 +245,8 @@ def failed_jobs(repository, run, red):
     every = fetch(f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
     jobs = [job for job in every if job["conclusion"] in FAILED]
     passed = {job["name"] for job in every if job["conclusion"] == "success"}
-    lanes = [lane for lane in red if f"Rust {lane}" not in passed]
+    prefix = LANE_JOBS.get(run["path"], "Rust ")
+    lanes = [lane for lane in red if prefix + lane not in passed]
     if not jobs:
         return ["No job failed: GitHub could not start the run."], lanes
     said_of = []
@@ -261,7 +262,7 @@ def failed_jobs(repository, run, red):
             if (verdict and verdict.get("result") == "failed" and verdict.get("step") == "lint"
                     and not verdict.get("skipped_tests") and not verdict.get("stopped")):
                 # The job fails in its test step, which reads as a failed test.
-                said_of[-1] = f"{job['name']}: failed only for warnings; its tests passed"
+                said_of[-1] = f"{job['name']}: failed only for warnings" + ("; its tests passed" if run["path"] == RUST else "")
         except Refused as error:
             if error.retry_at:
                 raise
@@ -269,8 +270,8 @@ def failed_jobs(repository, run, red):
         # Passed, where a test skipped what it is for or changed the source.
         if verdict and verdict.get("result") in ("failed", "passed"):
             lane = verdict.get("lane")
-        elif status != 200 and run["path"] == RUST and CODE_STEPS & set(steps):
-            lane = job["name"].removeprefix("Rust ")
+        elif status != 200 and run["path"] in LANE_JOBS and CODE_STEPS & set(steps):
+            lane = job["name"].removeprefix(prefix)
         said_of += [f"  {line}" for line in lines]
         if lane and lane not in lanes:
             lanes.append(lane)
@@ -330,55 +331,15 @@ def note_rust(repository, runs, noted):
         result = ("running" if run["status"] == "in_progress" else
                   {"success": "success", **dict.fromkeys(FAILED, "failure")}.get(run["conclusion"]))
         if result:
-            before = noted.get(run["head_sha"], {})
-            noted[run["head_sha"]] = {"number": run["run_number"], "result": result, "id": run["id"], "attempt": run["run_attempt"]}
-            if "built" in before and (before["number"], before.get("attempt")) == (run["run_number"], run["run_attempt"]):
-                noted[run["head_sha"]]["built"] = before["built"]
+            noted[run["head_sha"]] = {"number": run["run_number"], "result": result}
         elif run["status"] == "completed":
             noted.pop(run["head_sha"], None)
     return dict(sorted(noted.items(), key=lambda item: item[1]["number"])[-RUST_KEPT:])
 
 
-def built(jobs):
-    """Whether the lanes of a Rust run's JOBS all compile: "success", "failure"
-    once one doesn't, or None while that is open."""
-    said = []
-    for job in jobs:
-        step = next((step["conclusion"] for step in job.get("steps") or [] if step["name"] == BUILD_STEP), None)
-        # A lane the push doesn't reach skips the step and passes.
-        said.append(step if step in ("success", "failure") else "success" if job["conclusion"] == "success" else None)
-    if "failure" in said:
-        return "failure"
-    return "success" if said and None not in said else None
-
-
-def note_built(repository, noted):
-    """Notes in NOTED which of the running Rust runs' commits compile, which
-    each lane says before it starts its tests."""
-    for run in noted.values():
-        if run["result"] != "running" or "id" not in run or "built" in run:
-            continue
-        try:
-            said = built(fetch(f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"])
-        except Refused as error:
-            if error.retry_at:
-                raise
-            continue
-        if said:
-            run["built"] = said
-
-
-def newest_compiled(noted, before):
-    """The newest commit that every lane is known to compile at, and its run:
-    BEFORE, or a later one of NOTED."""
-    return max([before, *({"number": run["number"], "sha": sha} for sha, run in noted.items()
-                          if run["result"] == "success" or run.get("built") == "success")], key=lambda run: run["number"])
-
-
 def rust(directory):
     """How the Rust workflow's runs on main stood when last read, by commit:
-    {"number": N, "result": "running", "success" or "failure"}, with "built" as
-    "success" or "failure" once a run that was still going had said so."""
+    {"number": N, "result": "running", "success" or "failure"}."""
     noted = load(directory / "github-runs.json").get("rust")
     return noted if isinstance(noted, dict) else {}
 
@@ -527,8 +488,6 @@ def read(checkout, directory, repository, not_before=0):
             state["etag"] = headers.get("etag") if {run["id"] for run in listed}.issuperset(state["going"]) else None
         elif status != 304:
             raise Refused(f"the list of runs: HTTP {status}")
-        note_built(repository, state.get("rust", {}))
-        state["compiled"] = newest_compiled(state.get("rust", {}), state.get("compiled", {"number": 0}))
         state["answered"] = now
         state.pop("error", None)
         keep()

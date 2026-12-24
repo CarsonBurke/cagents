@@ -50,6 +50,8 @@ pub(super) const ORDER: [Kind; 3] = [Kind::NewTerminal, Kind::OpenInEditor, Kind
 
 const NO_FOLDER: &str = "This pane has no folder.";
 const NO_EDITOR: &str = "No supported editor was found on this computer.";
+const NO_REMOTE_EDITOR: &str =
+    "No editor on this computer that opens files over SSH: VS Code, VSCodium, Cursor or Zed.";
 
 /// One button as the toolbar draws it.
 pub(super) struct Entry {
@@ -161,7 +163,6 @@ impl Cagents {
                     editors: Vec::new(),
                 },
                 Kind::OpenInEditor => {
-                    // A device window discovers no editors: they run here.
                     let editors: Vec<_> = self
                         .sidebar_model
                         .external_editors
@@ -174,7 +175,7 @@ impl Cagents {
                             )
                         })
                         .collect();
-                    let first = editors.first().filter(|_| !remote);
+                    let first = editors.first();
                     Entry {
                         kind,
                         icon: first
@@ -183,18 +184,15 @@ impl Cagents {
                             || "Open in editor".to_owned(),
                             |(_, name, _)| format!("Open in {name}"),
                         ),
-                        press: if remote {
-                            Err(Cow::Borrowed(device_ui::EXTERNAL_EDITORS_ARE_LOCAL))
-                        } else {
-                            match first {
-                                Some((id, _, _)) => folder(Action::OpenInEditor {
-                                    card,
-                                    editor: id.clone(),
-                                }),
-                                None => Err(Cow::Borrowed(NO_EDITOR)),
-                            }
+                        press: match first {
+                            Some((id, _, _)) => folder(Action::OpenInEditor {
+                                card,
+                                editor: id.clone(),
+                            }),
+                            None if remote => Err(Cow::Borrowed(NO_REMOTE_EDITOR)),
+                            None => Err(Cow::Borrowed(NO_EDITOR)),
                         },
-                        editors: if remote { Vec::new() } else { editors },
+                        editors,
                     }
                 }
                 Kind::ShowFolder => Entry {
@@ -238,15 +236,8 @@ impl Cagents {
         match action {
             // A device window's terminals run on the device, in its folders.
             Action::NewTerminal(_) => self.add_terminal(directory),
-            Action::OpenInEditor { .. } if crate::device::is_remote() => {
-                self.status = Some(TransientNotice::warning(
-                    Raised::Asked,
-                    device_ui::EXTERNAL_EDITORS_ARE_LOCAL,
-                ));
-                Task::none()
-            }
             Action::OpenInEditor { editor, .. } => {
-                self.open_file_in_editor(directory, None, editor)
+                self.open_file_in_editor(directory, crate::external_editor::Item::Folder, editor)
             }
             Action::ShowFolder(_) => {
                 self.handle_pull_request_ui(pull_request_ui::Action::OpenFolder(directory))
@@ -319,20 +310,19 @@ mod tests {
             Ok(Action::OpenInEditor { editor, .. }) if editor == "code"
         ));
 
-        // In a device window, editors run on this computer, so that one says
-        // so, and the folder opens in the device's files.
+        // In a device window the folder opens in the device's files, and an
+        // editor that reaches the device opens it there.
         let entries = app.inspector_toolbar_entries(card, true);
         assert_eq!(kinds(&entries), ORDER);
-        assert_eq!(
-            reasons(&entries),
-            [
-                None,
-                Some(device_ui::EXTERNAL_EDITORS_ARE_LOCAL.to_owned()),
-                None
-            ]
-        );
-        assert_eq!(entries[1].title, "Open in editor");
+        assert_eq!(reasons(&entries), [None, None, None]);
+        assert_eq!(entries[1].title, "Open in VS Code");
         assert_eq!(entries[2].title, "Show in device files");
+        let editors = std::mem::take(&mut app.sidebar_model.external_editors);
+        assert_eq!(
+            reasons(&app.inspector_toolbar_entries(card, true)),
+            [None, Some(NO_REMOTE_EDITOR.to_owned()), None]
+        );
+        app.sidebar_model.external_editors = editors;
 
         // A pane that is gone has no folder: every action stays, disabled.
         let gone = CardId::new();

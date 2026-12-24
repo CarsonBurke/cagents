@@ -18,7 +18,7 @@ sys.dont_write_bytecode = True
 import github_runs  # noqa: E402
 
 REPOSITORY = "fixture/repository"
-RUST, SCRIPTS = ".github/workflows/rust.yml", ".github/workflows/script-contracts.yml"
+RUST, COMPILES, SCRIPTS = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml", ".github/workflows/script-contracts.yml"
 WEBSITE = ".github/workflows/pages.yml"
 LIST = "actions/runs?"
 
@@ -190,6 +190,31 @@ class Reading(unittest.TestCase):
         self.job(2, name="Rust host", log=stamped(json.dumps(verdict)))
         self.assertIn("\nRust host: failed in Test\n", self.read()[0][RUST]["detail"])
 
+    def test_main_that_does_not_compile_says_so_before_its_tests_end(self):
+        verdict = {"sha": "a", "lane": "host", "result": "failed", "step": "check", "failed_tests": [], "failed_targets": [], "skipped_tests": [],
+                   "diagnostics": [{"level": "error", "message": "unresolved import", "path": "a.rs", "line": 1}]}
+        self.run_at(1, None, status="in_progress")
+        self.run_at(2, "failure", path=COMPILES)
+        self.job(2, name="Compile host", step="Check and lint every target", log=stamped(json.dumps(verdict)))
+        known, _ = self.read()
+        self.assertNotIn(RUST, known)
+        self.assertEqual(known[COMPILES]["detail"].splitlines()[-2:],
+                         ["Compile host: failed in Check and lint every target", "  a.rs:1: error: unresolved import"])
+        self.assertEqual(known[COMPILES]["lanes"], ["host"])
+        # A warning alone says nothing of tests, which this doesn't run, and a lane that compiles again is off the list.
+        verdict |= {"lane": "ui", "step": "lint", "diagnostics": [{"level": "warning", "message": "said", "path": "a.rs", "line": 1}]}
+        self.run_at(3, "failure", path=COMPILES)
+        self.job(3, name="Compile ui", step="Check and lint every target", log=stamped(json.dumps(verdict)))
+        [jobs] = [answer for answer in self.answers if "runs/103/jobs" in answer[0]]
+        jobs[3] = jobs[3].replace('"name": "Another"', '"name": "Compile host"')
+        entry = self.read()[0][COMPILES]
+        self.assertEqual(entry["detail"].splitlines()[-2:], ["Compile ui: failed only for warnings", "  a.rs:1: warning: said"])
+        self.assertEqual(entry["lanes"], ["ui"])
+        # Without its log, the step says that it was the code.
+        self.run_at(4, "failure", path=COMPILES)
+        self.job(4, name="Compile cli", step="Check the executable as it ships", status=410, log="")
+        self.assertEqual(self.read()[0][COMPILES]["lanes"], ["ui", "cli"])
+
     def test_a_pass_between_two_failures_clears_the_lanes(self):
         self.run_at(1, "failure")
         self.job(1)
@@ -344,43 +369,11 @@ Post job cleanup."""))
         self.assertIn(" change made elsewhere", self.read()[0][RUST]["detail"])
         self.assertFalse((here / ".git/FETCH_HEAD").exists())
 
-    def test_a_run_still_testing_says_whether_its_commit_compiled(self):
-        def compiled(*steps):
-            jobs = [{"id": index, "name": f"Rust {index}", "conclusion": conclusion,
-                     "steps": [{"name": github_runs.BUILD_STEP, "conclusion": step}]}
-                    for index, (conclusion, step) in enumerate(steps)]
-            self.answers = [["runs/102/jobs", 200, {}, json.dumps({"jobs": jobs})]]
-            _, asked = self.read()
-            kept = github_runs.load(self.state / "github-runs.json")
-            return kept["rust"][self.commits[2]].get("built"), kept["compiled"]["sha"], len(asked)
-
-        self.run_at(1, "success")
-        self.run_at(2, None, status="in_progress")
-        # One lane compiles still; another had nothing to run.
-        self.assertEqual(compiled((None, "success"), (None, None), ("success", "skipped")), (None, self.commits[1], 2))
-        self.assertEqual(compiled((None, "success"), ("success", "skipped")), ("success", self.commits[2], 2))
-        # Nothing more is asked of it while its tests go on.
-        self.assertEqual(compiled(), ("success", self.commits[2], 1))
-        self.run_at(2, "failure")
-        self.job(2)
-        self.read()
-        self.assertEqual(github_runs.load(self.state / "github-runs.json")["compiled"]["sha"], self.commits[2])
-
-    def test_one_lane_that_does_not_compile_is_enough(self):
-        self.run_at(1, None, status="in_progress")
-        self.answers = [["runs/101/jobs", 200, {}, json.dumps({"jobs": [
-            {"id": 1, "name": "Rust ui", "conclusion": None, "steps": []},
-            {"id": 2, "name": "Rust cli", "conclusion": "failure",
-             "steps": [{"name": github_runs.BUILD_STEP, "conclusion": "failure"}]}]})]]
-        self.read()
-        kept = github_runs.load(self.state / "github-runs.json")
-        self.assertEqual((kept["rust"][self.commits[1]]["built"], kept["compiled"]), ("failure", {"number": 0}))
-
     def test_a_run_that_leaves_the_list_before_it_ends_is_still_judged(self):
         self.run_at(1, None, status="in_progress")
         self.read()
         going, self.runs = self.runs[0], []
-        self.answers = [["runs/101/jobs", 200, {}, '{"jobs": []}'], ["actions/runs/101", 200, {}, json.dumps(going)]]
+        self.answers = [["actions/runs/101", 200, {}, json.dumps(going)]]
         self.run_at(2, "success", path=SCRIPTS)
         self.assertNotIn(RUST, self.read()[0])
         self.answers = [["actions/runs/101", 200, {}, json.dumps(going | {"status": "completed", "conclusion": "failure"})]]
@@ -397,7 +390,7 @@ Post job cleanup."""))
         self.read()
         going, self.runs = self.runs[0], []
         self.run_at(2, "success", path=SCRIPTS)
-        self.answers = [["runs/101/jobs", 200, {}, '{"jobs": []}'], ["actions/runs/101", 200, {}, json.dumps(going)]]
+        self.answers = [["actions/runs/101", 200, {}, json.dumps(going)]]
         self.read()
         self.answers = [["actions/runs/101", 200, {}, json.dumps(going | {"status": "completed", "conclusion": "success"})]]
         self.assertEqual(self.read()[0][RUST]["passed"], self.commits[1])

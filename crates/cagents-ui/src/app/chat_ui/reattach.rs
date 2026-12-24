@@ -377,6 +377,29 @@ impl Cagents {
         )
     }
 
+    /// Whether nobody can say for now what `card`'s conversation is doing:
+    /// its connection was lost and the window is still trying to get it back,
+    /// or it was started before and the daemon that would know can't be
+    /// reached. Its agent may be at work all the same.
+    pub(in crate::app) fn chat_out_of_reach(&self, card: CardId) -> bool {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => {
+                let reattach = &self.chat_ui.reattach;
+                runtime.disconnected
+                    && !runtime.latest_snapshot().exited
+                    && (reattach.pending(card)
+                        || (reattach.tracks(card) && self.daemon_out_of_reach()))
+            }
+            Some(CardRuntime::Failed(_)) => {
+                self.daemon_out_of_reach()
+                    && self.card_state(card).is_some_and(|state| {
+                        matches!(&state.kind, CardKind::Chat(session) if !session.is_unstarted())
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// The daemon answers again after it could not be reached. Whatever a
     /// conversation gave up on while it was away is worth asking of the one
     /// that is back, with a new set of attempts, and nothing still has a

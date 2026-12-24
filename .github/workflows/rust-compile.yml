@@ -1,0 +1,160 @@
+name: Rust compile
+
+# Says of main, minutes after a change lands, whether it compiles: every target of
+# the lanes rust.yml tests, linted, and each executable as a release selects it.
+# It links no executable, runs no test and waits for none of theirs.
+on:
+  # As rust.yml has it.
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "docs/**.md"
+      - "website/**"
+      - "mobile/**"
+
+permissions:
+  contents: read
+  # To start from what an earlier run of main left.
+  actions: read
+
+concurrency:
+  # A started run finishes, and GitHub replaces one that is only queued with the newest.
+  group: rust-compile-main
+
+env:
+  RUSTUP_TOOLCHAIN: 1.93.0
+  RUSTUP_AUTO_INSTALL: "0"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  lane:
+    name: Compile ${{ matrix.lane }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [cli, editor, ui, host]
+    steps:
+      - name: Check out the tested revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Choose where the logs go
+        run: printf 'RUST_CI_OUT=%s\n' "$RUNNER_TEMP/rust-ci" >> "$GITHUB_ENV"
+
+      # Only what build scripts look for: no test runs here.
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --yes --no-install-recommends \
+            libasound2-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libgbm-dev \
+            libgl1-mesa-dev libssl-dev libudev-dev libwayland-dev libxkbcommon-dev
+          sudo install -d -m 755 -o "$USER" /var/tmp/ct
+          install -d -m 700 /var/tmp/ct/t
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+
+      - name: Download crates
+        run: cargo fetch --locked
+
+      # The build runs offline, and the terminal library's build script compiles
+      # Ghostty's release from these.
+      - name: Download Ghostty's release
+        if: matrix.lane == 'host'
+        run: |
+          archives=$RUNNER_TEMP/ghostty-vt
+          mkdir "$archives"
+          grep -E ' libghostty-vt-[0-9.]+(-deps)?\.tar\.gz$' crates/ghostty-vt-sys/upstream/SHA256SUMS > "$archives/SHA256SUMS"
+          cd "$archives"
+          while read -r _ name; do
+            version=${name#libghostty-vt-} version=${version%.tar.gz} version=${version%-deps}
+            curl --proto '=https' -fsSL --retry 3 "https://release.files.ghostty.org/libghostty-vt/$version/$name" -o "$name"
+          done < SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          printf '%s\n' "GHOSTTY_VT_ARCHIVE_DIR=$archives" >> "$GITHUB_ENV"
+
+      # Cargo then compiles only what changed since. Without any output, or with
+      # some that is over a day old on main, it builds everything.
+      - name: Start from main's build output
+        timeout-minutes: 7
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/rust-ci warm --compile ${{ matrix.lane }}
+
+      # ziglang.org can take two minutes to send it, so it stays with the build
+      # output, and the checksum decides whether that is the one to use.
+      - name: Install the pinned Zig
+        if: matrix.lane == 'host'
+        run: |
+          archive=target/zig.tar.xz
+          verified() { echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $archive" | sha256sum --check --strict; }
+          if ! [ -f "$archive" ] || ! verified; then
+            mkdir -p target
+            curl --proto '=https' -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$archive"
+            verified
+          fi
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+
+      - name: Check and lint every target
+        id: check
+        timeout-minutes: 14
+        run: python3 -I -B scripts/rust-ci check ${{ matrix.lane }}
+
+      # Tests turn on features the product lacks, so this compiles what the step
+      # above can't vouch for. After that one failed too, so that a run says all it can.
+      - name: Check the executable as it ships
+        if: steps.check.outcome != 'skipped' && !cancelled()
+        timeout-minutes: 14
+        run: python3 -I -B scripts/rust-ci shipped ${{ matrix.lane }}
+
+      - name: Record the verdict
+        if: always()
+        run: python3 -I -B scripts/rust-ci verdict --compile ${{ matrix.lane }}
+
+      # Losing the logs is not a reason to fail a lane that passed.
+      - name: Keep the verdict and logs
+        if: always()
+        timeout-minutes: 3
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-compile-${{ matrix.lane }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rust-ci/
+          retention-days: 3
+
+      - name: Verify the source remains unchanged
+        id: source
+        if: ${{ !cancelled() }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code
+          git diff --cached --exit-code
+
+      # The verdict is in by now, and losing this costs the next run only time. Output
+      # built from anything but this commit would pass for its own in the next run,
+      # and where no build started there may be none, which would replace a good one.
+      - name: Pack the build output for later runs
+        id: keep
+        if: steps.check.outcome != 'skipped' && steps.source.outcome == 'success' && !cancelled()
+        timeout-minutes: 2
+        continue-on-error: true
+        run: python3 -I -B scripts/rust-ci keep ${{ matrix.lane }} "$RUNNER_TEMP/warm"
+
+      - name: Keep the build output
+        if: steps.keep.outcome == 'success' && !cancelled()
+        timeout-minutes: 4
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-warm-compile-${{ matrix.lane }}
+          path: ${{ runner.temp }}/warm/
+          compression-level: 0
+          overwrite: true
+          retention-days: 1

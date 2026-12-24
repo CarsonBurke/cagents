@@ -1020,6 +1020,8 @@ pub enum Event {
         pane: PaneId,
         url: String,
     },
+    /// The title the page wrote, with each document and each change; `None`
+    /// for a page without one, which the engine would name by its address.
     Title {
         pane: PaneId,
         title: Option<String>,
