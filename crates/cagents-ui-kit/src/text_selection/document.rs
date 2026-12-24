@@ -948,18 +948,21 @@ impl<'a, Message: 'a> Body<'a, Message> {
             } else {
                 height
             };
-            let y = line.caret.center_y() + if forward { step } else { -step };
-            if y >= line.text.y
+            let sign = if forward { 1.0 } else { -1.0 };
+            let mut y = line.caret.center_y() + sign * step;
+            // A line that holds only a mark, such as [CRLF], has nowhere for
+            // the caret, which passes it by.
+            while y >= line.text.y
                 && y < line.text.y + line.text.height
                 && let Some(bytes) =
                     self.bytes_level(tree, layout, renderer, (side, from.row), line.text, y)
             {
                 let byte = byte_in_line(text, &bytes, column);
-                // A line that holds only a mark, such as [CRLF], has nowhere
-                // for the caret, which goes on to the next row.
-                if (byte > from.byte) == forward && byte != from.byte {
+                let holds_text = !bytes.is_empty() || text.is_empty();
+                if holds_text && (byte > from.byte) == forward && byte != from.byte {
                     return (At { byte, ..from }, column);
                 }
+                y += sign * height;
             }
             if line.text.height > height * 1.5 {
                 top += line.caret.y - line.text.y;
@@ -978,7 +981,16 @@ impl<'a, Message: 'a> Body<'a, Message> {
                 row: to.row,
                 byte: if forward { 0 } else { text.len() },
             };
-            if let Some(line) = self.drawn_line(tree, layout, renderer, side, near) {
+            if let Some(mut line) = self.drawn_line(tree, layout, renderer, side, near) {
+                let mut y = line.caret.center_y();
+                while !forward && line.bytes.is_empty() && y - line.caret.height >= line.text.y {
+                    y -= line.caret.height;
+                    let level = (side, to.row);
+                    match self.bytes_level(tree, layout, renderer, level, line.text, y) {
+                        Some(bytes) => line.bytes = bytes,
+                        None => break,
+                    }
+                }
                 to.byte = byte_in_line(text, &line.bytes, column);
             } else if !forward
                 && here.is_some_and(|line| document.extent(to.row).1 > line.caret.height * 1.5)

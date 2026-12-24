@@ -312,4 +312,10 @@ fn the_keys_read_a_wrapped_row_line_by_line() {
         }
     }
     assert!(pages <= starts.len() / 9 + 2, "{pages} pages");
+
+    // From the end of the text, whose mark is on a line of its own.
+    page.select(Some(Selection::caret(0, at(1, long.len()))));
+    let above = press(Named::ArrowUp);
+    assert_eq!(above.row, 1, "no line of the row is passed over");
+    assert!(above >= starts[starts.len() - 2] && above.byte < long.len());
 }
