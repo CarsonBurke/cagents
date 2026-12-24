@@ -2081,6 +2081,36 @@ impl Codex {
                     });
                 }
             }
+            // Codex answers this turn on another model than the one it was
+            // asked to; the next turn is on the chosen one again. It can say
+            // so more than once in a turn.
+            "model/rerouted" => {
+                if let Some(used) = params["toModel"].as_str()
+                    && self.running_model.as_deref() != Some(used)
+                {
+                    let named = |id: &str| {
+                        self.models
+                            .iter()
+                            .find(|model| model.id == id)
+                            .map_or_else(|| id.to_owned(), |model| model.label.clone())
+                    };
+                    let asked = params["fromModel"]
+                        .as_str()
+                        .map_or_else(|| "the chosen model".to_owned(), named);
+                    let why = if params["reason"] == "highRiskCyberActivity" {
+                        ", because it flagged this request as high-risk cyber activity"
+                    } else {
+                        ""
+                    };
+                    let notice = format!(
+                        "Codex is answering with {} instead of {asked}{why}.",
+                        named(used)
+                    );
+                    self.running_model = Some(used.to_owned());
+                    self.active_model_event(&mut step);
+                    step.events.push(session_notice(notice));
+                }
+            }
             "hook/started" => self.hook_started(params),
             "hook/completed" => self.hook_completed(params, &mut step)?,
             // Each call its reviewer let through, which its row shows running.

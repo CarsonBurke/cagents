@@ -2868,9 +2868,15 @@ fn injected(content: &Value) -> Injected<'_> {
 }
 
 /// What a reader is told when the model refused and Claude Code withdrew its
-/// reply to answer with another model. The frame is the harness's record of
-/// the switch, not words for a reader.
-const MODEL_REFUSAL_FALLBACK: &str = "The model declined this request, so Claude Code withdrew its reply and is answering with a fallback model.";
+/// reply to answer with another model, `used` where the frame names it. The
+/// frame is the harness's record of the switch, not words for a reader.
+fn model_refusal_fallback(used: Option<&str>) -> String {
+    format!(
+        "The model declined this request, so Claude Code withdrew its reply and is answering with {}.",
+        used.filter(|used| !used.is_empty())
+            .unwrap_or("a fallback model")
+    )
+}
 
 /// What a local slash command such as `/model` printed, which Claude Code
 /// records as a user message wrapped in `<local-command-stdout>` or
@@ -3264,7 +3270,7 @@ impl Claude {
                 step.events.push(Event::Item(text_item(
                     required(frame, "uuid")?.into(),
                     Role::System,
-                    MODEL_REFUSAL_FALLBACK.to_owned(),
+                    model_refusal_fallback(frame["fallback_model"].as_str()),
                     false,
                 )));
             }

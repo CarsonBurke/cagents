@@ -9732,6 +9732,42 @@ fn active_model_turn_ack_then_started_keeps_both_overrides() {
     assert_active_model_selection(&adapter, Some("override-model"), Some("high"));
 }
 
+/// Codex can answer a turn on another model than the one chosen, which the
+/// transcript says once and the active model shows until the next turn.
+#[test]
+fn a_turn_codex_reroutes_to_another_model_says_so() {
+    let (mut adapter, request) = active_model_turn_fixture();
+    adapter
+        .receive(json!({"id":request,"result":{"turn":{"id":"chosen"}}}))
+        .unwrap();
+    adapter
+        .receive(active_model_turn_started("chosen"))
+        .unwrap();
+    let rerouted = json!({"method":"model/rerouted","params":{
+        "threadId":"thread-exact","turnId":"chosen","fromModel":"override-model",
+        "toModel":"safer-model","reason":"highRiskCyberActivity"}});
+    let said = |step: Step| {
+        step.events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Item(Item {
+                    content: ItemContent::Text { text, .. },
+                    ..
+                }) => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        said(adapter.receive(rerouted.clone()).unwrap()),
+        [
+            "Codex is answering with safer-model instead of Override model, because it flagged this request as high-risk cyber activity."
+        ]
+    );
+    assert_active_model_selection(&adapter, Some("safer-model"), Some("high"));
+    assert!(said(adapter.receive(rerouted).unwrap()).is_empty());
+}
+
 #[test]
 fn active_model_turn_default_reset_sends_null_for_the_next_accepted_turn() {
     let (mut adapter, request) = active_model_turn_fixture();
