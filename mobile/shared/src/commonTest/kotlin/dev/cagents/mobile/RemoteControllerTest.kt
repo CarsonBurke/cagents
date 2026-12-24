@@ -787,14 +787,92 @@ class RemoteControllerTest {
         assertEquals("conversation.unwatch", connection.nextRequest().op)
     }
 
+    @Test
+    fun aConversationOpenedAgainOfflineShowsWhatItHeldAndSinceWhen() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.ok(connection.expect("sessions.watch"))
+        connection.send(sessionsEvent("working"))
+        connection.loadHello(controller, checkpoint = "before")
+        controller.await { it.live }
+
+        controller.close(S)
+        // The connection goes on for a while without it.
+        advanceTimeBy(5.minutes)
+        connection.hangUp()
+        controller.await { it.connection is ConnectionState.Retrying }
+        controller.open(S)
+        val held = controller.state.value.conversations.getValue(S)
+        assertEquals("Hello", (held.items.single().body as ItemBody.Text).text)
+        assertTrue(held.stale)
+        assertTrue(held.staleSince!!.elapsedNow() >= 5.minutes)
+        // What it showed then isn't read again on the strength of this.
+        assertNull(held.readCheckpoint)
+
+        val next = bridge.acceptWelcomed()
+        next.ok(next.expect("conversation.watch"))
+        next.send(conversation(reset = true, order = """["a"]""", items = "[${text("a", "Hello there")}]", checkpoint = "after"))
+        val fresh = controller.await { it.conversations[S]?.stale == false }.conversations.getValue(S)
+        assertEquals("Hello there", (fresh.items.single().body as ItemBody.Text).text)
+        assertEquals("after", fresh.readCheckpoint)
+    }
+
+    @Test
+    fun aConversationOpenedAgainAsksOnlyWhatTheListStillNames() = runTest {
+        fun listed(request: String?) = """{"type":"event","event":"sessions","data":{"sessions":[{"id":"$S","lineage":"$S","surface":"chat",""" +
+            (request?.let { """"request":{"kind":"approval","summary":"Bash: ls","id":"$it"},""" } ?: "") +
+            """"title":"Fix the build","activity":"working","exited":false,"watchable":true}]}}"""
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.send(listed("r1"))
+        connection.loadHello(controller)
+        val asking = """{"type":"event","event":"conversation","data":{"session":"$S","reset":false,"state":{"busy":true,"ready":true,""" +
+            """"requests":[{"id":"r1","kind":"approval","title":"Bash"}]},"items":[],"appends":[]}}"""
+        connection.send(asking)
+        fun RemoteState.asks() = conversations[S]?.state?.requests?.map { it.id }
+        controller.await { it.asks() == listOf("r1") }
+
+        controller.close(S)
+        controller.open(S)
+        assertEquals(listOf("r1"), controller.state.value.asks())
+
+        controller.close(S)
+        // Answered on the computer meanwhile.
+        connection.send(listed(null))
+        controller.await { it.sessions?.single()?.request == null }
+        controller.open(S)
+        assertEquals(emptyList(), controller.state.value.asks())
+        assertTrue(controller.state.value.conversations.getValue(S).loaded)
+    }
+
+    @Test
+    fun conversationsLeftAreForgottenWithTheirComputer() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.loadHello(controller)
+        controller.close(S)
+        // Those never loaded have nothing to keep.
+        repeat(20) { controller.open("other-$it"); controller.close("other-$it") }
+        controller.open(S)
+        assertTrue(controller.state.value.conversations.getValue(S).loaded)
+        controller.close(S)
+
+        controller.restart(computerChanged = true)
+        controller.open(S)
+        assertFalse(controller.state.value.conversations.getValue(S).loaded)
+    }
+
     private fun unreadable(reset: Boolean) =
         """{"type":"event","event":"conversation","data":{"session":"$S","reset":$reset,"state":"from a newer cagents","items":[],"appends":[]}}"""
 
     /** Opens the conversation and loads it with one text item, "Hello". */
-    private suspend fun FakeConnection.loadHello(controller: RemoteController) {
+    private suspend fun FakeConnection.loadHello(controller: RemoteController, checkpoint: String? = null) {
         controller.open(S)
         ok(expect("conversation.watch"))
-        send(conversation(reset = true, order = """["a"]""", items = "[${text("a", "Hello")}]"))
+        send(conversation(reset = true, order = """["a"]""", items = "[${text("a", "Hello")}]", checkpoint = checkpoint))
         controller.await { it.conversations[S]?.loaded == true }
     }
 
