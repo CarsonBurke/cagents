@@ -8519,6 +8519,7 @@ fn changes_snapshot(
         remote_heads: Vec::new(),
         operation: None,
         upstream_replaced: 0,
+        created_base: None,
     }
 }
 

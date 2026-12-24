@@ -3832,7 +3832,7 @@ fn resolve_basis(worktree: &Path, choice: CommittedChoice) -> Result<ResolvedBas
                     &cancellation,
                 )
                 .map_err(|error| error.to_string())?;
-            Ok(match snapshot.default_branch_base() {
+            Ok(match snapshot.comparison_base() {
                 Some(base_ref) => return resolved_branch_basis(worktree, base_ref.clone()),
                 None => ResolvedBasis::NeedsBase {
                     candidates: base_candidates(&snapshot),
