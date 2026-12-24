@@ -1676,6 +1676,22 @@ fn an_interrupting_prompt_that_stopped_nothing_is_not_to_be_retried() {
 }
 
 #[test]
+fn waiting_for_an_interrupting_prompt_names_its_whole_run() {
+    let run = cagents::model::RunId::new();
+    for state in [State::Accepted, State::Running] {
+        let step = wait_for_this("cagents", run, state).unwrap();
+        assert_eq!(
+            crate::control::format::hint(&[step]),
+            format!(
+                "hint: `cagents agent wait {run}` waits for this prompt, whatever waits behind it"
+            )
+        );
+    }
+    // One that has already ended has nothing left to wait for.
+    assert!(wait_for_this("cagents", run, State::Succeeded).is_none());
+}
+
+#[test]
 fn only_a_retry_that_can_still_start_the_work_names_its_key() {
     use cagents::agent_execution::{ENDED, NOT_SENT, OUTCOME_UNKNOWN};
     let lost = with_retry_key(AppError::new("daemon", "The connection closed"), "k1");

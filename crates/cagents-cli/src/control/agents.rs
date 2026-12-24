@@ -2203,10 +2203,21 @@ fn submission_key(request: &Submit) -> Result<String, AppError> {
     Ok(request.idempotency_key.clone())
 }
 
+/// How to wait for `run`, whose prompt went ahead of others, while it is
+/// unfinished. It names the run whole: its agent's handle and a prefix both stand for the
+/// last of them.
+fn wait_for_this(program: &str, run: RunId, state: State) -> Option<(String, &'static str)> {
+    (!state.is_terminal()).then(|| {
+        (
+            format!("{program} agent wait {run}"),
+            "waits for this prompt, whatever waits behind it",
+        )
+    })
+}
+
 /// What a submission the daemon accepted prints, once its run settles where
 /// `wait` asks for that. One that `interrupts` can go ahead of others that
-/// wait, so what waits for it names the run whole: its agent's handle and a
-/// prefix both stand for the last of them.
+/// wait ([`wait_for_this`]).
 #[allow(clippy::too_many_arguments)]
 fn acceptance(
     session: &mut Session,
@@ -2245,12 +2256,11 @@ fn acceptance(
         accepted.agent.spec.provider,
         accepted.run.state,
     );
-    if interrupts && !accepted.run.state.is_terminal() {
-        steps.push((
-            format!("{program} agent wait {}", accepted.run.id),
-            "waits for this prompt, whatever waits behind it",
-        ));
-    }
+    steps.extend(
+        interrupts
+            .then(|| wait_for_this(&program, accepted.run.id, accepted.run.state))
+            .flatten(),
+    );
     if !steps.is_empty() {
         human.push('\n');
         human.push_str(&super::format::hint(&steps));
