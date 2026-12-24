@@ -325,6 +325,12 @@ impl Operation for crate::work::PlanClearing {
     type Reply = crate::work::ClearingPlan;
 }
 
+/// Makes a removed worktree again from the snapshot its removal kept.
+impl Operation for crate::work::Restore {
+    const CAPABILITY: Capability = Capability::WorktreeRestore;
+    type Reply = crate::work::Restored;
+}
+
 /// Recheck one reviewed conversation immediately before an update stops work.
 #[derive(Serialize, Deserialize)]
 pub struct UpdateInterruptionImpact {
@@ -720,6 +726,32 @@ pub struct InterruptAgent {
 impl Operation for InterruptAgent {
     const CAPABILITY: Capability = Capability::InterruptAgent;
     type Reply = crate::agent_execution::Interrupted;
+}
+
+/// Reads what each open agent whose status `authority` may read lost when it
+/// was cut off or crashed, in a line, until it works again or the person
+/// settles it. An agent's last run may have succeeded with a command still
+/// running, so its run alone doesn't say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsLost {
+    pub authority: crate::agent_execution::Authority,
+}
+
+/// Only the agents that lost something. As JSON, so an entry can gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsLostReply(#[serde(with = "automation_reply_json")] pub Vec<AgentLost>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLost {
+    pub agent: crate::model::AgentId,
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl Operation for AgentsLost {
+    const CAPABILITY: Capability = Capability::AgentsLost;
+    type Reply = AgentsLostReply;
 }
 
 /// Starts a new agent as `Submit` does, on the defaults the person set for
@@ -3897,6 +3929,31 @@ mod tests {
     }
 
     #[test]
+    fn agents_lost_frames_match_the_recording() {
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = AgentsLost::CAPABILITY;
+        let request = AgentsLost {
+            authority: crate::agent_execution::Authority::session(
+                "00000000-0000-0000-0000-000000000000".into(),
+            ),
+        };
+        let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<AgentsLost>().unwrap(), request);
+        let reply = AgentsLostReply(vec![AgentLost {
+            agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(1)),
+            why: "cut off; 1 command was still running: Build".into(),
+            name: None,
+        }]);
+        let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
+        assert_eq!(response.decode_payload::<AgentsLostReply>().unwrap(), reply);
+        check_recorded_frames(feature, &framed, &response);
+    }
+
+    #[test]
     fn session_listing_frames_match_the_recording() {
         use crate::agent_execution::{
             Authority,
@@ -5326,6 +5383,20 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn worktree_restore_frames_match_the_recording() {
+        let request = crate::work::Restore {
+            project: "/project".into(),
+            snapshot: "refs/cagents/snapshots/1-0123456789ab".into(),
+        };
+        let reply = crate::work::Restored {
+            path: "/project/.worktrees/feature".into(),
+            branch: Some("feature".into()),
+            note: Some("moved".into()),
+        };
+        exchange_matches_its_recording(329, &request, &reply);
     }
 
     #[test]

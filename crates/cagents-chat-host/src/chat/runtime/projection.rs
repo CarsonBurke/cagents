@@ -10,11 +10,7 @@ pub(super) fn recover_login_error(
     match event {
         Event::LoginVerificationFailed { failure, detail } => {
             if pending.as_ref() == Some(failure) && error.as_ref() == Some(failure) {
-                // Antigravity keeps the original sign-in advice on an
-                // inconclusive check. Codex can describe its specific mismatch.
-                if !detail.is_empty() {
-                    *error = Some(super::super::sign_in_verification_failure(failure, detail));
-                }
+                *error = Some(super::super::sign_in_verification_failure(failure, detail));
                 *pending = None;
             }
         }
@@ -967,11 +963,7 @@ pub(super) fn trim_subagent(agent: &mut Subagent) {
     if let Some(last) = agent.items.last_mut()
         && last.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES
     {
-        Arc::make_mut(last).content = ItemContent::Text {
-            text: "[This large item is available in the provider transcript.]".into(),
-            thinking: false,
-            phase: Phase::Commentary,
-        };
+        child_excerpt::shorten(Arc::make_mut(last));
     }
     let mut bytes = agent
         .items

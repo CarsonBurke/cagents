@@ -2151,6 +2151,9 @@ pub struct Skill {
 pub struct QueuedMessage {
     pub id: String,
     pub text: String,
+    /// The names of files that go with it. `text` names its images itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
     /// Already sent into the running turn, for the agent to read at its next
     /// step: it can no longer be removed, and Send now does not count it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

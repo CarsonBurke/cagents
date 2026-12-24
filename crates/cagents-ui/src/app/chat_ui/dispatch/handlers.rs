@@ -631,6 +631,16 @@ impl Cagents {
             runtime.note_attempt("Take the quoted lines off to use this command.");
             return Task::none();
         }
+        // What a device didn't receive belongs to the draft until it is
+        // discarded: the message goes with it, not silently without.
+        if runtime.attachment_inserts.unsent.is_some()
+            && !matches!(
+                slash_invocation(&runtime.composer.text(), &runtime.snapshot),
+                Some(SlashInvocation::Permissions | SlashInvocation::PermissionsArguments)
+            )
+        {
+            return self.retry_unsent_attachments(target, Some(mode));
+        }
         if runtime.attachment_inserts.count() != 0 {
             match slash_invocation(&runtime.composer.text(), &runtime.snapshot) {
                 Some(SlashInvocation::PermissionsArguments) => {
@@ -651,6 +661,7 @@ impl Cagents {
                     // Sent again, so it waits once more.
                     if deferred {
                         runtime.end_standing(&composer_note::Standing::SendAgain);
+                        runtime.drop_attempt_note();
                     }
                 }
             }
@@ -676,9 +687,9 @@ impl Cagents {
             return refresh;
         }
         if workspace_admitted
-            && let Some((account, generation, revision)) = self.automatic_chat_account(target, mode)
+            && let Some((account, revision)) = self.automatic_chat_account(target, mode)
         {
-            return self.send_on_automatic_account(target, account, generation, revision, mode);
+            return self.send_on_automatic_account(target, account, revision, mode);
         }
         if workspace_admitted
             && let Some((current, runtime)) = self.automatic_chat_source(target, mode)

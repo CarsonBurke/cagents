@@ -1799,6 +1799,10 @@ impl Cagents {
         &mut self,
         background_automation: Option<CardId>,
     ) -> Task<Message> {
+        // What is on screen then is the history, not a strip of this model's.
+        if self.history_workspace().is_some() {
+            return self.lifecycle_sweep();
+        }
         let scope = self.durable.active_channel.map(Scope::Channel).or_else(|| {
             self.active_workspace
                 .as_deref()
@@ -1809,7 +1813,7 @@ impl Cagents {
         };
         let panes = self.local_view_panes(&scope);
         let mut visible = self.local_view_cards(&scope);
-        if matches!(scope, Scope::Worktree { .. }) && self.history_workspace().is_none() {
+        if matches!(scope, Scope::Worktree { .. }) {
             self.place_window_pages(&mut visible);
         }
         let viewport = self.workspace.capture_viewport_anchor();

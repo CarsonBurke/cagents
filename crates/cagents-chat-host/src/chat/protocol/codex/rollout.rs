@@ -30,7 +30,8 @@ use serde_json::Value;
 use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits, is_short_cursor};
 use crate::chat::turn_work::TurnWork;
 use crate::chat::{
-    ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role, ToolStatus,
+    ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role,
+    ToolStatus, Usage,
 };
 
 /// About how much of a rollout is read at a time for a page of a saved
@@ -158,9 +159,9 @@ impl Rollout {
         (items, finished)
     }
 
-    /// What came after the message its sender gave the ID `message`
-    /// (`clientUserMessageId`), oldest first, or `None` if it isn't there.
-    pub fn after_message(&self, message: &str) -> std::io::Result<Option<Vec<Item>>> {
+    /// What the turn did after the message its sender gave the ID `message`
+    /// (`clientUserMessageId`), or `None` if it isn't there.
+    pub fn after_message(&self, message: &str) -> std::io::Result<Option<After>> {
         let length = self.metadata.len();
         let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, length));
         let mut record = Vec::new();
@@ -180,8 +181,12 @@ impl Rollout {
                         && item["client_id"] == message
                 })
             {
-                let rest = self.span(end, length.saturating_sub(end));
-                return Ok(Some(parse_from(rest, line, &self.stopped_by_updates)));
+                let turn = rest_of_turn(&mut reader)?;
+                return Ok(Some(After {
+                    items: parse_from(self.span(end, turn.bytes), line, &self.stopped_by_updates),
+                    usage: turn.usage,
+                    answered: turn.answered,
+                }));
             }
         }
         Ok(None)
@@ -190,15 +195,46 @@ impl Rollout {
     /// Index whole turns and physical line numbers. Cold cursor reads also
     /// capture potential explicit IDs without decoding ordinary records.
     pub fn batches(&self, target_bytes: u64, capture_ids: bool) -> std::io::Result<Vec<Batch>> {
+        self.batches_from(Position::default(), target_bytes, capture_ids)
+    }
+
+    /// The batches of a rollout that has only grown since `known` were
+    /// indexed with the same target. The last of them can have grown too, so
+    /// reading starts over from there.
+    pub fn grown_batches(
+        &self,
+        known: &[Batch],
+        target_bytes: u64,
+        capture_ids: bool,
+    ) -> std::io::Result<Vec<Batch>> {
+        let Some((last, whole)) = known.split_last() else {
+            return self.batches(target_bytes, capture_ids);
+        };
+        let mut batches = whole.to_vec();
+        batches.extend(self.batches_from(last.start, target_bytes, capture_ids)?);
+        Ok(batches)
+    }
+
+    /// Index from `first`, which has to begin the file or a turn.
+    fn batches_from(
+        &self,
+        first: Position,
+        target_bytes: u64,
+        capture_ids: bool,
+    ) -> std::io::Result<Vec<Batch>> {
         const TURN_MARKER_BYTES: u64 = 4096;
         let record_bytes = if capture_ids {
             ID_RECORD_BYTES
         } else {
             TURN_MARKER_BYTES
         };
-        let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, self.metadata.len()));
+        let length = self.metadata.len().saturating_sub(first.byte);
+        let mut reader = BufReader::with_capacity(64 * 1024, self.span(first.byte, length));
         let mut batches = Vec::new();
-        let mut start = Boundary::default();
+        let mut start = Boundary {
+            position: first,
+            ..Boundary::default()
+        };
         let mut turn = start;
         let mut next = start;
         let mut explicit = capture_ids.then(Vec::new);
@@ -291,6 +327,24 @@ impl Rollout {
         Ok(items)
     }
 
+    /// What the rollout ended on when it was opened.
+    pub fn ending(&self) -> std::io::Result<Ending> {
+        const BYTES: u64 = 4096;
+        let end = self.metadata.len();
+        let mut bytes = vec![0; end.min(BYTES) as usize];
+        let start = end - bytes.len() as u64;
+        self.file.read_exact_at(&mut bytes, start)?;
+        Ok(Ending { end, bytes })
+    }
+
+    /// Whether the rollout still holds `ending` where it was. Codex only
+    /// appends to a rollout, so one that does still has all that came before.
+    pub fn continues(&self, ending: &Ending) -> bool {
+        let mut bytes = vec![0; ending.bytes.len()];
+        let start = ending.end - ending.bytes.len() as u64;
+        self.file.read_exact_at(&mut bytes, start).is_ok() && bytes == ending.bytes
+    }
+
     fn span(&self, offset: u64, bytes: u64) -> std::io::Take<Positioned<'_>> {
         Positioned {
             file: &self.file,
@@ -319,13 +373,28 @@ struct Position {
     line: usize,
 }
 
+/// The last bytes of a rollout and where they ended.
+pub struct Ending {
+    end: u64,
+    bytes: Vec<u8>,
+}
+
+impl Ending {
+    /// How long the rollout was.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+}
+
 /// A range beginning at the file's start or a confirmed turn boundary.
+#[derive(Clone)]
 pub struct Batch {
     start: Position,
     end: Position,
     explicit: ExplicitIds,
 }
 
+#[derive(Clone)]
 enum ExplicitIds {
     Unscanned,
     Known(Arc<[IdHint]>),
@@ -706,6 +775,83 @@ struct IdentityPayload<'a> {
 #[derive(Deserialize)]
 struct IdentityItem {
     id: Option<String>,
+}
+
+/// What a rollout has of a turn after the message that began it.
+pub struct After {
+    /// Oldest first.
+    pub items: Vec<Item>,
+    /// The conversation's counts as of the turn's last response, as a live
+    /// one reports them.
+    pub usage: Usage,
+    /// Whether Codex completed the turn with an answer. One that failed, was
+    /// stopped or never ended did not.
+    pub answered: bool,
+}
+
+#[derive(Default)]
+struct RestOfTurn {
+    bytes: u64,
+    usage: Usage,
+    answered: bool,
+}
+
+/// Reads on in `reader` to the end of the turn under way there: what ended
+/// it, the start of another, or the last whole record.
+fn rest_of_turn(reader: &mut impl BufRead) -> std::io::Result<RestOfTurn> {
+    let mut turn = RestOfTurn::default();
+    let mut failed = false;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let bytes = reader.read_until(b'\n', &mut line)?;
+        if bytes == 0 || !line.ends_with(b"\n") {
+            return Ok(turn);
+        }
+        let before = turn.bytes;
+        turn.bytes += bytes as u64;
+        // Most records are long and none of these.
+        if !std::str::from_utf8(&line).is_ok_and(|line| line.contains("\"event_msg\"")) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let payload = &record["payload"];
+        if payload["type"] == "token_count" {
+            if payload["info"].is_object() {
+                turn.usage = usage(&payload["info"]);
+            }
+            continue;
+        }
+        match RecordKind::of(record["type"].as_str(), payload["type"].as_str()) {
+            RecordKind::TurnEnd => {
+                let answer = payload["last_agent_message"].as_str().unwrap_or_default();
+                turn.answered = !failed && !answer.trim().is_empty();
+                return Ok(turn);
+            }
+            RecordKind::Aborted => return Ok(turn),
+            RecordKind::TurnStart => {
+                turn.bytes = before;
+                return Ok(turn);
+            }
+            RecordKind::Error => failed = true,
+            _ => {}
+        }
+    }
+}
+
+/// The counts of a `token_count` record.
+fn usage(info: &Value) -> Usage {
+    let (total, last) = (&info["total_token_usage"], &info["last_token_usage"]);
+    let count = |value: &Value| value.as_u64().unwrap_or(0);
+    Usage {
+        input_tokens: count(&total["input_tokens"]),
+        output_tokens: count(&total["output_tokens"]),
+        context_tokens: count(&last["total_tokens"]),
+        context_limit: count(&info["model_context_window"]),
+        ..Usage::default()
+    }
 }
 
 fn starts_turn(line: &[u8]) -> bool {
@@ -1717,13 +1863,51 @@ mod tests {
     }
 
     #[test]
+    fn an_index_follows_a_growing_rollout_as_if_read_whole() {
+        use std::io::Write as _;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout.jsonl");
+        let mut records = String::new();
+        for turn in 0..40 {
+            records.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n");
+            // Turns under, around and well over the size of a batch.
+            for reply in 0..turn % 7 {
+                let text = format!("Reply {turn}.{reply} {}", "x".repeat(turn * 5));
+                records.push_str(&message("assistant", &text).to_string());
+                records.push('\n');
+            }
+        }
+        let spans = |batches: &[Batch]| {
+            batches
+                .iter()
+                .map(|batch| (batch.start.byte, batch.start.line, batch.end.byte))
+                .collect::<Vec<_>>()
+        };
+        std::fs::write(&path, "").unwrap();
+        let mut known = Vec::new();
+        // Pieces end within records as well as between them.
+        for piece in records.as_bytes().chunks(701) {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(piece)
+                .unwrap();
+            let rollout = Rollout::open(&path).unwrap();
+            known = rollout.grown_batches(&known, 600, true).unwrap();
+            assert_eq!(spans(&known), spans(&rollout.batches(600, true).unwrap()));
+        }
+        assert!(known.len() > 10);
+    }
+
+    #[test]
     fn a_long_finished_conversation_opens_on_its_end_and_loads_what_came_before() {
         use crate::chat::{Command, Event, Launch};
-        let id = "01234567-89ab-7def-8123-456789abcdef";
+        let id = "01a1b0ba-e200-7000-8000-000000000002";
         let root = tempfile::tempdir().unwrap();
-        let day = root.path().join("sessions/2026/12/24");
+        let day = root.path().join("sessions/2026/11/06");
         std::fs::create_dir_all(&day).unwrap();
-        let path = day.join(format!("rollout-2026-12-24T12-00-00-{id}.jsonl"));
+        let path = day.join(format!("rollout-2026-11-06T12-00-00-{id}.jsonl"));
         let mut records = format!(
             "{}\n",
             json!({"type":"session_meta","payload":{"id":id,"cwd":"/tmp"}})

@@ -126,7 +126,7 @@ host without that login runtime directory must configure an owned private
 
 On Linux, SSH runs the bridge command without your login startup files, such
 as `~/.profile`, so its `PATH` can lack directories they add, such as
-`~/.local/bin`. Every daemon on Linux reads your login shell once at startup,
+`~/.local/bin`. Every daemon reads your login shell once at startup,
 as `ssh build-host` would start it, allowing 5 seconds for its startup files,
 unless the daemon that started it already did. It then uses that shell's
 `PATH`, after any directories only the `PATH` it was given names, such as a
@@ -252,6 +252,17 @@ changing device.
 on it. The first one is saved from the device menu in the status bar, or from
 this list while the status bar is hidden.
 
+### When the device's background service doesn't answer
+
+The banner's **Restart background service** asks the device over SSH what is
+running there, says how many chats and terminals would close, and restarts the
+service once you confirm. If the service is too stuck to say, so does the
+dialog. The device stops only the service you confirmed, never one started
+since. This runs `cagents daemon restart` there, which a device with an older
+cagents doesn't have; the dialog then gives the command to run on the device. While a device's
+background service reopens its chats and terminals, the window says so rather
+than that panes failed to reconnect.
+
 ## Updating a device
 
 The desktop and the device's daemon speak an internal protocol that changes
@@ -278,7 +289,9 @@ interrupted and resumed after the update. Add `--wait-for-idle` to let them
 finish first. `--check` reports what would happen
 without changing the device.
 
-A compatible device stays as it is. If the device runs a newer protocol,
+A device this computer can already use is updated too when it runs an older
+release; a different build of the same release stays as it is. Its window
+offers that update above the workspace, and works without it. If the device runs a newer protocol,
 update the desktop before reconnecting. Use an installed desktop build and
 the release installer on the device. A profile using the default `cagents`
 command looks on the device's SSH PATH first, then tries

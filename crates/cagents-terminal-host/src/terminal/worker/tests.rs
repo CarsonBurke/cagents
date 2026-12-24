@@ -805,7 +805,6 @@ fn a_recognized_agent_replaces_the_shells_title() {
     worker.run();
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn fallback_process_title_tracks_foreground_process_directory() {
     use std::io::Read as _;
@@ -837,7 +836,12 @@ fn fallback_process_title_tracks_foreground_process_directory() {
     let title = super::foreground_process_title(Some(child.id() as libc::pid_t), &launch);
     child.stdin.take().unwrap().write_all(b"release\n").unwrap();
     assert!(child.wait().unwrap().success());
-    assert_eq!(title, "sh · alpha");
+    // macOS's /bin/sh is a stub that becomes another shell.
+    if cfg!(target_os = "macos") {
+        assert!(title.ends_with(" · alpha"), "{title}");
+    } else {
+        assert_eq!(title, "sh · alpha");
+    }
 }
 
 #[test]
@@ -6265,8 +6269,14 @@ fn transcript_writer_creates_private_storage() {
     );
 }
 
+fn numbered_lines(lines: std::ops::Range<usize>) -> Vec<u8> {
+    lines
+        .flat_map(|line| format!("line {line:06}\r\n").into_bytes())
+        .collect()
+}
+
 #[test]
-fn transcript_writer_caps_output_and_pruning_keeps_the_marked_file() {
+fn a_full_transcript_keeps_the_newest_output_and_outlives_pruning() {
     use crate::persistence::{
         StateStore, TranscriptListing, TranscriptOwners, TranscriptRetention,
     };
@@ -6278,24 +6288,21 @@ fn transcript_writer_caps_output_and_pruning_keeps_the_marked_file() {
     let terminal = TerminalId::new();
     let path = directory.join(format!("{terminal}.log"));
     let limit = DEFAULT_TRANSCRIPT_MAX_BYTES;
+    let printed = numbered_lines(0..100_000);
+    assert!(printed.len() as u64 > limit);
 
     let writer = TranscriptWriter::start(path.clone(), terminal, limit).unwrap();
-    writer.send(vec![b'x'; limit as usize]).unwrap();
-    writer.send(b"overflow".to_vec()).unwrap();
-    writer.send(b"discarded".to_vec()).unwrap();
+    for piece in printed.chunks(1000) {
+        writer.send(piece.to_vec()).unwrap();
+    }
     writer.finish();
 
     let content = fs::read(&path).unwrap();
-    assert_eq!(
-        content.len(),
-        limit as usize + TRANSCRIPT_TRUNCATED_MARKER.len()
-    );
-    assert!(content[..limit as usize].iter().all(|&byte| byte == b'x'));
-    assert!(content.ends_with(TRANSCRIPT_TRUNCATED_MARKER));
-
-    let reopened = TranscriptWriter::start(path.clone(), terminal, limit).unwrap();
-    assert!(!reopened.accepts());
-    reopened.finish();
+    assert!(content.len() as u64 <= limit);
+    let kept = content.strip_prefix(TRANSCRIPT_TRUNCATED_MARKER).unwrap();
+    assert!(kept.len() as u64 > limit / 4);
+    assert!(kept.starts_with(b"line "), "it starts at a line's start");
+    assert!(printed.ends_with(kept));
 
     let store = StateStore::open(root.path().join("window.sqlite3"), BootId::new("boot")).unwrap();
     let report = store
@@ -6310,202 +6317,249 @@ fn transcript_writer_caps_output_and_pruning_keeps_the_marked_file() {
         )
         .unwrap();
     assert_eq!(report.removed(), 0);
-    assert_eq!(fs::read(&path).unwrap(), content);
-}
 
-#[test]
-fn transcript_writer_continues_after_a_literal_marker_below_the_cap() {
-    let root = tempdir().unwrap();
-    let path = root.path().join("terminal.log");
-    let terminal = TerminalId::new();
-    let writer = TranscriptWriter::start(path.clone(), terminal, 128).unwrap();
-    writer.send(b"before\n".to_vec()).unwrap();
-    let (first, last) = TRANSCRIPT_TRUNCATED_MARKER.split_at(12);
-    writer.send(first.to_vec()).unwrap();
-    writer.finish();
-
-    let writer = TranscriptWriter::start(path.clone(), terminal, 128).unwrap();
-    writer.send(last.to_vec()).unwrap();
-    writer.finish();
-
-    let reopened = TranscriptWriter::start(path.clone(), terminal, 128).unwrap();
-    assert!(reopened.accepts());
-    reopened.send(b"after\n".to_vec()).unwrap();
+    let reopened = TranscriptWriter::start(path.clone(), terminal, limit).unwrap();
+    reopened.send(b"after\r\n".to_vec()).unwrap();
     reopened.finish();
     assert_eq!(
         fs::read(&path).unwrap(),
-        [b"before\n", TRANSCRIPT_TRUNCATED_MARKER, b"after\n"].concat()
+        [content.as_slice(), b"after\r\n"].concat()
     );
 }
 
+/// Such as one an earlier cagents stopped recording at its size.
 #[test]
-fn transcript_writer_persists_an_early_cap_on_reopen() {
+fn a_transcript_over_its_size_makes_room_for_new_output() {
     let root = tempdir().unwrap();
     let path = root.path().join("terminal.log");
-    let terminal = TerminalId::new();
-    let writer = TranscriptWriter::start(path.clone(), terminal, 128).unwrap();
-    writer.send(vec![b'x'; 64]).unwrap();
-    writer.send(vec![b'y'; 128]).unwrap();
-    writer.finish();
-    let capped = [vec![b'x'; 64], TRANSCRIPT_TRUNCATED_MARKER.to_vec()].concat();
-    assert_eq!(fs::read(&path).unwrap(), capped);
-    assert!(capped.len() < 128);
+    fs::write(&path, numbered_lines(0..100)).unwrap();
 
-    let reopened = TranscriptWriter::start(path.clone(), terminal, 128).unwrap();
-    assert!(!reopened.accepts());
-    reopened.send(b"must stay discarded".to_vec()).unwrap();
-    reopened.finish();
-    assert_eq!(fs::read(&path).unwrap(), capped);
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 256).unwrap();
+    writer.send(b"new\r\n".to_vec()).unwrap();
+    writer.finish();
+
+    // 128 bytes, less the start of a line cut in two.
+    let expected = [
+        TRANSCRIPT_TRUNCATED_MARKER,
+        &numbered_lines(91..100),
+        b"new\r\n",
+    ]
+    .concat();
+    assert_eq!(
+        String::from_utf8(fs::read(&path).unwrap()).unwrap(),
+        String::from_utf8(expected).unwrap()
+    );
 }
 
+/// The size output was printed at outlives what named it.
 #[test]
-fn transcript_writer_preserves_an_early_legacy_cap() {
+fn a_full_transcript_still_says_how_wide_its_terminal_was() {
     let root = tempdir().unwrap();
     let path = root.path().join("terminal.log");
-    let capped = [b"before\n", TRANSCRIPT_TRUNCATED_MARKER].concat();
-    fs::write(&path, &capped).unwrap();
-
-    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 128).unwrap();
-    assert!(!writer.accepts());
-    writer.send(b"discarded".to_vec()).unwrap();
-    writer.finish();
-    assert_eq!(fs::read(&path).unwrap(), capped);
-}
-
-#[test]
-fn transcript_writer_keeps_a_fallback_cap_after_a_literal_marker() {
-    let root = tempdir().unwrap();
-    let path = root.path().join("terminal.log");
-    let terminal = TerminalId::new();
-    let (saving, cap_save_started) = crossbeam_channel::bounded(1);
-    let (release, resume_save) = crossbeam_channel::bounded(1);
-    let writer = TranscriptWriter::start_with_cap_save(path.clone(), terminal, 256, move |_| {
-        saving.send(()).unwrap();
-        resume_save.recv_timeout(Duration::from_secs(5)).unwrap();
-        Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
-    })
-    .unwrap();
-    writer.send(TRANSCRIPT_TRUNCATED_MARKER.to_vec()).unwrap();
-    writer.send(vec![b'x'; 256]).unwrap();
-    cap_save_started
-        .recv_timeout(Duration::from_secs(5))
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 4096).unwrap();
+    writer
+        .send_size(TerminalSize {
+            columns: 180,
+            rows: 50,
+            cell_width_px: 1,
+            cell_height_px: 1,
+        })
         .unwrap();
-
-    // A different terminal ID cannot take over the inode while the cap
-    // is being persisted and the log still ends in the literal marker.
-    assert!(TranscriptWriter::start(path.clone(), TerminalId::new(), 256).is_err());
-    release.send(()).unwrap();
-    writer.finish();
-
-    let saved = TRANSCRIPT_TRUNCATED_MARKER.repeat(2);
-    assert_eq!(fs::read(&path).unwrap(), saved);
-    assert_eq!(
-        crate::fs_safety::read_attribute_with_limit(
-            &File::open(&path).unwrap(),
-            TRANSCRIPT_CAP_ATTRIBUTE,
-            8
-        )
-        .unwrap()
-        .as_deref(),
-        Some((TRANSCRIPT_MARKER_LEN as u64).to_le_bytes().as_slice())
-    );
-    let reopened = TranscriptWriter::start(path.clone(), TerminalId::new(), 256).unwrap();
-    assert!(!reopened.accepts());
-    reopened.send(b"discarded".to_vec()).unwrap();
-    reopened.finish();
-    assert_eq!(fs::read(&path).unwrap(), saved);
-}
-
-#[test]
-fn transcript_writer_uses_the_marker_when_attributes_are_unsupported() {
-    for errno in [libc::ENOTSUP, libc::EOPNOTSUPP] {
-        assert!(transcript_attributes_unsupported(
-            &std::io::Error::from_raw_os_error(errno)
-        ));
+    // Recorded first, so what the writer skips below doesn't hold it.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fs::read(&path).unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the size was never recorded");
+        thread::sleep(Duration::from_millis(5));
     }
-    assert!(!transcript_attributes_unsupported(
-        &std::io::Error::from_raw_os_error(libc::ENOSPC)
-    ));
-
-    let root = tempdir().unwrap();
-    let path = root.path().join("terminal.log");
-    let terminal = TerminalId::new();
-    let writer = TranscriptWriter::start_with_cap_save(path.clone(), terminal, 128, |_| {
-        Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
-    })
-    .unwrap();
-    writer.send(b"accepted\n".to_vec()).unwrap();
-    writer.send(vec![b'x'; 128]).unwrap();
+    writer.send(numbered_lines(0..1000)).unwrap();
     writer.finish();
+    let content = fs::read(&path).unwrap();
+    let kept = content.strip_prefix(TRANSCRIPT_TRUNCATED_MARKER).unwrap();
+    let (length, size) = transcript::opening_size(kept).unwrap();
+    assert_eq!(size, (180, 50));
+    assert!(numbered_lines(0..1000).ends_with(&kept[length..]));
+}
 
-    let reopened = TranscriptWriter::start(path.clone(), terminal, 128).unwrap();
-    assert!(!reopened.accepts());
-    reopened.finish();
-    assert_eq!(
-        fs::read(&path).unwrap(),
-        [b"accepted\n", TRANSCRIPT_TRUNCATED_MARKER].concat()
+/// A shell session whose transcript is `directory`'s, in place of `other`.
+fn recorded_session(
+    script: &str,
+    directory: &std::path::Path,
+    other: Option<&TerminalSession>,
+) -> TerminalSession {
+    let mut session = shell_session(script);
+    session.transcript_path = Some(directory.join(format!("{}.log", session.id)));
+    session.predecessor = other.map(|other| other.id);
+    session
+}
+
+fn prior(session: &TerminalSession) -> Option<String> {
+    let options = TerminalOptions {
+        cols: 80,
+        rows: 5,
+        max_scrollback: 1 << 20,
+    };
+    prior_output::PriorOutput::read(session, options)
+        .map(|prior| String::from_utf8(prior.drawn).unwrap())
+}
+
+#[test]
+fn a_terminal_started_in_place_of_another_shows_what_that_printed() {
+    let root = tempdir().unwrap();
+    let directory = root.path().join("transcripts");
+    let run = |script: &str, other: Option<&TerminalSession>, shows: &str| {
+        let session = recorded_session(script, &directory, other);
+        let handle =
+            TerminalHandle::spawn(session.clone(), TerminalConfig::default(), |_| {}).unwrap();
+        let screen = wait_for_text(&handle, shows);
+        drop(handle);
+        let path = session.transcript_path.clone().unwrap();
+        crate::test_timing::wait_for("the terminal to have recorded its output", || {
+            fs::read_to_string(&path)
+                .is_ok_and(|log| log.contains(shows))
+                .then_some(())
+        });
+        (session, screen)
+    };
+    let (first, screen) = run("echo first; exec sleep 60", None, "first");
+    assert!(!screen.contains("started again"), "{screen}");
+    let (second, screen) = run("echo second; exec sleep 60", Some(&first), "second");
+    let place = |text: &str| {
+        screen
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}: {screen}"))
+    };
+    assert!(place("first") < place("from before this terminal started again"));
+    assert!(place("started again") < place("second"));
+    // The second recorded what it showed, so its own successor shows both.
+    let (_, screen) = run("echo third; exec sleep 60", Some(&second), "third");
+    assert!(screen.contains("first"), "{screen}");
+    assert_eq!(screen.matches("started again").count(), 2, "{screen}");
+}
+
+#[test]
+fn earlier_output_leaves_out_what_was_cleared_and_full_screen_programs() {
+    let root = tempdir().unwrap();
+    let earlier = |printed: &[u8]| {
+        let other = recorded_session("exit", root.path(), None);
+        let log = other.transcript_path.as_ref().unwrap();
+        crate::secure_file::open_private_append_file(log)
+            .unwrap()
+            .write_all(printed)
+            .unwrap();
+        prior(&recorded_session("exit", root.path(), Some(&other)))
+    };
+    let shown = earlier(b"$ vim\r\n\x1b[?1049h\x1b[Hdrawn\x1b[?1049l$ ls\r\n").unwrap();
+    assert!(
+        shown.contains("$ vim") && shown.contains("$ ls"),
+        "{shown:?}"
     );
+    assert!(!shown.contains("drawn"), "{shown:?}");
+    // The power went while the program filled the screen.
+    let shown = earlier(b"$ vim\r\n\x1b[?1049h\x1b[Hdrawn").unwrap();
+    assert!(
+        shown.contains("$ vim") && !shown.contains("drawn"),
+        "{shown:?}"
+    );
+    // It has drawn more than is read again.
+    let drawn = b"drawn\r\n".repeat(100_000);
+    let shown = earlier(&[b"$ htop\r\n\x1b[?1049h", drawn.as_slice()].concat()).unwrap();
+    assert!(
+        shown.contains("$ htop") && !shown.contains("drawn"),
+        "{shown:?}"
+    );
+    // One that leaves a screen it never entered draws nothing of its own.
+    let shown = earlier(b"$ reset\r\n\x1b[?1049l$ ls\r\n").unwrap();
+    assert!(shown.contains("$ reset") && shown.contains("$ ls"));
+    // Its start is no longer recorded.
+    let shown =
+        earlier(&[TRANSCRIPT_TRUNCATED_MARKER, b"drawn\x1b[?1049l$ ls\r\n"].concat()).unwrap();
+    assert!(
+        shown.contains("$ ls") && !shown.contains("drawn"),
+        "{shown:?}"
+    );
+    let shown = earlier(b"old\r\n\x1b[H\x1b[2J\x1b[3J$ new\r\n").unwrap();
+    assert!(
+        shown.contains("$ new") && !shown.contains("old"),
+        "{shown:?}"
+    );
+    // Neither a title nor a request for one reaches the new terminal.
+    let shown = earlier(b"\x1b]2;title\x07\x1b[c\x1b[?2004hplain\r\n").unwrap();
+    assert!(shown.contains("plain"), "{shown:?}");
+    assert!(
+        !shown.contains("title") && !shown.contains("[c") && !shown.contains("2004"),
+        "{shown:?}"
+    );
+    assert_eq!(earlier(b"old\r\n\x1b[H\x1b[2J\x1b[3J"), None);
+    assert_eq!(earlier(b""), None);
+}
+
+/// Its lines wrap again at the width of the pane they are shown in, with what
+/// was set apart in them where it was.
+#[test]
+fn earlier_output_from_a_wider_pane_keeps_its_lines() {
+    let root = tempdir().unwrap();
+    let line = "0123456789".repeat(11);
+    let size = |columns| TerminalSize {
+        columns,
+        rows: 5,
+        cell_width_px: 1,
+        cell_height_px: 1,
+    };
+    for last in [120, 60] {
+        let other = recorded_session("exit", root.path(), None);
+        let log = other.transcript_path.clone().unwrap();
+        let writer = TranscriptWriter::start(log, other.id, 1 << 20).unwrap();
+        writer.send_size(size(120)).unwrap();
+        writer
+            .send(format!("{line}\r\nleft\x1b[100Gright\r\n").into_bytes())
+            .unwrap();
+        writer.send_size(size(last)).unwrap();
+        writer.send(b"after\r\n".to_vec()).unwrap();
+        writer.finish();
+        let drawn = prior(&recorded_session("exit", root.path(), Some(&other))).unwrap();
+        // The pane is narrow when it starts and wide once it is laid out.
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 80,
+            rows: 5,
+            max_scrollback: 1 << 20,
+        })
+        .unwrap();
+        terminal.vt_write(drawn.as_bytes());
+        terminal.resize(120, 30, 1, 1).unwrap();
+        let options = ghostty_vt::fmt::FormatterOptions::new()
+            .with_format(ghostty_vt::fmt::Format::Plain)
+            .with_unwrap(true);
+        let shown = ghostty_vt::fmt::Formatter::new(&terminal, options)
+            .unwrap()
+            .format_vec()
+            .unwrap();
+        let shown = String::from_utf8(shown).unwrap();
+        let shown: Vec<&str> = shown.lines().map(str::trim_end).collect();
+        assert!(shown.contains(&line.as_str()), "{last}: {shown:?}");
+        let apart = format!("left{}right", " ".repeat(95));
+        assert!(shown.contains(&apart.as_str()), "{last}: {shown:?}");
+        assert!(shown.contains(&"after"), "{last}: {shown:?}");
+    }
 }
 
 #[test]
-fn transcript_writer_keeps_a_persisted_cap_without_a_marker() {
+fn only_a_shell_or_command_starts_with_earlier_output() {
     let root = tempdir().unwrap();
-    let path = root.path().join("terminal.log");
-    fs::write(&path, b"saved before the cap\n").unwrap();
-    let file = open_private_read_append_file(&path).unwrap();
-    // The host stopped after committing the metadata but before the marker.
-    save_transcript_cap_attribute(&file, TRANSCRIPT_CAPPED).unwrap();
-    drop(file);
-
-    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 128).unwrap();
-    assert!(!writer.accepts());
-    writer.send(b"discarded".to_vec()).unwrap();
-    writer.finish();
-    assert_eq!(fs::read(&path).unwrap(), b"saved before the cap\n");
-}
-
-#[test]
-fn transcript_writer_cap_follows_the_inherited_file_across_terminal_owners() {
-    let root = tempdir().unwrap();
-    let original = TerminalId::new();
-    let resumed = TerminalId::new();
-    let path = root.path().join(format!("{original}.log"));
-    let writer = TranscriptWriter::start(path.clone(), original, 128).unwrap();
-    writer.send(b"before\n".to_vec()).unwrap();
-    writer.send(vec![b'x'; 128]).unwrap();
-    writer.finish();
-
-    let saved = [b"before\n", TRANSCRIPT_TRUNCATED_MARKER].concat();
-    let inherited = TranscriptWriter::start(path.clone(), resumed, 128).unwrap();
-    assert!(!inherited.accepts());
-    inherited.send(b"discarded".to_vec()).unwrap();
-    inherited.finish();
-    assert_eq!(fs::read(&path).unwrap(), saved);
-
-    // Pruning or replacement ends the old file's lifetime. A fresh inode at
-    // the same path is writable even when the resumed terminal ID is reused.
-    let old = root.path().join("old.log");
-    fs::rename(&path, &old).unwrap();
-    let fresh = TranscriptWriter::start(path.clone(), resumed, 128).unwrap();
-    assert!(fresh.accepts());
-    fresh.send(b"new file\n".to_vec()).unwrap();
-    fresh.finish();
-    assert_eq!(fs::read(&path).unwrap(), b"new file\n");
-    assert_eq!(fs::read(&old).unwrap(), saved);
-}
-
-#[test]
-fn transcript_writer_leaves_preexisting_oversized_files_untouched() {
-    let root = tempdir().unwrap();
-    let path = root.path().join("terminal.log");
-    fs::write(&path, vec![b'y'; 32]).unwrap();
-
-    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 16).unwrap();
-    assert!(!writer.accepts());
-    writer.send(b"new output\n".to_vec()).unwrap();
-    writer.finish();
-
-    assert_eq!(fs::read(&path).unwrap(), vec![b'y'; 32]);
+    let other = recorded_session("exit", root.path(), None);
+    let log = other.transcript_path.as_ref().unwrap();
+    crate::secure_file::open_private_append_file(log)
+        .unwrap()
+        .write_all(b"printed\r\n")
+        .unwrap();
+    let mut next = recorded_session("exit", root.path(), Some(&other));
+    assert!(prior(&next).is_some());
+    next.launch.program = "claude".into();
+    next.launch.arguments.clear();
+    assert_eq!(prior(&next), None);
+    // Nor does one that keeps no record, such as a sign-in.
+    let mut next = recorded_session("exit", root.path(), Some(&other));
+    next.transcript_path = None;
+    assert_eq!(prior(&next), None);
 }
 
 #[test]

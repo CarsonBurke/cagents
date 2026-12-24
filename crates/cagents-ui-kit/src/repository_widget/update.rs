@@ -342,10 +342,16 @@ impl RepositoryRuntime {
                 }
                 let mut device_revision = None;
                 let mut local_revision = None;
+                let mut executable = 0;
+                let mut unsaved = None;
+                let mut outside = None;
                 let mut editorconfig = crate::editor_indent::EditorConfig::default();
                 let result = match result {
                     Ok(read) if read.worktree() == identity.worktree => {
                         local_revision = read.local_revision;
+                        executable = read.executable;
+                        unsaved = read.unsaved.clone();
+                        outside = read.outside.clone();
                         editorconfig = read.editorconfig;
                         let (origin, result) = read.into_parts();
                         if let crate::editor::ReadOrigin::Device { revision } = origin {
@@ -367,6 +373,45 @@ impl RepositoryRuntime {
                     )),
                     Err(error) => Err(error),
                 };
+                let opening = matches!(self.document, DocumentState::Loading { predecessor: None });
+                // This pane was opened for one file, not to browse its
+                // directory, so a link out of that directory is followed the
+                // way any editor follows one: the pane is the target's.
+                if opening
+                    && self.directory_only
+                    && self.descriptor.selected_file.as_ref() == Some(&identity.path)
+                    && let Some(target) = outside
+                    && let Some((directory, name)) = target.parent().zip(target.file_name())
+                {
+                    let fragment = self.pending_fragment.take();
+                    let view = RepositoryView {
+                        repository: directory.to_path_buf(),
+                        worktree: directory.to_path_buf(),
+                        selected_file: Some(name.into()),
+                        ..self.descriptor.clone()
+                    };
+                    let load = self.retarget_file(identity.card, view);
+                    let shown = fragment.map_or_else(Task::none, |fragment| {
+                        self.preview_fragment(identity.card, &fragment)
+                    });
+                    return Task::batch([load, shown]);
+                }
+                // A file that went away before its edits were saved: they are
+                // shown as they would be had it gone while they were open.
+                let gone =
+                    opening && unsaved.is_some() && matches!(&result, Err(FileIoError::Missing(_)));
+                let result = if gone {
+                    Ok(LoadedFile {
+                        source: identity.path.clone(),
+                        content: FileContent::Editable {
+                            text: String::new(),
+                            content_hash: blake3::hash(b""),
+                            markdown: language::markdown_by_name(&identity.path).unwrap_or(false),
+                        },
+                    })
+                } else {
+                    result
+                };
                 // A refused noneditable replacement does not attest the old
                 // retained buffer merely because its read succeeded.
                 let attested = result.is_ok() && !self.rejects_reload_replacement(&result);
@@ -381,7 +426,40 @@ impl RepositoryRuntime {
                 }
                 if background {
                     let comparing = self.current_disk_comparison().is_some();
+                    // The file moved and a link to its new place was left
+                    // where it was: the buffer goes with it, and is saved
+                    // there. A clean buffer opens it afresh below.
+                    let moved = match (&self.document, &result) {
+                        (
+                            DocumentState::Editable(document),
+                            Ok(LoadedFile {
+                                source,
+                                content: FileContent::Editable { .. },
+                            }),
+                        ) if (document.dirty || document.disk_problem.is_some())
+                            && document.source == document.path
+                            && *source != document.source =>
+                        {
+                            Some(source.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(source) = moved {
+                        self.push_lsp_close_notification();
+                        if let DocumentState::Editable(document) = &mut self.document {
+                            document.source = source;
+                        }
+                        self.push_lsp_open(&identity.worktree);
+                    }
                     if let DocumentState::Editable(document) = &mut self.document {
+                        if matches!(
+                            &result,
+                            Ok(LoadedFile { source, content: FileContent::Editable { .. } })
+                                if *source == document.source
+                        ) {
+                            document.executable = executable;
+                            document.left_link = false;
+                        }
                         let unchanged = matches!(&result, Ok(LoadedFile { source, content: FileContent::Editable { content_hash, .. } })
                             if *content_hash == document.disk_hash && *source == document.source
                                 && device_revision == document.device_revision);
@@ -458,6 +536,11 @@ impl RepositoryRuntime {
                                 }
                                 result => {
                                     let problem = DiskProblem::of(document, result);
+                                    if document.left_link
+                                        && problem == (DiskProblem::Relinked { opens: false })
+                                    {
+                                        return Task::none();
+                                    }
                                     document.note_disk_problem(problem);
                                 }
                             }
@@ -490,8 +573,6 @@ impl RepositoryRuntime {
                     self.drop_mutable_diffs();
                 }
                 let card = identity.card;
-                // A reload of a kept buffer carries that buffer's own history.
-                let opening = matches!(self.document, DocumentState::Loading { predecessor: None });
                 // A Reload the buffer on screen takes as an edit: the read is
                 // now the version on disk its device saves are held against.
                 let kept = matches!(&self.document, DocumentState::Loading { predecessor: Some(document) }
@@ -505,6 +586,7 @@ impl RepositoryRuntime {
                         document.settle_unconfirmed(device_revision);
                     }
                     document.local_history_revision = local_revision;
+                    document.executable = executable;
                     document.set_editorconfig(editorconfig);
                     if opening
                         && let Some(retained) = self
@@ -515,6 +597,15 @@ impl RepositoryRuntime {
                         document.history = retained.history;
                         document.saved_history_revision = document.history.revision();
                         document.reload_undo = retained.reload_undo;
+                        document.recovered_edits = retained.recovered_edits;
+                    }
+                    if opening && let Some(unsaved) = unsaved {
+                        let edits = document.recover_unsaved(unsaved);
+                        if gone {
+                            document.note_disk_problem(DiskProblem::Deleted);
+                        }
+                        self.push_lsp_edits(edits);
+                        self.refresh_find_matches();
                     }
                 }
                 if background {
@@ -1094,6 +1185,25 @@ impl RepositoryRuntime {
                 }
                 Task::none()
             }
+            RepositoryAction::EditLines { card, edit } => {
+                if !self.editable_surface_visible() {
+                    return Task::none();
+                }
+                let DocumentState::Editable(document) = &mut self.document else {
+                    return Task::none();
+                };
+                let applied = document.edit_lines(edit);
+                self.last_editor_input = EditorInput::Source;
+                self.language.context_menu_at = None;
+                self.dismiss_editor_results();
+                match applied {
+                    Applied::Changed(edit) => {
+                        self.push_lsp_change(edit);
+                        self.markdown_task(card)
+                    }
+                    Applied::Unchanged => Task::none(),
+                }
+            }
             RepositoryAction::EditorAction { card, action } => {
                 // While a Reload reads the file, the buffer it keeps on screen
                 // still scrolls and takes the caret and selection, which the
@@ -1152,7 +1262,10 @@ impl RepositoryRuntime {
                     text_editor::Action::Edit(_) | text_editor::Action::Scroll { .. }
                 );
                 let applied = match &mut self.document {
-                    DocumentState::Editable(document) => document.apply(action),
+                    DocumentState::Editable(document) => {
+                        document.auto_close = self.auto_close;
+                        document.apply(action)
+                    }
                     _ => Applied::Unchanged,
                 };
                 // A caret movement is not a document change, and neither is
@@ -1227,6 +1340,10 @@ impl RepositoryRuntime {
                 saved_text,
                 result,
             } => {
+                let write_protected = matches!(
+                    result,
+                    Err(crate::editor::retained_save::RetainedSaveError::WriteProtected)
+                );
                 let cleanup = result
                     .as_ref()
                     .ok()
@@ -1258,6 +1375,9 @@ impl RepositoryRuntime {
                 });
                 if owns_snapshot && let DocumentState::Editable(document) = &mut self.document {
                     document.cleanup_recovery = cleanup;
+                    if write_protected {
+                        document.write_protection = WriteProtection::Refused;
+                    }
                 }
                 task
             }
@@ -1356,12 +1476,13 @@ impl RepositoryRuntime {
                             let undone = document
                                 .disk_version
                                 .as_ref()
-                                .is_some_and(|version| version.undone);
+                                .is_some_and(|version| version.origin == DiskVersionOrigin::Undone);
                             // With the text safe where it came from, the
                             // reader's link is followed to where it leads.
                             if matches!(document.disk_problem, Some(DiskProblem::Relinked { .. })) {
                                 self.document_reload_pending =
                                     self.document_watch.is_some() || !self.host.is_local();
+                                document.left_link = true;
                             }
                             // The buffer now is the file, whichever version
                             // was waiting to be chosen.
@@ -1377,7 +1498,7 @@ impl RepositoryRuntime {
                                     text: document.saved_text.clone(),
                                     disk_hash: content_hash,
                                     device_revision: document.device_revision,
-                                    undone: true,
+                                    origin: DiskVersionOrigin::Undone,
                                 });
                             }
                             document.durability_warning = match durability {
