@@ -545,7 +545,7 @@ fn recovery_chat_requests_preserve_ordinary_exit_and_committed_shutdown_fences()
                 } else if ordinary_exit {
                     "The daemon is already shutting down. It is waiting for its session processes to exit."
                 } else {
-                    "Daemon upgrade/shutdown is committed; no further control mutations are accepted"
+                    "The background service is stopping or updating, so it isn't taking requests. Try again in a moment."
                 }
             );
             let state = host.lock().unwrap();
@@ -706,7 +706,7 @@ fn admission_refusing_an_automatic_switch_marks_it_not_admitted() {
         assert_eq!(failure.code, code, "{idle_generation:?}");
         assert_eq!(
             failure.message,
-            "Daemon upgrade/shutdown is committed; no further control mutations are accepted"
+            "The background service is stopping or updating, so it isn't taking requests. Try again in a moment."
         );
         assert!(!failure.retryable);
         let state = host.lock().unwrap();

@@ -765,11 +765,13 @@ impl Cagents {
             let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
                 return (Task::none(), Projection::Unchanged);
             };
-            let events = handle.events();
+            // Before the worker: a surface that attaches hears which one it
+            // has ahead of what that worker reported.
+            let collected = handle.events().try_iter().collect::<Vec<_>>();
             (
                 handle.host_proof(),
                 handle.execution_instance(),
-                events.try_iter().collect::<Vec<_>>(),
+                collected,
                 handle.take_scrollback_clear_updates(),
                 handle.take_input_resumed(),
             )
@@ -799,6 +801,7 @@ impl Cagents {
         let mut recovery = None;
         let mut clipboard_task = Task::none();
         let mut rejoin_look = Task::none();
+        let mut exit_look = Task::none();
         if let Some(proof) = proof
             && self.ended_terminal(card).is_none()
         {
@@ -918,17 +921,21 @@ impl Cagents {
                     metadata_changed = true;
                 }
                 // Root exit is not PTY completion: a descendant may still
-                // accept input and produce output. Keep its live surface.
+                // accept input and produce output. Keep its live surface, and
+                // say so if it doesn't end at once.
                 TerminalEvent::Exited {
                     exit_code: 0,
                     signal: None,
                     ..
-                } => {}
+                } => {
+                    exit_look = self.terminal_program_exited(card, worker);
+                }
                 TerminalEvent::Exited {
                     exit_code,
                     signal,
                     intentional,
                 } => {
+                    exit_look = self.terminal_program_exited(card, worker);
                     self.retire_ended_terminal(card, exit_code, signal.as_deref(), intentional);
                     durable_changed = true;
                 }
@@ -938,6 +945,7 @@ impl Cagents {
                     intentional,
                 } => {
                     self.terminal_ui.left_running.remove(&card);
+                    self.terminal_ui.program_exits.remove(&card);
                     self.retire_ended_terminal(card, exit_code, signal.as_deref(), intentional);
                     self.refresh_completed_terminal_find(card);
                     durable_changed = true;
@@ -1107,6 +1115,7 @@ impl Cagents {
         (
             Task::batch([
                 clipboard_task,
+                exit_look,
                 title_save,
                 rejoin_look,
                 self.refresh_live_terminal_find(card),
@@ -1221,20 +1230,27 @@ impl Cagents {
                 }
             }
             BrowserEvent::Delegate(delegate) => match delegate {
-                DelegateRequest::ClipboardRead { id: request } => {
+                DelegateRequest::ClipboardRead {
+                    id: request,
+                    primary,
+                } => {
                     let Some(CardRuntime::Browser(browser)) = self.cards.get(&id) else {
                         return Task::none();
                     };
                     let source = browser.handle.event_source_id();
-                    tasks.push(
+                    let read = if primary {
+                        iced::runtime::clipboard::read_primary().map(Ok)
+                    } else {
                         iced::runtime::clipboard::read_result()
-                            .map(move |value| Message::ClipboardRead {
-                                card: id,
-                                source,
-                                request,
-                                value,
-                            })
-                            .map(cosmic::Action::App),
+                    };
+                    tasks.push(
+                        read.map(move |value| Message::ClipboardRead {
+                            card: id,
+                            source,
+                            request,
+                            value,
+                        })
+                        .map(cosmic::Action::App),
                     );
                 }
                 DelegateRequest::ClipboardPermission {
@@ -1244,7 +1260,18 @@ impl Cagents {
                 } => {
                     tasks.push(self.ask_browser_clipboard_read(id, request, origin, embedder));
                 }
-                DelegateRequest::ClipboardWrite { text } => {
+                DelegateRequest::ClipboardWrite {
+                    text,
+                    primary: true,
+                } => {
+                    tasks.push(
+                        iced::runtime::clipboard::write_primary(text).map(cosmic::Action::App),
+                    );
+                }
+                DelegateRequest::ClipboardWrite {
+                    text,
+                    primary: false,
+                } => {
                     chat_ui::invalidate_copy_intent();
                     tasks.push(iced::clipboard::write(text).map(cosmic::Action::App));
                 }

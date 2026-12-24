@@ -11,7 +11,7 @@
 use super::super::{publish_automation_pane, registry};
 use super::{
     After, Attempt, Continuations, HeldRun, Kept, LimitWait, Outcome, RETRY, SharedHost, Turn,
-    account_selection::{self, AccountSelection, ReservationGuard},
+    account_selection::{self, AccountSelection, ReservationGuard, Work},
     after, change, give_up, lineage_of, now,
     waits::Followed,
     with_registry,
@@ -203,7 +203,7 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
     let mut routing = account_selection::Routing::lock(&reservations);
     let accounts = AccountSelection::current(host)?.with_load(host, &mut routing);
     let (model, effort) = (spec.model.as_deref(), spec.reasoning_effort.as_deref());
-    let first = accounts.select_scored(spec)?;
+    let first = accounts.decide(&Work::Start(spec))?;
     let account = first.account.clone();
     let on = |selected: Selected, instead_of: Option<LeftAccount>| {
         let route = AccountRoute::On(RunAccount {
@@ -243,8 +243,16 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
     };
     let reach = accounts.reach(spec, &account, definition.hold());
     let (others, barred) = accounts.others(spec.provider, &account.id(), &reach);
-    let elsewhere =
-        |left: &BTreeSet<AccountId>| accounts.select_elsewhere(spec.provider, left, model, effort);
+    let elsewhere = |left: &BTreeSet<AccountId>| {
+        accounts
+            .decide(&Work::GoOn {
+                provider: spec.provider,
+                left,
+                model,
+                reasoning_effort: effort,
+            })
+            .ok()
+    };
     let left = barred.iter().chain([&account]).map(Account::id).collect();
     let routed = match elsewhere(&left) {
         Some(selected) => Some(on(
@@ -282,7 +290,12 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
         ),
     };
     let mut why = stop.waiting(Run::New);
-    let room_elsewhere = !barred.is_empty() && elsewhere(&BTreeSet::from([account.id()])).is_some();
+    // An old reading may place a run, but doesn't tell the person of room now.
+    let room_elsewhere = !barred.is_empty()
+        && elsewhere(&BTreeSet::from([account.id()])).is_some_and(|selected| {
+            let key = selected.account.cache_key();
+            key.is_some_and(|key| accounts.freshly_read(&key))
+        });
     if room_elsewhere && accounts.may_route(Some(&spec.target.repository), spec.provider) {
         why.push_str(
             " To use an account with room now, press Cancel run, choose Auto as the automation's account, then press Run now.",

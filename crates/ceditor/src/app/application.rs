@@ -704,7 +704,7 @@ impl Application for Editor {
                 Message::CloseTab(id) => self.request_close(id),
                 Message::CloseWindow => {
                     if self.note_operation_recovery_close_blocked() {
-                        self.notice = Some("Finish or resolve retained file operations before closing this window.".into());
+                        self.notice = Some("A file change hasn’t finished, so this window stays open. What it needs is at the top of the window.".into());
                         return Task::none();
                     }
                     if self
@@ -2431,13 +2431,7 @@ impl Application for Editor {
         // The COSMIC header above has no separator of its own: always rule
         // off the content below it, tabs or placeholder alike.
         body.push(design::horizontal_rule());
-        body.push(
-            self.operation_recovery
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .view()
-                .map(Message::OperationRecovery),
-        );
+        body.extend(self.operation_recovery_strip());
         if let Some(tab) = self.current() {
             let mut editor = Vec::new();
             let mut toolbar_controls = Vec::new();

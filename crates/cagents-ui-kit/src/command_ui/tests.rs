@@ -133,7 +133,7 @@ fn the_first_provider_is_one_that_is_turned_on() {
     let mut state = State::default();
     state.set_choices(
         Vec::new(),
-        Models::new(),
+        Models::default(),
         BTreeSet::from([Provider::Claude]),
     );
     state.start_new();

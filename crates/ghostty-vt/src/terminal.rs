@@ -712,6 +712,13 @@ effects! {
         effect(view);
     }
 
+    /// Runs when the program asks for a desktop notification, with OSC 9 or
+    /// OSC 777.
+    fn on_desktop_notification = DESKTOP_NOTIFICATION, DesktopNotificationFn();
+    extern fn(_request: *const ffi::TerminalDesktopNotification) |effect, view| {
+        effect(view);
+    }
+
     /// Runs when the program sets the title.
     fn on_title_changed = TITLE_CHANGED, TitleChangedFn();
     extern fn() |effect, view| {

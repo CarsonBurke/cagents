@@ -708,7 +708,7 @@ pub(super) fn recover_device_terminal_on(
     source: TerminalSession,
     open: Option<crate::terminal_ipc::named::TerminalRecoveryOpen>,
 ) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, String> {
-    use crate::{control::ControlError, terminal_ipc::capabilities::Capability};
+    use crate::terminal_ipc::capabilities::Capability;
 
     if !client.supports(Capability::RecoverTerminal) {
         let update_required =
@@ -717,7 +717,7 @@ pub(super) fn recover_device_terminal_on(
         if !source.continuity.can_resume_live(&proof) {
             return Err(update_required.into());
         }
-        let terminals = client.list().map_err(ControlError::reason)?;
+        let terminals = client.list().map_err(|error| error.reason())?;
         let existing =
             crate::terminal::recovery::live_on_original_host(&source, &proof, &terminals)
                 .ok_or(update_required)?;
@@ -732,7 +732,7 @@ pub(super) fn recover_device_terminal_on(
             source,
             open: open.map(Box::new),
         })
-        .map_err(ControlError::reason)?;
+        .map_err(|error| error.reason())?;
     Ok(recovered.map(|recovered| {
         let proof = client.proof().clone();
         (

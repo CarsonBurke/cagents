@@ -794,7 +794,7 @@ impl Cagents {
     fn settings_reset_dialog_view(&self) -> Option<Element<'_, Message>> {
         // Above the settings surface it is raised from, because it is about to
         // discard every shortcut, font, theme and language-server entry the
-        // user configured, with no undo.
+        // user configured, with only a copy of the file to go back to.
         self.settings_ui.reset_confirm.then(|| {
             dialog_ui::overlay(
                 dialog_ui::confirmation_surface(
@@ -806,7 +806,7 @@ impl Cagents {
                              terminal font and theme, editor syntax theme, interface scale, \
                              pane widths, and the configured language servers.",
                         ),
-                        notice_detail("This cannot be undone."),
+                        notice_detail("The file with your current settings is kept as a copy beside the new one."),
                     ])
                     .spacing(space::M),
                     dialog_ui::confirmation_actions(

@@ -3281,6 +3281,45 @@ fn an_exited_root_keeps_the_conversation_last_observed() {
     worker.run();
 }
 
+/// An agent closing its conversation is seen in none for a moment, then only
+/// by its command line, which names the one it was started in (#9435).
+#[test]
+fn a_look_that_finds_nothing_does_not_bring_back_the_first_conversation() {
+    let conversation = |id: &str| LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "agy".into(),
+        arguments: vec!["--conversation".into(), id.into()],
+        working_directory: "/".into(),
+        environment: BTreeMap::new(),
+    };
+    let hint =
+        |id| crate::model::agent_recovery::observed_hint_from_launch(&conversation(id)).unwrap();
+    let (mut worker, _events) = capture_worker_for(LaunchRecipe {
+        program: "/bin/sleep".into(),
+        arguments: vec!["5".into()],
+        ..conversation("")
+    });
+    let agent = crate::model::agent_recovery::AgentProcessIdentity { pid: 7, start: 5 };
+    let (first, later) = (
+        hint("45b36806-695e-4c11-a704-bccc3406e757"),
+        hint("5f0f4c3e-0b0b-4b7e-9d1c-3a0f7d1f7a55"),
+    );
+    let source = |shown| {
+        Some(crate::model::agent_recovery::HintSource {
+            process: agent,
+            shown,
+        })
+    };
+    worker.adopt_resume_hint(Some(first.clone()), source(false), false);
+    assert_eq!(worker.resume_hint.as_ref(), Some(&first));
+    worker.adopt_resume_hint(Some(later.clone()), source(true), false);
+    assert_eq!(worker.resume_hint.as_ref(), Some(&later));
+    worker.adopt_resume_hint(None, None, false);
+    assert_eq!(worker.resume_hint, None);
+    worker.adopt_resume_hint(Some(first), source(false), false);
+    assert_eq!(worker.resume_hint, Some(later));
+}
+
 /// A dying root can hold its terminal's foreground after its command line is
 /// gone. This one is never recognized as an agent, and only whether it is
 /// exiting changes.
@@ -3425,6 +3464,22 @@ fn parser_metadata_storm_is_collapsed_before_semantic_delivery() {
         ]
     );
     worker.run();
+}
+
+#[test]
+fn a_program_asking_for_a_notification_rings_the_bell() {
+    for (output, rings) in [
+        ("\x1b]9;Build finished\x07", true),
+        ("\x1b]777;notify;Build;finished\x1b\\", true),
+        // Progress, which is no request to look.
+        ("\x1b]9;4;1;50\x07", false),
+    ] {
+        let (mut worker, events) = capture_worker();
+        worker.process_output(output.as_bytes().to_vec());
+        let rang = events.try_iter().any(|event| event == TerminalEvent::Bell);
+        assert_eq!(rang, rings, "{output:?}");
+        worker.run();
+    }
 }
 
 #[test]
@@ -5020,7 +5075,7 @@ fn shutdown_bypasses_a_saturated_input_queue_and_coalesced_wake() {
             worker: joins::JoinOwner::empty(Arc::clone(&worker.published)),
         }),
     };
-    assert!(handle.inner.commands.is_full());
+    assert_eq!(handle.inner.commands.queue.len(), 1);
     let _ = handle.inner.published.capture_tx.try_send(());
     handle.request_shutdown();
     worker.run();
@@ -6397,14 +6452,7 @@ fn transcript_writer_rejects_file_and_directory_symlinks() {
 }
 
 #[test]
-fn command_and_pty_channels_are_bounded() {
-    let (commands, _receiver) = command_channel(1);
-    commands.try_send(Command::Hide).unwrap();
-    assert!(matches!(
-        commands.try_send(Command::Reveal),
-        Err(TrySendError::Full(_))
-    ));
-
+fn the_pty_channel_is_bounded() {
     let (pty, _receiver) = crossbeam_channel::bounded(1);
     pty.try_send(PtyMessage::Bytes(vec![1])).unwrap();
     assert!(matches!(
@@ -7683,4 +7731,104 @@ fn only_a_provider_terminal_credits_cagents_in_its_commits() {
         shell.get_env(ENVIRONMENT),
         Some(OsStr::new("'commit.gpgsign=false'"))
     );
+}
+
+/// A worker that ends with a request still queued, as one whose program just
+/// died can, answers it by dropping it. An update would wait on it forever.
+#[test]
+fn a_handover_queued_as_its_worker_ends_is_refused() {
+    for request in HANDOVERS {
+        let (handle, inbox) = idle_handle();
+        let answered = asked(&handle, request);
+        let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+        while inbox.is_empty() {
+            assert!(Instant::now() < deadline, "the request was never queued");
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(inbox);
+        let answer = answered.recv_timeout(crate::test_timing::EVENTUALLY);
+        assert!(answer.expect("the caller still waits").is_err());
+        assert_eq!(handle.command_budget().used(), 0);
+    }
+}
+
+/// The worker drops its queue before it records how its terminal ended.
+#[test]
+fn a_terminal_that_completes_as_it_is_preserved_is_preserved() {
+    let (commands, inbox) = command_channel(1);
+    let (_, events) = crossbeam_channel::unbounded();
+    let published = Arc::new(PublishedState::new(true, Arc::new(|_| {})));
+    let owner = joins::JoinOwner::new(published.clone(), joins::reserve().unwrap());
+    let handle = TerminalHandle {
+        inner: Arc::new(HandleInner {
+            commands,
+            events,
+            published: published.clone(),
+            worker: owner.clone(),
+        }),
+    };
+    let (dropped, queue_gone) = crossbeam_channel::bounded(1);
+    let (finish, finishing) = crossbeam_channel::bounded::<()>(1);
+    let body = owner.clone();
+    owner.install(thread::spawn(move || {
+        let _body = joins::BodyCompletion(body);
+        let request = inbox.recv_timeout(crate::test_timing::EVENTUALLY);
+        drop((request, inbox));
+        dropped.send(()).unwrap();
+        let _ = finishing.recv_timeout(crate::test_timing::EVENTUALLY);
+        published.mark_completed();
+    }));
+    let answered = asked(&handle, TerminalHandle::preserve_for_restart);
+    queue_gone
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .unwrap();
+    assert!(
+        answered.recv_timeout(Duration::from_millis(50)).is_err(),
+        "answered before the worker recorded how it ended"
+    );
+    finish.send(()).unwrap();
+    let answer = answered.recv_timeout(crate::test_timing::EVENTUALLY);
+    answer.expect("the caller still waits").unwrap();
+}
+
+#[test]
+fn a_terminal_whose_startup_is_unresolved_refuses_a_handover() {
+    for request in HANDOVERS {
+        let (handle, inbox) = idle_handle();
+        let published = &handle.inner.published;
+        published.startup_unresolved.store(true, Ordering::Release);
+        let answer = asked(&handle, request).recv_timeout(crate::test_timing::EVENTUALLY);
+        assert!(answer.expect("the caller still waits").is_err());
+        assert!(inbox.is_empty());
+    }
+}
+
+type Handover = fn(&TerminalHandle) -> Result<(), String>;
+
+const HANDOVERS: [Handover; 2] = [TerminalHandle::preserve_for_restart, |handle| {
+    handle.carry(PathBuf::from("/nowhere")).map(drop)
+}];
+
+/// The answer to a request made from another thread, as it may never come.
+fn asked(handle: &TerminalHandle, request: Handover) -> Receiver<Result<(), String>> {
+    let (answer, answered) = crossbeam_channel::bounded(1);
+    let caller = handle.clone();
+    thread::spawn(move || answer.send(request(&caller)));
+    answered
+}
+
+/// A terminal whose worker reads nothing, and the commands sent to it.
+fn idle_handle() -> (TerminalHandle, Receiver<Command>) {
+    let (commands, inbox) = command_channel(1);
+    let (_, events) = crossbeam_channel::unbounded();
+    let published = Arc::new(PublishedState::new(true, Arc::new(|_| {})));
+    let handle = TerminalHandle {
+        inner: Arc::new(HandleInner {
+            commands,
+            events,
+            published: published.clone(),
+            worker: joins::JoinOwner::empty(published),
+        }),
+    };
+    (handle, inbox)
 }

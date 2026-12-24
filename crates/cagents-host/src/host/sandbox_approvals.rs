@@ -136,6 +136,9 @@ struct PendingEntry {
     id: String,
     request: Request,
     reading: RequestReading,
+    /// Whether a notice has told of it. The thread that began it does so
+    /// first; only then can it be announced again.
+    announced: bool,
 }
 
 #[derive(Default)]
@@ -146,9 +149,54 @@ struct ChatOverlay {
     /// Last `generation` served to each subscribed client, so any overlay
     /// change forces a full snapshot resync instead of a mismatched delta.
     client_seen: HashMap<ClientId, u64>,
-    /// The agent's own request took the chat's one waiting notice while an
-    /// approval here still waits, so the approval needs it back afterwards.
-    notice_taken: bool,
+    notice: Notice,
+}
+
+/// Whose request the chat's one waiting notice tells of while an approval here
+/// waits. Whatever still waits once that one is settled is announced again.
+#[derive(Default, PartialEq, Eq)]
+enum Notice {
+    #[default]
+    Unannounced,
+    /// The approval with this ID.
+    Approval(String),
+    /// The agent's own.
+    Provider,
+}
+
+impl ChatOverlay {
+    /// Has the chat's waiting notice tell of the first approval that waits and
+    /// that was announced before, or of none.
+    fn announce_again(
+        &mut self,
+        session: &chat::Session,
+        notifications: &super::notifications::Handle,
+    ) {
+        notifications.clear_session_waiting(session.id);
+        let Some(entry) = self.pending.iter().find(|entry| entry.announced) else {
+            self.notice = Notice::Unannounced;
+            return;
+        };
+        let summary = entry.request.summary(
+            Some(session.launch.recipe.working_directory.as_path()),
+            Some(&entry.reading),
+        );
+        // The journal drops a key it has seen, so this needs its own.
+        let key = format!("sandbox:{}:{}", entry.id, uuid::Uuid::new_v4());
+        notifications.record(approval_event(session, key, summary));
+        self.notice = Notice::Approval(entry.id.clone());
+    }
+}
+
+/// What an answered approval leaves of its chat's waiting notice.
+#[derive(Debug, PartialEq, Eq)]
+enum Settled {
+    /// Another approval waits, and the notice is as it should be.
+    Waiting,
+    /// No approval waits, and the notice told of the one that was answered.
+    Released,
+    /// No approval waits, and the notice told of none.
+    Quiet,
 }
 
 #[derive(Default)]
@@ -202,6 +250,7 @@ impl SandboxApprovals {
             id: id.clone(),
             request: request.clone(),
             reading,
+            announced: false,
         });
         (id, generation, request)
     }
@@ -356,10 +405,8 @@ impl SandboxApprovals {
     /// Records that the agent's own request took `chat_id`'s waiting notice,
     /// which any approval still waiting gets back once that request settles.
     pub(in crate::host) fn provider_waiting(&self, chat_id: TerminalId) {
-        if let Some(overlay) = self.lock().chats.get_mut(&chat_id)
-            && !overlay.pending.is_empty()
-        {
-            overlay.notice_taken = true;
+        if let Some(overlay) = self.lock().chats.get_mut(&chat_id) {
+            overlay.notice = Notice::Provider;
         }
     }
 
@@ -372,26 +419,44 @@ impl SandboxApprovals {
         notifications: &super::notifications::Handle,
     ) {
         let mut inner = self.lock();
-        let Some(overlay) = inner
-            .chats
-            .get_mut(&session.id)
-            .filter(|overlay| !overlay.pending.is_empty())
-        else {
+        let Some(overlay) = inner.chats.get_mut(&session.id) else {
             notifications.clear_session_waiting(session.id);
             return;
         };
-        if !std::mem::take(&mut overlay.notice_taken) {
-            return;
+        if overlay.pending.is_empty() {
+            overlay.notice = Notice::Unannounced;
+            notifications.clear_session_waiting(session.id);
+        } else if overlay.notice == Notice::Provider {
+            overlay.announce_again(session, notifications);
         }
-        notifications.clear_session_waiting(session.id);
-        let entry = &overlay.pending[0];
-        let summary = entry.request.summary(
-            Some(session.launch.recipe.working_directory.as_path()),
-            Some(&entry.reading),
-        );
-        // The journal drops a key it has seen, so this needs its own.
-        let key = format!("sandbox:{}:{}", entry.id, uuid::Uuid::new_v4());
-        notifications.record(waiting_event(session, key, summary));
+    }
+
+    /// Follows an answered or withdrawn approval of `session`. Where the
+    /// chat's waiting notice told of it, another that still waits is announced
+    /// instead.
+    fn settle_approval(
+        &self,
+        session: &chat::Session,
+        notifications: &super::notifications::Handle,
+    ) -> Settled {
+        let mut inner = self.lock();
+        let Some(overlay) = inner.chats.get_mut(&session.id) else {
+            return Settled::Quiet;
+        };
+        let gone = matches!(&overlay.notice, Notice::Approval(id)
+            if !overlay.pending.iter().any(|entry| entry.id == *id));
+        if !overlay.pending.is_empty() {
+            if gone {
+                overlay.announce_again(session, notifications);
+            }
+            return Settled::Waiting;
+        }
+        if gone {
+            overlay.notice = Notice::Unannounced;
+            Settled::Released
+        } else {
+            Settled::Quiet
+        }
     }
 
     /// Atomically reads `(overlay_generation, has_pending)` for `chat_id`.
@@ -446,12 +511,15 @@ impl SandboxApprovals {
         let added = added_request_id.and_then(|id| {
             overlay
                 .pending
-                .iter()
+                .iter_mut()
                 .find(|entry| entry.id == id)
-                .map(|entry| entry.request.summary(directory, Some(&entry.reading)))
+                .map(|entry| {
+                    entry.announced = true;
+                    entry.request.summary(directory, Some(&entry.reading))
+                })
         });
         if added.is_some() {
-            overlay.notice_taken = false;
+            overlay.notice = Notice::Approval(added_request_id.unwrap_or_default().to_owned());
         }
         (overlay.generation, has_pending, added)
     }
@@ -586,10 +654,24 @@ impl SandboxApprovals {
 }
 
 /// The notice that a sandbox approval waits in `session`.
-fn waiting_event(
+fn approval_event(
     session: &chat::Session,
     key: String,
     summary: Option<RequestSummary>,
+) -> crate::notifications::Event {
+    let content = summary.map(|summary| crate::notifications::Content {
+        conversation: String::new(),
+        preview: summary.summary,
+        request: Some(crate::notifications::RequestType::Approval),
+    });
+    waiting_event(session, key, content)
+}
+
+/// The notice that a request waits in `session`, saying `content` of it.
+fn waiting_event(
+    session: &chat::Session,
+    key: String,
+    content: Option<crate::notifications::Content>,
 ) -> crate::notifications::Event {
     let mut event = crate::notifications::Event::session(
         session.id,
@@ -600,11 +682,7 @@ fn waiting_event(
             kind: crate::notifications::Kind::Waiting,
         },
     );
-    event.content = summary.map(|summary| crate::notifications::Content {
-        conversation: String::new(),
-        preview: summary.summary,
-        request: Some(crate::notifications::RequestType::Approval),
-    });
+    event.content = content;
     event
 }
 
@@ -654,13 +732,42 @@ pub(in crate::host) fn notify_chat_changed(
         if let Some(notifications) = host.services().notifications() {
             if let (Some(request_id), Some(summary)) = (added_request_id, added_summary) {
                 let key = format!("sandbox:{request_id}");
-                notifications.record(waiting_event(&stream.session, key, summary));
-            } else if !has_pending && stream.handle.requests().is_empty() {
-                notifications.clear_session_waiting(chat_id);
+                notifications.record(approval_event(&stream.session, key, summary));
+            } else {
+                settle_approvals(&approvals, &stream, &notifications);
             }
         }
     }
     host.watchers().mobile_sessions_changed();
+}
+
+/// Settles the waiting notice of `stream`'s chat after one of its sandbox
+/// approvals was answered. Whatever still waits, another approval or a request
+/// of the agent's own, is announced again if that one had taken its notice.
+fn settle_approvals(
+    approvals: &SandboxApprovals,
+    stream: &super::chat::presentation::ChatStream,
+    notifications: &super::notifications::Handle,
+) {
+    let session = &stream.session;
+    let settled = approvals.settle_approval(session, notifications);
+    if settled == Settled::Waiting {
+        return;
+    }
+    if let Some(content) = stream.handle.waiting_content() {
+        if settled == Settled::Quiet {
+            return;
+        }
+        notifications.clear_session_waiting(session.id);
+        // The journal drops a key it has seen, so this needs its own.
+        let key = format!("request:{}", uuid::Uuid::new_v4());
+        notifications.record(waiting_event(session, key, Some(content)));
+        // One answered meanwhile may have cleared its notice before this.
+        if !stream.handle.requests().is_empty() {
+            return;
+        }
+    }
+    notifications.clear_session_waiting(session.id);
 }
 
 fn parse_action(action: &str) -> Result<Decision, ProtocolError> {

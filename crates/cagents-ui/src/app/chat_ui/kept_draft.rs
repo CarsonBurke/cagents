@@ -214,18 +214,23 @@ impl Cagents {
     pub(in crate::app) fn keep_unsent_on_automation_hide(&mut self, card: CardId) {
         self.checkpoint_card_recovered_prompts(card);
         let draft = self.draft_to_keep(card, None);
-        self.forget_saved_chat_draft(card);
-        self.chat_ui.held_for_start.remove(&card);
-        self.chat_ui.held_for_update.remove(&card);
-        self.chat_ui.waiting.remove(&card);
-        self.chat_ui.restored_queues.remove(&card);
-        self.chat_ui.restored_draft_queues.remove(&card);
+        self.forget_archived_work(card);
         if self.record_kept_draft(card, draft) {
             self.report_notice(TransientNotice::success(
                 Raised::Asked,
                 "Unsent chat work was saved. Open the automation agent again to recover it.",
             ));
         }
+    }
+
+    /// Lets go of what `card` held apart from a runtime, once collected.
+    fn forget_archived_work(&mut self, card: CardId) {
+        self.forget_saved_chat_draft(card);
+        self.chat_ui.held_for_start.remove(&card);
+        self.chat_ui.held_for_update.remove(&card);
+        self.chat_ui.waiting.remove(&card);
+        self.chat_ui.restored_queues.remove(&card);
+        self.chat_ui.restored_draft_queues.remove(&card);
     }
 
     fn record_kept_draft(&mut self, card: CardId, mut draft: KeptChatDraft) -> bool {
@@ -331,12 +336,68 @@ impl Cagents {
         ) {
             return;
         }
-        let Some(latest) = self.terminal_return_draft(source.id, None) else {
-            return;
-        };
         let origin = super::super::resume_ui::same_conversation(requested, confirmed)
             .then(|| self.terminal_return_draft(source.id, Some(confirmed)))
             .flatten();
+        self.reclaim_terminal_archive(card, source.id, origin);
+    }
+
+    /// Another window switched `card`'s chat to `terminal`. What this window
+    /// had not sent waits with its conversation, which that terminal can
+    /// leave for another before the pane is a chat again.
+    pub(in crate::app) fn keep_chat_on_shared_terminal(
+        &mut self,
+        card: CardId,
+        terminal: &TerminalSession,
+    ) {
+        // A message written in a draft goes with the conversation that was
+        // started from it, though this window never saw it as a chat.
+        let started = self
+            .chat_return_session(card)
+            .filter(chat::Session::is_unstarted)
+            .and_then(|_| conversion(terminal).ok())
+            .filter(|chat| chat.launch.session_id.is_some());
+        if self.keep_chat_on_terminal_return(card, terminal.id, started) {
+            // A chat that wasn't connected here held it for its pane, which
+            // would hand it to whatever chat the pane shows next.
+            self.forget_archived_work(card);
+            self.report_notice(TransientNotice::success(
+                Raised::Background,
+                "A chat was switched to its terminal in another window. What you hadn't sent comes back when it's a chat again.",
+            ));
+        }
+    }
+
+    /// Another window made a chat of `terminal`, shown in `card`. What this
+    /// window kept comes back only to the conversation it was written for.
+    pub(in crate::app) fn reclaim_shared_terminal_draft(
+        &mut self,
+        card: CardId,
+        terminal: TerminalId,
+        canonical: &chat::Session,
+    ) {
+        if self.chat_ui.parked.contains_key(&card) {
+            self.keep_chat_on_terminal_return(card, terminal, None);
+            self.chat_ui.parked.remove(&card);
+        }
+        let origin = canonical
+            .launch
+            .session_id
+            .is_some()
+            .then(|| self.terminal_return_draft(terminal, Some(canonical)))
+            .flatten();
+        self.reclaim_terminal_archive(card, terminal, origin);
+    }
+
+    fn reclaim_terminal_archive(
+        &mut self,
+        card: CardId,
+        terminal: TerminalId,
+        origin: Option<CardId>,
+    ) {
+        let Some(latest) = self.terminal_return_draft(terminal, None) else {
+            return;
+        };
         let reclaimed = origin.is_some_and(|origin| self.reclaim_kept_draft_for_actor(origin));
         if reclaimed || origin != Some(latest) {
             // The archive is authoritative when recovered. A different

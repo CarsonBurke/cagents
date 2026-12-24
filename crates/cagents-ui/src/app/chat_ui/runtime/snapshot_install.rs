@@ -195,6 +195,7 @@ impl Runtime {
         {
             return;
         }
+        self.hold_results_in_view();
         if self.finished_stamp.as_ref().map(|stamp| stamp.at) != snapshot.finished_at {
             let outcome = view::TurnOutcome::of(&snapshot);
             let calendar = crate::ui_controls::Calendar::now();

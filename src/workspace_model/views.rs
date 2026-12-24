@@ -34,6 +34,11 @@ impl From<ChannelId> for Scope {
 pub const OPERATION_RETENTION: std::time::Duration =
     std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
+/// Another window can have reopened the chat this one still shows as stopped,
+/// so this neither names a Stop the reader may not have nor suggests closing
+/// the pane, which would end that window's chat too.
+pub const PANE_EDIT_BUSY: &str = "This pane's chat is already starting or running, perhaps from another window. Nothing was changed. Try again if it doesn't open here.";
+
 pub const REMOVAL_SOURCE_CONFLICT: &str = "workspace view removal source conflict";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

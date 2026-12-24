@@ -179,3 +179,11 @@ is active, `ScrollDelta::Lines` applies immediately with zero animation frames.
 Coverage: `scrollable::tests` in this crate, `crates/cagents-ui-kit`, and
 `crates/cagents-ui/src/app/chat_ui/scroll/tests.rs`. Remove this when the
 pinned upstream `Scrollable` animates wheel notches natively.
+
+## Primary selection in `TextEditor` (cagents #5886)
+
+Text selected with the pointer becomes the desktop's primary selection once the
+button is let go, and a middle click puts the caret there and pastes it, as in
+other Linux text fields. libcosmic's `text_input` does the same.
+Coverage: `ui_controls::editable::tests` in `crates/cagents-ui-kit`. Remove this
+when upstream's `TextEditor` handles the primary selection.

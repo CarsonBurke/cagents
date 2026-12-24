@@ -251,7 +251,7 @@ impl Cagents {
         before_focus: Option<Message>,
     ) -> Task<Message> {
         workspace_widget::focus_unless_held_outside(
-            [self.workspace_scroll_id.clone(), chrome_ui::tabs_id()],
+            [self.workspace_scroll_id.clone(), chrome_ui::tab_strip_id()],
             target,
             held_outside,
             before_focus,
