@@ -343,8 +343,16 @@ fn only_the_full_list_with_the_setting_on_grows_its_rows() {
     let (mut model, mut durable, cards) = relocated_attention_model(1);
     Arc::make_mut(&mut durable).cards[0].title = LONG.into();
     let project = &model.projects[0];
-    state.observe_agent_update(cards[0], project.id, project.worktrees[0].id);
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    state.set_agent_activity(
+        cards[0],
+        project.id,
+        project.worktrees[0].id,
+        crate::agent::Activity::new(
+            crate::agent::Provider::Claude,
+            crate::agent::ActivityState::Waiting,
+        ),
+    );
     refresh_attention(&mut state, &mut model, &durable);
     let pane = &model.projects[0].panes[0];
     assert_eq!(pane.title, LONG);
