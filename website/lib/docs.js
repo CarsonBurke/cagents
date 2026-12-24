@@ -65,7 +65,7 @@ export const DOC_GROUPS = [
         summary: "Open projects, arrange terminals, chats and editors side by side, group them in channels, and open more windows.",
         search: {
           title: "Projects, panes, channels and windows",
-          description: "Find your way around cagents: open a project folder, arrange panes, group conversations in channels, and open more windows.",
+          description: "Find your way around cagents: open a project folder, arrange panes, group chats in channels, and open more windows.",
         },
       },
       shortcuts: {
@@ -96,18 +96,18 @@ export const DOC_GROUPS = [
           "Dictation",
           "Switching between terminal and chat",
         ],
-        summary: "Start a conversation, send messages while the agent works, answer its permission requests, attach images and dictate.",
+        summary: "Start a chat, send messages while the agent works, answer its permission requests, attach images and dictate.",
         search: {
           title: "Chat with Claude Code, Codex and other agents",
           description: "Use Claude Code, Codex and other agents in native chat: start a conversation, steer or queue messages, answer permission requests and attach images.",
         },
       },
       resume: {
-        title: "Resume and back up conversations",
+        title: "Resume and back up chats",
         file: "user-guide.md",
         lead: true,
-        sections: ["Resume a saved conversation", "Keep and back up conversation history"],
-        summary: "Find an earlier conversation and continue it, also after a restart, and keep a copy of your history.",
+        sections: ["Resume a saved chat", "Keep and back up chat history"],
+        summary: "Find an earlier chat and continue it, also after a restart, and keep a copy of your history.",
         search: {
           title: "Resume and back up agent conversations",
           description: "Continue an earlier Claude Code, Codex or Oh My Pi conversation in cagents, resume stopped ones after a restart, and back up your history.",
@@ -129,14 +129,14 @@ export const DOC_GROUPS = [
         summary: "Several Claude Code, Codex and Antigravity logins: usage, defaults, resets and removing an account.",
         search: {
           title: "Use multiple Claude Code and Codex accounts",
-          description: "Add several Claude Code, Codex and Antigravity logins, see the usage left on each, choose which one new conversations use, and remove an account.",
+          description: "Add several Claude Code, Codex and Antigravity logins, see the usage left on each, choose which one new chats use, and remove an account.",
         },
       },
       usage: {
         title: "What agents used",
         file: "user-guide.md",
         sections: ["What agents used"],
-        summary: "Add up tokens and cost across every conversation on a computer, by project or by model, with cagents usage.",
+        summary: "Add up tokens and cost across every chat on a computer, by project or by model, with cagents usage.",
         search: {
           title: "See what your coding agents used",
           description: "Add up the tokens and cost of every Claude Code, Codex and Oh My Pi conversation on your computer, by project or by model, with cagents usage.",
@@ -212,11 +212,11 @@ export const DOC_GROUPS = [
         title: "Work board",
         file: "user-guide.md",
         lead: true,
-        sections: ["Work board", "A conversation's work"],
-        summary: "Every branch, worktree and pull request in progress, and what each conversation worked on.",
+        sections: ["Work board", "A chat's work"],
+        summary: "Every branch, worktree and pull request in progress, and what each chat worked on.",
         search: {
           title: "Work board: branches and pull requests in progress",
-          description: "Follow every branch, worktree and pull request in progress across your projects, and see what each conversation worked on.",
+          description: "Follow every branch, worktree and pull request in progress across your projects, and see what each chat worked on.",
         },
       },
       "source-control": {
@@ -226,7 +226,7 @@ export const DOC_GROUPS = [
         summary: "See what changed, stage it, commit it and push it, from the inspector beside your agent.",
         search: {
           title: "Stage, commit and push your agents' changes",
-          description: "See what your agents changed, then stage, commit and push it from the inspector beside the conversation in cagents.",
+          description: "See what your agents changed, then stage, commit and push it from the inspector beside the chat in cagents.",
         },
       },
       review: {

@@ -130,7 +130,7 @@ test("GitHub's alerts become named panels", () => {
 
 test("a section that moved to another page is found from its old address", () => {
   const sections = moved["user-guide.md"];
-  assert.equal(sections["resume-a-saved-conversation"], "/docs/resume/");
+  assert.equal(sections["resume-a-saved-chat"], "/docs/resume/");
   assert.equal(sections["navigation"], "/docs/shortcuts/");
   assert.equal(sections.candidates, "/docs/work-board/#candidates");
   assert.ok(!moved["devices.md"], "a guide on one page has nowhere else to look");

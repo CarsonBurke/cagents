@@ -27,16 +27,16 @@ cagents is a free, open-source desktop app for coding agents on Linux and macOS.
 Each account keeps its own allowance. Claude Code, Codex, Antigravity, Muse
 and Oh My Pi share one native app, across repositories and Git worktrees.
 
-A per-user daemon owns your terminals and conversations. Close the window or
-restart the UI while your agents keep working.
+A background service keeps your chats and terminals. Close or restart the
+window, and your agents keep working.
 
 ## Work with your agents
 
-- **Several accounts per provider.** Add each Claude Code and Codex login, see
+- **Several accounts per agent.** Add each Claude Code and Codex login, see
   how much of every allowance is left and when one will run out, and choose an
-  account per conversation or let work move to another plan when one runs out.
+  account per chat or let work move to another plan when one runs out.
 - **Terminal or native chat.** Switch a supported agent session between a real
-  terminal and a native chat view of the same conversation. Speak messages with
+  terminal and cagents' own chat view. Speak messages with
   local, on-device [dictation](docs/user-guide.md#dictation) (`Ctrl+Shift+Space`
   on Linux, `Cmd+Shift+Space` on macOS) powered by `cagents-dictate`.
 - **Parallel worktrees and candidates.** Create a worktree from a branch name or
@@ -60,15 +60,15 @@ restart the UI while your agents keep working.
   without an open window, or let sessions message one another. Use
   `cagents linear` to work with tickets from the command line.
 - **From your phone.** The [Android app](mobile/README.md) follows your agents
-  over SSH: see what needs you, read conversations as they stream, answer
+  over SSH: see what needs you, read chats as they stream, answer
   approvals and questions, and send, steer or stop a turn.
 
 | | |
 | --- | --- |
 | ![Claude Code's accounts on Automatic, with their weekly usage history](website/src/screens/accounts-dark.webp) | ![A token refresh fix and its diff in native chat](website/src/screens/agents-dark.webp) |
 | Compare accounts and choose where new chats start | See an edit in native chat |
-| ![A conversation about an empty cart beside the working-tree diff](website/src/screens/review-dark.webp) | ![Active branches and agent status in the Work board](website/src/screens/worktrees-dark.webp) |
-| Review the diff beside the conversation | Check active work across projects |
+| ![A chat about an empty cart beside the working-tree diff](website/src/screens/review-dark.webp) | ![Active branches and agent status in the Work board](website/src/screens/worktrees-dark.webp) |
+| Review the diff beside the chat | Check active work across projects |
 
 ## Install
 
@@ -93,14 +93,14 @@ uninstalling.
    a Mac.
 2. Choose **Open folder…** and pick your project. The same page shows which of your
    agents are ready, and how to sign in to or install the others.
-3. The folder opens on a new conversation. Say what you want done.
+3. The folder opens on a new chat. Say what you want done.
 
 [Getting started](https://cagents.carsonburke.com/docs/getting-started/) goes from
 there to a first commit. `Ctrl+Shift+T` (`Cmd+Shift+T` on a Mac) opens a terminal
-beside the conversation, and the
+beside the chat, and the
 [shortcuts](https://cagents.carsonburke.com/docs/shortcuts/) cover the rest.
 
-To inspect the daemon and its terminals:
+To see what the background service is doing, and its terminals:
 
 ```sh
 cagents daemon status
