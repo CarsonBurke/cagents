@@ -115,7 +115,8 @@ SCENES = (
     "spawn-placement-scene.sh", "stranded-agent-scene.sh", "streaming-chats-scene.sh",
     "transcript-rhythm-scene.sh",
     "unnamed-agent-thread-scene.sh",
-    "update-resume-scene.sh", "waiting-agent-scene.sh", "worked-fold-scene.sh",
+    "update-resume-scene.sh", "waiting-agent-scene.sh", "waiting-automation-scene.sh",
+    "worked-fold-scene.sh",
 )
 
 NOT_APPLICABLE = {

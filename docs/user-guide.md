@@ -1356,6 +1356,16 @@ after the automation. Only where runs are shown is replaced: if the
 directory the automation works in is removed or replaced, it pauses for your
 review.
 
+A run kept in the background is shown in that channel once it waits for you, so
+its row has the usual mark and **Next decision** reaches it. Reading the chat and
+answering what it asks leave the conversation with the automation: the row goes
+when the run ends, or once you leave the chat if it is still in view then,
+and the next run continues the same conversation if the automation reuses one.
+Writing a message of your own in it, or opening the run from **Run history**,
+makes the conversation yours: it stays, and the next run starts a new one.
+Closing the tab while the run waits only puts the tab away, and the row stays.
+**End chat** ends the conversation.
+
 ### When runs start, wait or are skipped
 
 The daemon runs enabled schedules with every window closed. It must itself be

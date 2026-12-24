@@ -801,6 +801,26 @@ impl Handle {
         })
     }
 
+    /// Shows a background run that waits for the person, unless it already
+    /// is. The observation that it waits does so at once, but a run that
+    /// waited before this daemon adopted it sends none, and a failed one
+    /// isn't repeated, so each wake that finds the run waiting asks again.
+    fn show_waiting_run(&self, host: &SharedHost, run: crate::model::RunId) {
+        let shown = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .show_waiting_automation_run(run);
+        match shown {
+            Ok(true) => agent_execution::announce(host, &self.0.registry),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, %run, "cannot show the automation run that waits for an answer");
+            }
+        }
+    }
+
     fn advance_notifications(&self, host: &SharedHost) -> Option<Duration> {
         let notifications = host.services().notifications();
         let notifications = notifications?;
@@ -909,8 +929,14 @@ impl Handle {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .reconcile_automation_run(run, now)?;
-                if let Some(firing) = reconciled.filter(|firing| firing.release_pending) {
-                    checking |= self.release_run(host, &firing, now)?;
+                match reconciled {
+                    Some(firing) if firing.release_pending => {
+                        checking |= self.release_run(host, &firing, now)?;
+                    }
+                    Some(firing) if firing.state == FiringState::Waiting => {
+                        self.show_waiting_run(host, run);
+                    }
+                    _ => {}
                 }
             } else if matches!(
                 firing.state,
