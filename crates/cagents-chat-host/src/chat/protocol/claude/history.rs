@@ -5,6 +5,10 @@ use super::*;
 const INDEXED_BYTES: u64 = 1024 * 1024 * 1024;
 /// How far into a longer conversation its opening prompt is looked for.
 const OPENING_BYTES: u64 = 16 * 1024 * 1024;
+/// How much of the tool calls' and results' IDs an index holds.
+const TOOL_REF_BYTES: usize = 32 * 1024 * 1024;
+const TOOL_REFS: usize = 200_000;
+pub(super) const BEFORE_ENDING: &str = "This needs more of the Claude transcript than its indexed end";
 
 /// Why a transcript could not be indexed from where the read began.
 enum Unindexed {
@@ -79,6 +83,7 @@ impl History {
         cwd: &Path,
         id: &str,
         saved_root: Option<&Path>,
+        ending: Option<u64>,
     ) -> Result<Self, HistoryUnavailable> {
         let path = crate::agent::claude_transcript_for_start(config, cwd, id).map_err(|error| {
             let error = match error {
@@ -122,15 +127,19 @@ impl History {
                 None
             })
             .unwrap_or_default();
-        let mut history = Self::index_through(
-            file,
-            id,
-            32 * 1024 * 1024,
-            200_000,
-            stops,
-            &stopped_by_updates(saved_root),
-            None,
-        )
+        let stopped_by_updates = stopped_by_updates(saved_root);
+        let mut history = match ending {
+            Some(bytes) => Self::index_ending(file, id, stops, &stopped_by_updates, bytes),
+            None => Self::index_through(
+                file,
+                id,
+                TOOL_REF_BYTES,
+                TOOL_REFS,
+                stops,
+                &stopped_by_updates,
+                None,
+            ),
+        }
         .map_err(HistoryUnavailable::Unreadable)?;
         history.subagent_dir = Some(path.with_extension("").join("subagents"));
         history.blocked_calls = saved_root
@@ -212,6 +221,7 @@ impl History {
                 stopped_by_updates,
                 from,
                 through,
+                false,
             ) {
                 Ok(history) => return Ok(history),
                 Err(Unindexed::Failed(error)) => return Err(error),
@@ -222,8 +232,57 @@ impl History {
         }
     }
 
+    /// Indexes about the last `bytes` of the transcript, for a reader that
+    /// wants its newest messages. A page that needs anything earlier fails.
+    pub(super) fn index_ending(
+        file: File,
+        id: &str,
+        stops: Vec<StopReceipt>,
+        stopped_by_updates: &HashSet<String>,
+        bytes: u64,
+    ) -> Result<Self, super::super::SetupError> {
+        let length = file
+            .metadata()
+            .map_err(|error| super::super::SetupError::Unavailable(error.to_string()))?
+            .len();
+        match Self::index_from(
+            file,
+            id,
+            TOOL_REF_BYTES,
+            TOOL_REFS,
+            stops,
+            stopped_by_updates,
+            length.saturating_sub(bytes),
+            None,
+            true,
+        ) {
+            Ok(history) => Ok(history),
+            Err(Unindexed::Failed(error)) => Err(error),
+            Err(Unindexed::Full(_)) => Err(BEFORE_ENDING.into()),
+        }
+    }
+
+    /// Whether a record is about a tool call made before the indexed end.
+    fn reaches_before_ending(&self, frame: &Value) -> bool {
+        let Some(calls) = &self.ending_calls else {
+            return false;
+        };
+        let missing = |id: &str| !id.is_empty() && !calls.contains(id);
+        missing(string(frame, "sourceToolUseID"))
+            || frame["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|block| missing(string(block, "tool_use_id")))
+            || recorded_notification(frame).is_some_and(|content| {
+                notification_heads(&content).iter().any(|head| {
+                    notification_field(head, "tool-use-id").is_some_and(|id| missing(&id))
+                })
+            })
+    }
+
     /// Indexes the transcript from the first record that starts at `from` or
-    /// after it.
+    /// after it. `ending` says the caller wants only what follows `from`.
     #[allow(clippy::too_many_arguments)]
     fn index_from(
         mut file: File,
@@ -234,6 +293,7 @@ impl History {
         stopped_by_updates: &HashSet<String>,
         from: u64,
         through: Option<u64>,
+        ending: bool,
     ) -> Result<Self, Unindexed> {
         use std::io::BufRead as _;
         let read_started = SystemTime::now();
@@ -811,6 +871,14 @@ impl History {
                 // the summary; the summarised turns continue before them.
                 None => node.compaction.as_ref().and_then(|compaction| {
                     compacted = true;
+                    // The end alone can't tell where the turns before it are.
+                    if ending
+                        && from > 0
+                        && let Some(parent) = &compaction.logical_parent
+                        && !nodes.contains_key(parent)
+                    {
+                        return None;
+                    }
                     let mut previous = compaction
                         .logical_parent
                         .as_deref()
@@ -1004,6 +1072,7 @@ impl History {
             session_id: id.into(),
             subagent_dir: None,
             blocked_calls: HashSet::new(),
+            ending_calls: None,
             agent_tools: HashMap::new(),
             agent_raw_tools: HashMap::new(),
             agent_ids: HashMap::new(),
@@ -1029,7 +1098,19 @@ impl History {
             marked,
             handed: (0, 0),
         };
-        history.opening_title = if from > 0 {
+        if ending && from > 0 {
+            history.ending_calls = Some(
+                nodes
+                    .values()
+                    .flat_map(|node| &node.tool_refs)
+                    .filter(|(_, _, result)| !result)
+                    .map(|(id, ..)| id.clone())
+                    .collect(),
+            );
+        }
+        history.opening_title = if history.ending_calls.is_some() {
+            None
+        } else if from > 0 {
             history.read_opening_title()
         } else {
             history.find_opening_title(&user_prompts)
@@ -1698,6 +1779,9 @@ impl History {
             holds_record = true;
             start -= 1;
         }
+        if self.ending_calls.is_some() && start == 0 {
+            return Err(BEFORE_ENDING.into());
+        }
         let mut result = Vec::new();
         let mut positions = HashMap::new();
         for index in start..self.offset {
@@ -1705,6 +1789,9 @@ impl History {
                 Link::Record(offset, len, base) => {
                     positions.insert(offset, result.len());
                     let mut frame = self.read_record_for_start(offset, len, base)?;
+                    if self.reaches_before_ending(&frame) {
+                        return Err(BEFORE_ENDING.into());
+                    }
                     // An attached queued command carrying a task notification,
                     // a peer delivery or the reader's own message reached the
                     // model as a user-role frame.

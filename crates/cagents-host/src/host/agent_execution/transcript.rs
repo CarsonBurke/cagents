@@ -19,7 +19,7 @@ use crate::{
     },
     chat::{
         self, Item, ItemContent, Launch, Phase, Role,
-        protocol::codex::rollout::{Batch, CursorHints, IdHint, IdHints, Rollout},
+        protocol::codex::rollout::{Batch, CursorHints, Ending, IdHint, IdHints, Rollout},
     },
     model::TerminalId,
 };
@@ -855,7 +855,7 @@ impl Source {
     /// See [`turn`].
     fn turn(&self, key: &str) -> Result<Option<ResultSummary>, String> {
         let (text, usage) = if let Some(prompt) = key.strip_prefix("claude:") {
-            let Some(items) = after_prompt(&mut Claude::open(&self.launch)?, prompt)? else {
+            let Some(items) = self.read_claude(|history| after_prompt(history, prompt))? else {
                 return Ok(None);
             };
             let usage = cagents_conversation_history::usage::read::claude_turn(
@@ -883,6 +883,25 @@ impl Source {
         };
         turn.bound();
         Ok(Some(turn))
+    }
+
+    /// Reads a Claude conversation from its end, indexing more of it only
+    /// when `read` needs what came before. The last read has all of it.
+    fn read_claude<T>(&self, read: impl Fn(&mut Claude) -> Result<T, String>) -> Result<T, String> {
+        const ENDINGS: [u64; 2] = [8 * 1024 * 1024, 64 * 1024 * 1024];
+        let length = std::fs::metadata(self.path()?).map_or(0, |metadata| metadata.len());
+        for bytes in ENDINGS.into_iter().filter(|bytes| *bytes < length) {
+            let ending = chat::protocol::create_claude_history_ending(&self.launch, bytes)
+                .and_then(Claude::new)
+                .and_then(|mut history| read(&mut history));
+            match ending {
+                Ok(found) => return Ok(found),
+                Err(error) => tracing::debug!(bytes, %error, "Reading more of a transcript"),
+            }
+        }
+        read(&mut Claude::new(chat::protocol::create_history(
+            &self.launch,
+        )?)?)
     }
 
     /// When the provider last saved this conversation, in Unix milliseconds.
@@ -949,10 +968,8 @@ impl Source {
     ) -> Result<(Option<u64>, Entries), String> {
         if self.launch.provider == Provider::Claude {
             let at = self.modified();
-            return Ok((
-                at,
-                page(&mut Claude::open(&self.launch)?, query, recognize)?,
-            ));
+            let entries = self.read_claude(|history| page(history, query, &recognize))?;
+            return Ok((at, entries));
         }
         if matches!(self.launch.provider, Provider::Antigravity | Provider::Muse) {
             return self.acp_page(query, recognize);
@@ -987,8 +1004,19 @@ pub(in crate::host) struct Rollouts(Mutex<VecDeque<Arc<CachedRollout>>>);
 
 struct CachedRollout {
     revision: FileRevision,
+    /// The same file as it was last read, until its index is carried over.
+    earlier: Mutex<Option<Arc<CachedRollout>>>,
     /// Same-revision readers share the index and recent small batches.
     snapshot: Mutex<Option<Snapshot>>,
+}
+
+impl CachedRollout {
+    fn index(&self) -> Option<Arc<Index>> {
+        match &*self.snapshot.lock().unwrap_or_else(|p| p.into_inner()) {
+            Some(Snapshot::Indexed(index)) => Some(index.clone()),
+            _ => None,
+        }
+    }
 }
 
 const BATCH_BYTES: u64 = 256 * 1024;
@@ -1020,8 +1048,78 @@ impl Snapshot {
 
 struct Index {
     batches: Vec<Batch>,
+    ending: Ending,
     hints: Mutex<HintIndex>,
     replayed: Replayed,
+}
+
+impl Index {
+    fn new(rollout: &Rollout, capture_ids: bool) -> std::io::Result<Self> {
+        Ok(Self {
+            ending: rollout.ending()?,
+            batches: rollout.batches(BATCH_BYTES, capture_ids)?,
+            hints: Mutex::default(),
+            replayed: Replayed::default(),
+        })
+    }
+
+    /// The index of the same file once it has grown, reading only what is
+    /// new. `None` if the file is not a continuation of what was indexed.
+    fn grown(&self, rollout: &Rollout, capture_ids: bool) -> std::io::Result<Option<Self>> {
+        if rollout.metadata().len() < self.ending.end() || !rollout.continues(&self.ending) {
+            return Ok(None);
+        }
+        let ending = rollout.ending()?;
+        let batches = rollout.grown_batches(&self.batches, BATCH_BYTES, capture_ids)?;
+        // The last batch was read again; those before it are as they were.
+        let kept = self.batches.len().saturating_sub(1);
+        let hints = {
+            let hints = self.hints.lock().unwrap_or_else(|p| p.into_inner());
+            let batches: HashMap<_, _> = hints
+                .batches
+                .iter()
+                .filter(|(index, _)| **index < kept)
+                .map(|(index, hints)| (*index, hints.clone()))
+                .collect();
+            HintIndex {
+                count: batches
+                    .values()
+                    .map(|hints| hints.cached_hint_count())
+                    .sum(),
+                batches,
+            }
+        };
+        let replayed = Replayed::default();
+        {
+            let mut visited = replayed.visited.lock().unwrap_or_else(|p| p.into_inner());
+            let known = self
+                .replayed
+                .visited
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for (index, ids) in known.ids.iter().filter(|(index, _)| **index < kept) {
+                visited.bytes += Visited::bytes(ids.iter());
+                visited.ids.insert(*index, ids.clone());
+            }
+        }
+        for (distance, slot) in replayed.recent.iter().enumerate() {
+            let known = batches
+                .len()
+                .checked_sub(distance + 1)
+                .filter(|index| *index < kept)
+                .and_then(|index| self.replayed.recent.get(self.batches.len() - 1 - index));
+            if let Some(known) = known {
+                *slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                    known.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            }
+        }
+        Ok(Some(Self {
+            batches,
+            ending,
+            hints: Mutex::new(hints),
+            replayed,
+        }))
+    }
 }
 
 #[derive(Default)]
@@ -1064,16 +1162,18 @@ struct Visited {
 }
 
 impl Visited {
+    fn bytes<'a>(ids: impl Iterator<Item = &'a String>) -> usize {
+        ids.fold(std::mem::size_of::<usize>(), |bytes, id| {
+            bytes + std::mem::size_of::<String>() + id.len()
+        })
+    }
+
     fn remember(&mut self, batch: usize, items: &[Item]) {
         const MAX_BYTES: usize = 1024 * 1024;
         if self.ids.contains_key(&batch) {
             return;
         }
-        let bytes = items
-            .iter()
-            .fold(std::mem::size_of::<usize>(), |bytes, item| {
-                bytes + std::mem::size_of::<String>() + item.id.len()
-            });
+        let bytes = Self::bytes(items.iter().map(|item| &item.id));
         if bytes <= MAX_BYTES - self.bytes {
             self.ids
                 .insert(batch, items.iter().map(|item| item.id.clone()).collect());
@@ -1097,9 +1197,13 @@ impl Rollouts {
             let entry = known
                 .and_then(|index| entries.remove(index))
                 .unwrap_or_else(|| {
-                    entries.retain(|entry| !entry.revision.same_file(revision));
+                    let earlier = entries
+                        .iter()
+                        .position(|entry| entry.revision.same_file(revision))
+                        .and_then(|index| entries.remove(index));
                     Arc::new(CachedRollout {
                         revision,
+                        earlier: Mutex::new(earlier),
                         snapshot: Mutex::new(None),
                     })
                 });
@@ -1111,6 +1215,11 @@ impl Rollouts {
         if let Some(snapshot) = cached.as_ref() {
             return Ok(snapshot.history(rollout, revision));
         }
+        let earlier = entry
+            .earlier
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         if revision.len <= BATCH_BYTES {
             let (items, closing) = rollout.read();
             let items = Arc::new(items);
@@ -1119,11 +1228,17 @@ impl Rollouts {
             }
             return Ok(Box::new(Whole(items)));
         }
-        let snapshot = Snapshot::Indexed(Arc::new(Index {
-            batches: rollout.batches(BATCH_BYTES, capture_ids)?,
-            hints: Mutex::default(),
-            replayed: Replayed::default(),
-        }));
+        let index = match earlier
+            .as_ref()
+            .and_then(|earlier| earlier.index())
+            .map(|index| index.grown(&rollout, capture_ids))
+            .transpose()?
+            .flatten()
+        {
+            Some(index) => index,
+            None => Index::new(&rollout, capture_ids)?,
+        };
+        let snapshot = Snapshot::Indexed(Arc::new(index));
         let history = snapshot.history(rollout, revision);
         if !history.still_current() {
             return Err(std::io::Error::new(
@@ -1288,13 +1403,18 @@ impl History for Codex {
         Ok(())
     }
 
+    /// A conversation at work grows during a read, which leaves what was
+    /// indexed as it was.
     fn still_current(&self) -> bool {
         self.rollout
             .current_metadata()
             .ok()
             .as_ref()
             .and_then(FileRevision::of)
-            == Some(self.revision)
+            .is_some_and(|now| {
+                now == self.revision
+                    || (now.len > self.revision.len && self.rollout.continues(&self.index.ending))
+            })
     }
 }
 
@@ -1369,8 +1489,12 @@ impl History for Whole {
 struct Claude(Box<dyn chat::protocol::Adapter>);
 
 impl Claude {
-    fn open(launch: &Launch) -> Result<Self, String> {
-        let (spec, adapter) = chat::protocol::create_history(launch)?;
+    fn new(
+        (spec, adapter): (
+            chat::protocol::ProcessSpec,
+            Box<dyn chat::protocol::Adapter>,
+        ),
+    ) -> Result<Self, String> {
         if !matches!(spec.transport, chat::protocol::TransportSpec::History) {
             return Err("Claude history cannot be read without starting Claude".into());
         }
@@ -1828,6 +1952,38 @@ mod tests {
             .set_modified(modified)
             .unwrap();
         assert_eq!(latest()[0].id, "different");
+    }
+
+    #[test]
+    fn codex_page_of_a_conversation_at_work_keeps_its_index() {
+        use std::{cell::Cell, fs, io::Write as _};
+
+        let root = tempfile::tempdir().unwrap();
+        let (source, path) = codex_source(root.path());
+        let older = saved_message("older", &"x".repeat(BATCH_BYTES as usize));
+        let newer = saved_message("newer", "present at open");
+        fs::write(&path, format!("{TURN}{older}{TURN}{newer}")).unwrap();
+        let rollouts = Rollouts::default();
+        let read = |grows: bool| {
+            let grown = Cell::new(!grows);
+            let (_, (entries, _)) = source
+                .page(&rollouts, &query(None), |_| {
+                    if !grown.replace(true) {
+                        fs::OpenOptions::new()
+                            .append(true)
+                            .open(&path)
+                            .unwrap()
+                            .write_all(saved_message("next", "written meanwhile").as_bytes())
+                            .unwrap();
+                    }
+                    None
+                })
+                .unwrap();
+            entries.into_iter().map(|item| item.id).collect::<Vec<_>>()
+        };
+        // Starting over would have found the message written meanwhile.
+        assert_eq!(read(true), ["older", "newer"]);
+        assert_eq!(read(false), ["older", "newer", "next"]);
     }
 
     #[test]

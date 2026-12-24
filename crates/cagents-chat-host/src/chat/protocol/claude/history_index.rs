@@ -34,6 +34,9 @@ pub(super) struct History {
     pub(super) subagent_dir: Option<PathBuf>,
     /// Calls the permission check blocked, as cagents saved them.
     pub(super) blocked_calls: HashSet<ScopedId>,
+    /// The tool calls made in the indexed end of a transcript, when a reader
+    /// asked for only that and something precedes it.
+    pub(super) ending_calls: Option<HashSet<String>>,
     /// Each Agent tool call, with the order it was made in.
     pub(super) agent_tools: HashMap<String, usize>,
     /// Provider IDs for historical call occurrences that needed a scope.
