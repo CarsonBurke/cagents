@@ -865,6 +865,27 @@ impl Registry {
         Ok(sessions)
     }
 
+    /// The run of `agent` that waits to go on after it was cut off, while its
+    /// result has yet to have what that turn said and used.
+    pub(in crate::host) fn uncounted_cut_run(
+        &self,
+        agent: AgentId,
+    ) -> Result<Option<RunId>, String> {
+        self.db
+            .query_row(
+                &format!(
+                    "SELECT r.id FROM agent_run_limits l JOIN agent_runs r ON r.id = l.run
+                     WHERE r.agent = ?1 AND r.state = 'accepted' AND l.cut = {CUT}"
+                ),
+                [agent.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .map(|run| run.parse().map_err(|_| "Invalid stored run ID".into()))
+            .transpose()
+    }
+
     /// The key of the turn `run` was cut off in, while its result has yet to
     /// have what that turn said and used.
     pub(in crate::host) fn uncounted_cut_turn(&self, run: RunId) -> Result<Option<String>, String> {
@@ -904,6 +925,37 @@ impl Registry {
             params![run.id.to_string(), encode(&result)?, CUT_COUNTED],
         )
         .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
+    /// Ends `run` with the answer its provider saved for the turn `key`, which
+    /// it was thought to be cut off in: its process outlived the daemon, or
+    /// completed the turn as the daemon went, so there is nothing to go on
+    /// with. Not once the run went on or had that turn counted. Whether it did.
+    pub(in crate::host) fn finish_cut_turn(
+        &mut self,
+        run: RunId,
+        key: &str,
+        turn: ResultSummary,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if !stopped(&tx, run)?.is_some_and(|stopped| stopped.cut && !stopped.counted) {
+            return Ok(false);
+        }
+        let run = super::read_agent_run(&tx, run)?;
+        if run.state != State::Accepted || run.provider_key.as_deref() != Some(key) {
+            return Ok(false);
+        }
+        let answered = super::Update::Finished {
+            state: State::Succeeded,
+            result: turn,
+        };
+        super::apply_run_update(&tx, run, answered, now_ms, super::Settler::Daemon)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
     }

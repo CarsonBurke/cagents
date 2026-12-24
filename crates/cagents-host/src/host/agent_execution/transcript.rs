@@ -135,8 +135,15 @@ pub(super) fn turn(
     host: &SharedHost,
     chat: &chat::Session,
     key: &str,
-) -> Result<Option<ResultSummary>, String> {
+) -> Result<Option<SavedTurn>, String> {
     source(host, chat.id, false, Some(&chat.launch))?.turn(key)
+}
+
+pub(super) struct SavedTurn {
+    pub(super) did: ResultSummary,
+    /// Whether the provider saved that it completed the turn with an answer.
+    /// Only Codex does, so a Claude turn never says so.
+    pub(super) answered: bool,
 }
 
 /// `items`, oldest first, as the reply they make: what the agent said without
@@ -853,8 +860,8 @@ impl Source {
     }
 
     /// See [`turn`].
-    fn turn(&self, key: &str) -> Result<Option<ResultSummary>, String> {
-        let (text, usage) = if let Some(prompt) = key.strip_prefix("claude:") {
+    fn turn(&self, key: &str) -> Result<Option<SavedTurn>, String> {
+        let (text, usage, answered) = if let Some(prompt) = key.strip_prefix("claude:") {
             let Some(items) = after_prompt(&mut Claude::open(&self.launch)?, prompt)? else {
                 return Ok(None);
             };
@@ -863,26 +870,27 @@ impl Source {
                 prompt,
                 &AtomicBool::new(false),
             );
-            (reply(items.iter()), usage.unwrap_or_default())
+            (reply(items.iter()), usage.unwrap_or_default(), false)
         } else if let Some(message) = key.strip_prefix("codex:") {
             let rollout = Rollout::open(&self.path()?)?;
-            let Some(items) = rollout
+            let Some(after) = rollout
                 .after_message(message)
                 .map_err(|error| error.to_string())?
             else {
                 return Ok(None);
             };
-            (reply(items.iter()), chat::Usage::default())
+            let text = reply(after.items.iter());
+            (text, after.usage, after.answered)
         } else {
             return Ok(None);
         };
-        let mut turn = ResultSummary {
+        let mut did = ResultSummary {
             text,
             usage,
             ..Default::default()
         };
-        turn.bound();
-        Ok(Some(turn))
+        did.bound();
+        Ok(Some(SavedTurn { did, answered }))
     }
 
     /// When the provider last saved this conversation, in Unix milliseconds.
@@ -1473,11 +1481,66 @@ mod tests {
         ]
         .concat();
         std::fs::write(path, saved).unwrap();
-        let turn = |key: &str| source.turn(key).unwrap().map(|turn| turn.text);
+        let turn = |key: &str| source.turn(key).unwrap().map(|turn| turn.did.text);
         assert_eq!(turn("codex:second").as_deref(), Some("Half.\n\nMore."));
         assert_eq!(turn("codex:never-saved"), None);
         // As an older version named it.
         assert_eq!(turn("codex-request:cagents-3"), None);
+    }
+
+    /// Only the provider's own record that it completed the turn with an
+    /// answer says that it did, and what came later isn't part of it.
+    #[test]
+    fn a_codex_turn_is_answered_only_where_its_record_says_so() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, path) = codex_source(root.path());
+        let event = |payload: serde_json::Value| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"event_msg","payload":payload})
+            )
+        };
+        let asked = event(serde_json::json!({"type":"item_completed",
+            "item":{"type":"UserMessage","id":"item","client_id":"run","content":[]}}));
+        let complete = |answer: Option<&str>| {
+            event(serde_json::json!({"type":"task_complete","last_agent_message":answer}))
+        };
+        let used = |input: u64, output: u64| {
+            event(serde_json::json!({"type":"token_count","info":{
+                "total_token_usage":{"input_tokens":input,"output_tokens":output},
+                "last_token_usage":{"total_tokens":500},
+                "model_context_window":200_000}}))
+        };
+        let later = [
+            TURN,
+            &saved_message("z", "Later."),
+            &used(1_900, 90),
+            &complete(Some("Later.")),
+        ]
+        .concat();
+        let read = |ending: &str| {
+            let answer = saved_message("a", "Done.");
+            let saved = [TURN, &asked, &answer, &used(900, 40), ending, &later].concat();
+            std::fs::write(&path, saved).unwrap();
+            let turn = source.turn("codex:run").unwrap().unwrap();
+            assert_eq!(turn.did.text, "Done.", "{ending}");
+            assert_eq!(
+                (turn.did.usage.input_tokens, turn.did.usage.output_tokens),
+                (900, 40)
+            );
+            assert_eq!(turn.did.usage.context_tokens, 500);
+            turn.answered
+        };
+        assert!(read(&complete(Some("Done."))));
+        for ending in [
+            String::new(),
+            complete(None),
+            event(serde_json::json!({"type":"turn_aborted","reason":"interrupted"})),
+            event(serde_json::json!({"type":"error","message":"stream lost"}))
+                + &complete(Some("Done.")),
+        ] {
+            assert!(!read(&ending), "{ending}");
+        }
     }
 
     #[test]
