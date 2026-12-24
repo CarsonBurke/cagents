@@ -457,14 +457,7 @@ pub(in crate::host) fn delete(
         && let Some(branch) = short_branch(&record)
     {
         let result = if landed {
-            branch::delete_branch_checked_at(
-                repository,
-                branch,
-                true,
-                head.as_deref(),
-                cancellation,
-            )
-            .map_err(|failure| failure.to_string())
+            branch::delete_landed(repository, branch, head.as_deref(), cancellation)
         } else {
             Err("its commits haven't landed".into())
         };
