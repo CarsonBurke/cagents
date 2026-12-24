@@ -3205,4 +3205,9 @@ elif [ "$DAEMON_STARTED" -eq 1 ]; then
 else
     printf 'Installed cagents %s; the background service will start at graphical login.\n' "$VERSION"
 fi
-printf 'Ensure %s is on PATH, then run: cagents ui\n' "$HOME/.local/bin"
+# A new shell may still lack the directory, so say what works in this one.
+case :${PATH:-}: in
+    *":$HOME/.local/bin:"*) open_command='cagents ui' ;;
+    *) open_command="$HOME/.local/bin/cagents ui" ;;
+esac
+printf 'Open cagents from your application menu, or run: %s\n' "$open_command"

@@ -64,7 +64,9 @@ What it does:
 - **Messages.** The message box is the same in a new chat and in one under
   way: the message with its photos and files, and beneath it **+**, the
   model, dictation and Send. While a turn runs, send while it works or when
-  it's done, or stop the turn. **+** attaches photos and files where the chat
+  it's done, or stop the turn. A message shows in the chat as soon as you
+  send it, as "Sending" until the computer has it, and comes back to the
+  message box if it can't be sent. **+** attaches photos and files where the chat
   takes them, and has its commands and permissions.
 - **Sharing.** Share text or files from another app to cagents and choose the
   chat they go to. They join the message you are writing there;

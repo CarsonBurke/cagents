@@ -4654,3 +4654,40 @@ include!("history_tests.rs");
 include!("slot_wait_tests.rs");
 include!("placement_tests.rs");
 include!("steward_tests.rs");
+
+/// A page of runs carries a line of what each finished one said, which is
+/// read for the page and not saved with the run.
+#[test]
+fn a_page_of_runs_says_what_each_finished_one_said() {
+    use crate::agent_execution::ResultSummary;
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, firing, _) = completed_run(&mut registry, definition);
+    let mut run = registry.agent_run(firing.run.unwrap()).unwrap();
+    let said = |registry: &Registry| {
+        let page = registry
+            .automation_history(Some(automation.id), None, 10)
+            .unwrap();
+        page.firings[0].said.clone()
+    };
+    assert_eq!(said(&registry), None, "it said nothing");
+
+    run.result = ResultSummary {
+        text: "## Triage\n\nLabelled **4** issues.\n\n| Issue | Label |\n|---|---|\n| #1 | bug |"
+            .into(),
+        ..Default::default()
+    };
+    registry
+        .db
+        .execute(
+            "UPDATE agent_runs SET record=?2 WHERE id=?1",
+            rusqlite::params![run.id.to_string(), encode(&run).unwrap()],
+        )
+        .unwrap();
+    assert!(said(&registry).unwrap().contains("Labelled 4 issues."));
+    let saved = registry
+        .automation_run_detail(firing.id)
+        .unwrap()
+        .firing
+        .said;
+    assert_eq!(saved, None);
+}

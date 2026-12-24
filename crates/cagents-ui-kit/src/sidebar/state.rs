@@ -537,6 +537,7 @@ impl SidebarState {
             || self.update_concerns.contains_key(&card)
             || self.failures.contains_key(&card)
             || self.approval_requests.contains(&card)
+            || self.usage_waits.contains(&card)
             || self.agent_activity.contains_key(&card)
         {
             self.change_attention(card, |state| {
@@ -544,6 +545,7 @@ impl SidebarState {
                 state.update_concerns.remove(&card);
                 state.failures.remove(&card);
                 state.approval_requests.remove(&card);
+                state.usage_waits.remove(&card);
                 state.agent_activity.remove(&card);
             });
         }
@@ -726,7 +728,15 @@ impl SidebarState {
             self.update_concerns.get(&card).copied(),
         )
         .failing(self.failures.get(&card).copied())
-        .limited(activity.is_some_and(|entry| entry.limited))
+        // One at work has gone on already.
+        .limited(activity.map_or_else(
+            || self.usage_waits.contains(&card),
+            |entry| {
+                entry.limited
+                    || self.usage_waits.contains(&card)
+                        && entry.activity.state != crate::agent::ActivityState::Working
+            },
+        ))
         .requesting(self.approval_requests.contains(&card))
     }
 
@@ -743,8 +753,7 @@ impl SidebarState {
     /// pane places it.
     fn attention_place(&self, card: CardId) -> Option<(ProjectId, WorktreeId)> {
         self.attention_owner(card).or_else(|| {
-            self.failures
-                .contains_key(&card)
+            (self.failures.contains_key(&card) || self.usage_waits.contains(&card))
                 .then(|| self.pane_checkouts.get(&card).copied())
                 .flatten()
         })
@@ -803,6 +812,27 @@ impl SidebarState {
                     state.approval_requests.insert(card);
                 } else {
                     state.approval_requests.remove(&card);
+                }
+            });
+        }
+        !changed.is_empty()
+    }
+
+    /// Replaces the cards whose agent goes on by itself once its account has
+    /// usage again. Returns whether any card's attention changed.
+    pub fn set_usage_waits(&mut self, cards: BTreeSet<CardId>) -> bool {
+        let changed: Vec<_> = self
+            .usage_waits
+            .symmetric_difference(&cards)
+            .copied()
+            .collect();
+        for card in &changed {
+            let card = *card;
+            self.change_attention(card, |state| {
+                if cards.contains(&card) {
+                    state.usage_waits.insert(card);
+                } else {
+                    state.usage_waits.remove(&card);
                 }
             });
         }
