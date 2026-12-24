@@ -278,6 +278,8 @@ pub enum Action {
         row: (ProjectId, WorktreeId),
         all: bool,
     },
+    /// A row has shown why its worktree is still there.
+    DeletionReasonShown(WorktreeId),
 }
 
 impl Action {
@@ -305,6 +307,8 @@ pub enum Effect {
     /// Remember the pull request filter.
     SavePullRequestFilter(PullRequestFilter),
     OpenCandidate(CandidateId),
+    /// The person can read on its row why this worktree wasn't deleted.
+    DeletionReasonShown(WorktreeId),
 }
 
 /// One line of the list, by position in the project model and by identity,
@@ -569,6 +573,7 @@ impl State {
                 Some(Effect::Sidebar(action))
             }
             Action::FocusPane(card) => Some(Effect::FocusPane(card)),
+            Action::DeletionReasonShown(worktree) => Some(Effect::DeletionReasonShown(worktree)),
             Action::PullRequestMenu(open) => {
                 self.pull_request_menu = open;
                 if open {
@@ -730,8 +735,8 @@ fn row_name(
     let mut name = match &worktree.deletion {
         // Pressing a row being deleted goes nowhere.
         Some(RowDeletion::Deleting) => format!("{}, deleting", worktree.label()),
-        Some(RowDeletion::Failed { review, .. }) => format!(
-            "Open {}, {}",
+        Some(RowDeletion::Failed { reason, review, .. }) => format!(
+            "Open {}, {}: {reason}",
             worktree.label(),
             if *review {
                 "not deleted"
@@ -1561,10 +1566,7 @@ impl<'a> View<'a> {
                         "Keep the worktree and dismiss the failed deletion",
                     )
                 };
-                second.push(crate::interaction::tooltip(
-                    badge(said, Tone::Themed(tone)),
-                    reason.to_string(),
-                ));
+                second.push(badge(said, Tone::Themed(tone)));
                 second.push(
                     crate::ui_controls::button::secondary(again)
                         .on_press_maybe(self.sidebar(SidebarAction::RetryWorktreeDeletion {
@@ -1592,17 +1594,23 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center)
                 .into(),
         ];
-        // Nothing failed, so what stopped it is worth reading without a hover.
-        if let Some(RowDeletion::Failed {
-            reason,
-            review: true,
-            ..
-        }) = deletion
-        {
+        // The row says why, and says when it has been seen to, so that the
+        // status bar doesn't say it too.
+        if let Some(RowDeletion::Failed { reason, review, .. }) = deletion {
+            let said = design::caption(reason.to_string())
+                .class(cosmic::theme::Text::Custom(if *review {
+                    design::warning_text
+                } else {
+                    design::destructive_text
+                }))
+                .width(Length::Fill);
+            let id = worktree.id;
             details.push(
-                design::caption(reason.to_string())
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .width(Length::Fill)
+                iced::widget::sensor(said)
+                    // A dialog over the pane refuses the report, so it is
+                    // made again once the dialog goes.
+                    .key((id, reason.clone(), self.modal_open))
+                    .on_show(move |_| Action::DeletionReasonShown(id))
                     .into(),
             );
         }

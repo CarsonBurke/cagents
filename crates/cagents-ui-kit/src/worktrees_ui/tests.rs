@@ -1016,3 +1016,56 @@ fn a_folder_projects_row_opens_its_own_actions() {
     state.refresh(4, &missing);
     assert_eq!(state.menu, None, "the row's menu closes with the row");
 }
+
+/// A row that says why its worktree is still there reports that it has, so
+/// that the status bar stops saying it too. One under a dialog reports once
+/// the dialog goes, since the pane's messages are refused until then.
+#[test]
+fn a_row_reports_that_it_has_shown_why_its_worktree_is_still_there() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, mouse, window};
+
+    let mut kept = worktree("/src/repo/old", "old", 1);
+    kept.deletion = Some(RowDeletion::Failed {
+        reason: "It changed.".into(),
+        can_keep: true,
+        review: true,
+    });
+    let id = kept.id;
+    let projects = vec![project(
+        "repo",
+        vec![worktree("/src/repo", "main", 0), kept],
+    )];
+    let mut state = State::default();
+    state.refresh(1, &projects);
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Cache::new();
+    // The same widget tree, as a dialog opens over it and goes.
+    for modal_open in [false, true, false] {
+        let mut ui = UserInterface::build(
+            state.view(&projects, &[], None, None, modal_open, &shortcuts),
+            Size::new(800.0, 600.0),
+            cache,
+            &mut renderer,
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[Event::Window(window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            ))],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            messages.iter().any(
+                |message| matches!(message, Action::DeletionReasonShown(shown) if *shown == id)
+            ),
+            "{modal_open}: {messages:?}"
+        );
+        cache = ui.into_cache();
+    }
+}

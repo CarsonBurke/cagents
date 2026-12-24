@@ -520,6 +520,16 @@ impl NoticeLog {
         }
     }
 
+    /// Takes `key`'s answer out of the status bar because the row it is about
+    /// has shown it: one thing is told in one place. It stays in Notices, and
+    /// one with details says more than the row does, so it stays in both.
+    pub(super) fn shown_on_row(&mut self, key: NoticeKey) {
+        for entry in &mut self.entries {
+            entry.put_away |=
+                entry.notice.details.is_none() && entry.notice.key.as_ref() == Some(&key);
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.entries.clear();
     }
