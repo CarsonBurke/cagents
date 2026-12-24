@@ -368,8 +368,19 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     /// Reads remote URLs from configuration rather than parsing `git remote
     /// -v`, whose columns are ambiguous for a URL containing whitespace.
+    ///
+    /// It also reads what branches were started from ([`created_base`]), which
+    /// spares every snapshot a second process.
     pub fn remotes_command(&self, worktree: &Path) -> CommandSpec {
-        self.git_read(worktree, ["config", "-z", "--get-regexp", r"^remote\."])
+        self.git_read(
+            worktree,
+            [
+                "config",
+                "-z",
+                "--get-regexp",
+                r"^(remote\.|branch\..*\.cagents-base$)",
+            ],
+        )
     }
 
     pub fn refs_command(&self, worktree: &Path) -> CommandSpec {
@@ -1077,6 +1088,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
         let parsed = parse_working_files(&files.stdout);
         let files = invalid_output(parsed, files)?;
+        let recorded_base = status
+            .branch()
+            .and_then(|branch| created_base::recorded_base(&remotes.stdout, branch));
         let remotes = remote_records(&remotes_command, remotes)?;
         let parsed = parse_refs(&refs.stdout);
         let refs = invalid_output(parsed, refs)?;
@@ -1100,7 +1114,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             None => 0,
         };
 
-        Ok(RepositorySnapshot {
+        let mut snapshot = RepositorySnapshot {
             status,
             files,
             remotes,
@@ -1109,7 +1123,24 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             remote_heads: refs.remote_heads,
             operation,
             upstream_replaced,
-        })
+            created_base: None,
+        };
+        if let Some(recorded) = recorded_base {
+            snapshot.created_base = match self.created_base(
+                worktree,
+                &snapshot,
+                &recorded,
+                cancellation,
+            ) {
+                Ok(base) => base,
+                Err(error) if cancellation.is_cancelled() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "could not compare the branch with what it was started from");
+                    None
+                }
+            };
+        }
+        Ok(snapshot)
     }
 
     /// How many commits `branch`'s upstream has that `branch`, the one checked
@@ -1437,7 +1468,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     /// Where the history of two commits parted, if they have any in common.
-    fn merge_base(
+    pub(super) fn merge_base(
         &self,
         worktree: &Path,
         base: &Oid,

@@ -159,6 +159,7 @@ pub fn snapshot() -> RepositorySnapshot {
         }],
         operation: None,
         upstream_replaced: 0,
+        created_base: None,
     }
 }
 
