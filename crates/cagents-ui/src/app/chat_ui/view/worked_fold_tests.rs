@@ -1764,6 +1764,90 @@ fn nothing_a_reader_scrolled_back_to_moves_as_the_conversation_goes_on() {
     }
 }
 
+/// The newest exchange's helper finishes and reports what it found, in the
+/// same update as `reader`'s conversation takes it.
+fn helper_reports(reader: &mut Reader) {
+    let id = format!("helper-{}", EXCHANGES - 1);
+    let mut item = report("report", "Two suites share it.", 9_000_000);
+    let ItemContent::Delivery { sender, .. } = &mut item.content else {
+        unreachable!("a report is a delivery");
+    };
+    sender.clone_from(&id);
+    reader.pane.items.push(item);
+    reader.lists(chat::ToolStatus::Succeeded);
+    // Its first words are read off the interface's thread.
+    preparation::drain_fixture(&mut reader.pane.runtime);
+    reader.pane.frame();
+    assert!(reader.pane.runtime.reports.contains_key(&id));
+}
+
+/// How tall the row of the newest exchange's helper is, while in view.
+fn helper_height(reader: &Reader) -> Option<f32> {
+    let id = format!("helper-{}", EXCHANGES - 1);
+    let places = reader.places();
+    places
+        .iter()
+        .find(|(row, ..)| *row == id)
+        .map(|(.., height)| *height)
+}
+
+#[test]
+fn a_helpers_result_waits_until_its_row_is_out_of_the_readers_view() {
+    let helper = format!("helper-{}", EXCHANGES - 1);
+    let mut reader = Reader::scrolled_to(&helper);
+    reader.lists(chat::ToolStatus::Running);
+    let before = reader.places();
+    let height = helper_height(&reader).expect("the helper's row is in view");
+    helper_reports(&mut reader);
+    let after = reader.places();
+    for (id, y, _) in &before {
+        let now = after.iter().find(|(row, ..)| row == id);
+        assert!(
+            now.is_some_and(|(_, now, _)| (now - y).abs() <= 1.0),
+            "{id} was at {y} and is now {now:?}"
+        );
+    }
+    // Still in view at the next update, it still waits.
+    reader.publishes();
+    assert_eq!(helper_height(&reader), Some(height));
+
+    // Out of view it takes its line, for when the reader comes back.
+    for _ in 0..400 {
+        if helper_height(&reader).is_none() {
+            break;
+        }
+        reader.pane.wheel(-60.0);
+    }
+    reader.publishes();
+    for _ in 0..400 {
+        if helper_height(&reader).is_some() {
+            break;
+        }
+        reader.pane.wheel(60.0);
+    }
+    let shown = helper_height(&reader).expect("the reader came back to it");
+    assert!(shown > height + 5.0, "{height} grew to {shown}");
+}
+
+#[test]
+fn opening_a_helpers_row_no_longer_holds_its_result_back() {
+    let helper = format!("helper-{}", EXCHANGES - 1);
+    let mut reader = Reader::scrolled_to(&helper);
+    reader.lists(chat::ToolStatus::Running);
+    let height = helper_height(&reader).expect("the helper's row is in view");
+    helper_reports(&mut reader);
+    let runtime = &mut reader.pane.runtime;
+    let item = runtime.active_item(&helper).unwrap().clone();
+    // As pressing the row twice does.
+    runtime.note_disclosure_item(&item);
+    reader.pane.settle_geometry();
+    for _ in 0..3 {
+        reader.pane.frame();
+    }
+    let shown = helper_height(&reader).expect("the row stays in view");
+    assert!(shown > height + 5.0, "{height} grew to {shown}");
+}
+
 #[test]
 fn work_a_reader_at_the_end_has_in_view_leaves_only_past_the_top() {
     let newest = EXCHANGES - 1;

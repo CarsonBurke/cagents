@@ -193,11 +193,7 @@ impl Memory {
             .iter()
             .find(|context| context.subagent.as_deref() == subagent)?;
         let (geometry, top) = context.geometry.zip(context.top)?;
-        let at_end = match context.edge {
-            Some(Edge::Start) => false,
-            Some(Edge::End | Edge::Latest) => true,
-            None => context.follow_end && geometry.travel() - top <= 0.5,
-        };
+        let at_end = context.at_end(geometry, top);
         Some(Reading {
             subagent: context.subagent.clone(),
             geometry,
@@ -480,6 +476,18 @@ impl Memory {
             return true;
         }
         saved.shown_rows().any(|row| pending(&row.id))
+    }
+
+    /// Whether the reader is at the end of the main transcript, which they
+    /// then follow as it grows, or has yet to be shown it.
+    pub(super) fn follows_end(&self) -> bool {
+        self.0
+            .borrow()
+            .contexts
+            .iter()
+            .find(|context| context.subagent.is_none())
+            .and_then(|context| Some(context.at_end(context.geometry?, context.top?)))
+            .unwrap_or(true)
     }
 
     /// The rows in `context`'s viewport as it was last laid out: those the
@@ -1591,6 +1599,14 @@ impl Context {
         {
             geometry.viewport.height -= by;
             *top += by;
+        }
+    }
+    /// Whether a reader `top` down `geometry` is at the end, or on their way.
+    fn at_end(&self, geometry: Geometry, top: f32) -> bool {
+        match self.edge {
+            Some(Edge::Start) => false,
+            Some(Edge::End | Edge::Latest) => true,
+            None => self.follow_end && geometry.travel() - top <= 0.5,
         }
     }
     /// The saved rows that intersected the saved viewport.

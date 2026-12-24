@@ -3707,6 +3707,84 @@ impl Runtime {
         (!preview.is_empty()).then_some(Reply { verb, preview })
     }
 
+    /// Holds the line a result would add to a step the reader has in view
+    /// without one: it would push down the text they are reading. It is let
+    /// go once they have moved on, opened the row, or gone to the end, which
+    /// moves as the conversation grows anyway. Until then the row's mark says
+    /// that the step is done, and opening it shows the result.
+    ///
+    /// Called with the conversation as it was drawn, before what is new.
+    pub(super) fn hold_results_in_view(&mut self) {
+        // Rows that lost their presentation do not say what they showed.
+        if self.presentation_evicted {
+            return;
+        }
+        let mut held = HashMap::new();
+        if !self.scroll_memory.follows_end() {
+            let reading = self.scroll_memory.reading_rows(None);
+            for item in &self.snapshot.items {
+                let ran = matches!(
+                    item.content,
+                    ItemContent::Tool { .. } | ItemContent::Command { .. }
+                );
+                if !ran || !reading.contains(&item.id) {
+                    continue;
+                }
+                let places = self.steps_without_result(item);
+                if !places.is_empty() {
+                    held.insert(item.id.clone(), places);
+                }
+            }
+        }
+        let before = std::mem::replace(&mut self.held_results, held);
+        if before.is_empty() {
+            return;
+        }
+        let mut dirty = self.dirty_transcript_items.borrow_mut();
+        for (index, item) in self.snapshot.items.iter().enumerate() {
+            if before.contains_key(&item.id) && !self.held_results.contains_key(&item.id) {
+                dirty.mark_item(index);
+            }
+        }
+    }
+
+    /// The places of `item`'s steps that something may yet come back to, and
+    /// whose rows show nothing that did.
+    fn steps_without_result(&self, item: &chat::Item) -> Vec<Option<usize>> {
+        let cached = self
+            .cache
+            .get(super::row_cache_key(&self.parent_cache_keys, item));
+        let Some(coordinated) = cached.and_then(|cached| cached.coordination.as_deref()) else {
+            return Vec::new();
+        };
+        coordinated
+            .steps()
+            .iter()
+            .filter(|step| match step.reading.kind {
+                Kind::Spawn(_) | Kind::Message(_) => {
+                    self.result_held(item, step)
+                        || (!self.reports.contains_key(&item.id)
+                            && self
+                                .replied(
+                                    item,
+                                    step,
+                                    reported(item, step).0 == ToolStatus::Succeeded,
+                                )
+                                .is_none())
+                }
+                Kind::Plan(_) | Kind::Artifact(_) | Kind::Act(_) => false,
+            })
+            .map(|step| step.place)
+            .collect()
+    }
+
+    /// Whether what came back to `step` waits for the reader to move on.
+    fn result_held(&self, item: &chat::Item, step: &Step) -> bool {
+        self.held_results
+            .get(&item.id)
+            .is_some_and(|places| places.contains(&step.place))
+    }
+
     /// The words [`Self::reply`] previews.
     fn replied<'s>(
         &'s self,
@@ -3714,6 +3792,9 @@ impl Runtime {
         step: &'s Step,
         succeeded: bool,
     ) -> Option<&'s str> {
+        if self.result_held(item, step) {
+            return None;
+        }
         match self.step_report(item, step) {
             Some((_, reported)) => reported.message_preview.as_deref(),
             None if !succeeded => None,

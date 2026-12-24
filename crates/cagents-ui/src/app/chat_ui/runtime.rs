@@ -2052,6 +2052,7 @@ impl Runtime {
             pull_request_labels_built_from: None,
             turns: Revised::default(),
             reports: HashMap::new(),
+            held_results: HashMap::new(),
             selected_subagent: None,
             scroll_aliases: Default::default(),
             transcript_memo: Default::default(),
@@ -2281,6 +2282,7 @@ impl Runtime {
     /// Groups the installed snapshot's items again, for a change to what
     /// grouping reads beside them, carrying the reader's disclosures over.
     pub(in crate::app) fn regroup(&mut self) {
+        self.hold_results_in_view();
         let mut turns = self.transcript_turns(&self.snapshot);
         self.keep_folds_in_view(&mut turns, &self.snapshot.items);
         carry_step_disclosures(
@@ -3775,6 +3777,7 @@ impl Runtime {
 
     pub(in crate::app) fn note_disclosure_item(&mut self, item: &chat::Item) {
         if self.selected_subagent.is_none() {
+            self.held_results.remove(&item.id);
             let mut dirty = self.dirty_transcript_items.borrow_mut();
             if let Some(index) = self
                 .snapshot
