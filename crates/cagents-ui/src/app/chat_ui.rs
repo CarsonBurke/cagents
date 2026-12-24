@@ -179,6 +179,7 @@ use pull_request_labels::LabelSources;
 #[cfg(test)]
 pub(super) use test_helpers::*;
 mod continue_on;
+mod cut_off;
 mod disclosure;
 mod edits;
 mod failed_reply;
@@ -4318,6 +4319,9 @@ pub(super) struct Runtime {
     /// Whether the person was having the conversation continue on another
     /// account when the pane was last drawn, which sends nothing again.
     continuing: std::cell::Cell<bool>,
+    /// How the chat was cut off, by the daemon's word when the pane was last
+    /// drawn, until it goes on or the person says it is done.
+    cut_off: std::cell::RefCell<Option<cut_off::CutOff>>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
     sign_in_check: Option<auth_recovery::Check>,
