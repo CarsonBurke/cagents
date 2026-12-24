@@ -56,8 +56,11 @@ fn a_row_says_what_the_command_runs_on_or_asks_for() {
         subject: Some(open(SubjectKind::PullRequest, "42")),
     };
     let review = summary("Review", Accepts::PullRequest, None);
-    assert_eq!(detail(&review, &here), "PR #42");
-    assert_eq!(detail(&review, &Context::default()), "Needs a pull request");
+    assert_eq!(detail(&review, &here, &here), "PR #42");
+    assert_eq!(
+        detail(&review, &Context::default(), &Context::default()),
+        "Needs a pull request"
+    );
     let linked = Context {
         subject: Some(open(
             SubjectKind::PullRequest,
@@ -65,23 +68,33 @@ fn a_row_says_what_the_command_runs_on_or_asks_for() {
         )),
         ..here.clone()
     };
-    assert_eq!(detail(&review, &linked), "PR acme/other#9");
+    assert_eq!(detail(&review, &linked, &linked), "PR acme/other#9");
+    // One of another project than the selected one is named with it.
+    let elsewhere = Context {
+        project: Some("/work/docs".into()),
+        label: Some("docs".into()),
+        ..here.clone()
+    };
+    assert_eq!(detail(&review, &elsewhere, &here), "PR #42 · docs");
     let triage = summary("Triage", Accepts::Issue, Some("Focus"));
     assert_eq!(
-        detail(&triage, &here),
+        detail(&triage, &here, &here),
         "Needs an issue · Asks for \u{201c}Focus\u{201d}"
     );
     let tidy = summary("Tidy", Accepts::Nothing, None);
-    assert_eq!(detail(&tidy, &here), "app · main");
+    assert_eq!(detail(&tidy, &here, &here), "app · main");
     let ask = summary("Ask", Accepts::Nothing, Some("Question"));
     assert_eq!(
-        detail(&ask, &here),
+        detail(&ask, &here, &here),
         "app · main · Asks for \u{201c}Question\u{201d}"
     );
     // With no project selected, the row says that it needs one.
-    assert_eq!(detail(&tidy, &Context::default()), "Needs a project");
     assert_eq!(
-        detail(&ask, &Context::default()),
+        detail(&tidy, &Context::default(), &Context::default()),
+        "Needs a project"
+    );
+    assert_eq!(
+        detail(&ask, &Context::default(), &Context::default()),
         "Needs a project · Asks for \u{201c}Question\u{201d}"
     );
     // A project with no name to show yet leaves what the command does.
@@ -91,7 +104,7 @@ fn a_row_says_what_the_command_runs_on_or_asks_for() {
         label: None,
         ..here
     };
-    assert_eq!(detail(&tidy, &unnamed), "Tidies the workspace");
+    assert_eq!(detail(&tidy, &unnamed, &unnamed), "Tidies the workspace");
 }
 
 #[test]
@@ -181,6 +194,46 @@ fn an_open_link_waits_for_its_project() {
     let _ = app.update_palette(super::super::Action::OpenCommands);
     assert!(matches!(flow(&app).stage, Stage::Asking(None)));
     assert_eq!(flow(&app).subject, link);
+}
+
+/// A link kept until its project is opened outlives its window, and never
+/// takes the place of the pull request the command's row names.
+#[test]
+fn a_kept_link_gives_way_to_the_pull_request_open_here() {
+    let review = Chosen::from_summary(&summary("Review", Accepts::PullRequest, None));
+    let link = "https://github.com/acme/other/pull/9";
+    let on = |value: &str| Context {
+        project: Some("/work/app".into()),
+        subject: Some(open(SubjectKind::PullRequest, value)),
+        ..Context::default()
+    };
+    let nothing_open = Context {
+        project: Some("/work/app".into()),
+        ..Context::default()
+    };
+    let mut kept = Flow::new(review.clone(), on(link));
+    kept.stage = Stage::Refused(RunError::UnknownRepository {
+        repository: GitHubRepoKey::new("github.com", None, "acme", "other").unwrap(),
+    });
+    let unsent = kept.unsent();
+    kept.ask_again();
+    assert_eq!(kept.unsent(), unsent);
+    assert_eq!(
+        unsent.subject,
+        Some((SubjectKind::PullRequest, link.into()))
+    );
+    assert!(kept.goes_on_in(&nothing_open));
+    assert!(kept.goes_on_in(&on(link)));
+    assert!(!kept.goes_on_in(&on("48")));
+
+    let mut later = Flow::new(review.clone(), nothing_open);
+    assert_eq!(later.take_up(unsent.clone()), None);
+    assert_eq!(later.subject, link);
+
+    let mut beside = Flow::new(review, on("48"));
+    assert_eq!(beside.take_up(unsent.clone()), Some(unsent));
+    assert_eq!(beside.subject, "48");
+    assert!(!beside.typed());
 }
 
 #[test]
