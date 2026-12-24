@@ -272,6 +272,12 @@ pub enum Replaced {
         chosen: String,
         used: Option<String>,
     },
+    /// The effort chosen for `model`, which starts at its default instead.
+    Effort {
+        provider: Provider,
+        model: String,
+        chosen: String,
+    },
     /// `used` is the draft mode it starts in instead, or `None` where the
     /// person has to choose one.
     Permission {
@@ -282,7 +288,7 @@ pub enum Replaced {
 }
 
 impl Replaced {
-    /// What was replaced, and by what: "Codex no longer offers gpt-5.2, so
+    /// What was replaced, and by what: "Codex doesn't list gpt-5.2, so
     /// this chat uses its default, GPT-5.5."
     pub fn sentence(&self) -> String {
         match self {
@@ -301,10 +307,18 @@ impl Replaced {
                     .map(|used| format!(", {used}"))
                     .unwrap_or_default();
                 format!(
-                    "{} no longer offers {chosen}, so this chat uses its default{used}.",
+                    "{} doesn't list {chosen}, so this chat uses its default{used}.",
                     provider.label()
                 )
             }
+            Self::Effort {
+                provider,
+                model,
+                chosen,
+            } => format!(
+                "{} doesn't list {chosen} effort for {model}, so this chat uses its default effort.",
+                provider.label()
+            ),
             Self::Permission {
                 provider,
                 chosen,
@@ -1188,7 +1202,7 @@ mod tests {
         };
         assert_eq!(
             model.sentence(),
-            "Codex no longer offers gpt-5.2, so this chat uses its default, GPT-5.5."
+            "Codex doesn't list gpt-5.2, so this chat uses its default, GPT-5.5."
         );
         let permission = |used: Option<&str>| {
             Replaced::Permission {

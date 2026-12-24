@@ -76,8 +76,48 @@ fn a_new_agent_starts_on_the_chosen_model_effort_and_mode() {
     assert_eq!(spec.permission_mode.as_deref(), Some("acceptEdits"));
 }
 
+/// An effort the model doesn't take is dropped alone, and said.
 #[test]
-fn what_the_account_no_longer_offers_gives_way_and_is_said() {
+fn an_effort_the_model_does_not_take_gives_way_and_is_said() {
+    let home = tempfile::tempdir().unwrap();
+    let account = claude(home.path(), "{}");
+    let starting = Starting {
+        mode: false,
+        ..everything(chosen(Provider::Claude, Some("opus"), None))
+    };
+    let mut catalog = catalog(&["sonnet", "opus"]);
+    catalog.catalog.models[1].reasoning = vec!["low".into()];
+    let mut spec = spec(Provider::Claude, home.path());
+    starting.name_model(&mut spec);
+    let replaced = starting
+        .settle(&mut spec, &account, Some(&catalog))
+        .unwrap();
+    assert_eq!(spec.model.as_deref(), Some("opus"));
+    assert_eq!(spec.reasoning_effort, None);
+    let said: Vec<_> = replaced.iter().map(Replaced::sentence).collect();
+    assert_eq!(
+        said,
+        ["Claude Code doesn't list high effort for opus, so this chat uses its default effort."]
+    );
+}
+
+/// With no list of the account's own to go by, what the person chose is
+/// passed on rather than swapped.
+#[test]
+fn a_default_no_list_speaks_against_is_kept() {
+    let home = tempfile::tempdir().unwrap();
+    let account = claude(home.path(), "{}");
+    let starting = everything(chosen(Provider::Claude, Some("opus-old"), None));
+    let mut spec = spec(Provider::Claude, home.path());
+    starting.name_model(&mut spec);
+    let replaced = starting.settle(&mut spec, &account, None).unwrap();
+    assert!(replaced.is_empty(), "{replaced:?}");
+    assert_eq!(spec.model.as_deref(), Some("opus-old"));
+    assert_eq!(spec.reasoning_effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn what_the_account_does_not_offer_gives_way_and_is_said() {
     let home = tempfile::tempdir().unwrap();
     let account = claude(
         home.path(),

@@ -85,9 +85,10 @@ impl Starting {
         }
     }
 
-    /// Settles the rest for `account`, which lists `catalog`: what it no
-    /// longer offers gives way, and is returned to be said. Refused where
-    /// the chosen permission mode is gone and nothing stricter is left.
+    /// Settles the rest for `account`, which itself lists `catalog`, or has
+    /// no recent list: what it doesn't offer gives way, and is returned to
+    /// be said. Refused where the chosen permission mode is gone and nothing
+    /// stricter is left.
     pub(super) fn settle(
         &self,
         spec: &mut Spec,
@@ -100,16 +101,23 @@ impl Starting {
             let chosen = self.defaults.model(provider, catalog);
             spec.model = chosen.model.map(str::to_owned);
             if self.effort {
-                spec.reasoning_effort = chosen
+                let effort = chosen
                     .model
-                    .zip(chosen.reasoning)
-                    .filter(|(model, effort)| {
-                        valid_reasoning_effort(effort)
-                            && catalog.is_none_or(|catalog| {
-                                catalog.takes_reasoning(provider, model, effort)
-                            })
-                    })
-                    .map(|(_, effort)| effort.to_owned());
+                    .zip(self.defaults.model(provider, None).reasoning)
+                    .filter(|(_, effort)| valid_reasoning_effort(effort));
+                let taken = effort.filter(|(model, effort)| {
+                    catalog.is_none_or(|catalog| catalog.takes_reasoning(provider, model, effort))
+                });
+                spec.reasoning_effort = taken.map(|(_, effort)| effort.to_owned());
+                if taken.is_none()
+                    && let Some((model, effort)) = effort
+                {
+                    replaced.push(Replaced::Effort {
+                        provider,
+                        model: model.to_owned(),
+                        chosen: effort.to_owned(),
+                    });
+                }
             }
             if let Some(dropped) = chosen.dropped {
                 replaced.push(Replaced::Model {
