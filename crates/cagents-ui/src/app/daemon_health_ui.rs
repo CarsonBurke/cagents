@@ -473,11 +473,10 @@ async fn prepare(device: Option<&crate::device::Device>) -> Result<PreparedTarge
             // running only needs starting, which this window's bridge does.
             Err(error) => {
                 let missing = tokio::task::spawn_blocking(|| {
-                    crate::device::existing_socket_path().is_ok_and(|socket| {
-                        socket.is_some_and(|socket| {
-                            crate::control::ControlClient::connect(&socket).is_err()
-                        })
-                    }) && crate::device::existing_daemon_missing()
+                    let window = crate::device::registry().primary();
+                    window.existing_socket_path().is_ok_and(|socket| {
+                        crate::control::ControlClient::connect(&socket).is_err()
+                    }) && window.existing_daemon_missing()
                 })
                 .await
                 .unwrap_or(false);
