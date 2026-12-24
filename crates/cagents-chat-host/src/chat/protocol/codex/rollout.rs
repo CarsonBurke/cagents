@@ -1617,7 +1617,8 @@ fn agent_message(payload: &Value) -> Option<(Role, ItemContent)> {
 /// An McpToolCall supersedes raw names ending in "__" + its tool name,
 /// with or without an mcp__ prefix. RawTurn handles these additional rules.
 /// Every other name, including update_plan and sleep, has no superseding
-/// kind. Keeping an unknown call twice is safer than hiding work that no item describes.
+/// kind. Keeping an unknown call twice is safer than hiding work that no
+/// item describes.
 fn superseded_by(raw_name: &str) -> Option<Recorded> {
     match raw_name {
         "shell" | "container.exec" | "local_shell" | "shell_command" | "exec_command" | "exec"
