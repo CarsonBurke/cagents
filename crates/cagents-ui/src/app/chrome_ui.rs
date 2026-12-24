@@ -1,3 +1,4 @@
+use super::notice_row::Source;
 use super::*;
 use crate::interaction::tooltip;
 
@@ -164,6 +165,8 @@ pub(super) struct State {
     /// after the last notice went: long enough to learn whether it held the
     /// keyboard, which would otherwise go nowhere with it.
     retiring_notice_control: Option<NoticeSeverity>,
+    /// Which notices' details are shown whole.
+    pub(super) notice_details: super::notice_details::State,
 }
 
 #[cfg(test)]
@@ -540,6 +543,13 @@ const NOTICES_CONTROL_ID: &str = "chrome.notices";
 pub(super) const RENAME_INPUT: &str = "chrome.rename.input";
 pub(super) const RENAME_WIDTH: f32 = 400.0;
 const RETIRING_NOTICES_ID: &str = "chrome.notices.retiring";
+/// What Notices keeps free around its notices, beside the scrollbar's rail.
+pub(super) const NOTICES_LIST_PADDING: iced::Padding = iced::Padding {
+    top: 0.0,
+    right: 6.0,
+    bottom: 6.0,
+    left: 6.0,
+};
 const NOTICES_CLOSE_ID: &str = "chrome.notices.close";
 const NOTICES_DISMISS_ALL_ID: &str = "chrome.notices.dismiss";
 
@@ -614,6 +624,10 @@ pub(super) fn notice_retry_close_id(id: u64) -> String {
 
 pub(super) fn notice_device_copy_id(id: u64, choice: &str) -> String {
     format!("chrome.notices.device-copy.{choice}.{id}")
+}
+
+pub(super) fn notice_open_pane_id(id: u64) -> String {
+    format!("chrome.notices.open-pane.{id}")
 }
 
 fn notice_copy_id(id: u64) -> String {
@@ -725,22 +739,34 @@ impl Cagents {
                 ring.extend(
                     self.stop_notices()
                         .into_iter()
-                        .flat_map(|(_, notice)| notice.focus_ids())
+                        .flat_map(|(id, notice)| {
+                            let source = Source::Stop(id);
+                            notice.focus_ids(source, self.chrome_ui.notice_details.open(source))
+                        })
                         .map(Cow::Owned),
                 );
-                // Each notice's Dismiss, then, under it, what it offers and
-                // the copy control of the command it ends with.
+                // Each notice's Dismiss, then, under it, what it offers, the
+                // copy control of the command it ends with and the control
+                // for the rest of its details.
+                let details_control = |entry: &LoggedNotice| {
+                    let source = Source::Logged(entry.id);
+                    self.chrome_ui
+                        .notice_details
+                        .open(source)
+                        .map(|_| Cow::Owned(super::notice_details::control_id(source)))
+                };
                 for listed in &listed {
                     let entry = match listed {
                         Listed::One(entry) => *entry,
                         Listed::Joined(joined) => {
                             ring.push(Cow::Owned(notice_dismiss_id(joined[0].id)));
+                            ring.extend(details_control(joined[0]));
                             continue;
                         }
                     };
                     ring.push(Cow::Owned(notice_dismiss_id(entry.id)));
                     ring.extend(
-                        self.logged_actions(entry)
+                        self.entry_actions(entry)
                             .into_iter()
                             .map(|action| Cow::Owned(action.id)),
                     );
@@ -750,6 +776,7 @@ impl Cagents {
                     if super::command_text::trailing_command(&entry.notice.message).is_some() {
                         ring.push(Cow::Owned(notice_copy_id(entry.id)));
                     }
+                    ring.extend(details_control(entry));
                 }
                 // In the order the notices draw them: the lane's own notice,
                 // then the refused writes. Only one of them offers a retry.
@@ -857,6 +884,19 @@ impl Cagents {
         };
         self.chrome_ui.focus_index = index;
         self.focus_popup_control(ring)
+    }
+
+    /// Counts Tab in the notices popup from the control `id`, which the
+    /// reader has just pressed.
+    pub(super) fn hold_notice_control(&mut self, id: &str) {
+        if self.chrome_ui.popup == Some(Popup::Notices)
+            && let Some(index) = self
+                .popup_focus_ring(Popup::Notices)
+                .iter()
+                .position(|control| control == id)
+        {
+            self.chrome_ui.focus_index = index;
+        }
     }
 
     /// Focuses the ring's control at `focus_index`, or its last one when the
@@ -1926,16 +1966,26 @@ impl Cagents {
         ))
     }
 
+    /// Whether what a notice offers and its details go under its Dismiss,
+    /// across the notice's whole width.
+    pub(super) fn notice_has_footer(&self, entry: &LoggedNotice) -> bool {
+        super::command_text::trailing_command(&entry.notice.message).is_some()
+            || matches!(
+                &entry.notice.key,
+                Some(NoticeKey::UpdateVerification(job_id))
+                    if !self.update_notice_focus_ids(entry.id, job_id).is_empty()
+            )
+    }
+
     /// The Notices popup's content: the heading with its
     /// controls, over the notices, newest first.
     pub(super) fn notices_list(&self) -> Element<'_, Message> {
         let mut notices = Vec::with_capacity(self.notices.len() + 1);
         notices.extend(self.terminal_save_notice_views());
-        notices.extend(
-            self.stop_notices()
-                .into_iter()
-                .map(|(_, notice)| notice.view()),
-        );
+        notices.extend(self.stop_notices().into_iter().map(|(id, notice)| {
+            let source = Source::Stop(id);
+            notice.view(source, self.chrome_ui.notice_details.open(source))
+        }));
         let listed = self.listed_notices();
         let dismissible = !listed.is_empty();
         for listed in listed {
@@ -1959,12 +2009,9 @@ impl Cagents {
                 None => lines.push(super::notice_body(&entry.notice.message)),
             }
             let mut extra = Vec::new();
-            extra.extend(actions_view(self.logged_actions(entry)));
-            let mut has_update_disclosure = false;
+            extra.extend(actions_view(self.entry_actions(entry)));
             if let Some(NoticeKey::UpdateVerification(job_id)) = &entry.notice.key {
-                let disclosure = self.update_notice_disclosure_views(entry.id, job_id);
-                has_update_disclosure = !disclosure.is_empty();
-                extra.extend(disclosure);
+                extra.extend(self.update_notice_disclosure_views(entry.id, job_id));
             }
             if let Some(trailing) = &trailing {
                 extra.push(super::notice_command(
@@ -1973,7 +2020,12 @@ impl Cagents {
                 ));
             }
             if let Some(details) = &entry.notice.details {
-                extra.push(super::notice_surface_details(details));
+                let source = Source::Logged(entry.id);
+                extra.extend(super::notice_details::view(
+                    source,
+                    details,
+                    self.chrome_ui.notice_details.open(source),
+                ));
             }
             if entry.repeats > 1 {
                 extra.push(super::notice_detail(format!(
@@ -1981,7 +2033,7 @@ impl Cagents {
                     entry.repeats
                 )));
             }
-            let footer = if trailing.is_some() || has_update_disclosure {
+            let footer = if self.notice_has_footer(entry) {
                 Some(
                     widget::column::with_children(std::mem::take(&mut extra))
                         .spacing(space::XS)
@@ -2086,7 +2138,7 @@ impl Cagents {
                             // Each notice ends in a Dismiss control on
                             // its right edge, which the floating thumb
                             // would otherwise cover.
-                            .padding(design::with_vertical_rail(iced::Padding::new(6.0).top(0.0))),
+                            .padding(design::with_vertical_rail(NOTICES_LIST_PADDING)),
                     )
                     .direction(iced::widget::scrollable::Direction::Vertical(
                         design::scrollbar(),
