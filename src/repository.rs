@@ -943,6 +943,9 @@ pub struct StatusSnapshot {
     /// This read deliberately skipped untracked files; zero is not authoritative.
     #[serde(default)]
     pub untracked_omitted: bool,
+    /// They were asked for, and there are too many to list.
+    #[serde(default)]
+    pub untracked_overflow: bool,
     pub head: HeadState,
     pub tracking: TrackingState,
     pub dirty: DirtyState,

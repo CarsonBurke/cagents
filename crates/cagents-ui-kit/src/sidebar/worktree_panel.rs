@@ -2566,14 +2566,14 @@ fn changes_section<'a>(
         })));
     if source.groups().iter().all(ChangeGroup::is_empty) {
         column = column.push(design::caption(
-            // Under a banner that asks for a commit, "clean" would read as
-            // nothing left to do.
-            if source.operation.is_some() {
-                "No changes in the working tree."
-            } else if state.section_expanded(PanelSection::Untracked) {
-                "Working tree clean."
-            } else {
+            if source.untracked_overflow || !state.section_expanded(PanelSection::Untracked) {
                 "No tracked changes."
+            } else if source.operation.is_some() {
+                // Under a banner that asks for a commit, "clean" would read
+                // as nothing left to do.
+                "No changes in the working tree."
+            } else {
+                "Working tree clean."
             },
         ));
         // With nothing to commit the commit box is gone, but the last commit
@@ -2602,7 +2602,9 @@ fn changes_section<'a>(
         // A collapsed untracked group remains discoverable because its
         // snapshot omits the walk. Hide a measured empty group instead of
         // spending two rows announcing that there are no files.
+        let overflow = group.area == ChangeArea::Untracked && source.untracked_overflow;
         if group.is_empty()
+            && !overflow
             && (group.area != ChangeArea::Untracked
                 || state.section_expanded(PanelSection::Untracked))
         {
@@ -2610,7 +2612,7 @@ fn changes_section<'a>(
         }
         let section = PanelSection::for_area(group.area);
         let expanded = state.section_expanded(section);
-        let actions = expanded.then(|| {
+        let actions = (expanded && !overflow).then(|| {
             // Bulk commands materialize the complete group when activated.
             widget::container(widget::row::with_children(
                 group_commands_scoped(source, group, modal_open, scope)
@@ -2633,13 +2635,18 @@ fn changes_section<'a>(
             // A count matters most while the rows are not drawn: a bare
             // "Unstaged" does not say it is folding forty files away. A
             // folded Untracked group was not walked, so it has no count.
-            (group.area != ChangeArea::Untracked || expanded)
+            (group.area != ChangeArea::Untracked || expanded && !overflow)
                 .then(|| RowCount::exact(group.rows().len())),
             expanded,
             modal_open,
             actions,
             || {
-                if group.is_empty() {
+                if overflow {
+                    design::caption(
+                        "Too many files to list. If they don't belong in the repository, add their folder to .gitignore.",
+                    )
+                    .into()
+                } else if group.is_empty() {
                     let noun = match group.area {
                         ChangeArea::Conflict => "conflicted files",
                         ChangeArea::Staged => "staged changes",
