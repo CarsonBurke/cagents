@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::{fs_safety::FileRevision, terminal_ipc::capabilities::Capability};
 
 /// The named operation is required on every save, including the first.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     Read {
         root: PathBuf,
@@ -38,7 +38,7 @@ pub struct Loaded {
     pub revision: Option<FileRevision>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Saved {
     pub revision: Option<FileRevision>,
     pub durability_error: Option<String>,

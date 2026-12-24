@@ -1676,3 +1676,75 @@ fn a_streamed_answer_shows_the_linked_pictures_the_whole_one_does() {
         }
     }
 }
+
+/// How deep lists and quotes nest in `items`, and the text of the innermost.
+fn nesting(items: &[Item]) -> (usize, String) {
+    let inner = match items.last() {
+        Some(Item::Quote(items)) => items,
+        Some(Item::List { bullets, .. }) => match bullets.last() {
+            Some(Bullet::Point { items } | Bullet::Task { items, .. }) => items,
+            None => return (1, String::new()),
+        },
+        Some(Item::Paragraph(text)) => return (0, text.plain().to_string()),
+        _ => return (0, String::new()),
+    };
+    let (depth, text) = nesting(inner);
+    (depth + 1, text)
+}
+
+/// Dropping an item recurses into what it holds, so a message nested without
+/// end would end the application.
+#[test]
+fn nesting_past_the_limit_is_shown_as_typed() {
+    for marker in ["> ", "+ ", "1. ", "> + "] {
+        let levels = marker.split_whitespace().count();
+        let source = super::super::markdown_source::rewrite(&format!(
+            "{}deep <b> *text*\n\nAfter\n",
+            marker.repeat(20_000)
+        ));
+        let content = Content::parse(&source);
+        let items = content.items();
+        assert_eq!(items.len(), 2, "{marker:?}");
+        let (depth, text) = nesting(&items[..1]);
+        assert_eq!(depth, MAX_NESTING, "{marker:?}");
+        let rest = marker.repeat(20_000 - MAX_NESTING / levels);
+        assert!(
+            text == format!("{rest}deep <b> *text*"),
+            "{marker:?} ends in {:?}",
+            &text[text.len().saturating_sub(40)..]
+        );
+        assert!(matches!(&items[1], Item::Paragraph(text) if &*text.plain() == "After"));
+    }
+
+    let mut streamed = Content::new();
+    for _ in 0..200 {
+        streamed.push_str("> ");
+    }
+    streamed.push_str("deep");
+    let (depth, text) = nesting(streamed.items());
+    assert_eq!(depth, MAX_NESTING);
+    assert_eq!(text, format!("{}deep", "> ".repeat(200 - MAX_NESTING)));
+}
+
+#[test]
+fn a_list_goes_on_after_what_it_nests_past_the_limit() {
+    let outer = "> ".repeat(MAX_NESTING - 1);
+    let content = Content::parse(&format!("{outer}+ one\n{outer}  + two\n{outer}+ three\n"));
+    let mut items = content.items();
+    while let [Item::Quote(inner)] = items {
+        items = inner;
+    }
+    let [Item::List { bullets, .. }] = items else {
+        panic!("a list within the quotes: {items:?}");
+    };
+    let shown: Vec<_> = bullets
+        .iter()
+        .map(|bullet| match bullet {
+            Bullet::Point { items } | Bullet::Task { items, .. } => shown_items(items)
+                .into_iter()
+                .map(|(text, ..)| text)
+                .collect::<Vec<_>>(),
+        })
+        .collect();
+    assert_eq!(shown, [vec!["one", "+ two"], vec!["three"]]);
+}

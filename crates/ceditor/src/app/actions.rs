@@ -330,7 +330,7 @@ impl Editor {
     /// settings writer, which read and *migrated* settings.toml on the way —
     /// so expanding a folder silently rewrote the user's preferences file.
     pub(super) fn capture_session_save(&mut self) -> Option<PreferenceSave> {
-        if self.exiting || self.restoring_session || !self.settings_writable || !self.owns_session {
+        if self.exiting || self.restoring_session || !self.owns_session {
             return None;
         }
         let session = self.session();
@@ -351,7 +351,7 @@ impl Editor {
     /// Shutdown has no later frame to deliver an acknowledgment on, so the
     /// final navigation write is the one place this blocks.
     pub(super) fn save_session_now(&mut self) {
-        if self.exiting || self.restoring_session || !self.settings_writable || !self.owns_session {
+        if self.exiting || self.restoring_session || !self.owns_session {
             return;
         }
         // A matching captured snapshot may still be waiting in the blocking
@@ -2213,7 +2213,7 @@ impl Editor {
         }
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                Index::new(&RepositoryService::system("git"))
+                Index::new(&changing_git())
                     .apply_index_patch(&request, &CancellationToken::default())
             })
             .await
@@ -2336,7 +2336,7 @@ impl Editor {
         cosmic::task::future(async move {
             let refused = selection.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let service = RepositoryService::system("git");
+                let service = changing_git();
                 let token = CancellationToken::default();
                 if stage {
                     Index::new(&service).stage(
@@ -2447,11 +2447,10 @@ impl Editor {
             return Task::none();
         };
         cosmic::task::future(async move {
-            let result =
-                tokio::task::spawn_blocking(move || run(&RepositoryService::system("git"), &root))
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result.map_err(|error| error.to_string()));
+            let result = tokio::task::spawn_blocking(move || run(&changing_git(), &root))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result.map_err(|error| error.to_string()));
             report(result)
         })
     }

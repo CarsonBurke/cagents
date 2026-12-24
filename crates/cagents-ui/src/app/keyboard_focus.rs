@@ -1179,7 +1179,20 @@ impl Cagents {
         {
             return (self.dispatch(message), Projection::Full);
         }
-        if !captured && let Some(task) = self.chat_scroll_key(&event) {
+        // A pane's one-line fields, such as Find's, capture every key they are
+        // given, those they do nothing with too.
+        let in_field_of_pane = || {
+            chat_ui::own_message_key(&event).is_some()
+                && !self.input_focus.input_trace.keyboard(&event).in_field()
+                && !workspace_widget::is_global_shortcut_press(
+                    &event,
+                    &self.settings.keyboard_shortcuts,
+                    self.pressed_pane(&event),
+                )
+        };
+        if (!captured || in_field_of_pane())
+            && let Some(task) = self.chat_scroll_key(&event)
+        {
             return (task, Projection::Full);
         }
         // The arrows walk the candidates, Space selects one and Enter opens
@@ -1244,6 +1257,18 @@ impl Cagents {
             }
             Some(workspace_widget::GlobalShortcut::QuickChat) => {
                 (self.open_quick_chat(), self.palette_projection())
+            }
+            // Held down it would go on through files nobody has read.
+            Some(
+                command @ (workspace_widget::GlobalShortcut::ReviewNextChange
+                | workspace_widget::GlobalShortcut::ReviewPreviousChange),
+            ) if matches!(event, keyboard::Event::KeyPressed { repeat: true, .. })
+                && self.workspace.focused().is_some_and(|card| {
+                    let forward = command == workspace_widget::GlobalShortcut::ReviewNextChange;
+                    self.file_past_changes(card, forward).is_some()
+                }) =>
+            {
+                (Task::none(), Projection::Unchanged)
             }
             Some(command) => {
                 let modifiers = match event {

@@ -244,6 +244,84 @@ mod tests {
         assert!(identity.has_fingerprint());
     }
 
+    /// What a restart does to a volume, without one: attached again after
+    /// another, it gets another device number.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "attaches disk images; scripts/test-macos runs it"]
+    fn a_reattached_volume_keeps_its_folder() {
+        use std::ffi::OsStr;
+
+        fn hdiutil(arguments: &[&OsStr]) {
+            let status = std::process::Command::new("/usr/bin/hdiutil")
+                .args(arguments)
+                .status()
+                .unwrap();
+            assert!(status.success(), "hdiutil {arguments:?}");
+        }
+        struct Attached(std::path::PathBuf);
+        impl Drop for Attached {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("/usr/bin/hdiutil")
+                    .args(["detach", "-quiet", "-force"])
+                    .arg(&self.0)
+                    .status();
+            }
+        }
+        let fixture = crate::fixture_tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let attach = |name: &str| {
+            let mount = root.join(name);
+            std::fs::create_dir_all(&mount).unwrap();
+            hdiutil(&[
+                "attach".as_ref(),
+                "-quiet".as_ref(),
+                "-nobrowse".as_ref(),
+                "-mountpoint".as_ref(),
+                mount.as_os_str(),
+                root.join(format!("{name}.dmg")).as_os_str(),
+            ]);
+            Attached(mount)
+        };
+        for name in ["project", "other"] {
+            hdiutil(&[
+                "create".as_ref(),
+                "-quiet".as_ref(),
+                "-size".as_ref(),
+                "40m".as_ref(),
+                "-fs".as_ref(),
+                "APFS".as_ref(),
+                "-volname".as_ref(),
+                name.as_ref(),
+                root.join(format!("{name}.dmg")).as_os_str(),
+            ]);
+        }
+
+        let project = attach("project");
+        let folder = project.0.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let mut saved = Identity::capture(&open(&folder).unwrap()).unwrap();
+        assert!(saved.has_fingerprint());
+        drop(project);
+        let other = attach("other");
+        let project = attach("project");
+
+        let found = Identity::capture(&open(&folder).unwrap()).unwrap();
+        assert_ne!(saved.raw.device, found.raw.device, "not renumbered");
+        assert!(!saved.matches(&found), "one boot never renumbers a folder");
+        saved.fingerprint.as_mut().unwrap().boot = BootId::new("previous");
+        assert!(saved.matches(&found));
+
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let mut replaced = Identity::capture(&open(&folder).unwrap()).unwrap();
+        assert!(!saved.matches(&replaced));
+        // Even one given the old folder's inode number.
+        replaced.raw.inode = saved.raw.inode;
+        assert!(!saved.matches(&replaced));
+        drop((project, other));
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_renumbered_target_passes_its_current_identity_to_the_precheck() {

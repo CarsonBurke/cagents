@@ -128,6 +128,15 @@ impl State {
         self.cancel_navigation();
         self.whole.stay();
     }
+    /// Nothing is looked for any more. A reader who was going to no match goes
+    /// on to wherever else they are going.
+    fn end_search(&mut self) {
+        if self.pending.is_some() {
+            self.cancel();
+        }
+        self.moved.store(true, Ordering::Release);
+        self.whole.clear();
+    }
     pub(super) fn cancel_all(&mut self) {
         self.search.fetch_add(1, Ordering::AcqRel);
         self.raw.cancel();
@@ -997,6 +1006,7 @@ impl Cagents {
             retry: ask.retry,
             known: runtime.find_navigation.whole.known().map(str::to_owned),
             words,
+            message: None,
         };
         cosmic::task::future(async move {
             if !ask.after.is_zero() {
@@ -1767,8 +1777,7 @@ impl Runtime {
                 self.find_matches.edit().clear();
             }
             self.find_index = 0;
-            self.find_navigation.cancel();
-            self.find_navigation.whole.clear();
+            self.find_navigation.end_search();
             return;
         }
         let mut stamp = raw_stamp(self);

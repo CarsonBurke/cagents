@@ -51,6 +51,7 @@ mod device_load_ui;
 mod device_mirrors;
 mod device_reconnect;
 mod device_refusals;
+mod device_source_watch;
 mod device_statuses;
 mod device_ui;
 mod device_update_ui;
@@ -1952,9 +1953,7 @@ impl Application for Cagents {
                 _ => None,
             };
             if let Some(terminal) = terminal {
-                app.terminal_recovery
-                    .pending_handoffs
-                    .insert(terminal.id, terminal.clone());
+                app.terminal_recovery.owe_handoff(terminal);
             }
         }
         app.refresh_sidebar_channels();

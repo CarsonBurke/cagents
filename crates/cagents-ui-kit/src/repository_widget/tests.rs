@@ -1319,6 +1319,196 @@ fn commit_only_paths_open_read_only_and_keep_rename_identity_for_retry() {
     );
 }
 
+/// Opens `path` as a push or a click does, and answers with what Git read.
+fn read_committed(
+    runtime: &mut RepositoryRuntime,
+    card: CardId,
+    path: &str,
+    basis: &DiffBasis,
+    (before, after): (&str, &str),
+) {
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse(path).unwrap(),
+        old_path: None,
+        basis: basis.clone(),
+    }));
+    let model = crate::diff_view::build_diff(before, after);
+    runtime.set_diff_state(basis.clone(), DiffState::ready(staged_text_diff(model)));
+}
+
+pub(super) fn numbered(lines: std::ops::RangeInclusive<u32>) -> String {
+    lines.map(|line| format!("line {line}\n")).collect()
+}
+
+/// The text of the first row on screen.
+pub(super) fn top_text(runtime: &RepositoryRuntime) -> String {
+    let Some(diff_layout::Anchor::Row { row, .. }) = runtime.current_diff_viewport().row else {
+        panic!("a row is at the top");
+    };
+    let row = &runtime.diff_model().unwrap().inline_rows[row];
+    let line = row.new_line.expect("a line of the new side") as usize;
+    runtime
+        .diff_model()
+        .unwrap()
+        .after
+        .lines()
+        .nth(line - 1)
+        .unwrap()
+        .to_owned()
+}
+
+/// A push to a pull request opens the file being read against another head.
+/// The reader stays on their line, whose number the push may have changed.
+#[test]
+fn another_head_of_the_file_on_screen_keeps_the_line() {
+    let card = CardId::new();
+    let head = |head, merge_base| DiffBasis::PullRequest {
+        number: 12,
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(head),
+        merge_base: fixture_oid(merge_base),
+    };
+    let new = numbered(1..=200);
+    let pushed = format!("pushed 1\npushed 2\n{new}");
+    let old = new.replace("line 90\n", "was 90\n");
+    let base = old.replace("line 10\n", "was 10\n");
+    // A new file, whose rows all are additions, a changed one, and ones whose
+    // base moved as well.
+    for (before, then) in [
+        ("", ""),
+        (&*old, &*old),
+        (&*old, &*base),
+        (&*old, "other\n"),
+    ] {
+        let (mut runtime, _) = diff_runtime(card);
+        read_committed(&mut runtime, card, "read.txt", &head(1, 9), (before, &new));
+        super::test_support::read_line(&mut runtime, card, 120);
+        assert_eq!(top_text(&runtime), "line 120");
+
+        drop(runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: RepoPath::parse("read.txt").unwrap(),
+            old_path: None,
+            basis: head(2, 8),
+        }));
+        assert_eq!(top_text(&runtime), "line 120", "the rows stay meanwhile");
+        assert!(
+            !runtime.shows_comparison(),
+            "and do not pass for the new ones"
+        );
+        let model = crate::diff_view::build_diff(then, &pushed);
+        runtime.set_diff_state(head(2, 8), DiffState::ready(staged_text_diff(model)));
+        assert_eq!(top_text(&runtime), "line 120");
+        assert_eq!(
+            runtime.diff_model().unwrap().after.lines().next(),
+            Some("pushed 1")
+        );
+    }
+}
+
+#[test]
+fn another_file_of_a_comparison_opens_on_its_own_place() {
+    let card = CardId::new();
+    let basis = |head| DiffBasis::MergeBaseToHead {
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(head),
+        merge_base: fixture_oid(9),
+    };
+    let new = numbered(1..=200);
+    let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    let (mut runtime, _) = diff_runtime(card);
+    read_committed(&mut runtime, card, "one.txt", &basis(1), (&old, &new));
+    let first = runtime.diff_viewport.offset;
+    super::test_support::read_line(&mut runtime, card, 120);
+    let read = runtime.diff_viewport.offset;
+    assert_ne!(first, read);
+
+    read_committed(&mut runtime, card, "two.txt", &basis(2), (&old, &new));
+    assert_eq!(
+        runtime.diff_viewport.offset, first,
+        "a file not read before opens at its first change"
+    );
+    read_committed(&mut runtime, card, "one.txt", &basis(2), (&old, &new));
+    assert_eq!(
+        top_text(&runtime),
+        "line 120",
+        "one read before where it was"
+    );
+}
+
+/// Where a comparison that was refused would have started is forgotten.
+#[test]
+fn a_refused_comparison_leaves_the_next_one_at_its_first_change() {
+    let card = CardId::new();
+    let basis = DiffBasis::CommitToParent {
+        oid: fixture_oid(1),
+        parent: None,
+    };
+    let new = numbered(1..=200);
+    let old = new
+        .replace("line 90\n", "was 90\n")
+        .replace("line 160\n", "was 160\n");
+    let (mut runtime, _) = diff_runtime(card);
+    runtime.open_at("one.txt".into(), DiffStart::LastChange);
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse("one.txt").unwrap(),
+        old_path: None,
+        basis: DiffBasis::IndexToWorktree,
+    }));
+    assert_ne!(runtime.selected_path(), Some(Path::new("one.txt")));
+    read_committed(&mut runtime, card, "one.txt", &basis, (&old, &new));
+    assert_eq!((runtime.change_count(), runtime.diff_change), (2, 0));
+}
+
+/// A comparison starts where it was asked to, whatever place the file was left
+/// at, and a step from there goes to the change after or before it.
+#[test]
+fn a_comparison_opens_at_the_change_or_line_asked_for() {
+    let card = CardId::new();
+    let basis = DiffBasis::CommitToParent {
+        oid: fixture_oid(1),
+        parent: None,
+    };
+    let new = numbered(1..=200);
+    let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    let (mut runtime, _) = diff_runtime(card);
+    let mut open = |start: Option<DiffStart>, read: bool| {
+        if let Some(start) = start {
+            runtime.open_at("one.txt".into(), start);
+        }
+        if read {
+            read_committed(&mut runtime, card, "one.txt", &basis, (&old, &new));
+        } else {
+            drop(runtime.update(RepositoryAction::OpenCommittedFile {
+                card,
+                path: RepoPath::parse("one.txt").unwrap(),
+                old_path: None,
+                basis: basis.clone(),
+            }));
+        }
+        let ends = [false, true].map(|forward| runtime.ends_changes(forward));
+        let steps = [false, true].map(|forward| runtime.change_target(forward));
+        (runtime.diff_change, ends, steps)
+    };
+    let first = (0, [true, false], [None, Some(1)]);
+    assert_eq!(open(None, true), first);
+    let last = (2, [false, true], [Some(1), None]);
+    assert_eq!(open(Some(DiffStart::LastChange), true), last);
+    assert_eq!(open(Some(DiffStart::FirstChange), true), first);
+    assert_eq!(open(Some(DiffStart::Line(120)), true).0, 1);
+    assert_eq!(
+        open(Some(DiffStart::FirstChange), false).1,
+        [false; 2],
+        "one still loading may have more changes"
+    );
+}
+
 /// Only the new side of what changed since a file was viewed is the pull
 /// request's, so only its lines take a comment, and Git is asked for it as a
 /// comparison every device's cagents knows.
@@ -1359,6 +1549,16 @@ fn a_comparison_since_viewed_takes_comments_on_new_lines_only() {
         [false, false],
         "an earlier version's lines aren't the pull request's any more"
     );
+    let since_viewed = since(&range.head);
+    let text = ("old\n", "new\n");
+    read_committed(&mut runtime, card, "a.rs", &since_viewed, text);
+    assert_eq!(
+        offers(&mut runtime, range.basis()),
+        [false, false],
+        "the rows are still those of the comparison before"
+    );
+    read_committed(&mut runtime, card, "a.rs", &range.basis(), text);
+    assert_eq!(offers(&mut runtime, range.basis()), [true, true]);
 
     // So a comment being written on one stands above an earlier version.
     drop(review.update(Action::SelectFile(RepoPath::parse("a.rs").unwrap())));
@@ -6238,7 +6438,7 @@ fn actual_widget_trees_stay_bounded_at_top_middle_and_end_of_100k_rows() {
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
         DiffState::ready(staged_text_diff(DiffModel {
-            line_counts: [0; 2],
+            line_counts: [100_000; 2],
             before: Arc::from(""),
             after: Arc::from(""),
             hunks: Vec::new(),
@@ -10242,6 +10442,228 @@ pub(super) fn staged_text_diff(model: DiffModel) -> RenderedDiff {
         old_label: "HEAD".into(),
         new_label: "Index".into(),
     }
+}
+
+/// `runtime`'s comparison of the worktree, between `old` and `new`.
+fn show_sides(
+    runtime: &mut RepositoryRuntime,
+    old: crate::repository::DiffSide,
+    new: crate::repository::DiffSide,
+) {
+    let rendered = RenderedDiff::from_content(
+        crate::repository::DiffContent::Comparison {
+            old,
+            new,
+            old_label: "HEAD".into(),
+            new_label: "Index".into(),
+        },
+        Path::new("notes.txt"),
+        crate::settings::SyntaxTheme::Auto,
+        Font::MONOSPACE,
+        &CancellationToken::new(),
+    );
+    let basis = runtime.diff_basis.clone();
+    runtime.set_diff_state(basis, DiffState::ready(rendered));
+}
+
+fn text_side(text: &str, executable: bool) -> crate::repository::DiffSide {
+    crate::repository::DiffSide::Text {
+        text: text.into(),
+        bytes: text.len() as u64,
+        executable,
+    }
+}
+
+fn pull_request_basis() -> DiffBasis {
+    DiffBasis::PullRequest {
+        number: 1,
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(1),
+        merge_base: fixture_oid(2),
+    }
+}
+
+/// An empty file that was added or deleted has no line to say so, in a pull
+/// request either.
+#[test]
+fn an_empty_file_says_whether_it_was_added_or_deleted() {
+    use crate::repository::DiffSide;
+    let card = CardId::new();
+    let (review, _) = crate::pull_request_review::test_support::state();
+    for (old, new, title, detail) in [
+        (
+            DiffSide::Absent,
+            text_side("", false),
+            "Empty file added",
+            "The file is empty in Index.",
+        ),
+        (
+            text_side("", false),
+            DiffSide::Absent,
+            "Empty file deleted",
+            "The file was empty in HEAD.",
+        ),
+        (
+            text_side("", false),
+            text_side("", false),
+            "No content changes",
+            "HEAD and Index hold identical text.",
+        ),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, "", "");
+        show_sides(&mut runtime, old.clone(), new.clone());
+        let labels = element_labels(diff_surface(card, &runtime, None));
+        assert!(labels.iter().any(|label| label == title), "{labels:?}");
+        assert!(labels.iter().any(|label| label == detail), "{labels:?}");
+
+        runtime.diff_basis = pull_request_basis();
+        show_sides(&mut runtime, old, new);
+        let labels = element_labels(diff_surface(card, &runtime, Some(&review)));
+        assert!(labels.iter().any(|label| label == title), "{labels:?}");
+    }
+}
+
+/// Writing about an empty file in a pull request doesn't hide what became of
+/// it.
+#[test]
+fn an_empty_file_under_discussion_still_says_it_was_added() {
+    use crate::pull_request_review::{
+        Action, discussion_ui::Action as Discuss, test_support as review_support,
+    };
+    use crate::repository::DiffSide;
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let (mut review, _) = review_support::state();
+    drop(review.update(Action::Open(review_support::target(1))));
+    let loaded = review_support::loaded(
+        vec![review_support::entry("a.rs", ChangeKind::Added)],
+        vec![],
+    );
+    let basis = loaded.range.basis();
+    review_support::finish_load(&mut review, loaded);
+    let path = RepoPath::parse("a.rs").unwrap();
+    drop(review.update(Action::SelectFile(path.clone())));
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path,
+        old_path: None,
+        basis,
+    }));
+    show_sides(&mut runtime, DiffSide::Absent, text_side("", false));
+    let says_added = |review: &crate::pull_request_review::State| {
+        element_labels(diff_surface(card, &runtime, Some(review)))
+            .iter()
+            .any(|label| label == "Empty file added")
+    };
+    assert!(says_added(&review));
+    let begin = review.review_action(Discuss::BeginFile("a.rs".into()));
+    drop(review.update(begin));
+    assert!(review.has_leading_annotation("a.rs", [0; 2]));
+    assert!(says_added(&review));
+}
+
+/// A file with the same text under another name says which, and calls only a
+/// rename one.
+#[test]
+fn a_file_with_the_same_text_names_where_it_came_from() {
+    let card = CardId::new();
+    let (mut runtime, _) = working_diff_runtime(card, "a\n", "a\n");
+    let says = |runtime: &RepositoryRuntime, title: &str, detail: &str| {
+        let labels = element_labels(diff_surface(card, runtime, None));
+        assert!(labels.iter().any(|label| label == title), "{labels:?}");
+        assert!(labels.iter().any(|label| label == detail), "{labels:?}");
+    };
+    let from = |runtime: &mut RepositoryRuntime, old: OldPath| {
+        runtime.selected.as_mut().unwrap().unstaged_old_path = Some(old);
+    };
+    from(&mut runtime, OldPath::Renamed("old.txt".into()));
+    says(&runtime, "Renamed", "Same text as old.txt.");
+    from(&mut runtime, OldPath::Copied("old.txt".into()));
+    says(&runtime, "No content changes", "Same text as old.txt.");
+
+    from(&mut runtime, OldPath::Renamed("old.txt".into()));
+    show_sides(
+        &mut runtime,
+        text_side("a\n", false),
+        text_side("a\n", true),
+    );
+    says(&runtime, "Renamed", "Same text as old.txt. Now executable.");
+
+    // A commit's own list of changes names the source.
+    let commit = DiffBasis::CommitToParent {
+        oid: fixture_oid(1),
+        parent: Some(fixture_oid(2)),
+    };
+    runtime.diff_basis = commit.clone();
+    runtime.committed_selection = Some((commit, Some("older.txt".into())));
+    show_sides(
+        &mut runtime,
+        text_side("a\n", false),
+        text_side("a\n", false),
+    );
+    says(&runtime, "Renamed", "Same text as older.txt.");
+}
+
+/// Changed lines don't hide that a file can now be run, in a pull request
+/// either.
+#[test]
+fn a_change_of_mode_is_noted_beside_changed_lines() {
+    let card = CardId::new();
+    let (mut runtime, _) = working_diff_runtime(card, "a\n", "b\n");
+    assert_eq!(super::view::mode_note(&runtime), None);
+    for basis in [DiffBasis::IndexToWorktree, pull_request_basis()] {
+        runtime.diff_basis = basis;
+        show_sides(
+            &mut runtime,
+            text_side("a\n", false),
+            text_side("b\n", true),
+        );
+        assert!(!runtime.diff_model().unwrap().is_empty());
+        assert_eq!(super::view::mode_note(&runtime), Some("Now executable"));
+        show_sides(
+            &mut runtime,
+            text_side("a\n", true),
+            text_side("b\n", false),
+        );
+        assert_eq!(
+            super::view::mode_note(&runtime),
+            Some("No longer executable")
+        );
+    }
+}
+
+/// A side without text is told together with what the other side is, so that
+/// an added file doesn't read like a changed one.
+#[test]
+fn a_comparison_without_text_says_what_both_sides_are() {
+    use crate::repository::{DiffContent, DiffSide};
+    let detail = |old, new| {
+        super::no_text_summary(&DiffContent::Comparison {
+            old,
+            new,
+            old_label: "HEAD".into(),
+            new_label: "Index".into(),
+        })
+        .1
+    };
+    let binary = DiffSide::Binary { bytes: 9 };
+    assert_eq!(
+        detail(DiffSide::Absent, binary.clone()),
+        "HEAD: not present\nIndex: binary, 9 bytes"
+    );
+    assert_eq!(
+        detail(binary, DiffSide::Absent),
+        "HEAD: binary, 9 bytes\nIndex: not present"
+    );
+    assert_eq!(
+        detail(
+            text_side("text\n", false),
+            DiffSide::Symlink {
+                target: "elsewhere".into()
+            }
+        ),
+        "HEAD: 5 bytes of text\nIndex: a symlink to elsewhere"
+    );
 }
 
 fn model_with(additions: u32) -> DiffModel {
