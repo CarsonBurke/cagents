@@ -840,7 +840,7 @@ pub(super) fn pool_outlook(
     } else {
         forecast.learning.map(|(covered, needed)| {
             format!(
-                "Not enough history for a pace yet ({} of {})",
+                "No pace yet, {} of {} recorded",
                 hours(covered.min(needed)),
                 hours(needed)
             )
