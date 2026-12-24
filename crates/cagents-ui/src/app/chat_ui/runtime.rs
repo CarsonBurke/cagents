@@ -535,6 +535,7 @@ impl Runtime {
         if !edited {
             self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         }
+        self.attachment_inserts.keep_moved(&cleanup.cancelled);
         self.cleanup_attachment_input(cleanup);
         if changed {
             self.sync_thumbnails();
@@ -1905,6 +1906,7 @@ impl Runtime {
             self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
+            self.attachment_inserts.keep_reopened();
             self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
             if self.draft_permission.pending.is_some() {
                 // A failed first send can restore this recipe under the new
@@ -2007,6 +2009,7 @@ impl Runtime {
             limit_wait: Default::default(),
             limit_ways: Default::default(),
             continuing: Default::default(),
+            cut_off: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,
@@ -2573,8 +2576,9 @@ impl Runtime {
                 .is_some()
     }
 
+    /// The requests on screen that an answer can still reach.
     pub(in crate::app) fn snapshot_requests(&self) -> &[crate::chat::Request] {
-        &self.snapshot.requests
+        self.snapshot.open_requests()
     }
 
     pub(in crate::app) fn is_read_only_or_stopped(&self) -> bool {

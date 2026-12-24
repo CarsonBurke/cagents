@@ -121,7 +121,7 @@ class Requests(unittest.TestCase):
         self.now += seconds
 
     def add(self, lanes, status="queued", conclusion=None, sha=SHA, branch="fix/it", event="workflow_dispatch",
-            age=600, did=(ci.PLAN_STEP, "Build and lint", "Test")):
+            age=600, did=(ci.PLAN_STEP, *ci.RUST_STEPS)):
         """A run with a job for each of LANES, the first in STATUS and any others queued, AGE seconds old."""
         created = datetime.fromtimestamp(self.now - age, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         run = {"id": len(self.runs) + 1, "event": event, "status": status, "head_sha": sha, "head_branch": branch,
@@ -293,6 +293,26 @@ class Running(unittest.TestCase):
                 self.assertEqual(ci.lane_command(ROOT, lane)[1:],
                                  ["--gate", "cargo", "test", "--no-fail-fast", *tasks["vars"][lane].split(), "--all-targets",
                                   *features])
+
+    def test_a_lane_checks_the_executable_a_release_builds(self):
+        release = (ROOT / "scripts/package-linux.sh").read_text()
+        for lane in ci.LANES:
+            with self.subTest(lane=lane):
+                command = ci.shipped_command(ROOT, lane)
+                self.assertEqual(command[:5], [str(ROOT / "scripts/cargo-lane"), "--gate", "cargo", "check", "--locked"])
+                # This workspace's code without what only debug assertions keep, and other packages' as the tests built it.
+                self.assertEqual(command[5:9], ["--config", "profile.dev.debug-assertions=false",
+                                                "--config", 'profile.dev.package."*".debug-assertions=true'])
+                _, package, _, executable = command[9:]
+                # With the features a release gives it, the defaults, and no test target, which would add others.
+                self.assertRegex(release, rf"\$\(build_target {executable} (-p|--package) {package} --bin {executable}\)")
+                self.assertEqual(command[9::2], ["--package", "--bin"])
+                self.assertIn(package, ci.lane_manifest.load_lanes(ROOT)[lane].packages)
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, mock.patch.dict(os.environ, {"RUST_CI_OUT": out}), \
+                mock.patch.object(ci, "lane_environment", lambda lane: {"LANE": lane}), \
+                mock.patch.object(ci, "run", lambda *run: self.assertEqual(
+                    run, (ci.shipped_command(ROOT, "host"), Path(out, "shipped.log"), {"LANE": "host"})) or 7):
+            self.assertEqual(ci.main(["shipped", "host"]), 7)
 
     def test_the_build_leaves_warnings_to_the_test_step_which_fails_on_them(self):
         commands = []
@@ -489,9 +509,9 @@ class Verdicts(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.out = Path(temporary.name)
 
-    def verdict(self, build, test, build_log="", test_log=""):
+    def verdict(self, build, test, build_log="", test_log="", shipped=0, shipped_log=""):
         """The verdict on steps that ended with these statuses, None for one that did not end."""
-        for name, status, log in (("build", build, build_log), ("test", test, test_log)):
+        for name, status, log in (("build", build, build_log), ("test", test, test_log), ("shipped", shipped, shipped_log)):
             (self.out / f"{name}.log").write_text(log)
             (self.out / f"{name}.exit").unlink(missing_ok=True)
             if status is not None:
@@ -501,8 +521,8 @@ class Verdicts(unittest.TestCase):
         self.assertIn(f"cli: {found['result']}", ci.summary(found))
         return found
 
-    def judged(self, *steps):
-        found = self.verdict(*steps)
+    def judged(self, *steps, **shipped):
+        found = self.verdict(*steps, **shipped)
         return found["result"], found["step"]
 
     def test_a_lane_passes_only_when_both_steps_did(self):
@@ -526,11 +546,30 @@ class Verdicts(unittest.TestCase):
 
     def test_a_lane_that_does_not_compile_names_the_errors(self):
         self.assertEqual(self.judged(101, None, BROKEN), ("failed", "build"))
+        # The build allows warnings, so whatever ended this with 1 was not the code.
+        self.assertEqual(self.judged(1, None, WARNED + CLOSING), ("none", "build"))
         for quoted in ("No space left on device", "signal: 9"):
             for sign in "|~+-":
                 self.assertEqual(self.judged(101, None, BROKEN + f'7 {sign}     fail("{quoted}");\n'), ("failed", "build"))
         self.assertEqual(self.verdict(101, None, BROKEN)["diagnostics"],
                          [{"level": "error", "message": "mismatched types", "path": "src/a.rs", "line": 7}])
+
+    def test_a_lane_whose_executable_does_not_compile_as_it_ships_fails(self):
+        broken = {"shipped": 101, "shipped_log": BROKEN}
+        self.assertEqual(self.judged(0, 0, **broken), ("failed", "shipped"))
+        self.assertEqual(self.judged(0, 0, shipped=1, shipped_log=WARNED + CLOSING), ("failed", "shipped"))
+        # Whatever kept the tests from an answer, or if they only warned.
+        self.assertEqual(self.judged(0, None, **broken), ("failed", "shipped"))
+        self.assertEqual(self.judged(0, 1, "", WARNED + CLOSING, **broken), ("failed", "shipped"))
+        self.assertEqual(self.judged(0, 1, "", WARNED + CLOSING, shipped=1, shipped_log=WARNED + CLOSING), ("failed", "lint"))
+        for status, log in ((None, ""), (2, ""), (101, BROKEN + "  (signal: 9, SIGKILL: kill)\n")):
+            with self.subTest(status=status):
+                self.assertEqual(self.judged(0, 0, shipped=status, shipped_log=log), ("none", "shipped"))
+        # A failed test or build is what the lane is known by, and the errors are named all the same.
+        found = self.verdict(0, 101, "", FAILED, **broken)
+        self.assertEqual((found["result"], found["step"]), ("failed", "tests"))
+        self.assertEqual([entry["message"] for entry in found["diagnostics"]], ["mismatched types"])
+        self.assertEqual(self.judged(101, None, BROKEN, shipped=None), ("failed", "build"))
 
     def test_failed_tests_are_named_with_their_harness(self):
         found = self.verdict(0, 101, WARNED, FAILED)
@@ -690,7 +729,7 @@ class Workflow(unittest.TestCase):
         [job] = re.findall(r"^    timeout-minutes: (\d+)$", WORKFLOW, re.MULTILINE)
         limits = {name: int(found[1]) for name, step in steps().items()
                   if (found := re.search(r"^        timeout-minutes: (\d+)$", step, re.MULTILINE))}
-        self.assertEqual(set(limits), {"Build and lint", "Test", "Start from main's build output",
+        self.assertEqual(set(limits), {"Build and lint", "Test", "Check the executable as it ships", "Start from main's build output",
                                        "Keep the verdict and logs", "Pack the build output for later runs",
                                        "Keep the build output"})
         self.assertLessEqual(sum(limits.values()) + 5, int(job))
@@ -777,9 +816,15 @@ class Workflow(unittest.TestCase):
     def test_a_failed_step_fails_its_lane(self):
         for step, command in (("Build and lint", "build"), ("Test", "test")):
             text = re.sub(r"^        timeout-minutes: \d+\n", "", steps()[step], flags=re.MULTILINE)
+            text = re.sub(r"\n(?:      # .+\n)+$", "\n", text)
             self.assertEqual(text, ("        id: build\n" if command == "build" else "") +
                              "        if: steps.plan.outputs.needed == 'true'\n"
                              f"        run: python3 -I -B scripts/rust-ci {command} ${{{{ matrix.lane }}}}\n\n")
+        names = list(steps())
+        shipped = "Check the executable as it ships"
+        self.assertLess(names.index("Test"), names.index(shipped))
+        self.assertLess(names.index(shipped), names.index("Record the verdict"))
+        self.assertIn("        run: python3 -I -B scripts/rust-ci shipped ${{ matrix.lane }}\n", steps()[shipped])
         # Without main's output the lane builds everything, and what is kept once
         # the lane is judged may be lost without failing it.
         lenient = [name for name, text in steps().items() if "continue-on-error: true" in text]
@@ -802,6 +847,7 @@ class Workflow(unittest.TestCase):
         for name in ("Install the pinned Zig", "Download Ghostty's release"):
             self.assertEqual(conditions.pop(name), [f"{needed} && matrix.lane == 'host'"])
         self.assertEqual(conditions.pop("Verify the source remains unchanged"), [f"{needed} && !cancelled()"])
+        self.assertEqual(conditions.pop("Check the executable as it ships"), ["steps.build.outcome == 'success' && !cancelled()"])
         self.assertIn("        id: source\n", steps()["Verify the source remains unchanged"])
         # Only main's own runs leave anything that another run builds on, and only
         # of the sources their commit has.

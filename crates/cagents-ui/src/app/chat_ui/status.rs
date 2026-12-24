@@ -422,6 +422,9 @@ impl State {
             (state.glyph(), state.look().label)
         } else if self.busy && self.stopping {
             (Some(Icon::AgentWorking), chat::TURN_STOPPING)
+        } else if self.busy && chat::is_trying_again(text.detail) {
+            // Whatever it was doing waits for this.
+            (Some(Icon::AgentWorking), text.detail)
         } else if self.busy && text.detail == chat::WAITING_ON_BACKGROUND_WORK {
             (
                 Some(Icon::AgentBackground),

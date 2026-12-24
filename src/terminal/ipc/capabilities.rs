@@ -82,6 +82,7 @@ pub enum Capability {
     ChatClaudeSettings,
     HostedChat,
     WorktreeRestore,
+    AgentsLost,
 }
 
 impl Capability {
@@ -155,6 +156,7 @@ impl Capability {
         Self::ChatClaudeSettings,
         Self::HostedChat,
         Self::WorktreeRestore,
+        Self::AgentsLost,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -230,6 +232,7 @@ impl Capability {
             Self::ChatClaudeSettings => "chat.claude_settings.v1",
             Self::HostedChat => "chat.hosted.v1",
             Self::WorktreeRestore => "worktree.restore.v1",
+            Self::AgentsLost => "agent.lost.v1",
         }
     }
 

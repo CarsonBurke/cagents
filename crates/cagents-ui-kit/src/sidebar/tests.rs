@@ -8476,6 +8476,56 @@ fn the_main_checkout_offers_no_deletion() {
 }
 
 #[test]
+fn a_worktrees_menu_offers_to_steward_its_work_where_there_is_a_queue() {
+    use crate::candidates::steward::Mode;
+    let worktree = Some(WorktreeId::from_uuid(Uuid::from_u128(2)));
+    let offered = |worktree, git, steward, primary, selected| {
+        project_menu_commands(
+            project_id(1),
+            worktree,
+            git,
+            true,
+            ProjectMenus {
+                primary,
+                steward,
+                ..ProjectMenus::default()
+            },
+            Some(selected),
+        )
+        .into_iter()
+        .filter_map(|(label, _, command)| match command {
+            ProjectCommand::Steward(mode) => Some((label, mode)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        offered(worktree, true, true, false, 1),
+        [
+            ("Steward".to_owned(), Mode::Soft),
+            ("Steward and merge".to_owned(), Mode::Merge),
+        ]
+    );
+    assert!(
+        offered(worktree, true, false, false, 1).is_empty(),
+        "no queue"
+    );
+    assert!(
+        offered(worktree, true, true, true, 1).is_empty(),
+        "main checkout"
+    );
+    assert!(
+        offered(worktree, false, true, false, 1).is_empty(),
+        "no Git"
+    );
+    assert!(offered(None, true, true, false, 1).is_empty(), "a project");
+    assert!(
+        offered(worktree, true, true, false, 2).is_empty(),
+        "several"
+    );
+}
+
+#[test]
 fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
     let editors = [SidebarEditor {
         id: "code".into(),
@@ -8493,6 +8543,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 editors: &editors,
                 device,
                 primary: false,
+                steward: false,
             },
             Some(1),
         )
@@ -11011,6 +11062,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     file_management: false,
                     device: None,
                     beside_start_page: false,
+                    steward_queue: false,
                 };
                 for selection in &selections {
                     for controls_expanded in [false, true] {

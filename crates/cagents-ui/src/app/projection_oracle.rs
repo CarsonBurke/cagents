@@ -461,6 +461,7 @@ impl Cagents {
                     )
                     | Message::Repository(
                         RepositoryAction::EditorAction { .. }
+                            | RepositoryAction::EditLines { .. }
                             | RepositoryAction::ContextMenuAt { .. }
                             | RepositoryAction::ClipboardPasteRead { .. }
                             | RepositoryAction::DiffViewport { .. }
