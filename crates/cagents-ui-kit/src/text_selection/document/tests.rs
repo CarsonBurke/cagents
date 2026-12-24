@@ -220,7 +220,8 @@ fn the_keys_read_a_wrapped_row_line_by_line() {
             .wrapping(Wrapping::Word)
     };
     let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut page = Page::new(&[Some("first"), Some(long), Some("last")]);
+    let texts = ["first", long, "last"];
+    let mut page = Page::new(&texts.map(Some));
     let lines = {
         let mut text: Element<'_, ()> = code(long, "").into();
         let mut tree = Tree::new(text.as_widget());
@@ -231,12 +232,10 @@ fn the_keys_read_a_wrapped_row_line_by_line() {
     assert!(lines > 25, "{lines}");
     page.wrapped = vec![1, lines + 1, 1];
     let page = Rc::new(page);
-    let rows = widget::Column::with_children((0..page.rows()).map(|row| {
+    let rows = widget::Column::with_children(texts.iter().enumerate().map(|(row, text)| {
         let shared: Rc<dyn Document> = page.clone();
         let ending = if row == 1 { ending } else { "" };
-        code(page.line(0, row).unwrap(), ending)
-            .row(shared, 0, row)
-            .into()
+        code(text, ending).row(shared, 0, row).into()
     }))
     .width(SCREEN.width);
     let id = Id::from("page");
