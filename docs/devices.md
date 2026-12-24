@@ -131,6 +131,18 @@ editor makes its own SSH connection to the destination cagents uses, and sets
 up its own server on the device the first time. VS Code and Cursor need
 their Remote - SSH extension, and VSCodium needs Open Remote - SSH.
 
+An open file, **Changes** and **Files** follow the device: when an agent there
+edits a file, the window shows it as a window on that computer would, and an
+edit you have not saved stays yours to keep or give up. The window holds one
+request open for everything it shows and the device's daemon answers it when
+something happens, so nothing is asked over the link while nothing does. After
+a lost connection it asks what changed meanwhile. The filter of a folder
+project's **Files** is searched by the device's daemon, which honors the same
+ignore files as on this computer, stops when you change the filter, and says
+when it left something out. A device whose cagents predates this says so under
+an open file, has **Changes** and **Files** read again every few seconds
+instead, and has a filter search at most its first 500 folders.
+
 Saves compare the loaded content and serialize with other cagents saves; a changed file requires a
 reload. If the replacement is published but syncing its directory fails, the
 editor reports that the file was saved with unconfirmed durability. The new
