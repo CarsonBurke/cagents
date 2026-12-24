@@ -2808,7 +2808,7 @@ impl Cagents {
                 }
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
                     self.status = Some(super::pull_request_cards::not_created_notice(&failure));
-                    self.restore_pull_request_dialog(*dialog, generation)
+                    self.restore_pull_request_dialog(dialog, generation)
                 }
                 Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {
                     self.status = Some(
@@ -2819,11 +2819,11 @@ impl Cagents {
                         .with_cause(failure),
                     );
                     dialog.retry_confirmation = Some(false);
-                    self.restore_pull_request_dialog(*dialog, generation)
+                    self.restore_pull_request_dialog(dialog, generation)
                 }
                 Err(not_sent) => {
                     self.status = Some(not_sent.notice());
-                    self.restore_pull_request_dialog(*dialog, generation)
+                    self.restore_pull_request_dialog(dialog, generation)
                 }
                 };
                 Task::batch([saved, answered])
