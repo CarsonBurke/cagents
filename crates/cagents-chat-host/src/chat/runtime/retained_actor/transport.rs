@@ -209,6 +209,10 @@ enum InputPayload {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         by_owner: bool,
     },
+    /// Stops the parent turn with this [`CloseObservation::turn_generation`],
+    /// and nothing once another began. Only a helper that publishes
+    /// [`Resident::stops_one_turn`] is sent it.
+    InterruptTurn { generation: u64 },
     /// An answer given in the person's place. A helper that predates it
     /// refuses it as unsupported, which leaves the request for the person.
     Reviewed(Box<chat::ReviewedAnswer>),
@@ -384,6 +388,11 @@ pub struct Resident {
     /// reports none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_turn: Option<bool>,
+    /// Whether the helper can be asked to stop only one turn
+    /// ([`InputPayload::InterruptTurn`]). One that predates it reports false,
+    /// and is never asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stops_one_turn: bool,
     /// The last confirmed turn known to have ended. A helper that predates
     /// it reports none, so no Stop is held back from its conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -946,6 +955,7 @@ impl RemoteActor {
             stops_schedule: false,
             scheduled_turn: Some(false),
             parent_turn: Some(false),
+            stops_one_turn: true,
             ended_turn: None,
             work_hold: None,
             account_reports: Vec::new(),
@@ -1083,6 +1093,17 @@ impl RemoteActor {
         remote.proof = self.0.proof.clone();
         remote.source = self.0.source.clone();
         other
+    }
+    /// Model the helper reporting a turn under way, as one that can stop only
+    /// that turn or as an older one.
+    #[cfg(test)]
+    pub(in crate::chat::runtime) fn begin_turn_fixture(&self, turn: u64, stops_one_turn: bool) {
+        let mut state = self.0.state.lock().unwrap();
+        let state = Arc::make_mut(&mut state);
+        state.busy = true;
+        state.parent_turn = Some(true);
+        state.close.turn_generation = turn;
+        state.stops_one_turn = stops_one_turn;
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn publish_session_fixture(&self, session: String) {

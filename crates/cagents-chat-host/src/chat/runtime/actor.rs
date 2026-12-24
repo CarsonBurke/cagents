@@ -1599,6 +1599,10 @@ impl Actor {
                             .unwrap_or_else(|p| p.into_inner())
                             .history_failed();
                         self.apply(Event::HistoryError(message.clone()));
+                    } else if scoped_interrupt {
+                        // Whoever asked is told that nothing was stopped; the
+                        // conversation goes on as it was.
+                        tracing::debug!(%message, "the provider stopped no turn for a follow-up");
                     } else if courier_steer {
                         // The courier delivers the messages after the turn
                         // instead; the conversation has nothing to show.

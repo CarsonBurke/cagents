@@ -1401,9 +1401,8 @@ impl LocalHandle {
         })
     }
 
-    pub(super) fn interrupt_turn(&self, generation: u64) -> Result<(), String> {
+    pub(super) fn interrupt_turn(&self, generation: u64) -> Result<(), Rejection> {
         self.ownership_command(ActorCommand::InterruptTurn { generation })
-            .map_err(String::from)
     }
 
     pub(super) fn wake(&self) {
