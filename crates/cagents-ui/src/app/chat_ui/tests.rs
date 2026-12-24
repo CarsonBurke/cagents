@@ -5039,7 +5039,13 @@ fn the_count_the_rows_and_the_arrows_of_find_agree() {
     };
     let at = |app: &Cagents| {
         let runtime = chat_runtime(app, card);
-        let current = runtime.find_navigation.whole.current().unwrap();
+        let whole = &runtime.find_navigation.whole;
+        assert_eq!(
+            runtime.scroll_memory.ticks(),
+            (whole.len(), whole.index()),
+            "the scrollbar marks the same ones"
+        );
+        let current = whole.current().unwrap();
         (runtime.find_count(), current.item.clone())
     };
     let written = ["step-100", "step-60", "step-20", "old-100"];
@@ -5103,6 +5109,7 @@ fn escape_goes_back_with_the_list_of_matches_open_or_closed() {
         drop(app.handle_chat_ui(Action::LeaveFind(target)));
         let runtime = chat_runtime(&app, card);
         assert_eq!((&runtime.find, runtime.find_list()), (&None, None));
+        assert_eq!(runtime.scroll_memory.ticks(), (0, None));
         assert_eq!(runtime.scroll_memory.returning(), Some((230, 0.0)));
     }
 }

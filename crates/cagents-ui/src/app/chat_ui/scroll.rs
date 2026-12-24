@@ -1,6 +1,7 @@
 //! Layout-time anchoring around iced's native scrollable. Its own state remains
 //! authoritative for wheel, thumb, keyboard and touch input.
 mod block;
+pub(super) mod ticks;
 mod viewport;
 pub(super) use block::{block, block_source};
 pub(super) use viewport::{minimum_width, viewport};
@@ -52,6 +53,7 @@ pub(super) type Observations = Rc<std::cell::RefCell<HashMap<Option<String>, Scr
 pub(super) struct Memory(
     Rc<std::cell::RefCell<Anchor>>,
     Rc<std::cell::RefCell<block::Positions>>,
+    Rc<std::cell::RefCell<ticks::Ticks>>,
 );
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Edge {
@@ -106,6 +108,7 @@ struct ReaderState {
     waiting: Option<iced::time::Instant>,
     says_loading: bool,
     a11y_id: Id,
+    ticks: std::cell::RefCell<ticks::Drawn>,
 }
 
 /// How long a conversation being prepared stays blank before it says so. It
@@ -2471,6 +2474,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             waiting: None,
             says_loading: false,
             a11y_id: Id::unique(),
+            ticks: Default::default(),
         })
     }
 
@@ -3387,6 +3391,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             layout,
             cursor,
             viewport,
+        );
+        ticks::draw(
+            &state.memory,
+            &state.ticks,
+            self.subagent_str(),
+            self.history.unloaded,
+            renderer,
+            theme,
+            layout.bounds(),
         );
     }
 

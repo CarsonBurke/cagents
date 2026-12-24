@@ -2,6 +2,7 @@
 //! window, which the window finds itself, and those beyond it, which the
 //! daemon finds a part at a time. It says how many there are once that is
 //! known, and where the next one is as soon as nothing nearer can turn up.
+use super::super::scroll::ticks;
 use crate::chat::find::{Author, Earlier, Found, Passage, Place, Start};
 use std::{
     cell::Cell,
@@ -157,6 +158,8 @@ pub(in crate::app::chat_ui) struct Whole {
     /// The places of the matches that are counted and stepped through, from
     /// the newest.
     listed: Vec<u64>,
+    /// Changes whenever a match or its place in `listed` does.
+    listing: u64,
     /// How many of the matches the person or the agent wrote, rather than a
     /// command or its output.
     said: usize,
@@ -228,6 +231,7 @@ impl Whole {
             said_only: self.said_only,
             fits: self.fits.clone(),
             held: self.rows(),
+            listing: self.listing + 1,
             ..Self::default()
         };
     }
@@ -366,6 +370,7 @@ impl Whole {
     }
     /// Lists the matches before `end` too, or all of them.
     fn list_from(&mut self, end: Option<u64>) {
+        self.listing += 1;
         for (at, hit) in self.hits.range(..end.unwrap_or(u64::MAX)).rev() {
             let said = hit.said();
             self.said += usize::from(said);
@@ -401,6 +406,7 @@ impl Whole {
             slot: self.slot,
             fits: self.fits.clone(),
             held: self.rows(),
+            listing: self.listing + 1,
             ..Self::default()
         };
         self.list();
@@ -430,6 +436,7 @@ impl Whole {
             slot: self.slot,
             fits: self.fits.clone(),
             held: self.rows(),
+            listing: self.listing + 1,
             ..Self::default()
         };
     }
@@ -459,6 +466,7 @@ impl Whole {
     pub(in crate::app::chat_ui) fn clear(&mut self) {
         *self = Self {
             asked: self.asked,
+            listing: self.listing + 1,
             ..Self::default()
         };
     }
@@ -627,6 +635,7 @@ impl Whole {
         if by == 0 {
             return;
         }
+        self.listing += 1;
         let move_ = |at: u64| at + by;
         self.hits = std::mem::take(&mut self.hits)
             .into_iter()
@@ -1035,6 +1044,35 @@ impl Whole {
     /// newest: its row in the list.
     pub(in crate::app::chat_ui) fn rank(&self) -> Option<usize> {
         self.index().map(|index| index + 1)
+    }
+
+    /// What the ticks beside the scrollbar are made from, with so many items
+    /// before the window and after it.
+    pub(super) fn tick_source(&self, around: (u64, u64)) -> ticks::Source {
+        ticks::Source {
+            listing: self.listing,
+            current: self.index(),
+            window: (self.window.items.start, self.window.items.end),
+            around,
+        }
+    }
+    /// Where each listed match is in the conversation, from the newest.
+    pub(super) fn ticks(&self, (before, after): (u64, u64)) -> Vec<ticks::Place> {
+        let Range { start, end } = self.window.items;
+        // What the provider hasn't handed over comes before the first place.
+        let unread = before.saturating_sub(start);
+        let through = |at: u64, of: u64| ((at as f32 + 0.5) / of.max(1) as f32).min(1.0);
+        let place = |at: &u64| {
+            if *at < start {
+                ticks::Place::Before(through(unread + at, unread + start))
+            } else if *at >= end {
+                ticks::Place::After(through(at - end, after))
+            } else {
+                let item = self.hits.get(at).map(|hit| hit.item.clone());
+                ticks::Place::Loaded(item.unwrap_or_default(), through(at - start, end - start))
+            }
+        };
+        self.listed.iter().map(place).collect()
     }
 
     /// What this search leaves out, if anything.

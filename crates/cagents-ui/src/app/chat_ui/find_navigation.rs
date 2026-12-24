@@ -232,7 +232,7 @@ fn match_items<'a>(runtime: &'a Runtime, key: &str, item: &str) -> Vec<&'a Arc<c
     items
 }
 /// An item's own ID, whether or not it is drawn in parts.
-fn canonical(id: &str) -> &str {
+pub(super) fn canonical(id: &str) -> &str {
     chat::TranscriptPart::parse(id).map_or(id, |part| part.item)
 }
 /// What text drawn from the item `id` is marked by where Find is at it,
@@ -720,6 +720,7 @@ impl Cagents {
         let go = self.go_to_match(target);
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.find_navigation.mark();
+            runtime.mark_ticks();
         }
         Task::batch([ask, go])
     }
@@ -1651,12 +1652,32 @@ impl Runtime {
         self.find_navigation.wheel = 0.0;
         self.find_navigation.mark();
         self.refresh_find();
+        self.mark_ticks();
+    }
+    /// Has the scrollbar show where the listed matches are.
+    fn mark_ticks(&self) {
+        let whole = &self.find_navigation.whole;
+        // Until the window is searched again its places are not known.
+        if whole.len() > 0 && !whole.window_searched() {
+            return;
+        }
+        let around = if self.selected_subagent.is_some() {
+            (0, 0)
+        } else {
+            (
+                self.snapshot.history.earlier(),
+                view::later_history(&self.snapshot),
+            )
+        };
+        self.scroll_memory
+            .mark_ticks(whole.tick_source(around), || whole.ticks(around));
     }
     /// Ends the search, and keeps its text for when Find is opened again.
     pub(super) fn close_find(&mut self) {
         self.find_navigation.cancel_all();
         self.cancel_find_jump();
         self.find_navigation.whole.clear();
+        self.mark_ticks();
         self.find_navigation.left = None;
         self.find_navigation.list = List::Away;
         self.find_navigation.covers = 0;
