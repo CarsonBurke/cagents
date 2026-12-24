@@ -211,6 +211,40 @@ fn a_search_covers_the_open_projects_and_names_where_each_conversation_ran() {
 }
 
 #[test]
+fn a_conversation_from_a_removed_worktree_names_it() {
+    let mut computer = Computer::new();
+    let (main, linked) = (
+        computer.checkout.main.clone(),
+        computer.checkout.linked.clone(),
+    );
+    let gone = |directory: PathBuf, place| Hit {
+        directory_gone: true,
+        ..hit(&directory, place)
+    };
+    computer.histories = vec![found(vec![
+        gone(main.join(".worktrees/rounding/crates"), 0),
+        gone(main.join(".claude/worktrees/totals"), 0),
+        gone(linked.join(".worktrees/inner"), 1),
+        // A folder deleted from a checkout, and one that is there.
+        gone(main.join("docs"), 0),
+        hit(&main.join(".worktrees/rounding"), 0),
+    ])];
+    let (done, _) = computer.ask("history.search", json!({}));
+    let Ok(Done::Saved(saved)) = done else {
+        panic!("{done:?}");
+    };
+    let named: Vec<_> = saved
+        .conversations
+        .iter()
+        .map(|conversation| conversation.worktree.as_deref())
+        .collect();
+    assert_eq!(
+        named,
+        [Some("rounding"), Some("totals"), Some("inner"), None, None]
+    );
+}
+
+#[test]
 fn a_search_of_one_project_looks_only_there_and_only_while_it_is_open() {
     let mut computer = Computer::new();
     computer.histories = vec![found(Vec::new())];

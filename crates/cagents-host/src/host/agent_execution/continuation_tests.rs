@@ -1170,6 +1170,27 @@ fn a_conversation_carried_on_elsewhere_is_not_asked_after_a_reboot() {
     assert_eq!(chat.prompts().len(), 1);
 }
 
+/// Claude may never have saved the message the limit refused. The last turn in
+/// the file is then an older one, which is not someone having gone on.
+#[test]
+fn a_conversation_whose_stopped_message_was_never_saved_goes_on_when_told() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_whose_stopped_message_was_never_saved_goes_on_when_told").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    let stopped = chat.wait().unwrap().point.unwrap();
+    let path = chat.history(&chat.accounts.default);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains(stopped.turn()));
+    let older = uuid::Uuid::new_v4().to_string();
+    std::fs::write(&path, saved.replace(stopped.turn(), &older)).unwrap();
+    chat.account_is_back();
+    chat.assert_rests();
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Unsure));
+    chat.plan(Some(LimitWaitChange::Start));
+    chat.assert_goes_on_where_it_is();
+}
+
 /// Nothing starts for a conversation whose worktree was deleted meanwhile.
 #[test]
 fn a_conversation_whose_directory_is_gone_waits_no_more() {
@@ -2035,6 +2056,9 @@ fn a_move_never_admitted_reopens_nothing() {
         picked: false,
         done: Arc::default(),
     });
+    // A pass that began before that can still change the wait saved below, and
+    // the attempt would no longer hold the current one.
+    chat.scan();
     let wait = LimitWait::new(
         Lineage(id),
         source.clone(),
