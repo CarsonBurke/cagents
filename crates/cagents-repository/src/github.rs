@@ -568,13 +568,14 @@ impl PullRequestCheck {
     /// failed counts however often it runs again, and one that was skipped ran
     /// nothing in its place.
     fn replaces(&self, cancelled: &Self) -> bool {
-        // GitHub writes every time in UTC, so their text orders them.
+        // GitHub writes every time in UTC, so their text orders them. A run
+        // still to finish is the later one, and may have no start yet.
         cancelled.state.0 == "CANCELLED"
             && !matches!(self.state.0.as_str(), "CANCELLED" | "SKIPPED")
             && !self.workflow.is_empty()
             && self.workflow == cancelled.workflow
             && self.name == cancelled.name
-            && self.started_at > cancelled.started_at
+            && (self.bucket.0 == "pending" || self.started_at > cancelled.started_at)
     }
 
     /// The check's actual state. gh's coarse buckets treat cancellation as

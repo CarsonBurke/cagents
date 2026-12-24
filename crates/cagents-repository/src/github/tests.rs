@@ -707,11 +707,15 @@ fn a_cancelled_check_counts_until_a_later_run_replaces_it() {
     let read = |checks: &[(&str, &str, &str, &str)]| {
         let rollup: Vec<_> = checks
             .iter()
-            .map(|(workflow, name, conclusion, started)| {
+            .map(|(workflow, name, state, started)| {
+                let queued = *state == "QUEUED";
                 serde_json::json!({
-                    "__typename": "CheckRun", "name": name, "status": "COMPLETED",
-                    "conclusion": conclusion, "detailsUrl": "https://github.com/check",
-                    "startedAt": started, "workflowName": workflow,
+                    "__typename": "CheckRun", "name": name,
+                    "status": if queued { "QUEUED" } else { "COMPLETED" },
+                    "conclusion": if queued { "" } else { state },
+                    "detailsUrl": "https://github.com/check",
+                    "startedAt": (!started.is_empty()).then_some(started),
+                    "workflowName": workflow,
                 })
             })
             .collect();
@@ -737,6 +741,8 @@ fn a_cancelled_check_counts_until_a_later_run_replaces_it() {
         read(&[("CI", "test", "FAILURE", late), cancelled]),
         ["FAILURE"]
     );
+    // The run that replaces it has no start until GitHub finds it a runner.
+    assert_eq!(read(&[cancelled, ("CI", "test", "QUEUED", "")]), ["QUEUED"]);
     for kept in [
         ("CI", "lint", "SUCCESS", late),
         ("Release", "test", "SUCCESS", late),
