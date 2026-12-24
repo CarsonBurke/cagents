@@ -4922,10 +4922,10 @@ impl State {
                                 ));
                             }
                         }
-                        if page.earlier_events_unavailable {
-                            content = content.push(crate::design::body(
-                                "Earlier changes are no longer recorded.",
-                            ));
+                        // Past the last page, or the button below it leads there.
+                        if page.earlier_events_unavailable && page.next.is_none() {
+                            content = content
+                                .push(crate::design::body("Earlier changes aren't available."));
                         }
                         if page.next.is_some()
                             && page.events.len() < crate::automations::MAX_LIFECYCLE_EVENTS

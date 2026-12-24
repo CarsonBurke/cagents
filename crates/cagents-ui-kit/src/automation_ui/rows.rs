@@ -123,7 +123,7 @@ pub(super) struct AutomationRow {
     unseen_pause: bool,
     status: &'static str,
     scope: String,
-    /// When it runs next, or what starts it; none while it is paused.
+    /// When it runs next, or what starts it; none for a paused schedule.
     next: Option<String>,
     last: String,
     blocked: Option<String>,
