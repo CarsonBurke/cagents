@@ -178,6 +178,8 @@ pub(in crate::app) struct Flow {
     /// Refused for want of a project, so the one chosen next is where it
     /// runs.
     seeks_project: bool,
+    /// It is on a link nobody typed, kept until its project is opened.
+    held_link: bool,
     /// The agent Open agent was pressed for before this window heard of it,
     /// to open as soon as it does.
     awaited: Option<AgentId>,
@@ -206,11 +208,14 @@ impl Flow {
                 || self.holds_link())
     }
 
-    /// Whether it is on a link whose project has to be opened first, which it
-    /// keeps as if it had been typed: the pane the link came from may not be
-    /// the focused one by then.
+    /// Whether it is on a link that was open when it was chosen, and whose
+    /// project has to be opened first. It is kept as what was typed is: the
+    /// pane it came from may not be the focused one by then.
     fn holds_link(&self) -> bool {
-        self.lacks_project() && self.is_linked()
+        self.held_link
+            || self.lacks_project()
+                && self.is_linked()
+                && self.subject == Self::first_subject(&self.command, &self.context)
     }
 
     /// Whether it was refused for want of an open project.
@@ -236,6 +241,7 @@ impl Flow {
         UnsentRun {
             subject,
             input: self.input.clone(),
+            held: self.holds_link(),
             project: self.context.numbers().cloned(),
             unconfirmed: match &self.stage {
                 // Its answer may never come to a window that closes.
@@ -249,19 +255,21 @@ impl Flow {
 
     /// Fills in what was typed for an earlier run of the command that never
     /// started, as far as the command, as it now is, still takes it. A bare
-    /// number names something else in another project, and a link gives way to
-    /// what is open here, which the command's row named, unless a request for
-    /// it may have been taken. Returns what it doesn't take, if anything.
+    /// number names something else in another project, and a link nobody typed
+    /// gives way to what is open here, which the command's row named. Returns
+    /// what it doesn't take, if anything.
     fn take_up(&mut self, mut unsent: UnsentRun) -> Option<UnsentRun> {
         if self.command.input_label.is_some() {
             self.input = std::mem::take(&mut unsent.input);
         }
         let here = unsent.project.as_ref() == self.context.numbers();
-        let link = unsent.unconfirmed.is_some()
-            || self.context.subject_for(self.command.accepts).is_none();
+        let gives_way = unsent.held && !self.subject.is_empty();
         if let Some((_, subject)) = unsent.subject.take_if(|(kind, subject)| {
-            self.subject_kind() == Some(*kind) && if is_bare_number(subject) { here } else { link }
+            self.subject_kind() == Some(*kind)
+                && (here || !is_bare_number(subject))
+                && (!gives_way || *subject == self.subject)
         }) {
+            self.held_link = unsent.held && subject != self.subject;
             self.subject = subject;
         }
         self.unconfirmed = unsent.unconfirmed.take();
@@ -280,6 +288,7 @@ impl Flow {
     /// Goes back to what was typed for it, to run afresh: the account or
     /// project chosen to get past a refusal was for that attempt.
     fn ask_again(&mut self) {
+        self.held_link = self.holds_link();
         self.seeks_project = self.lacks_project();
         if matches!(
             self.stage,
@@ -309,12 +318,16 @@ impl Flow {
                 == now.subject_for(self.command.accepts)
     }
 
-    /// Whether choosing its command in `now` goes on with it. Refused for want
-    /// of a project, it goes on in another, but not in place of the pull
-    /// request or issue open there, which the command's row named.
+    /// Whether choosing its command in `now` goes on with it. One refused for
+    /// want of a project does in any other, but a link nobody typed doesn't
+    /// take the place of what is open there, which the command's row named.
     fn goes_on_in(&self, now: &Context) -> bool {
-        self.still_applies(now)
-            || self.seeks_project && now.subject_for(self.command.accepts).is_none()
+        if self.holds_link() {
+            now.subject_for(self.command.accepts)
+                .is_none_or(|open| typed_subject(open) == self.subject)
+        } else {
+            self.seeks_project || self.still_applies(now)
+        }
     }
 
     fn new(command: Chosen, context: Context) -> Self {
@@ -332,6 +345,7 @@ impl Flow {
             stage: Stage::Asking(None),
             unconfirmed: None,
             seeks_project: false,
+            held_link: false,
             awaited: None,
         }
     }
@@ -614,6 +628,7 @@ fn with_left(mut typed: UnsentRun, left: Option<&UnsentRun>) -> UnsentRun {
         if typed.subject.is_none() && left.subject.is_some() {
             typed.subject.clone_from(&left.subject);
             typed.project.clone_from(&left.project);
+            typed.held = left.held;
         }
         if typed.input.is_empty() {
             typed.input.clone_from(&left.input);
@@ -939,6 +954,7 @@ impl Cagents {
         if matches!(flow.stage, Stage::Asking(_)) {
             if flow.field() == SUBJECT_FIELD {
                 flow.subject.push_str(text);
+                flow.held_link = false;
             } else {
                 flow.input.push_str(text);
             }
@@ -1036,6 +1052,7 @@ impl Cagents {
             Action::Subject(value) => {
                 if let Some(flow) = &mut self.palette.command_run {
                     flow.subject = value;
+                    flow.held_link = false;
                 }
                 Task::none()
             }

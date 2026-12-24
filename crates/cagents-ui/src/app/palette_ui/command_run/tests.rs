@@ -226,14 +226,31 @@ fn a_kept_link_gives_way_to_the_pull_request_open_here() {
     assert!(kept.goes_on_in(&on(link)));
     assert!(!kept.goes_on_in(&on("48")));
 
+    // Gone back to while another is open, it still isn't that row's.
+    kept.context = on("48");
+    assert!(!kept.goes_on_in(&on("48")));
+    assert_eq!(kept.unsent().subject, unsent.subject);
+
     let mut later = Flow::new(review.clone(), nothing_open);
     assert_eq!(later.take_up(unsent.clone()), None);
     assert_eq!(later.subject, link);
 
-    let mut beside = Flow::new(review, on("48"));
-    assert_eq!(beside.take_up(unsent.clone()), Some(unsent));
+    assert_eq!(later.unsent(), unsent);
+
+    let mut beside = Flow::new(review.clone(), on("48"));
+    assert_eq!(beside.take_up(unsent.clone()), Some(unsent.clone()));
     assert_eq!(beside.subject, "48");
     assert!(!beside.typed());
+    let mut same = Flow::new(review.clone(), on(link));
+    assert_eq!(same.take_up(unsent), None, "it runs on it now");
+
+    // One the person typed is what they asked for, whatever is open.
+    let mut typed = Flow::new(review.clone(), on("48"));
+    typed.subject = link.into();
+    let mut again = Flow::new(review, on("48"));
+    assert_eq!(again.take_up(typed.unsent()), None);
+    assert_eq!(again.subject, link);
+    assert!(again.typed());
 }
 
 #[test]
