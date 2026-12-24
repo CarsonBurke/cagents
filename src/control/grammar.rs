@@ -346,7 +346,9 @@ pub enum TopCommand {
         command: AgentCommand,
     },
     /// Message another agent.
-    #[command(after_help = "A live chat receives the message once it is idle.")]
+    #[command(
+        after_help = "An agent that can take messages while it works gets the message during its turn. Others get it once the turn ends."
+    )]
     Send(SendArgs),
     /// Message another agent and wait for its reply.
     Ask(AskArgs),
@@ -886,7 +888,8 @@ pub enum ProjectCommand {
         #[arg(long)]
         last: bool,
     },
-    /// Close a project and every channel in it.
+    /// Close a project and delete every channel in it. Close its chats and
+    /// terminals first: with no window open, they may keep running.
     Close {
         /// A folder or path inside a Git repository, or a key `project list`
         /// prints, which still names a project whose folder was removed
@@ -950,7 +953,8 @@ pub enum ChannelCommand {
         #[arg(long, value_name = "N", help = LIMIT_HELP)]
         limit: Option<usize>,
     },
-    /// Delete a channel everywhere.
+    /// Delete a channel in every window. Its chats and terminals keep running,
+    /// so close them first.
     Close {
         /// The shared channel ID.
         channel_id: ChannelId,
