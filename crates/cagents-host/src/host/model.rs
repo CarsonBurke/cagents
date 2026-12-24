@@ -158,11 +158,109 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 
+/// A registry locked for writes whose guards lock the host. Its commits
+/// don't wait for the disk: SQLite writes them to the WAL, and the WAL is
+/// synced once this has unlocked the registry, by [`Self::settle`] or when
+/// dropped. The host must be unlocked by then, so a slow disk keeps only the
+/// thread that wrote waiting, not everyone who needs the host.
+///
+/// Until that sync, a power loss undoes the commits, though never one alone:
+/// a later commit, on any connection, that waits for the disk makes those
+/// before it durable too. Tell whoever asked, and start what may not run
+/// twice, only after it.
+pub(in crate::host) struct LateSync<'a> {
+    /// `None` once unlocked.
+    registry: Option<std::sync::MutexGuard<'a, Registry>>,
+    /// The connection's changed rows when it was locked, or `None` where it
+    /// still waits for the disk at each commit.
+    changes: Option<u64>,
+}
+
+impl<'a> LateSync<'a> {
+    fn new(registry: std::sync::MutexGuard<'a, Registry>) -> Self {
+        let relaxed = registry.db.pragma_update(None, "synchronous", "NORMAL");
+        if let Err(error) = &relaxed {
+            tracing::warn!(%error, "registry commits still wait for the disk under the host lock");
+        }
+        Self {
+            changes: relaxed.is_ok().then(|| registry.db.total_changes()),
+            registry: Some(registry),
+        }
+    }
+
+    /// Unlocks the registry, then waits until what was committed under this
+    /// lock would survive a power loss.
+    pub(in crate::host) fn settle(mut self) -> Result<(), String> {
+        self.unlock_and_sync()
+    }
+
+    fn unlock_and_sync(&mut self) -> Result<(), String> {
+        let Some(registry) = self.registry.take() else {
+            return Ok(());
+        };
+        let Some(before) = self.changes else {
+            return Ok(());
+        };
+        let restored = registry.db.pragma_update(None, "synchronous", "FULL");
+        let written = (registry.db.total_changes() != before).then(|| wal_of(&registry.path));
+        drop(registry);
+        if let Some(wal) = written {
+            #[cfg(test)]
+            pause(Pause::BeforeSync);
+            sync_wal(&wal)?;
+        }
+        restored.map_err(|error| error.to_string())
+    }
+}
+
+impl Drop for LateSync<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.unlock_and_sync() {
+            tracing::error!(%error, "could not sync the registry's last commits");
+        }
+    }
+}
+
+impl std::ops::Deref for LateSync<'_> {
+    type Target = Registry;
+
+    fn deref(&self) -> &Registry {
+        self.registry.as_ref().expect("unlocked only as it ends")
+    }
+}
+
+impl std::ops::DerefMut for LateSync<'_> {
+    fn deref_mut(&mut self) -> &mut Registry {
+        self.registry.as_mut().expect("unlocked only as it ends")
+    }
+}
+
+/// The write-ahead log of the database at `path`.
+fn wal_of(path: &Path) -> PathBuf {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    wal.into()
+}
+
+/// Waits until what `wal` holds would survive a power loss. SQLite's locks
+/// are on the database and its shared memory, so closing another descriptor
+/// of this file gives none of them up. A checkpoint that restarted the log
+/// meanwhile synced it, then the database, before it did.
+fn sync_wal(wal: &Path) -> Result<(), String> {
+    match std::fs::File::open(wal) {
+        Ok(wal) => wal.sync_data().map_err(|error| error.to_string()),
+        // Its last connection moved it all into the database.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// A registry locked, with its write turn, to be written under the host
-/// mutex. Unlocking it gives the turn back.
+/// mutex. Unlocking it gives the turn back, then syncs what was written.
 pub(in crate::host) struct HostWrites<'a> {
-    registry: std::sync::MutexGuard<'a, Registry>,
+    // Given back before the registry is unlocked and synced.
     _turn: super::lock::TakenTurn,
+    registry: LateSync<'a>,
 }
 
 impl std::ops::Deref for HostWrites<'_> {
@@ -282,6 +380,7 @@ pub(super) enum Pause {
     MailboxRead,
     BeforeCommit,
     AfterCommit,
+    BeforeSync,
     BeforeCompactionDelete,
 }
 
@@ -588,11 +687,17 @@ impl Registry {
     pub(in crate::host) fn lock_for_host_writes(
         registry: &std::sync::Mutex<Self>,
     ) -> HostWrites<'_> {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let registry = Self::lock_syncing_late(registry);
         HostWrites {
             _turn: registry.take_write_turn(),
             registry,
         }
+    }
+
+    /// Locks `registry` for writes that lock the host themselves; see
+    /// [`LateSync`].
+    pub(in crate::host) fn lock_syncing_late(registry: &std::sync::Mutex<Self>) -> LateSync<'_> {
+        LateSync::new(registry.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// This database's write turn, for a test that writes the host's own
@@ -2355,6 +2460,55 @@ mod tests {
             assert!(writes.apply(&edit).unwrap().changed);
         });
         assert!(started.elapsed() < BUSY_TIMEOUT);
+    }
+
+    /// What is written under the host lock waits for the disk only once both
+    /// the registry and the host are free, and the connection is afterwards as
+    /// durable as before.
+    #[test]
+    fn host_writes_sync_once_the_registry_is_unlocked() {
+        let synchronous = |registry: &Registry| -> i64 {
+            registry
+                .db
+                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap()
+        };
+        let (mut registry, _directory) = registry();
+        registry.apply(&open("/late-sync")).unwrap();
+        assert_eq!(synchronous(&registry), 2);
+        let registry = Arc::new(std::sync::Mutex::new(registry));
+        let synced = std::rc::Rc::new(std::cell::Cell::new(0));
+        let watch = || {
+            let (registry, synced) = (registry.clone(), synced.clone());
+            pause_at(Pause::BeforeSync, move || {
+                assert!(registry.try_lock().is_ok(), "the registry is still locked");
+                synced.set(synced.get() + 1);
+            });
+        };
+
+        watch();
+        let mut writes = Registry::lock_for_host_writes(&registry);
+        assert_eq!(synchronous(&writes), 1);
+        let edit = create(ChannelId::new(), "/late-sync", "late");
+        assert!(writes.apply(&edit).unwrap().changed);
+        assert_eq!(synced.get(), 0);
+        drop(writes);
+        assert_eq!(synced.get(), 1);
+        assert_eq!(synchronous(&registry.lock().unwrap()), 2);
+
+        // Nothing written, nothing to wait for.
+        watch();
+        Registry::lock_syncing_late(&registry).settle().unwrap();
+        assert_eq!(synced.get(), 1);
+
+        // A writer that panics leaves the connection as durable as it was.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _writes = Registry::lock_syncing_late(&registry);
+            panic!("fixture");
+        }));
+        assert!(unwound.is_err());
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(synchronous(&registry), 2);
     }
 
     /// Functional coverage for the two independently retained production WAL

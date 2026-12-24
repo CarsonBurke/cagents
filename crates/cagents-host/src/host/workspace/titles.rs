@@ -163,7 +163,7 @@ pub(in crate::host) fn install(host: &SharedHost) {
 pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dormant>, ProtocolError> {
     let _control = host.control_gate().shared();
     let writer = writer(host)?;
-    let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    let mut registry = super::Registry::lock_syncing_late(&writer);
     let id = match target {
         Target::Channel(id) => id,
         Target::Chat(chat) => {
@@ -345,7 +345,7 @@ pub(super) fn name_dormant(
 ) -> Result<(), ProtocolError> {
     let _control = host.control_gate().shared();
     let writer = writer(host)?;
-    let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    let mut registry = super::Registry::lock_syncing_late(&writer);
     if registry
         .channel(dormant.channel)
         .map_err(unavailable)?
