@@ -919,6 +919,31 @@ mod tests {
         assert_eq!(selected, None);
     }
 
+    /// Every point of a word selects it, its outer letters' outer halves too,
+    /// where the caret lands on the word's edge.
+    #[test]
+    fn a_double_click_takes_only_the_word_under_it() {
+        use widget::text_editor::{Action, Content};
+
+        let mut carets = std::collections::BTreeSet::new();
+        for x in (1..90).step_by(2).map(|x| x as f32) {
+            let mut content = Content::with_text("foo bar");
+            let mut tree = editor_tree(&content);
+            // A press too late to be the second of a double click is a first.
+            let doubled = (0..20).any(|_| {
+                let press = pressed(mouse::Button::Left);
+                let actions = point_in_editor(&mut content, &mut tree, x, press);
+                matches!(actions[..], [Action::SelectWord])
+            });
+            assert!(doubled, "at {x}");
+            let caret = content.cursor().position.column;
+            let word = if caret <= 3 { "foo" } else { "bar" };
+            assert_eq!(content.selection().as_deref(), Some(word), "at {caret}");
+            carets.insert(caret);
+        }
+        assert!(carets.contains(&3) && carets.contains(&4), "{carets:?}");
+    }
+
     #[test]
     fn text_editor_drops_a_pending_paste_when_content_is_replaced() {
         use cosmic::iced::{

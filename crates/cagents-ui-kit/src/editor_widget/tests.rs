@@ -2846,6 +2846,30 @@ fn shift_and_a_click_extend_the_selection() {
     assert_eq!(selected, None);
 }
 
+/// Every point of a word selects it, its outer letters' outer halves too,
+/// where the caret lands on the word's edge.
+#[test]
+fn a_double_click_takes_only_the_word_under_it() {
+    let renderer = headless_renderer();
+    let mut carets = std::collections::BTreeSet::new();
+    for x in (1..130).step_by(2).map(|x| x as f32) {
+        let mut content = Content::with_text("foo bar");
+        let mut tree = wheel_editor_tree(&content);
+        // A press too late to be the second of a double click is a first.
+        let doubled = (0..20).any(|_| {
+            let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+            let actions = perform_event(&mut content, &mut tree, &renderer, x, press);
+            matches!(actions[..], [Action::SelectWord])
+        });
+        assert!(doubled, "at {x}");
+        let caret = content.cursor().position.column;
+        let word = if caret <= 3 { "foo" } else { "bar" };
+        assert_eq!(content.selection().as_deref(), Some(word), "at {caret}");
+        carets.insert(caret);
+    }
+    assert!(carets.contains(&3) && carets.contains(&4), "{carets:?}");
+}
+
 /// Sweeping the pointer across text publishes nothing until it rests on
 /// one character for the dwell: a hover that never reached the
 /// application needs no ending, and each published message costs the

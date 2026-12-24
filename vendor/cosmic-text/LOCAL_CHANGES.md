@@ -257,3 +257,14 @@ upstream lays out the viewport after an edit.
 The first two are covered by the `richtext_layout` contract, the last by
 `an_edit_followed_by_a_move_lays_out_what_it_brought_into_view` in
 cagents-ui-kit.
+
+A word selection made at a word's edge takes that word alone
+
+`Selection::Word` looked for a word start before its first index and a word end
+after its last, never at them. A double click on the outer half of a word's
+first or last letter puts the caret on that edge, so it took the neighbouring
+word too. An index where one word starts, or one ends, now stays as that side's
+bound. Where two words meet with nothing between, as Chinese characters do, the
+selection still takes both. Covered by `a_double_click_takes_only_the_word_under_it`
+in cagents-ui-kit, for each of its two editors. Remove this patch when upstream
+keeps to the word.

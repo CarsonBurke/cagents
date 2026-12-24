@@ -131,8 +131,10 @@ mod tests {
                 selection: Some(point(0, 3)),
             }
         );
-        // Dragged back over the word before, the caret leads at the start.
-        content.perform(text_editor::Action::Select(text_editor::Motion::Left));
+        // Moved back past the space before, the caret leads at the start.
+        for _ in 0..2 {
+            content.perform(text_editor::Action::Select(text_editor::Motion::Left));
+        }
         assert_eq!(content.selection().as_deref(), Some("ab 中中"));
         assert_eq!(
             span(&content),
