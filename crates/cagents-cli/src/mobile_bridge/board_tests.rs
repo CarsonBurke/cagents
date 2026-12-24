@@ -40,6 +40,8 @@ pub(in crate::mobile_bridge) struct Computer {
     directory: tempfile::TempDir,
     reviews: VecDeque<ReviewAnswer>,
     asked: Vec<ReviewOperation>,
+    /// Whether there are too many untracked files to list.
+    untracked_overflow: bool,
 }
 
 impl Computer {
@@ -70,6 +72,7 @@ impl Computer {
             directory,
             reviews: VecDeque::new(),
             asked: Vec::new(),
+            untracked_overflow: false,
         }
     }
 
@@ -200,10 +203,15 @@ impl Repository for Computer {
             }
             RepositoryRequest::Snapshot {
                 worktree, options, ..
-            } => RepositoryReply::Snapshot(
-                git.snapshot_if_changed(&worktree, options, None, &never)
-                    .unwrap(),
-            ),
+            } => {
+                let mut read = git
+                    .snapshot_if_changed(&worktree, options, None, &never)
+                    .unwrap();
+                if let SnapshotRead::Changed { snapshot, .. } = &mut read {
+                    snapshot.status.untracked_overflow = self.untracked_overflow;
+                }
+                RepositoryReply::Snapshot(read)
+            }
             RepositoryRequest::Review { operation, .. } => {
                 self.asked.push(operation);
                 RepositoryReply::Review(Ok(self.reviews.pop_front().unwrap()))
@@ -211,6 +219,21 @@ impl Repository for Computer {
             request => panic!("a phone's read asked for {request:?}"),
         })
     }
+}
+
+#[test]
+fn changes_that_leave_out_untracked_files_are_not_shown_as_everything() {
+    let mut computer = Computer::new();
+    computer.write("count", "changed\n");
+    computer.untracked_overflow = true;
+    let item = computer.item();
+    let call = api::Call::ReadWorkChanges {
+        item: item_id(&item),
+        range: None,
+    };
+    let error = computer.answer(&item, call).unwrap_err();
+    assert_eq!(error.code, api::ErrorCode::Unavailable);
+    assert!(error.message.contains("too many untracked files"));
 }
 
 fn pull_request() -> work::PullRequest {

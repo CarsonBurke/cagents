@@ -1012,7 +1012,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 cancellation,
             )
         };
-        let files = if options.untracked_files {
+        let files = if options.untracked_files && !status.untracked_overflow {
             match self.run_checked(&self.working_files_command(worktree), cancellation) {
                 Err(failure) if failure.kind == ProcessFailureKind::OutputLimit => tracked_files(),
                 read => read,

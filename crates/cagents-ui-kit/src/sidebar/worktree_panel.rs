@@ -2517,15 +2517,14 @@ fn changes_section<'a>(
         })));
     if source.groups().iter().all(ChangeGroup::is_empty) {
         column = column.push(design::caption(
-            // Under a banner that asks for a commit, "clean" would read as
-            // nothing left to do.
-            if source.operation.is_some() {
-                "No changes in the working tree."
-            } else if state.section_expanded(PanelSection::Untracked) && !source.untracked_overflow
-            {
-                "Working tree clean."
-            } else {
+            if source.untracked_overflow || !state.section_expanded(PanelSection::Untracked) {
                 "No tracked changes."
+            } else if source.operation.is_some() {
+                // Under a banner that asks for a commit, "clean" would read
+                // as nothing left to do.
+                "No changes in the working tree."
+            } else {
+                "Working tree clean."
             },
         ));
         // With nothing to commit the commit box is gone, but the last commit

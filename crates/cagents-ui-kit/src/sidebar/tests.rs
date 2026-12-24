@@ -19167,6 +19167,29 @@ fn panel_texts(model: &SidebarModel, state: &SidebarState) -> Vec<String> {
     .collect()
 }
 
+#[test]
+fn too_many_untracked_files_are_said_and_never_called_clean() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries.clear();
+    snapshot.status.untracked_omitted = true;
+    snapshot.status.untracked_overflow = true;
+    for operation in [None, Some(merge_in_progress(None))] {
+        snapshot.operation = operation;
+        let (model, state) = operation_panel(&snapshot);
+        let texts = panel_texts(&model, &state);
+        let says = |start: &str| texts.iter().any(|text| text.starts_with(start));
+        assert!(
+            says("Untracked") && says("Too many files to list"),
+            "{texts:?}"
+        );
+        assert!(says("No tracked changes"), "{texts:?}");
+        assert!(
+            !says("Working tree clean") && !says("No changes"),
+            "{texts:?}"
+        );
+    }
+}
+
 /// Someone who wrote a message to amend one commit must see that another came
 /// after it, and can't put the message on that one by pressing the button.
 #[test]
