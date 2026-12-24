@@ -2697,10 +2697,11 @@ state with another program's. The artifact described below has a log for each pa
 
 Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
 changes only guides, the website or the mobile clients, which no lane builds or
-reads; `tests/lane_reads.py` holds the workflow to that. One run goes at a time
-and always finishes. Pushes made meanwhile wait as one: GitHub keeps only the
-newest queued run, so it tests everything that landed since the last. A failure
-therefore belongs to one of the commits after the last run that passed.
+reads; `tests/lane_reads.py` holds the workflow to that. Two runs go at a
+time, even and odd by number, so one compiles what landed while the other tests,
+and each always finishes. Pushes made meanwhile wait: GitHub keeps only the
+newest queued run of each kind, so it tests everything that landed before it. A
+failure therefore belongs to one of the commits after the last run that passed.
 
 A file under `scripts/` counts only for lanes that build Rust which uses it:
 `scripts/script_reads.py` finds the scripts Rust names as a whole string literal,
