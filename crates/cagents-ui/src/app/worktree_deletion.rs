@@ -843,14 +843,20 @@ pub(super) fn with_retrieval(
             .collect::<String>();
         (!lines.is_empty()).then(|| format!("{heading}{lines}"))
     };
+    // The snapshots are on the computer this window shows, which these commands
+    // have to reach from wherever they are run.
+    let program = crate::device::selected().map_or_else(
+        || "cagents".to_owned(),
+        |device| format!("cagents --device {}", device.name),
+    );
     let details = [
         lines("To bring a worktree back with its work, run:", &|saved| {
             let refname = saved.refname.as_ref()?;
             let name = refname.rsplit('/').next().unwrap_or(refname);
-            Some(format!("cagents work restore {name}"))
+            Some(format!("{program} work restore {name}"))
         }),
         lines(
-            "To find these snapshots, run cagents work snapshots:",
+            &format!("To find these snapshots, run {program} work snapshots:"),
             &|saved| {
                 saved
                     .refname
