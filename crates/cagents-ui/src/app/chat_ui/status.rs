@@ -387,7 +387,7 @@ impl State {
             (
                 Some(Icon::Close),
                 if retained {
-                    "Closed · draft retained"
+                    "Closed · draft kept"
                 } else {
                     "Closed"
                 },

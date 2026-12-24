@@ -3,6 +3,8 @@ package dev.cagents.mobile.android.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.cagents.mobile.android.ComputerLink
+import dev.cagents.mobile.android.Shared
 import dev.cagents.mobile.android.data.CollapsedGroups
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.DismissedProblems
@@ -11,29 +13,24 @@ import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.android.data.KeptMoves
 import dev.cagents.mobile.android.data.PreferencesSetStore
 import dev.cagents.mobile.android.data.PreferencesTextStore
-import dev.cagents.mobile.android.data.SettledRequests
 import dev.cagents.mobile.android.data.SeenAlerts
 import dev.cagents.mobile.android.data.SeenNotices
-import dev.cagents.mobile.android.ComputerLink
-import dev.cagents.mobile.android.Shared
+import dev.cagents.mobile.android.data.SettledRequests
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.push.PushRegistrar
+import dev.cagents.mobile.client.AccountsReading
 import dev.cagents.mobile.client.AgentAlerts
-import dev.cagents.mobile.client.AgentStates
 import dev.cagents.mobile.client.AgentsTree
 import dev.cagents.mobile.client.AnswerTurns
-import dev.cagents.mobile.client.AccountsReading
 import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.ConnectionState
-import dev.cagents.mobile.client.HistorySearch
 import dev.cagents.mobile.client.DefaultChoice
-import dev.cagents.mobile.client.LocalClock
-import dev.cagents.mobile.client.defaultMade
-import dev.cagents.mobile.client.undone
+import dev.cagents.mobile.client.HistorySearch
 import dev.cagents.mobile.client.LimitWaits
+import dev.cagents.mobile.client.LocalClock
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.SessionMoves
@@ -42,20 +39,21 @@ import dev.cagents.mobile.client.StartMemory
 import dev.cagents.mobile.client.Started
 import dev.cagents.mobile.client.StepProblem
 import dev.cagents.mobile.client.WorkStarter
-import dev.cagents.mobile.client.mayHaveBeenDone
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.answerFailure
+import dev.cagents.mobile.client.defaultMade
 import dev.cagents.mobile.client.describe
+import dev.cagents.mobile.client.mayHaveBeenDone
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.placeOf
+import dev.cagents.mobile.client.undone
 import dev.cagents.mobile.client.unknownOpHint
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.Feature
-import dev.cagents.mobile.protocol.Notice
-import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.FieldAnswer
+import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.SavedConversation
 import dev.cagents.mobile.protocol.SendMode
@@ -63,40 +61,39 @@ import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.TerminalHistory
 import dev.cagents.mobile.protocol.Work
 import java.util.UUID
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transformLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.launchIn
-import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.receiveAsFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.random.Random
-import kotlin.time.Duration.Companion.seconds
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.transformLatest
-import kotlinx.coroutines.flow.mapNotNull
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** What the screens show and do of one computer, [on]'s, and never another. */
@@ -121,11 +118,11 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     val among: StateFlow<String?> = combine(name, graph.settings.computers) { name, computers -> name.takeIf { computers.all.size > 1 } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, name.value.takeIf { graph.settings.computers.value.all.size > 1 })
 
-    /** [tree], the problems the person cleared in Attention, which its marks leave out, and what each agent is doing. */
-    internal data class Agents(val tree: AgentsTree, val computerChanges: Int, val dismissed: Set<String>, val states: AgentStates)
+    /** [tree], and the problems the person cleared in Attention, which its marks leave out. */
+    internal data class Agents(val tree: AgentsTree, val computerChanges: Int, val dismissed: Set<String>)
 
     /** What [Agents] is made from. */
-    private data class Listed(val sessions: List<Session>?, val projects: List<Project>?, val notices: List<Notice>, val computerChanges: Int)
+    private data class Listed(val sessions: List<Session>?, val projects: List<Project>?, val computerChanges: Int)
 
     private val agentsPrefs = PreferencesSetStore(app.getSharedPreferences("agents", android.content.Context.MODE_PRIVATE))
     private val attentionPrefs = graph.attentionPrefs
@@ -139,13 +136,11 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     /** The sessions as the computer's sidebar arranges them; null until the first list arrives. */
     internal val agents: StateFlow<Agents?> = remote
-        .map { Listed(it.sessions, it.projects, it.notices, it.computerChanges) }
+        .map { Listed(it.sessions, it.projects, it.computerChanges) }
         .distinctUntilChanged()
         .map { listed -> listed.sessions?.let { AgentsTree.of(it, listed.projects) to listed } }
         .combine(dismissedProblems.values) { arranged, dismissed ->
-            arranged?.let { (tree, listed) ->
-                Agents(tree, listed.computerChanges, dismissed, AgentStates.of(tree, listed.notices, dismissed))
-            }
+            arranged?.let { (tree, listed) -> Agents(tree, listed.computerChanges, dismissed) }
         }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -533,16 +528,6 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     fun openSections(open: Boolean) {
         _sectionsOpen.value = open
         workPrefs.edit().putBoolean("sections_open", open).apply()
-    }
-
-    private val _showsBranches = MutableStateFlow(workPrefs.getBoolean("branches", false))
-
-    /** Whether Work shows the branches no pull request names, rather than the pull requests. */
-    val showsBranches: StateFlow<Boolean> = _showsBranches.asStateFlow()
-
-    fun showBranches(show: Boolean) {
-        _showsBranches.value = show
-        workPrefs.edit().putBoolean("branches", show).apply()
     }
 
     suspend fun refreshConversationForRead(session: String) = controller.refreshConversationForRead(session)

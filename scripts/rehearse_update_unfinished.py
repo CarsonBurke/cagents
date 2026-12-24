@@ -12,8 +12,9 @@
   as docs/daemon.md describes: it closes the windows, stops NEW's daemon,
   converts the shared store with NEW's `daemon downgrade-store` and selects OLD
   with the installer. `--go-back unconverted` leaves the conversion out, as a
-  person who only selects OLD does, and then selects NEW again. The seeded
-  agents, chats, channels and unsent text must be there at the end of either.
+  person who only selects OLD does. Either then selects NEW again, as the next
+  update would. The seeded agents, chats, channels, automations and unsent text
+  must be there on OLD, where it can read the store, and on NEW after it.
 """
 from contextlib import closing
 import json
@@ -194,6 +195,8 @@ def words(observation):
 def painted(rehearsal, window, phrase, visible, timeout=20):
     deadline = time.monotonic()+timeout
     while True:
+        # Away from the composer, whose tooltips cover its text.
+        rehearsal.call('drive', 'hover', '620,450', '--settle', '0', timeout=30, check=False)
         observation = rehearsal.observe_window(window)
         # OCR misreads the letter beside the text cursor, which is the first
         # once a window reopens.
@@ -257,14 +260,20 @@ def inventory(rehearsal):
     it again with the terminal."""
     code, channels = rehearsal.cli('channel', 'list', check=False)
     titles = sorted(row['title'] for row in data(channels).get('channels') or [] if row['title'])
-    return {'exit': code, 'channels': titles,
-            'agents': sorted(agent.get('name') or agent['id'] for agent in rehearsal.listed_agents(start=True))}
+    found = {'exit': code, 'channels': titles,
+             'agents': sorted(agent.get('name') or agent['id'] for agent in rehearsal.listed_agents(start=True))}
+    if seeded := read(rehearsal.root).get('automation'):
+        import rehearse_update_automations as automations
+        found.update(automations.inventory(rehearsal, seeded))
+    return found
 
 
-def missing(before, after):
-    """What `after` lacks of `before`, in words."""
+def missing(before, after, *, without=()):
+    """What `after` lacks of `before`, in words, leaving out the kinds in WITHOUT."""
     lost = []
-    for kind in ('channels', 'agents'):
+    for kind in before:
+        if kind == 'exit' or kind in without:
+            continue
         gone = [name for name in before[kind] if name not in after[kind]]
         if gone:
             lost.append(f'{kind} missing: '+', '.join(gone))
@@ -281,10 +290,12 @@ def select(rehearsal, args, version):
 
 
 def go_back(rehearsal, args, visible):
-    """Run OLD again, and for `unconverted` NEW after it."""
+    """Run OLD again, and NEW after it."""
     saved = read(rehearsal.root)
     evidence = saved['go_back'] = {'how': args.go_back, 'schema': saved.get('old_schema')}
     before = evidence['before'] = inventory(rehearsal)
+    if empty := [kind for kind, names in before.items() if kind != 'exit' and not names]:
+        rehearsal.errors.append(f'going back: nothing to compare, NEW lists no {" or ".join(empty)}')
     slots = ['main', 'second']
     rehearsal.close_everything(slots)
     try:
@@ -303,20 +314,28 @@ def go_back(rehearsal, args, visible):
             if observation is not None:
                 evidence[f'shown_{slot}'] = words(observation)[:3000]
                 rehearsal.save_observed_shot(f'went-back-{slot}', observation)
-        if args.go_back == 'unconverted':
-            rehearsal.close_everything(slots)
-            evidence['select_new'] = select(rehearsal, args, args.new_version)
-            if evidence['select_new']['exit']:
-                return
-            rehearsal.open_windows(slots)
-            rehearsal.wait_windows(slots, version=args.new_version)
-            evidence['forward_again'] = inventory(rehearsal)
-        elif data(evidence['serving']).get('daemon_version') != args.old_version:
-            rehearsal.errors.append(f'going back: OLD {args.old_version} is not serving')
-        rehearsal.errors += [f'after going back ({args.go_back}), {lost}'
-                             for lost in missing(before, evidence.get('forward_again') or evidence['on_old'])]
+        # A store converted to a schema before 71 has no place for the queue.
+        dropped = ('steward queue',) if args.go_back == 'converted' and saved['old_schema'] < 71 else ()
+        if args.go_back == 'converted':
+            if data(evidence['serving']).get('daemon_version') != args.old_version:
+                rehearsal.errors.append(f'going back: OLD {args.old_version} is not serving')
+            rehearsal.errors += [f'after going back (converted), {lost}'
+                                 for lost in missing(before, evidence['on_old'], without=dropped)]
+            if saved.get('unsent'):
+                evidence['unsent'], errors = verify_unsent(rehearsal, visible, 'went-back')
+                rehearsal.errors += errors
+        rehearsal.close_everything(slots)
+        evidence['select_new'] = select(rehearsal, args, args.new_version)
+        if evidence['select_new']['exit']:
+            return
+        rehearsal.open_windows(slots)
+        rehearsal.wait_windows(slots, version=args.new_version)
+        time.sleep(5)
+        evidence['forward_again'] = inventory(rehearsal)
+        rehearsal.errors += [f'after going back ({args.go_back}) and updating again, {lost}'
+                             for lost in missing(before, evidence['forward_again'], without=dropped)]
         if saved.get('unsent'):
-            evidence['unsent'], errors = verify_unsent(rehearsal, visible, 'went-back')
+            evidence['unsent_forward_again'], errors = verify_unsent(rehearsal, visible, 'forward-again')
             rehearsal.errors += errors
     finally:
         write(rehearsal.root, saved)

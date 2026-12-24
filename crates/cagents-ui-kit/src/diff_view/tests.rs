@@ -356,6 +356,23 @@ fn what_a_kept_grammar_costs_the_process() {
 }
 
 #[test]
+fn only_a_grammar_a_lease_can_join_at_once_counts_as_loaded() {
+    let cache = Arc::new(SyntaxCache::new(std::time::Duration::ZERO));
+    assert!(!cache.is_loaded());
+    let lease = cache.acquire();
+    assert!(cache.is_loaded());
+    let loading = cache.retained();
+    assert!(
+        !cache.is_loaded(),
+        "a load in progress is not waited for on the caller's thread"
+    );
+    drop(loading);
+    drop(lease);
+    assert!(!cache.is_loaded());
+    assert_eq!(cache.loads.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[test]
 fn cancelled_and_unwound_syntax_jobs_release_their_actual_grammar() {
     let cache = Arc::new(SyntaxCache::new(std::time::Duration::ZERO));
     let job = cache.acquire();

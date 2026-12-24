@@ -336,7 +336,7 @@ impl Draft {
             return Err("Name the command".into());
         }
         if self.variants.is_empty() {
-            return Err("Add a provider to run the command with".into());
+            return Err("Add an agent to run the command with".into());
         }
         let mut variants = Vec::with_capacity(self.variants.len());
         for variant in &self.variants {
@@ -1569,7 +1569,7 @@ impl State {
                 controls.push(
                     crate::ui_controls::icon_button(
                         crate::ui_controls::Icon::ChevronUp,
-                        "Prefer this provider",
+                        "Prefer this agent",
                     )
                     .on_press(Action::RaiseVariant(index))
                     .into(),
@@ -1579,7 +1579,7 @@ impl State {
                 controls.push(
                     crate::ui_controls::icon_button(
                         crate::ui_controls::Icon::Close,
-                        "Remove this provider",
+                        "Remove this agent",
                     )
                     .on_press(Action::RemoveVariant(index))
                     .into(),
@@ -1603,7 +1603,7 @@ impl State {
             if draft.advanced {
                 block = block.push(
                     widget::column::with_children(vec![
-                        crate::design::caption("Permissions (blank uses the provider default)")
+                        crate::design::caption("Permissions (blank uses the agent's default)")
                             .into(),
                         crate::ui_controls::field::text("Permissions", &variant.permission)
                             .on_input(move |value| Action::VariantPermission(index, value))
@@ -1619,7 +1619,7 @@ impl State {
         }
         let used: BTreeSet<_> = draft.variants.iter().map(|v| v.provider).collect();
         let mut more = vec![
-            crate::ui_controls::button::secondary("Add a provider")
+            crate::ui_controls::button::secondary("Add an agent")
                 .on_press_maybe((used.len() < PROVIDERS.len()).then_some(Action::AddVariant))
                 .into(),
             crate::ui_controls::button::disclosure(
@@ -1633,11 +1633,9 @@ impl State {
         if count > 1 {
             more.insert(
                 0,
-                crate::design::caption(
-                    "The first provider with an account that can run it is used.",
-                )
-                .width(Length::Fill)
-                .into(),
+                crate::design::caption("The first agent with an account that can run it is used.")
+                    .width(Length::Fill)
+                    .into(),
             );
         }
         providers = providers.push(

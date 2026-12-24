@@ -74,10 +74,11 @@ column shows each directory relative to it, leaving it out when every agent
 works in the checkout itself. Agents from several projects get a PROJECT
 column and full directories instead.
 
-You can also read and answer an agent one of your automations started: `agent
-status`, `requests` and `answer` take the ID that `cagents automation run` or
-`cagents work steward` gives while a run waits for you. Stop its run with `cagents automation cancel`. An
-agent can answer only the agents it started.
+In a terminal you opened you can also read and answer an agent you didn't start,
+one that another agent or an automation did: `agent status`, `requests` and
+`answer` take its ID, which `cagents automation run` and `cagents work steward`
+give while a run waits for you. Stop an automation's run with
+`cagents automation cancel`. An agent can answer only the agents it started.
 
 A run that needs something from you adds a `hint:` line to the output of
 `spawn`, `send`, `status` and `wait`, after the run's notes and before its
@@ -197,7 +198,7 @@ report the current activity alongside the saved run. Their JSON includes a
 
 Waiting commands use exit code **0** for success, **3** for timeout, **4** for failed, cancelled or interrupted work, and **5** for input, approval or an arrived message requiring attention. General errors remain **1** and usage errors **2**. This applies to `agent wait`, `agent spawn --wait`, `agent send --wait`, and `automation propose --wait` / `automation proposal --wait` (pending at the deadline is 3; declined is 4). `terminal wait` timeout also returns 3. An uncompleted wait never returns success. With `--any`, the first ready run in polling order determines the outcome. With all handles, failure outranks input/approval, which outranks timeout, which outranks success. Results retain each run's individual outcome.
 
-`requests` lists what an agent is waiting on: each request's ID, its actions, and its fields with their choices. `answer` sends one of the listed actions, with `--field FIELD=VALUE` repeated for several fields or values. A choice is given as `requests` lists it, usually by its label, which the daemon turns into the value the agent named it by; the daemon rejects a request, action, or field the agent did not ask for. Field values are command arguments, visible to other local processes, so do not pass secrets this way. `interrupt` stops the active run and withdraws, unsent, the prompts its owner left waiting behind it, naming them; messages other sessions sent stay, and the earliest runs next. With `--json` these are `data.withdrawn` and `data.next`, run IDs that a daemon older than the command leaves out. Both act only while the agent's latest run is active, and as its owner rather than as a person taking it over, so the agent stays under its owner's control. An agent may refuse its child's tool request or consent request (Claude's `deny`, Codex's `decline`, `cancel` or `deny`), but approves one only when nothing asks the agent itself, as in `bypassPermissions`; otherwise a person answers it in the child's pane or console in cagents. A person's answer to such a request, including an Oh My Pi child's question, doesn't take the child over, so the agent keeps its controls. Questions are answered as before, except that such an agent may only cancel an Oh My Pi child's, since Oh My Pi asks its tool approvals as questions. Once a person has taken the agent over in cagents or its console, they are refused: its turns and the questions they raise are that person's. Secret field values the provider prefilled are never returned.
+`requests` lists what an agent is waiting on: each request's ID, its actions, and its fields with their choices. `answer` sends one of the listed actions, with `--field FIELD=VALUE` repeated for several fields or values. A choice is given as `requests` lists it, usually by its label, which the daemon turns into the value the agent named it by; the daemon rejects a request, action, or field the agent did not ask for. Field values are command arguments, visible to other local processes, so do not pass secrets this way. `interrupt` stops the active run and withdraws, unsent, the prompts its owner left waiting behind it, naming them; messages other sessions sent stay, and the earliest runs next. With `--json` these are `data.withdrawn` and `data.next`, run IDs that a daemon older than the command leaves out. An owner's `answer` and `interrupt` work only while the agent's latest run is active, except that it may still decline a request that run left waiting. They don't count as a person taking the agent over, so it stays under its owner's control. An agent may refuse its child's tool request or consent request (Claude's `deny`, Codex's `decline`, `cancel` or `deny`), but approves one only when nothing asks the agent itself, as in `bypassPermissions`; otherwise a person answers it in the child's pane or console in cagents. No agent gives an answer that is kept for later chats, such as **Always allow**. A person's answer to such a request, including an Oh My Pi child's question, doesn't take the child over, so the agent keeps its controls. Questions are answered as before, except that such an agent may only cancel an Oh My Pi child's, since Oh My Pi asks its tool approvals as questions. Once a person has taken the agent over in cagents or its console, an agent that owns it is refused both: its turns and the questions they raise are that person's. Secret field values the provider prefilled are never returned.
 
 A run moves from `Accepted` to `Running`, may enter `Waiting`, and finishes as `Succeeded`, `Failed`, `Cancelled`, or `Interrupted`. A provider that exits with a failure status or by a signal before its final result leaves the run `Failed`, shown as `Failed (exit 3)`, with the diagnostic saying so and quoting its last line of stderr. A clean exit without a result, or one cagents could not observe, leaves it `Interrupted`. Waiting returns promptly so a caller can route the approval/question to a person. It is not successful completion. The result contains provider-correlated text, usage, an optional diagnostic, and an explicit truncation flag. Text is bounded to 1 MiB; diagnostics to 16 KiB. Terminal output is never scraped to infer completion.
 
@@ -470,7 +471,9 @@ open project, with `cagents channel move --to CHANNEL`, or another session's
 pane by naming it (`cagents channel move SESSION --to CHANNEL`) when it has
 Full permission; a browser pane moves only while its lineage controls it, as
 `cagents browser close` would close it. It can also create the channel
-with `--new TITLE`, adding `--project PATH` to make it in another project. The
+with `--new TITLE`, adding `--project PATH` to make it in another project. A
+terminal started with `cagents terminal spawn` has no saved pane until it is
+moved, by its ID, to the channel that is to show it. The
 move preserves its conversation, draft and tab and leaves the current channel
 focused. It changes only where the pane is shown: the session keeps working in
 its own checkout, with its own working directory, and keeps taking prompts,
@@ -779,7 +782,7 @@ A message body is at most 64 KiB, and a lineage holds at most 64 undelivered mes
 
 - Ordinary input submits a new durable run.
 - `/interrupt` requests interruption through the native adapter. It refuses an interruption that would stop running background subagents; `/interrupt --including-subagents` permits that wider impact, and also stops subagents that would otherwise be left running. A successful interrupt takes the agent over; a refusal leaves its owner in control.
-- `/answer REQUEST_ID ACTION [ANSWERS_JSON]` answers only the explicit displayed request/action. The optional JSON is an array of `{"field":"FIELD_ID","values":["VALUE"]}` objects. Unlike `cagents agent answer`, console input is a person at the agent's controls, so it takes the agent over, except when it answers a request that can grant the agent something, such as a tool approval, which a limited owner can't give itself.
+- `/answer REQUEST_ID ACTION [ANSWERS_JSON]` answers only the explicit displayed request/action. The optional JSON is an array of `{"field":"FIELD_ID","values":["VALUE"]}` objects. Unlike `cagents agent answer`, console input is a person at the agent's controls, so it takes the agent over, except when it answers a request that can grant the agent something, such as a tool approval, which a limited owner can't give itself. An answer that is kept for later chats, such as **Always allow**, is refused here, where an agent could have typed it: give it with `cagents agent answer` in a terminal you opened yourself, which answers any agent's request for a person, even one another agent started or a person took over.
 - `/quit` detaches the console; the provider remains hosted.
 - Closing the terminal card follows normal active-work confirmation and retires the exact paired actor.
 
