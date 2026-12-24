@@ -1335,6 +1335,7 @@ fn terminal_diagnostic_actions_reject_another_incident_or_launch() {
             session,
             saved_context: None,
             available: true,
+            unreachable: false,
             pending: false,
             retry_at: Instant::now(),
             failures: 0,
@@ -1384,6 +1385,7 @@ fn old_reveal_reply_cannot_release_a_new_activation() {
             session,
             saved_context: None,
             available: true,
+            unreachable: false,
             pending: false,
             retry_at: Instant::now(),
             failures: 0,
@@ -1414,6 +1416,7 @@ fn transcript_probe_is_fenced_by_operation_and_exact_current_launch() {
             session,
             saved_context: None,
             available: false,
+            unreachable: false,
             pending: true,
             retry_at: Instant::now(),
             failures: 0,
@@ -1422,7 +1425,7 @@ fn transcript_probe_is_fenced_by_operation_and_exact_current_launch() {
     drop(app.update_terminal_failure(Action::Probed {
         card,
         operation: uuid::Uuid::new_v4(),
-        available: true,
+        result: Ok(()),
     }));
     assert!(!app.terminal_failure.probes[&card].available);
     let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
@@ -1432,7 +1435,7 @@ fn transcript_probe_is_fenced_by_operation_and_exact_current_launch() {
     drop(app.update_terminal_failure(Action::Probed {
         card,
         operation,
-        available: true,
+        result: Ok(()),
     }));
     assert!(!app.terminal_failure.probes[&card].available);
 }
@@ -1460,6 +1463,7 @@ fn probing(app: &mut Cagents, card: CardId, session: &TerminalSession) -> uuid::
             session: session.clone(),
             saved_context: None,
             available: false,
+            unreachable: false,
             pending: true,
             retry_at: Instant::now(),
             failures,
@@ -1476,7 +1480,7 @@ fn a_background_probe_settles_during_a_queued_close() {
     drop(app.update_terminal_failure(Action::Probed {
         card,
         operation,
-        available: true,
+        result: Ok(()),
     }));
     let probe = &app.terminal_failure.probes[&card];
     assert!(probe.available && !probe.pending);
@@ -1495,7 +1499,7 @@ fn an_unavailable_probe_arms_its_retry_and_an_available_one_does_not() {
         app.update_terminal_failure(Action::Probed {
             card,
             operation,
-            available: false,
+            result: Err(transcript_location::Unavailable::MetadataMissing),
         })
         .units(),
         1
@@ -1509,7 +1513,7 @@ fn an_unavailable_probe_arms_its_retry_and_an_available_one_does_not() {
     drop(app.update_terminal_failure(Action::Probed {
         card,
         operation,
-        available: true,
+        result: Ok(()),
     }));
     assert!(armed().is_empty());
     assert_eq!(app.terminal_failure.probes[&card].failures, 0);
@@ -1537,7 +1541,7 @@ fn a_due_retry_probes_again() {
     drop(app.update(Message::TerminalFailure(Action::Probed {
         card,
         operation,
-        available: false,
+        result: Err(transcript_location::Unavailable::MetadataMissing),
     })));
     assert!(!app.terminal_failure.probes[&card].pending);
     // The retry time is due by the next update, as when its timer fires.
@@ -1561,6 +1565,7 @@ fn retries_back_off_then_wait_for_other_updates_and_never_arm_remotely() {
         session,
         saved_context: None,
         available: false,
+        unreachable: false,
         pending: true,
         retry_at: now,
         failures: 0,
@@ -1646,6 +1651,51 @@ fn a_device_transcript_is_found_where_its_saved_path_names_it() {
     ));
 }
 
+/// A transcript among more than one listing holds is asked for by its own
+/// place in the folder, and an older device for the listing it knows.
+#[test]
+fn a_transcript_in_a_long_folder_is_asked_for_by_its_place() {
+    use crate::device_service::{Entry, Operation, Reply};
+    let folder = PathBuf::from("/device/data/cagents/transcripts");
+    let name = "7c1a3c52-6f1e-4a53-9d67-0c7a4d1b2e90.log";
+    let Operation::ListPage {
+        path,
+        after: Some(after),
+    } = transcript_listing(folder.clone(), name, true)
+    else {
+        panic!("a page")
+    };
+    assert_eq!(path, folder);
+    let mut saved = [
+        "00000000-0000-4000-8000-000000000000.log",
+        "7c1a3c52-6f1e-4a53-9d67-0c7a4d1b2e8f.log",
+        name,
+        "7c1a3c52-6f1e-4a53-9d67-0c7a4d1b2e91.log",
+    ];
+    saved.sort_unstable();
+    assert_eq!(
+        saved.into_iter().find(|saved| *saved > after.as_str()),
+        Some(name),
+        "it leads the page"
+    );
+    assert!(lists_transcript(
+        Ok(Reply::DirectoryPage {
+            path: folder.clone(),
+            entries: vec![Entry {
+                name: name.into(),
+                directory: false,
+                symlink: false,
+            }],
+            more: true,
+        }),
+        name
+    ));
+    assert_eq!(
+        transcript_listing(folder.clone(), name, false),
+        Operation::List { path: folder }
+    );
+}
+
 /// A device's transcript folder opens in Device files, which stand in for
 /// this computer's file manager in a device window.
 #[test]
@@ -1656,9 +1706,10 @@ fn a_device_transcript_folder_opens_in_device_files() {
     drop(app.update_terminal_failure(Action::Prepared {
         card,
         operation,
-        result: Ok(Permit(Arc::new(Mutex::new(Some(Located::Device(
-            folder.clone(),
-        )))))),
+        result: Ok(Permit(Arc::new(Mutex::new(Some(Located::Device {
+            folder: folder.clone(),
+            name: "a.log".into(),
+        }))))),
     }));
     let probe = &app.terminal_failure.probes[&card];
     assert!(!probe.pending && probe.activation.is_none());
@@ -1677,9 +1728,10 @@ fn a_stale_device_transcript_folder_opens_nothing() {
     drop(app.update_terminal_failure(Action::Prepared {
         card,
         operation: earlier,
-        result: Ok(Permit(Arc::new(Mutex::new(Some(Located::Device(
-            "/device/data/cagents/transcripts".into(),
-        )))))),
+        result: Ok(Permit(Arc::new(Mutex::new(Some(Located::Device {
+            folder: "/device/data/cagents/transcripts".into(),
+            name: "a.log".into(),
+        }))))),
     }));
     assert!(!app.device_ui.open);
     assert!(app.terminal_failure.probes[&card].pending);

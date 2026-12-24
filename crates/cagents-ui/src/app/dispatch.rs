@@ -2553,6 +2553,14 @@ impl Cagents {
                 }
                 self.compare_worktree_base()
             }
+            Message::PickWorktreeBranch(field, name) => {
+                let picked = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, |dialog| dialog.pick_branch(field, name));
+                Task::batch([picked, self.compare_worktree_base()])
+            }
             Message::WorktreeRefsLoaded {
                 project_id,
                 repository,
@@ -3322,6 +3330,7 @@ impl Cagents {
                 // rather than at the probe's next turn.
                 if answered_again {
                     self.device_ui.probe.returned(Instant::now());
+                    self.device_transcripts_returned();
                 }
                 // A project that lost its connection waits on the outage the
                 // banner now names, rather than offering Try again.

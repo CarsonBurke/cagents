@@ -476,6 +476,25 @@ pub fn send_problems_back(path: &Path) -> Result<bool, String> {
     boolean_preference(path, "send_problems_back", default_send_problems_back())
 }
 
+/// Where worktrees go, `managed_worktree_directory`, if the settings file at
+/// `path` says that finished ones may be deleted. They may not unless the file
+/// says so, and never while it can't be read.
+pub fn finished_worktrees_deleted_in(path: &Path) -> Result<Option<String>, String> {
+    if !boolean_preference(path, "delete_finished_worktrees", false)? {
+        return Ok(None);
+    }
+    let failed = |error: &dyn std::fmt::Display| format!("cannot read {}: {error}", path.display());
+    let document = std::fs::read_to_string(path).map_err(|error| failed(&error))?;
+    let table = toml::from_str::<toml::Table>(&document).map_err(|error| failed(&error))?;
+    match table.get("managed_worktree_directory") {
+        None => Ok(Some(default_managed_worktree_directory())),
+        Some(toml::Value::String(directory)) if !directory.trim().is_empty() => {
+            Ok(Some(directory.clone()))
+        }
+        Some(_) => Err(failed(&"`managed_worktree_directory` is not a path")),
+    }
+}
+
 /// Sets `resume_sessions_after_reboot` in the settings file at `path` and
 /// leaves every other setting as the file has it, including ones a newer
 /// build wrote that this one does not know.
@@ -1107,6 +1126,11 @@ pub struct AppSettings {
     /// was once saved as `auto_delete_merged_worktrees`.
     #[serde(default)]
     pub notify_merged_worktrees: bool,
+    /// Whether the daemon deletes worktrees whose work was merged and that
+    /// nobody has used since. It reads this through
+    /// [`finished_worktrees_deleted_in`].
+    #[serde(default)]
+    pub delete_finished_worktrees: bool,
     #[serde(default)]
     pub worktree_sort: WorktreeSort,
     #[serde(default = "default_sidebar_worktrees")]
@@ -1558,6 +1582,7 @@ impl Default for AppSettings {
             pull_request_open_target: PullRequestOpenTarget::default(),
             managed_worktree_directory: default_managed_worktree_directory(),
             notify_merged_worktrees: false,
+            delete_finished_worktrees: false,
             worktree_sort: WorktreeSort::default(),
             sidebar_worktrees: default_sidebar_worktrees(),
             sidebar_worktree_overrides: BTreeMap::new(),

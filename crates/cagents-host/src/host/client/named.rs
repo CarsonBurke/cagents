@@ -2,11 +2,11 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AccountModels, AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow,
-    AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane,
-    AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
-    AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
-    CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
+    AccountModels, AccountsHistory, AgentSchedule, AgentSettings, AgentsLost, AgentsLostReply,
+    ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson,
+    AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup,
+    AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply,
+    CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
     ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply, ChatLatest,
     ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
@@ -210,6 +210,7 @@ fn dispatch(
         Some(AgentSchedule::CAPABILITY) => agents::schedule(host, client_id, frame, proof),
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
         Some(InterruptAgent::CAPABILITY) => agents::interrupt(host, client_id, frame, proof),
+        Some(AgentsLost::CAPABILITY) => agents::lost(host, client_id, frame, proof),
         Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),
         Some(StartAttached::CAPABILITY) => {
             agents::start_attached(host, client_id, stream, frame, proof)

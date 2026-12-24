@@ -6,7 +6,7 @@ use crate::{
     workspace_model::ModelEdit,
 };
 
-fn host() -> SharedHost {
+pub(in crate::host) fn host() -> SharedHost {
     Arc::new(super::super::state::HostLock::new(
         super::super::state::HostState::new(HostSessionProof {
             host_session_id: HostSessionId::new("worktree-removal"),
@@ -414,4 +414,19 @@ fn a_shutdown_waits_for_a_restore() {
     assert!(admit(&host, &shutdown).is_err());
     drop(restoring);
     assert!(admit(&host, &shutdown).is_ok());
+}
+
+#[test]
+fn a_refused_shutdown_stops_removals_nobody_asked_for() {
+    let (_root, worktree) = tree();
+    let host = host();
+    let shutdown = || admit(&host, &crate::terminal_ipc::ClientRequest::Shutdown);
+    let round = host.unattended_removals().clone();
+    shutdown().unwrap();
+    assert!(!round.is_cancelled());
+    let reservation = Reservation::install(&host, &worktree).unwrap();
+    assert!(shutdown().is_err());
+    assert!(round.is_cancelled());
+    drop(reservation);
+    shutdown().unwrap();
 }

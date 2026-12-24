@@ -18605,6 +18605,32 @@ fn a_chat_keeps_cached_labels_until_its_inspector_confirms_an_empty_read() {
     }
 }
 
+/// What a conversation set going shows in its inspector alone, so hearing of it
+/// leaves the rest of the window as it is.
+#[test]
+fn a_conversations_activity_projects_nothing() {
+    use crate::app::terminal_output_tests::projections;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1600.0);
+    let card = live_chat(&mut app, Some("session"));
+    app.open_pane_inspector_now(card);
+    let conversation = chat_runtime(&app, card).session.id;
+    let listing = Arc::new(crate::app::chat_activity::Listing {
+        children_truncated: true,
+        ..Default::default()
+    });
+
+    let before = projections();
+    drop(
+        app.update(Message::ChatActivity(crate::app::chat_activity::Read {
+            conversation,
+            listing: listing.clone(),
+        })),
+    );
+    assert!(Arc::ptr_eq(&chat_runtime(&app, card).activity, &listing));
+    assert_eq!(projections(), before);
+}
+
 #[test]
 fn a_chat_labels_its_links_from_the_projects_and_the_inspector() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -35211,6 +35237,22 @@ fn auth_recovery_panel_reads_latest_verification_detail_from_current_snapshot() 
         Some("Different login: open Accounts to resolve the identity")
     );
     assert!(app.chat_auth_recovery(chat_runtime(&app, card)).is_some());
+    let said = visible_text(&app, card).join("\n");
+    assert!(said.contains("Different login: open Accounts"), "{said}");
+    assert!(
+        !said.contains("Sign in, then"),
+        "one thing to do next, not two: {said}"
+    );
+    republish(&handle, |snapshot| snapshot.exited = true);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    let said = visible_text(&app, card).join("\n");
+    assert!(said.contains("Sign in, then"), "{said}");
+    assert!(
+        !said.contains("Different login"),
+        "a stopped agent's check no longer holds: {said}"
+    );
+    republish(&handle, |snapshot| snapshot.exited = false);
+    app.chat_runtime_mut(target).unwrap().refresh();
     app.chat_runtime_mut(target).unwrap().error = Some(chat::sign_in_verification_failure(
         original,
         "older verification detail",
