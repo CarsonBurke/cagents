@@ -788,18 +788,25 @@ fn newer_runs_join_the_loaded_history_and_update_last_outcome() {
 
 #[test]
 fn runs_behind_an_open_run_are_seen_once_it_is_closed_after_coming_back() {
-    use crate::automations::FiringState;
-    let shown = history_firing(100, FiringState::Succeeded);
+    use crate::automations::{FiringState, HistoryPage};
+    let automation = automation();
+    let mut shown = history_firing(100, FiringState::Succeeded);
     let mut failed = history_firing(200, FiringState::Failed);
+    shown.automation = automation.id;
+    failed.automation = automation.id;
     failed.run = Some(crate::model::RunId::new());
     let detail = RunDetail {
         chat_detached: false,
-        definition: automation().definition,
+        definition: automation.definition.clone(),
         firing: shown.clone(),
         agent: None,
         run: None,
     };
-    for selected in [None, Some(automation())] {
+    for (selected, left) in [
+        (None, Action::CloseRun),
+        (None, Action::New),
+        (Some(automation.clone()), Action::CloseRun),
+    ] {
         let mut state = State {
             run: Some(detail.clone()),
             history: vec![shown.clone()].into(),
@@ -821,7 +828,8 @@ fn runs_behind_an_open_run_are_seen_once_it_is_closed_after_coming_back() {
         });
         assert!(state.take_listed_runs().is_empty());
 
-        assert!(state.update(Action::CloseRun).is_none());
+        assert!(state.update(left).is_none());
+        state.draft = None;
         assert!(state.read_owed(), "the runs behind it are read again");
         let scope = state.selected.as_ref().map(|selected| selected.id);
         state.pending = Some((90, Pending::RefreshHistory { scope }));

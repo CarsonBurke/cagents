@@ -1624,13 +1624,14 @@ impl State {
     /// Whether what is shown is to be read again with [`Action::Tick`] now:
     /// it may be out of date, and no read is in flight, nor an editor or a
     /// question open, which a read would wait for anyway. An automation whose
-    /// controls wait to be read is owed that once no run covers it, however
-    /// the run was left.
+    /// controls wait to be read, or a run history the user came back to, is
+    /// owed that once no run covers it, however the run was left.
     pub fn read_owed(&self) -> bool {
         !self.shows_commands()
             && (self.changed
                 || self.list_pages_owed
-                || (self.run.is_none() && self.selected_unconfirmed()))
+                || (self.run.is_none()
+                    && (self.selected_unconfirmed() || (self.returned && self.is_all_history()))))
             && self.pending.is_none()
             && self.draft.is_none()
             && self.discard_draft.is_none()
@@ -3778,12 +3779,10 @@ impl State {
                 return self.request(Pending::ViewRun, Request::ShowFiring { id });
             }
             Action::CloseRun => {
-                if self.run.take().is_some() {
+                if self.run.is_some() {
                     self.notice = None;
-                    // The runs it covered are read again if the user came
-                    // back since they were.
-                    self.changed |= self.returned;
                 }
+                self.run = None;
             }
             Action::CancelRun { automation, firing } => {
                 if let Some(run) = self.cancellable_run(automation, firing) {
