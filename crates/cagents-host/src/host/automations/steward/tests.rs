@@ -149,7 +149,7 @@ fn an_item_waits_while_an_agent_is_in_the_middle_of_work_in_its_worktree() {
         });
         occupied(&board(vec![card]), &its)
     };
-    let agent = Some(crate::model::Provider::Claude);
+    let agent = Some(crate::agent::Provider::Claude);
     assert_eq!(with(agent, ActivityState::Working), Some(CHAT_WORKS));
     assert_eq!(with(agent, ActivityState::Question), Some(CHAT_ASKS));
     assert_eq!(with(agent, ActivityState::Idle), None);
