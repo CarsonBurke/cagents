@@ -52,8 +52,8 @@ impl Measure {
 /// their text wants when the table fits in `available`. Otherwise each
 /// keeps the width of its longest unbreakable run, which a cell can't
 /// wrap, and shares the room left with the others that want more. A run too
-/// long to insist on, such as a path, is given its whole width out of that
-/// room before any column's text gets longer lines. Only when even the least
+/// long to insist on, such as a path, first gets its whole width out of that
+/// room where the other columns keep readable lines. Only when even the least
 /// widths do not fit does the table grow wider than `available`, to scroll.
 pub fn column_widths(
     measures: &[Measure],
@@ -90,49 +90,54 @@ pub fn column_widths(
     if needed >= available {
         return least;
     }
-    // The room left goes first to what would be broken in the middle, then to
-    // every column still wanting more in equal shares, each taking no more
-    // than it wants, so a short column such as a PR or a date gets all of its
-    // text on one line before the longest text takes the rest.
-    let whole: Vec<f32> = measures
-        .iter()
-        .zip(least.iter().zip(&natural))
-        .map(|(measure, (least, natural))| {
-            let word = text(measure.word);
-            if word <= longest_whole {
-                (padding + word).min(*natural).max(*least)
-            } else {
-                *least
-            }
-        })
-        .collect();
+    // The room left first makes whole each name that would be broken in the
+    // middle, the nearest to it first, where that leaves the other columns
+    // lines worth reading. One that can't be made whole takes no more than
+    // its share, since the text beside it would lose lines for nothing.
+    let lines = padding + text(16);
     let mut widths = least.clone();
     let mut spare = available - needed;
-    for wanted in [&whole, &natural] {
-        share(&mut widths, wanted, &mut spare);
+    let kept = |column: usize| lines.min(natural[column]).max(least[column]) - least[column];
+    let mut others: f32 = (0..least.len()).map(kept).sum();
+    let mut broken: Vec<(f32, usize)> = measures
+        .iter()
+        .enumerate()
+        .filter_map(|(column, measure)| {
+            let word = text(measure.word);
+            let short = (padding + word).min(natural[column]) - least[column];
+            (word <= longest_whole && short > 0.0).then_some((short, column))
+        })
+        .collect();
+    broken.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (short, column) in broken {
+        let rest = others - kept(column);
+        if short + rest <= spare {
+            widths[column] += short;
+            spare -= short;
+            others = rest;
+        }
+    }
+    // Then every column still wanting more takes an equal share, and no more
+    // than it wants, so a short column such as a PR or a date gets all of its
+    // text on one line before the longest text takes the rest.
+    let mut open: Vec<usize> = (0..widths.len())
+        .filter(|&column| natural[column] > widths[column])
+        .collect();
+    while spare >= 1.0 && !open.is_empty() {
+        let share = spare / open.len() as f32;
+        open.retain(|&column| {
+            let wants = natural[column] - widths[column];
+            let given = wants.min(share);
+            widths[column] += given;
+            spare -= given;
+            wants > share
+        });
     }
     least
         .iter()
         .zip(widths)
         .map(|(least, width)| least + (width - least).floor())
         .collect()
-}
-
-/// Widens `widths` toward `wanted` out of `spare`, in equal shares of it.
-fn share(widths: &mut [f32], wanted: &[f32], spare: &mut f32) {
-    let mut open: Vec<usize> = (0..widths.len())
-        .filter(|&column| wanted[column] > widths[column])
-        .collect();
-    while *spare >= 1.0 && !open.is_empty() {
-        let share = *spare / open.len() as f32;
-        open.retain(|&column| {
-            let wants = wanted[column] - widths[column];
-            let given = wants.min(share);
-            widths[column] += given;
-            *spare -= given;
-            wants > share
-        });
-    }
 }
 
 /// The widths one table's columns share.
@@ -531,10 +536,17 @@ mod tests {
         assert_eq!(widths[0], text(28.0), "{widths:?}");
         assert_eq!(widths[1], widths[2]);
         assert!(widths.iter().sum::<f32>() <= 480.0);
-        // With little room it gets what there is.
+        // Where it can't be whole, it takes no more than its share.
         let widths = column_widths(&index, 10.0, 20.0, 350.0);
-        assert!(widths[0] < text(28.0), "{widths:?}");
-        assert_eq!(widths[1], text(10.0));
+        assert_eq!(widths, [168.0, 90.0, 90.0]);
+        // Nor does it leave text that could be broken anywhere, as Chinese
+        // can, in a sliver beside it.
+        let beside = [measure(40, 40), measure(80, 4)];
+        assert_eq!(column_widths(&beside, 10.0, 20.0, 340.0), [227.0, 113.0]);
+        assert_eq!(
+            column_widths(&beside, 10.0, 20.0, 400.0),
+            [text(40.0), 134.0]
+        );
         // A URL, broken anyway, gets no more of the room than the text beside
         // it.
         let url = [measure(90, 90), measure(80, 10)];
