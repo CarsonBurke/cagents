@@ -74,8 +74,8 @@ fn a_page_reads_the_files_dropped_on_it_and_a_near_miss_leaves_it_there() {
     });
     assert_eq!(after, None, "the file replaced the page");
     drop_at(&host, 50.0, &[&first]);
-    let again = host.until(title);
-    assert!(again.ends_with(" one.txt=first"), "{again}");
+    // The page can say its last title again after the stopped navigation.
+    host.until(|event| title(event).filter(|title| title.ends_with(" one.txt=first")));
 }
 
 #[test]
