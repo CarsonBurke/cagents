@@ -1293,7 +1293,7 @@ fn one_escape_in_an_account_menu_answers_only_the_innermost_thing() {
 }
 
 #[test]
-fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
+fn removal_menus_say_what_stays_and_send_the_confirmation() {
     use iced::advanced::{clipboard, widget::Operation};
     use iced::runtime::{UserInterface, user_interface::Cache};
     use iced::{Event, Point, Rectangle, Size, mouse};
@@ -1329,7 +1329,17 @@ fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
     let linked = Account::linked(Provider::Codex, linked_key, linked_home).id();
     let mut renderer = crate::app::tests::headless_renderer();
     for width in [700.0, 320.0] {
-        for (id, enabled) in [(managed.clone(), false), (linked.clone(), true)] {
+        for (id, forget, enabled) in [
+            (managed.clone(), false, false),
+            (managed.clone(), false, true),
+            (linked.clone(), true, true),
+        ] {
+            // Removing one waits until its chats are counted.
+            app.account_ui.table.confirm_chats = if enabled {
+                SavedChats::Counted(12)
+            } else {
+                SavedChats::Counting
+            };
             app.account_ui.table.confirm_remove = Some(id.clone());
             app.account_ui.table.confirm_in_use = 1;
             let account = app.account_ui.account(&id).unwrap();
@@ -1342,10 +1352,10 @@ fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
             );
             let mut texts = Texts::default();
             ui.operate(&renderer, &mut texts);
-            let button = if enabled {
+            let button = if forget {
                 "Forget home"
             } else {
-                "Removal unavailable"
+                "Remove account"
             };
             assert!(
                 !texts
@@ -1353,10 +1363,10 @@ fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
                     .iter()
                     .any(|(text, _)| text.contains("Resuming saved chats will require"))
             );
-            let caption = if enabled {
+            let caption = if forget {
                 "This only removes the home from cagents. Its login, sessions and files stay where they are."
             } else {
-                "Managed accounts can't be removed yet. This one stays, with its login, chats and files unchanged."
+                "It is signed out and moves to Archived. Its files stay on this computer, where you can restore it and sign in again."
             };
             let bounds = texts
                 .0
@@ -1393,7 +1403,7 @@ fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
             } else {
                 assert!(
                     messages.is_empty(),
-                    "managed removal has no native callback"
+                    "nothing is removed before its chats are counted"
                 );
             }
         }

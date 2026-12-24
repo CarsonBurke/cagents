@@ -18,9 +18,7 @@ fn source(registry: &Registry, homes: &Homes, id: &AccountId) -> Result<Account,
     if account.provider == crate::agent::Provider::Antigravity {
         return Err("Use account remove to forget an Antigravity account and keep its files. Cagents cannot sign it out or move its conversation history.".into());
     }
-    if !Account::PROVIDERS.contains(&account.provider)
-        || !matches!(account.home, crate::account::AccountHome::Managed { .. })
-    {
+    if !account.can_archive() {
         return Err("Only a managed Claude or Codex account can be archived".into());
     }
     Ok(account)

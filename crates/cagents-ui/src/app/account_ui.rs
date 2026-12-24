@@ -997,6 +997,15 @@ impl State {
             .filter(|account| self.listed(account))
     }
 
+    /// The accounts that can take a copy of `account`'s saved chats.
+    fn copy_targets<'a>(
+        &'a self,
+        account: &'a AccountState,
+    ) -> impl Iterator<Item = &'a AccountState> {
+        self.of(account.account.provider)
+            .filter(|other| other.id != account.id && !other.account.is_brokered())
+    }
+
     /// Whether `provider` is in use, rather than turned off in the settings.
     pub(super) fn uses(&self, provider: Provider) -> bool {
         !self.turned_off.contains(&provider)
@@ -2295,6 +2304,21 @@ pub enum Action {
     Remove(AccountId),
     RemoveConfirm(AccountId),
     RemoveCancel,
+    /// How many saved chats the account being removed has.
+    RemovalPlanned {
+        id: AccountId,
+        result: Result<account::remote::RemovalPlan, RequestError>,
+    },
+    /// Chooses the account that gets a copy of the removed one's saved
+    /// chats; `None` leaves them with it.
+    RemoveCopyTo(Option<AccountId>),
+    /// A managed account was signed out and archived, or why it wasn't.
+    /// `copied_to` names the account its chats were copied to.
+    Archived {
+        id: AccountId,
+        copied_to: Option<String>,
+        result: Result<account::remote::Archived, RequestError>,
+    },
     ArchiveDuplicate(AccountId),
     /// Shows or hides the archived accounts.
     ShowArchived(bool),
@@ -2377,6 +2401,7 @@ impl Action {
                 | Self::RenameCommit
                 | Self::Remove(_)
                 | Self::RemoveConfirm(_)
+                | Self::RemoveCopyTo(_)
                 | Self::ArchiveDuplicate(_)
                 | Self::ShowArchived(_)
                 | Self::Unarchive(_)

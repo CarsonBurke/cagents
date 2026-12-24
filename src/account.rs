@@ -706,6 +706,14 @@ impl Account {
                 && matches!(self.home, AccountHome::Managed { .. }))
     }
 
+    /// Whether the daemon can sign this account out and archive it, keeping
+    /// its files.
+    pub fn can_archive(&self) -> bool {
+        Self::PROVIDERS.contains(&self.provider)
+            && self.provider != Provider::Antigravity
+            && matches!(self.home, AccountHome::Managed { .. })
+    }
+
     pub fn is_system(&self) -> bool {
         matches!(
             self.home,

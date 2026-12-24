@@ -32,6 +32,16 @@ impl Sort {
     const LABELS: [&'static str; 3] = ["Most left first", "Soonest reset first", "By name"];
 }
 
+/// What is known of the saved chats of an account being removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::app) enum SavedChats {
+    #[default]
+    Counting,
+    Counted(usize),
+    /// They couldn't be read, so none can be offered for copying.
+    Unknown,
+}
+
 /// The pane's own interface state.
 #[derive(Debug, Default)]
 pub(in crate::app) struct Table {
@@ -44,6 +54,10 @@ pub(in crate::app) struct Table {
     pub(in crate::app) confirm_remove: Option<AccountId>,
     /// How many open cards run on the account being removed.
     pub(in crate::app) confirm_in_use: usize,
+    /// The saved chats of the managed account being removed.
+    pub(in crate::app) confirm_chats: SavedChats,
+    /// The account they are copied to first, rather than staying with it.
+    pub(in crate::app) confirm_copy_to: Option<AccountId>,
     pub(in crate::app) add_menu: bool,
     pub(in crate::app) own_codex_config: bool,
     /// The row being renamed, and the name typed so far.
@@ -93,6 +107,9 @@ impl Table {
         }
         if self.confirm_remove.as_ref().is_some_and(|id| !exists(id)) {
             self.confirm_remove = None;
+        }
+        if self.confirm_copy_to.as_ref().is_some_and(|id| !exists(id)) {
+            self.confirm_copy_to = None;
         }
         if self.rename.as_ref().is_some_and(|(id, _)| !exists(id)) {
             self.rename = None;
