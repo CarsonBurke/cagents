@@ -48,14 +48,18 @@ are listed there too, if there are any.
 
 ### Open a project or folder
 
-- **Projects** on the left lists folders, repositories, and their worktrees. Opening an
+- **Projects** on the left lists your folders and repositories. Under a
+  repository are its channels and the chats, terminals and other panes open in
+  it; under a folder without Git, only its channels. A repository's worktrees are
+  in the Worktrees pane (`Ctrl+Shift+E`, or `Cmd+Shift+E` on macOS). Opening an
   already registered repository selects it without duplicating the project or
   disturbing existing sessions. Selecting a worktree restores its panes;
   selecting it again does not create another terminal.
-- **Open folder** also accepts folders without Git. Its project row folds like
-  a repository's; open the folder from its **Project folder** row in the
-  Worktrees pane (`Ctrl+Shift+E`) to work there with terminals, chats,
-  channels, and the editor. The Files panel
+- **Open folder** also accepts folders without Git. Click a project's row to
+  open it. Once it has a channel or an open pane, the row folds and unfolds
+  instead. To open the project itself then, use the Worktrees pane: the row with
+  the house for a repository, or **Project folder** for a folder without Git.
+  The Files panel
   lists children as you expand directories; Git actions appear only for Git
   projects. Folder projects survive restarts. If you later run `git init`,
   remove and reopen the project to enable Git features; existing open folder
@@ -159,9 +163,9 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
 ### Read and order the project list
 
 - Drag a project header to reorder projects; every window on the device, and a device window viewing it, shows the same order, and it survives restarts.
-  Project headers stay visible while scrolling. The primary worktree stays
-  first; **Settings → Projects** orders the rest by newest, oldest,
-  or name.
+  Project headers stay visible while scrolling. The Worktrees pane lists the
+  main checkout first, then the newest worktrees. **Order worktrees by** under
+  **Settings → Projects** changes the order in the sidebar, not in that pane.
 - Worktree labels prefer the matching pull request title and fall back to a
   readable branch basename; tooltips and search keep the full branch name.
   Rows show matching pull requests and their CI status. See
@@ -604,14 +608,14 @@ again**, except while a GitHub rate limit holds reads, which resume on their
 own when it lifts.
 
 **Needs your review** means GitHub currently requests the authenticated viewer's
-review. **Re-requested** additionally requires an earlier request for the same
-reviewer identity in GitHub's timeline; a previous comment or a branch's required
-review policy does not count. If history cannot be read, the current request
-still appears without a re-requested label. Background discovery continues in
-bounded pages, so these filters eventually include requests beyond the browser's
-first 50 rows. Changing the authenticated viewer clears the prior viewer's
-request state. Sidebar worktree rows show **Review** or **Review again** for the
-same requests.
+review. **Review re-requested** additionally requires an earlier request for the
+same reviewer identity in GitHub's timeline; a previous comment or a branch's
+required review policy does not count. If history cannot be read, the current
+request still appears without a re-requested label. Background discovery
+continues in bounded pages, so these filters eventually include requests beyond
+the browser's first 50 rows. Changing the authenticated viewer clears the prior
+viewer's request state. Rows in the Worktrees pane show **Review** or **Review
+again** for the same requests.
 
 ### Read the changes
 
@@ -779,12 +783,12 @@ after the branch beneath a stacked one was merged there, that one is used, so
 that only the branch's own changes show. The name is kept as
 `branch.<name>.cagents-base` in the repository's Git configuration.
 
-New worktrees go under `.worktrees/` in the repository by default; Settings
-accepts an absolute or repository-relative parent, and the creation dialog accepts an explicit
-destination. Creation adds a clone-local Git exclude rule when needed, leaving
-tracked `.gitignore` unchanged. Existing worktrees under `worktrees/` stay in
-place and are excluded on the next creation. An explicitly configured parent
-keeps its location.
+New worktrees go under `.worktrees/` in the repository by default. To change
+that, set **Put worktrees in** under **Settings → Projects**, or open **Base
+branch & destination** in the dialog for just this one. Creation adds a
+clone-local Git exclude rule when needed, leaving tracked `.gitignore`
+unchanged. Existing worktrees under `worktrees/` stay in place and are excluded
+on the next creation. An explicitly configured parent keeps its location.
 
 ### If creating a worktree is interrupted
 
@@ -1479,12 +1483,13 @@ showing that session. Closing a window leaves its processes running.
 
 ## Scheduled automations
 
-Open **Automations** from the clock button in the sidebar footer. Say what the
-agent should do, when, and in which project or worktree. It can start every
-hour, day, weekday or week, or on a cron expression. A time can be typed as `9`,
-`9:30`, `21:30` or `9:30 pm`. The timezone starts as the system's, and typing a
-city or region searches the known ones. The form shows when the schedule as
-entered runs next, in its timezone and, if that differs, in yours.
+Open **Automations** from the clock button at the top of the sidebar. Choose
+**New automation**, say what the agent should do, when, and in which project or
+worktree, then choose **Save**. It stays paused until you enable it. It can
+start every hour, day, weekday or week, or on a cron expression. A time can be
+typed as `9`, `9:30`, `21:30` or `9:30 pm`. The timezone starts as the system's,
+and typing a city or region searches the known ones. The form shows when the
+schedule as entered runs next, in its timezone and, if that differs, in yours.
 
 **Permissions** lists what the chosen agent can be allowed, and says what
 becomes of a run that has to ask: nobody may be there, so it stops until you
@@ -1709,8 +1714,7 @@ cagents automation audit AUTOMATION_ID --limit 50
 cagents automation run FIRING_ID
 ```
 
-**Changes** in the native automation details (**Show changes**,
-which stay current while shown), or `automation audit`, lists committed
+**Show changes** in an automation's details, or `automation audit`, lists committed
 management changes and system pause, block and recovery receipts.
 Each receipt identifies its exact revision, time, cause and actor class; these
 classes describe an admitted user management request or a system operation,
@@ -2039,7 +2043,8 @@ title or any of its text.
 
 ## Settings
 
-Open **Settings** from the gear in the lower-left corner. Valid changes save
+Open **Settings** from the gear at the top of the sidebar, or with `Ctrl+,`
+(`Cmd+,` on macOS). Valid changes save
 automatically; invalid drafts show an error without replacing the last valid
 value. **Search settings** finds a setting by what it is called now, by an
 earlier name, or by its key in the settings file. A thin draggable scrollbar
@@ -2098,7 +2103,7 @@ and requests for attention. Alerts are suppressed while their pane is focused,
 unless **Also for the chat I’m looking at** is enabled; a pane the pointer only rests on
 does not count as focused. By default, they name the provider and
 folder without copying prompts or output. **Show what was said** optionally
-adds bounded message context. **Send test notification** reports
+adds bounded message context. **Send**, beside **Test notification**, reports
 whether the desktop portal accepted the request; desktop settings control its
 presentation and sound.
 
@@ -2149,11 +2154,13 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   overwrites external changes. Turn off **Save files automatically** in Settings
   to save manually.
 - Unsaved edits are kept in a private file on this computer while you type. If
-  the app or the computer goes down, opening the file again brings them back as
-  unsaved edits, and you choose between them and the file. Copies are deleted
+  the app or the computer goes down, opening the file again brings them back
+  under **Recovered unsaved edits**. **Keep mine** keeps them, **Reload** takes the
+  file on disk, and **Compare** shows how they differ. Copies are deleted
   after 30 days.
 - A read-only file is never written over by autosave. Saving it asks first.
-- **Wrap long lines** is off by default. Editor and terminal text default to 14
+- **Wrap long lines** is off by default. Markdown and plain text wrap anyway unless
+  you turn off **Wrap Markdown and text**. Editor and terminal text default to 14
   logical pixels; a terminal font size you already saved is kept.
 - Editor settings can override the terminal font family and size. **Ctrl+=**,
   **Ctrl+-**, and **Ctrl+0** zoom or reset the focused editor or terminal.
@@ -2253,7 +2260,7 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   writing every scroll to disk.
 - Unchanged diff regions fold by default, with context around each change.
   Expand a region from either end or reveal it entirely. Editor settings can
-  turn off **Hide unchanged diff lines**; switching the preference keeps the
+  turn off **Hide unchanged lines in diffs**; switching the preference keeps the
   logical reading position and review comments.
 - **Ignore whitespace** above a diff hides lines whose only change is in spaces,
   tabs or line endings, such as re-indented code, and says how many it hides.
@@ -2541,11 +2548,12 @@ while the turn is stopping. A turn that ends by itself sends the queue as usual.
 
 ### Branches and child agents
 
-The branch control opens a separate Codex chat, either from the whole
-thread or after a completed turn. OMP branches before the selected user message
-and restores that message as an editable draft in the branched chat.
-Its steering control chooses delivery between tool calls or after the current
-turn completes, using OMP's own interrupt mode.
+In a Codex or OMP chat, choose **Fork chat…** in the message box's **+** menu to
+go on from an earlier point in a separate chat. With Codex, pick a completed
+turn or **Fork entire chat**. With OMP, pick one of your messages: the new chat
+starts before it, with that message as a draft to edit. For OMP the same menu
+also says when it reads messages you send while it works: **Reads messages at
+its next step** or **Reads messages when it's done**. Press it to change that.
 
 Child agent tabs show isolated transcripts and lifecycle status for all three
 providers. Codex child approvals remain explicit and are labeled as child
@@ -2555,9 +2563,10 @@ without disconnecting the parent, while live activity remains available.
 
 ### When a chat has finished
 
-The latest native chat page shows “Finished at” after the provider confirms
-the turn has settled and delegated work is finished. The time stays visible
-without hovering over an answer; its tooltip includes the full date. Resumed
+Once the agent and anything it delegated are done, the chat ends with a line such
+as **Finished 5 min ago**. It says **Stopped** instead if the turn was
+stopped; after a failure, the error itself usually ends the chat. Point at the
+line for the full date. Resumed
 work clears it until the chat settles again. Imported history whose
 completion time is unknown has no marker. This time records completion, not a
 guarantee that a provider's prompt cache remains available.
@@ -2901,10 +2910,11 @@ and path so the producer can supply a concrete supported image.
   commands and tool input and output, changes, reasoning and agents' reports.
   The count is of messages and steps that contain the text. The title a pull
   request or issue link shows, and formatted text inside steps that start or
-  message agents, count once that part is loaded. Enter visits the
-  next match, Shift+Enter the previous one, and Escape closes find. The match
-  you are at opens if it is folded, and folds again when you move on. A line
-  below the text says when part of the chat isn't searched.
+  message agents, count once that part is loaded. Matches run from the newest:
+  Enter goes to the next older one, Shift+Enter to the next newer one, and
+  Escape closes find. The match you are at opens if it is folded, and folds
+  again when you move on. A line below the text says when part of the chat isn't
+  searched.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
   and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
