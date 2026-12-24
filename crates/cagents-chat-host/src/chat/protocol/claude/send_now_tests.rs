@@ -864,7 +864,7 @@ fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
     // the request holds until the messages start.
     let ended = adapter.receive(compacted("success")).unwrap();
     assert!(!Adapter::compacting(&adapter));
-    assert_eq!(shown(&ended), Some((true, "Claude command queued")));
+    assert_eq!(shown(&ended), Some((true, WORKING)));
     assert!(states(&ended).is_empty());
     assert!(
         requests(&ended).is_empty(),

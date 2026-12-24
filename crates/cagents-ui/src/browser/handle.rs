@@ -1002,7 +1002,7 @@ impl BrowserHandle {
         // cannot discard the previous device's still-pending movement.
         let input = super::input::normalize_wheel(input);
         match input {
-            BrowserInput::MouseMove { .. } => self
+            BrowserInput::MouseMove { .. } | BrowserInput::DragFiles { at: Some(_) } => self
                 .mailbox
                 .update_coalesced(|state| state.pointer_motion = Some(input)),
             BrowserInput::Wheel { .. } => self.mailbox.update_coalesced(|state| {

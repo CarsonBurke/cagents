@@ -3,13 +3,6 @@
 package dev.cagents.mobile.android.ui
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.rememberModalBottomSheetState
-import kotlinx.coroutines.flow.combine
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +18,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -32,13 +27,17 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -83,6 +82,7 @@ import dev.cagents.mobile.client.place
 import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -117,7 +117,6 @@ fun ChannelScreen(
     val agents by vm.agents.collectAsStateWithLifecycle()
     val link by vm.link.collectAsStateWithLifecycle()
     val computer by vm.name.collectAsStateWithLifecycle()
-    val among by vm.among.collectAsStateWithLifecycle()
     val starting by vm.starting.collectAsStateWithLifecycle()
     val tree = agents?.tree
     val dismissed = agents?.dismissed.orEmpty()
@@ -127,6 +126,7 @@ fun ChannelScreen(
     }
     // A short window, as a phone on its side, keeps the chrome to a line each.
     val short = !currentWindowAdaptiveInfoV2().windowSizeClass.isHeightAtLeastBreakpoint(WindowSizeClass.HEIGHT_DP_MEDIUM_LOWER_BOUND)
+    val among = vm.tellingApart(place?.project?.name)
     val frame = PlaceFrame(vm, link, computer, among, snackbar, onBack, onSettings, onUsage, onShown, onOpenWork, short)
     // A closed tab's conversation is no longer followed, even when it was the place's last.
     val stores = viewModel { TabStores() }
@@ -409,7 +409,7 @@ private fun Tabs(
                 ),
                 onTabs = { showingTabs = true }.takeIf { switchable },
                 short = frame.short,
-                place = listOfNotNull(frame.among?.let { "on $it" }, place.channel?.let { placeTitle(place) }).joinToString(" · ").ifEmpty { null },
+                place = listOfNotNull(whereItRuns(vm, showingView)?.let { "on $it" }, place.channel?.let { placeTitle(place) }).joinToString(" · ").ifEmpty { null },
             )
         },
     ) { chrome ->

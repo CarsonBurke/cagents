@@ -55,20 +55,44 @@ pub enum Action {
 }
 
 impl Cagents {
+    /// This window's own pane for the terminal `edit` gives a shared pane in a
+    /// channel, that shared pane, and the channel. The shared pane takes the
+    /// place of this window's, which is a move for the person reading it.
+    fn takes_place_of(&self, edit: &ModelEdit) -> Option<(CardId, CardId, ChannelId)> {
+        let ModelEdit::ChangeView {
+            scope: Scope::Channel(to),
+            change: Change::Insert { pane, .. },
+            ..
+        } = edit
+        else {
+            return None;
+        };
+        let CardKind::Terminal(shared) = &pane.kind else {
+            return None;
+        };
+        let own = self.durable.cards.iter().find(|card| {
+            card.id != pane.id
+                && card.existence.is_open()
+                && matches!(&card.kind, CardKind::Terminal(own) if own.id == shared.id)
+        })?;
+        Some((own.id, pane.id, *to))
+    }
+
     /// Whether `edit` moves a pane out of the channel this window shows to
     /// another channel, the only edit [`Self::pane_departure`] can answer.
     pub(super) fn moves_out_of_shown_channel(&self, edit: &ModelEdit) -> bool {
-        matches!(
-            edit,
-            ModelEdit::ChangeView {
-                scope: Scope::Channel(from),
-                change: Change::Transfer {
-                    destination: Scope::Channel(to),
+        self.takes_place_of(edit).is_some()
+            || matches!(
+                edit,
+                ModelEdit::ChangeView {
+                    scope: Scope::Channel(from),
+                    change: Change::Transfer {
+                        destination: Scope::Channel(to),
+                        ..
+                    },
                     ..
-                },
-                ..
-            } if from != to && self.durable.active_channel == Some(*from)
-        )
+                } if from != to && self.durable.active_channel == Some(*from)
+            )
     }
 
     /// The departure `edit` would make from the channel this window shows,
@@ -77,26 +101,36 @@ impl Cagents {
     /// whichever comes second finds the pane gone from here.
     pub(super) fn pane_departure(&self, edit: &ModelEdit) -> Option<Departure> {
         let ModelEdit::ChangeView {
-            scope: Scope::Channel(from),
+            scope: Scope::Channel(scope),
             operation,
-            change:
-                Change::Transfer {
-                    id: card,
-                    destination: Scope::Channel(to),
-                    ..
-                },
+            change,
             ..
         } = edit
         else {
             return None;
         };
-        if from == to
-            || self.durable.active_channel != Some(*from)
-            || self
-                .shared_views
-                .pending
-                .iter()
-                .any(|(pending, _, _)| pending == operation)
+        // The pane as this window shows it, and as it shows once moved.
+        let (from, card, moved, to) = match change {
+            Change::Transfer {
+                id,
+                destination: Scope::Channel(to),
+                ..
+            } => (*scope, *id, *id, *to),
+            Change::Insert { .. } => {
+                let (own, shared, to) = self.takes_place_of(edit)?;
+                (self.durable.active_channel?, own, shared, to)
+            }
+            _ => return None,
+        };
+        let requested = self.shared_views.is_requested_transfer(*operation);
+        if self.durable.active_channel != Some(from)
+            || (card == moved
+                && (from == to
+                    || self
+                        .shared_views
+                        .pending
+                        .iter()
+                        .any(|(pending, _, _)| pending == operation)))
         {
             return None;
         }
@@ -104,15 +138,14 @@ impl Cagents {
             .durable
             .channels
             .iter()
-            .find(|channel| channel.id == *from)
-            .is_some_and(|channel| channel.cards.contains(card));
-        shown.then(|| Departure {
-            card: *card,
-            from: *from,
-            to: *to,
-            follow: self.workspace.focused() == Some(*card)
-                && !self.shared_views.is_requested_transfer(*operation)
-                && self.may_follow(),
+            .find(|channel| channel.id == from)
+            .is_some_and(|channel| channel.cards.contains(&card));
+        let focused = self.workspace.focused() == Some(card);
+        (shown && (from != to || focused)).then(|| Departure {
+            card: moved,
+            from,
+            to,
+            follow: focused && !requested && self.may_follow(),
         })
     }
 
@@ -144,6 +177,16 @@ impl Cagents {
             // already moved it on: there is nothing true to say.
             return Task::none();
         };
+        // A shared pane that took the place of this window's own in the
+        // channel it shows only keeps the keyboard, as it does in a slot,
+        // whose strip has yet to show it.
+        if departure.from == departure.to {
+            return if departure.follow && !self.slots_shown() {
+                self.focus_workspace_card(departure.card)
+            } else {
+                Task::none()
+            };
+        }
         let place = channel_ui::channel_display_title(
             &destination,
             self.sidebar_model.project(destination.project_id),
@@ -191,19 +234,23 @@ impl Cagents {
     /// Whether `edit` moves the pane this window is on out of the worktree
     /// strip it shows and into a channel.
     pub(super) fn moves_out_of_shown_strip(&self, edit: &ModelEdit) -> bool {
-        matches!(
-            edit,
-            ModelEdit::ChangeView {
-                scope: Scope::Worktree { .. },
-                change: Change::Transfer {
-                    id,
-                    destination: Scope::Channel(_),
+        self.durable.active_channel.is_none()
+            && self
+                .takes_place_of(edit)
+                .is_some_and(|(own, ..)| self.workspace.focused() == Some(own))
+            || matches!(
+                edit,
+                ModelEdit::ChangeView {
+                    scope: Scope::Worktree { .. },
+                    change: Change::Transfer {
+                        id,
+                        destination: Scope::Channel(_),
+                        ..
+                    },
                     ..
-                },
-                ..
-            } if self.durable.active_channel.is_none()
-                && self.workspace.focused() == Some(*id)
-        )
+                } if self.durable.active_channel.is_none()
+                    && self.workspace.focused() == Some(*id)
+            )
     }
 
     /// The strip on screen and the pane it is on, for
@@ -237,6 +284,22 @@ impl Cagents {
                     .is_none()
         })?;
         Some(ShownStrip { root, card })
+    }
+
+    /// `strip` with the shared pane that takes the place of the pane it is on,
+    /// where `edit` brings one.
+    pub(super) fn strip_after(
+        &self,
+        strip: Option<ShownStrip>,
+        edit: Option<&ModelEdit>,
+    ) -> Option<ShownStrip> {
+        let mut strip = strip?;
+        if let Some((own, shared, _)) = edit.and_then(|edit| self.takes_place_of(edit))
+            && own == strip.card
+        {
+            strip.card = shared;
+        }
+        Some(strip)
     }
 
     /// Shows the channel that took the pane this window was on, with that

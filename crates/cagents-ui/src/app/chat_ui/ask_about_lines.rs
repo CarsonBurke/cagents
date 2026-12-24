@@ -50,7 +50,11 @@ impl Cagents {
             // A name with a line break in it doesn't fold, so it reads as
             // the text it is.
             let text = format!("{quote}{}", runtime.composer.text());
-            runtime.replace_edited_draft(text_editor::Content::with_text(&text));
+            runtime.insert_in_draft(
+                text_editor::Content::with_text(&text),
+                0,
+                attachment_draft::Side::After,
+            );
         }
     }
 

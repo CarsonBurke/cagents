@@ -119,6 +119,11 @@ pub const DENY_AND_REMEMBER: &str = "Always deny";
 /// How a label ends for an answer that lasts until its conversation closes.
 pub const FOR_THIS_CHAT: &str = " in this chat";
 
+/// Action IDs that allow an MCP tool past the call Codex asks about: until the
+/// conversation closes, and for good.
+pub const ALLOW_TOOL_IN_CHAT: &str = "accept-in-chat";
+pub const ALLOW_TOOL_ALWAYS: &str = "accept-remember";
+
 /// Whether `choice` is a decision Codex offers with terms, so it does more
 /// than answer its request. Codex's decisions are numbered, and only one with
 /// terms is described; one this version can't read has no other sign of it.

@@ -439,6 +439,9 @@ pub enum ScrollViewport {
     Delta(isize),
     /// To this row from the oldest scrollback.
     Row(usize),
+    /// By this many shell prompts from the top row, as far as there are any;
+    /// up is negative. Only a shell that marks its prompts (OSC 133) has some.
+    Prompts(isize),
 }
 
 impl From<ScrollViewport> for ffi::TerminalScrollViewport {
@@ -454,6 +457,10 @@ impl From<ScrollViewport> for ffi::TerminalScrollViewport {
             ScrollViewport::Row(row) => {
                 raw.tag = ffi::TerminalScrollViewportTag::ROW;
                 raw.value.row = row;
+            }
+            ScrollViewport::Prompts(prompts) => {
+                raw.tag = ffi::TerminalScrollViewportTag::DELTA_PROMPT;
+                raw.value.delta_prompt = prompts;
             }
         }
         raw
@@ -709,6 +716,13 @@ effects! {
     /// Runs on BEL.
     fn on_bell = BELL, BellFn();
     extern fn() |effect, view| {
+        effect(view);
+    }
+
+    /// Runs when the program asks for a desktop notification, with OSC 9 or
+    /// OSC 777.
+    fn on_desktop_notification = DESKTOP_NOTIFICATION, DesktopNotificationFn();
+    extern fn(_request: *const ffi::TerminalDesktopNotification) |effect, view| {
         effect(view);
     }
 

@@ -600,7 +600,7 @@ pub(super) fn cut_off(
 }
 
 /// Whether someone asked that `run` stop, which it had not when last heard of.
-fn stop_asked(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+pub(super) fn stop_asked(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
     Ok(db.query_row(
         "SELECT stop_asked FROM agent_runs WHERE id = ?1",
         [run.to_string()],

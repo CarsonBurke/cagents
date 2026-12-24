@@ -140,7 +140,11 @@ impl Cagents {
         composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
         // What was written about a plan that waits still is.
         let plan = (!written.trim().is_empty()).then_some(runtime.draft_plan);
-        runtime.replace_edited_draft(composer);
+        runtime.insert_in_draft(
+            composer,
+            written.trim_end().len(),
+            attachment_draft::Side::Before,
+        );
         if let Some(plan) = plan {
             runtime.draft_plan = plan;
         }

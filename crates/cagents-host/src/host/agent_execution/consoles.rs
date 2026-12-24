@@ -9,7 +9,7 @@ use crate::{
         same_terminal_process,
     },
     chat::{self, Session},
-    model::{RunId, TerminalId, TerminalSession},
+    model::{CardId, CardKind, RunId, TerminalId, TerminalSession},
     terminal::TerminalHandle,
 };
 
@@ -189,7 +189,8 @@ pub(super) fn drop_ended(
         crate::host::chat::require_ended_resume_terminal(host, console, proof, true)?;
     } else {
         // What this daemon has ends through its own workers.
-        finished = crate::host::chat::retained_actor::finish_exited_with_console(host, bound.id)?;
+        finished =
+            crate::host::chat::retained_actor::finish_exited_with_console(host, bound.id, console)?;
         if finished.is_none() {
             let this_boot = console
                 .continuity
@@ -217,6 +218,60 @@ pub(super) fn drop_ended(
         unbind(host, registry, &agent, &session, console)?;
     }
     Ok(Some(session))
+}
+
+/// Drops the consoles that ended with an earlier boot, as the next prompt to
+/// their agents would. Nothing runs in one, and starting its command again
+/// would show an agent that doesn't run, so its pane shows the saved
+/// conversation, which goes on from there. An agent no pane shows yet keeps
+/// its console, by which a window finds it. An automation's run is its
+/// automation's to put away, and keeps its terminal for the saved output.
+pub(super) fn drop_from_earlier_boots(host: &SharedHost) -> Result<(), String> {
+    let registry = registry(host)?;
+    let agents = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agents(None)?;
+    for agent in agents {
+        let (Some(console), Some(HostedSession::Chat(session))) = (&agent.console, &agent.session)
+        else {
+            continue;
+        };
+        if matches!(agent.origin, Origin::Automation { .. })
+            || !crate::host::chat::from_earlier_boot(host, session)
+        {
+            continue;
+        }
+        let pane = CardId::from_uuid(agent.id.as_uuid());
+        let view = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pane_view(pane);
+        let view = match view {
+            Ok(view) => view,
+            Err(error) => {
+                tracing::warn!(agent = %agent.id, %error, "could not read the pane of an agent whose console ended");
+                continue;
+            }
+        };
+        if !view.is_some_and(|view| {
+            view.panes.iter().any(|shown| {
+                shown.id == pane
+                    && matches!(&shown.kind, CardKind::Terminal(shown) if shown.id == console.id)
+            })
+        }) {
+            continue;
+        }
+        match mailbox::with_control(host, || drop_ended(host, &registry, session)) {
+            Some(Ok(_)) => {}
+            Some(Err(error)) => {
+                tracing::warn!(agent = %agent.id, %error, "an ended console stays in its agent's pane");
+            }
+            // The next daemon does it.
+            None => return Ok(()),
+        }
+    }
+    Ok(())
 }
 
 /// Drops the console `agent` still records although its conversation `session`,

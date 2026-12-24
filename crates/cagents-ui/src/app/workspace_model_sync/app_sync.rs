@@ -614,6 +614,7 @@ impl Cagents {
         });
         // A complete model or the daemon's answer moves a strip's panes too.
         let strip = self.strip_on_screen();
+        let strip = self.strip_after(strip, edit);
         let (task, projection) = self.project_workspace_model_update(update);
         let projection = projection.widen(settled);
         // An update that settled nothing keeps its own task as it is.
@@ -1355,7 +1356,9 @@ impl Cagents {
                         matches!(change, Change::Remove { .. } | Change::RemoveSource { .. })
                             .then(|| change.pane_id());
                     let close_retry = self.capture_worktree_close_retry(&scope, operation, change);
-                    let fresh = self.is_pending_fresh_chat_edit(change.pane_id(), operation);
+                    let fresh = self
+                        .is_pending_fresh_chat_edit(change.pane_id(), operation)
+                        .then(|| change.pane_id());
                     let refused_creation = self.refuse_shared_view_edit(&scope, operation, &error);
                     // The error is the registry's own wording, or a resend's
                     // deadline; the trace keeps it, and the person is told
@@ -1364,14 +1367,24 @@ impl Cagents {
                     if refused_creation {
                         return self.reconcile_shared_views();
                     }
+                    // A new conversation was asked for in the pane, which
+                    // says there why it still shows the old one.
+                    if let Some(card) = fresh {
+                        let projected = self.reconcile_shared_views();
+                        // Any other refusal is worded for the trace.
+                        let busy = crate::workspace_model::views::PANE_EDIT_BUSY;
+                        let said = if error == busy {
+                            busy
+                        } else {
+                            "A new chat couldn't be started here. Try again."
+                        };
+                        self.say_in_chat(card, said);
+                        return projected;
+                    }
                     let Some(card) = closed else {
                         self.status = Some(TransientNotice::warning(
                             Raised::Background,
-                            if fresh {
-                                error.as_str()
-                            } else {
-                                super::shared_views::PANE_CHANGE_NOT_SAVED
-                            },
+                            super::shared_views::PANE_CHANGE_NOT_SAVED,
                         ));
                         return self.reconcile_shared_views();
                     };

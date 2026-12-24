@@ -53,6 +53,14 @@ impl Cagents {
             .initial_focus(widget::Id::new(CANCEL), widget::Id::new(CONFIRM))
     }
 
+    /// The chat the open question is about.
+    pub(super) fn chat_close_asking(&self) -> Option<CardId> {
+        self.dialogs
+            .chat_close_confirm
+            .as_ref()
+            .map(|intent| intent.card)
+    }
+
     /// A close the reader asked for, from anywhere a chat pane can be closed.
     pub(super) fn request_chat_close(&mut self, card: CardId) -> Task<Message> {
         self.reset_shared_removal_for_new_close(card);

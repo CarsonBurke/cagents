@@ -131,6 +131,26 @@ fn owner_of(host: &SharedHost, agent: AgentId) -> crate::daemon::holder_registry
     target_os = "macos",
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
+fn a_turn_cut_off_by_stopping_the_daemon_says_so() {
+    if isolated_retained() {
+        return;
+    }
+    let work = AtWork::new();
+    crate::host::finish_chat_shutdown(&work.host).unwrap();
+    let registry = registry(&work.host).unwrap();
+    let run = registry.lock().unwrap().agent_run(work.run).unwrap();
+    assert_eq!(run.state, State::Cancelled);
+    assert_eq!(
+        run.result.diagnostic.as_deref(),
+        Some("The background service was stopped before this finished")
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn an_agent_whose_helper_dies_goes_on_with_its_run_and_then_its_queue() {
     if isolated_retained() {
         return;
@@ -238,4 +258,26 @@ fn an_agent_waits_while_something_of_its_dead_helper_still_runs() {
         assert_eq!(settled(&work.host, run).state, State::Succeeded);
     }
     assert_eq!(provider_order(&work.root), [0, 2]);
+}
+
+/// Its provider can't start at first, as while it is being updated. The same
+/// run goes on once it can.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn an_agent_goes_on_once_its_conversation_can_be_opened() {
+    if isolated_retained() {
+        return;
+    }
+    let mut work = AtWork::new();
+    let refusal = work.root.join("refuse-start-once");
+    std::fs::write(&refusal, "").unwrap();
+    work.courier = Some(mailbox::Courier::start(&work.host).unwrap());
+    work.lose_helper();
+    let ended = settled(&work.host, work.run);
+    assert_eq!(ended.state, State::Succeeded, "{ended:?}");
+    assert!(!refusal.exists(), "its first start is refused");
+    assert_eq!(prompts(&work.root), 3, "it carries on once");
 }

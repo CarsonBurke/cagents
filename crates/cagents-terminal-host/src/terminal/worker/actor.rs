@@ -58,6 +58,14 @@ impl Worker {
                 move |_terminal| effects.borrow_mut().push(Effect::Bell)
             })
             .map_err(|error| format!("register bell effect: {error}"))?;
+        // A program that asks for a notification wants the person's eye, as
+        // one that rings the bell does.
+        terminal
+            .on_desktop_notification({
+                let effects = Rc::clone(&effects);
+                move |_terminal| effects.borrow_mut().push(Effect::Bell)
+            })
+            .map_err(|error| format!("register notification effect: {error}"))?;
         terminal
             .on_title_changed({
                 let effects = Rc::clone(&effects);
@@ -583,7 +591,7 @@ impl Worker {
             } else {
                 None
             },
-            resume_hint_process: None,
+            last_named: None,
             conversation_reports,
             reported_session: None,
             resume_foreground: None,
@@ -1562,7 +1570,7 @@ impl Worker {
                         }
                         let rows = rows.unwrap_or(base.rows);
                         self.viewport_anchors
-                            .resolve(&self.terminal, &position, rows)
+                            .resolve(&mut self.terminal, &position, rows)
                             .and_then(|offset| {
                                 visual::capture_viewport(
                                     &self.terminal,
@@ -2363,7 +2371,7 @@ impl Worker {
             let rows = request.rows.unwrap_or(base.rows);
             let result = self
                 .viewport_anchors
-                .resolve(&self.terminal, &request.position, rows)
+                .resolve(&mut self.terminal, &request.position, rows)
                 .and_then(|offset| {
                     self.viewport_cache.capture(
                         &self.terminal,
@@ -3501,20 +3509,35 @@ impl Worker {
         // this terminal ran. Read after the walk: a root that wasn't exiting
         // here was still whole when the walk read it.
         let ended = self.agent_exited || self.root_exiting();
+        self.adopt_resume_hint(hint, source, ended);
+    }
+
+    /// Takes what a look found of the agent's conversation. One the agent is
+    /// known to have left means it is still in the one last named, also after a
+    /// look that found none: without a hint, recovery would run the command
+    /// that opened the first.
+    pub(super) fn adopt_resume_hint(
+        &mut self,
+        hint: Option<String>,
+        source: Option<crate::model::agent_recovery::HintSource>,
+        ended: bool,
+    ) {
         let left = source.is_some_and(|source| {
             super::last_agent::names_a_conversation_it_left(
-                self.resume_hint
-                    .as_deref()
-                    .zip(self.resume_hint_process.as_ref()),
+                self.last_named
+                    .as_ref()
+                    .map(|(hint, process)| (hint.as_str(), process)),
                 hint.as_deref(),
                 source,
             )
         });
-        if left {
-            return;
-        }
-        if let Some(source) = source {
-            self.resume_hint_process = Some(source.process);
+        let hint = if left {
+            self.last_named.as_ref().map(|(hint, _)| hint.clone())
+        } else {
+            hint
+        };
+        if let Some((hint, source)) = hint.as_ref().zip(source) {
+            self.last_named = Some((hint.clone(), source.process));
         }
         if hint != self.resume_hint && !(ended && hint.is_none()) {
             self.resume_hint = hint.clone();
