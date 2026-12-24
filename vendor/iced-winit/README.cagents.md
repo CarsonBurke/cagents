@@ -103,7 +103,8 @@ observer can read how long presenting the frame took and which part of it
 waited. The shell timestamps non-synthetic, non-repeating key presses when
 winit delivers them. The frame observer receives those timestamps only after
 the corresponding input batch is dispatched, so a redraw before dispatch
-cannot complete the measurement. Cagents logs arrival-to-presentation as
+cannot complete the measurement; that frame reports how many keys it missed
+instead. Cagents logs arrival-to-presentation as
 `ui-trace latency key press queued MS` and retains `ui-trace latency key press MS`
 for widget-handling start to presentation. Keys delivered directly to Wayland
 popups through SCTK can still have the widget timing. The key arrival hook skips

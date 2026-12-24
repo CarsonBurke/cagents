@@ -507,6 +507,9 @@ struct Recorder {
 fn frame(frame: cosmic::iced::runtime::frame::Frame) {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| startup("first frame"));
+    if frame.missed_key_presses > 0 {
+        log!("ui-trace keys missed a frame {}", frame.missed_key_presses);
+    }
     let arrivals = frame
         .key_presses
         .into_iter()
@@ -1084,16 +1087,21 @@ mod tests {
         clock.dispatch_key_presses();
         clock.queue_key_press(next_arrival);
         clock.presented();
+        // Drawn twice, as a popup's frame can be, before the key's turn.
+        clock.presented();
         clock.dispatch_key_presses();
         clock.presented();
         clock.presented();
 
         let frames = FRAMES.take();
+        let missed: Vec<_> = frames.iter().map(|f| f.missed_key_presses).collect();
+        assert_eq!(missed, [1, 1, 0, 0, 0]);
         assert!(frames[0].key_presses.is_empty());
         assert_eq!(frames[1].key_presses, [arrival]);
         assert!(frames[1].presented_at - arrival >= Duration::from_millis(20));
-        assert_eq!(frames[2].key_presses, [next_arrival]);
-        assert!(frames[3].key_presses.is_empty());
+        assert!(frames[2].key_presses.is_empty());
+        assert_eq!(frames[3].key_presses, [next_arrival]);
+        assert!(frames[4].key_presses.is_empty());
     }
 
     #[test]

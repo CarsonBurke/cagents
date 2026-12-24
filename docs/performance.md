@@ -298,6 +298,9 @@ The queued line covers winit key presses, including ones handled by an overlay
 before reaching the traced widgets. Read both for keys that type or move.
 A key that changes nothing visible still reports the wait for the next frame
 on any surface.
+`ui-trace keys missed a frame N` counts key presses that had arrived when a
+frame was drawn without them, because the shell hands input to the widgets after
+the frame. Each waits one more display refresh.
 `ui-trace startup STEP MS` gives how long the process had been running at each
 step of a launch: the window lease, the daemon's answer, the saved workspace,
 the application's start, its window and its first frame, and once for every

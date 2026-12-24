@@ -21,6 +21,10 @@ pub struct Frame {
     pub interval: Option<Duration>,
     /// Arrival times of key presses dispatched since the previous frame.
     pub key_presses: Vec<Instant>,
+    /// Key presses that had arrived when the shell drew this frame but were
+    /// not dispatched yet, so the next one shows them. Each is counted in the
+    /// first frame it missed.
+    pub missed_key_presses: usize,
 }
 
 static OBSERVER: OnceLock<fn(Frame)> = OnceLock::new();
@@ -45,6 +49,7 @@ pub struct Clock {
     presented: Cell<Option<Instant>>,
     key_presses: RefCell<Vec<Instant>>,
     dispatched_keys: Cell<usize>,
+    missed_keys: Cell<usize>,
 }
 
 impl Clock {
@@ -62,6 +67,7 @@ impl Clock {
             presented: Cell::new(None),
             key_presses: RefCell::new(Vec::new()),
             dispatched_keys: Cell::new(0),
+            missed_keys: Cell::new(0),
         }
     }
 
@@ -93,16 +99,22 @@ impl Clock {
             .presented
             .replace(Some(now))
             .map(|previous| now.saturating_duration_since(previous));
-        let key_presses = self
-            .key_presses
-            .borrow_mut()
-            .drain(..self.dispatched_keys.take())
-            .collect();
+        let mut pending = self.key_presses.borrow_mut();
+        let key_presses: Vec<_> =
+            pending.drain(..self.dispatched_keys.take()).collect();
+        // The oldest keys are dispatched first, and they missed first.
+        let known = self
+            .missed_keys
+            .replace(pending.len())
+            .saturating_sub(key_presses.len());
+        let missed_key_presses = pending.len() - known;
+        drop(pending);
         (self.observer)(Frame {
             presented_at: now,
             work,
             interval,
             key_presses,
+            missed_key_presses,
         });
     }
 }
