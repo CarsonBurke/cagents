@@ -2749,8 +2749,10 @@ impl Cagents {
         .then_some(proof)
     }
 
-    fn refuse_busy_resume(&mut self) -> bool {
-        if !self.resume_ui.loading {
+    pub(super) fn refuse_busy_resume(&mut self) -> bool {
+        // A Codex being ended for chat opens its conversation next, and has
+        // ended for nothing if another is opening by then.
+        if !self.resume_ui.loading && !self.chat_ui.awaits_ended_codex() {
             return false;
         }
         let error = "A chat is already opening. Wait for it to open, then try again.";

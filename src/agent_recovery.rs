@@ -995,6 +995,35 @@ pub fn antigravity_live_conversation(
     }
 }
 
+/// Why a Codex process names no conversation of its own to go on with.
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexConversationRefusal {
+    /// It holds none open: nothing was said in it yet.
+    None,
+    /// It holds several, or what it holds could not be read.
+    Unclear,
+}
+
+/// The one conversation the live Codex `process` keeps in itself, by the file
+/// it holds open to write it.
+#[cfg(feature = "host")]
+pub fn codex_live_conversation(process: &AgentProcess) -> Result<String, CodexConversationRefusal> {
+    let view = ProcessView::native(process.pid);
+    // By its command line, as it was recognized: the executable can be named
+    // for its platform, or be gone since an update replaced it.
+    let identity = process_runtime_identity(&view, process.pid, &process.recovery, process.start);
+    // What a reused pid holds is another process's.
+    if view.identity().map(|(_, start)| start) != Some(process.start) {
+        return Err(CodexConversationRefusal::Unclear);
+    }
+    match identity {
+        Some(SessionIdentity::Exact(id)) => Ok(id),
+        None => Err(CodexConversationRefusal::None),
+        Some(_) => Err(CodexConversationRefusal::Unclear),
+    }
+}
+
 #[cfg(all(feature = "host", any(target_os = "linux", test)))]
 fn antigravity_conversation_at(
     proc_root: &Path,
@@ -1897,6 +1926,38 @@ pub fn native_environment(
         return Err("The source process changed while reading its execution environment".into());
     }
     Ok((durable, environment))
+}
+
+/// The settings of `process` that this daemon has too, value for value, so
+/// that whatever it starts has them without being given them.
+#[cfg(feature = "host")]
+pub fn settings_shared_with(process: &AgentProcess) -> std::collections::BTreeMap<String, String> {
+    let Some(bytes) = ProcessView::native(process.pid).environment() else {
+        return Default::default();
+    };
+    let source: std::collections::HashSet<&[u8]> = bytes.split(|byte| *byte == 0).collect();
+    let mut shared = fresh_native_environment(process.provider, false);
+    shared.retain(|name, value| source.contains(format!("{name}={value}").as_bytes()));
+    shared
+}
+
+/// The first setting of `execution`, the environment [`native_environment`]
+/// read, that decides an agent's account or how it runs and that a
+/// conversation keeping `kept` would not have when this daemon starts it.
+#[cfg(feature = "host")]
+pub fn unkept_setting<'a>(
+    provider: Provider,
+    execution: &'a std::collections::BTreeMap<String, String>,
+    kept: &std::collections::BTreeMap<String, String>,
+) -> Option<&'a str> {
+    let inherited = fresh_native_environment(provider, false);
+    execution
+        .iter()
+        // How Codex was installed, which its npm launcher tells its child.
+        .filter(|(name, _)| !name.starts_with("CODEX_MANAGED_"))
+        .filter(|(name, value)| !value.is_empty() && return_environment_key(provider, name))
+        .find(|(name, value)| kept.get(*name).or_else(|| inherited.get(*name)) != Some(*value))
+        .map(|(name, _)| name.as_str())
 }
 
 #[cfg(feature = "host")]

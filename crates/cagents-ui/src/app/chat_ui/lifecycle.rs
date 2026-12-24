@@ -3010,6 +3010,11 @@ impl Cagents {
         }
         match &state.kind {
             CardKind::Terminal(terminal) => {
+                if self.codex_ending_for_chat(card) {
+                    return Some(Cow::Borrowed(
+                        "Connecting to chat. Wait for the connection to finish.",
+                    ));
+                }
                 if self.pending_terminal_spawn(card) {
                     return Some(Cow::Borrowed(
                         "This terminal is still starting. Wait for its agent to start.",
@@ -3019,16 +3024,6 @@ impl Cagents {
                     Ok(session) => session,
                     Err(reason) => return Some(Cow::Owned(reason)),
                 };
-                // A stopped Codex terminal reattaches the listener it owns,
-                // continues its conversation in a new chat or, where it names
-                // none, opens an empty one beside it; none of these needs a
-                // view of a served thread.
-                if session.launch.provider == Provider::Codex
-                    && terminal.continuity.live_proof().is_some()
-                    && !codex_cli_view(terminal, &session)
-                {
-                    return Some(Cow::Borrowed(CODEX_TERMINAL_KEEPS_CONVERSATION));
-                }
                 if terminal.continuity.live_proof().is_none()
                     && !session.owns_codex_listener()
                     && crate::model::agent_recovery::fresh_recipe(&session.launch.recipe).is_none()
@@ -3120,7 +3115,8 @@ impl Cagents {
     }
     /// Whether this terminal is being switched to native chat.
     pub(in crate::app) fn terminal_switch_pending(&self, card: CardId) -> bool {
-        matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(_)))
+        (self.codex_ending_for_chat(card)
+            || matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(_))))
             && matches!(
                 self.card_state(card).map(|state| &state.kind),
                 Some(CardKind::Terminal(_))

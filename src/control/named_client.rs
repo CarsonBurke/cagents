@@ -27,6 +27,7 @@ const RESUME_CHAT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How long a conversation may take to go on under another account.
 const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+const END_CODEX_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct RequestBudget {
     max_write_time: Option<Duration>,
@@ -210,6 +211,21 @@ impl ControlClient {
         // It may wait for another move, reopen a paused conversation, and
         // then takes as long as a provider does to start.
         self.request_named_until(request, Instant::now() + CONTINUE_TIMEOUT)
+    }
+
+    /// Ends the Codex a person runs by hand in a terminal, for its
+    /// conversation to go on in chat; see
+    /// [`crate::terminal_ipc::named::EndCodexForChat`]. `Ok(None)` from a
+    /// daemon that predates it.
+    pub fn end_codex_for_chat(
+        &mut self,
+        terminal: crate::model::TerminalId,
+    ) -> Result<Option<crate::terminal_ipc::named::EndCodexForChatReply>, ControlError> {
+        // Its processes are inspected, frozen and stopped, each in bounds.
+        self.request_named_until(
+            crate::terminal_ipc::named::EndCodexForChat { terminal },
+            Instant::now() + END_CODEX_TIMEOUT,
+        )
     }
 
     /// Finds a conversation the daemon hosts, also one whose provider it let
