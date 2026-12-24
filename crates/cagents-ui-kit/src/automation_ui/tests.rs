@@ -752,9 +752,26 @@ fn newer_runs_join_the_loaded_history_and_update_last_outcome() {
     );
 
     // A run that joined an open page may have gone unseen, unlike those the
-    // user asks for.
-    assert!(state.take_listed_runs().is_empty());
+    // user asks for or comes back to.
     newer.run = Some(crate::model::RunId::new());
+    let mut refresh = |sequence, returned| {
+        if returned {
+            state.reopened();
+        }
+        state.pending = Some((sequence, Pending::RefreshHistory { scope: None }));
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
+                firings: vec![newer.clone()],
+                next: None,
+            }))),
+        });
+        state.take_listed_runs()
+    };
+    assert!(refresh(3, false).is_empty());
+    assert_eq!(refresh(4, true), newer.run.as_slice());
+    assert!(refresh(5, false).is_empty());
+    state.pending = None;
     let Some(Effect::Request { sequence, .. }) = state.update(Action::History) else {
         panic!("history request expected");
     };
