@@ -26,6 +26,8 @@ mod chat_send;
 pub use chat_send::ChatSendRefusal;
 #[cfg(feature = "ui")]
 pub use chat_send::start_writer as start_chat_send_writer;
+#[cfg(feature = "ui")]
+pub mod ui_trace_log;
 
 pub const SCHEMA_VERSION: u16 = 1;
 const GENERATIONS: usize = 5;

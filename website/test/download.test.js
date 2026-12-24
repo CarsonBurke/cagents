@@ -59,39 +59,31 @@ test("the checksum table lists every offered file with GitHub's SHA-256, and its
   assert.doesNotMatch(render(partial).match(/<table>[\s\S]*?<\/table>/)[0], /<th scope="row">Cagents-arm64\.dmg/);
 });
 
-test("the install commands are the installation guide's, the macOS one naming the latest release", () => {
+test("the install commands are the installation guide's, and find the latest release themselves", () => {
   const html = render(release);
-  const commands = installCommands(root, release);
-  assert.ok(guide.includes(commands.linux), "the Linux command is the guide's verbatim");
-  assert.match(commands.mac, /^  tag='v0\.2\.6'$/m);
-  assert.equal(commands.mac.replace("tag='v0.2.6'", ""), installCommands(root, null).mac.replace(/tag='v\d+\.\d+\.\d+'/, ""));
+  const commands = installCommands(root);
+  for (const command of [commands.linux, commands.mac]) {
+    assert.ok(guide.includes(command), "the command is the guide's verbatim");
+    assert.match(command, /"\$releases\/latest"/);
+    assert.doesNotMatch(command, /\d+\.\d+\.\d+/);
+  }
+  assert.match(commands.mac, /aarch64-apple-darwin[\s\S]*install-macos\.sh[\s\S]*SHA256SUMS-macos/);
   assert.ok(html.includes("sha256sum --strict --check selected-checksums"));
   assert.ok(html.includes("shasum -a 256 -c selected-checksums"));
-  assert.match(html, /tag='v0\.2\.6'/);
   // Each command is its own focusable box, named for screen readers.
   for (const label of ["Linux install", "macOS install", "Linux check", "macOS check"]) {
     assert.ok(html.includes(`<pre tabindex="0" role="region" aria-label="${label} command">`), label);
   }
 });
 
-test("a release still uploading its macOS files keeps the guide's macOS command", () => {
-  const guideTag = /tag='(v\d+\.\d+\.\d+)'/.exec(guide)[1];
-  const later = { ...release, tag_name: "v9.9.9", assets: release.assets.map((asset) => ({ ...asset, name: asset.name.replace("0.2.6", "9.9.9") })) };
-  assert.match(commandsFromGuide(guide, later).mac, /tag='v9\.9\.9'/);
-  const partial = { ...later, assets: later.assets.filter(({ name }) => name !== "install-macos.sh") };
-  assert.ok(commandsFromGuide(guide, partial).mac.includes(`tag='${guideTag}'`));
-});
-
 test("a guide that loses a command fails the build rather than showing none", () => {
-  assert.throws(() => commandsFromGuide(guide.replace("**Install from Terminal.**", "Install from Terminal."), release),
+  assert.throws(() => commandsFromGuide(guide.replace("**Install from Terminal.**", "Install from Terminal.")),
     /no sh block after "\*\*Install from Terminal\.\*\*"/);
-  assert.throws(() => commandsFromGuide(guide.replace(/tag='v\d+\.\d+\.\d+'/, 'tag="$1"'), release), /no longer pins/);
 });
 
 test("without a readable release, the page links to the guides and names no version or file", () => {
   const html = render(null);
   assert.doesNotMatch(html.replace(/<pre[\s\S]*?<\/pre>/g, ""), /releases\/download\//);
-  // The guide's macOS command names its own release; nothing else does.
   const text = html.replace(/<pre[\s\S]*?<\/pre>|<svg[\s\S]*?<\/svg>|<script[\s\S]*?<\/script>/g, "").replace(/<[^>]*>/g, " ");
   assert.doesNotMatch(text, /\bv?\d+\.\d+\.\d+\b/);
   assert.match(html, /<a class="button primary" href="\/docs\/installation\/#install-with-the-verified-installer">Install steps<\/a>/);

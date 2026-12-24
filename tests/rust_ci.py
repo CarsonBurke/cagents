@@ -369,7 +369,7 @@ print("said by", os.path.basename(sys.argv[0]))
             self.assertEqual(ci.run_in_two([str(home / "cargo")], home, dict(os.environ), "long_one"), 0)
             for name in ("first", "long_one", "long_one_more"):
                 self.assertEqual((home / f"{name}-0a1b.ran").read_text(), "--show-output ran\n")
-            elsewhere = "rust-ci: runs in the other part of this lane\n"
+            elsewhere = f"{ci.OTHER_PART}\n"
             longest = f"Running first-0a1b\n{elsewhere}Running long_one-0a1b\nsaid by long_one-0a1b\nRunning long_one_more-0a1b\n{elsewhere}"
             others = (f"Running first-0a1b\nsaid by first-0a1b\nRunning long_one-0a1b\n{elsewhere}Running long_one_more-0a1b\n"
                       "CARGO_BIN_EXE_my-tool=x\nsaid by long_one_more-0a1b\n")
@@ -555,6 +555,48 @@ class Verdicts(unittest.TestCase):
             self.assertIn({"target": "-p cagents --lib", "test": "a::one"}, found["failed_tests"])
             self.assertEqual(len(found["failed_targets"]), 4)
 
+    def test_tests_that_were_stopped_say_where_and_hide_no_failure(self):
+        again = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n"
+        ended = "     Running unittests src/lib.rs (target/debug/deps/cagents_os-0a1b2c3d4e5f6071)\n" \
+                "running 1 test\ntest o::one ... ok\n\n" + again
+        hung = (ended + "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\nrunning 4 tests\n"
+                "test a::slow has been running for over 60 seconds\ntest a::hangs has been running for over 60 seconds\n"
+                "test a::slow - should panic ... ok\nrunning 1 test\ntest a::again ... ok\n\n" + again)
+        before_it_ended = "was stopped before it ended, as at the step's time limit"
+        for status, log, says, *running in (
+                (None, hung, f"{before_it_ended}, in `cagents`", "a::hangs"),
+                (137, hung.partition("test a::slow")[0], "ended with status 137, in `cagents`"),
+                (None, ended, before_it_ended), (None, "", "never started its tests"),
+                (None, f"{ended}     Running tests/b.rs (target/debug/deps/b-0a1b2c3d4e5f6071)\n{ci.OTHER_PART}\n", before_it_ended)):
+            with self.subTest(status=status, log=log):
+                found = self.verdict(0, status, "", log)
+                self.assertEqual((found["result"], found["step"]), ("none", "tests"))
+                self.assertEqual(found["stopped"], [{"part": "test", "says": says, "running": running}])
+                self.assertIn("\n".join([f"- `test` {says}", *(f"  - `{test}` had" for test in running)]), ci.summary(found))
+        found = self.verdict(0, None, "", hung + "test a::breaks ... FAILED\n")
+        self.assertEqual((found["result"], found["failed_tests"]), ("failed", [{"target": None, "test": "a::breaks"}]))
+        # What one part found failing stands beside another that was stopped.
+        self.verdict(0, 101, "", FAILED)
+        (self.out / "test-others.log").write_text(hung)
+        (self.out / "test-others.exit").unlink(missing_ok=True)
+        found = ci.verdict(SHA, "host", self.out)
+        self.assertEqual((found["result"], len(found["failed_tests"])), ("failed", 3))
+        self.assertEqual([entry["part"] for entry in found["stopped"]], ["test-others"])
+        self.verdict(0, 1, WARNED, CLOSING)
+        found = ci.verdict(SHA, "host", self.out)
+        self.assertEqual((found["result"], found["step"], len(found["stopped"])), ("failed", "lint", 1))
+        for steps in ((0, 0), (0, 101, "", FAILED), (0, 1, WARNED, CLOSING), (101, None, BROKEN), (None, None)):
+            self.assertEqual(self.verdict(*steps)["stopped"], [])
+
+    def test_the_end_of_a_stopped_part_is_in_the_jobs_log_before_the_verdict(self):
+        self.verdict(0, None, "", "".join(f"line {number}\n" for number in range(100)))
+        with mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out)), contextlib.redirect_stdout(io.StringIO()) as printed:
+            os.environ.pop("GITHUB_STEP_SUMMARY", None)
+            self.assertEqual(ci.main(["verdict", "cli"]), 0)
+        lines = printed.getvalue().splitlines()
+        self.assertEqual(lines[:2] + lines[-2:-1], ["The end of test.log:", "line 60", "line 99"])
+        self.assertEqual(json.loads(lines[-1])["stopped"][0]["part"], "test")
+
     def test_a_crashed_harness_is_named_and_leaves_the_others_unpaired(self):
         for log in (CRASHED, MISLEADING):
             found = self.verdict(0, 101, "", log)
@@ -578,7 +620,7 @@ class Verdicts(unittest.TestCase):
         self.assertIn("- skipped `a::skipped`, which nothing else runs, so main's run fails: skipped: keyring", ci.summary(found))
 
     def test_a_push_fails_on_a_skipped_check_and_a_dispatch_only_says_so(self):
-        skipped = {"result": "passed", "skipped_tests": [{"test": "a::b", "says": "skipped: no keyring"}]}
+        skipped = {"result": "passed", "stopped": [], "skipped_tests": [{"test": "a::b", "says": "skipped: no keyring"}]}
         for event, found, status in (("push", skipped, 1), ("workflow_dispatch", skipped, 0),
                                      ("push", skipped | {"skipped_tests": []}, 0)):
             with self.subTest(event=event, found=found), mock.patch.object(ci, "verdict", return_value=found), \

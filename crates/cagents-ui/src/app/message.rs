@@ -521,12 +521,14 @@ pub enum Message {
         token: Option<String>,
     },
     OpenBrowserFromPage(Url),
-    /// Shows the window the page in pane `opener` opened, at its address.
+    /// Opens what the page in pane `opener` asked for beside it: the window
+    /// it has open at that address, or a pane that opens the address afresh.
     #[cfg(target_os = "linux")]
     OpenPageWindow {
         opener: CardId,
         url: Url,
-        window: crate::browser::PageWindow,
+        background: bool,
+        window: Option<crate::browser::PageWindow>,
     },
     /// The page in this pane closed itself, as a sign-in's window does.
     #[cfg(target_os = "linux")]
@@ -583,6 +585,9 @@ pub enum Message {
     BrowserForward(CardId),
     #[cfg(target_os = "linux")]
     BrowserReload(CardId),
+    /// Reloads from the page's servers rather than the cache.
+    #[cfg(target_os = "linux")]
+    BrowserReloadPastCache(CardId),
     #[cfg(target_os = "linux")]
     BrowserStop(CardId),
     #[cfg(target_os = "linux")]

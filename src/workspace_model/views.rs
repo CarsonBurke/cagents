@@ -671,6 +671,25 @@ impl View {
             .map(|pane| pane.id)
     }
 
+    /// Whether `card` may name this view's channel: its first chat or, while
+    /// it holds none, any of its terminals.
+    pub fn may_name_channel(&self, card: CardId) -> bool {
+        match self.primary_chat() {
+            Some(chat) => chat == card,
+            None => self.terminals().any(|(pane, _)| pane == card),
+        }
+    }
+
+    /// The open terminals, in pane order.
+    pub fn terminals(&self) -> impl Iterator<Item = (CardId, &crate::model::TerminalSession)> {
+        self.panes.iter().filter_map(|pane| match &pane.kind {
+            CardKind::Terminal(session) if !self.retired.contains(&pane.id) => {
+                Some((pane.id, session))
+            }
+            _ => None,
+        })
+    }
+
     pub fn empty(scope: impl Into<Scope>) -> Self {
         Self {
             scope: scope.into(),

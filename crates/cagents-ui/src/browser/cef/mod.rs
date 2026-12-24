@@ -1297,8 +1297,13 @@ impl Client {
             }
             Command::Back => self.traverse(index, -1),
             Command::Forward => self.traverse(index, 1),
-            Command::Reload | Command::FreshReload => {
-                self.send(index, |pane| Request::Reload { pane, fresh })
+            Command::Reload | Command::ReloadPastCache | Command::FreshReload => {
+                let past_cache = matches!(command, Command::ReloadPastCache);
+                self.send(index, |pane| Request::Reload {
+                    pane,
+                    fresh,
+                    past_cache,
+                })
             }
             Command::Stop => self.send(index, |pane| Request::Stop { pane }),
             Command::Find {
@@ -2368,12 +2373,18 @@ impl Client {
             Event::ContextMenuGone { id, .. } => {
                 card.events.semantic(BrowserEvent::ContextMenuGone(id));
             }
-            Event::Popup { url, opened, .. } => {
+            Event::Popup {
+                url,
+                background,
+                opened,
+                ..
+            } => {
                 let url = url.and_then(|url| Url::parse(&url).ok());
                 let window = opened.and_then(|opened| self.windows.handle(opened.pane));
                 card.events
                     .semantic(BrowserEvent::Delegate(DelegateRequest::NewWindow {
                         url,
+                        background,
                         window,
                     }));
             }
@@ -3645,6 +3656,7 @@ mod tests {
             Event::Popup {
                 pane: PaneId(99),
                 url: None,
+                background: false,
                 opened: Some(wire::Opened {
                     pane: window,
                     window: true,
