@@ -112,7 +112,8 @@ impl Lifecycle {
                     && registry
                         .active_automation_firings()
                         .is_ok_and(|runs| runs.is_empty())
-                    && matches!(registry.next_automation_deadline(), Ok(None))
+                    // Whether there is one, at whatever time.
+                    && matches!(registry.next_automation_deadline(0), Ok(None))
             });
             let recovered = evidence.is_none_or(|store| {
                 store.load().is_ok_and(|saved| {
