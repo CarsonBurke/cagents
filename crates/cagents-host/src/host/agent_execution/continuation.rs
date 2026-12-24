@@ -85,6 +85,9 @@ const RECHECK: Duration = Duration::from_secs(60);
 const ATTEMPTS: u8 = 4;
 /// How long an account whose reset is unknown counts as used up.
 const UNKNOWN_RESET: Duration = Duration::from_secs(60 * 60);
+/// A reset due within this is waited for, rather than trying an account that
+/// only an old reading shows to have room.
+const NEAR_RESET: Duration = Duration::from_secs(30 * 60);
 /// How long the move waits to be admitted before the original closes.
 const PATIENCE: Duration = Duration::from_secs(35);
 /// How long the successor's provider has to become ready, and to confirm the
@@ -1421,7 +1424,8 @@ impl<'a> Attempt<'a> {
     /// Where the conversation can go on now: under its own account where that
     /// has room again, or else under another. Where what is known of the
     /// others shows none with room, reads their usage once for each stop, and
-    /// once more for each reset that has passed since.
+    /// once more for each reset that has passed since. One that could not be
+    /// read is used by what an old reading showed, unless a reset is near.
     fn choose(
         &self,
         source: &chat::Session,
@@ -1434,9 +1438,11 @@ impl<'a> Attempt<'a> {
         let reach = account_selection::reach(self.host, source)?;
         let seen = self.wait.waits_for.as_ref().map(|waits| waits.seen_ms);
         let since = seen.filter(|_| !self.begin.reread);
+        // An agent's run spreads over the accounts as a new agent does.
+        let unattended = self.wait.run.is_some();
         let mut refreshed = None;
         loop {
-            let accounts = AccountSelection::current(self.host)?.for_conversation();
+            let accounts = AccountSelection::current(self.host)?.unattended(unattended);
             let current = match handle {
                 Some(_) => accounts.running(self.host, source),
                 None => self
@@ -1472,42 +1478,50 @@ impl<'a> Attempt<'a> {
             })?;
             left.extend(current.as_ref().map(Account::id));
             left.extend(barred.iter().map(Account::id));
-            if let Some(current) = current.as_ref().filter(|_| !own) {
-                let reservations = Arc::clone(self.host.account_reservations());
-                let mut routing = account_selection::Routing::lock(&reservations);
-                let accounts = AccountSelection::current(self.host)?
-                    .for_conversation()
-                    .with_load(self.host, &mut routing);
-                if let Some(Selected {
+            // The account to go on under, and whether only an old reading says
+            // it has room, which counts for work that runs `unattended`.
+            let pick = |unattended| {
+                let current = current.as_ref().filter(|_| !own)?;
+                let work = account_selection::Work::GoOn {
+                    provider,
+                    left: &left,
+                    model,
+                    reasoning_effort: effort,
+                };
+                let account_selection::Taken {
                     account,
                     score,
-                    decision,
-                }) = accounts.select_elsewhere(provider, &left, model, effort)
-                {
-                    let notice = notice(
-                        accounts.label(&account),
-                        accounts.label(current),
-                        automation.map_or(Cause::Usage, |automation| automation.cause),
-                        own_back.and_then(|at| i64::try_from(at / 1000).ok()),
-                        &Calendar::now(),
-                    );
-                    let reservation = routing.reserve(
-                        &account,
-                        accounts.proposal().autonomous,
-                        accounts.now(),
-                        decision,
-                    );
-                    return Ok(Go::Elsewhere(Choice {
-                        account,
-                        left: current.id(),
-                        back: own_back,
-                        notice,
-                        score,
-                        reservation,
-                    }));
-                }
-            }
+                    accounts,
+                    reservation,
+                } = account_selection::take(self.host, &work, unattended).ok()?;
+                let notice = notice(
+                    accounts.label(&account),
+                    accounts.label(current),
+                    automation.map_or(Cause::Usage, |automation| automation.cause),
+                    own_back.and_then(|at| i64::try_from(at / 1000).ok()),
+                    &Calendar::now(),
+                );
+                let old = account
+                    .cache_key()
+                    .is_some_and(|key| !accounts.freshly_read(&key));
+                let choice = Choice {
+                    account,
+                    left: current.id(),
+                    back: own_back,
+                    notice,
+                    score,
+                    reservation,
+                };
+                Some((choice, old))
+            };
+            let unread = match pick(unattended) {
+                // One chosen by an old reading is read again first.
+                Some((choice, true)) if unattended => Some(choice),
+                Some((choice, _)) => return Ok(Go::Elsewhere(choice)),
+                None => None,
+            };
             if refreshed.is_none() {
+                let since = since.filter(|_| unread.is_none());
                 let elsewhere = (!own)
                     .then(|| accounts.prepare_refresh_elsewhere(self.host, provider, &left, since))
                     .flatten();
@@ -1522,6 +1536,8 @@ impl<'a> Attempt<'a> {
                     });
                 let refreshes: Vec<_> = elsewhere.into_iter().chain(here).collect();
                 if !refreshes.is_empty() {
+                    // It is chosen anew by what the reads say.
+                    drop(unread);
                     refreshed = Some(accounts.now());
                     for refresh in refreshes {
                         // What is known stands until the next look.
@@ -1541,6 +1557,20 @@ impl<'a> Attempt<'a> {
                     {
                         first = Some((at, Some(other.id())));
                     }
+                }
+            }
+            let near = first
+                .as_ref()
+                .is_some_and(|(at, _)| *at <= after(accounts.now(), NEAR_RESET));
+            if let Some(choice) = unread {
+                if self.begin.pressed || !near {
+                    return Ok(Go::Elsewhere(choice));
+                }
+                // This close to the reset, only an account whose reading is
+                // current is worth the move.
+                drop(choice);
+                if let Some((choice, _)) = pick(false) {
+                    return Ok(Go::Elsewhere(choice));
                 }
             }
             let (until_ms, account) = first.map_or_else(
@@ -2197,7 +2227,7 @@ fn find_room<T>(
     let (model, effort) = (model.as_deref(), kept.reasoning.as_deref());
     let mut refreshed = false;
     loop {
-        let accounts = AccountSelection::current(host)?.for_conversation();
+        let accounts = AccountSelection::current(host)?.unattended(false);
         let current = accounts
             .running(host, source)
             .or_else(|| accounts.bound(&source.launch))
@@ -2211,9 +2241,15 @@ fn find_room<T>(
             let reservations = Arc::clone(host.account_reservations());
             let mut routing = account_selection::Routing::lock(&reservations);
             let accounts = AccountSelection::current(host)?
-                .for_conversation()
+                .unattended(false)
                 .with_load(host, &mut routing);
-            if let Some(selected) = accounts.select_elsewhere(provider, &left, model, effort) {
+            let work = account_selection::Work::GoOn {
+                provider,
+                left: &left,
+                model,
+                reasoning_effort: effort,
+            };
+            if let Ok(selected) = accounts.decide(&work) {
                 let room = Room {
                     accounts: &accounts,
                     current: &current,

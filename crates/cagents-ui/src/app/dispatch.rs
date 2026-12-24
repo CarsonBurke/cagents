@@ -486,6 +486,15 @@ impl Cagents {
                 terminal,
                 result,
             } => self.retained_terminal_attached(card, terminal, result),
+            Message::TerminalProgramExited { card, worker } => {
+                self.terminal_outlived_program(card, worker);
+                projection = Projection::Unchanged;
+                Task::none()
+            }
+            Message::RetainedOutputDue(card) => {
+                projection = Projection::Unchanged;
+                self.retained_output_due(card)
+            }
             Message::TerminalRejoined {
                 card,
                 terminal,
@@ -1248,8 +1257,12 @@ impl Cagents {
             Message::UpdateResume(action) => self.update_update_resume(action),
             Message::MovedPane(action) => self.update_pane_follow(action),
             Message::NoticeRow(action) => {
-                // The pointer coming and going changes nothing but the row.
-                if matches!(action, notice_row::Action::Attended(_))
+                // The pointer coming and going changes nothing but the row,
+                // and a notice's details nothing but the list.
+                if matches!(
+                    action,
+                    notice_row::Action::Attended(_) | notice_row::Action::ToggleDetails(_)
+                )
                     && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
@@ -3590,6 +3603,7 @@ impl Cagents {
         self.retire_pane_follow_notice();
         self.settle_put_away();
         self.settle_notice_row();
+        self.settle_notice_details();
         // A canonical save can arrive before the retry reply. Restore input
         // after either path retires the focused Retry save control.
         let task = Task::batch([task, self.refocus_saved_terminal(), self.open_awaited_agent()]);

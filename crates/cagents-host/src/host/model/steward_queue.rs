@@ -604,10 +604,9 @@ impl Registry {
         })
     }
 
-    /// Takes items off the queue, all or, where a run has one, none. One that
-    /// is gone already stays gone.
     /// Takes `ids` off the queue. Of several, those an automation took
-    /// meanwhile stay; that is refused only where it leaves nothing to do.
+    /// meanwhile stay; that is refused only where it leaves nothing to do. One
+    /// that is gone already stays gone.
     pub(crate) fn remove_from_steward_queue(&mut self, ids: &[Uuid]) -> Result<(), String> {
         self.change_steward_queue(|tx| {
             let rows = rows(tx)?;

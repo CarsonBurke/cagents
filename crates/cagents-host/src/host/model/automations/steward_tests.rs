@@ -210,7 +210,7 @@ mod steward {
             Mode::Soft,
         );
         let mut started = Vec::new();
-        for turn in 0..10 {
+        for (turn, name) in names.iter().enumerate() {
             let next = queue.registry.waiting_for_steward().unwrap().remove(0);
             started.push(branch(&next));
             let claim = queue.claim(&next).unwrap();
@@ -232,7 +232,7 @@ mod steward {
             // The same item isn't started twice, nor another beside it.
             assert!(!queue.claim(&next).unwrap().created);
             assert!(!queue.registry.stewards().unwrap()[0].has_room);
-            let entry = queue.entry(&names[turn]);
+            let entry = queue.entry(name);
             assert_eq!(entry.state, State::Running);
             assert!(entry.is_held());
             assert_eq!(entry.agent, Some(accepted.agent.id));
@@ -253,7 +253,7 @@ mod steward {
                 queue.restart();
                 let again = queue.claim(&next).unwrap();
                 assert!(!again.created, "a restart starts nothing again");
-                let entry = queue.entry(&names[turn]);
+                let entry = queue.entry(name);
                 assert_eq!(entry.state, State::Running, "its run may go on");
                 assert_eq!(entry.firing, Some(accepted_firing));
                 queue.settle_cut(accepted.run.id, accepted.agent.id);
@@ -496,7 +496,7 @@ mod steward {
         assert_eq!(target.repository, other.repository);
         assert_eq!(
             queue.registry.steward_folders().unwrap(),
-            [other.main.clone()]
+            std::slice::from_ref(&other.main)
         );
         placement_finish(&mut queue.registry, claim, queue.now + 1);
         assert!(queue.registry.steward_folders().unwrap().is_empty());
