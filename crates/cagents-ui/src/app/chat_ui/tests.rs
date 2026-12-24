@@ -44959,7 +44959,7 @@ fn switching_a_working_chat_to_its_terminal_asks_before_ending_its_turn() {
     let app = || crate::app::tests::context_inspector_test_app(false);
 
     let mut asked = app();
-    let card = working_chat(&mut asked, "working");
+    let card = working_chat(&mut asked, KNOWN_THREAD);
     drop(asked.update(Message::ChatUi(Action::Switch(card))));
     assert!(asked.chat_close_dialog_visible());
     assert!(!returning(&asked, card));
@@ -44972,13 +44972,13 @@ fn switching_a_working_chat_to_its_terminal_asks_before_ending_its_turn() {
     assert!(returning(&asked, card));
 
     let mut idle = app();
-    let card = live_chat_for_provider(&mut idle, Provider::Claude, Some("idle"));
+    let card = live_chat_for_provider(&mut idle, Provider::Claude, Some(KNOWN_THREAD));
     drop(idle.update(Message::ChatUi(Action::Switch(card))));
     assert!(!idle.chat_close_dialog_visible());
     assert!(returning(&idle, card));
 
     let mut codex = app();
-    let card = live_chat_for_provider(&mut codex, Provider::Codex, Some("codex"));
+    let card = live_chat_for_provider(&mut codex, Provider::Codex, Some(KNOWN_THREAD));
     let handle = chat_runtime(&codex, card).handle().unwrap();
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.busy = true;
@@ -44986,4 +44986,16 @@ fn switching_a_working_chat_to_its_terminal_asks_before_ending_its_turn() {
     drop(codex.update(Message::ChatUi(Action::Switch(card))));
     assert!(!codex.chat_close_dialog_visible());
     assert!(returning(&codex, card));
+
+    // Out of the daemon's reach it can't be handed over, and nobody can say
+    // whether its turn is still running.
+    let mut lost = app();
+    let card = live_chat_for_provider(&mut lost, Provider::Codex, Some(KNOWN_THREAD));
+    let target = chat_runtime(&lost, card).target;
+    lost.chat_runtime_mut(target).unwrap().disconnected = true;
+    drop(lost.chat_connection_lost(card, std::time::Instant::now()));
+    assert!(lost.chat_out_of_reach(card));
+    drop(lost.update(Message::ChatUi(Action::Switch(card))));
+    assert!(lost.chat_close_dialog_visible());
+    assert!(!returning(&lost, card));
 }

@@ -137,18 +137,27 @@ impl Cagents {
         Some(self.open_question(question, widget::Id::new(CANCEL), widget::Id::new(CONFIRM)))
     }
 
-    /// The conversation whose turn, or whatever it left running, switching
-    /// `card` to its terminal is known to end. A Codex thread goes on in its
-    /// terminal, so nothing of it ends.
+    /// The chat whose turn, or whatever it left running, switching `card` to
+    /// its terminal ends, or may end where this window lost touch with it. A
+    /// chat that is only coming up has nothing to end yet. A Codex thread the
+    /// daemon hands to its own terminal goes on there; without the daemon it
+    /// ends like any other.
     fn chat_switch_would_end(&self, card: CardId) -> Option<TerminalId> {
         let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| &state.kind) else {
             return None;
         };
-        if chat_ui::retains_source_pty(session) {
+        let runtime = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime),
+            _ => None,
+        };
+        if chat_ui::retains_source_pty(session)
+            && runtime.is_some_and(|runtime| runtime.connected_and_named())
+        {
             return None;
         }
+        let connected = runtime.is_some_and(|runtime| runtime.connected());
         self.chat_working_session(card)
-            .and_then(|(session, certain)| certain.then_some(session))
+            .and_then(|(session, certain)| (certain || !connected).then_some(session))
     }
 
     /// The task holding this switch behind the question, if it must wait for
@@ -427,7 +436,7 @@ impl Cagents {
                 widget::column::with_children([
                     crate::design::title("Switch to the terminal?").into(),
                     crate::design::body(body).into(),
-                    crate::design::body("The conversation carries on in the terminal.").into(),
+                    crate::design::body("The chat carries on in the terminal.").into(),
                 ])
                 .spacing(space::M),
                 dialog_ui::confirmation_actions_beside(

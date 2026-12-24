@@ -137,15 +137,8 @@ impl Cagents {
                 // Only a connected conversation with a confirmed
                 // identity can ask the daemon for its exact terminal;
                 // every other card still has a terminal to become.
-                let named = |runtime: &Runtime| {
-                    runtime
-                        .handle()
-                        .is_some_and(|handle| handle.snapshot().session_id.is_some())
-                };
                 let runtime = match self.cards.get(&card) {
-                    Some(CardRuntime::Chat(runtime)) if runtime.connected() && named(runtime) => {
-                        runtime
-                    }
+                    Some(CardRuntime::Chat(runtime)) if runtime.connected_and_named() => runtime,
                     Some(CardRuntime::Chat(runtime)) if runtime.transition_blocker().is_some() => {
                         self.status = runtime
                             .transition_blocker()
