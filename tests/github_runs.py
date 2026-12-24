@@ -328,6 +328,16 @@ class Failures(unittest.TestCase):
         verdict["step"] = "lint"
         self.assertEqual(len(github_runs.failure_lines(stamped(json.dumps(verdict)))), 2)
 
+    def test_a_lane_failed_only_by_warnings_does_not_read_as_a_failed_test(self):
+        verdict = {"sha": "a", "lane": "host", "result": "failed", "step": "lint", "failed_tests": [], "failed_targets": [], "skipped_tests": [],
+                   "diagnostics": [{"level": "warning", "message": "said", "path": "a.rs", "line": 1}]}
+        self.run_at(1, "failure")
+        self.job(1, name="Rust host", log=stamped(json.dumps(verdict)))
+        entry = self.read()[0][RUST]
+        self.assertEqual(entry["detail"].splitlines()[2:4],
+                         ["Rust host: failed only for warnings; its tests passed", "  a.rs:1: warning: said"])
+        self.assertEqual(entry["lanes"], ["host"])
+
     def test_a_passing_lane_whose_test_skipped_its_purpose_says_which(self):
         verdict = {"sha": "a", "lane": "host", "result": "passed", "step": None, "failed_tests": [], "failed_targets": [],
                    "diagnostics": [], "skipped_tests": [{"test": "a::keyring", "says": "skipped: no keyring"}]}
