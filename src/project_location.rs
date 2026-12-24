@@ -812,7 +812,7 @@ mod tests {
             let error = discover_checkout(&root.join("repository")).unwrap_err();
             assert_eq!(
                 error.to_string(),
-                "Git 2.34.1 is too old. cagents needs 2.36 or newer. Update Git, then try again."
+                crate::git_requirement::too_old("git version 2.34.1")
             );
             return;
         }
