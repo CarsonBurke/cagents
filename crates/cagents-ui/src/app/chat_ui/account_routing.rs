@@ -1170,7 +1170,10 @@ impl Cagents {
         if !self.another_account(&current) {
             return None;
         }
-        (runtime.reported_account_limit()
+        // A chat that can't move leaves with its provider whether the model
+        // chosen now has quota: Antigravity counts some models' apart.
+        let moves = runtime.is_draft() || runtime.session.launch.provider != Provider::Antigravity;
+        (moves && runtime.reported_account_limit()
             || self.routing_account_blocked_since(&current, runtime.signed_in_at))
         .then_some((current, runtime))
     }

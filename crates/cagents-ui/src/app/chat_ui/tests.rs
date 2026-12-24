@@ -9420,6 +9420,68 @@ fn antigravity_routes_a_fresh_draft_and_keeps_an_existing_chat_on_its_home() {
     assert_eq!(original_chat.attachments, [attachment]);
 }
 
+/// Antigravity counts some models' quota apart, and its chat can't move, so
+/// one model's refusal doesn't keep a message from the model chosen next.
+#[test]
+fn a_limited_antigravity_chat_sends_to_the_model_chosen_next() {
+    let provider = Provider::Antigravity;
+    let (mut app, card, target, handle) = history_app_for(provider);
+    let alternate = app.account_ui.add_managed_fixture(provider, 105);
+    let now = crate::chat::now_ms().unwrap();
+    let ticket = app.account_ui.begin_probe_for_test(
+        &alternate,
+        crate::account::schedule::Trigger::Focus,
+        now,
+    );
+    drop(
+        app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+            ticket.answered(
+                account::probe::Outcome::Answered {
+                    identity: None,
+                    catalog: None,
+                    snapshot: Box::new(account::UsageSnapshot::state(
+                        account::UsageStatus::Ok,
+                        "",
+                        now,
+                    )),
+                },
+                false,
+            ),
+        ))),
+    );
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.models = vec![fixture_model("gemini", &[]), fixture_model("claude", &[])];
+        snapshot.selected_model = Some("gemini".into());
+    });
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime
+        .session
+        .launch
+        .recipe
+        .environment
+        .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+    drop(app.handle_chat_ui(Action::Model(target, "claude".into())));
+    settle(&mut app, card, Ok(()));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.selected_model = Some("claude".into());
+    });
+    write(&mut app, card, "Carry on");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.usage_limit = Some(crate::agent_execution::directory::UsageLimit {
+        summary: "Antigravity weekly limit reached".into(),
+        reset: None,
+        resets_at: i64::try_from(now / 1000 + 3600).ok(),
+    });
+    assert!(runtime.reported_account_limit());
+    assert!(runtime.commands.is_idle(), "nothing else holds the message");
+
+    submit(&mut app, card);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), None);
+    assert!(!runtime.commands.is_idle(), "the message is on its way");
+    assert!(runtime.composer.text().trim().is_empty());
+}
+
 pub(super) fn report_codex_quota(app: &mut Cagents, id: &account::AccountId, allowed: bool) {
     let now = crate::chat::now_ms().unwrap();
     let ticket = app

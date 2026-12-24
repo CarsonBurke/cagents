@@ -4,7 +4,8 @@
 //! after "resets Nov 8, 8am" was written. So they are never shown as they
 //! are, only the moment they name, and only while that is still to come.
 
-use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
+use crate::chat::failure;
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
 /// The moment a provider named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,9 +29,9 @@ pub(super) fn read(
     now: Timestamp,
     zone: Option<&TimeZone>,
 ) -> Option<Reported> {
-    if let Some(left) = words.strip_prefix("in ") {
+    if failure::counts_down(words) {
         return Some(Reported {
-            at: said?.checked_add(countdown(left)?).ok()?,
+            at: said?.checked_add(failure::countdown(words)?).ok()?,
             day: false,
         });
     }
@@ -109,27 +110,6 @@ pub(super) fn read(
         at,
         day: clock.is_none(),
     })
-}
-
-/// "3d 3h 59m" or "3h27m12s", the largest unit first.
-fn countdown(words: &str) -> Option<SignedDuration> {
-    let mut rest = words.trim();
-    let mut seconds = 0_i64;
-    let mut last: Option<i64> = None;
-    while !rest.is_empty() {
-        let digits = rest.find(|character: char| !character.is_ascii_digit())?;
-        let (number, tail) = rest.split_at(digits);
-        let (unit, tail) = [("d", 86_400), ("h", 3_600), ("m", 60), ("s", 1)]
-            .into_iter()
-            .find_map(|(name, unit)| Some((unit, tail.strip_prefix(name)?)))?;
-        if last.is_some_and(|last| unit >= last) {
-            return None;
-        }
-        last = Some(unit);
-        seconds = seconds.checked_add(number.parse::<i64>().ok()?.checked_mul(unit)?)?;
-        rest = tail.trim_start();
-    }
-    last.map(|_| SignedDuration::from_secs(seconds))
 }
 
 fn month_named(token: &str) -> Option<i8> {

@@ -320,7 +320,8 @@ impl Runtime {
             incident.current(),
             calendar,
         );
-        let model = chat::failure::named_limit(name).is_some_and(chat::failure::model_limit);
+        let model = chat::failure::named_limit(name).is_some_and(chat::failure::model_limit)
+            || chat::failure::counts_models_apart(self.session.launch.provider);
         let ways = self.limit_ways.borrow();
         let guidance = match &resets {
             _ if ways.next_message_moves => {

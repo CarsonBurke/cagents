@@ -314,6 +314,24 @@ fn a_reset_that_passed_is_not_shown_as_still_to_come() {
     );
 }
 
+/// Antigravity counts some models' quota apart without always saying whose
+/// ran out, so another model is worth trying after any of its limits.
+#[test]
+fn an_antigravity_limit_suggests_another_model() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Antigravity, Some("limited"));
+    let target = chat_runtime(&app, card).target;
+    stopped_by_limit(&mut app, target);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.limit_words(&runtime.failure_ui.incidents[0], &calendar(NOW)),
+        (
+            "Antigravity weekly limit reached · resets today at 15:30".to_owned(),
+            "Choose another model, or wait until it resets."
+        )
+    );
+}
+
 /// Another account is suggested only to someone who has one.
 #[test]
 fn a_limit_on_the_only_account_suggests_no_other() {
