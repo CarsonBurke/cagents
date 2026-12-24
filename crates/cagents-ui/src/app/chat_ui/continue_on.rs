@@ -605,9 +605,11 @@ impl Cagents {
             match (fate, runtime) {
                 // The one it lost is one that can't be sent again as it was.
                 (Fate::Returns, Some(runtime)) if kept.refused.returning() == 0 => {
-                    runtime.note_attempt(
-                        "This chat may not have your last message. Check before you write it again.",
-                    );
+                    let note = "This chat may not have your last message. Check before you write it again.";
+                    runtime.note_attempt(note);
+                    self.chat_ui
+                        .move_notes
+                        .insert(card, MoveNote::new(note.into()));
                 }
                 (Fate::Returns, Some(runtime)) => {
                     let note = if kept.lost {
