@@ -555,6 +555,20 @@ fn source_control_header_parts_scoped<'a>(
         // offers the tree/flat switch: the flat list exists for reading
         // diffs, not for browsing. An empty list has nothing to arrange.
         PanelView::Git(tab) if lists_changed_files(source, tab) => {
+            if tab == ChangesTab::Changes && state.stashes(key).is_some() {
+                controls.push(
+                    scale(crate::ui_controls::icon_button(
+                        Icon::Inbox,
+                        "Stash changes",
+                    ))
+                    .on_press_maybe(gated(
+                        SidebarAction::Stash { key: key.clone() },
+                        modal_open || !source.can_stash(),
+                    ))
+                    .id(scope.entity("panel.stash", key.worktree_id))
+                    .into(),
+                );
+            }
             controls.push(list_mode_toggle(
                 key,
                 chrome,
@@ -1821,7 +1835,7 @@ fn files_section_parts<'a>(
         .opacity(if row.ignored { 0.5 } else { 1.0 });
         let selected = matches!(
             state.panel_selection.as_ref(),
-            Some(PanelSelection { path, basis: None }) if *path == row.path
+            Some(PanelSelection { path, basis: None }) if !row.directory && *path == row.path
         );
         let row_button = panel_row(
             &*chrome.accessible_name,
@@ -2253,6 +2267,38 @@ pub(super) fn file_row_page<'a>(
     (visible, count)
 }
 
+/// Whether a row of folders from `outermost` to `innermost` is folded: any of
+/// them may be the one that was, while each had a row of its own.
+pub(crate) fn is_folded(
+    folded: &BTreeSet<RepoPath>,
+    outermost: &RepoPath,
+    innermost: &RepoPath,
+) -> bool {
+    // A path sorts after those it begins with, so the run lies between its ends.
+    folded
+        .range::<RepoPath, _>(outermost..=innermost)
+        .any(|folder| in_run(folder, outermost, innermost))
+}
+
+/// Unfolds the row, or folds its innermost folder: should the others get more
+/// changes, those show.
+pub(crate) fn toggle_folded(
+    folded: &mut BTreeSet<RepoPath>,
+    outermost: &RepoPath,
+    innermost: &RepoPath,
+) {
+    let before = folded.len();
+    folded.retain(|folder| !in_run(folder, outermost, innermost));
+    if folded.len() == before {
+        folded.insert(innermost.clone());
+    }
+}
+
+fn in_run(folder: &RepoPath, outermost: &RepoPath, innermost: &RepoPath) -> bool {
+    folder.as_path().starts_with(outermost.as_path())
+        && innermost.as_path().starts_with(folder.as_path())
+}
+
 /// Change trees start expanded. A folded directory hides its descendants
 /// without walking a second copy of the tree or allocating hidden rows.
 #[cfg(test)]
@@ -2290,7 +2336,10 @@ pub(super) fn change_row_page<'a>(
             visible.push(row);
         }
         count += 1;
-        if !flat && row.directory && collapsed.is_some_and(|paths| paths.contains(&row.path)) {
+        if !flat
+            && row.directory
+            && collapsed.is_some_and(|paths| is_folded(paths, &row.path, &row.innermost))
+        {
             skip_below = Some(row.depth);
         }
     }
@@ -2604,7 +2653,97 @@ fn changes_section<'a>(
             },
         ));
     }
+    if let Some(stashes) = state
+        .stashes(&source.key)
+        .filter(|stashes| !stashes.is_empty())
+    {
+        let section = PanelSection::Stashes;
+        let expanded = state.section_expanded(section);
+        column = column.push(panel_section(
+            &source.key,
+            section,
+            scope.id(
+                source.chrome.section_id(section),
+                "panel.section",
+                format!("{}.{section:?}", source.key.worktree_id),
+            ),
+            Some(RowCount::exact(stashes.len())),
+            expanded,
+            modal_open,
+            None,
+            || stashes_view(source, stashes, modal_open, scope),
+        ));
+    }
     column.into()
+}
+
+/// The repository's stashes, newest first, with this branch's before those
+/// another branch or worktree put aside.
+fn stashes_view<'a>(
+    source: &'a SourceControlModel,
+    stashes: &'a [Stash],
+    modal_open: bool,
+    scope: PanelScope,
+) -> Element<'a, SidebarAction> {
+    let calendar = crate::ui_controls::Calendar::now();
+    let here = source.branch.as_ref().map(|branch| branch.as_str());
+    let (ours, others): (Vec<_>, Vec<_>) = stashes
+        .iter()
+        .partition(|stash| here.is_some() && stash.branch.as_deref() == here);
+    let rows = ours
+        .into_iter()
+        .chain(others)
+        .map(|stash| -> Element<'a, SidebarAction> {
+            let when = jiff::Timestamp::from_second(stash.unix_seconds)
+                .map(|at| calendar.recent(at).text)
+                .unwrap_or_default();
+            let detail = match stash.branch.as_deref() {
+                Some(branch) if Some(branch) != here => format!("{branch} · {when}"),
+                _ => when,
+            };
+            let suffix = format!("{}.{}", source.key.worktree_id, stash.oid.as_str());
+            widget::row::with_children(vec![
+                widget::column::with_children(vec![
+                    crate::ui_controls::fade_text(&*stash.message)
+                        .width(Length::Fill)
+                        .into(),
+                    crate::ui_controls::FadeText::caption(detail)
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .width(Length::Fill)
+                .into(),
+                panel_icon_action(
+                    Icon::Undo,
+                    format!("Restore {}", stash.message),
+                    gated(
+                        SidebarAction::RestoreStash {
+                            key: source.key.clone(),
+                            stash: stash.oid.clone(),
+                        },
+                        modal_open || !source.can_stash(),
+                    ),
+                    scope.entity("panel.stash.restore", &suffix),
+                ),
+                panel_icon_action(
+                    Icon::Delete,
+                    format!("Delete {}…", stash.message),
+                    gated(
+                        SidebarAction::RequestDropStash {
+                            key: source.key.clone(),
+                            stash: stash.clone(),
+                        },
+                        modal_open || source.busy(),
+                    ),
+                    scope.entity("panel.stash.delete", &suffix),
+                ),
+            ])
+            .spacing(space::XS)
+            .padding([space::XXS, space::XS])
+            .align_y(Alignment::Center)
+            .into()
+        });
+    widget::column::with_children(rows.collect::<Vec<_>>()).into()
 }
 
 fn branch_changes_section<'a>(
@@ -2675,7 +2814,8 @@ fn branch_changes_section<'a>(
     let mut rows = Vec::with_capacity(tree.len());
     for file in tree {
         if file.directory {
-            let folded = collapsed.is_some_and(|paths| paths.contains(&file.path));
+            let folded =
+                collapsed.is_some_and(|paths| is_folded(paths, &file.path, &file.innermost));
             rows.push(crate::sticky_tree::Row {
                 depth: file.depth,
                 directory: true,
@@ -2684,7 +2824,7 @@ fn branch_changes_section<'a>(
                         format!(
                             "{} folder {}",
                             if folded { "Expand" } else { "Collapse" },
-                            file.path.display()
+                            file.innermost.display()
                         ),
                         file.depth,
                         widget::row::with_children(vec![
@@ -2699,6 +2839,7 @@ fn branch_changes_section<'a>(
                             key: source.key.clone(),
                             scope,
                             path: file.path.clone(),
+                            innermost: file.innermost.clone(),
                         }),
                         false,
                         modal_open,
@@ -2805,7 +2946,8 @@ fn change_group_view<'a>(
     let mut rows = Vec::with_capacity(tree.len());
     for file in tree {
         if file.directory {
-            let folded = collapsed.is_some_and(|paths| paths.contains(&file.path));
+            let folded =
+                collapsed.is_some_and(|paths| is_folded(paths, &file.path, &file.innermost));
             rows.push(crate::sticky_tree::Row {
                 depth: file.depth,
                 directory: true,
@@ -2814,7 +2956,7 @@ fn change_group_view<'a>(
                         format!(
                             "{} folder {}",
                             if folded { "Expand" } else { "Collapse" },
-                            file.path.display()
+                            file.innermost.display()
                         ),
                         file.depth,
                         widget::row::with_children(vec![
@@ -2829,6 +2971,7 @@ fn change_group_view<'a>(
                             key: source.key.clone(),
                             scope,
                             path: file.path.clone(),
+                            innermost: file.innermost.clone(),
                         }),
                         false,
                         modal_open,
@@ -4642,6 +4785,18 @@ pub fn git_confirmation_dialog<'a>(
                 "Abort",
             )
         }
+        GitConfirmation::DropStash { stash, .. } => (
+            "Delete this stash?".to_owned(),
+            match stash.branch.as_deref() {
+                Some(branch) => format!(
+                    "“{}”, stashed on {branch}, and the changes in it are lost.",
+                    stash.message
+                ),
+                None => format!("“{}” and the changes in it are lost.", stash.message),
+            },
+            "There is no undo for this.",
+            "Delete",
+        ),
     };
     crate::dialog_ui::confirmation_surface(
         surface_id,

@@ -769,6 +769,7 @@ impl Cagents {
             // snapshot walks for untracked paths at all, so the read
             // is reissued with the group's new state.
             SidebarAction::ToggleSection { key, section: PanelSection::Untracked } => self.reload_source_control(&key),
+            SidebarAction::ToggleSection { key, section: PanelSection::Stashes } => self.load_stashes(&key),
             SidebarAction::OpenCommit { key, oid } => self.open_history_commit(key, oid),
             SidebarAction::CloseCommit { key } => {
                 if self.source_control_is_active(&key) {
@@ -818,6 +819,7 @@ impl Cagents {
             | SidebarAction::CommitSubjectEditorCursor { .. }
             | SidebarAction::CommitEditorCursor { .. }
             | SidebarAction::AmendedMessageRead { .. }
+            | SidebarAction::StashesRead { .. }
             | SidebarAction::PublishRemoteChanged { .. }
             | SidebarAction::PublishBranchChanged { .. }
             | SidebarAction::CancelPublish
@@ -827,7 +829,8 @@ impl Cagents {
             | SidebarAction::DismissDiscardUndo { .. }
             | SidebarAction::CancelGitConfirmation => Task::none(),
             SidebarAction::RequestStageConflictMarkers { .. }
-            | SidebarAction::RequestAbortOperation { .. } => {
+            | SidebarAction::RequestAbortOperation { .. }
+            | SidebarAction::RequestDropStash { .. } => {
                 self.sidebar_state
                     .pending_git_confirmation()
                     .map_or_else(Task::none, |pending| {
@@ -849,7 +852,9 @@ impl Cagents {
                 if let Some(source) = self.source_control_model_mut(&key) {
                     source.retry_ignored_directories();
                 }
-                self.reload_source_control(&key)
+                // Another worktree's stash changes nothing here to be noticed by.
+                let stashes = self.load_stashes(&key);
+                Task::batch([self.reload_source_control(&key), stashes])
             },
             SidebarAction::OpenFile { key, path } => {
                 let opener = self.panel_opener();
@@ -899,6 +904,43 @@ impl Cagents {
                         false,
                     )
                 })
+            }
+            SidebarAction::Stash { key } => {
+                let Some(message) = self
+                    .source_control_model(&key)
+                    .and_then(SourceControlModel::stash_message)
+                else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let request = RepositoryRequest::Stash {
+                    worktree: key.canonical_path.clone(),
+                    message,
+                };
+                self.stash_task(key, MutationKind::Stash, MutationOperation::Stash, request)
+            }
+            SidebarAction::RestoreStash { key, stash } => {
+                let request = RepositoryRequest::RestoreStash {
+                    worktree: key.canonical_path.clone(),
+                    stash,
+                };
+                self.stash_task(
+                    key,
+                    MutationKind::RestoreStash,
+                    MutationOperation::RestoreStash,
+                    request,
+                )
+            }
+            SidebarAction::ConfirmDropStash { key, stash } => {
+                let request = RepositoryRequest::DropStash {
+                    worktree: key.canonical_path.clone(),
+                    stash,
+                };
+                self.stash_task(
+                    key,
+                    MutationKind::DropStash,
+                    MutationOperation::DropStash,
+                    request,
+                )
             }
             SidebarAction::ContinueOperation { key, kind } => {
                 // A rebase step commits with the message in the commit box,

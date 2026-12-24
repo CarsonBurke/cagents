@@ -7665,6 +7665,7 @@ fn a_comparisons_row_takes_the_keyboard_back_in_view() {
         key: main_key(),
         scope: ChangeTreeScope::Area(ChangeArea::Unstaged),
         path: repo_path("src"),
+        innermost: repo_path("src"),
     });
     let kind = |path: &str| back(&state, &panel, &unstaged, path).map(|row| row.mark.kind);
     assert_eq!(kind(&names[30]), Some(crate::interaction::RowKind::Folder));
@@ -16839,6 +16840,49 @@ fn branch_only_changes_keep_historical_paths_and_accent() {
 }
 
 #[test]
+fn a_folded_folder_stays_folded_as_its_neighbours_leave_and_return() {
+    let rows =
+        |paths: &[&str]| change_rows(&paths.iter().map(|path| repo_path(path)).collect::<Vec<_>>());
+    let shown = |rows: &[FileRow], folded: &BTreeSet<RepoPath>| {
+        visible_change_rows(rows, Some(folded), false)
+            .0
+            .iter()
+            .map(|row| row.innermost.display().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let toggle = |row: &FileRow, folded: &mut BTreeSet<RepoPath>| {
+        toggle_folded(folded, &row.path, &row.innermost);
+    };
+    let both = rows(&["crates/a/src/lib.rs", "crates/b/x.rs"]);
+    let one = rows(&["crates/a/src/lib.rs"]);
+
+    // The folder above both.
+    let mut folded = BTreeSet::new();
+    toggle(&both[0], &mut folded);
+    assert_eq!(shown(&both, &folded), ["crates"]);
+    assert_eq!(shown(&one, &folded), ["crates/a/src"]);
+
+    // One of the two, which then shares the row above it, and the other way
+    // around: what comes back beside it shows.
+    let mut within = BTreeSet::new();
+    toggle(&both[1], &mut within);
+    let mut joined = BTreeSet::new();
+    toggle(&one[0], &mut joined);
+    for folded in [&within, &joined] {
+        assert_eq!(shown(&one, folded), ["crates/a/src"]);
+        assert_eq!(
+            shown(&both, folded),
+            ["crates", "crates/a/src", "crates/b", "crates/b/x.rs"]
+        );
+    }
+
+    // Unfolding the shared row leaves none of its folders folded.
+    folded.append(&mut within);
+    toggle(&one[0], &mut folded);
+    assert!(folded.is_empty(), "{folded:?}");
+}
+
+#[test]
 fn change_folders_fold_independently_and_survive_view_restore() {
     let source = source_control();
     let mut state = SidebarState::default();
@@ -16862,6 +16906,7 @@ fn change_folders_fold_independently_and_survive_view_restore() {
         key: main_key(),
         scope,
         path: repo_path("src"),
+        innermost: repo_path("src"),
     });
     assert_eq!(paths(&state, scope, false), ["src", "README.md"]);
     assert_eq!(
@@ -17705,6 +17750,102 @@ fn a_discard_offers_undo_until_its_files_are_back() {
     assert!(state.discard_undo(&key).is_some());
     state.apply(&dismiss("first"));
     assert!(state.discard_undo(&key).is_none());
+}
+
+#[test]
+fn stashes_are_listed_this_branch_s_first_and_deleted_only_once_confirmed() {
+    let key = main_key();
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    let mut without_conflict = snapshot();
+    without_conflict.status.entries.pop();
+    let mut source = SourceControlModel::ready(key.clone(), &without_conflict);
+    let stash = |seed: u8, branch: &str, message: &str| Stash {
+        oid: oid_of(seed),
+        branch: Some(branch.into()),
+        message: message.into(),
+        unix_seconds: 0,
+    };
+    let (elsewhere, here) = (stash(1, "elsewhere", "theirs"), stash(2, "main", "ours"));
+    fn body<'a>(
+        model: &'a SidebarModel,
+        state: &'a SidebarState,
+        source: &'a SourceControlModel,
+    ) -> Element<'a, SidebarAction> {
+        git_inspector_panel_for(model, state, Some(source), PanelScope::Standalone, false).body
+    }
+    let texts = |state: &SidebarState, source: &SourceControlModel| {
+        laid_out_texts(body(&model, state, source), Size::new(400.0, 4_000.0))
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>()
+    };
+    let presses = |state: &SidebarState, source: &SourceControlModel| {
+        frame_enter_presses(&headless_renderer(), body(&model, state, source))
+    };
+    assert!(!texts(&state, &source).contains(&"Stashes".to_owned()));
+
+    for stashes in [Some(vec![elsewhere.clone(), here.clone()]), None] {
+        // The second read failed, which says nothing about what is there.
+        state.apply(&SidebarAction::StashesRead {
+            key: key.clone(),
+            stashes,
+        });
+        let texts = texts(&state, &source);
+        let at = |wanted: &str| texts.iter().position(|text| text == wanted).unwrap();
+        assert!(at("Stashes") < at("ours") && at("ours") < at("theirs"));
+        assert!(texts.iter().any(|text| text.starts_with("elsewhere · ")));
+    }
+
+    let restore = SidebarAction::RestoreStash {
+        key: key.clone(),
+        stash: here.oid.clone(),
+    };
+    let request = SidebarAction::RequestDropStash {
+        key: key.clone(),
+        stash: here.clone(),
+    };
+    let offered = presses(&state, &source);
+    assert!(offered.contains(&restore) && offered.contains(&request));
+    source.set_mutation(Some(MutationKind::Stage));
+    let offered = presses(&state, &source);
+    assert!(!offered.contains(&restore) && !offered.contains(&request));
+
+    let confirm = SidebarAction::ConfirmDropStash {
+        key,
+        stash: here.oid,
+    };
+    assert!(!state.accepts_confirmation(&confirm));
+    state.apply(&request);
+    assert!(state.accepts_confirmation(&confirm));
+    state.apply(&confirm);
+    assert!(!state.accepts_confirmation(&confirm));
+}
+
+#[test]
+fn a_stash_is_named_after_its_files_and_never_made_over_conflicts() {
+    let key = main_key();
+    assert!(!source_control().can_stash(), "it has a conflict");
+    let mut snapshot = snapshot();
+    snapshot.status.entries.pop();
+    let source = SourceControlModel::ready(key.clone(), &snapshot);
+    assert!(source.can_stash());
+    assert_eq!(source.stash_message().as_deref(), Some("app.rs and 2 more"));
+
+    // One staged and changed again is one file.
+    snapshot.status.entries.truncate(1);
+    snapshot.status.entries.push(changed(
+        repo_path("src/app.rs"),
+        ChangeArea::Unstaged,
+        ChangeKind::Modified,
+        None,
+    ));
+    let source = SourceControlModel::ready(key.clone(), &snapshot);
+    assert_eq!(source.stash_message().as_deref(), Some("app.rs"));
+
+    snapshot.status.entries.clear();
+    let source = SourceControlModel::ready(key, &snapshot);
+    assert_eq!(source.stash_message(), None);
 }
 
 #[test]
