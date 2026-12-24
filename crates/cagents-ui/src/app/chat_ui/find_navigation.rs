@@ -141,12 +141,22 @@ impl State {
         self.cancel_navigation();
         self.whole.fell_short();
     }
+    /// Whether the reader is still on the way to a match, whose place is
+    /// measured anew before they come to it.
+    fn under_way(&self) -> bool {
+        (self.pending.as_ref()).is_some_and(|pending| pending.intent.current())
+    }
     /// Has the match the reader is at brought in view again, unless they moved
-    /// on from it.
+    /// on from it or are still on the way.
     fn uncover(&mut self) {
-        if !self.moved.load(Ordering::Acquire) {
+        if !self.moved.load(Ordering::Acquire) && !self.under_way() {
             self.whole.uncover();
         }
+    }
+    /// The match on the way has come in view.
+    #[cfg(test)]
+    pub(super) fn land_for_test(&mut self) {
+        self.pending = None;
     }
     #[cfg(test)]
     pub(super) fn settling(&self) -> bool {
@@ -889,9 +899,17 @@ impl Cagents {
         else {
             return Task::none();
         };
-        runtime.find_navigation.settling = None;
-        runtime.find_navigation.uncover();
-        self.follow_whole_find(target)
+        let navigation = &mut runtime.find_navigation;
+        navigation.settling = None;
+        // One on the way keeps what it has found, and may be waiting for the
+        // text to be laid out at the size it had before.
+        let on = if navigation.under_way() {
+            navigation.resume_later(target, true)
+        } else {
+            navigation.uncover();
+            Task::none()
+        };
+        Task::batch([on, self.follow_whole_find(target)])
     }
     fn ask_whole_find(&mut self, target: Target) -> Task<Message> {
         use whole::Loaded;

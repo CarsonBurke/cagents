@@ -225,14 +225,26 @@ fn a_transcript_of_another_size_keeps_the_match_in_view() {
         assert!(!went || find_navigation::lands_on_for_test(runtime, item));
         went
     };
+    let landed = |app: &mut Cagents| {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.find_navigation.land_for_test();
+    };
+    landed(&mut app);
     assert!(!drawn(&mut app, 900.0, 900.0), "it was drawn at no other");
     assert!(drawn(&mut app, 900.0, 420.0), "a shorter one");
+    landed(&mut app);
     assert!(
         !drawn(&mut app, 900.0, 420.0),
         "they are brought to it once"
     );
     assert!(drawn(&mut app, 420.0, 420.0), "a narrower one");
+    landed(&mut app);
     assert!(drawn(&mut app, 900.0, 900.0), "one under a longer list");
+
+    // One still on the way isn't sent there from the start.
+    assert!(!drawn(&mut app, 900.0, 600.0));
+    let runtime = app.chat_runtime(target).unwrap();
+    assert!(find_navigation::lands_on_for_test(runtime, "answer-11"));
 
     // A window that is resized takes nobody from their match.
     let guard = |app: &Cagents| app.chat_runtime(target).unwrap().find_navigation.guard();
@@ -243,6 +255,7 @@ fn a_transcript_of_another_size_keeps_the_match_in_view() {
     guard(&app).cancel();
     assert!(!drawn(&mut app, 900.0, 900.0), "they read elsewhere");
     drop(app.find_step(target, false));
+    landed(&mut app);
     assert!(drawn(&mut app, 900.0, 420.0));
 }
 
