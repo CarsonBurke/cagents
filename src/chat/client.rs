@@ -3149,6 +3149,7 @@ impl ClientHandle {
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.inner.publication.current.load().snapshot.clone()
     }
+    #[cfg(test)]
     pub(crate) fn snapshot_with_clock(&self) -> (Arc<Snapshot>, Option<SourceClock>) {
         let state = self.inner.publication.current.load();
         (state.snapshot.clone(), state.clock)
