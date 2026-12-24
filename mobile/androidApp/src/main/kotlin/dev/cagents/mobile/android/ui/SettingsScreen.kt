@@ -227,7 +227,7 @@ fun ComputerScreen(
         if (saved.paired) {
             // Forgetting it would trust whichever key answers next, instead of the one its code named.
             Text(
-                "The key came from its pairing code. If $name was reinstalled, pair with it again.",
+                (if (saved.byCode) "The key came from its pairing code. " else "") + "If $name was reinstalled, pair with it again.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

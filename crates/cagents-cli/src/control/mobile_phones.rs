@@ -1,7 +1,11 @@
 //! `cagents mobile phones`, `allow` and `remove`: which phones may act for
-//! the person here, as the desktop's phone menu shows and changes it.
+//! the person here, as the desktop's phone menu shows and changes it. And
+//! `introduce` and `withdraw`, which another of their computers runs here.
 
-use std::path::Path;
+use std::{
+    io::{self, Read},
+    path::Path,
+};
 
 use serde_json::json;
 
@@ -10,8 +14,10 @@ use cagents::{
     control::{ControlClient, grammar::mobile_notify::MobileCommand},
     mobile::{
         access::{self, Ability, Allowed, AllowedPhone},
+        introductions::{self, Introductions, Withdrawal},
         pairing::{self, AuthorizedKeys, Phone},
         phones::{self, Paired},
+        reach,
     },
 };
 
@@ -20,6 +26,7 @@ pub(super) fn execute(command: MobileCommand) -> Result<CommandOutput, AppError>
     let phones = keys
         .phones()
         .map_err(|cause| error(format!("Could not read {}: {cause}", keys.path().display())))?;
+    let introduced = introductions::path();
     match command {
         MobileCommand::Phones => {
             let mut daemon = control_daemon_client()?;
@@ -36,14 +43,72 @@ pub(super) fn execute(command: MobileCommand) -> Result<CommandOutput, AppError>
                 &phone,
                 follow_only,
                 &cli,
+                introduced.as_deref(),
             )
         }
         MobileCommand::Remove { phone } => {
             let daemon = control_daemon_client().map_err(|error| error.message);
-            remove(daemon, &keys, &phones, &phone)
+            remove(daemon, &keys, &phones, &phone, introduced.as_deref())
+        }
+        MobileCommand::Introduce => {
+            let introduced = introduced.ok_or_else(nowhere)?;
+            let received = introductions::receive(
+                &introduced,
+                &mut control_daemon_client()?,
+                &keys,
+                &pairing::installed_cli().map_err(error)?,
+                &request()?,
+                reach::network,
+            )
+            .map_err(error)?;
+            Ok(CommandOutput {
+                command: "mobile.introduce",
+                data: serde_json::to_value(received).map_err(error)?,
+                human: "The phone is allowed.".into(),
+            })
+        }
+        MobileCommand::Withdraw => {
+            let introduced = introduced.ok_or_else(nowhere)?;
+            let (key, withdrawn) = introductions::give_up(
+                &introduced,
+                &mut control_daemon_client()?,
+                &keys,
+                &request()?,
+            )
+            .map_err(error)?;
+            if withdrawn.removed {
+                phones::forget_pushes(&key);
+            }
+            Ok(CommandOutput {
+                command: "mobile.withdraw",
+                data: serde_json::to_value(withdrawn).map_err(error)?,
+                human: if withdrawn.removed {
+                    "The phone can no longer connect."
+                } else if withdrawn.allowed {
+                    "The phone was paired here separately, so it is still allowed."
+                } else {
+                    "The phone wasn't introduced here, so nothing changed."
+                }
+                .into(),
+            })
         }
         MobileCommand::Notify { .. } => unreachable!("handled by mobile_notify"),
     }
+}
+
+/// The other computer's request, of which no more is read than one can hold.
+fn request() -> Result<Vec<u8>, AppError> {
+    let mut request = Vec::new();
+    io::stdin()
+        .lock()
+        .take(introductions::MAX_REQUEST as u64 + 1)
+        .read_to_end(&mut request)
+        .map_err(error)?;
+    Ok(request)
+}
+
+fn nowhere() -> AppError {
+    error("There is no directory to keep introduced phones in.")
 }
 
 /// What a phone may do, to a person. An ability only a newer cagents knows
@@ -148,6 +213,7 @@ fn allow(
     wanted: &str,
     follow_only: bool,
     cli: &Path,
+    introduced: Option<&Path>,
 ) -> Result<CommandOutput, AppError> {
     let allowed = if follow_only {
         Allowed::follow()
@@ -164,13 +230,19 @@ fn allow(
                     return Err(error(unfamiliar(&phone.name, &fingerprint, follow_only)));
                 }
             }
-            phones::allow_paired(daemon, keys, phone, &allowed, cli).map_err(error)?;
+            introductions::on_its_own(introduced, &fingerprint, || {
+                phones::allow_paired(daemon, keys, phone, &allowed, cli)
+            })
+            .map_err(error)?;
             (Some(phone.name.as_str()), fingerprint, None)
         }
         // Set up in a file only sshd reads, or not yet.
         Err(_) if access::is_fingerprint(wanted) => {
             let runs = pairing::bridge_command_for(cli, wanted).map_err(error)?;
-            phones::allow(daemon, wanted, &allowed).map_err(error)?;
+            introductions::on_its_own(introduced, wanted, || {
+                phones::allow(daemon, wanted, &allowed)
+            })
+            .map_err(error)?;
             (None, wanted.to_owned(), Some(runs))
         }
         Err(message) => return Err(error(message)),
@@ -186,9 +258,26 @@ fn allow(
             keys.path().display()
         ));
     }
+    // A device goes on allowing what it was asked to when it let the phone in.
+    let kept = match introduced.filter(|_| follow_only).map(Introductions::load) {
+        Some(Ok(kept)) => kept,
+        Some(Err(unreadable)) => {
+            human.push_str(&format!("\n{unreadable}"));
+            Introductions::default()
+        }
+        None => Introductions::default(),
+    };
+    let unchanged_on = kept.devices(&phone);
+    if !unchanged_on.is_empty() {
+        human.push_str(&format!(
+            "\nWhat it may do on {} stays the same.",
+            unchanged_on.join(", ")
+        ));
+    }
     Ok(CommandOutput {
         command: "mobile.allow",
         data: json!({
+            "unchanged_on": unchanged_on,
             "name": name,
             "phone": phone,
             "allowed": allowed,
@@ -203,23 +292,83 @@ fn remove(
     keys: &AuthorizedKeys,
     paired: &[Phone],
     wanted: &str,
+    introduced: Option<&Path>,
 ) -> Result<CommandOutput, AppError> {
     let (name, phone) = match phones::find(paired.iter(), wanted) {
         Ok(phone) => {
-            phones::remove(daemon, keys, &phone.key).map_err(error)?;
-            (Some(phone.name.as_str()), phone.key.fingerprint())
+            let fingerprint = phone.key.fingerprint();
+            introductions::remove(introduced, daemon, &fingerprint, |daemon| {
+                phones::remove(daemon, keys, &phone.key)
+            })
+            .map_err(error)?;
+            (Some(phone.name.clone()), fingerprint)
         }
-        Err(_) if access::is_fingerprint(wanted) => {
-            phones::disallow(daemon, wanted).map_err(error)?;
-            (None, wanted.to_owned())
+        Err(message) => {
+            let before = removed_before(introduced, wanted);
+            let phone = match &before {
+                Some((_, phone)) => phone.clone(),
+                None if access::is_fingerprint(wanted) => wanted.to_owned(),
+                None => return Err(error(message)),
+            };
+            // It may still be recorded here, if removing it stopped halfway.
+            introductions::remove(introduced, daemon, &phone, |daemon| {
+                phones::disallow(daemon, &phone).map(drop)
+            })
+            .map_err(error)?;
+            (before.map(|(name, _)| name), phone)
         }
-        Err(message) => return Err(error(message)),
     };
+    let withdrawal = match introduced {
+        Some(path) => {
+            let known = cagents::device::known().unwrap_or_default();
+            introductions::withdraw_left(path, Some(&phone), &known, &cagents::device::run_cli)
+                .map_err(error)?
+        }
+        None => Withdrawal::default(),
+    };
+    let left = &withdrawal.left;
+    let mut human = format!(
+        "{} can no longer connect.",
+        name.as_deref().unwrap_or(&phone)
+    );
+    for separate in &withdrawal.separate {
+        human.push_str(&format!("\n{}", separate.paired_separately()));
+    }
+    for (left, reason) in left {
+        human.push_str(&format!("\nStill allowed on {}. {reason}", left.device));
+    }
+    if !left.is_empty() {
+        human.push_str(&format!(
+            "\nTo try again, run:\n  cagents mobile remove {phone}"
+        ));
+    }
+    let still_allowed: Vec<_> = left.iter().map(|(left, _)| &left.device).collect();
+    let paired_separately: Vec<_> = withdrawal
+        .separate
+        .iter()
+        .map(|left| &left.device)
+        .collect();
     Ok(CommandOutput {
         command: "mobile.remove",
-        human: format!("{} can no longer connect.", name.unwrap_or(&phone)),
-        data: json!({ "name": name, "phone": phone }),
+        data: json!({
+            "name": name,
+            "phone": phone,
+            "still_allowed": still_allowed,
+            "paired_separately": paired_separately,
+        }),
+        human,
     })
+}
+
+/// The name and key fingerprint of the one phone already removed here that
+/// `wanted` names and a device may still let in.
+fn removed_before(introduced: Option<&Path>, wanted: &str) -> Option<(String, String)> {
+    let mut left = Introductions::load(introduced?).ok()?.left();
+    left.retain(|left| left.phone == wanted || left.phone_name == wanted);
+    let found = left.pop()?;
+    left.iter()
+        .all(|left| left.phone == found.phone)
+        .then_some((found.phone_name, found.phone))
 }
 
 fn error(error: impl std::fmt::Display) -> AppError {
@@ -254,5 +403,30 @@ mod tests {
             ]})
         );
         assert_eq!(list(&[], &[]).data, json!({ "phones": [] }));
+    }
+
+    #[test]
+    fn a_phone_removed_here_is_found_by_its_name_while_a_device_still_lets_it_in() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("phones.json");
+        let key = PublicKey::ed25519(&[1; 32]);
+        let left = |state: &str| {
+            json!({ "given": { key.fingerprint(): {
+                "name": "Pixel 9",
+                "key": key.openssh(),
+                "devices": { "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46": {
+                    "device": { "name": "laptop", "host": "laptop", "executable": "cagents" },
+                    "state": state,
+                } },
+            } } })
+            .to_string()
+        };
+        cagents::mobile::push::write_private(&path, left("withdrawing").as_bytes()).unwrap();
+        let found = Some(("Pixel 9".to_owned(), key.fingerprint()));
+        assert_eq!(removed_before(Some(&path), "Pixel 9"), found);
+        assert_eq!(removed_before(Some(&path), &key.fingerprint()), found);
+        assert_eq!(removed_before(Some(&path), "Galaxy"), None);
+        cagents::mobile::push::write_private(&path, left("asked").as_bytes()).unwrap();
+        assert_eq!(removed_before(Some(&path), "Pixel 9"), None);
     }
 }

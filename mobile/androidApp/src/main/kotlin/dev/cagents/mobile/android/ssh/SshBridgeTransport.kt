@@ -79,6 +79,8 @@ class SshBridgeTransport(
     phoneKey: () -> PhoneKey,
     private val settings: () -> ConnectionSettings,
     private val hostKeys: HostKeyStore,
+    /** The computer let the phone in at this one of its addresses. */
+    private val onReached: (host: String) -> Unit,
 ) : BridgeTransport {
     private val phoneKey = KeyForConnecting(phoneKey)
 
@@ -88,7 +90,7 @@ class SshBridgeTransport(
         return openSsh(
             SshTarget(
                 name = target.label,
-                hosts = target.hosts,
+                hosts = target.hostsToTry,
                 port = target.port,
                 user = target.user,
                 key = phoneKey.get(),
@@ -102,6 +104,7 @@ class SshBridgeTransport(
                             "Pair again from the computer, or add the key to ~/.ssh/authorized_keys there, as Settings shows.",
                     )
                 },
+                onReached = onReached,
             ),
         )
     }
@@ -158,6 +161,8 @@ internal class SshTarget(
     val unauthorized: (host: String) -> ConnectFailure,
     /** Whether [hosts] came from a pairing code, local network addresses among them; see [mostTelling]. */
     val paired: Boolean = false,
+    /** Told the host whose connection is used. */
+    val onReached: (host: String) -> Unit = {},
 )
 
 /** How long a preferred address has before the next one is tried as well. */
@@ -205,7 +210,10 @@ internal suspend fun openSsh(target: SshTarget): LineChannel {
                     }
                     client.connection.keepAlive.keepAliveInterval = KEEPALIVE_SECONDS
                     val session = client.startSession()
-                    SshLineChannel(client, session.exec(target.command)).also { made = it }
+                    SshLineChannel(client, session.exec(target.command)).also {
+                        made = it
+                        target.onReached(host)
+                    }
                 }
             } catch (e: Throwable) {
                 made?.close() ?: client.disconnectQuietly()
