@@ -9937,7 +9937,7 @@ mod repository_clone_navigation {
                 };
                 while let Some(action) = stream.next().await {
                     if let iced::runtime::Action::Output(cosmic::Action::App(
-                        message @ Message::Repository(_),
+                        message @ (Message::Repository(_) | Message::FileSearch(..)),
                     )) = action
                     {
                         pending.push_back(app.update(message));
@@ -10349,6 +10349,53 @@ mod repository_clone_navigation {
             focused_file(&app, task),
             row("other.txt", ChangeArea::Staged)
         );
+    }
+
+    /// A search of the worktree's files from a pane's inspector, a match gone
+    /// to, and Escape, or asking for the search again, back at the list and
+    /// the place in it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn escape_in_a_match_returns_to_the_search_it_was_found_by() {
+        use crate::project_search_ui::Action;
+
+        let fixture = Fixture::new().await;
+        let (mut app, ids, key) = four_panes_first_focused(&fixture);
+        let from = ids[0];
+        let CardKind::Terminal(session) = &mut app.card_state_mut(from).unwrap().kind else {
+            unreachable!("the fixture's panes are terminals")
+        };
+        session.launch.working_directory = fixture.root.clone();
+        app.open_pane_inspector_now(from);
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key));
+        std::fs::write(fixture.root.join("tide.txt"), "low tide\nhigh tide\n").unwrap();
+
+        let task = app.update(Message::Sidebar(SidebarAction::SearchFiles("tide".into())));
+        settle(&mut app, task).await;
+        let search = app.file_search_state(from);
+        assert_eq!(search.query(), "tide");
+        assert_eq!(search.found(1).unwrap().path, Path::new("tide.txt"));
+        assert!(search.found(2).is_none() && !search.is_searching());
+
+        let escape = || KeyPress::named(keyboard::key::Named::Escape).message(false);
+        for asked in [false, true] {
+            let task = app.update(Message::FileSearch(from, Action::Open(1)));
+            settle(&mut app, task).await;
+            let editor = app.workspace.focused().unwrap();
+            assert!(!ids.contains(&editor), "it opened beside the pane");
+            let shown = repository_runtime(&app, editor);
+            assert_eq!(shown.selected_text().as_deref(), Some("tide"));
+
+            let task = if asked {
+                app.search_files(None)
+            } else {
+                app.update(escape())
+            };
+            assert_eq!(app.workspace.focused(), Some(from));
+            settle(&mut app, task).await;
+            let search = app.file_search_state(from);
+            assert_eq!(search.query(), "tide");
+            assert!(search.found(1).is_some() && search.chose("tide"));
+        }
     }
 
     /// Escape goes back to the pane a comparison was opened from, but not
