@@ -20245,6 +20245,7 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                 None,
                 None,
                 false,
+                false,
                 &app.settings.keyboard_shortcuts,
             ),
             &renderer,

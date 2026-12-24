@@ -1017,9 +1017,9 @@ fn a_folder_projects_row_opens_its_own_actions() {
     assert_eq!(state.menu, None, "the row's menu closes with the row");
 }
 
-/// A row that says why its worktree is still there reports that it has, so
-/// that the status bar stops saying it too. One under a dialog reports once
-/// the dialog goes, since the pane's messages are refused until then.
+/// A row that says why its worktree is still there reports it after a moment
+/// in the focused pane, so that the status bar stops saying it too. In a pane
+/// that isn't focused, or under a dialog, it reports nothing until it is.
 #[test]
 fn a_row_reports_that_it_has_shown_why_its_worktree_is_still_there() {
     use cosmic::iced::advanced::clipboard;
@@ -1042,30 +1042,42 @@ fn a_row_reports_that_it_has_shown_why_its_worktree_is_still_there() {
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
     let mut cache = Cache::new();
-    // The same widget tree, as a dialog opens over it and goes.
-    for modal_open in [false, true, false] {
+    // The same widget tree, as the pane gains focus and a dialog opens over
+    // it and goes.
+    let start = std::time::Instant::now();
+    for (step, (focused, modal_open)) in [
+        (false, false),
+        (true, false),
+        (true, true),
+        (false, false),
+        (true, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut ui = UserInterface::build(
-            state.view(&projects, &[], None, None, modal_open, &shortcuts),
+            state.view(&projects, &[], None, None, modal_open, focused, &shortcuts),
             Size::new(800.0, 600.0),
             cache,
             &mut renderer,
         );
-        let mut messages = Vec::new();
-        let _ = ui.update(
-            &[Event::Window(window::Event::RedrawRequested(
-                std::time::Instant::now(),
-            ))],
-            mouse::Cursor::Unavailable,
-            &mut renderer,
-            &mut clipboard::Null,
-            &mut messages,
-        );
-        assert!(
+        let mut frame = |seconds: u64| {
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Window(window::Event::RedrawRequested(
+                    start + std::time::Duration::from_secs(10 * step as u64 + seconds),
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
             messages.iter().any(
-                |message| matches!(message, Action::DeletionReasonShown(shown) if *shown == id)
-            ),
-            "{modal_open}: {messages:?}"
-        );
+                |message| matches!(message, Action::DeletionReasonShown(shown) if *shown == id),
+            )
+        };
+        assert!(!frame(0), "step {step}: not before a moment");
+        assert_eq!(frame(1), focused && !modal_open, "step {step}");
         cache = ui.into_cache();
     }
 }

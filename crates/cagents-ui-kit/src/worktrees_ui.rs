@@ -611,6 +611,7 @@ impl State {
         device: Option<&'a str>,
         current: Option<(ProjectId, WorktreeId)>,
         modal_open: bool,
+        focused: bool,
         shortcuts: &'a crate::settings::KeyboardShortcuts,
     ) -> Element<'a, Action> {
         let view = View {
@@ -620,6 +621,7 @@ impl State {
             device,
             current,
             modal_open,
+            focused,
             shortcuts,
         };
         widget::column::with_children(vec![view.header(), design::horizontal_rule(), view.body()])
@@ -799,6 +801,8 @@ struct View<'a> {
     /// The checkout of the pane the user was last in.
     current: Option<(ProjectId, WorktreeId)>,
     modal_open: bool,
+    /// Whether this is the focused pane, which is then on screen.
+    focused: bool,
     /// For the chord of opening a project, which the sidebar binds.
     shortcuts: &'a crate::settings::KeyboardShortcuts,
 }
@@ -1594,8 +1598,8 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center)
                 .into(),
         ];
-        // The row says why, and says when it has been seen to, so that the
-        // status bar doesn't say it too.
+        // The row says why. Read in the focused pane, the status bar stops
+        // saying it too.
         if let Some(RowDeletion::Failed { reason, review, .. }) = deletion {
             let said = design::caption(reason.to_string())
                 .class(cosmic::theme::Text::Custom(if *review {
@@ -1605,14 +1609,17 @@ impl<'a> View<'a> {
                 }))
                 .width(Length::Fill);
             let id = worktree.id;
-            details.push(
+            // A dialog over the pane refuses the report. The sensor is made
+            // afresh each time the reason can be read again.
+            details.push(if self.focused && !self.modal_open {
                 iced::widget::sensor(said)
-                    // A dialog over the pane refuses the report, so it is
-                    // made again once the dialog goes.
-                    .key((id, reason.clone(), self.modal_open))
+                    .key((id, reason.clone()))
+                    .delay(std::time::Duration::from_secs(1))
                     .on_show(move |_| Action::DeletionReasonShown(id))
-                    .into(),
-            );
+                    .into()
+            } else {
+                said.into()
+            });
         }
         // The panes get a line of their own, so a busy checkout's path keeps
         // its width instead of shrinking to its first characters.
