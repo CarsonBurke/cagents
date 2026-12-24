@@ -722,6 +722,12 @@ pub(super) fn start_publishing(
         chat::protocol::create_for_terminal_handoff(&process_launch)
     } else if let Some(policy) = &antigravity_policy {
         chat::protocol::create_for_antigravity_policy_resume(&process_launch, policy)
+    } else if process_launch.provider == Provider::Claude
+        && !process_launch.needs_read_only_history()
+        && retained_actor::enabled(Provider::Claude, &chat::protocol::TransportSpec::JsonLines)
+    {
+        // The helper reads the history it will show and page through.
+        chat::protocol::create_unread_claude(&process_launch, claude_settings)
     } else if let Some(settings) = claude_settings {
         chat::protocol::claude::create_with_resume_settings(&process_launch, settings)
     } else if process_launch.provider == Provider::Antigravity
@@ -742,6 +748,13 @@ pub(super) fn start_publishing(
             .err()
             .unwrap_or_else(|| setup_error(message))
     })?;
+    let untrusted = trust::apply(
+        host,
+        &session,
+        execution.is_some(),
+        &mut spec,
+        adapter.as_mut(),
+    );
     let remote = retained_actor::enabled(session.launch.provider, &spec.transport);
     if direct_resume.is_some()
         && (remote
@@ -811,6 +824,7 @@ pub(super) fn start_publishing(
             .map(|(_, opened)| opened.directory.as_ref()),
     )?;
     let mut initial = adapter.initialize_for_start().map_err(setup_error)?;
+    initial.events.extend(untrusted.map(chat::Event::Item));
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     if terminate_source && source.is_none() {
         return Err(error("Source termination requires an exact host proof"));

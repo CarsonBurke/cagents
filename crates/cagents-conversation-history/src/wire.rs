@@ -75,6 +75,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remembered: Option<String>,
     },
+    /// The model a draft of `launch` that names none runs on, as the
+    /// device's provider settings name it
+    /// ([`crate::chat::draft_model::configured`]).
+    DraftModel { launch: chat::Launch },
     /// The exact path listed by this device's history catalog.
     TranscriptMissing { path: PathBuf },
     /// Search the histories of this computer's own accounts, for a client
@@ -120,6 +124,7 @@ pub enum Reply {
     Advanced(Vec<bool>),
     DraftPermission(Option<String>),
     DraftPermissionResolved(DraftPermissionResolution),
+    DraftModel(Option<String>),
     TranscriptMissing(bool),
     Search(crate::conversation_search::Found),
 }

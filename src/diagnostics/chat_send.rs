@@ -45,6 +45,7 @@ pub enum ChatSendRefusal {
     AttachmentsElsewhere,
     ProjectUnchosen,
     OpeningOnDevice,
+    ProjectTrust,
 }
 
 impl ChatSendRefusal {
@@ -88,6 +89,7 @@ impl ChatSendRefusal {
             Self::AttachmentsElsewhere => "attachments cannot be sent to another computer yet",
             Self::ProjectUnchosen => "no project chosen on this device",
             Self::OpeningOnDevice => "chat opening on another device",
+            Self::ProjectTrust => "waiting for an answer about trusting the project",
         }
     }
 }

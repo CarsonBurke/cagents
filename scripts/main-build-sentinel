@@ -8,7 +8,7 @@ Keep an issue on each GitHub workflow whose newest run on main failed.
 With --require-tests SHA it records that commit's verdict, testing it first
 if it has none, and exits 0 only when its tests pass."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 import contextlib
 import fcntl
 import json
@@ -136,10 +136,6 @@ DEFERRED = 124
 # Subsequent attempts join the ordinary queue and keep idle scheduling.
 MAX_BUILD_DEFERRALS = 2
 MAIN_FETCH_INTERVAL = 120
-# How long a commit's checks give way to other builds, tried again each tick,
-# before they join the ordinary queue. While no lane has run, each try takes the
-# newest commit there is to check. A break only these lanes find waits this long.
-CHECK_YIELD_LIMIT = 30 * 60
 # Main is checked at the commits GitHub's Rust runs test, so that both can vouch
 # for the same one. A commit older than this doesn't wait for a run any longer.
 GITHUB_RUN_PATIENCE = 60 * 60
@@ -552,10 +548,10 @@ def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=
                        "--no-default-features", *LANE_TARGETS.get(lane, ["--all-targets"]),
                        *present(LANES[lane], packages)]
         print(f"main-build-sentinel: {sha} {lane}", flush=True)
-        statuses[lane], warnings[lane] = check_lane(command, checkout, environment, log, warnings_log, packages)
+        statuses[lane], warnings[lane] = beside_github(repository, directory, check_lane, command, checkout, environment,
+                                                       log, warnings_log, packages)
         if statuses[lane] == DEFERRED:
             break
-        between_lanes(repository, directory)
     return statuses, warnings
 
 
@@ -1097,7 +1093,8 @@ def test_commit(repository, directory, state, sha, background=False):
             keep_progress(lambda status: status != DEFERRED, deferrals)
         try:
             for index, lane in enumerate(remaining):
-                entry = run_lane(checkout, lane)
+                entry = (beside_github(repository, directory, run_lane, checkout, lane) if background
+                         else run_lane(checkout, lane))
                 lanes[lane] = entry
                 if background and entry["status"] == DEFERRED:
                     break
@@ -1106,7 +1103,6 @@ def test_commit(repository, directory, state, sha, background=False):
                     # must not cost it the lanes that finished. A lane the
                     # restart itself stopped is not one of them.
                     keep_progress(lambda status: status in (0, CODE_FAILURE), deferrals)
-                    between_lanes(repository, directory)
                 # Give the next tick a chance to check main once another fetch
                 # is due, unless the pass has already waited long enough.
                 if (background and index + 1 < len(remaining) and main_fetch_due(state)
@@ -1463,7 +1459,8 @@ def require_tests(repository, directory, revision):
         if verdict is None:
             verdict = inherit_non_rust_verdict(repository, directory, state, sha)
         if verdict is None:
-            verdict = test_commit(repository, directory, state, sha)
+            # The watcher can't read them meanwhile: this holds its locks for hours.
+            verdict = beside_github(repository, directory, test_commit, repository, directory, state, sha)
             # Back where the watcher left its checkout, which it builds from.
             checked = state.get("checked")
             if checked:
@@ -1742,8 +1739,22 @@ def report_github_runs(repository, directory, github_repository, *, locked=False
                     github_runs.quiet(repository, directory), locked=locked)
 
 
-def between_lanes(repository, directory):
-    """What a tick that checks or tests for hours still does after each lane,
+def beside_github(repository, directory, work, *arguments):
+    """Runs WORK, a lane or a commit's tests, and meanwhile reports what GitHub says of main. A report
+    that can't be made is left to the next one: it must not cost the lane's result."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        lane, ended = pool.submit(work, *arguments), False
+        while not ended:
+            ended = not wait([lane], timeout=MAIN_FETCH_INTERVAL).not_done
+            try:
+                during_lanes(repository, directory)
+            except Exception as error:
+                print(f"main-build-sentinel: {error!r}", file=sys.stderr, flush=True)
+        return lane.result()
+
+
+def during_lanes(repository, directory):
+    """What a tick that checks or tests for hours still does beside its lanes,
     holding the state lock."""
     github_repository = github_runs.load(directory / "state.json").get("github_repository")
     if github_repository:
@@ -1827,10 +1838,6 @@ def tick_locked(repository, directory, github_repository):
                 completed = ((progress["lanes"], progress["warnings"])
                              if progress.get("sha") == sha else None)
                 options = {"completed": completed} if completed else {}
-                # Kept as a check that has yet to run a lane moves to a newer commit.
-                since = progress.get("since", time.time())
-                if time.time() - since >= CHECK_YIELD_LIMIT:
-                    options["yielding"] = False
                 if not completed and state.get("last_good") \
                         and tree_diff_only_non_rust(repository, state["last_good"], sha):
                     print(f"main-build-sentinel: {sha} skipped Rust checks (non-Rust diff from "
@@ -1839,14 +1846,16 @@ def tick_locked(repository, directory, github_repository):
                                 if lane not in MACOS_CHECKS or lane in macos_baseline(state)}
                     warnings = {}
                 else:
-                    statuses, warnings = check_commit(repository, directory, sha, CHECKS, **options)
+                    # Nothing else compiles main as it ships or for macOS, so
+                    # this takes its place in the queue at once.
+                    statuses, warnings = check_commit(repository, directory, sha, CHECKS, yielding=False, **options)
                 if DEFERRED in statuses.values():
                     deferred = [lane for lane, status in statuses.items() if status == DEFERRED]
                     for lane in deferred:
                         del statuses[lane]
                         warnings.pop(lane, None)
                     state["background_checks"] = {
-                        "sha": sha, "lanes": statuses, "warnings": warnings, "since": since,
+                        "sha": sha, "lanes": statuses, "warnings": warnings,
                     }
                     save(path, state)
                     return

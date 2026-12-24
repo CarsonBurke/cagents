@@ -419,6 +419,53 @@ fn accepted_usage_and_failures_keep_the_schedule_and_limit_backoff() {
 }
 
 #[test]
+fn a_failed_check_keeps_the_login_and_models_it_read() {
+    use cagents::account::observations::Failure;
+
+    let identity = |email: &str| Identity {
+        email: Some(email.into()),
+        plan: Some("max".into()),
+        ..Identity::default()
+    };
+    let models = CatalogObservation {
+        catalog: Catalog {
+            models: Vec::new(),
+            observed_at: NOW,
+            default_model: None,
+            reasoning_defaults: Default::default(),
+        },
+        reasoning_observed_at: None,
+        probed: true,
+    };
+    let failed = |email: &str| {
+        Outcome::Failed(Failure::after(
+            "fixture",
+            Some(identity(email)),
+            Some(models.clone()),
+        ))
+    };
+
+    let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+    let first = request(&mut owner, Trigger::Manual, NOW).answered(failed("first@x.test"), false);
+    let effects = applied(&mut owner, first, NOW);
+    assert_eq!(effects.catalog.as_ref(), Some(&models));
+    assert_eq!(owner.failure(), Some("fixture"));
+    assert!(owner.snapshot().is_none());
+    assert_eq!(owner.identity(), Some(&identity("first@x.test")));
+
+    // Figures on record keep the login they were read for.
+    let later = NOW + schedule::IN_FLIGHT_LIMIT;
+    let answered = request(&mut owner, Trigger::Manual, later);
+    let answered = answer(answered, ok(later), Some(identity("first@x.test")));
+    applied(&mut owner, answered, later);
+    let last = later + schedule::IN_FLIGHT_LIMIT;
+    let other = request(&mut owner, Trigger::Manual, last).answered(failed("other@x.test"), false);
+    applied(&mut owner, other, last);
+    assert_eq!(owner.failure(), Some("fixture"));
+    assert_eq!(owner.identity(), Some(&identity("first@x.test")));
+}
+
+#[test]
 fn resetting_usage_abandons_the_pre_reset_read() {
     let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
     let old = request(&mut owner, Trigger::Manual, NOW);

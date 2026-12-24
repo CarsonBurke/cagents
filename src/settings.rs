@@ -416,6 +416,10 @@ const fn default_chat_enter_sends() -> bool {
     true
 }
 
+const fn default_usage_history_days() -> u32 {
+    3
+}
+
 const fn default_show_status_bar() -> bool {
     true
 }
@@ -441,6 +445,10 @@ const fn default_relaunch_agents_on_upgrade() -> bool {
 }
 
 const fn default_send_problems_back() -> bool {
+    true
+}
+
+const fn default_trust_projects_in_chats() -> bool {
     true
 }
 
@@ -1215,6 +1223,11 @@ pub struct AppSettings {
     /// What account allowance labels and gauges show throughout the app.
     #[serde(default)]
     pub account_usage_display: AccountUsageDisplay,
+    /// How many days back and ahead the Accounts pane's usage charts reach,
+    /// as last picked there. One this build doesn't offer reads as its own
+    /// default.
+    #[serde(default = "default_usage_history_days")]
+    pub usage_history_days: u32,
     /// What a conversation's context figure and gauge show: the context
     /// used, or the room left before auto-compaction (or a full window).
     #[serde(default = "default_context_usage_display")]
@@ -1282,6 +1295,18 @@ pub struct AppSettings {
     /// [`send_problems_back`].
     #[serde(default = "default_send_problems_back")]
     pub send_problems_back: bool,
+    /// Whether a native chat trusts the project it starts in, so its provider
+    /// loads what the project brings. On by default. The daemon reads it from
+    /// this file at each start; see [`crate::project_trust`].
+    #[serde(default = "default_trust_projects_in_chats")]
+    pub trust_projects_in_chats: bool,
+    /// Whether to trust a project, by the path cagents records it under,
+    /// where the person answered. An answer outlasts a change to
+    /// `trust_projects_in_chats`. Read through
+    /// [`AppSettings::trusts_project`]. A table, like `providers`, so windows
+    /// that each answer for a different project merge by key.
+    #[serde(default)]
+    pub project_trust: BTreeMap<String, bool>,
     /// Whether windows look for a new release on their own, at startup and
     /// every few hours. A check the user asks for runs either way.
     #[serde(default = "default_check_for_updates")]
@@ -1609,6 +1634,7 @@ impl Default for AppSettings {
             panes_side_by_side: default_panes_side_by_side(),
             show_status_bar: default_show_status_bar(),
             account_usage_display: AccountUsageDisplay::default(),
+            usage_history_days: default_usage_history_days(),
             context_usage_display: default_context_usage_display(),
             composer_status_bar: ComposerStatusBar::default(),
             usage_preview_rows: HashMap::new(),
@@ -1623,6 +1649,8 @@ impl Default for AppSettings {
             resume_sessions_after_reboot: false,
             credit_cagents_in_commits: false,
             send_problems_back: default_send_problems_back(),
+            trust_projects_in_chats: default_trust_projects_in_chats(),
+            project_trust: BTreeMap::new(),
             check_for_updates: default_check_for_updates(),
             update_providers_automatically: default_check_for_updates(),
             provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),
@@ -2611,6 +2639,16 @@ impl AppSettings {
             .get(provider.executable())
             .copied()
             .unwrap_or(true)
+    }
+
+    /// Whether chats trust the project recorded under `project`: as the
+    /// person answered for it, or else as trusting is automatic. `None` when
+    /// it isn't and they haven't answered.
+    pub fn trusts_project(&self, project: &Path) -> Option<bool> {
+        self.project_trust
+            .get(project.to_string_lossy().as_ref())
+            .copied()
+            .or(self.trust_projects_in_chats.then_some(true))
     }
 
     pub fn set_uses_provider(&mut self, provider: crate::agent::Provider, used: bool) {

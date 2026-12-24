@@ -968,6 +968,10 @@ pub trait Adapter: Send {
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
     fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}
+    /// Settles whether the conversation's project is trusted, for providers
+    /// that take it with the conversation rather than as a launch option.
+    /// Called before [`Self::initialize`].
+    fn trust_project(&mut self, _trust: crate::project_trust::CodexTrust) {}
     fn initialize(&mut self) -> Result<Step, String>;
     /// Preserve resource failures during history preparation without treating
     /// malformed initialization data as an invitation to repeat it.
@@ -1337,6 +1341,15 @@ fn pin_unreported_antigravity_terminal_mode(launch: &Launch) -> Option<Launch> {
 
 pub fn create_for_start(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     create_for_start_following(launch, true)
+}
+
+/// Prepares a Claude conversation for a helper that serves it. The adapter
+/// says how to start it and which conversation it is, and shows no history.
+pub fn create_unread_claude(
+    launch: &Launch,
+    settings: Option<claude::ResumeSettings>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    claude::create_unread(launch, settings).map(|created| pinned(launch, created))
 }
 
 /// Starts `launch`, where an Antigravity conversation `follows_choice` of a

@@ -1614,6 +1614,21 @@ impl Cagents {
                 Projection::Full,
             ));
         }
+        // On a saved command, it changes what the command would run on.
+        if let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            modifiers,
+            ..
+        } = event
+            && *modifiers == keyboard::Modifiers::COMMAND
+            && let Some(id) = self.selected_saved_command()
+            && self.command_subject(id).is_some()
+        {
+            return Some((
+                self.update_command_run(command_run::Action::Ask(id)),
+                Projection::Full,
+            ));
+        }
         // Shift+Enter edits the selected saved command, rather than run it.
         if let keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Enter),
@@ -2481,11 +2496,19 @@ impl Cagents {
             "Every worktree and branch in progress".into(),
             Message::Sidebar(SidebarAction::OpenWork),
         ));
-        let context = self.command_context();
+        use crate::commands::Accepts;
+        let [anywhere, pull_request, issue] =
+            [Accepts::Nothing, Accepts::PullRequest, Accepts::Issue]
+                .map(|accepts| self.command_context(accepts));
         entries.extend(self.commands.rows.iter().map(|command| {
+            let context = match command.accepts {
+                Accepts::Nothing => &anywhere,
+                Accepts::PullRequest => &pull_request,
+                Accepts::Issue => &issue,
+            };
             (
                 command.name.clone(),
-                command_run::detail(command, &context).into(),
+                command_run::detail(command, context).into(),
                 Message::Palette(Action::SavedCommand(command_run::Action::Choose(
                     command.id,
                 ))),
@@ -2894,7 +2917,24 @@ impl Cagents {
             results_id(),
             "Results",
         );
-        let keys = if selected_is_saved_command {
+        let keys = if let Some(kind) = self
+            .selected_saved_command()
+            .and_then(|command| self.command_subject(command))
+        {
+            crate::interaction::key_hints([
+                (&["Up", "Down"][..], "choose"),
+                (&["Enter"][..], "run"),
+                (
+                    &[NEW_SLOT_CHORD][..],
+                    match kind {
+                        crate::commands::SubjectKind::PullRequest => "change PR",
+                        crate::commands::SubjectKind::Issue => "change issue",
+                    },
+                ),
+                (&["Shift+Enter"][..], "edit"),
+                (&["Escape"][..], "close"),
+            ])
+        } else if selected_is_saved_command {
             crate::interaction::key_hints([
                 (&["Up", "Down"][..], "choose"),
                 (&["Enter"][..], "run"),

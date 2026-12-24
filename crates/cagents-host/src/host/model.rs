@@ -95,6 +95,7 @@ pub(super) use pane_chat_starts::{
 pub(super) use views::shows_resumed;
 mod device_relay;
 mod navigation;
+mod page_titles;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;

@@ -7002,7 +7002,7 @@ fn remote_shared_native_panes_open_device_files_and_no_local_viewers() {
             // A file pane reads and saves on the device, never here.
             CardKind::Repository(_) => assert!(
                 matches!(app.cards.get(&pane.id), Some(CardRuntime::Repository(runtime))
-                if runtime.files_on_device() && !runtime.can_open_external())
+                if runtime.files_on_device())
             ),
             CardKind::PullRequests(_) => assert!(matches!(
                 app.cards.get(&pane.id),

@@ -3417,6 +3417,8 @@ impl Cagents {
                     // closes. Other views' tombstones and utility panes are
                     // unrelated client state.
                     // A detached Close has its own scoped, bounded publication.
+                    // A pane given another terminal or conversation since it
+                    // closed here isn't what closed.
                     let closed: Vec<CardId> = view_indices
                         .get(&scope)
                         .map(|&index| &self.workspace_model.views[index])
@@ -3432,7 +3434,7 @@ impl Cagents {
                                                     if tombstone.operation_id.is_none()
                                             ) && !cagents_window_store::is_snapshot_absence(
                                                 &card.existence,
-                                            )
+                                            ) && holds_what_closed(&card.kind, &pane.kind)
                                         })
                                         .then_some(pane.id)
                                 })
@@ -4412,4 +4414,10 @@ impl Cagents {
         }
         selected
     }
+}
+
+/// Whether a view's pane `held` still holds the terminal or conversation the
+/// card `closed` did when it closed.
+fn holds_what_closed(closed: &CardKind, held: &CardKind) -> bool {
+    views::same_resource(closed, held) || !matches!(held, CardKind::Terminal(_) | CardKind::Chat(_))
 }
