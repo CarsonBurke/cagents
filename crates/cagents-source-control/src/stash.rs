@@ -12,7 +12,11 @@ use cagents::{
     },
     worktree_cleanup,
 };
-use std::{path::Path, sync::LazyLock};
+use std::{
+    collections::{BTreeSet, HashSet},
+    path::Path,
+    sync::LazyLock,
+};
 
 #[cfg(test)]
 mod tests;
@@ -36,12 +40,57 @@ struct Entry {
     subject: String,
 }
 
+/// The most one listing of a repository's files may take.
+const LISTING_LIMIT: usize = 64 * 1024 * 1024;
+
+/// How often a drop is tried while others change the list.
+const DROPS: usize = 3;
+
+/// How many paths one command is given.
+const PATHS: usize = 200;
+
 fn rejected(reason: impl Into<String>) -> MutationOutcome {
     MutationOutcome::NotApplied {
         failure: MutationFailure::Rejected {
             reason: reason.into(),
         },
     }
+}
+
+/// The change was made, and `reason` says what about it wasn't.
+fn partly(reason: impl Into<String>, failure: Option<MutationFailure>) -> MutationOutcome {
+    MutationOutcome::PartiallyApplied {
+        paths: Vec::new(),
+        failures: std::iter::once(MutationFailure::Rejected {
+            reason: reason.into(),
+        })
+        .chain(failure)
+        .collect(),
+    }
+}
+
+fn failure_of(outcome: MutationOutcome) -> Option<MutationFailure> {
+    match outcome {
+        MutationOutcome::Applied { .. } => None,
+        MutationOutcome::PartiallyApplied { failures, .. } => failures.into_iter().next(),
+        MutationOutcome::NotApplied { failure } | MutationOutcome::OutcomeUnknown { failure } => {
+            Some(failure)
+        }
+    }
+}
+
+/// The commit `git stash drop` says it removed, as in
+/// `Dropped stash@{0} (<commit>)`.
+fn dropped(said: &[u8]) -> Option<Oid> {
+    let said = String::from_utf8_lossy(said);
+    let (_, commit) = said.trim_end().strip_suffix(')')?.rsplit_once('(')?;
+    Oid::parse(commit).ok()
+}
+
+fn paths(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
+    listed
+        .split(|byte| *byte == 0)
+        .filter_map(|name| RepoPath::from_bytes(name).ok())
 }
 
 /// "WIP on <branch>: <commit> <subject>" when nobody gave a message, and
@@ -156,23 +205,46 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             .then(|| rejected("Resolve the conflicts first.")))
     }
 
-    fn has_conflicts(&self, cancellation: &CancellationToken) -> Result<bool, RepositoryError> {
-        let unmerged = self.repository.run_checked(
-            &self
-                .repository
-                .git_literal_read(self.worktree, ["ls-files", "--unmerged", "-z"]),
-            cancellation,
-        )?;
-        Ok(!unmerged.stdout.is_empty())
+    fn read(
+        &self,
+        arguments: &[&str],
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<u8>, RepositoryError> {
+        Ok(self
+            .repository
+            .run_checked(
+                &self
+                    .repository
+                    .git_literal_read(self.worktree, arguments.iter().copied())
+                    .output_limits(LISTING_LIMIT, 64 * 1024),
+                cancellation,
+            )?
+            .stdout)
     }
 
-    /// Git writes many files, and stopping it halfway helps nobody.
-    fn run(&self, command: CommandSpec) -> MutationOutcome {
+    fn has_conflicts(&self, cancellation: &CancellationToken) -> Result<bool, RepositoryError> {
+        Ok(!self
+            .read(&["ls-files", "--unmerged", "-z"], cancellation)?
+            .is_empty())
+    }
+
+    /// Everything Git sees as changed, to tell whether a command that failed
+    /// did something first.
+    fn state(&self, cancellation: &CancellationToken) -> Result<Vec<u8>, RepositoryError> {
+        self.read(
+            &["status", "--porcelain=v2", "--untracked-files=all", "-z"],
+            cancellation,
+        )
+    }
+
+    /// The failure says only what Git reported. What it did before that is
+    /// for the caller to find out.
+    fn run(&self, command: CommandSpec, cancellation: &CancellationToken) -> MutationOutcome {
         self.repository.run_mutation(
             &self.repository.running_hooks(command),
             Vec::new(),
             MutationScope::AllOrNothing,
-            &CancellationToken::new(),
+            cancellation,
         )
     }
 
@@ -187,51 +259,119 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             if let Some(refusal) = self.refusal(cancellation)? {
                 return Ok(refusal);
             }
-            let observation = &CancellationToken::new();
-            let newest = || {
-                self.entries(&["--max-count=1"], observation)
-                    .map(|entries| entries.into_iter().next().map(|entry| entry.oid))
+            if let Some(reason) = self.would_lose(cancellation)? {
+                return Ok(rejected(reason));
+            }
+            let before = self
+                .entries(&[], cancellation)?
+                .into_iter()
+                .map(|entry| entry.oid)
+                .collect::<HashSet<_>>();
+            let outcome = self.run(
+                self.repository.git_mutation(
+                    self.worktree,
+                    [
+                        "stash",
+                        "push",
+                        "--include-untracked",
+                        "--quiet",
+                        "--message",
+                        message,
+                    ],
+                ),
+                cancellation,
+            );
+            // Someone else may have stashed meanwhile, under another name.
+            let after = match self.entries(&[], &CancellationToken::new()) {
+                Ok(after) => after,
+                Err(error) => {
+                    return Ok(MutationOutcome::OutcomeUnknown {
+                        failure: failure_of(outcome).unwrap_or(MutationFailure::Reconciliation {
+                            reason: format!("The stash couldn't be read afterwards: {error}"),
+                        }),
+                    });
+                }
             };
-            let before = newest()?;
-            let outcome = self.run(self.repository.git_mutation(
-                self.worktree,
-                [
-                    "stash",
-                    "push",
-                    "--include-untracked",
-                    "--quiet",
-                    "--message",
-                    message,
-                ],
-            ));
-            let saved = newest()? != before;
-            Ok(match outcome {
-                MutationOutcome::Applied { .. } if !saved => {
-                    rejected("There is nothing Git could stash.")
-                }
+            // Git lists a message with its spaces run together.
+            let named = |given: &str| given.split_whitespace().eq(message.split_whitespace());
+            let saved = after.iter().any(|entry| {
+                !before.contains(&entry.oid) && named(&described(&entry.subject).1)
+            });
+            Ok(match failure_of(outcome) {
+                None if saved => MutationOutcome::Applied { paths: Vec::new() },
+                None => rejected("There is nothing Git could stash."),
                 // Git saves everything before it clears the first file.
-                MutationOutcome::NotApplied { failure }
-                | MutationOutcome::OutcomeUnknown { failure }
-                    if saved =>
-                {
-                    MutationOutcome::PartiallyApplied {
-                        paths: Vec::new(),
-                        failures: vec![
-                            MutationFailure::Rejected {
-                                reason: "Everything is saved in the stash, but some of it is still in the worktree too.".into(),
-                            },
-                            failure,
-                        ],
-                    }
-                }
-                outcome => outcome,
+                failure if saved => partly(
+                    "Everything is saved in the stash, but some of it is still in the worktree too.",
+                    failure,
+                ),
+                Some(failure) => MutationOutcome::NotApplied { failure },
             })
         })
     }
 
+    /// What stashing would remove without saving it, though Git says nothing.
+    fn would_lose(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError> {
+        // A lowercase tag marks a file Git was told to take as unchanged. It
+        // goes back to the committed version all the same.
+        let tagged = self.read(&["ls-files", "-v", "-z"], cancellation)?;
+        if let Some(entry) = tagged
+            .split(|byte| *byte == 0)
+            .find(|entry| entry.first().is_some_and(u8::is_ascii_lowercase))
+        {
+            return Ok(Some(format!(
+                "Git is told to ignore changes to {}, and stashing would lose them. Undo that with git update-index --no-assume-unchanged first.",
+                String::from_utf8_lossy(entry.get(2..).unwrap_or_default())
+            )));
+        }
+        // The committed file takes the folder's place. Git deletes the ignored
+        // files in it, and can't bring back the other untracked ones.
+        let replaced = self.read(
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--name-only",
+                "--diff-filter=DT",
+                "-z",
+                "HEAD",
+            ],
+            cancellation,
+        )?;
+        for path in paths(&replaced) {
+            let folder = self.worktree.join(path.as_path());
+            if !folder
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
+            {
+                continue;
+            }
+            let untracked = self.repository.run_checked(
+                &self
+                    .repository
+                    .git_literal_read(
+                        self.worktree,
+                        ["ls-files", "--others", "--directory", "-z", "--"],
+                    )
+                    .args([path.as_os_str()])
+                    .output_limits(LISTING_LIMIT, 64 * 1024),
+                cancellation,
+            )?;
+            if !untracked.stdout.is_empty() {
+                return Ok(Some(format!(
+                    "{path} was a file and is a folder now, with files in it that Git doesn't track and couldn't bring back. Stage them or move them away first."
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     /// Takes `stash` back into the worktree, and out of the list once all of
-    /// it is there. A conflict is Git asking for help, so it counts as
-    /// applied, and the stash stays until the person drops it.
+    /// it is there. After a conflict it stays until the person deletes it.
     pub(crate) fn restore(
         &self,
         stash: &Oid,
@@ -241,61 +381,70 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             if let Some(refusal) = self.refusal(cancellation)? {
                 return Ok(refusal);
             }
-            if self.place(stash, cancellation)?.is_none() {
+            if !self
+                .entries(&[], cancellation)?
+                .iter()
+                .any(|entry| entry.oid == stash.as_str())
+            {
                 return Ok(rejected("This stash is gone."));
             }
-            // Git would bring back the changes to tracked files, and only then
-            // find that it can't write a new one.
-            if let Some(path) = self.in_the_way(stash, cancellation)? {
-                return Ok(rejected(format!(
-                    "The stash has a new file {path}, and there is one here already. Move yours away first."
-                )));
+            // Git may bring half of it back before it finds something in its
+            // way, so nothing may be.
+            if let Some(reason) = self.in_the_way(stash, cancellation)? {
+                return Ok(rejected(reason));
             }
-            let apply = |index: Option<&str>| {
+            let before = self.state(cancellation)?;
+            // Git empties the index to bring back what was staged, so what is
+            // staged now would be lost.
+            let index = !self
+                .repository
+                .has_staged_changes(self.worktree, cancellation)?;
+            let observation = &CancellationToken::new();
+            let untouched = || self.state(observation).is_ok_and(|now| now == before);
+            let apply = |index: &str| {
                 self.run(
                     self.repository.git_mutation(
                         self.worktree,
-                        ["stash", "apply", "--quiet"]
-                            .into_iter()
-                            .chain(index)
-                            .chain([stash.as_str()]),
+                        ["stash", "apply", "--quiet", index, stash.as_str()],
                     ),
+                    cancellation,
                 )
             };
-            let observation = &CancellationToken::new();
-            let mut outcome = apply(Some("--index"));
-            if matches!(outcome, MutationOutcome::NotApplied { .. })
-                && !self.has_conflicts(observation)?
+            let mut outcome = apply(if index { "--index" } else { "--no-index" });
+            if index
+                && matches!(outcome, MutationOutcome::NotApplied { .. })
+                && !cancellation.is_cancelled()
+                && untouched()
             {
-                // What was staged no longer fits, which Git finds out before
-                // it writes anything. The changes themselves still may.
-                outcome = apply(None);
+                // What was staged no longer fits. The changes still may.
+                outcome = apply("--no-index");
             }
-            match outcome {
-                MutationOutcome::Applied { .. } => self.drop_found(stash, observation).map(
-                    |dropped| match dropped {
-                        MutationOutcome::Applied { .. } => dropped,
-                        MutationOutcome::NotApplied { failure }
-                        | MutationOutcome::OutcomeUnknown { failure } => {
-                            MutationOutcome::PartiallyApplied {
-                                paths: Vec::new(),
-                                failures: vec![
-                                    MutationFailure::Rejected {
-                                        reason: "The changes are back, but the stash is still listed too."
-                                            .into(),
-                                    },
-                                    failure,
-                                ],
-                            }
-                        }
-                        partial => partial,
-                    },
-                ),
-                MutationOutcome::NotApplied { .. } if self.has_conflicts(observation)? => {
-                    Ok(MutationOutcome::Applied { paths: Vec::new() })
-                }
-                outcome => Ok(outcome),
-            }
+            let Some(failure) = failure_of(outcome) else {
+                return Ok(match self.drop_found(stash, observation) {
+                    Ok(MutationOutcome::Applied { paths }) => MutationOutcome::Applied { paths },
+                    Ok(other) => partly(
+                        "The changes are back, but the stash may still be listed.",
+                        failure_of(other),
+                    ),
+                    Err(error) => partly(
+                        format!("The changes are back, but the stash may still be listed: {error}"),
+                        None,
+                    ),
+                });
+            };
+            Ok(if self.has_conflicts(observation).unwrap_or(false) {
+                partly(
+                    "It conflicts with what is here now. Resolve the conflicts; the stash stays listed until you delete it.",
+                    None,
+                )
+            } else if untouched() {
+                MutationOutcome::NotApplied { failure }
+            } else {
+                partly(
+                    "Some of the stash may be in the worktree now. All of it is still in the stash.",
+                    Some(failure),
+                )
+            })
         })
     }
 
@@ -308,40 +457,88 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
         self.changing(cancellation, || self.drop_found(stash, cancellation))
     }
 
-    fn place(
-        &self,
-        stash: &Oid,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<usize>, RepositoryError> {
-        Ok(self
-            .entries(&[], cancellation)?
-            .iter()
-            .position(|entry| entry.oid == stash.as_str()))
-    }
-
+    /// Git drops by place, and an agent may stash or drop something between
+    /// finding the place and Git's taking it. Git says which it removed, so
+    /// another one is listed again at once.
     fn drop_found(
         &self,
         stash: &Oid,
         cancellation: &CancellationToken,
     ) -> Result<MutationOutcome, RepositoryError> {
-        let before = self.entries(&[], cancellation)?;
-        let Some(place) = before.iter().position(|entry| entry.oid == stash.as_str()) else {
-            // Someone else dropped it, which is what was asked for.
-            return Ok(MutationOutcome::Applied { paths: Vec::new() });
-        };
-        let outcome = self.run(self.repository.git_mutation(
-            self.worktree,
-            ["stash", "drop", "--quiet", &format!("stash@{{{place}}}")],
-        ));
-        // An agent may have stashed or dropped something since the list was
-        // read, and then another stash was in that place. Git still has it.
-        let observation = &CancellationToken::new();
-        let after = self.entries(&[], observation)?;
-        let listed = |oid: &str| after.iter().any(|entry| entry.oid == oid);
-        if !listed(stash.as_str()) {
-            return Ok(outcome);
+        for _ in 0..DROPS {
+            let Some(place) = self
+                .entries(&[], cancellation)?
+                .iter()
+                .position(|entry| entry.oid == stash.as_str())
+            else {
+                // Someone else dropped it, which is what was asked for.
+                return Ok(MutationOutcome::Applied { paths: Vec::new() });
+            };
+            let command = self
+                .repository
+                .git_mutation(
+                    self.worktree,
+                    ["stash", "drop", &format!("stash@{{{place}}}")],
+                )
+                // What it says is read below.
+                .env("LC_ALL", "C");
+            // Stopped halfway, it couldn't say what it removed.
+            let output = match self
+                .repository
+                .run_checked(&command, &CancellationToken::new())
+            {
+                Ok(output) => output,
+                Err(failure) if failure.started && failure.exit_code.is_none() => {
+                    return Ok(MutationOutcome::OutcomeUnknown {
+                        failure: failure.into(),
+                    });
+                }
+                // The place is empty now, or Git couldn't remove anything.
+                Err(failure) => {
+                    if self
+                        .entries(&[], cancellation)?
+                        .get(place)
+                        .is_some_and(|entry| entry.oid == stash.as_str())
+                    {
+                        return Ok(MutationOutcome::NotApplied {
+                            failure: failure.into(),
+                        });
+                    }
+                    continue;
+                }
+            };
+            let Some(removed) = dropped(&output.stdout) else {
+                return Ok(MutationOutcome::OutcomeUnknown {
+                    failure: MutationFailure::Reconciliation {
+                        reason: "Git didn't say which stash it removed.".into(),
+                    },
+                });
+            };
+            if removed == *stash {
+                return Ok(MutationOutcome::Applied { paths: Vec::new() });
+            }
+            if let Err(error) = self.list_again(&removed) {
+                return Ok(partly(
+                    format!(
+                        "The list changed meanwhile, and another stash was removed from it. Put it back with git stash store {}",
+                        removed.as_str()
+                    ),
+                    Some(MutationFailure::Reconciliation {
+                        reason: error.to_string(),
+                    }),
+                ));
+            }
         }
-        for lost in before.iter().filter(|entry| !listed(&entry.oid)) {
+        Ok(rejected(
+            "The list of stashes keeps changing. Try again in a moment.",
+        ))
+    }
+
+    /// Lists a stash again under the name it had, which is its commit's too.
+    fn list_again(&self, stash: &Oid) -> Result<(), RepositoryError> {
+        // Whoever cancelled didn't mean another's stash.
+        let cancellation = &CancellationToken::new();
+        let store = |name: &str| {
             self.repository.run_checked(
                 &self.repository.git_mutation(
                     self.worktree,
@@ -350,66 +547,156 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
                         "store",
                         "--quiet",
                         "--message",
-                        &lost.subject,
-                        &lost.oid,
+                        name,
+                        stash.as_str(),
                     ],
                 ),
-                observation,
-            )?;
-        }
-        Ok(match outcome {
-            MutationOutcome::Applied { .. } => {
-                rejected("The list of stashes changed meanwhile. Try again.")
-            }
-            outcome => outcome,
-        })
+                cancellation,
+            )
+        };
+        let name = self
+            .read(
+                &[
+                    "log",
+                    "-1",
+                    "--no-show-signature",
+                    "--format=%s",
+                    stash.as_str(),
+                ],
+                cancellation,
+            )
+            .map(|name| String::from_utf8_lossy(&name).trim_end().to_owned())
+            .unwrap_or_default();
+        store(if name.is_empty() { "Stash" } else { &name })?;
+        Ok(())
     }
 
-    /// A new file of `stash` whose place is taken.
+    /// What in the worktree `stash` would run into, in words.
     fn in_the_way(
         &self,
         stash: &Oid,
         cancellation: &CancellationToken,
-    ) -> Result<Option<RepoPath>, RepositoryError> {
-        // A third parent, when there is one, holds the new files.
-        let parents = self.repository.run_checked(
-            &self.repository.git_literal_read(
-                self.worktree,
-                ["rev-parse", &format!("{}^@", stash.as_str())],
-            ),
-            cancellation,
-        )?;
-        let parents = String::from_utf8_lossy(&parents.stdout);
-        let Some(new_files) = parents.lines().nth(2) else {
-            return Ok(None);
-        };
-        let listed = self.repository.run_checked(
-            &self.repository.git_literal_read(
-                self.worktree,
-                [
-                    "ls-tree",
+    ) -> Result<Option<String>, RepositoryError> {
+        let commit = stash.as_str();
+        let base = format!("{commit}^1");
+        let staged = format!("{commit}^2");
+        let changed = |from: &str, to: &str| {
+            self.read(
+                &[
+                    "diff-tree",
                     "-r",
                     "-z",
                     "--name-only",
-                    "--full-tree",
-                    new_files,
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    from,
+                    to,
                 ],
-            ),
+                cancellation,
+            )
+        };
+        let mut changes = paths(&changed(&base, commit)?).collect::<BTreeSet<_>>();
+        changes.extend(paths(&changed(&base, &staged)?));
+
+        // Whether they clash is for the person to sort out while each is
+        // still whole.
+        let here = self.read(
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                "HEAD",
+            ],
             cancellation,
         )?;
-        Ok(listed
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter_map(|name| RepoPath::from_bytes(name).ok())
-            .find(|path| {
-                path.as_path().ancestors().any(|at| {
-                    !at.as_os_str().is_empty()
-                        && self
-                            .worktree
-                            .join(at)
-                            .symlink_metadata()
-                            .is_ok_and(|found| at == path.as_path() || !found.is_dir())
-                })
-            }))
+        for path in paths(&here) {
+            let touches = path
+                .as_path()
+                .ancestors()
+                .filter_map(|at| RepoPath::parse(at).ok())
+                .any(|at| changes.contains(&at))
+                || changes
+                    .iter()
+                    .any(|change| change.as_path().starts_with(path.as_path()));
+            if touches {
+                return Ok(Some(format!(
+                    "You have changes to {path}, and so does the stash. Commit or stash yours first."
+                )));
+            }
+        }
+
+        // Files Git doesn't track where the stash changes a tracked one.
+        let present = changes
+            .iter()
+            .filter(|path| {
+                self.worktree
+                    .join(path.as_path())
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| !metadata.is_dir())
+            })
+            .collect::<Vec<_>>();
+        for some in present.chunks(PATHS) {
+            let listed = self.repository.run_checked(
+                &self
+                    .repository
+                    .git_literal_read(self.worktree, ["ls-files", "-z", "--"])
+                    .args(some.iter().map(|path| path.as_os_str())),
+                cancellation,
+            )?;
+            let tracked = paths(&listed.stdout).collect::<HashSet<_>>();
+            if let Some(path) = some.iter().find(|path| !tracked.contains(**path)) {
+                return Ok(Some(taken(path)));
+            }
+        }
+
+        // A third parent, when there is one, holds the new files.
+        let parents = self.read(&["rev-parse", &format!("{commit}^@")], cancellation)?;
+        let parents = String::from_utf8_lossy(&parents);
+        let Some(new_files) = parents.lines().nth(2) else {
+            return Ok(None);
+        };
+        let new_files = self.read(
+            &[
+                "ls-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                "--full-tree",
+                new_files,
+            ],
+            cancellation,
+        )?;
+        for path in paths(&new_files) {
+            let found = path
+                .as_path()
+                .ancestors()
+                .filter_map(|at| RepoPath::parse(at).ok())
+                // The stash itself moves what it changes out of the way.
+                .filter(|at| !changes.contains(at))
+                .find(|at| {
+                    self.worktree
+                        .join(at.as_path())
+                        .symlink_metadata()
+                        .is_ok_and(|found| *at == path || !found.is_dir())
+                });
+            if let Some(at) = found {
+                return Ok(Some(if at == path {
+                    taken(&path)
+                } else {
+                    format!("{at} is a folder in the stash and a file here. Move yours away first.")
+                }));
+            }
+        }
+        Ok(None)
     }
+}
+
+fn taken(path: &RepoPath) -> String {
+    format!(
+        "The stash has {path}, and there is one here already that Git doesn't track. Move yours away first."
+    )
 }

@@ -769,6 +769,7 @@ impl Cagents {
             // snapshot walks for untracked paths at all, so the read
             // is reissued with the group's new state.
             SidebarAction::ToggleSection { key, section: PanelSection::Untracked } => self.reload_source_control(&key),
+            SidebarAction::ToggleSection { key, section: PanelSection::Stashes } => self.load_stashes(&key),
             SidebarAction::OpenCommit { key, oid } => self.open_history_commit(key, oid),
             SidebarAction::CloseCommit { key } => {
                 if self.source_control_is_active(&key) {
@@ -851,7 +852,9 @@ impl Cagents {
                 if let Some(source) = self.source_control_model_mut(&key) {
                     source.retry_ignored_directories();
                 }
-                self.reload_source_control(&key)
+                // Another worktree's stash changes nothing here to be noticed by.
+                let stashes = self.load_stashes(&key);
+                Task::batch([self.reload_source_control(&key), stashes])
             },
             SidebarAction::OpenFile { key, path } => {
                 let opener = self.panel_opener();

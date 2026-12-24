@@ -1015,7 +1015,7 @@ pub(super) struct SourceControlChrome {
     pub(super) publish_cancel_id: Id,
     pub(super) publish_branch_id: Id,
     pub(super) more_history_id: Id,
-    pub(super) section_ids: [Id; 4],
+    pub(super) section_ids: [Id; 5],
     pub(super) changes_tab_ids: [Id; 3],
     pub(super) panel_tab_ids: [Id; 3],
     pub(super) list_mode_id: Id,

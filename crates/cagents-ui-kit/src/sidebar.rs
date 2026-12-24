@@ -2941,12 +2941,19 @@ impl MutationKind {
         )
     }
 
-    /// Whether it runs the repository's hooks or waits on a remote, so that
-    /// it has no time limit and can be cancelled instead.
+    /// Whether it runs the repository's hooks or filters, or waits on a
+    /// remote, so that it has no time limit and can be cancelled instead.
     pub fn runs_long(self) -> bool {
         matches!(
             self,
-            Self::Commit | Self::Push | Self::Fetch | Self::Pull | Self::Continue | Self::Skip
+            Self::Commit
+                | Self::Push
+                | Self::Fetch
+                | Self::Pull
+                | Self::Continue
+                | Self::Skip
+                | Self::Stash
+                | Self::RestoreStash
         )
     }
 }

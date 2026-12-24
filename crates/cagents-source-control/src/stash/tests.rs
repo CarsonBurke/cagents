@@ -3,7 +3,14 @@ use cagents::{
     process::{ProcessFailure, ProcessOutput},
     repository::test_fixture::git::{IsolatedExecutor, git, git_output, service},
 };
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 /// A repository whose `main` has "one" in `tracked`.
 struct Fixture {
@@ -86,6 +93,14 @@ fn refused(outcome: MutationOutcome) -> String {
     }
 }
 
+/// What a change that was made says went wrong with it.
+fn partial(outcome: MutationOutcome) -> String {
+    match outcome {
+        MutationOutcome::PartiallyApplied { failures, .. } => failures[0].to_string(),
+        other => panic!("not partial: {other:?}"),
+    }
+}
+
 #[test]
 fn everything_is_put_aside_and_comes_back_as_it_was() {
     let fixture = Fixture::new();
@@ -151,7 +166,8 @@ fn a_conflict_keeps_the_stash() {
     git(&fixture.work, &["commit", "-am", "theirs"]);
 
     let stash = fixture.list().remove(0);
-    assert!(applied(&fixture.restore(&stash)));
+    let reason = partial(fixture.restore(&stash));
+    assert!(reason.contains("conflicts"), "{reason}");
     let conflicted = fixture.read("tracked").unwrap();
     assert!(conflicted.contains("mine\n") && conflicted.contains("theirs\n"));
     assert_eq!(fixture.messages(), ["mine"]);
@@ -196,55 +212,194 @@ fn changes_come_back_when_what_was_staged_no_longer_fits() {
     assert_eq!(fixture.read("tracked").as_deref(), Some("moved on\n"));
 }
 
-/// Someone else stashes right before this process drops.
-struct Interrupted {
-    work: PathBuf,
+/// Someone else changes the list right before this process first drops.
+struct Interrupted<F> {
+    change: F,
+    done: AtomicBool,
 }
 
-impl ProcessExecutor for Interrupted {
+impl<F: Fn() + Send + Sync> ProcessExecutor for Interrupted<F> {
     fn execute(
         &self,
         command: &CommandSpec,
         cancellation: &CancellationToken,
     ) -> Result<ProcessOutput, ProcessFailure> {
-        if command.arguments.iter().any(|argument| argument == "drop") {
-            fs::write(self.work.join("tracked"), "an agent's\n").unwrap();
-            git(&self.work, &["stash", "push", "--message", "an agent's"]);
+        if command.arguments.iter().any(|argument| argument == "drop")
+            && !self.done.swap(true, Ordering::Relaxed)
+        {
+            (self.change)();
         }
         IsolatedExecutor.execute(command, cancellation)
     }
 }
 
-#[test]
-fn dropping_never_loses_a_stash_made_meanwhile() {
-    let fixture = Fixture::new();
-    fixture.write("tracked", "two\n");
-    assert!(applied(&fixture.push("mine")));
-    fixture.write("tracked", "three\n");
-    assert!(applied(&fixture.push("later")));
-    let listed = fixture.list();
-
-    // The agent's stash moves "mine" down, so its place now holds "later".
+/// Drops `stash` while `change` happens, which has to work, and gives what is
+/// listed then.
+fn dropped_while(
+    fixture: &Fixture,
+    stash: &Stash,
+    change: impl Fn() + Send + Sync + 'static,
+) -> Vec<Stash> {
     let interrupted = RepositoryService::new(
         "git",
         Arc::new(Interrupted {
-            work: fixture.work.clone(),
+            change,
+            done: AtomicBool::new(false),
         }),
     );
-    refused(
-        Stashes::new(&interrupted, &fixture.work)
-            .drop(&listed[1].oid, &CancellationToken::new())
-            .unwrap(),
-    );
-    let mut messages = fixture.messages();
-    messages.sort();
-    assert_eq!(messages, ["an agent's", "later", "mine"]);
-    let restored = fixture
-        .list()
-        .into_iter()
-        .find(|stash| stash.message == "later")
+    let outcome = Stashes::new(&interrupted, &fixture.work)
+        .drop(&stash.oid, &CancellationToken::new())
         .unwrap();
-    assert_eq!(restored.oid, listed[0].oid);
+    assert!(applied(&outcome), "{outcome:?}");
+    fixture.list()
+}
+
+fn sorted(stashes: &[Stash]) -> Vec<&str> {
+    let mut messages = stashes
+        .iter()
+        .map(|stash| stash.message.as_str())
+        .collect::<Vec<_>>();
+    messages.sort_unstable();
+    messages
+}
+
+#[test]
+fn dropping_never_loses_a_stash_made_meanwhile() {
+    // The agent's stash takes the first place, whichever is dropped.
+    for (dropped, left) in [(0, "older"), (1, "newer")] {
+        let fixture = Fixture::new();
+        for (content, message) in [("two\n", "older"), ("three\n", "newer")] {
+            fixture.write("tracked", content);
+            assert!(applied(&fixture.push(message)));
+        }
+        let listed = fixture.list();
+        let work = fixture.work.clone();
+        let after = dropped_while(&fixture, &listed[dropped], move || {
+            fs::write(work.join("tracked"), "an agent's\n").unwrap();
+            git(&work, &["stash", "push", "--message", "an agent's"]);
+        });
+        assert_eq!(sorted(&after), ["an agent's", left]);
+        let kept = after.iter().find(|stash| stash.message == left).unwrap();
+        assert_eq!(kept, &listed[1 - dropped]);
+    }
+}
+
+#[test]
+fn dropping_never_takes_the_next_stash_for_one_that_went_meanwhile() {
+    let fixture = Fixture::new();
+    for (content, message) in [("two\n", "older"), ("three\n", "newer")] {
+        fixture.write("tracked", content);
+        assert!(applied(&fixture.push(message)));
+    }
+    let listed = fixture.list();
+    let work = fixture.work.clone();
+    let after = dropped_while(&fixture, &listed[0], move || {
+        git(&work, &["stash", "drop", "stash@{0}"]);
+    });
+    assert_eq!(after, listed[1..]);
+}
+
+#[test]
+fn what_is_staged_stays_staged_while_a_stash_comes_back() {
+    let fixture = Fixture::new();
+    git(&fixture.work, &["config", "stash.index", "true"]);
+    fixture.write("tracked", "two\n");
+    git(&fixture.work, &["add", "tracked"]);
+    assert!(applied(&fixture.push("staged")));
+    fixture.write("fresh", "mine\n");
+    git(&fixture.work, &["add", "fresh"]);
+
+    let stash = fixture.list().remove(0);
+    assert!(applied(&fixture.restore(&stash)));
+    assert_eq!(fixture.status(), "A  fresh\n M tracked\n");
+}
+
+#[test]
+fn changes_to_the_same_file_come_first() {
+    let fixture = Fixture::new();
+    fixture.write("tracked", "stashed\n");
+    fixture.write("notes", "stashed\n");
+    assert!(applied(&fixture.push("mine")));
+    fixture.write("tracked", "written since\n");
+
+    let stash = fixture.list().remove(0);
+    let reason = refused(fixture.restore(&stash));
+    assert!(reason.contains("tracked"), "{reason}");
+    assert_eq!(fixture.status(), " M tracked\n");
+    assert_eq!(fixture.read("tracked").as_deref(), Some("written since\n"));
+    assert_eq!(fixture.messages(), ["mine"]);
+}
+
+#[test]
+fn a_file_that_became_a_folder_comes_back_as_one() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.work.join("tracked")).unwrap();
+    fs::create_dir(fixture.work.join("tracked")).unwrap();
+    fixture.write("tracked/inside", "new\n");
+    // Git couldn't bring back what it doesn't track there.
+    let reason = refused(fixture.push("folder"));
+    assert!(reason.contains("tracked"), "{reason}");
+    assert!(fixture.list().is_empty());
+
+    git(&fixture.work, &["add", "--all"]);
+    assert!(applied(&fixture.push("folder")));
+    assert_eq!(fixture.read("tracked").as_deref(), Some("one\n"));
+
+    let stash = fixture.list().remove(0);
+    assert!(applied(&fixture.restore(&stash)));
+    assert_eq!(fixture.read("tracked/inside").as_deref(), Some("new\n"));
+}
+
+#[test]
+fn ignored_files_in_a_file_s_place_are_never_lost() {
+    let fixture = Fixture::new();
+    fixture.write(".git/info/exclude", "ignored\n");
+    fs::remove_file(fixture.work.join("tracked")).unwrap();
+    fs::create_dir(fixture.work.join("tracked")).unwrap();
+    fixture.write("tracked/ignored", "only here\n");
+
+    let reason = refused(fixture.push("folder"));
+    assert!(reason.contains("tracked"), "{reason}");
+    assert_eq!(
+        fixture.read("tracked/ignored").as_deref(),
+        Some("only here\n")
+    );
+    assert!(fixture.list().is_empty());
+}
+
+#[test]
+fn changes_git_was_told_to_ignore_are_never_lost() {
+    let fixture = Fixture::new();
+    git(
+        &fixture.work,
+        &["update-index", "--assume-unchanged", "tracked"],
+    );
+    fixture.write("tracked", "only here\n");
+    fixture.write("untracked", "new\n");
+
+    let reason = refused(fixture.push("everything"));
+    assert!(reason.contains("tracked"), "{reason}");
+    assert_eq!(fixture.read("tracked").as_deref(), Some("only here\n"));
+    assert!(fixture.list().is_empty());
+}
+
+#[test]
+fn a_message_is_found_however_git_lists_it() {
+    let fixture = Fixture::new();
+    fixture.write("tracked", "two\n");
+    assert!(applied(&fixture.push("two  spaces.md")));
+    assert_eq!(fixture.list().len(), 1);
+}
+
+#[test]
+fn git_says_which_stash_it_dropped() {
+    let oid = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(
+        dropped(format!("Dropped stash@{{1}} ({oid})\n").as_bytes()),
+        Some(Oid::parse(oid).unwrap())
+    );
+    assert_eq!(dropped(b""), None);
+    assert_eq!(dropped(b"Dropped stash@{1}\n"), None);
 }
 
 #[test]

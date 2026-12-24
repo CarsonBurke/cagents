@@ -704,6 +704,14 @@ mod tests {
                 worktree: DiffSide::Oversize { bytes: 1 << 30 },
             }),
         ];
+        let replies = replies
+            .into_iter()
+            .chain([RepositoryReply::Stashes(vec![Stash {
+                oid: oid.clone(),
+                branch: Some("main".into()),
+                message: "half done".into(),
+                unix_seconds: 1_790_000_000,
+            }])]);
         for reply in replies {
             let json = serde_json::to_string(&reply).unwrap();
             assert_eq!(
@@ -752,6 +760,24 @@ mod tests {
                 message: Some("resolved".into()),
             },
         ];
+        let stash = Oid::parse("89abcdef0123456789abcdef0123456789abcdef").unwrap();
+        let requests = requests.into_iter().chain([
+            RepositoryRequest::Stashes {
+                worktree: "/srv/demo".into(),
+            },
+            RepositoryRequest::Stash {
+                worktree: "/srv/demo".into(),
+                message: "half done".into(),
+            },
+            RepositoryRequest::RestoreStash {
+                worktree: "/srv/demo".into(),
+                stash: stash.clone(),
+            },
+            RepositoryRequest::DropStash {
+                worktree: "/srv/demo".into(),
+                stash,
+            },
+        ]);
         for request in requests {
             let json = serde_json::to_string(&request).unwrap();
             assert_eq!(

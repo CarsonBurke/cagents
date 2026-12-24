@@ -391,8 +391,9 @@ discard it.
 To put every change aside for later, new files too, choose **Stash changes** at the
 top of the panel. Ignored files stay. **Stashes**, below the changes, lists what was
 put aside, by you or by an agent, in any worktree of the repository. **Restore**
-brings one back into the worktree you are in and takes it off the list. If it
-conflicts with what is there now, it stays on the list until you delete it.
+brings one back into the worktree you are in and takes it off the list. If you have
+changes to the same files, commit or stash those first. If it conflicts with what
+was committed since, it stays on the list until you delete it.
 
 To read each change before staging it, click a file. Above its diff are where it
 is in the list, arrows to the files before and after it, and **Stage file**, or

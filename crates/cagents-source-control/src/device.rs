@@ -291,15 +291,17 @@ impl DeadlineExecutor {
             }
             RepositoryRequest::Commit { .. }
             | RepositoryRequest::Continue { .. }
-            | RepositoryRequest::Skip { .. }
-            | RepositoryRequest::Stash { .. }
-            | RepositoryRequest::RestoreStash { .. } => {
+            | RepositoryRequest::Skip { .. } => {
                 (Duration::from_secs(110), Duration::from_secs(105))
             }
             RepositoryRequest::GitHub { .. } | RepositoryRequest::CreatePullRequest { .. } => {
                 (Duration::from_secs(90), Duration::from_secs(60))
             }
             RepositoryRequest::Fetch { .. } => (Duration::from_secs(110), Duration::from_secs(105)),
+            // What is left settles what became of it, and takes it off the list.
+            RepositoryRequest::Stash { .. } | RepositoryRequest::RestoreStash { .. } => {
+                (Duration::from_secs(110), Duration::from_secs(60))
+            }
             // The fetch's share; joining gets what is left of the budget.
             RepositoryRequest::Pull { .. } => (Duration::from_secs(110), Duration::from_secs(60)),
             // A review's operation may page through several reads.
