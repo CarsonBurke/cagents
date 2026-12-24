@@ -275,7 +275,7 @@ impl PanelView {
             WorktreePanel::Files => Self::Files,
             WorktreePanel::PullRequests => Self::PullRequests,
             WorktreePanel::Changes => Self::Git(match navigation {
-                PanelNavigation::GitViews => state.changes_tab,
+                PanelNavigation::GitViews => state.worktree_view.changes_tab,
                 PanelNavigation::None | PanelNavigation::Panels => ChangesTab::Changes,
             }),
         }
@@ -532,13 +532,13 @@ fn source_control_header_parts_scoped<'a>(
             controls.push(
                 scale(crate::ui_controls::icon_button(
                     Icon::Search,
-                    if state.files_filter_open {
+                    if state.worktree_view.files_filter_open {
                         "Hide file filter"
                     } else {
                         "Filter files"
                     },
                 ))
-                .selected(state.files_filter_open)
+                .selected(state.worktree_view.files_filter_open)
                 .on_press_maybe(gated(
                     SidebarAction::ToggleFilesFilter { key: key.clone() },
                     modal_open,
@@ -1734,11 +1734,11 @@ fn files_section_parts<'a>(
             {
                 let (visible, hidden) = file_row_page(
                     &source.files,
-                    &state.expanded_directories,
+                    &state.worktree_view.expanded_directories,
                     &folded,
                     true,
                     false,
-                    state.files_page,
+                    state.worktree_view.files_page,
                 );
                 let hidden = hidden.saturating_sub(visible.len());
                 (visible, hidden, None)
@@ -1761,11 +1761,11 @@ fn files_section_parts<'a>(
             _ => {
                 let (visible, hidden) = file_row_page(
                     &source.files,
-                    &state.expanded_directories,
+                    &state.worktree_view.expanded_directories,
                     &folded,
                     flat,
                     false,
-                    state.files_page,
+                    state.worktree_view.files_page,
                 );
                 let notice = if source.folder && source.reloading && flat {
                     // These rows belong to the previous read. The header already
@@ -1795,6 +1795,7 @@ fn files_section_parts<'a>(
         0
     } else {
         state
+            .worktree_view
             .files_page
             .min(hidden.saturating_sub(1) / MAX_VISIBLE_FILE_ROWS)
     };
@@ -1812,7 +1813,7 @@ fn files_section_parts<'a>(
                 path: row.path.clone(),
             }
         };
-        let expanded = state.expanded_directories.contains(&row.path);
+        let expanded = state.worktree_view.expanded_directories.contains(&row.path);
         let file_icon = if row.directory {
             crate::file_icon::folder(expanded)
         } else {
@@ -1820,7 +1821,7 @@ fn files_section_parts<'a>(
         }
         .opacity(if row.ignored { 0.5 } else { 1.0 });
         let selected = matches!(
-            state.panel_selection.as_ref(),
+            state.worktree_view.panel_selection.as_ref(),
             Some(PanelSelection { path, basis: None }) if !row.directory && *path == row.path
         );
         let row_button = panel_row(
@@ -1892,7 +1893,7 @@ fn files_section_parts<'a>(
         })),
     ]);
     FilesParts {
-        filter: state.files_filter_open.then(|| filter.into()),
+        filter: state.worktree_view.files_filter_open.then(|| filter.into()),
         notice: notice.map(|notice| {
             design::caption(notice)
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
@@ -2131,7 +2132,7 @@ fn file_pager<'a>(
         return None;
     }
     let last = total.saturating_sub(1) / MAX_VISIBLE_FILE_ROWS;
-    let page = state.files_page.min(last);
+    let page = state.worktree_view.files_page.min(last);
     let action = |page| {
         gated(
             SidebarAction::FilesPage {
@@ -2347,6 +2348,7 @@ fn change_pager<'a>(
     }
     let last = total.saturating_sub(1) / MAX_VISIBLE_CHANGE_ROWS;
     let page = state
+        .worktree_view
         .change_pages
         .get(&scope)
         .copied()
@@ -2707,12 +2709,17 @@ fn branch_changes_section<'a>(
     column = column.push(design::caption(&*branch.base_label));
     let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Branch;
-    let collapsed = state.collapsed_change_directories.get(&scope);
+    let collapsed = state.worktree_view.collapsed_change_directories.get(&scope);
     let (tree, total) = change_row_page(
         &branch.tree,
         collapsed,
         flat,
-        state.change_pages.get(&scope).copied().unwrap_or(0),
+        state
+            .worktree_view
+            .change_pages
+            .get(&scope)
+            .copied()
+            .unwrap_or(0),
     );
     let mut rows = Vec::with_capacity(tree.len());
     for file in tree {
@@ -2799,7 +2806,7 @@ fn branch_changes_section<'a>(
                 head: branch.head.clone(),
                 merge_base: branch.merge_base.clone(),
             }),
-            matches!(&state.panel_selection,
+            matches!(&state.worktree_view.panel_selection,
                 Some(PanelSelection {
                     path, basis: Some(DiffBasis::MergeBaseToHead { base_ref, head, merge_base })
                 }) if path == &row.entry.path && base_ref == &branch.base_ref
@@ -2837,12 +2844,17 @@ fn change_group_view<'a>(
 ) -> Element<'a, SidebarAction> {
     let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Area(group.area);
-    let collapsed = state.collapsed_change_directories.get(&scope);
+    let collapsed = state.worktree_view.collapsed_change_directories.get(&scope);
     let (tree, total) = change_row_page(
         &group.tree,
         collapsed,
         flat,
-        state.change_pages.get(&scope).copied().unwrap_or(0),
+        state
+            .worktree_view
+            .change_pages
+            .get(&scope)
+            .copied()
+            .unwrap_or(0),
     );
     // The disclosure header above this view already carries the group's name,
     // its count, and its commands; the body is only the rows.
@@ -2923,7 +2935,7 @@ fn change_row_view<'a>(
 ) -> Element<'a, SidebarAction> {
     let chrome = &row.chrome;
     let selected = matches!(
-        state.panel_selection.as_ref(),
+        state.worktree_view.panel_selection.as_ref(),
         Some(PanelSelection { path, basis: Some(basis) })
             if *path == row.entry.path && match basis {
                 DiffBasis::HeadToIndex => area == ChangeArea::Staged,
@@ -4391,7 +4403,7 @@ fn commit_changes_section<'a>(
                         oid: commit.oid.clone(),
                         path: entry.path.clone(),
                     }),
-                    matches!(&state.panel_selection, Some(PanelSelection { path, basis: Some(DiffBasis::CommitToParent { oid, .. }) }) if oid == &commit.oid && path == &entry.path),
+                    matches!(&state.worktree_view.panel_selection, Some(PanelSelection { path, basis: Some(DiffBasis::CommitToParent { oid, .. }) }) if oid == &commit.oid && path == &entry.path),
                     modal_open,
                 );
                 column = column.push(RowInteraction::listed(
@@ -4964,7 +4976,7 @@ fn all_visible_file_rows<'a>(
             skip_below = None;
         }
         visible.push(row);
-        if row.directory && !state.expanded_directories.contains(&row.path) {
+        if row.directory && !state.worktree_view.expanded_directories.contains(&row.path) {
             skip_below = Some(row.depth);
         }
     }

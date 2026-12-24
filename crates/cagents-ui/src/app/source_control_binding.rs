@@ -76,15 +76,7 @@ impl Cagents {
                     Task::batch([self.load_pending_history(), self.load_deferred_files()])
                 }
             } else {
-                let mut source = if self.folder_scope(&key) {
-                    SourceControlModel::loading_folder(key.clone())
-                } else {
-                    SourceControlModel::loading(key.clone())
-                };
-                show_mutation_in(
-                    self.source_control_mutations.get(&key.canonical_path),
-                    &mut source,
-                );
+                let source = self.unread_source(&key);
                 self.sidebar_model.source_control = Some(source);
                 self.source_control_snapshot_task(key)
             };

@@ -405,6 +405,10 @@ the first one there is to review.
 An open file or diff follows its checkout as agents change it. On a device, it
 follows while **Source control** or **Files** is open.
 
+**Source control** and **Files** keep how you left each worktree while the window
+is open: the tab you chose, what you folded and opened, the filter, and the commit
+you were reading.
+
 What you are reading stays where it is while agents work. If one stages or
 commits the change, its diff goes on as **Staged** or **Committed**, on the line
 you were on, and the next file is still the one that followed it. A file opened

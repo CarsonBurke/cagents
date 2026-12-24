@@ -23,6 +23,9 @@ const DEVICE_SOURCE_READ_FAILED: Duration = Duration::from_secs(30);
 pub(super) struct InspectorSources {
     pub(super) entries: HashMap<ActiveWorktreeKey, SecondarySource>,
     next_generation: u64,
+    /// The commit each worktree let go was showing, latest last, so going
+    /// back to one finds it open.
+    open_commits: VecDeque<(ActiveWorktreeKey, sidebar::CommitChanges)>,
 }
 
 pub(super) struct SecondarySource {
@@ -81,14 +84,37 @@ impl InspectorSources {
             .cloned()
             .collect();
         for key in drop_keys {
-            if let Some(entry) = self.entries.remove(&key)
-                && let Some(cancel) = entry.cancel
-            {
-                cancel.cancel();
+            if let Some(entry) = self.entries.remove(&key) {
+                if let Some(cancel) = entry.cancel {
+                    cancel.cancel();
+                }
+                self.park_open_commit(entry.model);
             }
         }
     }
+
+    /// Keeps the commit `model` shows for when its worktree is shown again.
+    /// One whose files are unread has nothing left to read them.
+    fn park_open_commit(&mut self, model: SourceControlModel) {
+        if let Some(commit) = model
+            .commit_changes
+            .filter(|commit| matches!(commit.result, Some(Ok(_))))
+        {
+            if self.open_commits.len() == PARKED_COMMITS {
+                self.open_commits.pop_front();
+            }
+            self.open_commits.push_back((model.key, commit));
+        }
+    }
+
+    fn take_open_commit(&mut self, key: &ActiveWorktreeKey) -> Option<sidebar::CommitChanges> {
+        let index = self.open_commits.iter().position(|(of, _)| of == key)?;
+        self.open_commits.remove(index).map(|(_, commit)| commit)
+    }
 }
+
+/// How many worktrees keep the commit they were left showing.
+const PARKED_COMMITS: usize = 16;
 
 /// Only idle polls build up a streak. An explicit read or activity during a
 /// poll starts fresh even if the older answer arrives afterward.
@@ -662,6 +688,22 @@ impl Cagents {
         keys
     }
 
+    /// A worktree's model before its first read, with what outlasted the last
+    /// one: the change being made to it and the commit it was left showing.
+    pub(super) fn unread_source(&mut self, key: &ActiveWorktreeKey) -> SourceControlModel {
+        let mut source = if self.folder_scope(key) {
+            SourceControlModel::loading_folder(key.clone())
+        } else {
+            SourceControlModel::loading(key.clone())
+        };
+        source.commit_changes = self.inspector_sources.take_open_commit(key);
+        show_mutation_in(
+            self.source_control_mutations.get(&key.canonical_path),
+            &mut source,
+        );
+        source
+    }
+
     /// Ensures every worktree shown by an open secondary inspector has one
     /// shared `SourceControlModel`, evicting worktrees no longer shown.
     pub(super) fn sync_inspector_sources(&mut self) -> Task<Message> {
@@ -670,19 +712,10 @@ impl Cagents {
         self.sidebar_state.set_secondary_worktrees(needed.clone());
         let mut tasks = Vec::new();
         for key in needed {
-            let folder = self.folder_scope(&key);
             let browse_files = self.worktree_shows_files(&key);
             let needs_start = match self.inspector_sources.entries.get(&key) {
                 None => {
-                    let mut source = if folder {
-                        SourceControlModel::loading_folder(key.clone())
-                    } else {
-                        SourceControlModel::loading(key.clone())
-                    };
-                    show_mutation_in(
-                        self.source_control_mutations.get(&key.canonical_path),
-                        &mut source,
-                    );
+                    let source = self.unread_source(&key);
                     self.inspector_sources.entries.insert(
                         key.clone(),
                         SecondarySource {
