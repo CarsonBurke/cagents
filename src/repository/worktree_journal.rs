@@ -1580,7 +1580,7 @@ fn unfinished_detail(journal: &WorktreeJournal, residual: &WorktreeResidualState
         )
     } else {
         format!(
-            "The worktree wasn't finished. Check {} for anything you need, then create the worktree under another name.{reason}",
+            "The worktree wasn't finished. If {} exists, check it for anything you need, then create the worktree under another name.{reason}",
             request.destination.display()
         )
     }

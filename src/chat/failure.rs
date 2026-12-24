@@ -685,7 +685,7 @@ impl<'a> Failure<'a> {
                 // The stopped chat's controls offer what fits, Resume or Try
                 // again, and the notice's details hold what it reported.
                 if last_words.iter().any(|line| refuses_an_argument(line)) {
-                    "It may be too old for cagents. Update it, then try again."
+                    "It may be too old for cagents, or was given an option it doesn't know. Update it or remove the option, then try again."
                 } else {
                     ""
                 },
