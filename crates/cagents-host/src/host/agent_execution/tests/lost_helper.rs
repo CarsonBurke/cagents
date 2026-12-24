@@ -455,7 +455,15 @@ fn what_a_killed_start_left_running_can_be_ended() {
     settled(&host, accepted.run.id);
     let agent = accepted.agent.id;
     let close = || process(&host, Authority::default(), Operation::Close(agent));
-    let session = resume::session_of(&host, agent);
+    let launch = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .pending_agent_launch(agent)
+        .unwrap();
+    let Some(HostedSession::Chat(session)) = launch else {
+        panic!("its launch was never settled: {launch:?}");
+    };
     assert!(close().unwrap_err().contains("may still be running"));
 
     let left = crate::host::chat::lost_processes(&host, &session, &[]).unwrap();
