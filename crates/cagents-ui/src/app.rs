@@ -2284,11 +2284,7 @@ impl Application for Cagents {
             .unwrap_or_else(|| iced::widget::Space::new().height(Length::Shrink).into());
         let surface: Element<'_, Message> = widget::column::with_children(vec![
             surface,
-            self.operation_recovery
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .view()
-                .map(Message::OperationRecovery),
+            self.operation_recovery_banner(),
             self.daemon_health_banner(),
             self.device_switch_banner(),
             self.update_resume_banner(),

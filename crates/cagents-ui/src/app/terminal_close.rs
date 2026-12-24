@@ -557,7 +557,7 @@ impl Cagents {
 
     /// The pane whose close `card`'s has to wait for; see
     /// [`Self::another_close_under_way`].
-    fn close_blocking(&self, card: CardId) -> Option<CardId> {
+    pub(super) fn close_blocking(&self, card: CardId) -> Option<CardId> {
         let terminal = matches!(
             self.card_state(card).map(|state| &state.kind),
             Some(CardKind::Terminal(_))
@@ -595,7 +595,7 @@ impl Cagents {
 
     /// Queues `card`'s close behind `blocker`'s and tells the reader what it
     /// waits for, so a Close that can't start yet is never silent.
-    fn queue_card_close_behind(&mut self, card: CardId, blocker: CardId, unasked: bool) {
+    pub(super) fn queue_card_close_behind(&mut self, card: CardId, blocker: CardId, unasked: bool) {
         self.queue_card_close(card, unasked);
         let name = self.pane_name(blocker);
         let me = self.pane_name(card);
@@ -632,6 +632,21 @@ impl Cagents {
         } else {
             format!("{me} closes once {name} has finished closing.")
         };
+        self.report_close_waiting(card, message);
+    }
+
+    /// Queues `card`'s close behind the question a closing chat is asking,
+    /// and says so.
+    pub(super) fn queue_card_close_behind_question(&mut self, card: CardId, unasked: bool) {
+        self.queue_card_close(card, unasked);
+        let me = self.pane_name(card);
+        self.report_close_waiting(
+            card,
+            format!("{me} closes once you answer the question about the chat that is closing."),
+        );
+    }
+
+    fn report_close_waiting(&mut self, card: CardId, message: String) {
         self.status = Some(
             TransientNotice::warning(Raised::Asked, message)
                 .with_key(NoticeKey::CloseWaiting(card)),
@@ -1066,17 +1081,7 @@ impl Cagents {
             return Task::none();
         }
         if self.chat_close_dialog_visible() {
-            self.queue_card_close(card, unasked);
-            let me = self.pane_name(card);
-            self.status = Some(
-                TransientNotice::warning(
-                    Raised::Asked,
-                    format!(
-                        "{me} closes once you answer the question about the chat that is closing."
-                    ),
-                )
-                .with_key(NoticeKey::CloseWaiting(card)),
-            );
+            self.queue_card_close_behind_question(card, unasked);
             return Task::none();
         }
         if let Some(closed) = self.close_fenced_card(card) {
