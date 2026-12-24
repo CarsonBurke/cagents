@@ -1785,6 +1785,7 @@ fn settings_layout<'a>(
             let picker = ui_controls::field::select(labels, selected, move |index| {
                 Action::SelectSettingsCategory(listed[index])
             })
+            .name("Settings page")
             .width(Length::Fill)
             .into();
             // The report keeps the room of every fixed-length one, so the
@@ -1918,11 +1919,13 @@ fn settings_layout<'a>(
         // sitting under a control.
         results.insert(
             0,
-            design::body(message)
-                .class(cosmic::theme::Text::Custom(design::destructive_text))
-                .wrapping(iced::widget::text::Wrapping::Word)
-                .width(Length::Fill)
-                .into(),
+            design::announced(
+                design::body(message)
+                    .class(cosmic::theme::Text::Custom(design::destructive_text))
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .width(Length::Fill),
+            )
+            .into(),
         );
     }
     // The page title outranks the section titles under it. A narrow page
@@ -2356,6 +2359,7 @@ fn keyboard_groups<'a>(
                 selection,
                 move |index| Action::SelectConflictLayout(layouts[index]),
             )
+            .name("Conflict layout")
             .into(),
         ));
     }
@@ -2588,13 +2592,18 @@ fn shortcut_input<'a>(
         .min_label(SHORTCUT_LABEL_MIN_WIDTH)
         .spacing(2.0)
         .label_gap(space::S);
-    let mut children = vec![row.into()];
+    // The last of the keys to go, or Reset once there is nothing to reset,
+    // hands the keyboard to the button beside it.
+    let mut children = vec![interaction::region_focus_fallback(
+        row,
+        interaction::Watch::Leaving,
+        record_shortcut_button(field),
+    )];
     let (feedback, keywords) = if let Some(reason) = error {
         (
-            Some(
-                design::caption(reason)
-                    .class(cosmic::theme::Text::Custom(design::destructive_text)),
-            ),
+            Some(design::announced(design::caption(reason).class(
+                cosmic::theme::Text::Custom(design::destructive_text),
+            ))),
             "conflicts unsaved",
         )
     } else if let Some(warning) = warning {
@@ -4265,5 +4274,65 @@ mod keyboard_table_tests {
                 .any(|label| label.contains("Settings could not be saved:")),
             "must not double-prefix SettingsFeedback::Error: {labels:#?}"
         );
+    }
+
+    /// A setting that couldn't be saved says why without the keyboard leaving
+    /// it, and the choices drawn beside no label have a name.
+    #[test]
+    fn a_refused_setting_is_announced_and_every_menu_is_named() {
+        use iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        // What a page says, and whether it says it by itself.
+        let read = |category, query: &str, invalid: &HashMap<_, _>, feedback, width| {
+            let mut context = test_context(invalid, DictationSettings::default());
+            context.feedback = feedback;
+            let mut element = settings_layout(category, &draft, query, &context, width);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 4000.0)),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .filter_map(|node| {
+                    let node = node.node();
+                    Some((node.label()?.to_owned(), node.live().is_some()))
+                })
+                .collect::<Vec<_>>()
+        };
+        let spoken = |said: &[(String, bool)]| -> Vec<String> {
+            said.iter()
+                .filter(|(_, live)| *live)
+                .map(|(text, _)| text.clone())
+                .collect()
+        };
+
+        let none = HashMap::new();
+        let page = read(SettingsCategory::Keyboard, "conflicts", &none, None, 900.0);
+        assert_eq!(spoken(&page), Vec::<String>::new());
+        assert!(page.iter().any(|(name, _)| name == "Conflict layout"));
+
+        let reason = "This shortcut can’t be used.";
+        let shortcut = SettingsField::SHORTCUTS[0];
+        let refused = HashMap::from([(shortcut, reason.to_owned())]);
+        let page = read(SettingsCategory::Keyboard, "", &refused, None, 900.0);
+        assert_eq!(spoken(&page), [reason]);
+
+        let message = "Couldn’t save your settings.";
+        let failed = SettingsFeedback::Error(message.to_owned());
+        let page = read(SettingsCategory::General, "", &none, Some(&failed), 900.0);
+        assert_eq!(spoken(&page), [message]);
+
+        let page = read(SettingsCategory::General, "", &none, None, 420.0);
+        assert!(page.iter().any(|(name, _)| name == "Settings page"));
     }
 }
