@@ -2199,15 +2199,18 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   when a selection has both. **Open in editor** goes to the line in the file.
   An entry that can't be used says why beneath its name.
 - **Ask about these lines** puts the selected lines, and where they
-  are, in the message box of the chat you used last among the panes beside the
-  diff that work in the same folder. Lines of a pull request go to the chat that
-  made it, if one is open. With no such chat it opens a new one. They
-  stand folded above what you write, each quote as one chip: press it to see the
-  lines, and its **×** or Delete to take it off. Several can go in one message,
-  and so can lines without a question. Nothing is sent until you send it, and
-  the agent gets the lines in full. The sent message shows the same chips, which
-  open the same way. An opened quote's lines can be selected and copied, and
-  **Find in chat** opens the quote a match is in.
+  are, in the message box of the chat you opened the diff from. Otherwise they
+  go to an open chat known to have worked on that worktree's branch, or on the
+  pull request, wherever that chat was started. With none known, they go to
+  the chat you used last among the panes beside the diff that work in the same
+  folder, or to a new one. If you go to another pane before the chat is found,
+  nothing is added and a notice says so. They stand folded above what you
+  write, each quote as one chip: press it to see the lines, and its **×** or
+  Delete to take it off. Several can go in one message, and so can lines
+  without a question. Nothing is sent until you send it, and the agent gets
+  the lines in full. The sent message shows the same chips, which open the
+  same way. An opened quote's lines can be selected and copied, and **Find in
+  chat** opens the quote a match is in.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.

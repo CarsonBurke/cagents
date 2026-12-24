@@ -595,6 +595,7 @@ pub(super) fn completion_navigates(message: &Message) -> bool {
         Message::PullRequestCheckoutReady { .. }
             | Message::AgentAsked { .. }
             | Message::LinesAsked { .. }
+            | Message::DiffLinesAsked { .. }
             | Message::RepositoryLoaded {
                 open_cards: true,
                 result: Ok(_),

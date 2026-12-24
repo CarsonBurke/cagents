@@ -3035,6 +3035,13 @@ impl Cagents {
                 target,
                 workers,
             } => self.put_lines_in_agents_chat(card, focused, quote, *target, &workers),
+            Message::DiffLinesAsked {
+                card,
+                focused,
+                quote,
+                worktree,
+                workers,
+            } => self.put_diff_lines_in_agents_chat(card, focused, quote, worktree, &workers),
             Message::ReviewStepFile { card, forward } => {
                 if self.modal_is_open() {
                     return Task::none();
