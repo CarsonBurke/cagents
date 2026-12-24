@@ -1811,6 +1811,8 @@ impl Codex {
                 let done = method == "item/completed";
                 if params["item"]["type"] == "userMessage" {
                     self.submissions.recorded(&params["item"]);
+                } else if !done {
+                    self.model_answered(params);
                 }
                 if thread.is_some()
                     && !step.suppress_current_notification
@@ -1915,6 +1917,7 @@ impl Codex {
             | "item/plan/delta"
             | "item/reasoning/summaryTextDelta"
             | "item/reasoning/textDelta" => {
+                self.model_answered(params);
                 let base = item_key(string(params, "turnId")?, string(params, "itemId")?);
                 let thinking = method.contains("reasoning");
                 let id = if thinking {
@@ -2064,9 +2067,8 @@ impl Codex {
                     .map(str::to_owned)
                     .unwrap_or_else(|| params["error"].to_string());
                 if params["willRetry"] == true {
-                    // Work is still in progress. Keep the advisory in the
-                    // timeline without giving it terminal error provenance.
-                    step.events.push(transcript_notice("codex-retry", message));
+                    let notice = self.retry_notice(&message, params);
+                    step.events.push(notice);
                 } else if self.is_child {
                     // Child errors stay in the child timeline. Remember an
                     // explicit error so its later completion can restate it.

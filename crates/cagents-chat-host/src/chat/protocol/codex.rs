@@ -28,6 +28,7 @@ mod adapter;
 mod events;
 mod hooks;
 mod images;
+mod outage;
 mod reports;
 pub mod rollout;
 mod session;
@@ -822,6 +823,7 @@ fn create_inner(
             branch_points: Vec::new(),
             is_child: false,
             child_failure: None,
+            outage: None,
             child_buffer: BTreeMap::new(),
             reports: reports::Reports::default(),
             waiting_child_resumes: BTreeMap::new(),
@@ -1384,6 +1386,8 @@ struct Codex {
     /// The turn and message of the last final error a child reported, which
     /// Codex repeats in that turn's failed completion: one failure, one item.
     child_failure: Option<(String, String)>,
+    /// The latest outage told of, whose row its next attempt updates.
+    outage: Option<outage::Outage>,
     child_buffer: BTreeMap<String, ChildFrameBuffer>,
     /// What this conversation's subagents reported back, for its report rows.
     reports: reports::Reports,
@@ -1548,15 +1552,11 @@ fn unloaded_notice_id(child: &str) -> String {
 }
 
 /// Advisory provider messages belong to the transcript, at their arrival
-/// position. Each occurrence has its own identity so later work and retries
-/// cannot move an old notice to the end or overwrite a previous one.
+/// position. Each occurrence has its own identity so later work cannot move an
+/// old notice to the end or overwrite a previous one.
 fn session_notice(text: String) -> Event {
-    transcript_notice("codex-notice", text)
-}
-
-fn transcript_notice(id_prefix: &str, text: String) -> Event {
     Event::Item(Item {
-        id: format!("{id_prefix}:{}", uuid::Uuid::new_v4()),
+        id: format!("codex-notice:{}", uuid::Uuid::new_v4()),
         role: Role::System,
         content: ItemContent::Text {
             text,

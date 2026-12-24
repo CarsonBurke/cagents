@@ -3057,6 +3057,7 @@ pub(super) fn adapter() -> Codex {
         branch_points: Vec::new(),
         is_child: false,
         child_failure: None,
+        outage: None,
         child_buffer: BTreeMap::new(),
         reports: reports::Reports::default(),
         waiting_child_resumes: BTreeMap::new(),
@@ -3070,11 +3071,75 @@ pub(super) fn adapter() -> Codex {
     }
 }
 
-fn assert_retry_notice(item: &Item, expected: &str) {
+fn assert_retry_notice(item: &Item, expected: &str, cause: &str) {
     assert_eq!(item.role, Role::System);
     assert!(item.id.starts_with("codex-retry:"));
     assert!(chat::failure::provider_error_text(Provider::Codex, item).is_none());
-    assert!(matches!(&item.content, ItemContent::Text { text, .. } if text == expected));
+    let ItemContent::Delivery {
+        kind: chat::DeliveryKind::Notice,
+        from,
+        sender,
+        summary,
+        body,
+    } = &item.content
+    else {
+        panic!("a retry is a notice: {:?}", item.content)
+    };
+    assert_eq!((from.as_str(), sender.as_str()), ("", ""));
+    assert_eq!((summary.as_str(), body.as_str()), (expected, cause));
+}
+
+/// The row a retry shows, given alone.
+fn retry_row(step: &Step) -> &Item {
+    let [Event::Item(item)] = step.events.as_slice() else {
+        panic!("a retry is one row: {:?}", step.events)
+    };
+    item
+}
+
+/// Codex's own frame for an attempt, as `core/src/responses_retry.rs` words it.
+fn retry_frame(turn: &str, attempt: &str) -> Value {
+    json!({"method":"error","params":{
+        "threadId":"thread-exact",
+        "turnId":turn,
+        "willRetry":true,
+        "error":{
+            "message":format!("Reconnecting... {attempt}"),
+            "codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}},
+            "additionalDetails":format!("stream disconnected before completion: {attempt}"),
+            "misalignment":null,
+        },
+    }})
+}
+
+#[test]
+fn the_attempts_of_one_outage_share_a_row_that_says_what_went_wrong() {
+    let mut adapter = adapter();
+    let row = |adapter: &mut Codex, turn: &str, attempt: &str| {
+        let step = adapter.receive(retry_frame(turn, attempt)).unwrap();
+        let item = retry_row(&step);
+        assert_retry_notice(
+            item,
+            &format!("Reconnecting... {attempt}"),
+            &format!("stream disconnected before completion: {attempt}"),
+        );
+        item.id.clone()
+    };
+    let first = row(&mut adapter, "turn", "1/5");
+    assert_eq!(row(&mut adapter, "turn", "2/5"), first);
+    assert_eq!(row(&mut adapter, "turn", "waiting for network"), first);
+    assert_eq!(row(&mut adapter, "turn", "3/5"), first);
+
+    // Part of an answer arrives, and the same request drops again.
+    let delta = json!({"method":"item/agentMessage/delta","params":{"threadId":"thread-exact","turnId":"turn","itemId":"answer","delta":"Hel"}});
+    adapter.receive(delta.clone()).unwrap();
+    assert_eq!(row(&mut adapter, "turn", "4/5"), first);
+
+    // A later request has a count of its own.
+    adapter.receive(delta).unwrap();
+    let second = row(&mut adapter, "turn", "1/5");
+    assert_ne!(second, first);
+    assert_ne!(row(&mut adapter, "next-turn", "2/5"), second);
 }
 
 #[test]
@@ -3083,15 +3148,11 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
     let frame = json!({"method":"error","params":{"threadId":"thread-exact","turnId":"turn","willRetry":true,"error":{"message":"Reconnecting... 1/2"}}});
     let first = adapter.receive(frame.clone()).unwrap();
     let second = adapter.receive(frame.clone()).unwrap();
-    let [Event::Item(item)] = first.events.as_slice() else {
-        panic!("{:?}", first.events)
-    };
-    assert_retry_notice(item, "Reconnecting... 1/2");
-    let [Event::Item(next)] = second.events.as_slice() else {
-        panic!("{:?}", second.events)
-    };
-    assert_ne!(item.id, next.id);
-    assert_retry_notice(next, "Reconnecting... 1/2");
+    let item = retry_row(&first);
+    assert_retry_notice(item, "Reconnecting... 1/2", "");
+    let next = retry_row(&second);
+    assert_eq!(item.id, next.id);
+    assert_retry_notice(next, "Reconnecting... 1/2", "");
     for (cause, expected_kind) in [
         (
             "You've hit your limit · resets 1:30pm (America/Los_Angeles)",
@@ -3102,19 +3163,16 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
             chat::failure::FailureKind::Authentication,
         ),
     ] {
-        let raw = format!(
-            "{cause}\nHTTP raw response: {}",
-            "retained diagnostic ".repeat(120_000)
+        let response = format!(
+            "HTTP raw response: {}",
+            "retained diagnostic".repeat(120_000)
         );
+        let raw = format!("{cause}\n{response}");
         assert!(raw.len() > 2 * 1024 * 1024);
         let mut retry = frame.clone();
         retry["params"]["error"]["message"] = json!(raw);
         let retry = adapter.receive(retry).unwrap();
-        let [Event::Item(error)] = retry.events.as_slice() else {
-            panic!("retry must remain only a timeline item");
-        };
-        assert_retry_notice(error, &raw);
-        assert_ne!(error.id, item.id);
+        assert_retry_notice(retry_row(&retry), cause, &response);
         assert_eq!(
             chat::failure::Failure::parse(Provider::Codex, &raw)
                 .unwrap()
@@ -3170,7 +3228,7 @@ fn child_retry_stays_advisory_through_completion_or_a_bare_failure() {
         assert_eq!(child.status, status);
         assert_eq!(child.detail, detail);
         assert_eq!(child.items.len(), 2);
-        assert_retry_notice(&child.items[1], retry);
+        assert_retry_notice(&child.items[1], retry, "");
     }
 }
 
@@ -3468,7 +3526,11 @@ fn terminal_child_error_originals_survive_actor_store_without_parent_contaminati
     assert!(
         matches!(&child.items[0].content, ItemContent::Text {text,..} if text == "Original child work")
     );
-    assert_retry_notice(&child.items[4], retry);
+    assert_retry_notice(
+        &child.items[4],
+        "Reconnecting... 1/2",
+        "request-id: genuine-retry",
+    );
     assert!(matches!(&child.items[5].content, ItemContent::Text {text,..} if text == &first));
 }
 
@@ -3739,7 +3801,7 @@ fn sparse_child_diagnostic_shapes_preserve_exact_fallback_without_lifecycle_clai
             assert_eq!(id, "child-thread");
             let message = error.to_string();
             if flag == true {
-                assert_retry_notice(item, &message);
+                assert_retry_notice(item, &message, "");
             } else {
                 assert_eq!(
                     chat::failure::provider_error_text(Provider::Codex, item),
