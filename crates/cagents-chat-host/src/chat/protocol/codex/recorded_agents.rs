@@ -8,7 +8,7 @@
 use serde_json::{Map, Value, json};
 
 use super::parse_item;
-use crate::chat::{ItemContent, Role, ToolStatus};
+use crate::chat::{ItemContent, Role};
 
 /// A `CollabAgentToolCall` or `SubAgentActivity` turn item. `None` for an
 /// activity that shows nothing: an agent's report has a record of its own.
@@ -210,8 +210,8 @@ fn camel(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::agent::Provider;
-    use crate::chat::Item;
     use crate::chat::coordination::{Act, Coordination, Kind, Text, recognize};
+    use crate::chat::{Item, ToolStatus};
 
     /// What the chat makes of the step, and how it went.
     fn told((role, content): (Role, ItemContent)) -> (Coordination, ToolStatus) {
