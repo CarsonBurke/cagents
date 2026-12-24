@@ -484,17 +484,20 @@ impl Cagents {
             .saved_terminals
             .entries
             .iter()
-            .filter(|(_, entry)| entry.authority.token().is_none())
+            .filter(|(card, entry)| {
+                entry.authority.token().is_none() && self.saved_terminal_unavailable(**card)
+            })
             .map(|(card, _)| *card)
             .collect::<Vec<_>>();
-        Task::batch(
-            cards
-                .into_iter()
-                .filter(|card| self.saved_terminal_unavailable(*card))
-                .collect::<Vec<_>>()
-                .into_iter()
-                .map(|card| self.inspect_saved_terminal(card)),
-        )
+        if cards.is_empty() {
+            return Task::none();
+        }
+        self.recovery_inventory.invalidate();
+        let checks = cards
+            .into_iter()
+            .map(|card| self.inspect_saved_terminal(card))
+            .collect::<Vec<_>>();
+        Task::batch(checks)
     }
 
     fn inspect_saved_terminal_for(&mut self, card: CardId, relaunch: bool) -> Task<Message> {
