@@ -537,6 +537,22 @@ pub(super) fn defers_repository_reconciliation(message: &Message) -> bool {
     )
 }
 
+/// Background arrivals that come in runs, one per conversation or project, and
+/// may share one full projection; see [`projection_state::SharedProjection`].
+/// Their handlers read the workspace itself, never what an earlier arrival in
+/// the run would have projected from it.
+pub(super) fn shares_projection(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::ChatUi(chat_ui::Action::Ready(..) | chat_ui::Action::LimitWaitRead(..))
+            | Message::GitUi(_)
+            | Message::RepositoryLoaded {
+                open_cards: false,
+                ..
+            }
+    )
+}
+
 pub(super) fn completion_navigates(message: &Message) -> bool {
     #[cfg(target_os = "linux")]
     if let Message::OpenPageWindow { .. } | Message::PageClosed(_) = message {
