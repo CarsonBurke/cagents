@@ -1897,15 +1897,20 @@ impl TerminalHandle {
                 }
             };
             let (reply, result) = crossbeam_channel::bounded(1);
-            if let Err(error) = self.send_command(Command::PreserveForRestart(reply)) {
-                reopen();
-                return Err(error.to_string());
-            }
-            match result.recv() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => return Err(error),
-                Err(_) if self.is_completed() => {}
-                Err(_) => return Err("terminal preservation outcome remains unconfirmed".into()),
+            match self.send_command(Command::PreserveForRestart(reply)) {
+                Ok(()) => match result.recv() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) if self.completed_as_it_ended() => {}
+                    Err(_) => {
+                        return Err("terminal preservation outcome remains unconfirmed".into());
+                    }
+                },
+                Err(TerminalSendError::Closed) if self.completed_as_it_ended() => {}
+                Err(error) => {
+                    reopen();
+                    return Err(error.to_string());
+                }
             }
         }
         joins::request(&self.inner.worker, false, false);
@@ -1914,6 +1919,17 @@ impl TerminalHandle {
         }
         self.preserve_completed_for_restart();
         Ok(())
+    }
+
+    /// Whether a worker that takes no more commands completed its terminal. It
+    /// drops its queue before it records that, so this waits for it to end.
+    fn completed_as_it_ended(&self) -> bool {
+        if self.is_parked_for_update() || self.startup_unresolved() {
+            return false;
+        }
+        joins::request(&self.inner.worker, false, false);
+        let deadline = Instant::now() + WORKER_JOIN_TIMEOUT;
+        joins::wait_until(&self.inner.worker, Some(deadline), false) && self.is_completed()
     }
 
     pub fn startup_unresolved(&self) -> bool {

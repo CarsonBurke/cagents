@@ -7682,15 +7682,9 @@ fn only_a_provider_terminal_credits_cagents_in_its_commits() {
 /// died can, answers it by dropping it. An update would wait on it forever.
 #[test]
 fn a_handover_queued_as_its_worker_ends_is_refused() {
-    let requests: [fn(&TerminalHandle) -> Result<(), String>; 2] =
-        [TerminalHandle::preserve_for_restart, |handle| {
-            handle.carry(PathBuf::from("/nowhere")).map(drop)
-        }];
-    for request in requests {
+    for request in HANDOVERS {
         let (handle, inbox) = idle_handle();
-        let (answer, answered) = crossbeam_channel::bounded(1);
-        let caller = handle.clone();
-        thread::spawn(move || answer.send(request(&caller)));
+        let answered = asked(&handle, request);
         let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
         while inbox.is_empty() {
             assert!(Instant::now() < deadline, "the request was never queued");
@@ -7703,13 +7697,69 @@ fn a_handover_queued_as_its_worker_ends_is_refused() {
     }
 }
 
+/// The worker drops its queue before it records how its terminal ended.
+#[test]
+fn a_terminal_that_completes_as_it_is_preserved_is_preserved() {
+    let (commands, inbox) = command_channel(1);
+    let (_, events) = crossbeam_channel::unbounded();
+    let published = Arc::new(PublishedState::new(true, Arc::new(|_| {})));
+    let owner = joins::JoinOwner::new(published.clone(), joins::reserve().unwrap());
+    let handle = TerminalHandle {
+        inner: Arc::new(HandleInner {
+            commands,
+            events,
+            published: published.clone(),
+            worker: owner.clone(),
+        }),
+    };
+    let (dropped, queue_gone) = crossbeam_channel::bounded(1);
+    let (finish, finishing) = crossbeam_channel::bounded::<()>(1);
+    let body = owner.clone();
+    owner.install(thread::spawn(move || {
+        let _body = joins::BodyCompletion(body);
+        let request = inbox.recv_timeout(crate::test_timing::EVENTUALLY);
+        drop((request, inbox));
+        dropped.send(()).unwrap();
+        let _ = finishing.recv_timeout(crate::test_timing::EVENTUALLY);
+        published.mark_completed();
+    }));
+    let answered = asked(&handle, TerminalHandle::preserve_for_restart);
+    queue_gone
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .unwrap();
+    assert!(
+        answered.recv_timeout(Duration::from_millis(50)).is_err(),
+        "answered before the worker recorded how it ended"
+    );
+    finish.send(()).unwrap();
+    let answer = answered.recv_timeout(crate::test_timing::EVENTUALLY);
+    answer.expect("the caller still waits").unwrap();
+}
+
 #[test]
 fn a_terminal_whose_startup_is_unresolved_refuses_a_handover() {
-    let (handle, inbox) = idle_handle();
-    let published = &handle.inner.published;
-    published.startup_unresolved.store(true, Ordering::Release);
-    assert!(handle.preserve_for_restart().is_err());
-    assert!(inbox.is_empty());
+    for request in HANDOVERS {
+        let (handle, inbox) = idle_handle();
+        let published = &handle.inner.published;
+        published.startup_unresolved.store(true, Ordering::Release);
+        let answer = asked(&handle, request).recv_timeout(crate::test_timing::EVENTUALLY);
+        assert!(answer.expect("the caller still waits").is_err());
+        assert!(inbox.is_empty());
+    }
+}
+
+type Handover = fn(&TerminalHandle) -> Result<(), String>;
+
+const HANDOVERS: [Handover; 2] = [TerminalHandle::preserve_for_restart, |handle| {
+    handle.carry(PathBuf::from("/nowhere")).map(drop)
+}];
+
+/// The answer to a request made from another thread, as it may never come.
+fn asked(handle: &TerminalHandle, request: Handover) -> Receiver<Result<(), String>> {
+    let (answer, answered) = crossbeam_channel::bounded(1);
+    let caller = handle.clone();
+    thread::spawn(move || answer.send(request(&caller)));
+    answered
 }
 
 /// A terminal whose worker reads nothing, and the commands sent to it.
