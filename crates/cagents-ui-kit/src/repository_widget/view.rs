@@ -17,6 +17,11 @@ pub fn view_with_review<'a>(
     // browser: a loading or failed list must stay visible with its retry.
     let body = if runtime.selected.is_some() {
         selected_file_view(card, runtime, review, tab)
+    } else if review.is_some_and(crate::pull_request_review::State::waits_to_open) {
+        information_state(
+            "The pull request changed",
+            "Reading what’s new in this file since you viewed it…",
+        )
     } else {
         match &runtime.files {
             FileListState::Loading => loading(),

@@ -1725,9 +1725,29 @@ impl State {
         action: Action,
         runtime: &mut crate::repository_widget::RepositoryRuntime,
     ) -> (ActionTask, AppliedRepositoryEffects) {
-        let task = self.update(action);
+        // Back goes to another file or version than the one this would mark.
+        let task = if matches!(action, Action::MarkViewedAndAdvance) && self.is_left_in(runtime) {
+            self.notice = Some(
+                "The diff on screen isn’t the one under review. Choose a file to go back to it."
+                    .into(),
+            );
+            ActionTask::none()
+        } else {
+            self.update(action)
+        };
         let applied = self.apply_repository_effects(card, runtime);
         (task, applied)
+    }
+
+    /// Whether `runtime` shows another file or version than the selected one,
+    /// which hasn't just changed.
+    fn is_left_in(&self, runtime: &crate::repository_widget::RepositoryRuntime) -> bool {
+        let (Some(selected), Some(shown)) = (&self.selected, runtime.selected_path()) else {
+            return false;
+        };
+        self.context.is_some()
+            && !self.opening_waits
+            && (selected.as_path() != shown || !self.is_current(runtime.selected_diff_basis()))
     }
 
     /// Takes the effects accumulated since the last drain, oldest first.
@@ -2182,13 +2202,6 @@ impl State {
                 if self.context.is_none() {
                     return ActionTask::none();
                 }
-                if self.opening_waits {
-                    // What is on the screen isn't what would be marked.
-                    self.notice = Some(
-                        "This file changed, and what is new in it is still being read.".into(),
-                    );
-                    return ActionTask::none();
-                }
                 let Some(index) = self
                     .selected
                     .as_ref()
@@ -2199,6 +2212,9 @@ impl State {
                 if self.files[index].sync == ViewedSync::Unknown {
                     self.notice = Some("Viewed state is still loading. Wait for the remaining files, then try again.".into());
                     self.pages.hydrate_all = true;
+                    return ActionTask::none();
+                }
+                if self.refuses_unread(&[index]) {
                     return ActionTask::none();
                 }
                 let task = self.set_viewed(vec![index], true);
@@ -3058,9 +3074,12 @@ impl State {
         // The base branch moving on by itself changes neither what is compared
         // nor what was seen.
         let version = viewed::Version::of(&loaded.range);
-        if self.range.as_ref().map(viewed::Version::of) != Some(version)
-            || !self.seen.is_of(&loaded.context.viewer)
-        {
+        // What the open file is compared with was another account's.
+        let other_viewer = self.range.is_some() && !self.seen.is_of(&loaded.context.viewer);
+        if other_viewer {
+            self.show_whole.clear();
+        }
+        if other_viewer || self.range.as_ref().map(viewed::Version::of) != Some(version) {
             self.updated.clear();
             self.before_mark.clear();
             self.comparisons = viewed::Comparisons::default();
@@ -3144,12 +3163,13 @@ impl State {
         }
         if let Some(selected) = self.selected.clone() {
             match self.file_index(&selected) {
-                Some(index) if basis_changed || self.opening_waits => {
+                Some(index) if basis_changed || other_viewer || self.opening_waits => {
                     self.open_when_compared(index)
                 }
                 Some(_) => {}
                 None => {
                     self.selected = None;
+                    self.opening_waits = false;
                     self.effects.push(Effect::CloseFile);
                 }
             }

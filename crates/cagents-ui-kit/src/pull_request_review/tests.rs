@@ -3505,6 +3505,47 @@ fn resolve_action_and_apply_action_drain_review_effects_together() {
     assert_eq!(applied.open_urls, vec![url]);
 }
 
+/// Going back can show another file, or this one as it was: neither is what
+/// the shortcut would mark.
+#[test]
+fn the_shortcut_marks_only_the_file_on_screen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut runtime =
+        crate::repository_widget::RepositoryRuntime::new(crate::model::RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: dir.path().to_path_buf(),
+            worktree: dir.path().to_path_buf(),
+            selected_file: None,
+            reveal: None,
+        });
+    let card = crate::model::CardId::new();
+    let (mut state, _) = state();
+    open_with(
+        &mut state,
+        loaded(
+            vec![
+                entry("a.rs", ChangeKind::Modified),
+                entry("b.rs", ChangeKind::Modified),
+            ],
+            vec![remote_file("a.rs", false), remote_file("b.rs", false)],
+        ),
+    );
+    drop(state.take_effects());
+    let _ = state.apply_action(card, Action::SelectFile(path("a.rs")), &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("a.rs")));
+
+    drop(state.update(Action::SelectFile(path("b.rs"))));
+    drop(state.take_effects());
+    let _ = state.apply_action(card, Action::MarkViewedAndAdvance, &mut runtime);
+    assert!(state.files.iter().all(|file| !file.viewed));
+    assert_eq!(state.selected, Some(path("b.rs")));
+    assert!(state.notice.is_some());
+
+    let _ = state.apply_action(card, Action::SelectFile(path("b.rs")), &mut runtime);
+    let _ = state.apply_action(card, Action::MarkViewedAndAdvance, &mut runtime);
+    assert!(state.files[1].viewed);
+}
+
 #[test]
 fn rate_limited_review_and_list_resume_on_cooldown_expiry_and_catch_up_respects_cooldown() {
     use std::sync::atomic::{AtomicBool, Ordering};
