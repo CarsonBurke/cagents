@@ -5541,8 +5541,10 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
 }
 
 #[test]
-fn only_an_agents_owner_reads_its_requests_and_controls_it() {
-    if isolated("only_an_agents_owner_reads_its_requests_and_controls_it").is_some() {
+fn only_an_agents_owner_controls_it_and_only_the_person_also_reads_its_requests() {
+    if isolated("only_an_agents_owner_controls_it_and_only_the_person_also_reads_its_requests")
+        .is_some()
+    {
         return;
     }
     let (host, request, _) = fixture();
@@ -5598,18 +5600,24 @@ fn only_an_agents_owner_reads_its_requests_and_controls_it() {
     child_request.idempotency_key = "child".into();
     let child = submit(&host, &child_authority, child_request).unwrap();
     assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
-    for operation in [
-        Operation::Requests(child.agent.id),
-        Operation::Control {
-            agent: child.agent.id,
-            command: Control::Interrupt {
-                including_subagents: false,
-            },
+    // The person may read what any agent asks, since they may answer it.
+    // Everything else stays with the agent that owns it, and an agent reads
+    // only its own.
+    assert!(
+        requests(&owner, Operation::Requests(child.agent.id))
+            .unwrap()
+            .is_empty()
+    );
+    let interrupt = Operation::Control {
+        agent: child.agent.id,
+        command: Control::Interrupt {
+            including_subagents: false,
         },
-    ] {
-        let error = requests(&owner, operation).unwrap_err();
-        assert!(error.contains("does not own"), "{error}");
-    }
+    };
+    let error = requests(&owner, interrupt).unwrap_err();
+    assert!(error.contains("does not own"), "{error}");
+    let error = requests(&child_authority, Operation::Requests(agent)).unwrap_err();
+    assert!(error.contains("does not own"), "{error}");
     assert!(
         close(&host, &child_authority, child.agent.id)
             .unwrap()
@@ -7190,11 +7198,11 @@ fn a_linked_computers_session_owns_the_agents_it_starts_on_the_device() {
         )
     };
     assert!(requests(&remote).is_ok());
-    // Neither the session's own capability nor the device's person owns it.
-    for other in [&local, &Authority::default()] {
-        let error = requests(other).unwrap_err();
-        assert!(error.contains("does not own"), "{error}");
-    }
+    // The session's own capability here doesn't own it. The device's person
+    // doesn't either, but may answer any agent on their computer.
+    let error = requests(&local).unwrap_err();
+    assert!(error.contains("does not own"), "{error}");
+    assert!(requests(&Authority::default()).is_ok());
 
     // A person stops sessions here using the device. This computer no longer
     // vouches for the session, so the open connection cannot prove itself
