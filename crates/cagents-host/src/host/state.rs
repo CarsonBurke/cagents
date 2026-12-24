@@ -2482,6 +2482,7 @@ impl HostState {
                 !record.has_subscriber(client)
                     || (record.handle().is_completed()
                         && !record.handle().owns_work()
+                        && !record.handle().provider_parked()
                         && !record.returning_terminal())
             })
         {

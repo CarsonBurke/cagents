@@ -1827,7 +1827,7 @@ or run on the account whose usage resets soonest.
 
 **New command…** and **Manage commands** in the palette open the **Commands**
 view of the Automations pane. There you write a command's name, instructions
-and what it runs on, and choose its providers in order of preference, each
+and what it runs on, and choose its agents in order of preference, each
 with its own model, reasoning effort and permissions. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead.
@@ -2007,7 +2007,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   the affected text. They stay visible while you edit and follow inserted or
   removed lines until the server publishes a new set. **F8** / **Shift+F8**
   move to the next or previous diagnostic and show its message; the command
-  palette offers the same actions. **Ctrl+Space** requests completion; arrow keys choose a
+  palette offers the same actions. **Ctrl+Space** requests completion, on a Mac too
+  unless macOS uses it to switch input sources; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
 - **Alt+Left**, or the mouse's back button, returns to where you were before a

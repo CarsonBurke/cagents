@@ -3200,6 +3200,8 @@ elif [ "$STAGE_ONLY" -eq 1 ]; then
     printf 'Staged cagents %s; existing windows and the previous service state were preserved. Run cagents daemon upgrade to apply it when ready.\n' "$VERSION"
 elif [ "$DAEMON_DEFERRED" -eq 1 ]; then
     printf 'Installed cagents %s; your chats and terminals were preserved. Run cagents daemon upgrade to finish updating the background service.\n' "$VERSION"
+elif [ "$DAEMON_STARTED" -eq 1 ] && [ "$HAD_CURRENT" -eq 0 ]; then
+    printf 'Installed cagents %s.\n' "$VERSION"
 elif [ "$DAEMON_STARTED" -eq 1 ]; then
     printf 'Installed cagents %s; the background service and your chats and terminals are ready. The background service will start at login.\n' "$VERSION"
 else
