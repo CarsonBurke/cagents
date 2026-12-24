@@ -2307,7 +2307,7 @@ impl Codex {
             return Ok(());
         }
         let mut actions = BTreeMap::new();
-        let mut fields = Vec::new();
+        let mut fields: Vec<Field> = Vec::new();
         let mut description = params["reason"].as_str().unwrap_or("").to_owned();
         let agent = if child { "A Codex subagent" } else { "Codex" };
         let mut subject = chat::Subject {

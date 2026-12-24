@@ -764,7 +764,12 @@ reached, the dialog says so and the branch is the ID, with the title from a URL.
 The dialog says what it will create: a new branch and what that starts from, or
 a branch that exists already, here or on a remote. A base such as `main` means
 your local branch. If it is behind its remote copy, as last fetched, the dialog
-says by how many commits and offers the remote one.
+says by how many commits and offers the remote one. A branch that starts from a
+remote one, as a new branch does by default, starts from what the remote has at
+that moment, if your repository fetches that branch. If the remote can't be reached within ten seconds or would need you
+to sign in, it starts from the last fetch and the notice says so. If the branch
+has a worktree already, the dialog says where, and **Open worktree** takes you
+there.
 
 What the new branch started from is also what its changes are compared with
 afterwards. Once another branch shares a later commit with it, such as `main`

@@ -175,7 +175,7 @@ fn elapsed_stream(_: &u8) -> Pin<Box<dyn cosmic::iced::futures::Stream<Item = ()
 fn stage_label(stage: WorktreeProgressStage) -> &'static str {
     match stage {
         WorktreeProgressStage::Validating => "Checking the name",
-        WorktreeProgressStage::ResolvingBase => "Finding where to start",
+        WorktreeProgressStage::ResolvingBase => "Getting the latest commit",
         WorktreeProgressStage::RunningGit => "Making the copy",
         WorktreeProgressStage::Reconciling => "Checking the result",
         WorktreeProgressStage::Finished => "Recording the outcome",
@@ -875,17 +875,16 @@ mod tests {
             signal: None,
             stdout: Vec::new(),
             stderr: b"fatal: unable to access 'https://git.example.invalid/app.git/'\n".to_vec(),
-            message:
-                "Could not refresh refs/remotes/origin/topic; created from its last fetched commit"
-                    .into(),
+            message: "Couldn't fetch origin/topic, so this starts from the copy fetched earlier"
+                .into(),
             started: true,
         };
         let cached = created_worktree_notice(path, std::slice::from_ref(&warning));
         assert_eq!(cached.severity, NoticeSeverity::Warning);
         assert_eq!(
             cached.message,
-            "Created worktree /repo/.worktrees/topic. Could not refresh refs/remotes/origin/topic; \
-             created from its last fetched commit: fatal: unable to access \
+            "Created worktree /repo/.worktrees/topic. Couldn't fetch origin/topic, so this \
+             starts from the copy fetched earlier: fatal: unable to access \
              'https://git.example.invalid/app.git/'"
         );
         assert_eq!(cached.details, None);
