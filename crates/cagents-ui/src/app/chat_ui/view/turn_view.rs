@@ -2413,7 +2413,8 @@ impl Runtime {
         let quotes = prepared.map_or(&[][..], |prompt| prompt.quotes.as_slice());
         let wordless = prepared.is_some_and(|prompt| prompt.only_quotes());
         let logical =
-            selectable_prose::Logical::new(selection::logical_identity(&item.id, &[2]), 0);
+            selectable_prose::Logical::new(selection::logical_identity(&item.id, &[2]), 0)
+                .of(&item.id);
         let body: Element<'static, Message> = if attachment {
             if let Some(path) = item.content.attached_file() {
                 // A file the agent was handed by its path, such as a

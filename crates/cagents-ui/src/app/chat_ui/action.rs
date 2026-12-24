@@ -578,7 +578,21 @@ pub enum Action {
         Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ),
     Find(Target, String),
+    /// To the next newer match where it says so, or the next older one.
     FindNext(Target, bool),
+    /// The same with an arrow key, which opens the list of matches.
+    FindArrow(Target, bool),
+    /// Takes the match the list is at, or goes on to the next older one.
+    FindEnter(Target),
+    /// Goes to the listed match in this item.
+    FindChoose(Target, String),
+    /// Lists the matches in commands and their output too.
+    FindSteps(Target),
+    FindListScrolled(Target, iced::mouse::ScrollDelta),
+    /// The transcript under Find is drawn at another size.
+    FindRoomChanged(Target, iced::Size, f32),
+    /// It has kept that size for a moment.
+    FindRoomSettled(Target),
     FindAvailable,
     FindRetry(Target),
     FindGroups(Target, u64, u64, u64, Option<find_navigation::RawResult>),
@@ -587,7 +601,7 @@ pub enum Action {
         Target,
         u64,
         find_navigation::whole::Ask,
-        Option<Result<Option<chat::find::Found>, String>>,
+        Option<Result<Option<Box<chat::find::Found>>, String>>,
     ),
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
@@ -616,7 +630,11 @@ pub enum Action {
         find_navigation::DocumentEpoch,
         Option<scroll::LogicalLocation>,
     ),
+    /// Closes Find and stays at the match.
     CloseFind(Target),
+    /// Closes Find and goes back to where the reader was before it moved
+    /// them.
+    LeaveFind(Target),
     Tick,
     /// Time has passed: reread "5 min ago" and the like where one is due.
     RelabelTimes,
@@ -846,6 +864,8 @@ impl Action {
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
             | Self::FindFrom(target, ..)
+            | Self::FindRoomChanged(target, ..)
+            | Self::FindRoomSettled(target)
             | Self::FindHighlight(target, ..)
             | Self::FindHighlighted(target, ..)
             | Self::SelectionRequested(target, ..)
@@ -1128,6 +1148,13 @@ impl Action {
             Self::Files(..) => "Files",
             Self::Find(..) => "Find",
             Self::FindNext(..) => "FindNext",
+            Self::FindArrow(..) => "FindArrow",
+            Self::FindEnter(..) => "FindEnter",
+            Self::FindChoose(..) => "FindChoose",
+            Self::FindSteps(..) => "FindSteps",
+            Self::FindListScrolled(..) => "FindListScrolled",
+            Self::FindRoomChanged(..) => "FindRoomChanged",
+            Self::FindRoomSettled(..) => "FindRoomSettled",
             Self::FindAvailable => "FindAvailable",
             Self::FindRetry(..) => "FindRetry",
             Self::FindGroups(..) => "FindGroups",
@@ -1143,6 +1170,7 @@ impl Action {
             Self::FindIndexed(..) => "FindIndexed",
             Self::FindLocated(..) => "FindLocated",
             Self::CloseFind(..) => "CloseFind",
+            Self::LeaveFind(..) => "LeaveFind",
             Self::Tick => "Tick",
             Self::ClearCopied(..) => "ClearCopied",
             Self::DropHover(..) => "DropHover",
@@ -1242,6 +1270,9 @@ impl Action {
                 | Self::FindGroups(..)
                 | Self::FindWhole(..)
                 | Self::FindFrom(..)
+                // The sensor reports a size once.
+                | Self::FindRoomChanged(..)
+                | Self::FindRoomSettled(..)
                 | Self::FindHighlight(..)
                 | Self::FindHighlighted(..)
                 | Self::FindResume(..)

@@ -2716,6 +2716,10 @@ impl Cagents {
             HistoryNavigation::Seek
             | HistoryNavigation::ContinueSeek
             | HistoryNavigation::Latest => {
+                // On the way back to where they were, not to where they are.
+                if let Some((index, at)) = runtime.find_return() {
+                    return self.seek_history(target, index, Some(at));
+                }
                 let sought = if edge == Some(scroll::Edge::Start) {
                     (runtime.snapshot.history.earlier() > 0).then(|| runtime.history_start())
                 } else {

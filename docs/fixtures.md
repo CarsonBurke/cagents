@@ -143,6 +143,10 @@ Claude Code writes around a tool call, and a one-line answer. A saved page of
 100 records then holds about two exchanges, as in an agent's long working
 session, so opening the conversation shows whether the transcript fills its
 window from further pages without the reader asking.
+`--find-matches` puts "linker" and "memory" in 7 of the person's messages, 9
+answers and the output of 37 commands, over the last few days. Open Find in
+the chat and type `linker memory`: the list has the 16 messages, newest first,
+and its last line offers the 37 in commands and their output.
 The generator writes under `HOME/.claude`; always run it through
 `native-evidence env`, which supplies the private fixture HOME. Stop and
 `save-seed` after setup to reuse exactly the same conversation on both sides.

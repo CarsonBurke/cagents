@@ -2025,6 +2025,33 @@ impl Cagents {
                         .map(cosmic::Action::App),
                 ]);
             }
+            Action::FindArrow(target, forward) => return self.find_arrow(target, forward),
+            Action::FindEnter(target) => return self.find_enter(target),
+            // The list is pressed with the pointer, and the keyboard stays in
+            // the field for the same reason.
+            Action::FindChoose(target, item) => {
+                return Task::batch([
+                    self.find_choose(target, &item),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
+            Action::FindSteps(target) => {
+                return Task::batch([
+                    self.find_steps(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
+            Action::FindListScrolled(target, delta) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.scroll_find_list(delta);
+                }
+            }
+            Action::FindRoomChanged(target, room, list) => {
+                return self.find_room_changed(target, room, list);
+            }
+            Action::FindRoomSettled(target) => return self.find_room_settled(target),
             Action::FindRetry(target) => return self.retry_find(target),
             Action::FindTryAgain(target) => return self.try_whole_find_again(target),
             Action::FindWhole(target, epoch, ask, found) => {
@@ -2071,19 +2098,20 @@ impl Cagents {
             Action::CloseFind(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.keep_find_place();
-                    runtime.find_navigation.cancel_all();
-                    runtime.cancel_find_jump();
-                    runtime.find_navigation.whole.clear();
-                    runtime.restore_find_disclosures();
-                    runtime.find = None;
-                    runtime.refresh_failure_previews();
-                    runtime.find_matches.edit().clear();
+                    runtime.close_find();
                 }
                 return iced::widget::operation::focus(card_control_id(
                     target.card,
                     "chat-composer",
                 ))
                 .map(cosmic::Action::App);
+            }
+            Action::LeaveFind(target) => {
+                return Task::batch([
+                    self.leave_find(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
+                        .map(cosmic::Action::App),
+                ]);
             }
             Action::HistoryNewer(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {

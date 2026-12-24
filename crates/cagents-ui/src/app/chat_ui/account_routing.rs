@@ -399,13 +399,18 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return None;
         };
-        runtime.find.get_or_insert_with(String::new);
+        let target = runtime.target;
         // Find shows its matches in the transcript the viewer covers.
         runtime.dismiss_image_viewer();
-        Some(
-            iced::widget::operation::focus(card_control_id(card, "chat-find"))
+        let field = card_control_id(card, "chat-find");
+        Some(Task::batch([
+            self.open_find(target),
+            // What was searched for last is there to be searched for again,
+            // or to be typed over.
+            iced::widget::operation::focus(field.clone())
+                .chain(iced::widget::operation::select_all(field))
                 .map(cosmic::Action::App),
-        )
+        ]))
     }
 
     pub(super) fn refresh_file_suggestions(
