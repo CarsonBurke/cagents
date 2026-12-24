@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AccountModels, AccountsHistory, AgentSchedule, AgentSettings, AgentsLost, AgentsLostReply,
+    AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
+    AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentsLost, AgentsLostReply,
     ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson,
     AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup,
     AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply,
@@ -180,6 +181,8 @@ fn dispatch(
         }
         Some(AccountsHistory::CAPABILITY) => accounts::history(host, client_id, frame, proof),
         Some(AccountModels::CAPABILITY) => accounts::models(host, client_id, frame, proof),
+        Some(AccountCheck::CAPABILITY) => accounts::check(host, client_id, frame, proof),
+        Some(AccountReport::CAPABILITY) => accounts::report(host, client_id, frame, proof),
         Some(RoutingUsage::CAPABILITY) => accounts::routing_usage(host, client_id, frame, proof),
         Some(crate::workspace_model::arrange::Arrangement::CAPABILITY) => {
             workspace::arrange(host, client_id, frame, proof)
