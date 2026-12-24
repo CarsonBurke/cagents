@@ -672,7 +672,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
             .settle(&mut selected, &account, accounts.catalog(&account).as_ref())
             .map_err(invalid)?
             .iter()
-            .map(|replaced| replaced.sentence(crate::new_agents::Subject::ThisOne))
+            .map(|replaced| replaced.sentence())
             .collect(),
         None => Vec::new(),
     };

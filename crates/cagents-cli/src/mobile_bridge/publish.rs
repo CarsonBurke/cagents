@@ -340,7 +340,7 @@ impl<R: Repository + Change> Steps<'_, R> {
         // The board also names the branch of a pull request that isn't here.
         let Some(branch) = item.head.as_ref().and(item.branch.as_deref()) else {
             return Ok(Err(if item.worktree.is_some() {
-                "This checkout isn't on a branch. Ask its agent to make one."
+                "This worktree isn't on a branch. Ask its agent to make one."
             } else {
                 "This branch isn't on the computer."
             }
@@ -356,18 +356,18 @@ impl<R: Repository + Change> Steps<'_, R> {
         let checked_out = item.worktree.is_some();
         if checked_out {
             if snapshot.status.branch() != Some(branch.as_str()) {
-                return Ok(Err("The checkout is on another branch now.".into()));
+                return Ok(Err("The worktree is on another branch now.".into()));
             }
             if let Some(operation) = &snapshot.operation {
                 return Ok(Err(format!(
-                    "A {} is unfinished in this checkout. Finish it on the computer, or ask its \
+                    "A {} is unfinished in this worktree. Finish it on the computer, or ask its \
                      agent to.",
                     operation.kind.noun()
                 )));
             }
             if snapshot.status.area(ChangeArea::Conflict).next().is_some() {
                 return Ok(Err(
-                    "Files in this checkout have conflicts. Resolve them on the computer, or ask \
+                    "Files in this worktree have conflicts. Resolve them on the computer, or ask \
                      its agent to."
                         .into(),
                 ));

@@ -68,6 +68,7 @@ pub mod markdown_links;
 pub mod notifications_ui;
 pub mod operation_recovery;
 pub mod pdf_viewer;
+pub mod picture_grid;
 pub mod project_search;
 pub mod prompt_answering_ui;
 pub mod pull_request_observations;

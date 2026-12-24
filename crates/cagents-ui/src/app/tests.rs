@@ -19055,6 +19055,46 @@ pub(super) fn deletable_worktree_app() -> (Cagents, tempfile::TempDir, ProjectId
     (app, directory, project, worktree)
 }
 
+/// The question about a worktree says what stops: a terminal's program does,
+/// while a chat that is at rest only closes and isn't worth a line.
+#[test]
+fn deleting_a_worktree_says_what_closes_only_when_a_terminal_would() {
+    use crate::worktree_deletion::{Session, SessionKind};
+    use worktree_deletion::Answer;
+    let renderer = headless_renderer();
+    for (kind, line) in [
+        (SessionKind::Chat, None),
+        (
+            SessionKind::Terminal,
+            Some("This closes 1 terminal in this worktree."),
+        ),
+    ] {
+        let (mut app, _directory, project_id, worktree_id) = deletable_worktree_app();
+        let _ = app.update(Message::Sidebar(SidebarAction::ProjectCommand {
+            project_id,
+            worktree_id: Some(worktree_id),
+            command: sidebar::ProjectCommand::Delete,
+        }));
+        let Answer::Reviewed(review) = Answer::clean() else {
+            unreachable!()
+        };
+        let mut review = std::sync::Arc::unwrap_or_clone(review);
+        review.sessions = vec![Session {
+            id: crate::model::TerminalId::new(),
+            kind,
+            working: false,
+        }];
+        app.project_ui
+            .answer_deletion_check(worktree_id, Answer::Reviewed(std::sync::Arc::new(review)));
+        let labels = dialog_labels(&app, &renderer);
+        assert_eq!(
+            labels.iter().find(|label| label.starts_with("This closes")),
+            line.map(str::to_owned).as_ref(),
+            "{labels:?}"
+        );
+    }
+}
+
 /// "Delete worktree…" is a request for a confirmation, and a confirmation
 /// nobody can answer is the same as no command at all: the dialog the
 /// runtime mounts has to carry the question and its confirming button,
@@ -20245,6 +20285,7 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                 &app.sidebar_model.external_editors,
                 None,
                 None,
+                false,
                 false,
                 &app.settings.keyboard_shortcuts,
             ),

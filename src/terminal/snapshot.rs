@@ -202,9 +202,38 @@ pub struct ScrollSnapshot {
     pub alternate_screen: bool,
     pub mouse_tracking: bool,
     pub bracketed_paste: bool,
+    /// Rows dropped from the front of the history since the terminal started.
+    /// `offset` and `total` count from the oldest row still kept, so they name
+    /// other text once one is dropped; adding this makes a row's name last.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_pruned_rows",
+        deserialize_with = "pruned_rows"
+    )]
+    pub pruned: u64,
+}
+
+/// Reads the dropped rows, which a source from before
+/// [`TERMINAL_PRUNED_ROWS`](crate::terminal_ipc::TERMINAL_PRUNED_ROWS) never
+/// encodes.
+fn pruned_rows<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    if crate::terminal_ipc::decoding_before(crate::terminal_ipc::TERMINAL_PRUNED_ROWS) {
+        return Ok(0);
+    }
+    serde::Deserialize::deserialize(deserializer)
 }
 
 impl ScrollSnapshot {
+    /// The lasting name of the first row in view.
+    pub fn top(self) -> u64 {
+        self.pruned.saturating_add(self.offset)
+    }
+
+    /// The lasting name the next row after the grid would have.
+    pub fn end(self) -> u64 {
+        self.pruned.saturating_add(self.total)
+    }
+
     pub fn max_offset(self) -> u64 {
         self.total.saturating_sub(self.len)
     }
@@ -371,5 +400,39 @@ mod tests {
         assert!(!CellText::new("é").is_narrow_ascii());
         assert!(!CellText::new("\u{1f1fa}\u{1f1f8}").is_narrow_ascii());
         assert!(!CellText::new("\t").is_narrow_ascii());
+    }
+
+    #[test]
+    fn an_older_peer_neither_gets_nor_sends_the_dropped_rows() {
+        use crate::terminal_ipc::{TERMINAL_PRUNED_ROWS, decoding_from, encoding_for};
+        const OLDER: u16 = TERMINAL_PRUNED_ROWS - 1;
+        let scroll = ScrollSnapshot {
+            total: 90,
+            offset: 40,
+            len: 24,
+            pruned: 700,
+            ..ScrollSnapshot::default()
+        };
+        // What follows shows that neither side lost its place.
+        let next = 42u8;
+        let sent = encoding_for(OLDER, || postcard::to_allocvec(&(scroll, next))).unwrap();
+        let read: (ScrollSnapshot, u8) =
+            decoding_from(OLDER, || postcard::from_bytes(&sent)).unwrap();
+        assert_eq!(
+            read,
+            (
+                ScrollSnapshot {
+                    pruned: 0,
+                    ..scroll
+                },
+                next
+            )
+        );
+
+        let sent = postcard::to_allocvec(&(scroll, next)).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<(ScrollSnapshot, u8)>(&sent).unwrap(),
+            (scroll, next)
+        );
     }
 }

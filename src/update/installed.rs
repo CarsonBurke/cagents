@@ -1732,7 +1732,7 @@ pub(super) fn observe_installed_source_for_test(
     observe_installed_source(layout, root, staged, policy)
 }
 
-const WAITING_FOR_STARTUP: &str = "Restoring sessions is taking longer. Saved windows will reopen after terminal startup settles.";
+const WAITING_FOR_STARTUP: &str = "Restoring chats and terminals is taking longer. Saved windows will reopen after terminal startup settles.";
 
 fn wait_for_daemon_start(
     command: &mut Command,
@@ -2902,14 +2902,14 @@ exit 1"#,
         );
         assert_eq!(
             startup_failure(&failure.error, Some(&reason), false).to_string(),
-            "The matched daemon startup command failed (exit status: 1). It reported: could not \
+            "The matched background service startup command failed (exit status: 1). It reported: could not \
              verify the running cagents daemon: daemon response deadline expired. Check cagents \
              daemon status before retrying the update."
         );
         assert_eq!(
             startup_failure(&failure.error, Some(&reason), true).to_string(),
             "The installed version's background service is running, but its startup command did \
-             not confirm it. The matched daemon startup command failed (exit status: 1). It \
+             not confirm it. The matched background service startup command failed (exit status: 1). It \
              reported: could not verify the running cagents daemon: daemon response deadline \
              expired. Check cagents daemon status before retrying the update."
         );

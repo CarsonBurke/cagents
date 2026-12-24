@@ -960,7 +960,7 @@ fn rollback_waits_for_an_unsaved_window_and_never_kills_it() {
     assert_eq!(
         error.to_string(),
         format!(
-            "Window second (pid {pid}) is still closing, so the terminal service was not restarted. To continue now, end it: kill {pid}, then run: cagents daemon start"
+            "Window second (pid {pid}) is still closing, so the background service was not restarted. To continue now, end it: kill {pid}, then run: cagents daemon start"
         )
     );
     assert_eq!(

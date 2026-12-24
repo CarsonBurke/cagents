@@ -1388,7 +1388,7 @@ impl Bridge {
                 let slot = Slot::take(
                     &self.limit_slot,
                     1,
-                    "Another conversation is still being asked to go on; try again shortly.",
+                    "Another chat is still being asked to go on; try again shortly.",
                 )?;
                 self.apart(id, "mobile-limit", slot, move |control, _| {
                     usage::change_wait(control, session, change)
@@ -1812,7 +1812,7 @@ fn unconfirmed_answer(error: ControlError) -> api::Error {
             open_url: None,
             code: api::ErrorCode::OutcomeUnknown,
             message: format!(
-                "The computer's cagents background service didn't say whether the session took the answer: {error}"
+                "The computer's cagents background service didn't say whether the chat took the answer: {error}"
             ),
         },
     }
@@ -1855,7 +1855,7 @@ fn not_found(message: &str) -> api::Error {
 fn parse_session(session: &str) -> Result<TerminalId, Failure> {
     session
         .parse()
-        .map_err(|_| Failure::Refused(not_found("No such session.")))
+        .map_err(|_| Failure::Refused(not_found("No such chat or terminal.")))
 }
 
 /// A request, or the error that answers a line that isn't one: its `id`

@@ -5206,7 +5206,7 @@ fn a_busy_refusal_of_a_removal_keeps_the_account() {
     let entries = app.notices.recent().collect::<Vec<_>>();
     assert!(
         matches!(entries.as_slice(), [entry] if entry.notice.severity == NoticeSeverity::Warning
-            && entry.notice.message == format!("The cagents daemon was busy finishing another operation, so {name} was not removed. Try again in a moment.")),
+            && entry.notice.message == format!("The background service was busy finishing another operation, so {name} was not removed. Try again in a moment.")),
         "{:?}",
         notice_messages(&app)
     );
@@ -5492,18 +5492,18 @@ fn a_busy_refusal_repeats_a_sign_in_request_without_spending_attempts() {
         (
             LoginPhase::Settling,
             LoginPhase::SaveWaiting,
-            "The cagents daemon was busy finishing another operation, so the new Claude Code account was not saved yet. cagents will try again.",
+            "The background service was busy finishing another operation, so the new Claude Code account was not saved yet. cagents will try again.",
         ),
         (
             LoginPhase::Discarding,
             LoginPhase::DiscardWaiting,
-            "The cagents daemon was busy finishing another operation, so the unfinished Claude Code sign-in was not discarded yet. cagents will try again.",
+            "The background service was busy finishing another operation, so the unfinished Claude Code sign-in was not discarded yet. cagents will try again.",
         ),
         // Cancelled while its browser callback was blocked.
         (
             LoginPhase::CallbackBlocked,
             LoginPhase::DiscardWaiting,
-            "The cagents daemon was busy finishing another operation, so the unfinished Claude Code sign-in was not discarded yet. cagents will try again.",
+            "The background service was busy finishing another operation, so the unfinished Claude Code sign-in was not discarded yet. cagents will try again.",
         ),
     ] {
         let mut app = context_inspector_test_app(false);
@@ -6120,7 +6120,7 @@ fn a_busy_refusal_of_a_link_keeps_the_form() {
     assert_eq!(
         notice_messages(&app),
         [
-            "The cagents daemon was busy finishing another operation, so the account home was not added. Try again in a moment."
+            "The background service was busy finishing another operation, so the account home was not added. Try again in a moment."
         ]
     );
 }

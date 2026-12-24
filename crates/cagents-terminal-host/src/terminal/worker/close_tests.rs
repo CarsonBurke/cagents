@@ -1050,8 +1050,10 @@ fn assert_cleanup_obligation_retained(redirect_job_io: bool) {
 fn unconfirmed_child_cleanup(event: &TerminalEvent) -> bool {
     matches!(
         event,
-        TerminalEvent::Error { operation: "wait for child", message }
-            if message == "Terminal process cleanup remains unconfirmed"
+        TerminalEvent::Error {
+            operation: "wait for child" | "wait for processes left running",
+            message,
+        } if message == "Terminal process cleanup remains unconfirmed"
     )
 }
 
@@ -1419,6 +1421,16 @@ fn retained_natural_cleanup_with_redirected_job_asks_then_stops_it() {
         !job.0.wait_for_exit(Duration::ZERO).unwrap(),
         "the redirected job must still run once NaturalCleanup is parked"
     );
+    let reported = shell
+        .terminal
+        .events()
+        .try_iter()
+        .filter_map(|event| match event {
+            TerminalEvent::Error { operation, .. } => Some(operation),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reported, ["wait for processes left running"]);
     assert_eq!(
         shell.terminal.close_checked(false),
         TerminalCloseResult::Active

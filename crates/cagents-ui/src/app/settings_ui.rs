@@ -21,9 +21,6 @@ pub(super) struct State {
     /// confirms first like every other destructive action in the shell.
     pub(super) reset_confirm: bool,
     pub(super) reset_keyboard_nav: Option<bool>,
-    /// The permission modes this computer's policy lets each agent's new
-    /// chats start in, once read ([`Message::StartableModesRead`]).
-    pub(super) startable_modes: BTreeMap<crate::agent::Provider, Vec<String>>,
 }
 
 impl State {
@@ -41,7 +38,6 @@ impl State {
             save_error: None,
             reset_confirm: false,
             reset_keyboard_nav: None,
-            startable_modes: BTreeMap::new(),
         }
     }
 
@@ -717,14 +713,6 @@ impl Cagents {
                 testing_notification: self.notification_ui.testing,
                 dictation: self.dictation_settings(),
                 workspace_width: self.workspace.viewport_width(),
-                // Another page doesn't show them, so it doesn't gather them.
-                new_chats: if self.settings_ui.category == SettingsCategory::NativeChat
-                    || !self.settings_ui.search.trim().is_empty()
-                {
-                    self.new_chats_settings()
-                } else {
-                    Default::default()
-                },
             },
         )
         .map(message)
@@ -764,7 +752,6 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::InstallDictationModel(id) => Message::ChatUi(chat_ui::Action::DictationInstall(id)),
         Action::FilterByKey => Message::Palette(palette_ui::Action::FilterKey),
         Action::RecordShortcut(field) => Message::Palette(palette_ui::Action::Record(field)),
-        Action::NewChats(change) => Message::NewChats(change),
     }
 }
 
