@@ -1458,13 +1458,29 @@ impl SidebarProject {
     /// shows that, as any other project does: the window's banner names the
     /// outage once, and the listing comes up to date by itself once the
     /// device answers. Only one with nothing to show says it waits.
+    ///
+    /// Likewise a project that could not be read but still holds channels or
+    /// open panes lists them, under its [`Self::read_failure`]: they are the
+    /// person's work, whatever became of the folder. Its checkouts alone keep
+    /// nothing worth listing, since they are what could not be read.
     pub fn stand_in(&self) -> Option<StandIn<'_>> {
         if let Some(device) = self.awaiting.as_deref() {
             let listed =
                 !self.worktrees.is_empty() || !self.channels.is_empty() || !self.panes.is_empty();
             return (!listed).then_some(StandIn::Waiting(device));
         }
-        self.unreachable.as_deref().map(StandIn::Unreadable)
+        if !self.channels.is_empty() || !self.panes.is_empty() {
+            return None;
+        }
+        self.read_failure().map(StandIn::Unreadable)
+    }
+
+    /// Why the project's own read failed, which its row says with the way to
+    /// read it again. `None` during an outage the window's banner names.
+    pub fn read_failure(&self) -> Option<&str> {
+        self.unreachable
+            .as_deref()
+            .filter(|_| self.awaiting.is_none())
     }
 
     pub fn new(

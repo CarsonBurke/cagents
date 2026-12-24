@@ -15688,16 +15688,6 @@ fn a_repository_with_nothing_under_its_heading_opens() {
 fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
     let renderer = headless_renderer();
     let mut entry = project();
-    entry.channels.push(SidebarChannel::new(
-        ChannelId::from_uuid(Uuid::from_u128(20)),
-        "Investigate login".into(),
-        false,
-        None,
-        true,
-        1,
-        true,
-        1,
-    ));
     entry.unreachable = Some("fatal: not a git repository".into());
     let reload = project_heading_action(&entry, true).unwrap();
     let remove = SidebarAction::ProjectCommand {
@@ -15737,6 +15727,109 @@ fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
             "compact {compact}: no accessible name reports the failure: {names:?}"
         );
     }
+}
+
+/// The folder going away takes none of the person's work with it: the
+/// project's channels and open panes stay listed, and reachable by keyboard,
+/// under the reason and its two ways out (#1114).
+#[test]
+fn an_unreadable_project_lists_its_channels_and_panes_under_the_reason() {
+    let renderer = headless_renderer();
+    let mut entry = display_project();
+    let id = entry.id;
+    let pane = CardId::from_uuid(Uuid::from_u128(93));
+    entry.panes.push(SidebarCard::new(
+        pane,
+        "Fix login".into(),
+        false,
+        None,
+        AttentionSummary::default(),
+    ));
+    entry.unreachable = Some("No folder found at /repo/cagents".into());
+    assert_eq!(entry.stand_in(), None);
+    let retry = SidebarAction::RefreshProject {
+        project_id: id,
+        repository: entry.repository.clone(),
+    };
+    let remove = SidebarAction::ProjectCommand {
+        project_id: id,
+        worktree_id: None,
+        command: ProjectCommand::Remove,
+    };
+    let channels = [entry.channels[0].id, entry.channels[1].id].map(SelectionRow::Channel);
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    let mut state = SidebarState::default();
+    state.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Hidden);
+    let fold = project_heading_action(&model.projects[0], state.nav.shows_checkouts(id)).unwrap();
+    assert_ne!(fold, retry);
+
+    let rows = visible_selection_rows(&model, &state, false);
+    assert_eq!(rows[0], SelectionRow::Project(id));
+    for row in channels.into_iter().chain([SelectionRow::Card(pane)]) {
+        assert!(rows.contains(&row), "{row:?} is out of reach: {rows:?}");
+    }
+    for compact in [false, true] {
+        let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
+        assert!(actions.contains(&fold), "compact {compact}: {actions:?}");
+        // The rail offers both from the chip's context menu.
+        for action in [&retry, &remove] {
+            assert_eq!(
+                actions.contains(action),
+                !compact,
+                "compact {compact}: {actions:?}"
+            );
+        }
+        let names = accessible_names(&renderer, body(&model, &state, compact, false));
+        assert!(
+            names.iter().any(|name| name
+                .contains("Couldn’t read this project. No folder found at /repo/cagents.")),
+            "compact {compact}: {names:?}"
+        );
+    }
+    let reason = "Couldn’t read this project. No folder found at /repo/cagents.";
+    let texts = drawn_texts(project_list(&model, &state, false, false), 320.0);
+    let y = |label: &str| {
+        texts
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("{label} is not drawn: {texts:?}"))
+            .1
+            .y
+    };
+    assert!(y("Cagents") < y(reason) && y(reason) < y("Try again"));
+    for row in ["Planning", "Review", "Fix login"] {
+        assert!(y("Try again") < y(row), "{row} is above the reason");
+    }
+
+    // A read under way withholds only the retry.
+    model.projects[0].reloading = true;
+    let actions = frame_enter_presses(&renderer, body(&model, &state, false, false));
+    assert!(!actions.contains(&retry) && actions.contains(&remove));
+    model.projects[0].reloading = false;
+
+    // Folding puts away the rows and keeps the reason.
+    state.apply(&SidebarAction::ToggleProject(id));
+    assert_eq!(
+        visible_selection_rows(&model, &state, false),
+        [SelectionRow::Project(id)]
+    );
+    let texts = drawn_texts(project_list(&model, &state, false, false), 320.0);
+    assert!(texts.iter().any(|(text, _)| text == reason), "{texts:?}");
+    state.apply(&SidebarAction::ToggleProject(id));
+
+    // A search finds a pane of it, and the Attention list keeps the project
+    // though none of its rows needs anyone.
+    state.apply(&SidebarAction::SearchChanged("Fix login".into()));
+    assert_eq!(
+        visible_selection_rows(&model, &state, false),
+        [SelectionRow::Project(id), SelectionRow::Card(pane)]
+    );
+    state.apply(&SidebarAction::SearchChanged(String::new()));
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    assert_eq!(
+        visible_selection_rows(&model, &state, false),
+        [SelectionRow::Project(id)]
+    );
 }
 
 /// A shared project this computer has not read yet is drawn as an
@@ -20776,14 +20869,14 @@ fn progress_hold_fixture() -> (SidebarModel, SidebarState, SelectionRow) {
 }
 
 #[test]
-fn an_unreachable_project_loses_its_held_progress_rows() {
+fn an_unreadable_projects_working_panes_stay_in_the_attention_list() {
     let (mut model, mut state, row) = progress_hold_fixture();
     state.hover_list(&model, false, true);
     assert!(visible_selection_rows(&model, &state, false).contains(&row));
 
-    model.projects[0].unreachable = Some("Device did not answer".into());
-    assert!(!visible_selection_rows(&model, &state, false).contains(&row));
-    assert!(in_progress_rows(&model, &state, false).is_empty());
+    model.projects[0].unreachable = Some("No folder found at /repo/cagents".into());
+    assert!(visible_selection_rows(&model, &state, false).contains(&row));
+    assert!(!in_progress_rows(&model, &state, false).is_empty());
 }
 
 #[test]
