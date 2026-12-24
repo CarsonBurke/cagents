@@ -18,7 +18,7 @@
 //!    one-time line, and [`Pairing::finish`] ends it otherwise. Neither file
 //!    this module writes allows a phone anything by itself.
 //!
-//! The desktop is the only writer of `authorized_keys`; see
+//! Only cagents itself, for the person, writes these lines; see
 //! [`AuthorizedKeys`] for how it changes that file.
 
 use std::{
