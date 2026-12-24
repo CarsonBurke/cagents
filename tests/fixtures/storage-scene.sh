@@ -1,6 +1,9 @@
 #!/bin/bash
 # What a person can still do while the disk is full, or answers nobody, and
-# what the window says meanwhile: storage-scene.sh [full|stalled]
+# what the window says meanwhile: storage-scene.sh [full|stalled|opening]
+#
+# With `opening` the window and its daemon end first, and cagents is opened on
+# a disk that is already full, then once there is room again.
 #
 # Runs in a native-evidence session, whose daemon it replaces with one that
 # storage-fault.c stands before. What commands said is in logs/storage-*.txt.
@@ -94,6 +97,57 @@ done
 press 'Open channel Release checks'
 sleep 2
 look ready
+if [ "${1:-}" = opening ]; then
+    evidence drive type 'A draft from before' >/dev/null || :
+    sleep 4
+    python3 -I - "$runtime" "$CAGENTS_EVIDENCE_TASK/storage-window" <<'PY'
+import os, pickle, sys
+runtime, saved = sys.argv[1:]
+wanted = f"XDG_RUNTIME_DIR={runtime}".encode()
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        environ = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
+        exe = os.readlink(f"/proc/{pid}/exe")
+        if os.path.basename(exe) == "cagents-ui" and wanted in environ:
+            arguments = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")[:-1]
+            pickle.dump((exe, arguments, environ, os.readlink(f"/proc/{pid}/cwd")), open(saved, "wb"))
+            break
+    except OSError:
+        continue
+else:
+    sys.exit("no window runs in this session")
+PY
+    evidence nested niri msg action close-window >/dev/null
+    sleep 2
+    evidence cli daemon stop-for-rebuild --including-subagents >>"$said" 2>&1 || :
+    sleep 2
+    echo full >"$marker"
+    # Not through `relaunch`, which ends the session when no window comes.
+    python3 -I - "$CAGENTS_EVIDENCE_TASK/storage-window" "$CAGENTS_EVIDENCE_TASK/storage-fault.so" "$CAGENTS_EVIDENCE_TASK/logs/storage-window.log" <<'PY'
+import pickle, subprocess, sys
+saved, library, log = sys.argv[1:]
+exe, arguments, environ, cwd = pickle.load(open(saved, "rb"))
+env = dict(e.split(b"=", 1) for e in environ if b"=" in e)
+env[b"LD_PRELOAD"] = library.encode()
+subprocess.Popen(arguments, executable=exe, env=env, cwd=cwd, start_new_session=True,
+                 stdin=subprocess.DEVNULL, stdout=open(log, "a"), stderr=subprocess.STDOUT)
+PY
+    sleep 20
+    look opening-full
+    say agent list
+    press 'Retry'
+    sleep 15
+    look opening-retried
+    rm -f -- "$marker"
+    sleep 3
+    press 'Retry'
+    sleep 15
+    look opening-back
+    press 'Open channel Release checks'
+    look opening-channel
+    say agent list
+    exit
+fi
 for word in ${1:-full stalled}; do
     printf '\n======== %s\n' "$word" >>"$said"
     echo "$word" >"$marker"
