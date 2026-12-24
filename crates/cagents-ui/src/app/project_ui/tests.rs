@@ -4369,4 +4369,5 @@ fn a_deletion_says_which_agents_it_stops() {
             Some("1 agent is still working and will be stopped.")
         )
     );
+    assert!(!sessions.terminals, "no terminal's program stops with them");
 }

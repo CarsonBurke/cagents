@@ -461,8 +461,17 @@ pub(super) fn deletes_branch_by_default(review: &Review) -> bool {
     review.merged_pull_request.is_some() && landed_branch(review).is_some()
 }
 
-/// `branch_offered` leaves the branch to the control that asks about it.
-pub(super) fn consequences(review: &Review, branch_offered: bool) -> Consequences {
+/// Where a worktree's consequences are told.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Telling {
+    /// In the question about it alone, which keeps what stays to one line.
+    /// `branch_offered` leaves the branch to the control that asks about it.
+    Alone { branch_offered: bool },
+    /// In a group's list, which tells the worktrees apart.
+    Listed,
+}
+
+pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
     let mut said = Consequences::default();
     let inspection = match &review.content {
         Content::Inspected(inspection) => inspection,
@@ -491,39 +500,73 @@ pub(super) fn consequences(review: &Review, branch_offered: bool) -> Consequence
             },
         )
         .flatten();
-    let unpushed = review
-        .unpushed
-        .filter(|commits| *commits > 0 && landed.is_none())
-        .map(|commits| count(commits as usize, "commit", "commits"));
-    said.kept
-        .extend(match (&inspection.branch, landed, unpushed) {
-            (Some(_), Some(landed), _) if branch_offered => Some(format!("Its work is {landed}.")),
-            (Some(branch), Some(landed), _) => Some(format!(
-                "Its work is {landed}. The branch {branch} is kept."
-            )),
-            (Some(branch), None, Some(commits)) => Some(format!(
-                "The branch {branch} is kept, with {commits} not pushed."
-            )),
-            (Some(branch), None, None) => Some(format!("The branch {branch} is kept.")),
-            (None, Some(landed), _) => Some(format!("Its work is {landed}.")),
-            (None, None, _) => None,
-        });
-    if let Verdict::Unsaved { unreachable, .. } = inspection.verdict {
-        let mut saved = [
-            (inspection.staged, "staged change", "staged changes"),
-            (inspection.modified, "changed file", "changed files"),
-            (inspection.untracked, "new file", "new files"),
-        ]
-        .into_iter()
-        .filter(|(n, _, _)| *n > 0)
-        .map(|(n, one, many)| count(n as usize, one, many))
-        .collect::<Vec<_>>();
-        if unreachable {
-            saved.push("commits that are on no branch".to_owned());
+    match telling {
+        Telling::Alone { branch_offered } => {
+            // What a snapshot keeps that the branch doesn't.
+            let saved = match inspection.verdict {
+                Verdict::Unsaved { unreachable, .. } => {
+                    let changes =
+                        inspection.staged + inspection.modified + inspection.untracked > 0;
+                    match (changes, unreachable) {
+                        (true, true) => Some("changes and commits that are on no branch"),
+                        (true, false) => Some("changes"),
+                        (false, true) => Some("commits that are on no branch"),
+                        (false, false) => None,
+                    }
+                }
+                _ => None,
+            };
+            // One line for all that stays.
+            said.kept.extend(match (&inspection.branch, landed, saved) {
+                // Why it is offered; the control beside this asks about the
+                // branch.
+                (Some(_), Some(landed), None) if branch_offered => {
+                    Some(format!("Its work is {landed}."))
+                }
+                (Some(branch), _, Some(saved)) => Some(format!(
+                    "The branch {branch} is kept, and the {saved} are saved in a Git snapshot."
+                )),
+                (Some(branch), _, None) => Some(format!("The branch {branch} is kept.")),
+                (None, _, Some(saved)) => Some(format!("The {saved} are saved in a Git snapshot.")),
+                (None, Some(landed), None) => Some(format!("Its work is {landed}.")),
+                (None, None, None) => None,
+            });
         }
-        if !saved.is_empty() {
+        Telling::Listed => {
+            let unpushed = review
+                .unpushed
+                .filter(|commits| *commits > 0 && landed.is_none())
+                .map(|commits| count(commits as usize, "commit", "commits"));
             said.kept
-                .push(format!("Saved in a Git snapshot first: {}.", listed(saved)));
+                .extend(match (&inspection.branch, landed, unpushed) {
+                    (Some(branch), Some(landed), _) => Some(format!(
+                        "Its work is {landed}. The branch {branch} is kept."
+                    )),
+                    (Some(branch), None, Some(commits)) => Some(format!(
+                        "The branch {branch} is kept, with {commits} not pushed."
+                    )),
+                    (Some(branch), None, None) => Some(format!("The branch {branch} is kept.")),
+                    (None, Some(landed), _) => Some(format!("Its work is {landed}.")),
+                    (None, None, _) => None,
+                });
+            if let Verdict::Unsaved { unreachable, .. } = inspection.verdict {
+                let mut saved = [
+                    (inspection.staged, "staged change", "staged changes"),
+                    (inspection.modified, "changed file", "changed files"),
+                    (inspection.untracked, "new file", "new files"),
+                ]
+                .into_iter()
+                .filter(|(n, _, _)| *n > 0)
+                .map(|(n, one, many)| count(n as usize, one, many))
+                .collect::<Vec<_>>();
+                if unreachable {
+                    saved.push("commits that are on no branch".to_owned());
+                }
+                if !saved.is_empty() {
+                    said.kept
+                        .push(format!("Saved in a Git snapshot first: {}.", listed(saved)));
+                }
+            }
         }
     }
     let names = |all: &[String]| named(&all.iter().map(String::as_str).collect::<Vec<_>>(), 0);
@@ -663,6 +706,8 @@ pub(super) fn stopped_agents(names: &[&str], working: usize) -> Option<String> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct ClosedSessions {
     pub(super) closed: Option<String>,
+    /// Whether terminals are among them, whose programs stop with them.
+    pub(super) terminals: bool,
     /// The agents among them it stops in the middle of a turn.
     pub(super) stopped: Option<String>,
 }
@@ -727,6 +772,7 @@ impl Cagents {
         ClosedSessions {
             closed: (!parts.is_empty())
                 .then(|| format!("This closes {} in {place}.", listed(parts))),
+            terminals: terminals > 0,
             stopped: stopped_agents(&names, working.len()),
         }
     }
