@@ -956,7 +956,7 @@ impl Cagents {
     /// always tracks focus; live-pane catch-up runs when [`State::watching`]
     /// transitions from inactive to active (which is focus regain on
     /// compositors that supply no occlusion signal).
-    fn main_window_focus_changed(&mut self, focused: bool) -> Task<Message> {
+    pub(super) fn main_window_focus_changed(&mut self, focused: bool) -> Task<Message> {
         let regained_focus = focused && !self.refresh_ui.focused;
         let was_watching = self.refresh_ui.watching();
         let mut palette = Task::none();
@@ -996,6 +996,10 @@ impl Cagents {
         }
         if regained_watching {
             tasks.push(self.catch_up_watching());
+        } else if regained_focus && self.start_page_lists_agents() {
+            // An agent installed or signed in to from a terminal beside the
+            // window, which stayed in view all along.
+            tasks.push(self.accounts_watching_regained());
         }
         Task::batch(tasks)
     }
@@ -1004,7 +1008,7 @@ impl Cagents {
     /// Keeps live panes watching while visible on screen even if unfocused,
     /// stops watching when covered/minimized/suspended, and catches up when
     /// the window becomes visible again.
-    fn main_window_occlusion_changed(&mut self, occluded: bool) -> Task<Message> {
+    pub(super) fn main_window_occlusion_changed(&mut self, occluded: bool) -> Task<Message> {
         let was_watching = self.refresh_ui.watching();
         self.refresh_ui.occluded = Some(occluded);
         let now_watching = self.refresh_ui.watching();

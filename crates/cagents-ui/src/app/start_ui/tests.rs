@@ -307,6 +307,30 @@ fn a_look_for_an_installed_agent_waits_for_the_one_before() {
     assert_eq!(app.watch_for_installed().units(), 0);
 }
 
+/// Someone who installs an agent or signs in from a terminal beside the window
+/// comes back to a page that has looked again, though it was never covered.
+#[test]
+fn coming_back_to_a_window_in_view_looks_for_agents_again() {
+    let come_back = |app: &mut Cagents| {
+        drop(app.main_window_focus_changed(false));
+        drop(app.main_window_focus_changed(true));
+        // A look under way holds back the next.
+        app.watch_for_installed().units() == 0
+    };
+    let mut app = app_with(&[]);
+    app.refresh_ui.focused = true;
+    drop(app.main_window_occlusion_changed(false));
+    assert!(app.start_page_lists_agents());
+    assert!(come_back(&mut app));
+
+    // Elsewhere, going back and forth costs nothing.
+    let mut app = context_inspector_test_app(true);
+    app.refresh_ui.focused = true;
+    drop(app.main_window_occlusion_changed(false));
+    assert!(!app.start_page_lists_agents());
+    assert!(!come_back(&mut app));
+}
+
 /// Where the person chose a terminal to open first, an agent becoming ready
 /// starts no conversation on its own.
 #[test]
