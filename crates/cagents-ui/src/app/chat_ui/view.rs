@@ -21,7 +21,6 @@ use model_picker::*;
 pub(super) use model_picker::{
     MODEL_LIST, advertised_default, default_display_parts, effort_label, model_choice_label,
 };
-pub(super) use request_plan::pinned_plan;
 use request_plan::*;
 pub(super) use request_view::{RequestCard, RequestSurface, highlighted_answer};
 pub(super) use schedule::{ScheduleStop, stop_prompt};

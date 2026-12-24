@@ -163,7 +163,7 @@ impl Runtime {
     /// installed snapshot's plan was pinned. Uses the host's `plan_turn` when
     /// reported, falling back to local change tracking for older daemons.
     pub(in crate::app) fn observe_plan(&mut self, snapshot: &Snapshot) -> bool {
-        let pinned = view::pinned_plan(&self.snapshot, self.plan_turn).is_some();
+        let pinned = self.snapshot.pinned_plan(self.plan_turn).is_some();
         if let Some(turn) = snapshot.plan_turn {
             self.plan_turn = turn;
         } else if snapshot.plan != self.snapshot.plan {
@@ -596,7 +596,7 @@ impl Runtime {
                 .collect();
         }
         let turns = (grouping_dirty
-            || plan_was_pinned != view::pinned_plan(&snapshot, self.plan_turn).is_some()
+            || plan_was_pinned != snapshot.pinned_plan(self.plan_turn).is_some()
             || working_on_newest(&self.snapshot) != working_on_newest(&snapshot)
             || !turn::same_structure(&self.snapshot.items, &snapshot.items)
             || !same_agents(&self.snapshot.subagents, &snapshot.subagents))
