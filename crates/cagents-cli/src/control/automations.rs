@@ -391,6 +391,13 @@ fn detail_human(
         }
     }
     lines.extend(skipped_occurrences_human(firing, now_ms));
+    if let (cagents::automations::FiringState::Waiting, Some(agent)) = (firing.state, firing.agent)
+    {
+        lines.push(super::format::hint(&[(
+            format!("{} agent requests {agent}", super::format::program()),
+            "lists what it asks",
+        )]));
+    }
     lines.join("\n")
 }
 
@@ -769,6 +776,20 @@ mod tests {
         assert_eq!(
             detail_human(&routed, Some(&result), 120_000),
             "00000000-0000-0000-0000-000000000001\tFinished\nRan on claude/system, the default account for its project.\nAll checks passed"
+        );
+        let asking = Uuid::from_u128(4);
+        let waiting = Firing {
+            state: FiringState::Waiting,
+            agent: Some(asking.into()),
+            account: None,
+            ..routed
+        };
+        let shown = detail_human(&waiting, None, 120_000);
+        assert!(
+            shown.ends_with(&format!(
+                "\nhint: `cagents agent requests {asking}` lists what it asks"
+            )),
+            "{shown}"
         );
     }
 

@@ -2364,6 +2364,17 @@ fn handles_are_lengthened_until_they_are_unique() {
     ];
     let handles = Handles::among(&summaries, &[]);
     assert_eq!(handles.name(summaries[0].agent.id), "abcdef00-0");
+    // What a command prints about an agent, it takes back: a prefix of one the
+    // caller can list, and otherwise the whole ID.
+    let unlisted = AgentId::from(uuid::Uuid::from_u128(0xabcdef99 << 96));
+    for agent in [summaries[0].agent.id, unlisted] {
+        let name = handles.about(agent, Some(&summaries)).name(agent);
+        let read = resolve(&summaries, &name).unwrap();
+        assert!(
+            read == Some(Handle::Agent(agent)) || (read.is_none() && name == agent.to_string()),
+            "{name} was read as {read:?}"
+        );
+    }
     let alone = Handles::among(&[], &["abcdef00-0000-4000-8000-000000000001".into()]);
     assert_eq!(alone.name(summaries[0].agent.id), "abcdef00");
 }

@@ -74,6 +74,11 @@ column shows each directory relative to it, leaving it out when every agent
 works in the checkout itself. Agents from several projects get a PROJECT
 column and full directories instead.
 
+You can also read and answer an agent one of your automations started: `agent
+status`, `requests` and `answer` take the ID that `cagents automation run` or
+`cagents work steward` gives while a run waits for you. Stop its run with `cagents automation cancel`. An
+agent can answer only the agents it started.
+
 A run that needs something from you adds a `hint:` line to the output of
 `spawn`, `send`, `status` and `wait`, after the run's notes and before its
 result: `agent requests` while it waits for input, and `transcript` after it
