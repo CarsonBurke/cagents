@@ -1654,6 +1654,97 @@ fn recorded_selected_child_actions_preserve_disclosure_of_colliding_parent() {
     assert!(inspect(runtime).contains("Distinct parent reasoning"));
 }
 
+/// Notices and more of the same words leave the agent's message its last;
+/// work and messages to the agent don't.
+#[test]
+fn a_conversation_goes_on_after_a_message_with_work_or_words_to_the_agent() {
+    let text = |id: &str, role, thinking| {
+        Arc::new(chat::Item {
+            id: id.into(),
+            role,
+            at: None,
+            started_at: None,
+            content: ItemContent::Text {
+                text: id.into(),
+                thinking,
+                phase: chat::Phase::Final,
+            },
+        })
+    };
+    let mut snapshot = Snapshot {
+        items: vec![
+            text("prompt", chat::Role::User, false),
+            text("answer", chat::Role::Assistant, false),
+            text("rest of it", chat::Role::Assistant, false),
+            text("notice", chat::Role::System, false),
+        ],
+        ..Snapshot::default()
+    };
+    assert_eq!(went_on_since(&snapshot, "elsewhere"), None);
+    assert_eq!(went_on_since(&snapshot, "answer"), Some(false));
+    for next in [
+        text("thought", chat::Role::Assistant, true),
+        text("reply", chat::Role::User, false),
+    ] {
+        snapshot.items.push(next);
+        assert_eq!(went_on_since(&snapshot, "answer"), Some(true));
+        snapshot.items.pop();
+    }
+    // Of what followed, only what came after they last saw it is new.
+    let seen = |last: &str| scroll::Seen {
+        last: last.into(),
+        token: ChangeToken::of(&text(last, chat::Role::Assistant, false).content),
+        later: 0,
+    };
+    assert!(arrived_since(&snapshot, &seen("answer")));
+    assert!(!arrived_since(&snapshot, &seen("rest of it")));
+    assert!(arrived_since(&snapshot, &seen("elsewhere")));
+    // It was arriving when they left, and has more to it now.
+    let begun = scroll::Seen {
+        token: seen("rest").token,
+        ..seen("rest of it")
+    };
+    assert!(arrived_since(&snapshot, &begun));
+    // The window was held for them, and stays behind what arrives.
+    snapshot.has_later = true;
+    assert!(arrived_since(&snapshot, &seen("notice")));
+}
+
+/// What was missed reaches a chat shown again only once the read made for
+/// showing it is answered. That takes a reader who rested along; what comes
+/// after an answer that nothing was missed comes while they read.
+#[test]
+fn a_chat_shown_again_catches_up_with_what_it_missed() {
+    for missed in [true, false] {
+        let long = "One line of a long answer.\n\n".repeat(80);
+        let mut reader = NativeReader::new(&[
+            said("prompt", chat::Role::User, "Why?"),
+            said("answer", chat::Role::Assistant, long),
+        ]);
+        reader.drain();
+        drop(reader.fresh_frame());
+        reader.lay_out();
+        let rest = reader.runtime().scroll_memory.resting();
+        assert_eq!(rest.expect("rests at its first line").message, "answer");
+
+        reader.runtime_mut().set_visible(false).unwrap();
+        reader.runtime_mut().set_visible(true).unwrap();
+        reader.runtime_mut().refresh();
+        assert!(reader.handle.is_behind());
+        if !missed {
+            reader.handle.deliver_unchanged_for_test();
+            reader.runtime_mut().refresh();
+        }
+        let mut next = (*reader.handle.snapshot()).clone();
+        next.generation += 1;
+        next.items
+            .push(Arc::new(said("reply", chat::Role::User, "And then?")));
+        reader.handle.deliver_snapshot_for_test(next);
+        reader.runtime_mut().refresh();
+        assert_eq!(reader.runtime().scroll_memory.catching_up(), missed);
+    }
+}
+
 /// A reply or prompt shorter than its Copy and time keeps those on one line,
 /// as wide as they are drawn alone, rather than wrapping them into the
 /// message's own width over the message (#7686): a prompt's beneath it, at
@@ -5248,7 +5339,9 @@ fn a_conversation_opened_for_the_first_time_shows_its_messages_together() {
     redraw_at(&mut frame, opened + 2 * scroll::LOADING_LABEL_DELAY);
     let shown = reader_says(&frame);
     assert!(!shown.contains("Loading"), "{shown}");
-    assert!(shown.contains("Reading paragraph 0079"), "{shown}");
+    // It is longer than the pane, and is read from its beginning.
+    assert!(shown.contains("Reading paragraph 0000"), "{shown}");
+    assert!(!shown.contains("Reading paragraph 0079"), "{shown}");
 }
 
 #[test]

@@ -1099,6 +1099,7 @@ struct MainTranscriptKey {
     history_pivot: Option<scroll::Pivot>,
     history_unloaded: (u32, u32),
     history_landing: Option<String>,
+    history_answer: Option<String>,
     history_earlier_failure: Option<crate::chat::HistoryExtent>,
     history_window_layout: Option<HistoryLayout>,
     history_awaiting_navigation: bool,
@@ -2959,6 +2960,34 @@ pub(super) enum Unseen {
 /// loads it, is there whenever any is.
 pub(super) fn later_history(snapshot: &chat::Snapshot) -> u64 {
     snapshot.history.after.max(u64::from(snapshot.has_later))
+}
+
+/// Whether the conversation went on after the agent's `message`: with more
+/// work, or a message to the agent. What it says next is still that message
+/// until it works on. `None` where the window doesn't hold it.
+pub(super) fn went_on_since(snapshot: &chat::Snapshot, message: &str) -> Option<bool> {
+    let at = snapshot.items.iter().rposition(|item| item.id == message)?;
+    Some(snapshot.items[at + 1..].iter().any(|item| match item.role {
+        chat::Role::System => false,
+        chat::Role::Assistant => !matches!(
+            item.content,
+            ItemContent::Text {
+                thinking: false,
+                ..
+            }
+        ),
+        chat::Role::User => true,
+    }))
+}
+
+/// Whether anything was said or done in the conversation since `seen`.
+pub(super) fn arrived_since(snapshot: &chat::Snapshot, seen: &scroll::Seen) -> bool {
+    let Some(at) = snapshot.items.iter().rposition(|item| item.id == seen.last) else {
+        return true;
+    };
+    later_history(snapshot) > seen.later
+        || ChangeToken::of(&snapshot.items[at].content) != seen.token
+        || (snapshot.items[at + 1..].iter()).any(|item| item.role != chat::Role::System)
 }
 
 impl Scroll {
