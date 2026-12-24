@@ -1723,6 +1723,7 @@ impl Registry {
             )),
             skipped_occurrences: None,
             account: None,
+            said: None,
         };
         insert_firing(
             &tx,
@@ -2310,6 +2311,9 @@ impl Registry {
             .collect::<Result<Vec<_>, _>>()?;
         let more = firings.len() > limit;
         firings.truncate(limit);
+        for firing in &mut firings {
+            firing.said = self.run_said(firing)?;
+        }
         let next = more
             .then(|| {
                 firings.last().map(|last| HistoryCursor {
@@ -2319,6 +2323,26 @@ impl Registry {
             })
             .flatten();
         Ok(HistoryPage { firings, next })
+    }
+
+    /// How what the run of a finished `firing` said reads on a line, if it
+    /// said anything.
+    fn run_said(&self, firing: &Firing) -> Result<Option<String>, String> {
+        let Some(run) = firing.run.filter(|_| !firing.state.is_active()) else {
+            return Ok(None);
+        };
+        // A preview looks at no more than this many bytes of it.
+        let text: Option<String> = self
+            .db
+            .prepare_cached(
+                "SELECT substr(json_extract(record,'$.result.text'),1,8192) FROM agent_runs WHERE id=?1",
+            )
+            .and_then(|mut query| query.query_row([run.to_string()], |row| row.get(0)).optional())
+            .map_err(|error| error.to_string())?
+            .flatten();
+        Ok(text
+            .map(|text| crate::notifications::presentation::preview(&text))
+            .filter(|said| !said.is_empty()))
     }
 }
 
@@ -2904,6 +2928,7 @@ impl Registry {
             diagnostic: None,
             skipped_occurrences: None,
             account: None,
+            said: None,
         };
         let definition = automation.definition.clone();
         if !project_open {

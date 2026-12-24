@@ -30,6 +30,7 @@ use uuid::Uuid;
 mod draft_view;
 mod formatting;
 mod rows;
+mod run_result;
 use draft_view::*;
 use formatting::*;
 pub use formatting::{
@@ -236,6 +237,8 @@ pub enum Action {
     Lifecycle,
     MoreLifecycle,
     Run(Uuid),
+    /// Follows a link in the open run's result. The application handles it.
+    OpenLink(String),
     InspectRun(crate::model::RunId),
     /// Cancels the run its button was drawn for.
     CancelRun {
@@ -1427,10 +1430,14 @@ pub struct State {
     /// when leaving `Section::Commands` without picking an explicit section.
     last_automation_section: Section,
     run: Option<RunDetail>,
+    /// What the open run said, read as Markdown.
+    run_result: run_result::RunResult,
     error: Option<String>,
     /// A command failure belongs to the user's action, not to later reads.
     error_is_command: bool,
     notice: Option<String>,
+    /// The run `notice` says was asked for, until it has started.
+    requested_run: Option<Uuid>,
     /// A poll of the open automation still owes a read of the list beside
     /// it, at the end of its own reads.
     list_owed: bool,
@@ -1839,6 +1846,11 @@ impl State {
     pub fn set_labels(&mut self, accounts: Vec<AccountChoice>, has_targets: bool) {
         self.accounts = accounts;
         self.has_targets = has_targets;
+    }
+
+    /// Colours the code in a run's result in `theme`.
+    pub fn set_syntax_theme(&mut self, theme: crate::settings::SyntaxTheme) {
+        self.run_result.restyle(theme);
     }
 
     /// The providers the settings turn off, which the editor no longer
@@ -3021,8 +3033,14 @@ impl State {
                         self.history.clear();
                         self.history_status = HistoryStatus::Unrequested;
                         self.history_next = None;
+                        let enabled = self.selected.as_ref().is_some_and(|saved| saved.enabled);
                         self.notice = Some(
-                            "Saved. Review the launch settings before enabling or running.".into(),
+                            if enabled {
+                                "Saved."
+                            } else {
+                                "Saved. It’s paused until you enable it."
+                            }
+                            .into(),
                         );
                     }
                     if self.shows_commands() {
@@ -3050,6 +3068,16 @@ impl State {
                     let newest_page = !matches!(pending, Pending::History { append: true });
                     for firing in &page.firings {
                         self.refresh_last_outcome(firing, newest_page);
+                    }
+                    // The run's own row goes on to say how it is doing.
+                    if self.requested_run.is_some_and(|asked| {
+                        page.firings.iter().any(|firing| {
+                            firing.id == asked
+                                && firing.state != crate::automations::FiringState::Accepted
+                        })
+                    }) {
+                        self.requested_run = None;
+                        self.notice = None;
                     }
                     self.history_status = HistoryStatus::Loaded;
                     if matches!(pending, Pending::RefreshHistory { .. }) {
@@ -3125,6 +3153,8 @@ impl State {
                 }
                 Ok(Response::Detail(detail)) => {
                     let detail = *detail;
+                    self.run_result
+                        .show(detail.run.as_ref().map_or("", |run| &run.result.text));
                     self.refresh_last_outcome(&detail.firing, false);
                     if matches!(pending, Pending::OpenRun) {
                         self.run = Some(detail.clone());
@@ -3149,6 +3179,7 @@ impl State {
                         self.manual_requests.remove(&firing.automation);
                     }
                     // A run that waits says what holds it.
+                    self.requested_run = Some(firing.id);
                     self.notice = Some(match &firing.diagnostic {
                         Some(diagnostic) if firing.waits_for().is_some() => {
                             format!("Run requested. {diagnostic}")
@@ -3659,6 +3690,8 @@ impl State {
             }
             Action::Enable | Action::RunNow | Action::Remove => {
                 if let Some(automation) = &self.selected {
+                    // It is about what the person has gone on from.
+                    self.notice = None;
                     self.sequence = self.sequence.wrapping_add(1);
                     let (request, question) = match action {
                         Action::Enable => (
@@ -4668,17 +4701,17 @@ impl State {
                         }
                     }
                     if !self.history.is_empty() {
+                        content = content.push(rows::runs(self.run_rows(calendar), busy));
+                    }
+                    if self.history_next.is_some() {
+                        content = content.push(button("Older runs", Action::MoreHistory, !busy));
+                    }
+                    if !self.history.is_empty() {
                         content = content.push(crate::design::caption(format!(
                             "Keeps up to {} finished entries per automation, and a removed automation's finished entries for {} days. Runs still in progress or needing your attention stay.",
                             crate::automations::HISTORY_RETAINED_ROWS,
                             crate::automations::REMOVED_HISTORY_RETENTION_DAYS,
                         )));
-                    }
-                    if !self.history.is_empty() {
-                        content = content.push(rows::runs(self.run_rows(calendar), busy));
-                    }
-                    if self.history_next.is_some() {
-                        content = content.push(button("Older runs", Action::MoreHistory, !busy));
                     }
                 }
                 if let Some(selected) = &self.selected {
@@ -4794,7 +4827,7 @@ impl State {
                     // A run that never started has no result text; an empty
                     // body would leave a blank row above the controls.
                     if !result.text.is_empty() {
-                        content = content.push(crate::design::body(result.text.as_str()));
+                        content = content.push(self.run_result.view());
                     }
                     if let Some(diagnostic) = &result.diagnostic
                         && run.firing.diagnostic.as_ref() != Some(diagnostic)

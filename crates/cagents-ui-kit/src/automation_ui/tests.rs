@@ -451,6 +451,7 @@ fn history_firing(created_ms: u64, state: crate::automations::FiringState) -> Fi
         diagnostic: None,
         skipped_occurrences: None,
         account: None,
+        said: None,
     }
 }
 
@@ -998,9 +999,10 @@ fn saved_notice_state() -> State {
     );
     let outline = Outline::of(&state, 900.0, 700.0);
     assert!(
-        outline.texts.iter().any(
-            |(text, _)| text == "Saved. Review the launch settings before enabling or running."
-        )
+        outline
+            .texts
+            .iter()
+            .any(|(text, _)| text == "Saved. It’s paused until you enable it.")
     );
     state
 }
@@ -1008,9 +1010,10 @@ fn saved_notice_state() -> State {
 fn assert_unsaved_form(state: &State) {
     let outline = Outline::of(state, 900.0, 700.0);
     assert!(
-        !outline.texts.iter().any(
-            |(text, _)| text == "Saved. Review the launch settings before enabling or running."
-        ),
+        !outline
+            .texts
+            .iter()
+            .any(|(text, _)| text == "Saved. It’s paused until you enable it."),
         "the previous success must not label this draft saved"
     );
     outline.text("Save automation");
@@ -7143,4 +7146,108 @@ fn retained_history_press_cannot_open_a_replacement_after_explicit_refresh() {
         };
         assert_eq!(id, refreshed.id);
     }
+}
+
+/// What a run said is a line under its row, and is read as the Markdown it
+/// is once the run is opened.
+#[test]
+fn a_finished_run_says_what_came_of_it() {
+    use crate::automations::FiringState;
+    let mut finished = history_firing(300, FiringState::Succeeded);
+    finished.said = Some("Labelled 4 issues and closed 1 duplicate.".into());
+    finished.diagnostic = Some("Waited for an agent slot before starting.".into());
+    let mut failed = history_firing(200, FiringState::Failed);
+    failed.said = Some("Looking at the first issue.".into());
+    failed.diagnostic = Some("Claude Code exited\nwith status 1".into());
+    let mut running = history_firing(100, FiringState::Running);
+    running.diagnostic = Some("Waited for an agent slot before starting.".into());
+    let mut state = State {
+        section: Section::RunHistory,
+        history: vec![finished, failed, running].into(),
+        history_status: HistoryStatus::Loaded,
+        ..Default::default()
+    };
+    let outcomes: Vec<_> = state
+        .run_rows(&Calendar::now())
+        .iter()
+        .map(|row| row.outcome.clone())
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            Some("Labelled 4 issues and closed 1 duplicate.".to_owned()),
+            Some("Claude Code exited with status 1".to_owned()),
+            None,
+        ]
+    );
+    let named = buttons(&state, 900.0);
+    assert!(
+        named
+            .iter()
+            .any(|(name, _)| name.ends_with("Finished. Labelled 4 issues and closed 1 duplicate.")),
+        "{named:?}"
+    );
+
+    let mut detail = diagnostic_run(None, None);
+    detail.run.as_mut().unwrap().result.text =
+        "# Triage\n\nLabelled **4** issues, see [the board](https://example.com/board).".into();
+    state.sequence = 7;
+    state.pending = Some((7, Pending::ViewRun));
+    state.update(Action::Received {
+        sequence: 7,
+        result: std::sync::Arc::new(Ok(Response::Detail(Box::new(detail)))),
+    });
+    let outline = Outline::of(&state, 900.0, 700.0);
+    assert!(
+        !outline
+            .texts
+            .iter()
+            .any(|(text, _)| text.contains("**") || text.contains("](")),
+        "its marks are not shown: {:?}",
+        outline.texts
+    );
+}
+
+/// What asked for a run or saved an automation goes once it is out of date.
+#[test]
+fn a_notice_goes_once_what_it_says_is_over() {
+    use crate::automations::{FiringState, HistoryPage};
+    let owner = test_support::automation();
+    let mut asked = history_firing(100, FiringState::Accepted);
+    asked.automation = owner.id;
+    asked.run = Some(crate::model::RunId::new());
+    let mut state = State {
+        selected: Some(owner),
+        ..Default::default()
+    };
+    let read = |state: &mut State, pending, response| {
+        state.sequence += 1;
+        state.pending = Some((state.sequence, pending));
+        state.update(Action::Received {
+            sequence: state.sequence,
+            result: std::sync::Arc::new(Ok(response)),
+        });
+    };
+    let page = |firing: &Firing| {
+        Response::History(HistoryPage {
+            firings: vec![firing.clone()],
+            next: None,
+        })
+    };
+    read(
+        &mut state,
+        Pending::Mutate,
+        Response::Firing(asked.clone().into()),
+    );
+    read(&mut state, Pending::History { append: false }, page(&asked));
+    assert_eq!(state.notice.as_deref(), Some("Run requested: Queued"));
+    asked.state = FiringState::Running;
+    read(&mut state, Pending::History { append: false }, page(&asked));
+    assert_eq!(state.notice, None, "its row says how it is doing");
+
+    state.notice = Some("Saved. It’s paused until you enable it.".into());
+    state.pending = None;
+    state.update(Action::Enable);
+    assert!(state.confirmation.is_some());
+    assert_eq!(state.notice, None);
 }

@@ -133,6 +133,8 @@ pub(super) struct AutomationRow {
 pub(super) struct RunRow {
     id: Uuid,
     label: String,
+    /// What came of it, on a line: what it said, or why it said nothing.
+    outcome: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -236,6 +238,7 @@ impl State {
                 .map(|firing| RunRow {
                     id: firing.id,
                     label: run_label(firing, named, calendar),
+                    outcome: run_outcome(firing),
                 })
                 .collect()
         })
@@ -296,6 +299,22 @@ fn run_label(firing: &Firing, named: bool, calendar: &Calendar) -> String {
             ""
         }
     )
+}
+
+/// What came of a run that is over. A skipped one's label says why it was.
+fn run_outcome(firing: &Firing) -> Option<String> {
+    use crate::automations::FiringState;
+    if firing.state.is_active() || firing.state == FiringState::Skipped {
+        return None;
+    }
+    // One that finished may still carry a note on how it started.
+    let why = firing
+        .diagnostic
+        .as_deref()
+        .filter(|_| firing.state != FiringState::Succeeded)
+        .map(|why| crate::notifications::presentation::line(why, 240))
+        .filter(|why| !why.is_empty());
+    why.or_else(|| firing.said.clone())
 }
 
 /// The automations' rows, with `current`'s marked as the one shown. While
@@ -385,15 +404,35 @@ fn automation_button(row: &AutomationRow, selected: bool, busy: bool) -> Element
     crate::ui_controls::owned(row.id, content)
 }
 
+fn run_button(row: &RunRow, busy: bool) -> Element<'static, Action> {
+    let mut lines = widget::column::with_capacity(2)
+        .spacing(space::XXS)
+        .push(crate::design::body(row.label.clone()));
+    let mut name = row.label.clone();
+    if let Some(outcome) = &row.outcome {
+        lines = lines.push(crate::ui_controls::FadeText::caption(outcome.clone()));
+        name.push_str(". ");
+        name.push_str(outcome);
+    }
+    widget::button::custom(lines)
+        .name(name)
+        .padding(space::M)
+        .class(crate::sidebar::sidebar_button_style(false))
+        .height(Length::Shrink)
+        .width(Length::Fill)
+        .on_press_maybe((!busy).then_some(Action::Run(row.id)))
+        .into()
+}
+
 fn build_runs(props: &RunsProps) -> Element<'static, Action> {
     #[cfg(test)]
     BUILDS.with(|count| count.set(count.get() + 1));
-    widget::column::with_children(props.rows.iter().map(|row| {
-        crate::ui_controls::owned(
-            row.id,
-            button_owned(row.label.clone(), Action::Run(row.id), !props.busy),
-        )
-    }))
+    widget::column::with_children(
+        props
+            .rows
+            .iter()
+            .map(|row| crate::ui_controls::owned(row.id, run_button(row, props.busy))),
+    )
     .spacing(space::M)
     .width(Length::Fill)
     .into()
@@ -443,6 +482,7 @@ mod tests {
             diagnostic: None,
             skipped_occurrences: None,
             account: None,
+            said: None,
         }
     }
 

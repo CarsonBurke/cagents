@@ -216,6 +216,8 @@ impl Cagents {
             .set_archived_accounts(self.automation_archived_account_choices());
         self.automation_ui
             .set_turned_off(self.account_ui.turned_off().collect());
+        self.automation_ui
+            .set_syntax_theme(self.settings.syntax_theme());
     }
 
     /// Names the accounts in an open pane as they are now, at the end of an
@@ -304,6 +306,12 @@ impl Cagents {
         }
         if let Action::OpenPromptSession(session) = action {
             return self.open_session_link(session.to_string());
+        }
+        if let Action::OpenLink(link) = &action {
+            return match url::Url::parse(link) {
+                Ok(url) if matches!(url.scheme(), "https" | "http") => self.open_clicked_link(url),
+                _ => Task::none(),
+            };
         }
         // Turning on an automation that answers permission prompts changes
         // what the sessions' prompts say, so that is read along with them.
