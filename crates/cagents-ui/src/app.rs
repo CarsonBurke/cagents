@@ -203,6 +203,7 @@ mod terminal_release;
 mod terminal_save;
 mod terminal_transfer;
 mod terminal_ui;
+mod unsent_pull_request;
 mod update_resume;
 mod update_ui;
 mod work_ui;
