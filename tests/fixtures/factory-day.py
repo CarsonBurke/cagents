@@ -138,8 +138,8 @@ Work that cagents gives back to the person because of the day counts as wrong.
                   reason where it isn't plain "Finished"
   ran_twice       items more than one conversation worked on, or whose prompt was sent
                   more than once
-  most_at_once    agents at work at the same time, at most, but for one that waits for
-                  its answer
+  most_at_once    agents with a turn open at the same time, at most: neither waiting for
+                  an answer nor stopped by a limit
   shared_folder   times two agents were at work in one folder
   stuck           items still waiting or running at the end
 
