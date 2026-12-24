@@ -263,12 +263,7 @@ internal class WorkItemModel(private val vm: MainViewModel) : ViewModel() {
         _merge.value = held.copy(doing = MergeQuestion.Doing.Merging)
         asking?.cancel()
         asking = viewModelScope.launch {
-            val done = mergeConfirmed(call, held, vm::takeStep, { vm.mergeQuestion(item.id, it) }, vm::mergeFailure, ::showMerge)
-            if (done == null) {
-                // Put away meanwhile, its sheet comes back to say that it didn't merge.
-                merging = true
-                return@launch
-            }
+            val done = mergeConfirmed(call, held, vm::takeStep, { vm.mergeQuestion(item.id, it) }, vm::mergeFailure, ::showMerge) ?: return@launch
             _merge.value = null
             merging = false
             vm.tell(done.text)

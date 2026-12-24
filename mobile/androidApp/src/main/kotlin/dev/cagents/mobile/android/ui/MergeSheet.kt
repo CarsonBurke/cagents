@@ -28,6 +28,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -36,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +79,7 @@ internal fun mergeHeading(question: MergeQuestion, number: Long, gone: Boolean =
 @Composable
 internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: Long, gone: Boolean, unpushed: Boolean, live: Boolean) {
     val busy = question.doing == Doing.Merging
+    val latestBusy by rememberUpdatedState(busy)
     // The button comes where another was, so a second tap on that one mustn't merge what nobody has read.
     var seen by remember(question.doing == Doing.Waiting) { mutableStateOf(false) }
     LaunchedEffect(question.doing == Doing.Waiting) {
@@ -87,9 +90,10 @@ internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: L
     }
     // Back after a lost answer, whether it merged is known again.
     LaunchedEffect(live) { if (live && question.doing == Doing.Unanswered) model.askMerge() }
-    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    // While it is under way the sheet stays, to say how it went.
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { it != SheetValue.Hidden || !latestBusy })
     ModalBottomSheet(
-        onDismissRequest = { model.merging = false },
+        onDismissRequest = { if (!latestBusy) model.merging = false },
         sheetState = sheet,
         contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
     ) {
