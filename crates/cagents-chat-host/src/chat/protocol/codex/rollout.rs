@@ -1814,11 +1814,11 @@ mod tests {
     #[test]
     fn a_long_finished_conversation_opens_on_its_end_and_loads_what_came_before() {
         use crate::chat::{Command, Event, Launch};
-        let id = "01234567-89ab-7def-8123-456789abcdef";
+        let id = "01a1b0ba-e200-7000-8000-000000000002";
         let root = tempfile::tempdir().unwrap();
-        let day = root.path().join("sessions/2026/12/24");
+        let day = root.path().join("sessions/2026/11/06");
         std::fs::create_dir_all(&day).unwrap();
-        let path = day.join(format!("rollout-2026-12-24T12-00-00-{id}.jsonl"));
+        let path = day.join(format!("rollout-2026-11-06T12-00-00-{id}.jsonl"));
         let mut records = format!(
             "{}\n",
             json!({"type":"session_meta","payload":{"id":id,"cwd":"/tmp"}})
@@ -1835,10 +1835,11 @@ mod tests {
         }
         std::fs::write(&path, records).unwrap();
         let mut recipe = crate::model::LaunchRecipe::shell("/tmp".into()).unwrap();
-        recipe.environment.insert(
-            "CODEX_HOME".into(),
-            root.path().to_str().unwrap().to_owned(),
-        );
+        for name in ["HOME", "CODEX_HOME"] {
+            recipe
+                .environment
+                .insert(name.into(), root.path().to_str().unwrap().to_owned());
+        }
         let launch = Launch {
             provider: crate::agent::Provider::Codex,
             recipe,

@@ -15843,11 +15843,18 @@ fn the_end_of_a_transcript_never_reads_differently_from_the_whole() {
     };
     let mut whole = open(&file, u64::MAX);
     let mut ending = open(&file, end * 2 / 3);
-    assert_eq!(shown(ending.page().unwrap()), shown(whole.page().unwrap()));
-    assert_eq!(shown(ending.page().unwrap()), shown(whole.page().unwrap()));
+    let mut pages = 0;
+    let error = loop {
+        let expected = shown(whole.page().unwrap());
+        match ending.page() {
+            Ok(page) => assert_eq!(shown(page), expected),
+            Err(error) => break error,
+        }
+        pages += 1;
+    };
     // The page with the beginning of what was indexed isn't whole.
-    assert_eq!(ending.page().unwrap_err(), super::history::BEFORE_ENDING);
-    assert!(whole.page().is_ok());
+    assert_eq!(error, super::history::BEFORE_ENDING);
+    assert!(pages > 1, "{pages} pages came from the end");
 
     // Neither is one with the result of an earlier call.
     writeln!(

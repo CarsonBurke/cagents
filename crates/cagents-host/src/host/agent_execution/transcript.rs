@@ -1066,7 +1066,8 @@ impl Index {
     /// The index of the same file once it has grown, reading only what is
     /// new. `None` if the file is not a continuation of what was indexed.
     fn grown(&self, rollout: &Rollout, capture_ids: bool) -> std::io::Result<Option<Self>> {
-        if rollout.metadata().len() < self.ending.end() || !rollout.continues(&self.ending) {
+        // Changed at the same length, it was rewritten rather than continued.
+        if rollout.metadata().len() <= self.ending.end() || !rollout.continues(&self.ending) {
             return Ok(None);
         }
         let ending = rollout.ending()?;
