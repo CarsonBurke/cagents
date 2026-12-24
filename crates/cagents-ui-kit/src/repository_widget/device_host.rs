@@ -25,7 +25,8 @@ use crate::{
     fs_safety::FileRevision,
     repository::{
         DiffBasis, DiffContent, FileInventoryDigest, HeadState, HistoryRequest, HistoryRevision,
-        RepositoryReply, RepositoryRequest, SnapshotOptions, SnapshotRead, ValidatedRefName,
+        RepoPath, RepositoryReply, RepositoryRequest, SnapshotOptions, SnapshotRead,
+        ValidatedRefName,
         editor_file::{
             FileReadReply, FileReadRequest, FileWriteOutcome, FileWriteRequest, SaveExpectation,
         },
@@ -419,26 +420,33 @@ pub(super) fn resolve_basis(
                 }),
             }
         }
-        CommittedChoice::LastCommit => {
-            let page = ask(
-                session,
-                RepositoryRequest::History(HistoryRequest {
-                    worktree: worktree.to_owned(),
-                    revision: HistoryRevision::Head,
-                    page: 0,
-                    path: None,
-                }),
-            )
-            .and_then(RepositoryReply::into_history)?;
-            Ok(match page.first() {
-                Some(head) => ResolvedBasis::Ready(DiffBasis::CommitToParent {
-                    oid: head.oid.clone(),
-                    parent: head.parents.first().cloned(),
-                }),
-                None => ResolvedBasis::NoCommit,
-            })
-        }
+        CommittedChoice::LastCommit => last_commit(session, worktree, None),
     }
+}
+
+/// [`super::last_commit`], asked of the device's Git.
+pub(super) fn last_commit(
+    session: &mut dyn DeviceSession,
+    worktree: &Path,
+    path: Option<RepoPath>,
+) -> Result<ResolvedBasis, String> {
+    let page = ask(
+        session,
+        RepositoryRequest::History(HistoryRequest {
+            worktree: worktree.to_owned(),
+            revision: HistoryRevision::Head,
+            page: 0,
+            path,
+        }),
+    )
+    .and_then(RepositoryReply::into_history)?;
+    Ok(match page.first() {
+        Some(commit) => ResolvedBasis::Ready(DiffBasis::CommitToParent {
+            oid: commit.oid.clone(),
+            parent: commit.parents.first().cloned(),
+        }),
+        None => ResolvedBasis::NoCommit,
+    })
 }
 
 /// [`super::resolved_branch_basis`], asked of the device's Git.

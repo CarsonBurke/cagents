@@ -1586,6 +1586,10 @@ fn word_and_paragraph_units_preserve_unicode_and_extend_in_both_directions() {
     let text = "cafe\u{301} naïve\nsecond line\n";
     assert_eq!(&text[Unit::Word.range(text, 2)], "cafe\u{301}");
     assert_eq!(&text[Unit::Paragraph.range(text, 2)], "cafe\u{301} naïve\n");
+    let inside = "cafe\u{301}".len() - 1;
+    for unit in [Unit::Character, Unit::Word, Unit::Paragraph] {
+        assert_eq!(unit.range(text, inside), unit.range(text, inside - 1));
+    }
     assert_eq!(
         &text[Unit::Paragraph.range(text, text.find("second").unwrap())],
         "second line\n"

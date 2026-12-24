@@ -139,7 +139,8 @@ pub(super) struct AutomationRow {
     facts: String,
     /// The same with the whole path, for the row's tip.
     told: String,
-    blocked: Option<String>,
+    /// Why the system paused it, or what it is blocked over.
+    held_up: Option<String>,
 }
 
 /// What a listed run's row says.
@@ -254,7 +255,7 @@ impl State {
             end,
             facts: facts(place),
             told: facts(&scope),
-            blocked: row.blocked.clone(),
+            held_up: row.paused_because.clone().or_else(|| row.blocked.clone()),
         }
     }
 
@@ -352,7 +353,11 @@ fn run_outcome(firing: &Firing) -> Option<String> {
         .as_ref()
         .filter(|_| firing.state == FiringState::Skipped)
     {
-        return Some(skip.why().into());
+        return Some(if firing.awaited_answer() {
+            crate::automations::WAITED_FOR_ANSWER.into()
+        } else {
+            skip.why().into()
+        });
     }
     // One that finished may carry a note on how it started, which says nothing
     // of what came of it. What was cut short as its chat closed does, and that
@@ -448,8 +453,8 @@ fn automation_button(row: &AutomationRow, selected: bool, busy: bool) -> Element
             line,
             crate::interaction::RichTip::new(row.name.clone()).note(row.told.clone()),
         ))
-        .push_maybe(row.blocked.clone().map(|blocked| {
-            widget::container(crate::design::caption(blocked)).padding([
+        .push_maybe(row.held_up.clone().map(|why| {
+            widget::container(crate::design::caption(why)).padding([
                 0.0,
                 crate::design::list::INSET,
                 space::XS,
@@ -539,6 +544,7 @@ mod tests {
             skipped_occurrences: None,
             account: None,
             said: None,
+            stopped_by: None,
         }
     }
 

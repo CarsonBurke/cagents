@@ -263,9 +263,12 @@ impl Runtime {
                 ))
                 .into(),
                 view::body(if denial.reason.is_empty() {
-                    "Claude did not provide a denial reason."
+                    format!(
+                        "{} did not provide a denial reason.",
+                        self.session.launch.provider.label()
+                    )
                 } else {
-                    denial.reason.as_str()
+                    denial.reason.clone()
                 }),
             ];
             if let Some(agent) = &denial.agent_id {

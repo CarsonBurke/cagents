@@ -1428,6 +1428,139 @@ fn only_the_listed_file_or_folder_is_trashed() {
     assert!(entry.check(&found()).is_err());
 }
 
+/// A disk image's volume, attached while this lives.
+#[cfg(target_os = "macos")]
+struct Volume {
+    mount: std::path::PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Volume {
+    /// Makes a volume holding `notes.md` in `scratch`, then attaches it with
+    /// `options`.
+    fn attach(scratch: &Path, filesystem: &str, options: &[&str]) -> Self {
+        let name = filesystem.replace([' ', '+'], "");
+        let source = scratch.join(format!("{name}-source"));
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("notes.md"), "notes").unwrap();
+        let image = scratch.join(format!("{name}.dmg"));
+        let mount = scratch.join(&name);
+        std::fs::create_dir(&mount).unwrap();
+        let hdiutil = |arguments: &[&std::ffi::OsStr]| {
+            let status = std::process::Command::new("/usr/bin/hdiutil")
+                .args(arguments)
+                .status()
+                .unwrap();
+            assert!(status.success(), "hdiutil {arguments:?}");
+        };
+        hdiutil(&[
+            "create".as_ref(),
+            "-volname".as_ref(),
+            "CAGENTS".as_ref(),
+            "-size".as_ref(),
+            "40m".as_ref(),
+            "-fs".as_ref(),
+            filesystem.as_ref(),
+            "-format".as_ref(),
+            "UDRW".as_ref(),
+            "-srcfolder".as_ref(),
+            source.as_os_str(),
+            image.as_os_str(),
+        ]);
+        let mut attach: Vec<&std::ffi::OsStr> = vec![
+            "attach".as_ref(),
+            "-nobrowse".as_ref(),
+            "-mountpoint".as_ref(),
+            mount.as_os_str(),
+        ];
+        attach.extend(options.iter().map(std::ffi::OsStr::new));
+        attach.push(image.as_os_str());
+        hdiutil(&attach);
+        Self { mount }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Volume {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-quiet", "-force"])
+            .arg(&self.mount)
+            .status();
+    }
+}
+
+/// Asks the Trash to take `file` in `folder`. Whatever it answers, the file's
+/// text must still be somewhere: in this person's or the volume's Trash, or
+/// untouched.
+#[cfg(target_os = "macos")]
+async fn trash_keeps_the_file(folder: &Path, file: &str) -> Result<(), FileIoError> {
+    let source = folder.join(file);
+    let before = std::fs::read(&source).unwrap();
+    let answer = trash_entry(folder, Path::new(file)).await;
+    eprintln!("trash {}: {answer:?}", source.display());
+    if answer.is_ok() {
+        assert!(!source.exists());
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        // SAFETY: getuid has no preconditions.
+        let user = unsafe { libc::getuid() };
+        let places = [
+            home.join(".Trash"),
+            folder.join(format!(".Trashes/{user}")),
+            folder.join(format!(".Trash-{user}")),
+        ];
+        let kept = places
+            .iter()
+            .find(|place| std::fs::read(place.join(file)).is_ok_and(|text| text == before));
+        assert!(kept.is_some(), "{} is in no Trash", source.display());
+    } else {
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+    }
+    answer
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "puts files in this Mac's Trash; scripts/test-macos runs it"]
+async fn the_trash_takes_a_file_or_leaves_it_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+
+    let name = format!("cagents-trash-test-{}.md", std::process::id());
+    std::fs::write(scratch.join(&name), "notes").unwrap();
+    trash_keeps_the_file(&scratch, &name).await.unwrap();
+    let locked = scratch.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("notes.md"), "notes").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let refused = trash_keeps_the_file(&locked, "notes.md").await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(refused.is_err());
+
+    let read_only = Volume::attach(&scratch, "HFS+", &["-readonly"]);
+    assert!(
+        trash_keeps_the_file(&read_only.mount, "notes.md")
+            .await
+            .is_err()
+    );
+    // Each may take the file or refuse it, so only its text is asserted. The
+    // names differ, since they may end up in one Trash.
+    let mut others = vec![];
+    for filesystem in ["APFS", "MS-DOS FAT32"] {
+        others.push(Volume::attach(&scratch, filesystem, &[]));
+    }
+    let mut folders: Vec<_> = others.iter().map(|volume| volume.mount.clone()).collect();
+    // A network share, which scripts/test-macos mounts on a runner.
+    folders.extend(std::env::var_os("CAGENTS_TEST_NETWORK_SHARE").map(Into::into));
+    for (index, folder) in folders.iter().enumerate() {
+        let name = format!("cagents-trash-test-{}-{index}.md", std::process::id());
+        std::fs::write(folder.join(&name), format!("notes {index}")).unwrap();
+        let _ = trash_keeps_the_file(folder, &name).await;
+    }
+}
+
 #[test]
 fn deleting_a_folder_removes_links_in_it_without_following_them() {
     let root = tempdir().unwrap();

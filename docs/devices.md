@@ -100,6 +100,10 @@ accounts.
 
 **Browse device files…** in the same menu browses remote directories, edits UTF-8 text files up to 512 KiB,
 and runs Git status, unstaged/staged diff, stage, unstage, and commit on the device.
+A file opened in this computer's app, whether text, an image, a document or
+anything larger, saves back to the device over the version it was opened from; a
+file changed there meanwhile asks which version to keep. A device on an older
+cagents takes back only UTF-8 text up to 512 KiB.
 It can also list worktrees and remove a clean one without forcing deletion.
 
 **New worktree** and **New worktree from this branch** open the same dialog as on
@@ -133,7 +137,9 @@ editor reports that the file was saved with unconfirmed durability. The new
 content becomes the saved baseline; the warning means crash durability could
 not be confirmed. File operations refuse symlink traversal outside their chosen
 directory.
-Git subprocesses have output bounds and a 30-second timeout.
+Git subprocesses have output bounds and time limits: 90 seconds for a push,
+because its hooks or its size can take a while, and 30 seconds for most others.
+A save waits only for another save of the same file, not for a commit or push.
 
 On Linux, an SSH login without `XDG_RUNTIME_DIR` uses the existing
 `/run/user/<uid>` directory when it belongs to the current user and has mode
@@ -324,7 +330,9 @@ and essential Git operations. The device's `gh` reads each project's GitHub
 repository and pull requests, so the sidebar shows a checkout's pull request
 and checks as a local window does, and **Open or create pull request…**
 creates one with the device's `gh`. Reviewing one reads it with the device's
-`gh` and Git. A device whose cagents predates this says to update it. Language
+`gh` and Git. A device whose cagents predates this says to update it. Every
+checkout's row shows its changes and its commits ahead and behind. They are
+read again with the project, less often when the device takes long to read them. Language
 servers and the local history resume picker are not remote services yet;
 unsupported local operations are refused in device windows and tracked in
 [#688](https://github.com/CarsonBurke/cagents/issues/688). Accounts, native provider sign-in, and managed account

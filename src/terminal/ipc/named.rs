@@ -754,6 +754,32 @@ impl Operation for AgentsLost {
     type Reply = AgentsLostReply;
 }
 
+/// Reads what each hosted agent is doing, decided by the daemon from
+/// everything it knows: what the provider reports, and whether the agent is
+/// starting, stopping, out of usage, failed or out of reach. See
+/// [`crate::agent::standing`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStandings {
+    pub authority: crate::agent_execution::Authority,
+}
+
+/// Every hosted agent, so that one left out is one the daemon says nothing
+/// of, never an idle one. As JSON, so an entry can gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStandingsReply(#[serde(with = "automation_reply_json")] pub Vec<AgentStanding>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStanding {
+    pub session: TerminalId,
+    /// A [`Standing::name`](crate::agent::standing::Standing::name).
+    pub standing: String,
+}
+
+impl Operation for AgentStandings {
+    const CAPABILITY: Capability = Capability::AgentStandings;
+    type Reply = AgentStandingsReply;
+}
+
 /// Starts a new agent as `Submit` does, on the defaults the person set for
 /// new chats ([`crate::new_agents::Defaults::are_set`]) wherever `request`
 /// names no model, reasoning effort or permission mode, and says what stood
@@ -1962,6 +1988,7 @@ mod tests {
                     unfinished: true,
                     at_ms: Some(1),
                     detail: crate::chat::unfinished::still_running(&["Build".into()]),
+                    restarted_at_ms: None,
                     pull_request: None,
                 },
             }],
@@ -2979,6 +3006,7 @@ mod tests {
             last_state: None,
             waiting: None,
             blocked: None,
+            paused_because: None,
             visibility: Visibility::Headfull,
             event: None,
             builtin: None,
@@ -4006,6 +4034,7 @@ mod tests {
                 tasks: Tasks::new([Task::new(None, "Build", true)]),
                 ..Background::default()
             }),
+            standing: None,
         }
     }
 
@@ -4095,6 +4124,34 @@ mod tests {
         }]);
         let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
         assert_eq!(response.decode_payload::<AgentsLostReply>().unwrap(), reply);
+        check_recorded_frames(feature, &framed, &response);
+    }
+
+    #[test]
+    fn agent_standings_frames_match_the_recording() {
+        use crate::agent::standing::{Failure, Standing};
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = AgentStandings::CAPABILITY;
+        let request = AgentStandings {
+            authority: crate::agent_execution::Authority::session(
+                "00000000-0000-0000-0000-000000000000".into(),
+            ),
+        };
+        let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<AgentStandings>().unwrap(), request);
+        let reply = AgentStandingsReply(vec![AgentStanding {
+            session: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            standing: Standing::Failed(Failure::CutOff).name().into(),
+        }]);
+        let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
+        assert_eq!(
+            response.decode_payload::<AgentStandingsReply>().unwrap(),
+            reply
+        );
         check_recorded_frames(feature, &framed, &response);
     }
 
@@ -4793,6 +4850,48 @@ mod tests {
     }
 
     #[test]
+    fn device_file_replace_frames_match_the_recording() {
+        use crate::device_service::{
+            editor::Saved,
+            file_replace::{Reply, Request},
+        };
+
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let revision = |inode| {
+            serde_json::from_value(serde_json::json!({
+                "device": 3, "inode": inode, "changed_seconds": 7, "changed_nanoseconds": 9,
+            }))
+            .unwrap()
+        };
+        let response = Reply::Replaced(Saved {
+            revision: Some(revision(5)),
+            durability_error: None,
+        });
+        assert_eq!(
+            recorded_exchange(
+                include_str!(
+                    "../../../tests/fixtures/wire-formats/capabilities/device.file.replace.v1.json"
+                ),
+                &proof,
+                Request::Replace {
+                    root: "/project".into(),
+                    path: "logo.png".into(),
+                    expected: crate::digest::sha256_hex("A"),
+                    revision: revision(4),
+                    staged: Some("/uploads/logo.png".into()),
+                    sha256: crate::digest::sha256_hex("B"),
+                },
+                response.clone(),
+            ),
+            response
+        );
+    }
+
+    #[test]
     fn device_editor_frames_match_the_recording() {
         use crate::device_service::editor::{Reply, Request, Saved};
 
@@ -5139,6 +5238,7 @@ mod tests {
                 }],
             }),
             background: None,
+            standing: None,
         };
         let feature = MobileSessions::CAPABILITY;
         assert_eq!(fixture["feature"], feature.name());

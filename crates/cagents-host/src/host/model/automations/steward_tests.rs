@@ -614,7 +614,12 @@ mod steward {
         assert!(third.accepted.is_none());
         queue
             .registry
-            .fail_automation_start(third.firing.id, "Refused".into(), queue.now + 1, true)
+            .fail_automation_start(
+                third.firing.id,
+                "Refused".into(),
+                queue.now + 1,
+                Some(crate::automations::StartProblem::Folder),
+            )
             .unwrap();
         assert!(!listed(&queue).enabled);
         assert_eq!(listed(&queue).last_state, Some(FiringState::Waiting));

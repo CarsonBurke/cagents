@@ -138,10 +138,16 @@ pub use selection::{Intent as SelectionIntent, Row as SelectionRow};
 pub fn selection_row_focus_id(row: SelectionRow) -> Id {
     match row {
         SelectionRow::Project(id) => entity_id("project.open", id),
-        SelectionRow::Worktree(_, id) => entity_id("worktree.open", id),
+        SelectionRow::Worktree(project, id) => worktree_row_id("worktree.open", project, id),
         SelectionRow::Channel(id) => entity_id("channel.open", id),
         SelectionRow::Card(id) => card_open_id(id),
     }
+}
+
+/// Two projects can list one worktree: Git keeps the record of a directory that
+/// was deleted and then made again by another repository.
+fn worktree_row_id(kind: &str, project: ProjectId, worktree: WorktreeId) -> Id {
+    entity_id(kind, format_args!("{project}.{worktree}"))
 }
 
 fn card_open_id(card: CardId) -> Id {
@@ -534,6 +540,7 @@ impl SidebarModel {
             editors: &self.external_editors,
             device: self.device.as_deref(),
             primary: false,
+            known_pull_request: false,
             steward: self.steward_queue,
         }
     }
@@ -856,6 +863,9 @@ pub struct SidebarProject {
     pub pull_requests: Vec<SidebarPullRequest>,
     pub github_status: String,
     pub github_ready: bool,
+    /// Why new pull requests can't be opened, where the project is on GitHub
+    /// and the person can fix it or wait it out.
+    pub github_refusal: Option<&'static str>,
     pub cached_display: Option<CachedDisplay>,
     pub operations: Vec<WorktreeOperationRow>,
     pub avatar: Option<cosmic::iced::advanced::image::Handle>,
@@ -902,6 +912,7 @@ impl SidebarProject {
             channels,
             panes,
             github_ready,
+            github_refusal,
             operations,
             avatar,
             unreachable,
@@ -923,6 +934,7 @@ impl SidebarProject {
             && *navigation_order == other.navigation_order
             && *device_primary == other.device_primary
             && *github_ready == other.github_ready
+            && *github_refusal == other.github_refusal
             && *reloading == other.reloading
             && *unreachable == other.unreachable
             && *awaiting == other.awaiting
@@ -936,6 +948,27 @@ impl SidebarProject {
                 .iter()
                 .zip(&other.worktrees)
                 .all(|(one, other)| one.draws_as(other, checkout_status))
+    }
+}
+
+/// What a project's menus make of its GitHub commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubOffer {
+    /// It isn't on GitHub, or nothing has said so yet.
+    Absent,
+    /// It is, but nothing can be opened there now, for this reason.
+    Refused(&'static str),
+    Ready,
+}
+
+impl GitHubOffer {
+    /// The reason for a refusal, naming the `device` it is to be fixed on.
+    pub(crate) fn refusal(self, device: Option<&str>) -> Option<String> {
+        match (self, device) {
+            (Self::Refused(reason), Some(device)) => Some(format!("On {device}: {reason}")),
+            (Self::Refused(reason), None) => Some(reason.to_owned()),
+            (Self::Absent | Self::Ready, _) => None,
+        }
     }
 }
 
@@ -1459,6 +1492,7 @@ impl SidebarProject {
             pull_requests,
             github_status: "GitHub has not been refreshed.".into(),
             github_ready: false,
+            github_refusal: None,
             cached_display: None,
             operations: Vec::new(),
             avatar: None,
@@ -1817,6 +1851,15 @@ impl SidebarProject {
         self.kind == ProjectKind::Git && self.github_ready && self.unreachable.is_none()
     }
 
+    /// Whether its menus offer its GitHub commands, and why not.
+    pub fn github_offer(&self) -> GitHubOffer {
+        match self.github_refusal {
+            _ if self.github_ready => GitHubOffer::Ready,
+            Some(reason) => GitHubOffer::Refused(reason),
+            None => GitHubOffer::Absent,
+        }
+    }
+
     /// How many of the pull requests it lists wait for the user's review;
     /// none when it lists none, since nothing would lead the user to them.
     pub fn reviews_requested(&self) -> usize {
@@ -1968,6 +2011,15 @@ pub struct SidebarWorktree {
     chrome: WorktreeChrome,
 }
 
+/// How many commits a branch is ahead of its upstream and behind it, once
+/// they were counted.
+fn compared(tracking: &TrackingState) -> (Option<u64>, Option<u64>) {
+    match tracking {
+        TrackingState::Compared { ahead, behind, .. } => (Some(*ahead), Some(*behind)),
+        TrackingState::NoUpstream | TrackingState::Unknown { .. } => (None, None),
+    }
+}
+
 impl SidebarWorktree {
     /// See [`SidebarProject::draws_as`]. Without `status`, only what places,
     /// finds and names a pane by its checkout counts.
@@ -2002,8 +2054,6 @@ impl SidebarWorktree {
             folded_label: _,
             folded_branch: _,
             folded_path: _,
-            open_id: _,
-            delete_id: _,
             delete_name: _,
             paneless_accessible_name: _,
         } = chrome;
@@ -2056,8 +2106,6 @@ impl SidebarWorktree {
             folded_branch: branch.as_deref().map(fold),
             folded_path: fold(&path.to_string_lossy()),
             folded_pr_title: None,
-            open_id: entity_id("worktree.open", id),
-            delete_id: entity_id("worktree.delete", id),
             delete_name: format!("Delete merged worktree {label}").into_boxed_str(),
             paneless_accessible_name: paneless_name(&accessible_name),
             accessible_name: accessible_name.into_boxed_str(),
@@ -2111,10 +2159,7 @@ impl SidebarWorktree {
     }
 
     pub fn from_repository(record: &WorktreeRecord, status: Option<&StatusSnapshot>) -> Self {
-        let (ahead, behind) = match status.map(|status| &status.tracking) {
-            Some(TrackingState::Compared { ahead, behind, .. }) => (Some(*ahead), Some(*behind)),
-            _ => (None, None),
-        };
+        let (ahead, behind) = status.map_or((None, None), |status| compared(&status.tracking));
 
         let mut row = Self::new(
             record.id,
@@ -2154,6 +2199,9 @@ impl SidebarWorktree {
         });
         if self.branch != branch || self.detached != record.detached {
             self.clear_pull_request();
+            // They were counted for the branch it was on.
+            self.ahead = None;
+            self.behind = None;
             self.branch = branch;
             self.detached = record.detached;
             self.chrome.folded_branch = self.branch.as_deref().map(fold);
@@ -2175,16 +2223,22 @@ impl SidebarWorktree {
         self.apply_status_parts(status, status);
     }
 
-    fn apply_status_parts(&mut self, status: &StatusSnapshot, changes: &StatusSnapshot) {
-        let (ahead, behind) = match &status.tracking {
-            TrackingState::Compared { ahead, behind, .. } => (Some(*ahead), Some(*behind)),
-            _ => (None, None),
-        };
-        if self.untracked_omitted == changes.untracked_omitted
+    /// Whether the row already shows what [`Self::apply_status`] would.
+    pub fn shows_status(&self, status: &StatusSnapshot) -> bool {
+        let (ahead, behind) = compared(&status.tracking);
+        self.shows(status, ahead, behind)
+    }
+
+    fn shows(&self, changes: &StatusSnapshot, ahead: Option<u64>, behind: Option<u64>) -> bool {
+        self.untracked_omitted == changes.untracked_omitted
             && self.dirty.as_ref() == Some(&changes.dirty)
             && self.ahead == ahead
             && self.behind == behind
-        {
+    }
+
+    fn apply_status_parts(&mut self, status: &StatusSnapshot, changes: &StatusSnapshot) {
+        let (ahead, behind) = compared(&status.tracking);
+        if self.shows(changes, ahead, behind) {
             return;
         }
         self.dirty = Some(changes.dirty.clone());
@@ -2367,16 +2421,13 @@ pub fn matching_pull_request<'a>(
     matching.next().is_none().then_some(first)
 }
 
-/// Presentation strings and widget identities a worktree determines, built
-/// once in `SidebarWorktree::new`.
+/// Presentation strings a worktree determines, built once in `SidebarWorktree::new`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorktreeChrome {
     folded_label: Box<str>,
     folded_branch: Option<Box<str>>,
     folded_path: Box<str>,
     folded_pr_title: Option<Box<str>>,
-    open_id: Id,
-    delete_id: Id,
     delete_name: Box<str>,
     label: Box<str>,
     accessible_name: Box<str>,

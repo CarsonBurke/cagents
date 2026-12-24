@@ -557,6 +557,7 @@ fn add_saved_consoles(
             context: None,
             request: None,
             background: None,
+            standing: None,
         };
         consoles.push((member, session.launch.clone()));
     }
@@ -646,6 +647,7 @@ fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) -> 
             context: None,
             request: None,
             background: None,
+            standing: None,
         });
     }
     Ok(())
@@ -2281,6 +2283,7 @@ mod tests {
             context: None,
             request: None,
             background: None,
+            standing: None,
         }
     }
 

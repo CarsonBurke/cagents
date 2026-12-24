@@ -1366,8 +1366,21 @@ mod tests {
                     ..Default::default()
                 })
             }
-            fn command(&mut self, _: Command) -> Result<Step, String> {
-                Ok(Step::default())
+            fn command(&mut self, command: Command) -> Result<Step, String> {
+                // An interrupted turn ends, so closing a busy chat does not
+                // wait for one that never will.
+                let mut events = Vec::new();
+                if self.busy && matches!(command, Command::Interrupt) {
+                    self.busy = false;
+                    events.push(Event::Status {
+                        busy: false,
+                        detail: String::new(),
+                    });
+                }
+                Ok(Step {
+                    events,
+                    ..Default::default()
+                })
             }
             fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
                 Ok(Step::default())
