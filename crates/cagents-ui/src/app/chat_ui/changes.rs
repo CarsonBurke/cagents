@@ -1332,9 +1332,10 @@ impl Cagents {
                 .group(area)
                 .is_some_and(|group| group.rows().iter().any(|row| row.entry.path == repo_path))
             {
-                let open = self.open_working_change(wt_key, repo_path.clone(), area, Some(opener));
+                let (open, card) =
+                    self.open_working_comparison(wt_key, repo_path.clone(), area, Some(opener));
                 if let Some(line) = line {
-                    self.start_comparison_at(&repo_path, DiffStart::Line(line));
+                    self.start_comparison_at(card, &repo_path, DiffStart::Line(line));
                 }
                 return Some(open);
             }
@@ -1344,10 +1345,15 @@ impl Cagents {
         {
             let basis = branch.basis();
             let old_path = row.entry.old_path.clone();
-            let open =
-                self.open_committed_file(wt_key, repo_path.clone(), old_path, basis, Some(opener));
+            let (open, card) = self.open_committed_comparison(
+                wt_key,
+                repo_path.clone(),
+                old_path,
+                basis,
+                Some(opener),
+            );
             if let Some(line) = line {
-                self.start_comparison_at(&repo_path, DiffStart::Line(line));
+                self.start_comparison_at(card, &repo_path, DiffStart::Line(line));
             }
             return Some(open);
         }
