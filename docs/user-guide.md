@@ -1543,6 +1543,8 @@ To answer permission prompts (described below) instead of running on a
 schedule, replace `schedule` with
 `"permission_prompt": { "scope": "everywhere" }`, or `"project"` for the
 definition's own project only.
+`"steward_queue": { "scope": "project", "at_once": 1 }` starts it on the steward
+queue in the same way.
 
 `reasoning_effort` is optional: omit it, or use `null`, for the provider's
 default, or name a level the model offers, such as `"low"`. In the editor, the
@@ -1649,6 +1651,54 @@ for example because its account was removed, still counts as the merge's run:
 its history shows the failure. Like one that answers prompts, it can't be run by hand, and only you can
 set one up. One that covers every project runs in an open project and reaches
 other projects' worktrees by their paths.
+
+### Automations that work through the steward queue
+
+The steward queue holds branches and pull requests you marked for an agent to
+take further. Mark them in the Candidates list, on their page, on a pull
+request's page or with `cagents work steward add`, in one of two ways:
+**Steward**, which leaves merging to you, or **Steward and merge**. Marking
+starts nothing by itself: an automation of yours does, once you choose **When
+the steward queue has items** under **Starts** in its editor and turn it on.
+
+Each run takes one item, in the order you queued them, and works in that item's
+worktree. What stewarding means is up to your prompt, which is sent as you wrote
+it. cagents adds nothing to it, and only fills in these:
+
+| In your prompt | In the run |
+| --- | --- |
+| `{worktree}` | The folder of the item's worktree |
+| `{branch}` | Its branch |
+| `{pull_request}` | The address of its pull request |
+| `{mode}` | `soft` or `merge` |
+
+One that an item has nothing for reads `none`, such as `{pull_request}` before
+one is opened. An item without a worktree is worked on in the automation's own
+folder, or for one of another project, in that project's main checkout. No two
+runs work in the same folder at a time.
+
+One item is taken at a time unless you raise **At once**, to at most 8. An
+automation for one project takes that project's items before one for every
+project does, and each run uses an account as the automation's other runs would.
+An item's row shows whether it is queued, running, finished, failed or needs you:
+because its run asks something, or was cut off and may have left work half done.
+A run that waits for your answer keeps its place, so with one **At once** the
+next item waits too. While an item waits you can move it or take it off the queue; while an agent works on
+it, stop its run first. The queue is kept when cagents restarts, and no item is
+given to two runs. An item whose pull request merged or closed before its turn is
+marked finished without a run. Finished items stay listed for 30 days.
+
+Turning the automation off, or changing it, leaves what waits in the queue. Like
+others that something starts, it can't be run by hand, and only you can set one
+up or change the queue.
+
+```sh
+cagents work steward                                # the queue, in order
+cagents work steward add fix/login 412              # branches, worktrees' paths or pull requests
+cagents work steward add fix/login --merge
+cagents work steward move fix/login --first         # or --last, or --before ITEM
+cagents work steward remove fix/login
+```
 
 ### Built-in automations
 

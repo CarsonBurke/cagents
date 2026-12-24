@@ -349,6 +349,9 @@ impl Cagents {
         if let Some(asked) = applied.merge {
             tasks.push(self.ask_merge(asked));
         }
+        if let Some(command) = applied.steward {
+            tasks.push(self.steward_command(command, steward_ui::Place::PullRequest(card)));
+        }
         if let Some(ask) = applied.ask_agent {
             tasks.push(self.ask_agent_about(card, ask));
         }

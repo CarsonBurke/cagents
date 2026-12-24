@@ -85,6 +85,7 @@ pub mod shortcut_hints;
 pub mod sidebar;
 pub mod splitter;
 pub mod startup_window;
+pub mod steward_ui;
 mod sticky_tree;
 pub(crate) mod syntax_theme;
 pub mod tab_history;

@@ -1647,10 +1647,52 @@ impl Handle {
     /// The board of `scope` as last read, for one question about it: it waits
     /// for a project's first scan, but doesn't have GitHub polled as a board
     /// somebody looks at does.
-    fn glance(&self, host: &SharedHost, scope: &Scope) -> Result<Board, String> {
+    pub(super) fn glance(&self, host: &SharedHost, scope: &Scope) -> Result<Board, String> {
         let (selected, shared) = self.trackable_projects(true, || self.resolve(host, scope))?;
         self.wait_for(&selected, false, false, shared);
         Ok(self.assemble(host, &selected))
+    }
+
+    /// The board of the open project at `repository` as it stands, without
+    /// waiting for anything: one not scanned yet has nothing on it. Also says
+    /// whether its pull requests are as GitHub had them within `recent`. Where
+    /// not, they are read again, unless GitHub was failing or refusing reads:
+    /// then what was read before is all there is.
+    pub(super) fn last_read(
+        &self,
+        host: &SharedHost,
+        repository: &Path,
+        recent: Duration,
+    ) -> Result<(Board, bool), String> {
+        let selected = self.resolve(host, &Scope::Project(repository.to_owned()))?;
+        let now = now_unix_ms();
+        let recent = u64::try_from(recent.as_millis()).unwrap_or(u64::MAX);
+        let mut current = true;
+        {
+            let mut shared = self.shared();
+            for project in &selected {
+                let Some(tracked) = shared.projects.get_mut(&project.repository) else {
+                    continue;
+                };
+                // By the wall clock, which goes on while the machine sleeps.
+                let old = match &tracked.forge {
+                    Forge::Synced {
+                        at_unix_ms,
+                        error: None,
+                    } => now.saturating_sub(*at_unix_ms) >= recent,
+                    Forge::Pending => true,
+                    _ => false,
+                };
+                if old {
+                    tracked.poll_requested = true;
+                    current = false;
+                }
+            }
+        }
+        if !current {
+            self.0.forge.notify();
+        }
+        Ok((self.assemble(host, &selected), current))
     }
 
     /// Waits, within a bound, for what a board of `selected` needs: each
@@ -2855,6 +2897,8 @@ impl Scanner {
     }
 }
 
+#[cfg(test)]
+mod steward_tests;
 #[cfg(test)]
 mod watch_recovery_tests;
 

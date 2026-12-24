@@ -11,19 +11,20 @@ use cosmic::{
 
 use super::{
     Action, BACK_ID, COMPOSER_ID, DESTINATION_CONTROL_ID, DISMISS_CONTROL_ID, DRAFT_ID,
-    Destination, FILES_ID, Line, Load, Page, PageTab, UNHEARD,
+    Destination, FILES_ID, Line, Load, Page, PageTab, STEWARD_CONTROL_ID, UNHEARD,
 };
 use crate::{
     agent::Provider,
     agent_execution::mailbox::State as MailboxState,
     candidates::{
         Candidate, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
-        SessionStatus, State as CandidateState, StewardMode,
+        SessionStatus, State as CandidateState, StewardMode, items::ItemRef, steward::Queue,
     },
     candidates_ui::{Facts, branches, git, state_look},
     design::{self, Tone, space},
     diff_view::{DiffPalette, DiffRowKind, RenderedDiff, styled_line_spans},
     repository::ChangeKind,
+    steward_ui,
     ui_controls::{
         Close, Icon, badge, icon_button, owned, placeholder, pointer_moves_focus, popover,
         popover_choice, popover_item,
@@ -39,6 +40,9 @@ pub(in crate::candidates_ui) struct Context<'a> {
     /// Whether the candidate's repository is on this computer.
     pub local: bool,
     pub daemon_health: &'a crate::daemon_health::State,
+    /// The steward queue, where the daemon has one, and the branch or pull
+    /// request this was filed from, which it would take.
+    pub steward: Option<(&'a Queue, &'a crate::work::Item)>,
 }
 
 const TIMELINE_ESTIMATE: f32 = 48.0;
@@ -318,6 +322,9 @@ impl Page {
                 "Create a channel for the candidate and go to it; no agent starts"
             },
         ));
+        if let Some((queue, item)) = context.steward {
+            actions.push(self.steward_menu(queue, &ItemRef::of(item), context));
+        }
         if Tab::admits_open(&candidate.state) {
             actions.push(self.dismiss_menu(candidate, context));
         }
@@ -326,6 +333,42 @@ impl Page {
             .align_y(Alignment::Center)
             .wrap()
             .into()
+    }
+
+    /// The work's state in the steward queue, over what can be done with it
+    /// there.
+    fn steward_menu<'a>(
+        &'a self,
+        queue: &'a Queue,
+        item: &ItemRef,
+        context: Context<'a>,
+    ) -> Element<'a, Action> {
+        let open = self.menu == Some(STEWARD_CONTROL_ID);
+        let entry = queue.of(item);
+        let button = crate::ui_controls::button::secondary(entry.map_or_else(
+            || "Steward".to_owned(),
+            |entry| steward_ui::line(queue, entry),
+        ))
+        .icon(Icon::Agent.handle())
+        .id(widget::Id::new(STEWARD_CONTROL_ID))
+        .on_press_maybe(self.gated(context, Action::StewardMenu(!open)));
+        let anchor = match entry {
+            Some(entry) => crate::interaction::tooltip(button, steward_ui::tip(entry)),
+            None => button.into(),
+        };
+        let content = (open && !context.modal_open).then(|| {
+            steward_ui::popover_choices(steward_ui::choices(queue, item), Action::Steward)
+        });
+        popover(
+            anchor,
+            content,
+            widget::popover::Position::Bottom,
+            Close::new(
+                Action::StewardMenu(false),
+                widget::Id::new(STEWARD_CONTROL_ID),
+                Action::Dismiss,
+            ),
+        )
     }
 
     fn dismiss_menu<'a>(

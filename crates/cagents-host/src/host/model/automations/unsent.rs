@@ -6,7 +6,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 use super::{
     Registry, automation_chat_detached, decode, encode, keep_channel, open_launch, read_automation,
-    read_definition, read_firing, still_current, write_automation, write_firing,
+    read_definition, read_firing, steward_queue, still_current, work_target, write_automation,
+    write_firing,
 };
 use crate::{
     agent_execution::{Accepted, Agent, Origin, Run, State},
@@ -48,7 +49,7 @@ impl Registry {
         let automation = read_automation(&tx, firing.automation)?;
         // A prompt somebody waits on an answer for is not worth a late one;
         // the next prompt starts a run of its own.
-        if automation.active_firing != Some(firing.id)
+        if !automation.holds(firing.id)
             || automation.blocked.is_some()
             || automation.definition.when.answers_prompts()
             || !still_current(&automation, &firing)
@@ -127,15 +128,25 @@ impl Registry {
             return Ok(None);
         };
         let mut automation = read_automation(&tx, firing.automation)?;
-        if automation.active_firing != Some(firing.id) || automation_chat_detached(&tx, id)? {
+        if !automation.holds(firing.id) || automation_chat_detached(&tx, id)? {
             return Ok(None);
         }
         let definition = read_definition(&tx, automation.id, firing.revision)?;
-        let launch = open_launch(&tx, &mut automation, &definition)?;
+        // Where the work of its item is gone, starting it says so.
+        let Ok(elsewhere) = steward_queue::work_of(&tx, &firing)?
+            .as_ref()
+            .map(|work| work_target(work, &definition.agent.target))
+            .transpose()
+        else {
+            return Ok(None);
+        };
+        let elsewhere = elsewhere.flatten();
+        let keeps_channel = elsewhere.is_none();
+        let launch = open_launch(&tx, &mut automation, &definition, elsewhere)?;
         if !super::super::execution::rehome_automation_agent(
             &tx,
             id,
-            automation.channel,
+            automation.channel.filter(|_| keeps_channel),
             &launch,
             &definition.prompt,
         )? {
@@ -143,7 +154,9 @@ impl Registry {
         }
         let agent =
             super::super::execution::read_agent(&tx, id).map_err(|error| error.to_string())?;
-        keep_channel(&tx, &mut automation, &agent)?;
+        if keeps_channel {
+            keep_channel(&tx, &mut automation, &agent)?;
+        }
         write_automation(&tx, &automation)?;
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
             .map_err(|error| error.to_string())?;

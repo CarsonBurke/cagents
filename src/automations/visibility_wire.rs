@@ -109,6 +109,8 @@ struct BaselineAutomation {
     blocked: Option<String>,
     #[serde(skip)]
     requested_by: Option<agent_execution::Lineage>,
+    #[serde(skip)]
+    also_active: Vec<Uuid>,
 }
 
 impl Serialize for Automation {

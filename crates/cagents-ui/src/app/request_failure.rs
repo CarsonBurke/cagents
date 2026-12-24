@@ -19,6 +19,8 @@ pub(super) enum Activity {
     /// Sending feedback, dismissing, promoting, or opening a candidate's
     /// channel.
     ChangeCandidates,
+    /// Marking work for the steward queue, moving it there or taking it off.
+    ChangeStewardQueue,
     /// Taking over or returning an agent's browser page, or opening its
     /// page's popup beside it.
     ControlBrowser,
@@ -86,6 +88,7 @@ impl Activity {
             Self::MergePullRequest => "merge this pull request",
             Self::ViewCandidates => "view candidates",
             Self::ChangeCandidates => "change candidates",
+            Self::ChangeStewardQueue => "change the steward queue",
             Self::ControlBrowser => "control agents' browser pages",
             Self::RemoveAgentNames => "remove the agent's name",
             Self::MoveChat => "continue this chat on another account",

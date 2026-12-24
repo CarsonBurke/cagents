@@ -637,7 +637,9 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// `ScrollSnapshot`, which search results and `CopyTerminalSelection` count
 /// their rows by, and `ClipboardWrite` to `WireTerminalEvent`; see
 /// `TERMINAL_PRUNED_ROWS` and `TERMINAL_CLIPBOARD_WRITES`.
-pub const PROTOCOL_VERSION: u16 = 328;
+/// Version 329 appends `automations::Trigger::StewardQueue`; see
+/// `STEWARD_QUEUE`.
+pub const PROTOCOL_VERSION: u16 = 329;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -661,10 +663,10 @@ pub const TERMINAL_LINEAGE_PROTOCOL: u16 = 250;
 pub const TERMINAL_ID_BATCH_SIZE: usize = 8;
 /// The refusal of the retired Permission reviewer request.
 pub const RETIRED_PERMISSION_REVIEWER: &str = "The Permission reviewer is an automation now: turn it on or edit it with `cagents automations`";
-/// The refusal of a request to queue a candidate for stewarding, or to finish
-/// that, since the steward queue was removed. Only a window or command from
-/// before that sends one.
-pub const RETIRED_STEWARD_QUEUE: &str = "Candidates are no longer queued for stewarding. Ask an agent to steward the candidate's branch instead";
+/// The refusal of a request to queue a candidate for stewarding as part of the
+/// candidate, or to finish that. Only a window or command from before the
+/// steward queue held any branch or pull request sends one.
+pub const RETIRED_STEWARD_QUEUE: &str = "This window or command is from an older cagents, which can't change the steward queue. Update it, then mark the work again";
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";
@@ -705,7 +707,7 @@ pub use peer_encoding::{
     PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_TURN, PLAN_WAITS, PROJECT_ORDER,
     PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, READER_STEERS,
     READER_STOP_ATTRIBUTION, REQUEST_SUBJECTS, RESUMED_PANE_MOVES, SAVED_CONVERSATIONS, SCHEDULES,
-    SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_CLIPBOARD_WRITES, TERMINAL_HOOKS,
+    SEND_QUEUED_NOW, SIDE_QUESTIONS, STEWARD_QUEUE, TERMINAL_CLIPBOARD_WRITES, TERMINAL_HOOKS,
     TERMINAL_MINIMUM_CONTRAST, TERMINAL_PRUNED_ROWS, TERMINAL_SCHEDULED_RUNS,
     UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
     WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,

@@ -197,7 +197,7 @@ fn names_pull_request(name: &str, pull_request: &cagents::work::PullRequest) -> 
 
 /// The one card `name` stands for: by its branch, its worktree's path, or its
 /// pull request's number or address.
-fn named<'a>(items: &'a [Item], name: &str) -> Result<&'a Item, AppError> {
+pub(super) fn named<'a>(items: &'a [Item], name: &str) -> Result<&'a Item, AppError> {
     let is_named = |item: &&Item| {
         let its_branch = item.branch.as_deref() == Some(name);
         let its_path = item
@@ -287,7 +287,7 @@ fn human(records: &[ItemRecord], now_ms: u64) -> String {
     out
 }
 
-fn item_name(item: &ItemRef) -> String {
+pub(super) fn item_name(item: &ItemRef) -> String {
     let name = match &item.key {
         ItemKey::Branch(identity) => {
             cagents::work::branch_display(&cagents::work::branch_name(identity))

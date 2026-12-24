@@ -14,6 +14,7 @@ use cagents_work_client::{self as work_client, BOARD_TIMEOUT, FRESH_BOARD_TIMEOU
 
 mod holders;
 mod show;
+mod steward;
 use holders::{holder_cell, holder_json};
 
 /// How long a board may wait on its first scan or a fresh rescan, on top of
@@ -161,6 +162,7 @@ pub(super) fn execute_with_context(
         WorkCommand::Rm(arguments) => remove(arguments, context),
         WorkCommand::Snapshots { project, limit } => snapshots(project, limit, context),
         WorkCommand::Comments { command } => comments::execute(command, context),
+        WorkCommand::Steward { command } => steward::execute(command, context),
         WorkCommand::Setup { command } => setup(command, context),
     }
 }

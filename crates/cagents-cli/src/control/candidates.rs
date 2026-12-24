@@ -246,15 +246,9 @@ fn feedback(arguments: FeedbackArgs) -> Result<Request, AppError> {
 
 fn state(state: &State) -> &'static str {
     match state {
-        State::Open => "Open",
-        State::Queued {
-            mode: StewardMode::Soft,
-            ..
-        } => "Queued for stewarding",
-        State::Queued {
-            mode: StewardMode::Merge,
-            ..
-        } => "Queued to merge",
+        // A candidate queued before the steward queue took any branch or pull
+        // request. That queue is gone, so it is as open as any other.
+        State::Open | State::Queued { .. } => "Open",
         State::Promoted { .. } => "Promoted",
         State::Discarded => "Discarded",
     }
@@ -416,10 +410,10 @@ fn event_human(event: &Event) -> String {
             };
             format!("{who} linked ({status})")
         }
-        EventKind::StewardingQueued { mode, attempt } => state(&State::Queued {
-            mode: *mode,
-            attempt: *attempt,
-        })
+        EventKind::StewardingQueued { mode, .. } => match mode {
+            StewardMode::Soft => "Queued for stewarding",
+            StewardMode::Merge => "Queued to merge",
+        }
         .into(),
         EventKind::StewardingFinished { detail, .. } => match detail {
             Some(detail) => format!("Stewarding ended\n{}", multiline(detail)),

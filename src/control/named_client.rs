@@ -461,6 +461,22 @@ impl ControlClient {
         Ok(reply.map(|reply| reply.0))
     }
 
+    /// Reads or changes the steward queue, and answers with all of it.
+    /// `Ok(None)` from a daemon that predates it, which is sent nothing.
+    pub fn steward_queue(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        request: crate::candidates::steward::Request,
+    ) -> Result<Option<crate::candidates::steward::Queue>, ControlError> {
+        use crate::terminal_ipc::named::StewardQueue;
+        if !self.supports(StewardQueue::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let reply = self.request_named(StewardQueue { authority, request })?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
     /// Reads what every conversation the computer has records of used.
     /// `Ok(None)` from a daemon that predates it, which is sent nothing.
     pub fn usage_report(

@@ -33,6 +33,7 @@ use crate::{
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
     settings::SyntaxTheme,
+    steward_ui,
 };
 
 pub(super) use view::Context;
@@ -54,6 +55,7 @@ const UNHEARD: &str = "cagents closed before hearing that it arrived";
 pub const COMPOSER_ID: &str = "candidates.composer";
 pub(super) const DESTINATION_CONTROL_ID: &str = "candidates.destination";
 pub(super) const DISMISS_CONTROL_ID: &str = "candidates.dismiss";
+pub(super) const STEWARD_CONTROL_ID: &str = "candidates.steward";
 pub(super) const BACK_ID: &str = "candidates.back";
 pub(super) const DRAFT_ID: &str = "candidates.draft";
 pub(super) const FILES_ID: &str = "candidates.files";
@@ -367,6 +369,10 @@ pub enum Action {
     /// Drops what the comment being written says.
     CancelDraft,
     RemoveDraft(usize),
+    StewardMenu(bool),
+    Steward(steward_ui::Command),
+    /// Why the steward queue couldn't be changed as asked here.
+    StewardFailed(String),
     DismissMenu(bool),
     Discard {
         delete_worktree: bool,
@@ -390,7 +396,10 @@ impl Action {
     pub(super) fn closes_menu(&self) -> bool {
         matches!(
             self,
-            Self::DestinationMenu(false) | Self::DismissMenu(false) | Self::Dismiss(_)
+            Self::DestinationMenu(false)
+                | Self::StewardMenu(false)
+                | Self::DismissMenu(false)
+                | Self::Dismiss(_)
         )
     }
 
@@ -404,6 +413,7 @@ impl Action {
                 | Self::Compared(_)
                 | Self::Rendered(..)
                 | Self::Sent(..)
+                | Self::StewardFailed(_)
                 | Self::Discarded(..)
                 | Self::ChannelReady(_)
         )
@@ -413,7 +423,7 @@ impl Action {
     pub(super) fn answers_change(&self) -> bool {
         matches!(
             self,
-            Self::Sent(..) | Self::Discarded(..) | Self::ChannelReady(_)
+            Self::Sent(..) | Self::StewardFailed(_) | Self::Discarded(..) | Self::ChannelReady(_)
         )
     }
 }
@@ -463,6 +473,9 @@ pub enum Effect {
         id: CandidateId,
         outgoing: Outgoing,
     },
+    /// Change the steward queue, answering [`Action::StewardFailed`] when that
+    /// fails, or open the agent that works on it.
+    Steward(steward_ui::Command),
     /// Dismiss the candidate, answering [`Action::Discarded`].
     Discard {
         id: CandidateId,
@@ -1118,6 +1131,22 @@ impl Page {
                     self.settle_failed_review();
                     self.relines();
                 }
+                Vec::new()
+            }
+            Action::StewardMenu(open) => {
+                self.menu = open.then_some(STEWARD_CONTROL_ID);
+                Vec::new()
+            }
+            Action::Steward(command) => {
+                self.menu = None;
+                self.notice = None;
+                vec![Effect::Steward(command)]
+            }
+            Action::StewardFailed(error) => {
+                self.notice = Some(format!(
+                    "The steward queue couldn’t be changed: {}",
+                    crate::design::failure_cause(&error)
+                ));
                 Vec::new()
             }
             Action::DismissMenu(open) => {

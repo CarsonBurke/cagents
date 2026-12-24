@@ -382,6 +382,9 @@ impl Cagents {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(chat.to_string()))
             }
             Effect::Settle(chats) => self.mark_chats_done(&chats),
+            Effect::Steward(command) => {
+                self.steward_command(command, steward_ui::Place::Candidates)
+            }
             Effect::ConfirmDismiss(targets) => self.ask_candidates_dismissal(targets),
             Effect::Discard {
                 ids,
@@ -545,6 +548,9 @@ impl Cagents {
                 |_| Action::Refresh,
             )
             .discard(),
+            PageEffect::Steward(command) => {
+                self.steward_command(command, steward_ui::Place::Candidate(visit))
+            }
             PageEffect::Feedback { id, outgoing } => {
                 let sent = outgoing.id;
                 candidates_change(

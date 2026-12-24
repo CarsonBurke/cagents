@@ -1,0 +1,568 @@
+//! What the window says of the steward queue wherever its branches and pull
+//! requests already are: the state of one that is in it, and what the person
+//! can do about it there. The Candidates list, a candidate's page and a pull
+//! request's review say and offer the same.
+
+use std::{borrow::Cow, collections::HashMap, path::Path, sync::Arc};
+
+use cosmic::{Element, Theme, iced, widget};
+
+use crate::{
+    candidates::{
+        items::ItemRef,
+        steward::{Entry, Mode, Queue, Request, State},
+    },
+    design,
+    github_identity::PullRequestKey,
+    interaction::{RichTip, tooltip},
+    model::AgentId,
+    ui_controls::{Icon, owned, pointer_moves_focus, popover_item},
+    work::ItemKey,
+};
+
+const MENU_WIDTH: f32 = 280.0;
+
+/// What the person asked for, which the application carries out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Change the queue.
+    Ask(Request),
+    /// Open the chat of the agent that works or worked on an item.
+    OpenAgent(AgentId),
+}
+
+/// Something to do with one item, as a menu offers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub label: &'static str,
+    pub detail: &'static str,
+    pub icon: Icon,
+    /// `None` for one that says why there is nothing to do yet.
+    pub command: Option<Command>,
+    /// Whether it begins another group than the one before.
+    pub divided: bool,
+}
+
+pub fn mode_icon(mode: Mode) -> Icon {
+    match mode {
+        Mode::Soft => Icon::Agent,
+        Mode::Merge => Icon::MergedPullRequest,
+    }
+}
+
+/// What marking with `mode` comes to. The automation's own prompt says what
+/// is done; the queue only tells it the mode.
+pub fn mode_detail(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Soft => "Queue it, leaving the merge to you",
+        Mode::Merge => "Queue it, to be merged as well",
+    }
+}
+
+/// What can be done with `item` as the queue has it.
+pub fn choices(queue: &Queue, item: &ItemRef) -> Vec<Choice> {
+    let mark = |mode: Mode| Choice {
+        label: mode.label(),
+        detail: mode_detail(mode),
+        icon: mode_icon(mode),
+        command: Some(Command::Ask(Request::Mark {
+            items: vec![item.clone()],
+            mode,
+        })),
+        divided: false,
+    };
+    let Some(entry) = queue.of(item) else {
+        return vec![mark(Mode::Soft), mark(Mode::Merge)];
+    };
+    let chat = entry.agent.map(|agent| Choice {
+        label: "Open its chat",
+        detail: "Go to the agent that works on it",
+        icon: Icon::Chat,
+        command: Some(Command::OpenAgent(agent)),
+        divided: false,
+    });
+    if entry.is_held() {
+        // Its run is stopped first, from its chat or the automation's history.
+        return vec![chat.unwrap_or(Choice {
+            label: "Open its chat",
+            detail: "Its agent hasn’t started yet",
+            icon: Icon::Chat,
+            command: None,
+            divided: false,
+        })];
+    }
+    let remove = Choice {
+        label: "Take off the queue",
+        detail: "Its branch and pull request stay as they are",
+        icon: Icon::Close,
+        command: Some(Command::Ask(Request::Remove {
+            ids: vec![entry.id],
+        })),
+        divided: true,
+    };
+    if entry.state != State::Queued {
+        // Finished: marking it queues it again.
+        return chat
+            .map(|chat| Choice {
+                detail: "Go to the agent that worked on it",
+                ..chat
+            })
+            .into_iter()
+            .chain([mark(Mode::Soft), mark(Mode::Merge), remove])
+            .collect();
+    }
+    let mut waiting = queue
+        .entries
+        .iter()
+        .filter(|entry| entry.state == State::Queued)
+        .map(|entry| entry.id);
+    let first = waiting.next();
+    let last = waiting.next_back().or(first);
+    let to = |before| {
+        Some(Command::Ask(Request::Move {
+            id: entry.id,
+            before,
+        }))
+    };
+    let mut choices = Vec::with_capacity(4);
+    if first != Some(entry.id) {
+        choices.push(Choice {
+            label: "Take next",
+            detail: "Ahead of everything else that waits",
+            icon: Icon::ChevronUp,
+            command: to(first),
+            divided: false,
+        });
+    }
+    if last != Some(entry.id) {
+        choices.push(Choice {
+            label: "Move to the end",
+            detail: "After everything else that waits",
+            icon: Icon::ChevronDown,
+            command: to(None),
+            divided: false,
+        });
+    }
+    // It keeps its place and takes the other mode.
+    choices.push(Choice {
+        detail: match entry.mode {
+            Mode::Soft => "Keep its place, to be merged as well",
+            Mode::Merge => "Keep its place, leaving the merge to you",
+        },
+        divided: !choices.is_empty(),
+        ..mark(match entry.mode {
+            Mode::Soft => Mode::Merge,
+            Mode::Merge => Mode::Soft,
+        })
+    });
+    choices.push(remove);
+    choices
+}
+
+/// An entry's state in a word or two, with its place while it waits.
+pub fn words(queue: &Queue, entry: &Entry) -> Cow<'static, str> {
+    let label = entry.state.label();
+    if entry.state != State::Queued {
+        return label.into();
+    }
+    queue
+        .entries
+        .iter()
+        .filter(|other| other.state == State::Queued)
+        .position(|other| other.id == entry.id)
+        .map_or(label.into(), |ahead| {
+            format!("{label} {}", ahead + 1).into()
+        })
+}
+
+/// The same with what it is about, for where nothing beside it says that.
+pub fn line(queue: &Queue, entry: &Entry) -> String {
+    format!("{}: {}", entry.mode.label(), words(queue, entry))
+}
+
+/// What the state doesn't say by itself: how far it is to be taken, by which
+/// automation, and why it is in that state.
+pub fn tip(entry: &Entry) -> RichTip<'static> {
+    let automation = entry.automation.as_ref().map(|it| it.name.as_str());
+    let taken = match (entry.state, automation) {
+        (State::Queued, Some(name)) => Some(format!("“{name}” takes it when its turn comes")),
+        (State::Queued, None) => Some("No automation that is on takes the queue".to_owned()),
+        (State::Running, Some(name)) if entry.agent.is_none() => Some(format!(
+            "“{name}” has taken it. Its agent hasn’t started yet"
+        )),
+        (State::Running, Some(name)) => Some(format!("“{name}” is working on it")),
+        (State::NeedsMe, Some(name)) if entry.is_held() => {
+            Some(format!("“{name}” is working on it and waits for you"))
+        }
+        (State::NeedsMe | State::Done | State::Failed, Some(name)) => {
+            Some(format!("“{name}” worked on it"))
+        }
+        (_, None) => None,
+    };
+    let mut tip = RichTip::new(entry.mode.label());
+    for note in taken.into_iter().chain(entry.note.clone()) {
+        tip = tip.note(note);
+    }
+    tip
+}
+
+/// How an entry's state is drawn as text.
+pub fn text_class(state: State) -> fn(&Theme) -> iced::widget::text::Style {
+    match state {
+        State::Queued => design::muted_text,
+        State::Running => design::accent_text,
+        State::NeedsMe => design::warning_text,
+        State::Done => design::success_text,
+        State::Failed => design::destructive_text,
+    }
+}
+
+/// `text`, which says an entry's state, in that state's colour and with the
+/// rest of what there is to say on hover.
+pub fn state_text<'a, Message: 'a>(
+    text: impl Into<Cow<'a, str>> + 'a,
+    entry: &Entry,
+) -> Element<'a, Message> {
+    tooltip(
+        design::caption(text)
+            .class(cosmic::theme::Text::Custom(text_class(entry.state)))
+            .wrapping(iced::widget::text::Wrapping::None),
+        tip(entry),
+    )
+}
+
+/// The choices as a popover shows them.
+pub fn popover_choices<'a, Message: Clone + 'static>(
+    choices: Vec<Choice>,
+    message: impl Fn(Command) -> Message,
+) -> Element<'a, Message> {
+    let mut items = Vec::with_capacity(choices.len() + 1);
+    for choice in choices {
+        if choice.divided {
+            items.push(design::horizontal_rule());
+        }
+        items.push(match choice.command {
+            Some(command) => owned(
+                choice.label,
+                popover_item(
+                    choice.icon.handle(),
+                    choice.label,
+                    choice.detail,
+                    message(command),
+                ),
+            ),
+            None => design::caption(choice.detail)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+        });
+    }
+    pointer_moves_focus(widget::column::with_children(items).width(MENU_WIDTH))
+}
+
+/// A choice as the native menu takes one. Choices are told apart by where
+/// they are, not by what they do.
+struct Picked<'a, Message>(&'a Choice, fn(Command) -> Message);
+
+impl<Message> Clone for Picked<'_, Message> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Message> Copy for Picked<'_, Message> {}
+
+impl<Message> PartialEq for Picked<'_, Message> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl<Message> Eq for Picked<'_, Message> {}
+
+impl<Message> widget::menu::Action for Picked<'_, Message> {
+    type Message = Message;
+
+    fn message(&self) -> Message {
+        // A disabled entry sends nothing, whatever it is given here.
+        let command = self.0.command.clone();
+        self.1(command.unwrap_or(Command::Ask(Request::Read)))
+    }
+}
+
+/// The choices as a context menu shows them.
+pub fn menu_choices<Message: Clone + 'static>(
+    choices: &[Choice],
+    message: fn(Command) -> Message,
+) -> Vec<widget::menu::Tree<Message>> {
+    use widget::menu::Item;
+    let mut entries = Vec::with_capacity(choices.len() + 2);
+    for choice in choices {
+        if choice.divided {
+            entries.push(Item::Divider);
+        }
+        let label = choice.label;
+        let icon = Some(choice.icon.handle());
+        let picked = Picked(choice, message);
+        entries.push(if choice.command.is_some() {
+            Item::Button(label, icon, picked)
+        } else {
+            Item::ButtonDisabled(label, icon, picked)
+        });
+    }
+    widget::menu::items(&HashMap::new(), entries)
+}
+
+/// Finds many items' entries at once: a list has hundreds of rows, and
+/// comparing addresses pair by pair would read each of them every time.
+pub struct Lookup<'a> {
+    queue: &'a Queue,
+    by_address: HashMap<String, usize>,
+    by_key: HashMap<(&'a Path, &'a ItemKey), Vec<usize>>,
+}
+
+/// The same text for every spelling of one pull request's address.
+fn address(url: &str) -> String {
+    PullRequestKey::from_url(url).map_or_else(|_| url.to_owned(), |key| key.canonical())
+}
+
+impl<'a> Lookup<'a> {
+    pub fn new(queue: &'a Queue) -> Self {
+        let mut by_address = HashMap::new();
+        let mut by_key: HashMap<_, Vec<usize>> = HashMap::new();
+        for (at, entry) in queue.entries.iter().enumerate() {
+            if let Some(url) = &entry.item.pull_request {
+                by_address.entry(address(url)).or_insert(at);
+            }
+            by_key
+                .entry((entry.item.project.as_path(), &entry.item.key))
+                .or_default()
+                .push(at);
+        }
+        Self {
+            queue,
+            by_address,
+            by_key,
+        }
+    }
+
+    /// Where the entry [`Queue::of`] finds for `item` is.
+    pub fn find(&self, item: &ItemRef) -> Option<usize> {
+        let named = item
+            .pull_request
+            .as_deref()
+            .and_then(|url| self.by_address.get(&address(url)).copied());
+        let keyed = self
+            .by_key
+            .get(&(item.project.as_path(), &item.key))
+            .and_then(|places| {
+                places
+                    .iter()
+                    .copied()
+                    .find(|at| self.queue.entries[*at].is(item))
+            });
+        named.into_iter().chain(keyed).min()
+    }
+}
+
+/// A queue shared by the views that show it.
+pub type Shared = Option<Arc<Queue>>;
+
+/// Fixtures the views' tests share with this module's.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::candidates::steward::Taker;
+    use uuid::Uuid;
+
+    pub(crate) fn branch(name: &str) -> ItemRef {
+        ItemRef {
+            project: "/atlas/.git".into(),
+            key: ItemKey::Branch(name.into()),
+            pull_request: None,
+        }
+    }
+
+    /// An entry of `item` in `state`, as an automation called Nightly has it.
+    pub(crate) fn entry(item: ItemRef, state: State) -> Entry {
+        let runs = state != State::Queued;
+        let ended = matches!(state, State::Done | State::Failed);
+        Entry {
+            id: Uuid::new_v4(),
+            item,
+            mode: Mode::Soft,
+            state,
+            queued_at_unix_ms: 1,
+            finished_at_unix_ms: ended.then_some(2),
+            automation: Some(Taker {
+                id: Uuid::nil(),
+                name: "Nightly".into(),
+            }),
+            firing: runs.then(Uuid::new_v4),
+            agent: runs.then(AgentId::new),
+            note: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        test_support::{branch, entry},
+        *,
+    };
+
+    fn labels(queue: &Queue, item: &ItemRef) -> Vec<&'static str> {
+        choices(queue, item)
+            .iter()
+            .map(|choice| choice.label)
+            .collect()
+    }
+
+    #[test]
+    fn an_entry_says_its_state_and_its_place_among_those_that_wait() {
+        let queue = Queue {
+            entries: vec![
+                entry(branch("runs"), State::Running),
+                entry(branch("one"), State::Queued),
+                entry(branch("two"), State::Queued),
+                entry(branch("asks"), State::NeedsMe),
+                entry(branch("done"), State::Done),
+            ],
+        };
+        let said: Vec<_> = queue
+            .entries
+            .iter()
+            .map(|entry| words(&queue, entry))
+            .collect();
+        assert_eq!(
+            said,
+            ["Running", "Queued 1", "Queued 2", "Needs you", "Finished"]
+        );
+        assert_eq!(line(&queue, &queue.entries[2]), "Steward: Queued 2");
+    }
+
+    #[test]
+    fn hovering_says_the_mode_who_takes_it_and_why() {
+        let mut waits = entry(branch("one"), State::Queued);
+        waits.mode = Mode::Merge;
+        assert_eq!(
+            tip(&waits).plain(),
+            "Steward and merge\n“Nightly” takes it when its turn comes"
+        );
+        waits.automation = None;
+        assert_eq!(
+            tip(&waits).plain(),
+            "Steward and merge\nNo automation that is on takes the queue"
+        );
+        let mut failed = entry(branch("two"), State::Failed);
+        failed.note = Some("Its worktree is gone".into());
+        assert_eq!(
+            tip(&failed).plain(),
+            "Steward\n“Nightly” worked on it\nIts worktree is gone"
+        );
+    }
+
+    #[test]
+    fn what_can_be_done_follows_from_the_state() {
+        let mut starting = entry(branch("starts"), State::Running);
+        starting.agent = None;
+        let queue = Queue {
+            entries: vec![
+                entry(branch("runs"), State::Running),
+                starting,
+                entry(branch("asks"), State::NeedsMe),
+                entry(branch("one"), State::Queued),
+                entry(branch("two"), State::Queued),
+                entry(branch("three"), State::Queued),
+                entry(branch("done"), State::Done),
+            ],
+        };
+        assert_eq!(
+            labels(&queue, &branch("new")),
+            ["Steward", "Steward and merge"]
+        );
+        // What a run has is neither moved nor taken off.
+        for held in ["runs", "asks"] {
+            assert_eq!(labels(&queue, &branch(held)), ["Open its chat"]);
+        }
+        let starting = choices(&queue, &branch("starts"));
+        assert_eq!(starting.len(), 1);
+        assert_eq!(starting[0].command, None);
+        assert_eq!(
+            labels(&queue, &branch("one")),
+            ["Move to the end", "Steward and merge", "Take off the queue"]
+        );
+        assert_eq!(
+            labels(&queue, &branch("two")),
+            [
+                "Take next",
+                "Move to the end",
+                "Steward and merge",
+                "Take off the queue"
+            ]
+        );
+        assert_eq!(
+            labels(&queue, &branch("three")),
+            ["Take next", "Steward and merge", "Take off the queue"]
+        );
+        assert_eq!(
+            labels(&queue, &branch("done")),
+            [
+                "Open its chat",
+                "Steward",
+                "Steward and merge",
+                "Take off the queue"
+            ]
+        );
+        assert_eq!(
+            choices(&queue, &branch("two"))[0].command,
+            Some(Command::Ask(Request::Move {
+                id: queue.entries[4].id,
+                before: Some(queue.entries[3].id),
+            }))
+        );
+    }
+
+    #[test]
+    fn the_only_one_that_waits_has_nowhere_to_move() {
+        let queue = Queue {
+            entries: vec![entry(branch("one"), State::Queued)],
+        };
+        assert_eq!(
+            labels(&queue, &branch("one")),
+            ["Steward and merge", "Take off the queue"]
+        );
+    }
+
+    #[test]
+    fn a_lookup_finds_what_the_queue_does() {
+        let opened = |name: &str, url: &str| ItemRef {
+            pull_request: Some(url.into()),
+            ..branch(name)
+        };
+        let queue = Queue {
+            entries: vec![
+                entry(
+                    opened("a", "https://github.com/Me/App/pull/7"),
+                    State::Queued,
+                ),
+                entry(branch("b"), State::Queued),
+            ],
+        };
+        let lookup = Lookup::new(&queue);
+        for item in [
+            opened("other", "https://github.com/me/app/pull/7"),
+            opened("a", "https://github.com/me/app/pull/8"),
+            opened("b", "https://github.com/me/app/pull/9"),
+            branch("a"),
+            branch("b"),
+            branch("c"),
+        ] {
+            assert_eq!(
+                lookup.find(&item).map(|at| &queue.entries[at]),
+                queue.of(&item),
+                "{item:?}"
+            );
+        }
+    }
+}

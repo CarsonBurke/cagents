@@ -11,6 +11,7 @@ pub(super) mod prompts;
 mod sign_in_notices;
 pub(super) use crate::automations::schedule;
 pub(super) mod service;
+pub(super) mod steward;
 pub(super) mod target;
 
 pub(super) fn helper_entry() -> Option<Result<(), String>> {

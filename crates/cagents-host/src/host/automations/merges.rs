@@ -11,6 +11,9 @@
 //!
 //! The runs are the automation's own, started through the broker like any
 //! other: they show in its history and stop when it is turned off.
+//!
+//! The same thread works through the steward queue, whose items the board
+//! describes as well; see [`super::steward`].
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,10 +38,10 @@ use crate::{
 };
 
 /// How soon it looks again after a merge couldn't start an automation.
-const RETRY: Duration = Duration::from_secs(30);
+pub(super) const RETRY: Duration = Duration::from_secs(30);
 /// How soon it looks again while a merge waits for a run that, ending, wakes
 /// it anyway.
-const BUSY_FALLBACK: Duration = Duration::from_secs(5 * 60);
+pub(super) const BUSY_FALLBACK: Duration = Duration::from_secs(5 * 60);
 /// A merge up to this long before an automation was turned on still starts
 /// it: GitHub's clock and this computer's may differ a little.
 const ARMED_SLACK_MS: u64 = 2 * 60 * 1000;
@@ -49,6 +52,7 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Watching, String> {
         watching: AtomicBool::new(true),
         wake: Wake::default(),
         failures: Mutex::default(),
+        steward_failures: Mutex::default(),
     }));
     let owner = handle.clone();
     let thread = std::thread::Builder::new()
@@ -63,7 +67,7 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Watching, String> {
 }
 
 /// Tells it what the Work board read may have changed. Nothing while no
-/// automation runs on a merge.
+/// automation waits for that.
 pub(in crate::host) fn wake(host: &SharedHost) {
     if let Some(handle) = host
         .services()
@@ -102,13 +106,15 @@ impl Drop for Watching {
 
 struct Inner {
     host: Weak<HostLock>,
-    /// Whether any automation ran on a merge at the last look; lets the Work
-    /// board's wakes cost nothing while none does.
+    /// Whether any automation ran on a merge, or an item of the steward queue
+    /// waited for one, at the last look; lets the Work board's wakes cost
+    /// nothing otherwise.
     watching: AtomicBool,
     wake: Wake,
     /// Why each merge an automation couldn't start for last failed, so a
     /// failure repeated at every look is reported once.
     failures: Mutex<BTreeMap<(Uuid, String), String>>,
+    steward_failures: Mutex<super::steward::Failures>,
 }
 
 #[derive(Clone)]
@@ -147,35 +153,48 @@ impl Handle {
         {
             return Ok(Some(RETRY));
         }
-        let next = self.tick(host);
+        // Neither holds the other up.
+        let merges = self.tick(host);
+        let stewarding = super::steward::tick(
+            host,
+            &mut self
+                .0
+                .steward_failures
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
         drop(control_guard);
-        next
+        // Watching when in doubt costs one look.
+        let watching = merges.as_ref().map_or(true, |(watching, _)| *watching)
+            || stewarding.as_ref().map_or(true, |(watching, _)| *watching);
+        self.0.watching.store(watching, Ordering::Release);
+        let next = [merges?.1, stewarding?.1].into_iter().flatten().min();
+        Ok(next)
     }
 
-    fn tick(&self, host: &SharedHost) -> Result<Option<Duration>, String> {
+    /// Starts what a merge starts. Answers whether any automation listens for
+    /// one, and how soon to look again.
+    fn tick(&self, host: &SharedHost) -> Result<(bool, Option<Duration>), String> {
         let registry = agent_execution::registry(host)?;
         let listeners = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .merge_listeners()?;
         self.0
-            .watching
-            .store(!listeners.is_empty(), Ordering::Release);
-        self.0
             .failures
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|(id, _), _| listeners.iter().any(|listener| listener.id == *id));
         if listeners.is_empty() {
-            return Ok(None);
+            return Ok((false, None));
         }
         let (Some(work), Some(broker)) = (host.services().work(), host.services().automations())
         else {
-            return Ok(Some(RETRY));
+            return Ok((true, Some(RETRY)));
         };
         let merges = work.merged_worktrees();
         if merges.is_empty() {
-            return Ok(None);
+            return Ok((true, None));
         }
         let mut next = None;
         let mut again =
@@ -227,7 +246,7 @@ impl Handle {
                 }
             }
         }
-        Ok(next)
+        Ok((true, next))
     }
 }
 

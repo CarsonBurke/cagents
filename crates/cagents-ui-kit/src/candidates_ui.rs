@@ -38,7 +38,7 @@ use crate::{
     agent::{ActivityState, Provider},
     candidates::{
         Candidate, CandidateId, FeedbackDelivery, FeedbackReceipt, Revision,
-        State as CandidateState, UnsentFeedback,
+        State as CandidateState, UnsentFeedback, items::ItemRef, steward,
     },
     chat::unfinished::{CUT_OFF, Fact},
     design,
@@ -46,6 +46,7 @@ use crate::{
     model::{ChannelId, TerminalId},
     settings::PullRequestFilter,
     sidebar::{AttentionState, SidebarProject},
+    steward_ui,
     ui_controls::{Icon, listbox::option_id},
     work::{Board, Forge, WorkSession as _},
     work_ui::{self, CardRef},
@@ -315,6 +316,10 @@ pub enum Action {
     OpenChat(TerminalId),
     /// The person says the selected rows' stopped agents left nothing to do.
     SettleSelected,
+    /// Puts the selected rows in the steward queue.
+    StewardSelected(steward::Mode),
+    /// What a row's menu offers for the steward queue.
+    Steward(steward_ui::Command),
     /// The person confirmed dismissing these candidates.
     DismissConfirmed {
         ids: Vec<CandidateId>,
@@ -398,6 +403,8 @@ pub enum Effect {
     OpenChat(TerminalId),
     /// Tell the daemon the person is done with what these chats left.
     Settle(Vec<TerminalId>),
+    /// Change the steward queue, or open the agent that works on it.
+    Steward(steward_ui::Command),
     /// Dismiss each candidate, answering [`Action::Dismissed`].
     Discard {
         ids: Vec<CandidateId>,
@@ -442,6 +449,10 @@ pub struct State {
     sessions: Vec<Session>,
     /// What keeps each chat's agent from finishing, by the chat.
     halts: HashMap<TerminalId, Halt>,
+    /// The steward queue, where the daemon has one, and which of its entries
+    /// each row's work is.
+    steward: steward_ui::Shared,
+    stewarded: HashMap<CardRef, usize>,
     facts: Facts,
     /// The facts' projects revision, so they are read again only when the
     /// projects change.
@@ -516,6 +527,7 @@ impl State {
             visit: self.visit,
             unsent,
             halts: std::mem::take(&mut self.halts),
+            steward: self.steward.take(),
             ..Self::default()
         };
     }
@@ -615,6 +627,58 @@ impl State {
     /// as they are drawn, so none is worked out again.
     pub fn set_halts(&mut self, halts: HashMap<TerminalId, Halt>) {
         self.halts = halts;
+    }
+
+    /// Takes the steward queue as it is now, or `None` where the daemon has
+    /// none, which hides all there is of it here.
+    pub fn set_steward(&mut self, queue: steward_ui::Shared) {
+        self.steward = queue;
+        self.find_stewarded();
+    }
+
+    /// Finds each row's work in the steward queue.
+    fn find_stewarded(&mut self) {
+        self.stewarded = match &self.steward {
+            Some(queue) if !queue.entries.is_empty() => {
+                let entries = steward_ui::Lookup::new(queue);
+                self.rows
+                    .iter()
+                    .filter_map(|row| {
+                        let item = ItemRef::of(self.item(row)?);
+                        Some((row.card.clone(), entries.find(&item)?))
+                    })
+                    .collect()
+            }
+            _ => HashMap::new(),
+        };
+    }
+
+    /// The branch or pull request a row is, while the board has it.
+    fn item(&self, row: &Row) -> Option<&crate::work::Item> {
+        self.board.as_ref()?.items.get(row.item?)
+    }
+
+    /// The steward queue's entry of this work, if it is there.
+    fn stewarded(&self, card: &CardRef) -> Option<&steward::Entry> {
+        self.steward
+            .as_ref()?
+            .entries
+            .get(*self.stewarded.get(card)?)
+    }
+
+    /// The selected rows the steward queue can take: one that isn't work any
+    /// more would have it refuse them all.
+    fn stewardable(&self) -> impl Iterator<Item = &crate::work::Item> {
+        let projects = self.board.as_ref().map(|board| &board.projects);
+        self.selected_rows()
+            .into_iter()
+            .filter_map(move |row| self.item(row))
+            .filter(move |item| {
+                projects
+                    .into_iter()
+                    .flatten()
+                    .any(|project| project.repository == item.project && item.is_candidate(project))
+            })
     }
 
     /// What keeps the agents on `row` from finishing, by their chats: those in
@@ -1086,6 +1150,16 @@ impl State {
                 }
                 vec![Effect::Settle(stopped)]
             }
+            Action::StewardSelected(mode) => {
+                let items: Vec<_> = self.stewardable().map(ItemRef::of).collect();
+                if self.steward.is_none() || items.is_empty() {
+                    return Vec::new();
+                }
+                vec![Effect::Steward(steward_ui::Command::Ask(
+                    steward::Request::Mark { items, mode },
+                ))]
+            }
+            Action::Steward(command) => vec![Effect::Steward(command)],
             Action::DismissConfirmed {
                 ids,
                 delete_worktrees,
@@ -1145,6 +1219,11 @@ impl State {
                     page::Action::Sent(id, result) => {
                         self.settle_unsent(id, result).into_iter().collect()
                     }
+                    page::Action::StewardFailed(error) => vec![Effect::Notice {
+                        text: "The steward queue couldn’t be changed.".to_owned(),
+                        details: Some(design::failure_cause(&error).to_owned()),
+                        warning: true,
+                    }],
                     _ => Vec::new(),
                 }
             }
@@ -1337,6 +1416,12 @@ impl State {
             .map(|row| row.card.clone())
     }
 
+    /// The branch or pull request a candidate was filed from, likewise.
+    fn filed_item(&self, id: CandidateId) -> Option<&crate::work::Item> {
+        let filed = self.candidates.iter().position(|filed| filed.id == id)?;
+        self.item(self.rows.iter().find(|row| row.filed == Some(filed))?)
+    }
+
     /// Takes one candidate as the daemon now has it.
     fn replace(&mut self, candidate: Candidate) {
         if let Some(index) = self
@@ -1388,6 +1473,7 @@ impl State {
                 .retain(&self.rows.iter().map(|row| &row.card).collect());
         }
         self.arrange(standing);
+        self.find_stewarded();
         // The keyboard stays where it was when its row leaves the board.
         if self.cursor.is_some() && self.cursor_line().is_none() {
             self.cursor = was_at
@@ -1835,6 +1921,7 @@ impl State {
                 now_ms: self.now_ms.max(1),
                 local: self.local,
                 daemon_health,
+                steward: self.steward.as_deref().zip(self.filed_item(page.id())),
             };
             return page.view(context).map(Action::Page);
         }

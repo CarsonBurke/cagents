@@ -226,7 +226,9 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         ),
         Message::ChannelUi(action) => !action.answers_own_dialog(),
         Message::SidebarSelection(_) => false,
-        Message::CandidatesSelection(_) | Message::MergePullRequest(_) => false,
+        Message::CandidatesSelection(_)
+        | Message::MergePullRequest(_)
+        | Message::Steward(_) => false,
         Message::AccountUi(action) => action.blocked_while_modal(),
         Message::Start(action) => action.is_from_reader(),
         Message::QuickChat(action) => action.is_from_reader(),

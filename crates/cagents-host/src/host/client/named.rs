@@ -16,9 +16,10 @@ use crate::terminal_ipc::named::{
     PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal,
     RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
     RoutingUsage, SessionListing, SessionListingV2, StartAgent, StartAgentReply, StartAttached,
-    StartAttachedReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
-    UsageReportReply, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow,
-    WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    StartAttachedReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
+    UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders, WorkHoldersReply,
+    WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
+    WorkspaceSequenceReply,
 };
 
 mod accounts;
@@ -220,6 +221,7 @@ fn dispatch(
         Some(CandidateRevision::CAPABILITY) => candidates::revision(host, client_id, frame, proof),
         Some(CandidateList::CAPABILITY) => candidates::list(host, client_id, frame, proof),
         Some(CandidateItems::CAPABILITY) => candidates::items(host, client_id, frame, proof),
+        Some(StewardQueue::CAPABILITY) => candidates::steward(host, client_id, frame, proof),
         Some(WorkHolders::CAPABILITY) => work::holders(host, client_id, frame, proof),
         Some(WorkSentBack::CAPABILITY) => work::sent_back(host, client_id, frame, proof),
         Some(MergePullRequest::CAPABILITY) => work::merge(host, client_id, frame, proof),

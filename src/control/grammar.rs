@@ -39,7 +39,9 @@ pub use resume::ResumeArgs;
 pub use sessions::SessionsArgs;
 pub use transcript::TranscriptArgs;
 pub use usage::UsageArgs;
-pub use work::{WorkCommand, WorkCommentsCommand, WorkListArgs, WorkSetupCommand};
+pub use work::{
+    WorkCommand, WorkCommentsCommand, WorkListArgs, WorkSetupCommand, WorkStewardCommand,
+};
 
 use crate::model::{ChannelId, TerminalId};
 

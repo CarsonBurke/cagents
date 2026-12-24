@@ -215,6 +215,8 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
         | Request::Propose { definition, .. } => {
             if definition.when.answers_prompts() {
                 Some(ANSWERING)
+            } else if definition.when.stewards() {
+                Some("automations that work through the steward queue")
             } else if definition.when.schedule().is_none() {
                 Some("automations that run when a pull request merges")
             } else if definition.builtin.is_some() {

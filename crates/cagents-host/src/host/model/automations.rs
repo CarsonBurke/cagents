@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
-use super::{Registry, automation_audit, automation_notifications};
+use super::{Registry, automation_audit, automation_notifications, steward_queue};
 
 mod going_back;
 mod history;
@@ -165,7 +165,7 @@ pub(super) fn close_project(
         .prepare(
             "SELECT record FROM automations WHERE deleted_ms IS NULL AND (repository=?1
                  OR (NOT ?2 AND enabled=1 AND repository NOT IN (SELECT repository FROM projects)
-                     AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope')) = 'everywhere'))",
+                     AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope'), json_extract(record, '$.definition.steward_queue.scope')) = 'everywhere'))",
         )
         .map_err(|e| e.to_string())?
         .query_map(params![repository, another_open], |row| row.get::<_, String>(0))
@@ -253,11 +253,13 @@ fn active_firing_of(
     automation: &Automation,
     agent: crate::model::AgentId,
 ) -> Result<Option<Firing>, String> {
-    Ok(automation
-        .active_firing
-        .map(|firing| read_firing(db, firing))
-        .transpose()?
-        .filter(|firing| firing.agent == Some(agent)))
+    for held in automation.held() {
+        let firing = read_firing(db, held)?;
+        if firing.agent == Some(agent) {
+            return Ok(Some(firing));
+        }
+    }
+    Ok(None)
 }
 
 /// What `automation` is saved as, unless it was removed.
@@ -459,11 +461,13 @@ fn shown_while_waiting(
         return Ok(false);
     };
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM automations a
-             JOIN automation_firings f ON f.id=a.active_firing
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {HELD}
+             JOIN automation_firings f ON f.id=held.firing
              JOIN agent_runs r ON r.id=f.run_id
              JOIN automation_auto_panes p ON p.agent=r.agent
-             WHERE a.id=?1 AND r.agent=?2 AND f.auto_open=0 AND p.hidden=0)",
+             WHERE held.automation=?1 AND r.agent=?2 AND f.auto_open=0 AND p.hidden=0)"
+        ),
         params![id.to_string(), agent.id.to_string()],
         |row| row.get(0),
     )
@@ -524,9 +528,11 @@ impl Registry {
         }
         let record: Option<String> = tx
             .query_row(
-                "SELECT f.record FROM automations a JOIN automation_firings f
-                   ON f.id=a.active_firing AND f.automation=a.id
-                 WHERE a.id=?1 AND f.run_id=?2 AND f.auto_open=1",
+                &format!(
+                    "SELECT f.record FROM {HELD} JOIN automation_firings f
+                       ON f.id=held.firing AND f.automation=held.automation
+                     WHERE held.automation=?1 AND f.run_id=?2 AND f.auto_open=1"
+                ),
                 params![id.to_string(), run.to_string()],
                 |row| row.get(0),
             )
@@ -540,11 +546,17 @@ impl Registry {
             return Err("The displayed automation agent must own this firing".into());
         }
         let origin = encode(&agent.origin)?;
+        // Each run of the steward queue is about other work, in its own
+        // worktree's channel, so none takes another's place.
+        let replaces = !matches!(
+            firing.trigger,
+            crate::automations::Trigger::StewardQueue { .. }
+        );
         let predecessors = tx
             .prepare_cached(
                 "SELECT a.record FROM automation_auto_panes p INDEXED BY automation_workspace_panes
                  CROSS JOIN live_agents a ON a.id=p.agent
-                 WHERE p.hidden=0 AND a.origin=?1
+                 WHERE ?3 AND p.hidden=0 AND a.origin=?1
                    AND a.rowid<(SELECT rowid FROM agents WHERE id=?2)
                    AND json_extract(a.record,'$.process_end')=a.session_id
                    AND NOT EXISTS(SELECT 1 FROM agent_policies WHERE agent=a.id AND interactive=1)
@@ -554,7 +566,7 @@ impl Registry {
             )
             .and_then(|mut query| {
                 query
-                    .query_map(params![origin, agent.id.to_string()], |row| row.get::<_, String>(0))?
+                    .query_map(params![origin, agent.id.to_string(), replaces], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(|error| error.to_string())?
@@ -586,11 +598,13 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         let waiting: Option<(String, String)> = tx
             .query_row(
-                "SELECT f.record, g.record FROM automation_firings f
-                 JOIN automations a ON a.id=f.automation AND a.active_firing=f.id
-                 JOIN agent_runs r ON r.id=f.run_id
-                 JOIN agents g ON g.id=r.agent
-                 WHERE f.run_id=?1 AND f.auto_open=0 AND r.state='waiting'",
+                &format!(
+                    "SELECT f.record, g.record FROM automation_firings f
+                     JOIN {HELD} ON held.firing=f.id AND held.automation=f.automation
+                     JOIN agent_runs r ON r.id=f.run_id
+                     JOIN agents g ON g.id=r.agent
+                     WHERE f.run_id=?1 AND f.auto_open=0 AND r.state='waiting'"
+                ),
                 [run.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -852,7 +866,7 @@ impl Registry {
             .map_err(|e| e.to_string())?;
         let mut automation = read_automation(&tx, automation_id)?;
         let mut firing = read_firing(&tx, firing_id)?;
-        if automation.active_firing != Some(firing_id) || firing.automation != automation_id {
+        if !automation.holds(firing_id) || firing.automation != automation_id {
             return Err("The run changed before cancellation; inspect its current state".into());
         }
         if firing.awaits_start() {
@@ -868,7 +882,7 @@ impl Registry {
             firing.state = FiringState::Cancelled;
             firing.finished_ms = Some(now_ms);
             firing.diagnostic = Some(cancelled.into());
-            automation.active_firing = None;
+            automation.release(firing.id);
             automation.updated_ms = now_ms;
             write_firing(&tx, &firing)?;
             write_automation(&tx, &automation)?;
@@ -982,7 +996,7 @@ impl Registry {
             .map_err(|e| e.to_string())?;
         let mut firing = read_firing(&tx, firing_id)?;
         let mut automation = read_automation(&tx, firing.automation)?;
-        if automation.active_firing != Some(firing_id)
+        if !automation.holds(firing_id)
             || !matches!(
                 firing.state,
                 FiringState::Accepted | FiringState::Prechecking
@@ -998,7 +1012,7 @@ impl Registry {
         firing.state = FiringState::Failed;
         firing.finished_ms = Some(now_ms);
         firing.diagnostic = Some(diagnostic);
-        automation.active_firing = None;
+        automation.release(firing.id);
         automation.updated_ms = now_ms;
         if pause && automation.execution_revision == firing.revision {
             automation.enabled = false;
@@ -1032,7 +1046,7 @@ impl Registry {
     }
 
     pub(crate) fn active_automation_firings(&self) -> Result<Vec<Firing>, String> {
-        let mut query = self.db.prepare("SELECT f.record FROM automations a JOIN automation_firings f ON f.id=a.active_firing ORDER BY f.created_ms,f.id")
+        let mut query = self.db.prepare(&format!("SELECT f.record FROM {HELD} JOIN automation_firings f ON f.id=held.firing ORDER BY f.created_ms,f.id"))
             .map_err(|error| error.to_string())?;
         let rows = query
             .query_map([], |row| row.get::<_, String>(0))
@@ -1064,11 +1078,10 @@ impl Registry {
     ) -> Result<Vec<(std::path::PathBuf, Option<Firing>)>, String> {
         let mut query = self
             .db
-            .prepare(
-                "SELECT a.record, f.record FROM automations a
-                 LEFT JOIN automation_firings f ON f.id = a.active_firing
-                 WHERE a.active_firing IS NOT NULL",
-            )
+            .prepare(&format!(
+                "SELECT a.record, f.record FROM {HELD} JOIN automations a ON a.id = held.automation
+                 LEFT JOIN automation_firings f ON f.id = held.firing"
+            ))
             .map_err(|error| error.to_string())?;
         let records = query
             .query_map([], |row| {
@@ -1080,12 +1093,18 @@ impl Registry {
         records
             .iter()
             .map(|(automation, firing)| {
-                let directory = decode::<Automation>(automation)?
-                    .definition
-                    .agent
-                    .target
-                    .directory;
                 let firing = firing.as_deref().map(decode::<Firing>).transpose()?;
+                // A run of the steward queue works where its item is.
+                let work = firing
+                    .as_ref()
+                    .map(|firing| steward_queue::work_of(&self.db, firing))
+                    .transpose()?
+                    .flatten();
+                let own = decode::<Automation>(automation)?.definition.agent.target;
+                let directory = match &work {
+                    Some(work) => work.folder(&own.repository, &own.directory).to_owned(),
+                    None => own.directory,
+                };
                 Ok((directory, firing))
             })
             .collect()
@@ -1138,7 +1157,7 @@ impl Registry {
             .map_err(|e| e.to_string())?;
         let mut firing = read_firing(&tx, firing_id)?;
         let mut automation = read_automation(&tx, firing.automation)?;
-        if automation.active_firing != Some(firing.id)
+        if !automation.holds(firing.id)
             || firing.run.is_some()
             || !matches!(
                 firing.state,
@@ -1253,7 +1272,7 @@ impl Registry {
         )?;
         if firing.agent != Some(agent.id)
             || firing.run.is_none()
-            || automation.active_firing != Some(firing.id)
+            || !automation.holds(firing.id)
             || !firing.release_pending
             || firing.state.is_active()
             || agent.origin != (crate::agent_execution::Origin::Automation { id: automation.id })
@@ -1319,8 +1338,17 @@ impl Registry {
             }
         }
         firing.release_pending = false;
-        automation.active_firing = None;
-        let recovered = automation.blocked.take().is_some();
+        automation.release(firing.id);
+        // Another run beside it may be what blocks the automation.
+        let blocks = automation
+            .held()
+            .map(|held| read_firing(&tx, held))
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|held| {
+                held.release_pending || held.run.is_none() && held.state == FiringState::Interrupted
+            });
+        let recovered = !blocks && automation.blocked.take().is_some();
         automation.updated_ms = now_ms;
         if agent.closed && automation.reuse_agent == Some(agent.id) {
             automation.reuse_agent = None;
@@ -1356,7 +1384,7 @@ impl Registry {
             .map_err(|e| e.to_string())?;
         let firing = read_firing(&tx, firing_id)?;
         let mut automation = read_automation(&tx, firing.automation)?;
-        if automation.active_firing != Some(firing.id) || !firing.release_pending {
+        if !automation.holds(firing.id) || !firing.release_pending {
             return Err("Automation no longer owns this cleanup".into());
         }
         if let Some(agent) = firing.agent
@@ -1426,7 +1454,7 @@ impl Registry {
         );
         if firing.automation != *id
             || !follows
-            || automation.active_firing != Some(firing.id)
+            || !automation.holds(firing.id)
             || firing.agent != Some(accepted.agent.id)
         {
             return Err("The accepted run and automation firing ownership disagree".into());
@@ -1471,7 +1499,7 @@ impl Registry {
             firing.state = FiringState::Cancelled;
             firing.finished_ms = Some(now_ms);
             firing.diagnostic = Some(diagnostic.into());
-            automation.active_firing = None;
+            automation.release(firing.id);
             automation.updated_ms = now_ms;
             write_firing(tx, &firing)?;
             write_automation(tx, &automation)?;
@@ -1771,7 +1799,7 @@ impl Registry {
             return Ok(Some(firing));
         }
         let mut automation = read_automation(&tx, firing.automation)?;
-        if automation.active_firing != Some(firing.id) {
+        if !automation.holds(firing.id) {
             return Err("Execution no longer owns the automation's active slot".into());
         }
         firing.state = state;
@@ -1785,13 +1813,15 @@ impl Registry {
             .diagnostic
             .or_else(|| waited.then(|| SLOT_WAITED.to_owned()));
         // What a run answering prompts did needs no looking into: it only
-        // reads, and nothing it says is used once it ended this way. Its
-        // agent is closed instead, and the automation goes on.
+        // reads, and nothing it says is used once it ended this way. One of
+        // the steward queue leaves that to its item, which then needs the
+        // person and holds nobody else up. The agent of either is closed
+        // instead, and the automation goes on.
         let interrupted_owned = state == FiringState::Interrupted
             && !automation_chat_detached(&tx, run.agent)?
             && !read_definition(&tx, automation.id, firing.revision)?
                 .when
-                .answers_prompts();
+                .outlives_interruption();
         if interrupted_owned {
             automation.blocked = Some("The run's outcome or ownership is uncertain. Inspect and close it before scheduling more work.".into());
             automation.enabled = false;
@@ -1913,7 +1943,7 @@ impl Registry {
             .prepare_cached(
                 "SELECT record FROM automations
                  WHERE deleted_ms IS NULL
-                   AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope')) = 'everywhere'
+                   AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope'), json_extract(record, '$.definition.steward_queue.scope')) = 'everywhere'
                    AND repository NOT IN (SELECT repository FROM projects)",
             )
             .and_then(|mut statement| {
@@ -2409,6 +2439,7 @@ pub(super) fn create_automation_with_id(
         channel,
         blocked: None,
         requested_by,
+        also_active: Vec::new(),
     };
     require_one_builtin(tx, &automation)?;
     tx.execute(
@@ -2457,6 +2488,13 @@ fn find_automation(db: &Connection, id: Uuid) -> Result<Option<Automation>, Stri
 }
 
 fn write_automation(tx: &Connection, automation: &Automation) -> Result<(), String> {
+    write_automation_alone(tx, automation)?;
+    steward_queue::settle(tx, automation)
+}
+
+/// Without settling its items in the steward queue, which a store going back
+/// to before the queue no longer has.
+fn write_automation_alone(tx: &Connection, automation: &Automation) -> Result<(), String> {
     let last: Option<String> = tx.query_row("SELECT record FROM automation_firings WHERE automation=?1 ORDER BY created_ms DESC,id DESC LIMIT 1", [automation.id.to_string()], |row| row.get(0))
         .optional().map_err(|error| error.to_string())?;
     let last_state = last
@@ -2609,6 +2647,44 @@ fn launch_spec(
     Ok(spec)
 }
 
+/// Where a run about `work` starts: its worktree, in that worktree's channel,
+/// or for one without in another project than the automation's `own`, that
+/// project's main checkout. `None` where it starts as the automation does.
+/// Refused once the worktree is gone.
+fn work_target(
+    work: &crate::candidates::steward::Work,
+    own: &crate::agent_execution::Target,
+) -> Result<Option<crate::agent_execution::Target>, String> {
+    let Some(worktree) = &work.worktree else {
+        return Ok(
+            (work.project != own.repository).then(|| crate::agent_execution::Target {
+                repository: work.project.clone(),
+                directory: work.folder(&own.repository, &own.directory).to_path_buf(),
+                placement: None,
+            }),
+        );
+    };
+    // The main checkout has no view of its own.
+    let linked = super::execution::require_checkout(&work.project, worktree, &work.project)?;
+    Ok(Some(crate::agent_execution::Target {
+        repository: work.project.clone(),
+        directory: worktree.clone(),
+        placement: linked.map(|path| crate::agent_execution::Placement::Worktree {
+            repository: work.project.clone(),
+            path,
+        }),
+    }))
+}
+
+fn project_is_open(tx: &Transaction<'_>, project: &std::path::Path) -> Result<bool, String> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE repository=?1)",
+        [super::repository_key(project)?],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
 fn channel_in_project(
     tx: &Transaction<'_>,
     channel: crate::model::ChannelId,
@@ -2690,6 +2766,10 @@ impl Registry {
         let mut automation = read_automation(&tx, id)?;
         let key = occurrence_key(expected_execution_revision, &trigger);
         let merge = matches!(trigger, Trigger::PullRequestMerged { .. });
+        let attempt = match &trigger {
+            Trigger::StewardQueue { attempt, .. } => Some(*attempt),
+            _ => None,
+        };
         // A merge starts an automation once, whatever its edits since, and
         // even once its run has left the history.
         if merge && super::automation_merges::started(&tx, id, &key)? {
@@ -2755,19 +2835,19 @@ impl Registry {
             Trigger::RetiredCandidateSteward { .. } => {
                 return Err(crate::terminal_ipc::RETIRED_STEWARD_QUEUE.into());
             }
+            Trigger::StewardQueue { attempt, .. } => {
+                if !automation.enabled || !automation.definition.when.stewards() {
+                    return Err("The automation no longer works through the steward queue".into());
+                }
+                if !steward_queue::waits(&tx, *attempt)? {
+                    return Err("The item no longer waits in the steward queue".into());
+                }
+            }
         }
         if automation.blocked.is_some() {
             return Err("Resolve the interrupted run before starting more work".into());
         }
-        let project_open: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM projects WHERE repository=?1)",
-                [super::repository_key(
-                    &automation.definition.agent.target.repository,
-                )?],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
+        let project_open = project_is_open(&tx, &automation.definition.agent.target.repository)?;
         // One answering in every project whose project just closed is moved
         // to an open one before it runs again; until then, nothing starts.
         if !project_open && answers_everywhere(&automation) {
@@ -2797,9 +2877,14 @@ impl Registry {
             }
         }
         // As with prompts and merges, the caller waits for an earlier run to
-        // finish rather than skipping a merge.
-        if merge && automation.active_firing.is_some() {
+        // finish rather than skipping a merge or an item of the steward queue.
+        if merge && automation.active_firing.is_some()
+            || attempt.is_some() && !automation.has_room()
+        {
             return Err("An earlier run is still active".into());
+        }
+        if attempt.is_some() && !project_open {
+            return Err("The automation's project is closed".into());
         }
         let mut firing = Firing {
             id: Uuid::new_v4(),
@@ -2834,13 +2919,13 @@ impl Registry {
             firing.diagnostic = Some(
                 "All precheck slots are occupied by running or cleanup-unconfirmed checks".into(),
             );
-        } else if automation.active_firing.is_some() {
+        } else if !automation.has_room() {
             firing.state = FiringState::Skipped;
             firing.skip = Some(SkipReason::Overlap);
             firing.finished_ms = Some(now_ms);
             firing.diagnostic = Some("An earlier run is still active".into());
         } else {
-            automation.active_firing = Some(firing.id);
+            automation.hold(firing.id);
         }
         history::insert_or_coalesce(
             &tx,
@@ -2859,6 +2944,9 @@ impl Registry {
                 params![firing.id.to_string(), input],
             )
             .map_err(|error| error.to_string())?;
+        }
+        if let Some(attempt) = attempt {
+            steward_queue::claim(&tx, attempt, &firing)?;
         }
         if !project_open && definition.precheck.is_some() {
             // Project refusal is terminal before any Worker could launch.
@@ -2950,14 +3038,14 @@ impl Registry {
             return Ok(None);
         }
         let mut automation = read_automation(&tx, firing.automation)?;
-        if automation.active_firing != Some(firing_id) {
+        if !automation.holds(firing_id) {
             return Err("Precheck no longer owns this automation's active slot".into());
         }
         if firing.state == FiringState::Interrupted {
             // The caller has now read the exact durable cleanup receipt. It
             // releases ownership, but cannot resurrect a previously uncertain
             // firing into a new provider prompt, even if its shell succeeded.
-            automation.active_firing = None;
+            automation.release(firing.id);
             automation.blocked = None;
             automation.updated_ms = now_ms;
             write_automation(&tx, &automation)?;
@@ -3016,7 +3104,7 @@ impl Registry {
         };
         if !firing.state.is_active() {
             firing.finished_ms = Some(now_ms);
-            automation.active_firing = None;
+            automation.release(firing.id);
             if firing.state == FiringState::Interrupted {
                 automation.enabled = false;
                 automation.next = None;
@@ -3107,7 +3195,7 @@ impl Registry {
             return Ok(SlotRetry::Settled);
         }
         let mut automation = read_automation(&tx, firing.automation)?;
-        if automation.active_firing != Some(firing_id) {
+        if !automation.holds(firing_id) {
             return Err("A run waiting to start no longer owns its automation".into());
         }
         let waiting = firing.diagnostic.clone();
@@ -3140,7 +3228,7 @@ impl Registry {
         }
         if !firing.state.is_active() {
             firing.finished_ms = Some(now_ms);
-            automation.active_firing = None;
+            automation.release(firing.id);
         }
         automation.updated_ms = now_ms;
         write_firing(&tx, &firing)?;
@@ -3159,6 +3247,14 @@ impl Registry {
         })
     }
 }
+
+/// Every firing an automation holds, beside its automation: the one it has,
+/// and those under way beside that one.
+pub(super) const HELD: &str = "(SELECT id AS automation, active_firing AS firing FROM automations
+         WHERE active_firing IS NOT NULL
+     UNION ALL SELECT a.id, also.value
+         FROM automations a, json_each(a.record, '$.also_active') also
+         WHERE a.active_firing IS NOT NULL) held";
 
 /// What asking again for an agent slot came to.
 pub(crate) enum SlotRetry {
@@ -3208,10 +3304,12 @@ pub(crate) const CANCEL_WAITING: &str =
 
 /// Whether what `automation` has under way only waits, for an account say.
 fn active_firing_waits(db: &Connection, automation: &Automation) -> Result<bool, String> {
-    let Some(firing) = automation.active_firing else {
-        return Ok(false);
-    };
-    Ok(read_firing(db, firing)?.waits_for().is_some())
+    for held in automation.held() {
+        if read_firing(db, held)?.waits_for().is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(automation.active_firing.is_some())
 }
 
 /// Whether a firing claimed earlier may still start: its definition is the
@@ -3256,14 +3354,40 @@ fn accept_firing(
     {
         automation.reuse_agent = None;
     }
-    let launch = open_launch(tx, automation, definition)?;
+    // One of the steward queue works in its item's worktree, and is shown in
+    // that worktree's channel rather than one the automation keeps.
+    let work = steward_queue::work_of(tx, firing)?;
+    if let Some(work) = &work
+        && !project_is_open(tx, &work.project)?
+    {
+        // Nothing ran, so the item waits in its place until the project opens.
+        firing.state = FiringState::Skipped;
+        firing.finished_ms = Some(now_ms);
+        firing.diagnostic = Some(steward_queue::PROJECT_CLOSED.into());
+        automation.release(firing.id);
+        return Ok(None);
+    }
+    let elsewhere = match work
+        .as_ref()
+        .map(|work| work_target(work, &definition.agent.target))
+        .transpose()
+    {
+        Ok(target) => target.flatten(),
+        Err(gone) => {
+            refuse_start(tx, automation, firing, gone, false, now_ms)?;
+            return Ok(None);
+        }
+    };
+    let keeps_channel = elsewhere.is_none();
+    let launch = open_launch(tx, automation, definition, elsewhere)?;
     let destination = if definition.session_mode == SessionMode::Reuse
         && let Some(agent) = automation.reuse_agent
     {
         Destination::Existing(agent)
     } else {
         let mut spec = launch.clone();
-        if let Some(channel) = automation.channel
+        if keeps_channel
+            && let Some(channel) = automation.channel
             && channel_in_project(tx, channel, &spec.target.repository)?
         {
             spec.target.placement = Some(crate::agent_execution::Placement::Channel(channel));
@@ -3315,6 +3439,10 @@ fn accept_firing(
         .map_err(|error| error.to_string())?
         .flatten();
     let prompt = match input {
+        // The prompt is all the person's own, naming what it wants of the item.
+        _ if work.is_some() => work
+            .as_ref()
+            .map_or_else(String::new, |work| work.prompt(&definition.prompt)),
         Some(input) => format!("{}\n\n{input}", definition.prompt.trim_end()),
         None => definition.prompt.clone(),
     };
@@ -3327,7 +3455,9 @@ fn accept_firing(
     // One that no later try could change, a prompt too long with what its
     // event said for one, isn't tried again.
     if let Err(why) = request.validate() {
-        let pause = !definition.when.answers_prompts();
+        // Nor does what one item of the steward queue adds keep the next from
+        // its run.
+        let pause = !definition.when.answers_prompts() && work.is_none();
         refuse_start(tx, automation, firing, why, pause, now_ms)?;
         return Ok(None);
     }
@@ -3341,7 +3471,7 @@ fn accept_firing(
             Destination::Existing(agent) => super::execution::rehome_automation_agent(
                 tx,
                 agent,
-                automation.channel,
+                automation.channel.filter(|_| keeps_channel),
                 &launch,
                 &definition.prompt,
             )?,
@@ -3358,7 +3488,7 @@ fn accept_firing(
     })();
     match accepted {
         Ok((accepted, rehomed)) => {
-            if creates_agent || rehomed {
+            if keeps_channel && (creates_agent || rehomed) {
                 keep_channel(tx, automation, &accepted.agent)?;
             }
             let auto_open =
@@ -3424,7 +3554,7 @@ fn accept_firing(
                 crate::agent_execution::MAX_DIAGNOSTIC_BYTES,
             );
             firing.diagnostic = Some(diagnostic);
-            automation.active_firing = None;
+            automation.release(firing.id);
             Ok(None)
         }
     }
@@ -3432,16 +3562,23 @@ fn accept_firing(
 
 /// How `automation` starts an agent as `definition` has it now, once it has
 /// let go of a channel that is gone. A channel it still keeps takes the place
-/// of the approved one.
+/// of the approved one, and `elsewhere`, where this run works, that of both.
 fn open_launch(
     tx: &Transaction<'_>,
     automation: &mut Automation,
     definition: &Definition,
+    elsewhere: Option<crate::agent_execution::Target>,
 ) -> Result<crate::agent_execution::Spec, String> {
     if let Some(channel) = automation.channel
         && !channel_in_project(tx, channel, &definition.agent.target.repository)?
     {
         automation.channel = None;
+    }
+    if let Some(target) = elsewhere {
+        return Ok(crate::agent_execution::Spec {
+            target,
+            ..definition.agent.clone()
+        });
     }
     match automation.channel {
         Some(_) => Ok(definition.agent.clone()),
@@ -3565,7 +3702,7 @@ fn refuse_start(
     firing.state = FiringState::Failed;
     firing.finished_ms = Some(now_ms);
     firing.diagnostic = Some(diagnostic);
-    automation.active_firing = None;
+    automation.release(firing.id);
     if pause && automation.execution_revision == firing.revision {
         automation.enabled = false;
         automation.next = None;
@@ -3599,6 +3736,9 @@ fn occurrence_key(revision: u64, trigger: &crate::automations::Trigger) -> Strin
         } => crate::automations::merges::occurrence(repository, *number),
         crate::automations::Trigger::RetiredCandidateSteward { attempt, .. } => {
             format!("steward:{attempt}")
+        }
+        crate::automations::Trigger::StewardQueue { attempt, .. } => {
+            format!("steward-queue:{attempt}")
         }
     }
 }

@@ -78,17 +78,19 @@ impl Connection {
         else {
             return Ok(false);
         };
-        let Some(id) = automation.active_firing else {
-            return Ok(false);
-        };
-        let Response::Detail(detail) = self.request_with_visibility(Request::ShowFiring { id })?
-        else {
-            return Ok(false);
-        };
-        Ok(detail.definition.visibility == Some(Visibility::Headless)
-            && !detail.chat_detached
-            && (detail.firing.state.is_active() || detail.firing.release_pending)
-            && detail.agent.as_ref().is_some_and(|run| run.id == agent))
+        for id in automation.held() {
+            let Response::Detail(detail) =
+                self.request_with_visibility(Request::ShowFiring { id })?
+            else {
+                continue;
+            };
+            if detail.agent.as_ref().is_some_and(|run| run.id == agent) {
+                return Ok(detail.definition.visibility == Some(Visibility::Headless)
+                    && !detail.chat_detached
+                    && (detail.firing.state.is_active() || detail.firing.release_pending));
+            }
+        }
+        Ok(false)
     }
 
     pub(in crate::app) fn read_workspace_model(

@@ -11,6 +11,7 @@ use crate::{
         Schedule, SchedulePattern, SessionMode, Summary, Visibility, When, builtin,
         prompts::{Decision, Outcome},
     },
+    candidates::steward::MAX_AT_ONCE,
     design::space,
     ui_controls::Calendar,
 };
@@ -61,15 +62,19 @@ const SCHEDULES: [&str; 5] = [
     "Custom (cron)",
 ];
 /// What can start an automation's runs, as the editor offers it.
-const TRIGGERS: [&str; 3] = [
+const TRIGGERS: [&str; 4] = [
     "On a schedule",
     "When an agent asks for permission",
     "When a pull request merges",
+    "When the steward queue has items",
 ];
 /// The editor's index of a run started by a permission prompt.
 const PERMISSION_PROMPT: usize = 1;
 /// The editor's index of a run started by a worktree's pull request merging.
 const PULL_REQUEST_MERGED: usize = 2;
+/// The editor's index of a run started by an item of the steward queue: the
+/// last one, which only a daemon that has the queue is offered.
+const STEWARD_QUEUE: usize = 3;
 const SCOPES: [PromptScope; 2] = [PromptScope::Everywhere, PromptScope::Project];
 /// The reuse times the editor offers, in minutes; `None` keeps the agent for
 /// as long as it stays open. A saved time not among them is offered too.
@@ -186,6 +191,9 @@ pub enum Action {
     Trigger(usize),
     /// Chooses whose prompts it answers, from [`SCOPES`].
     Scope(usize),
+    /// Chooses how many items of the steward queue it works on at once: one
+    /// more than this.
+    AtOnce(usize),
     Schedule(usize),
     Weekday(usize),
     ShowAgent(bool),
@@ -556,6 +564,7 @@ struct DraftValues {
     target: Option<usize>,
     trigger: usize,
     scope: PromptScope,
+    at_once: u32,
     schedule: usize,
     weekday: usize,
     visibility: Visibility,
@@ -594,8 +603,10 @@ pub struct Draft {
     /// What starts its runs: an index into [`TRIGGERS`].
     trigger: usize,
     /// Where the event that starts it may happen, when one does: whose
-    /// prompts it answers, or whose merges start it.
+    /// prompts it answers, whose merges start it, or whose items it takes.
     scope: PromptScope,
+    /// How many items of the steward queue it works on at once.
+    at_once: u32,
     schedule: usize,
     weekday: usize,
     visibility: Visibility,
@@ -643,6 +654,7 @@ impl Draft {
             target: (!targets.is_empty()).then_some(0),
             trigger: 0,
             scope: PromptScope::default(),
+            at_once: 1,
             builtin: None,
             schedule: 1,
             weekday: 0,
@@ -733,6 +745,12 @@ impl Draft {
                 self.scope = *scope;
                 return;
             }
+            When::StewardQueue { scope, at_once } => {
+                self.trigger = STEWARD_QUEUE;
+                self.scope = *scope;
+                self.at_once = *at_once;
+                return;
+            }
         };
         self.trigger = 0;
         self.timezone = schedule.timezone.clone();
@@ -816,6 +834,7 @@ impl Draft {
             target: self.target,
             trigger: self.trigger,
             scope: self.scope,
+            at_once: self.at_once,
             schedule: self.schedule,
             weekday: self.weekday,
             visibility: self.visibility,
@@ -851,6 +870,24 @@ impl Draft {
     /// Whether a worktree's pull request merging starts its runs.
     fn runs_on_merges(&self) -> bool {
         self.trigger == PULL_REQUEST_MERGED
+    }
+
+    /// Whether items of the steward queue start its runs.
+    fn stewards(&self) -> bool {
+        self.trigger == STEWARD_QUEUE
+    }
+
+    /// Whether its runs may go on in one agent. Each item of the steward
+    /// queue is other work, in another folder.
+    fn reuses(&self) -> bool {
+        self.reuse && !self.stewards()
+    }
+
+    /// Whether a command may decide if a run starts. One would only keep a
+    /// permission request waiting, and would take an item off the queue
+    /// before it is known whether anything runs.
+    fn takes_precheck(&self) -> bool {
+        !self.answers_prompts() && !self.stewards()
     }
 
     /// A new automation from the built-in `key`'s current default, in the
@@ -1082,6 +1119,10 @@ impl Draft {
         let when = match self.trigger {
             PERMISSION_PROMPT => When::PermissionPrompt { scope: self.scope },
             PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },
+            STEWARD_QUEUE => When::StewardQueue {
+                scope: self.scope,
+                at_once: self.at_once,
+            },
             _ => When::Schedule(self.schedule()?),
         };
         let account = match self.account {
@@ -1122,14 +1163,14 @@ impl Draft {
             },
             when,
             visibility: Some(self.visibility),
-            session_mode: if self.reuse {
+            session_mode: if self.reuses() {
                 SessionMode::Reuse
             } else {
                 SessionMode::Fresh
             },
-            reuse_minutes: self.reuse_minutes.filter(|_| self.reuse),
+            reuse_minutes: self.reuse_minutes.filter(|_| self.reuses()),
             account_chosen: self.account_chosen,
-            precheck: if self.precheck && !self.answers_prompts() {
+            precheck: if self.precheck && self.takes_precheck() {
                 Some(crate::automations::Precheck {
                     command: self.shell.text(),
                     timeout_seconds: self
@@ -1308,6 +1349,8 @@ pub struct State {
     /// the top of the Automations list and delegating review to the shared
     /// approval modal.
     proposals: Vec<crate::automations::ProposalSummary>,
+    /// Whether the daemon has a steward queue to start automations.
+    steward_queue: bool,
     list_status: ListStatus,
     // The newest firing learned from an authoritative first history page.
     // Older pages and detail reads may update it, but cannot replace it.
@@ -1503,6 +1546,11 @@ impl State {
     pub fn told_changed(&mut self) {
         self.changed = true;
         self.read_failures = 0;
+    }
+
+    /// Offers the steward queue among what starts an automation, or not.
+    pub fn offer_steward_queue(&mut self, offered: bool) {
+        self.steward_queue = offered;
     }
 
     /// The pane is opened again on what it last showed, which is read again
@@ -1814,6 +1862,7 @@ impl State {
             Action::AddBuiltin(_) => true,
             Action::Trigger(index) => self.draft.is_some() && *index < TRIGGERS.len(),
             Action::Scope(index) => self.draft.is_some() && *index < SCOPES.len(),
+            Action::AtOnce(index) => self.draft.is_some() && *index < MAX_AT_ONCE as usize,
             Action::CloseRun => self.run.is_some(),
             Action::CancelRun { automation, firing } => {
                 self.cancellable_run(*automation, *firing).is_some()
@@ -3388,6 +3437,11 @@ impl State {
                     draft.scope = *scope;
                 }
             }
+            Action::AtOnce(index) if index < MAX_AT_ONCE as usize => {
+                if let Some(draft) = &mut self.draft {
+                    draft.at_once = index as u32 + 1;
+                }
+            }
             Action::Select(id) => {
                 if self.selected.as_ref().map(|automation| automation.id) != Some(id)
                     || self.run.is_some()
@@ -4035,6 +4089,7 @@ impl State {
             let when = &confirmation.automation.definition.when;
             let answers = when.answers_prompts();
             let merges = matches!(when, When::PullRequestMerged { .. });
+            let stewards = when.stewards();
             let agent = &confirmation.automation.definition.agent;
             // What its permissions let it do, as the launch settings above
             // show them.
@@ -4060,6 +4115,9 @@ impl State {
                         }
                         Question::EnableAutomation if merges => {
                             "Run this automation when pull requests merge?"
+                        }
+                        Question::EnableAutomation if stewards => {
+                            "Let this automation work through the steward queue?"
                         }
                         Question::EnableAutomation => "Enable scheduled execution?",
                         Question::RunAutomationNow => "Run this automation now?",
@@ -4088,6 +4146,8 @@ impl State {
                                 "It stops answering permission prompts."
                             } else if merges {
                                 "It stops running when pull requests merge."
+                            } else if stewards {
+                                "It stops working through the steward queue, whose items stay."
                             } else {
                                 "It stops running on its schedule."
                             },
@@ -4107,6 +4167,14 @@ impl State {
                         format!(
                             "{}, it runs once for that merge, told which pull request and worktree. Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge. Its answers are in Run history. {permissions} Confirm only this displayed launch configuration.",
                             when.event_summary().unwrap_or_default()
+                        )
+                    } else if stewards {
+                        format!(
+                            "{}, it takes them in order, up to {} at once, those already waiting first. Each run works in its item's worktree on your prompt as written, with its placeholders filled in. Where your prompt holds {{mode}}, an item you marked “{}” reads “{}” there, and the agent may then merge it. {permissions} Confirm only this displayed launch configuration.",
+                            when.event_summary().unwrap_or_default(),
+                            when.at_once(),
+                            crate::candidates::steward::Mode::Merge.label(),
+                            crate::candidates::steward::Mode::Merge.word(),
                         )
                     } else {
                         format!("{permissions} Confirm only this displayed launch configuration.")
@@ -4136,6 +4204,7 @@ impl State {
                 busy,
                 &self.models,
                 &self.turned_off,
+                self.steward_queue,
                 self.error.as_deref(),
                 width,
             ));
@@ -4453,6 +4522,18 @@ impl State {
                                         "Checks merges {} · Its agent starts in {directory}",
                                         scope.label().to_lowercase()
                                     ),
+                                    // An item's own worktree, where it has
+                                    // one, is where its agent starts.
+                                    When::StewardQueue { scope, at_once } => format!(
+                                        "Takes items {}, up to {at_once} at once · Those without a worktree run in {directory}{}",
+                                        scope.label().to_lowercase(),
+                                        match scope {
+                                            PromptScope::Everywhere => {
+                                                ", or in their own project’s folder"
+                                            }
+                                            PromptScope::Project => "",
+                                        }
+                                    ),
                                 }
                             }))
                             .push(
@@ -4520,6 +4601,12 @@ impl State {
                                 matches!(selected.definition.when, When::PullRequestMerged { .. })
                             }) {
                                 "Runs, and their answers, appear here when a worktree's pull request merges while it's enabled."
+                            } else if self
+                                .selected
+                                .as_ref()
+                                .is_some_and(|selected| selected.definition.when.stewards())
+                            {
+                                "Runs appear here when it takes items from the steward queue while it's enabled."
                             } else {
                                 "Runs appear here when the schedule fires or you choose Run now."
                             }),
@@ -4935,6 +5022,7 @@ pub mod test_support {
             updated_ms: 2,
             next: None,
             active_firing: None,
+            also_active: Vec::new(),
             reuse_agent: None,
             channel: None,
             blocked: None,

@@ -710,6 +710,10 @@ stores, so an old copy can never feed a later upgrade or seed.
   which an older daemon refuses to read. The runs
   stay, and an older daemon starts those yet to start as if they had waited for
   an agent slot.
+- Schema 71 adds `automation_steward_queue`, the work marked for stewarding,
+  in order, with how each came out and the run that took it. The 71 → 70 step
+  drops the table and removes the automations it triggers, which an older
+  daemon can't read.
 - An added field needs no step: a reader skips it. An automation's
   `account_chosen`, whether someone chose the account it names, is absent from
   definitions saved before it was kept, and an older daemon drops it from those
