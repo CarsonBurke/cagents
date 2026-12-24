@@ -371,14 +371,27 @@ fn files_in_a_tracked_file_s_place_are_never_lost() {
 
 #[test]
 fn a_repository_in_a_tracked_file_s_place_is_never_lost() {
-    let fixture = Fixture::new();
-    fs::remove_file(fixture.work.join("tracked")).unwrap();
-    git(&fixture.work, &["init", "tracked"]);
+    for (name, staged) in [
+        ("tracked", false),
+        ("tracked/nested", false),
+        ("tracked/nested", true),
+    ] {
+        let fixture = Fixture::new();
+        let nested = fixture.work.join(name);
+        fs::remove_file(fixture.work.join("tracked")).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        git(&nested, &["init"]);
+        git(&nested, &["commit", "--allow-empty", "-m", "only here"]);
+        if staged {
+            git(&fixture.work, &["add", name]);
+        }
 
-    let reason = refused(fixture.push("repository"));
-    assert!(reason.contains("Git repository"), "{reason}");
-    assert!(fixture.work.join("tracked/.git").is_dir());
-    assert!(fixture.list().is_empty());
+        let reason = refused(fixture.push("repository"));
+        assert!(reason.contains("a Git repository of its own"), "{reason}");
+        assert!(reason.contains(name), "{reason}");
+        assert!(nested.join(".git").is_dir());
+        assert!(fixture.list().is_empty());
+    }
 }
 
 #[test]

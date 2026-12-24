@@ -108,6 +108,10 @@ fn paths(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
         .filter_map(|name| RepoPath::from_bytes(name).ok())
 }
 
+fn repository_in_the_way(path: &RepoPath) -> String {
+    format!("Stashing could delete {path}, a Git repository of its own. Move it away first.")
+}
+
 /// "WIP on <branch>: <commit> <subject>" when nobody gave a message, and
 /// "On <branch>: <message>" when somebody did.
 fn described(subject: &str) -> (Option<String>, String) {
@@ -373,9 +377,7 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
                     // Git lists nothing of another repository, and deletes it.
                     let git = self.worktree.join(path.as_path()).join(".git");
                     if git.symlink_metadata().is_ok() {
-                        return Ok(Some(format!(
-                            "{path} was a file and is a Git repository of its own now, which stashing would delete. Move it away first."
-                        )));
+                        return Ok(Some(repository_in_the_way(&path)));
                     }
                     folders.insert(path);
                 }
@@ -388,9 +390,26 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             .into_iter()
             .next()
         {
-            return Ok(Some(format!(
-                "{path} is in a tracked file's place, and Git couldn't bring back what it doesn't track there. Stage it or move it away first."
-            )));
+            // Git names a repository as a whole, and would stash no more of it
+            // than which commit it is at.
+            return Ok(Some(if self.worktree.join(path.as_path()).is_dir() {
+                repository_in_the_way(&path)
+            } else {
+                format!(
+                    "{path} is in a tracked file's place, and Git couldn't bring back what it doesn't track there. Stage it or move it away first."
+                )
+            }));
+        }
+        let staged = self.listing(&["ls-files", "--stage", "-z"], &folders, cancellation)?;
+        if let Some(path) = staged
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| entry.strip_prefix(b"160000 "))
+            .find_map(|entry| {
+                let name = entry.iter().position(|byte| *byte == b'\t')? + 1;
+                RepoPath::from_bytes(&entry[name..]).ok()
+            })
+        {
+            return Ok(Some(repository_in_the_way(&path)));
         }
         // Git deletes this one for the folder that was there.
         let ignored = [
@@ -426,14 +445,23 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             })
     }
 
-    /// What Git lists with `arguments` at or in `at`.
+    /// The paths Git lists with `arguments` at or in `at`.
     fn listed(
         &self,
         arguments: &[&str],
         at: &BTreeSet<RepoPath>,
         cancellation: &CancellationToken,
     ) -> Result<HashSet<RepoPath>, RepositoryError> {
-        let mut found = HashSet::new();
+        Ok(paths(&self.listing(arguments, at, cancellation)?).collect())
+    }
+
+    fn listing(
+        &self,
+        arguments: &[&str],
+        at: &BTreeSet<RepoPath>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<u8>, RepositoryError> {
+        let mut listing = Vec::new();
         for some in at.iter().collect::<Vec<_>>().chunks(PATHS) {
             let output = self.repository.run_checked(
                 &self
@@ -444,9 +472,9 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
                     .output_limits(LISTING_LIMIT, 64 * 1024),
                 cancellation,
             )?;
-            found.extend(paths(&output.stdout));
+            listing.extend(output.stdout);
         }
-        Ok(found)
+        Ok(listing)
     }
 
     /// Takes `stash` back into the worktree, and out of the list once all of
