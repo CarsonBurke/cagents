@@ -31,7 +31,11 @@ fn run(command: CommandSpec, cancellation: &CancellationToken) -> Result<String,
     SystemProcessExecutor
         .execute(&command, cancellation)
         .and_then(|output| output.require_success(&command.program))
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .trim_end()
+                .to_owned()
+        })
         .map_err(|error| error.reported_detail())
 }
 
@@ -209,9 +213,13 @@ pub(in crate::host) fn restore(
         .map_err(|error| format!("The worktree could not be made again: {error}"))?;
     // It is at the very commit the snapshot was taken on, so nothing can
     // conflict. `--index` also brings back which changes were staged.
-    let apply = git_command(&origin.path)
-        .timeout(CHECKOUT_TIME)
-        .args(["stash", "apply", "--index", "--quiet", &request.snapshot]);
+    let apply = git_command(&origin.path).timeout(CHECKOUT_TIME).args([
+        "stash",
+        "apply",
+        "--index",
+        "--quiet",
+        &request.snapshot,
+    ]);
     run(apply, cancellation).map_err(|error| {
         format!(
             "The worktree is back at {}, but not its unsaved work, which is still in {}: {error}",

@@ -61,6 +61,15 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
+    /// Makes a removed worktree again. `Ok(None)` from a daemon that predates
+    /// it.
+    pub fn restore_worktree(
+        &mut self,
+        request: crate::work::Restore,
+    ) -> Result<Option<crate::work::Restored>, ControlError> {
+        self.request_named_until(request, Instant::now() + crate::worktree_deletion::DEADLINE)
+    }
+
     /// Reads the models each of `accounts` can choose from now; see
     /// [`crate::terminal_ipc::named::AccountModels`]. `Ok(None)` from a
     /// daemon that predates it.

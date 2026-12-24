@@ -266,6 +266,7 @@ fn dispatch(
         Some(crate::worktree_deletion::Request::CAPABILITY) => {
             worktrees::delete(host, client_id, frame, proof)
         }
+        Some(crate::work::Restore::CAPABILITY) => worktrees::restore(host, client_id, frame, proof),
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
         }

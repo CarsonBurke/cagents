@@ -161,3 +161,38 @@ pub(super) fn plan_clearing(
         .map_err(invalid)?;
     reply::<crate::work::PlanClearing>(frame, proof, plan, Vec::new())
 }
+
+/// Admitted as a removal is: it writes outside every checkout there is, which
+/// an agent has its own shell for.
+pub(super) fn restore(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let request = payload::<crate::work::Restore>(frame)?;
+    let baseline = ClientRequest::Work(crate::work::Request::Remove(Box::new(
+        crate::work::Removal {
+            scope: crate::work::Scope::All,
+            item: String::new(),
+            token: String::new(),
+            keep: crate::work::Keep::Snapshot,
+            delete_branch: false,
+        },
+    )));
+    ensure_request_open(host, &baseline)?;
+    ensure_startup_recovery_request(host, &baseline)?;
+    {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(host, client_id, &baseline)?;
+    }
+    // Checking out a large repository can take minutes, which must not hold
+    // the fence that shutdown and upgrades take.
+    let restored = crate::host::work::removal::restore::restore(
+        &request,
+        &crate::repository::CancellationToken::new(),
+    )
+    .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    reply::<crate::work::Restore>(frame, proof, restored, Vec::new())
+}

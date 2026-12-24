@@ -1,0 +1,210 @@
+use super::*;
+use crate::{
+    host::work::{holders::tests::git, removal::analysis},
+    worktree_content::Request,
+};
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    repository: PathBuf,
+    worktree: PathBuf,
+}
+
+impl Fixture {
+    /// A worktree on `feature` with a staged change, a later change to the
+    /// same file, a deleted file and a new one.
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let repository = root.join("project");
+        let worktree = root.join("feature tree");
+        std::fs::create_dir(&repository).unwrap();
+        git(&repository, &["init", "-q", "-b", "main"]);
+        std::fs::write(repository.join("kept"), "one\n").unwrap();
+        std::fs::write(repository.join("dropped"), "one\n").unwrap();
+        git(&repository, &["add", "."]);
+        git(&repository, &["commit", "-q", "-m", "Begin"]);
+        git(
+            &repository,
+            &["worktree", "add", "-q", "-b", "feature", "../feature tree"],
+        );
+        std::fs::write(worktree.join("kept"), "two\n").unwrap();
+        git(&worktree, &["add", "kept"]);
+        std::fs::write(worktree.join("kept"), "three\n").unwrap();
+        std::fs::remove_file(worktree.join("dropped")).unwrap();
+        std::fs::create_dir(worktree.join("new")).unwrap();
+        std::fs::write(worktree.join("new/file"), "new\n").unwrap();
+        Self {
+            _directory: directory,
+            repository,
+            worktree,
+        }
+    }
+
+    /// Keeps the worktree's work as a removal does, and removes it.
+    fn remove(&self) -> String {
+        let cancellation = CancellationToken::new();
+        let request = Request {
+            path: self.worktree.clone(),
+            targets: Vec::new(),
+            merged_head: None,
+        };
+        let token = analysis::inspect(&request, &cancellation)
+            .unwrap()
+            .token
+            .unwrap();
+        let snapshot = analysis::snapshot(&request, &token, &cancellation).unwrap();
+        git(
+            &self.repository,
+            &["worktree", "remove", "--force", "../feature tree"],
+        );
+        snapshot.refname
+    }
+
+    fn restore(&self, snapshot: &str) -> Result<Restored, String> {
+        restore(
+            &Restore {
+                project: self.repository.clone(),
+                snapshot: snapshot.to_owned(),
+            },
+            &CancellationToken::new(),
+        )
+    }
+
+    fn status(&self) -> String {
+        read(
+            &self.worktree,
+            &["status", "--porcelain=v2", "--branch", "-uall"],
+            &CancellationToken::new(),
+        )
+        .unwrap()
+    }
+}
+
+#[test]
+fn a_removed_worktree_comes_back_as_it_was() {
+    let fixture = Fixture::new();
+    let before = fixture.status();
+    let snapshot = fixture.remove();
+    assert!(!fixture.worktree.exists());
+    assert_eq!(
+        fixture.restore(&snapshot),
+        Ok(Restored {
+            path: fixture.worktree.clone(),
+            branch: Some("feature".into()),
+            note: None,
+        })
+    );
+    assert_eq!(fixture.status(), before);
+    let text = |name: &str| std::fs::read_to_string(fixture.worktree.join(name)).unwrap();
+    assert_eq!(text("kept"), "three\n");
+    assert_eq!(text("new/file"), "new\n");
+    // It is there now, so asking again changes nothing.
+    std::fs::write(fixture.worktree.join("kept"), "four\n").unwrap();
+    assert!(
+        fixture
+            .restore(&snapshot)
+            .unwrap_err()
+            .contains("exists already")
+    );
+    assert_eq!(text("kept"), "four\n");
+}
+
+#[test]
+fn a_branch_that_went_too_is_made_again() {
+    let fixture = Fixture::new();
+    let snapshot = fixture.remove();
+    git(&fixture.repository, &["branch", "-q", "-D", "feature"]);
+    // A branch below one of its name is another branch.
+    git(&fixture.repository, &["branch", "-q", "feature/more"]);
+    git(&fixture.repository, &["branch", "-q", "-D", "feature/more"]);
+    let restored = fixture.restore(&snapshot).unwrap();
+    assert_eq!(restored.branch.as_deref(), Some("feature"));
+}
+
+#[test]
+fn a_branch_that_moved_or_is_in_use_is_left_alone() {
+    let fixture = Fixture::new();
+    let snapshot = fixture.remove();
+    git(&fixture.repository, &["checkout", "-q", "feature"]);
+    let restored = fixture.restore(&snapshot).unwrap();
+    assert_eq!(restored.branch, None);
+    assert!(restored.note.unwrap().contains("is checked out in"));
+
+    let snapshot = fixture.remove();
+    git(
+        &fixture.repository,
+        &["commit", "-q", "--allow-empty", "-m", "Go on"],
+    );
+    git(&fixture.repository, &["checkout", "-q", "main"]);
+    // The second snapshot was taken on no branch.
+    let restored = fixture.restore(&snapshot).unwrap();
+    assert_eq!((restored.branch, restored.note), (None, None));
+}
+
+#[test]
+fn a_moved_branch_leaves_the_worktree_on_its_own_commit() {
+    let fixture = Fixture::new();
+    let snapshot = fixture.remove();
+    git(&fixture.repository, &["checkout", "-q", "feature"]);
+    git(
+        &fixture.repository,
+        &["commit", "-q", "--allow-empty", "-m", "Go on"],
+    );
+    git(&fixture.repository, &["checkout", "-q", "main"]);
+    let restored = fixture.restore(&snapshot).unwrap();
+    assert_eq!(restored.branch, None);
+    assert!(restored.note.unwrap().contains("has moved on"));
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.join("kept")).unwrap(),
+        "three\n"
+    );
+}
+
+#[test]
+fn only_a_snapshot_is_restored() {
+    let fixture = Fixture::new();
+    for name in [
+        "HEAD",
+        "refs/heads/main",
+        "--all",
+        "refs/cagents/snapshots/",
+        "refs/cagents/snapshots/1-..",
+        "refs/cagents/snapshots/x-abc",
+    ] {
+        let error = fixture.restore(name).unwrap_err();
+        assert!(error.contains("is not the name of a snapshot"), "{error}");
+    }
+    git(
+        &fixture.repository,
+        &["update-ref", "refs/cagents/snapshots/1-abc", "HEAD"],
+    );
+    assert!(
+        fixture
+            .restore("refs/cagents/snapshots/1-abc")
+            .unwrap_err()
+            .contains("doesn't say which worktree")
+    );
+}
+
+#[test]
+fn an_origin_is_read_only_from_what_a_removal_writes() {
+    let origin = |path: &str, branch: &str| {
+        parse_origin(&format!(
+            "abcdef0123 parent\0WIP on {branch}: abcdef\0{path}\n"
+        ))
+    };
+    assert_eq!(
+        origin("/project/tree", "fix/login"),
+        Some(Origin {
+            path: "/project/tree".into(),
+            branch: Some("fix/login".into()),
+            head: "abcdef0123".into(),
+        })
+    );
+    assert_eq!(origin("/tree", "(no branch)").unwrap().branch, None);
+    assert_eq!(origin("tree", "main"), None);
+    assert_eq!(origin("/tr\u{fffd}ee", "main"), None);
+    assert_eq!(origin("", "main"), None);
+    assert_eq!(parse_origin("abc\0WIP on main: def\0/tree"), None);
+}

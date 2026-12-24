@@ -160,6 +160,7 @@ pub(super) fn execute_with_context(
         WorkCommand::Unpin { item, project } => pin(item, None, project, context),
         WorkCommand::Rm(arguments) if arguments.landed => landed::remove(arguments, context),
         WorkCommand::Rm(arguments) => remove(arguments, context),
+        WorkCommand::Restore { snapshot, project } => restore::restore(&snapshot, project, context),
         WorkCommand::Snapshots { project, limit } => snapshots(project, limit, context),
         WorkCommand::Comments { command } => comments::execute(command, context),
         WorkCommand::Steward { command } => steward::execute(command, context),
@@ -1727,5 +1728,6 @@ fn sessions(sessions: &[cagents::work::Session]) -> String {
 }
 
 mod landed;
+mod restore;
 #[cfg(test)]
 mod tests;

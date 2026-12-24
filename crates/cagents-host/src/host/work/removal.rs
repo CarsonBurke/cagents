@@ -6,6 +6,7 @@ mod analysis;
 mod branch;
 mod clearing;
 pub(in crate::host) mod deletion;
+pub(in crate::host) mod restore;
 
 use std::path::{Path, PathBuf};
 

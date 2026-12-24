@@ -54,9 +54,25 @@ pub enum WorkCommand {
             anything, ignored files such as .env included."
     )]
     Rm(RemoveArgs),
+    /// Bring back a removed worktree with the unsaved work its removal kept.
+    #[command(
+        after_help = "The worktree is made again where it was, on its branch if that hasn't moved on, with its \
+            staged, changed and new files. Ignored files, such as .env, are not in a snapshot. \
+            The snapshot stays."
+    )]
+    Restore {
+        /// The snapshot, as `cagents work snapshots` names it; the part after
+        /// the last slash is enough.
+        snapshot: String,
+        /// Only the open project with this name, or containing this path.
+        /// The default is the project containing the current directory, or
+        /// every project outside one.
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
     /// List the snapshots worktree removals kept, newest first.
     #[command(
-        after_help = "Restore one with `git stash apply --index REF` in any worktree of its project, on the device it was taken on."
+        after_help = "Bring a worktree back with `cagents work restore SNAPSHOT`, or restore into another with `git stash apply --index REF` in any worktree of its project, on the device it was taken on."
     )]
     Snapshots {
         /// Only the open project with this name, or containing this path.
