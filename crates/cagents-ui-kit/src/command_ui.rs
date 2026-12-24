@@ -1672,7 +1672,11 @@ impl State {
                 let id = account.id.clone();
                 providers = providers.push(
                     crate::ui_controls::field::checkbox(pinned)
-                        .label(format!("{} · {}", account.provider.label(), account.label))
+                        .label(match account.provider {
+                            // Its one account is named after it already.
+                            Provider::Omp => account.label.clone(),
+                            provider => format!("{} · {}", provider.label(), account.label),
+                        })
                         .on_toggle(move |on| Action::PinAccount(id.clone(), on)),
                 );
             }

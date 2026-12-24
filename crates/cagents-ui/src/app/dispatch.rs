@@ -838,6 +838,10 @@ impl Cagents {
                 }
                 task
             }
+            Message::Repository(RepositoryAction::MatchMissed { card, miss }) => {
+                self.file_match_missed(card, miss);
+                Task::none()
+            }
             Message::Repository(RepositoryAction::OpenExternal { card, editor_id }) => {
                 let target = match self.cards.get(&card) {
                     Some(CardRuntime::Repository(runtime)) if runtime.can_open_external() => {
@@ -2876,6 +2880,15 @@ impl Cagents {
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
             Message::ContextSection(_) if self.modal_is_open() => Task::none(),
             Message::ContextSection(action) => self.handle_context_section(action),
+            Message::FileSearch(card, action) => {
+                // Only going to a match changes more than the search itself,
+                // which reads nothing projected; typing and the matches that
+                // arrive stay clear of the workspace's size.
+                if !action.shows_match() && !self.update_tail_may_close_or_commit() {
+                    projection = Projection::Unchanged;
+                }
+                self.handle_file_search(card, action)
+            }
             Message::InspectorToolbar(action) => self.handle_inspector_toolbar(action),
             // A dialog that opens during a drag still lets it end.
             Message::ContextInspector(action)
@@ -3287,9 +3300,14 @@ impl Cagents {
                 // while it is away, they wait for it and look again now and
                 // then.
                 let rejoin = self.terminal_daemon_health_changed(answered_again);
-                // And the closed panes' terminals it still owes a release.
+                // And the closed panes' terminals it still owes a release, and
+                // the saved ones it couldn't be asked about.
                 let rejoin = if answered_again {
-                    Task::batch([rejoin, self.release_owed_terminals()])
+                    Task::batch([
+                        rejoin,
+                        self.release_owed_terminals(),
+                        self.recheck_unavailable_saved_terminals(),
+                    ])
                 } else {
                     rejoin
                 };

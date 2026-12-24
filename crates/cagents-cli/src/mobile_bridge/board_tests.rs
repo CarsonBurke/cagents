@@ -474,6 +474,61 @@ fn what_comes_next_gives_a_reason_only_where_the_item_does_not() {
 }
 
 #[test]
+fn a_pull_request_its_agent_went_on_from_is_under_way_only_with_a_problem() {
+    use api::NextStepGroup::{NeedsYou, ReadyToMerge, UnderWay};
+    use work::holders::Standing;
+
+    let computer = Computer::new();
+    let now = 1_800_000_000_000;
+    let hour = 60 * 60 * 1_000;
+    let session = TerminalId::new();
+    let group = |state, mergeable| {
+        let mut item = computer.item();
+        item.pull_request = Some(work::PullRequest {
+            mergeable: Some(mergeable),
+            review: None,
+            read: Some(work::Read::new("someone", now)),
+            ..pull_request()
+        });
+        let held = |key, last_at_unix_ms| work::holders::Held {
+            project: item.project.clone(),
+            key,
+            holder: work::holders::Contributor {
+                session,
+                lineage: Lineage(session),
+                provider: Some(Provider::Claude),
+                title: None,
+                state,
+                account: None,
+                limit: None,
+                cache: None,
+                relation: work::Relation::Pushed,
+                first_at_unix_ms: 0,
+                last_at_unix_ms,
+                by_subagent: false,
+                moved_on: false,
+            },
+        };
+        let holders = Holders {
+            cards: vec![
+                held(item.key.clone(), now - hour),
+                held(ItemKey::Branch("its next one".into()), now),
+            ],
+            ..Holders::default()
+        };
+        next(&item, &holders, now).unwrap().group
+    };
+    assert_eq!(group(Standing::Working, true), ReadyToMerge);
+    assert_eq!(group(Standing::Waiting, true), ReadyToMerge);
+    assert_eq!(
+        group(Standing::Working, false),
+        UnderWay,
+        "it is told of the conflict once it rests"
+    );
+    assert_eq!(group(Standing::Idle, false), NeedsYou);
+}
+
+#[test]
 fn a_branch_changes_what_it_adds_to_the_default_branch_and_what_is_uncommitted() {
     let mut computer = Computer::new();
     let item = computer.item();

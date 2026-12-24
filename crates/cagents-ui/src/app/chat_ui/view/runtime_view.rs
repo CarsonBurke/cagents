@@ -2970,7 +2970,8 @@ impl Runtime {
         if transitioning
             && self.queued.is_none()
             && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
-            && !(matches!(transition, ViewTransition::Connecting) && says_opening)
+            && !(matches!(transition, ViewTransition::Connecting)
+                && (says_opening || self.says_reconnecting()))
         {
             content.push(transition_status(transition, target.card));
         }
@@ -4033,8 +4034,9 @@ impl Runtime {
                 // figures the provider does report stay legible as text.
                 spend.push(
                     design::caption(format!(
-                        "{} in · {} out",
-                        usage.input_tokens, usage.output_tokens
+                        "{} tokens in · {} out",
+                        token_count(usage.input_tokens),
+                        token_count(usage.output_tokens)
                     ))
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
