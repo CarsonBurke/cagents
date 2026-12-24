@@ -3605,6 +3605,11 @@ fn an_empty_list_denies_no_chat_while_chats_are_still_being_read() {
     );
 
     app.resume_ui.indexing = None;
+    assert_eq!(
+        app.resume_empty_reason(),
+        "No chats match “zzzz” yet. Still looking…"
+    );
+    hears(&mut app, Vec::new(), false);
     assert_eq!(app.resume_empty_reason(), "No chats match “zzzz”.");
     let _ = app.update_resume(Action::Query(String::new()));
     assert_eq!(app.resume_empty_reason(), "No chats in shop yet.");
@@ -3657,7 +3662,7 @@ fn search_ranks_the_title_over_what_was_said_over_a_loose_match() {
         row("Unrelated", "", 0),
     ];
     let titles = |rows: &[Row], query: &str| {
-        let (visible, _) = resume_matches(rows, query, None, None);
+        let (visible, _) = resume_matches(rows, query, &heard::Listening::default(), None, None);
         visible
             .into_iter()
             .map(|index| rows[index].title.clone())
@@ -3715,22 +3720,25 @@ fn a_loose_match_is_listed_only_when_no_chat_has_the_word() {
         roots: vec![here.into()],
         worktree: None,
     };
+    let matches = |rows: &[Row], query: &str, scope: Option<&Scope>| {
+        resume_matches(rows, query, &heard::Listening::default(), scope, None)
+    };
     let mut rows = vec![row(here, "Port a rewrite")];
     assert_eq!(
-        resume_matches(&rows, "port", Some(&scope), None),
+        matches(&rows, "port", Some(&scope)),
         (vec![0], [0, 1, 1])
     );
     assert_eq!(
-        resume_matches(&rows, "prt", Some(&scope), None),
+        matches(&rows, "prt", Some(&scope)),
         (vec![0], [0, 1, 1])
     );
     rows.push(row(there, "Read the prt file"));
     assert_eq!(
-        resume_matches(&rows, "prt", Some(&scope), None),
+        matches(&rows, "prt", Some(&scope)),
         (vec![], [0, 0, 1])
     );
     assert_eq!(
-        resume_matches(&rows, "prt", None, None),
+        matches(&rows, "prt", None),
         (vec![1], [0, 0, 1])
     );
 }

@@ -127,8 +127,32 @@ impl Query {
         &self.words
     }
 
+    /// Its words, one space between them.
+    pub fn text(&self) -> &str {
+        &self.whole
+    }
+
+    /// What of it is in `passages` of a conversation's messages.
+    pub fn told<'a>(&self, passages: impl IntoIterator<Item = &'a str>) -> Told {
+        let mut told = Told::default();
+        for passage in passages {
+            let passage = passage.to_lowercase();
+            told.whole |= passage.contains(&self.whole);
+            for (index, word) in self.words.iter().enumerate().take(64) {
+                told.words |= u64::from(passage.contains(word.as_str())) << index;
+            }
+        }
+        told
+    }
+
     /// How `keys` fit, or `None` when some word is nowhere in them.
     pub fn fit(&self, keys: &Keys) -> Option<Fit> {
+        self.fit_told(keys, Told::default())
+    }
+
+    /// How a conversation fits by its `keys` and by `more` that was said in it
+    /// than they keep.
+    pub fn fit_told(&self, keys: &Keys, more: Told) -> Option<Fit> {
         if self.words.is_empty() {
             return Some(Fit::Title);
         }
@@ -142,17 +166,20 @@ impl Query {
             return Some(Fit::Named);
         }
         let has = |key: &str, text: &str| memmem::find(key.as_bytes(), text.as_bytes()).is_some();
-        if has(&keys.said, &self.whole) {
+        if more.whole || has(&keys.said, &self.whole) {
             return Some(Fit::Said);
         }
-        let told = |word: &String| keys.name(word) || has(&keys.said, word);
-        if self.words.iter().all(told) {
+        let told = |(index, word): (usize, &String)| {
+            keys.name(word) || has(&keys.said, word) || more.has(index)
+        };
+        if self.words.iter().enumerate().all(told) {
             return Some(Fit::Words);
         }
         if self
             .words
             .iter()
-            .all(|word| told(word) || has(&keys.facts, word))
+            .enumerate()
+            .all(|word| told(word) || has(&keys.facts, word.1))
         {
             return Some(Fit::Facts);
         }
@@ -197,6 +224,21 @@ pub fn keep_written<T>(found: &mut Vec<T>, fit: impl Fn(&T) -> Fit) {
     let loose = |found: &T| fit(found) == Fit::Loose;
     if !found.iter().all(loose) {
         found.retain(|found| !loose(found));
+    }
+}
+
+/// What the messages of a conversation have of a query.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Told {
+    /// Which of its words, the first in the lowest bit.
+    pub words: u64,
+    /// Whether one has it as typed.
+    pub whole: bool,
+}
+
+impl Told {
+    fn has(self, word: usize) -> bool {
+        word < 64 && (self.words >> word) & 1 == 1
     }
 }
 
@@ -598,6 +640,38 @@ mod tests {
             Query::new("  ").fit(&keys("Anything", "", "")),
             Some(Fit::Title)
         );
+    }
+
+    /// The keys hold the start of what was asked and the last reply; a daemon
+    /// that keeps every message knows of the rest.
+    #[test]
+    fn what_was_said_beyond_the_keys_counts_as_said() {
+        let query = Query::new("invoice rounding");
+        let titled = keys("Invoice list", "shop", "tidy the list");
+        let told = |words, whole| query.fit_told(&titled, Told { words, whole });
+        assert_eq!(told(0, false), None);
+        assert_eq!(told(0b01, false), None, "the title has that word");
+        assert_eq!(told(0b10, false), Some(Fit::Words));
+        assert_eq!(told(0b11, true), Some(Fit::Said));
+        // The title still says more.
+        let named = keys("Invoice rounding", "", "");
+        let all = Told {
+            words: 0b11,
+            whole: true,
+        };
+        assert_eq!(query.fit_told(&named, all), Some(Fit::Title));
+
+        // What an answer to a shorter query told answers a longer one.
+        let longer = Query::new("Invoice rounding off");
+        assert_eq!(
+            longer.told(["the invoice\u{2026}", "ROUNDING offers"]),
+            Told {
+                words: 0b111,
+                whole: false
+            }
+        );
+        assert!(query.told(["an Invoice rounding"]).whole);
+        assert_eq!(query.told([]), Told::default());
     }
 
     /// The letters of several words are in most long titles.
