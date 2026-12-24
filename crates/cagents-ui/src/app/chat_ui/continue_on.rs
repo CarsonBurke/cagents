@@ -149,6 +149,32 @@ pub struct NoAnswer {
     pub(super) may_have_moved: bool,
 }
 
+const STAYS: &str = "This chat stays on the account it had.";
+
+/// How a move the person chose ended, which outlasts the process that was
+/// shown it.
+pub(super) struct MoveNote {
+    pub(super) text: String,
+    said: Instant,
+}
+
+impl MoveNote {
+    /// How long a chat may take to come back from a move.
+    const LASTS: Duration = Duration::from_secs(120);
+
+    fn new(text: String) -> Self {
+        Self {
+            text,
+            said: Instant::now(),
+        }
+    }
+
+    /// Whether a new pane of the chat still answers that move.
+    pub(super) fn is_recent(&self) -> bool {
+        self.said.elapsed() < Self::LASTS
+    }
+}
+
 /// What its account refused, which the chat may not have where it is now. It
 /// is kept until it is in the composer again, or known not to be needed there.
 pub(super) struct Kept {
@@ -394,6 +420,7 @@ impl Cagents {
         let refused = Refused::of(runtime.session.launch.provider, &runtime.snapshot);
         self.chat_ui.choosing_continue.remove(&card);
         self.chat_ui.kept_messages.remove(&card);
+        self.chat_ui.move_notes.remove(&card);
         self.chat_ui.continuing_on.insert(
             card,
             Continuing {
@@ -461,13 +488,17 @@ impl Cagents {
         card: CardId,
         result: Result<ChatContinueOnReply, NoAnswer>,
     ) {
-        let (account, refused) = self
-            .chat_ui
-            .continuing_on
-            .remove(&card)
-            .map_or_else(Default::default, |continuing| {
-                (Some(continuing.account), continuing.refused)
-            });
+        let (account, refused, cancelled) =
+            self.chat_ui
+                .continuing_on
+                .remove(&card)
+                .map_or_else(Default::default, |continuing| {
+                    (
+                        Some(continuing.account),
+                        continuing.refused,
+                        continuing.cancelling,
+                    )
+                });
         let there = || {
             let label = account
                 .as_ref()
@@ -476,23 +507,26 @@ impl Cagents {
             format!("This chat is on {label} now.")
         };
         let (now, unsaved) = match result {
-            // Its transcript says it moved, or it is where it was and does
-            // what the person asked for instead.
-            Ok(
-                ChatContinueOnReply::Continued | ChatContinueOnReply::Withdrawn { moved: false },
-            ) => return,
+            // Its transcript says it moved.
+            Ok(ChatContinueOnReply::Continued) => return,
+            // They took it back, and it is where it was.
+            Ok(ChatContinueOnReply::Withdrawn { moved: false }) if cancelled => return,
+            // Something else came first, which the chat may not show.
+            Ok(ChatContinueOnReply::Withdrawn { moved: false }) => {
+                self.say_of_move(card, STAYS.to_owned());
+                return;
+            }
             Ok(ChatContinueOnReply::Withdrawn { moved: true }) => {
                 let note = format!("{} It wasn't asked to go on.", there());
-                self.say_in_chat(card, note);
+                self.say_of_move(card, note);
                 return;
             }
             Ok(ChatContinueOnReply::Moved(unsaved)) => (there(), unsaved),
-            Ok(ChatContinueOnReply::Stayed { unsaved, why }) => (
-                why.unwrap_or_else(|| "This chat stays on the account it had.".into()),
-                unsaved,
-            ),
+            Ok(ChatContinueOnReply::Stayed { unsaved, why }) => {
+                (why.unwrap_or_else(|| STAYS.into()), unsaved)
+            }
             Err(unanswered) => {
-                self.say_in_chat(card, unanswered.why);
+                self.say_of_move(card, unanswered.why);
                 if unanswered.may_have_moved {
                     self.keep_refused(card, refused, String::new(), false);
                 }
@@ -501,11 +535,38 @@ impl Cagents {
         };
         let refused = refused.only(&unsaved);
         if refused.returning() == 0 {
-            self.say_in_chat(card, format!("{now} Send your message again to go on."));
+            self.say_of_move(card, format!("{now} Send your message again to go on."));
             return;
         }
         let note = format!("{now} {}", refused.lost_words("It", unsaved.known));
         self.keep_refused(card, refused, note, true);
+    }
+
+    /// Says how the move of `card`'s chat ended. The process it went to, or
+    /// came back in, may open its pane only later, or another may replace it
+    /// again, so the note is kept for that pane too.
+    fn say_of_move(&mut self, card: CardId, note: String) {
+        self.say_in_chat(card, note.clone());
+        if self
+            .card_state(card)
+            .is_some_and(|state| state.existence.is_open())
+        {
+            self.chat_ui.move_notes.insert(card, MoveNote::new(note));
+        }
+    }
+
+    /// Forgets each note the pane's reader has since put away, or answered by
+    /// changing the draft.
+    pub(super) fn forget_answered_move_notes(&mut self) {
+        let cards = &self.cards;
+        self.chat_ui
+            .move_notes
+            .retain(|card, note| match cards.get(card) {
+                Some(CardRuntime::Chat(runtime)) => {
+                    runtime.composer_note() == Some(note.text.as_str())
+                }
+                _ => note.is_recent(),
+            });
     }
 
     /// Keeps what `card`'s chat may have lost until it is back in the
@@ -558,7 +619,8 @@ impl Cagents {
                     for prompt in messages.filter_map(|message| message.prompt) {
                         runtime.prepend_to_draft(&prompt.text, prompt.attachments);
                     }
-                    runtime.note_attempt(note);
+                    runtime.note_attempt(note.clone());
+                    self.chat_ui.move_notes.insert(card, MoveNote::new(note));
                 }
                 (Fate::Settled, _) => {}
                 (Fate::Waits | Fate::Returns, _) => {

@@ -412,7 +412,8 @@ pub(super) fn view(
         }
         captions.extend(verification.map(|detail| format!("{}.", detail.trim_end_matches('.'))));
         // Claude's own detail says what to do next.
-        if claude.is_none() || verification.is_none() {
+        // A chat on its way to another account needs no sign-in now.
+        if !going && (claude.is_none() || verification.is_none()) {
             let caption = if needs_update && draft {
                 "Run agy update in a terminal, then sign in and send your message. This version keeps its sign-in in the desktop keyring, which agents can't read while it's locked."
             } else if needs_update {
@@ -428,7 +429,7 @@ pub(super) fn view(
             } else {
                 "This chat can carry on once you sign in."
             };
-            captions.push(if elsewhere.is_some() && !going {
+            captions.push(if elsewhere.is_some() {
                 format!("{caption} Or continue it on another account.")
             } else {
                 caption.to_owned()

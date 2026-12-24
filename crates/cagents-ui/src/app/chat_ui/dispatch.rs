@@ -256,6 +256,7 @@ impl Cagents {
         for runtime in shown.chain(parked) {
             runtime.settle_composer_note();
         }
+        self.forget_answered_move_notes();
     }
 
     pub(in crate::app) fn reconcile_chat_failure_presentations(&mut self) {
