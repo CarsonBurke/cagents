@@ -334,7 +334,11 @@ impl Builder {
         path: &[u32],
         items: impl IntoIterator<Item = &'a markdown::Item>,
     ) {
-        for (index, node) in items.into_iter().enumerate() {
+        let mut items = items.into_iter().enumerate().peekable();
+        let mut after_image = false;
+        while let Some((index, node)) = items.next() {
+            let together = std::mem::replace(&mut after_image, node.is_image())
+                || items.peek().is_some_and(|(_, next)| next.is_image());
             let mut key = path.to_vec();
             key.push(index as u32);
             match node {
@@ -401,15 +405,10 @@ impl Builder {
                     }
                     self.exit();
                 }
-                // Only the title is drawn as text; the alternative text
-                // names the preview or its link.
-                markdown::Item::Image {
-                    title, title_text, ..
-                } => {
-                    if !title.is_empty() {
-                        let mut part = key.clone();
-                        part.push(1);
-                        self.indexed(item, &part, title_text.plain(), title_text.plain_prefixes());
+                markdown::Item::Image { .. } => {
+                    if let Some(caption) = node.caption(together) {
+                        key.push(1);
+                        self.rendered(item, &key, caption);
                     }
                 }
                 markdown::Item::Rule => {}

@@ -2311,7 +2311,7 @@ fn foreground_launcher_recovers_the_native_childs_exact_identity() {
     let deadline = Instant::now() + Duration::from_secs(2);
     let recipe = loop {
         let pid = child.0.id() as libc::pid_t;
-        let (observation, _) = foreground_observation(pid, &base, &[]);
+        let (observation, ..) = foreground_observation(pid, &base, &[]);
         if let Some(recipe) = observation.hint.as_deref().and_then(recipe_from_hint) {
             let agent = foreground_agent(pid).expect("the foreground agent is inspectable");
             assert_eq!(agent.provider, Provider::Codex);
@@ -2331,5 +2331,7 @@ fn foreground_launcher_recovers_the_native_childs_exact_identity() {
         directory.path().canonicalize().unwrap()
     );
     drop(child);
-    assert!(foreground_observation(0, &base, &[]).0.hint.is_none());
+    let (observation, _, no_agent) = foreground_observation(0, &base, &[]);
+    assert!(observation.hint.is_none());
+    assert!(!no_agent, "nothing could be read");
 }

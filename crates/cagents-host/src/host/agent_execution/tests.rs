@@ -448,6 +448,21 @@ while IFS= read -r frame; do
       printf '{"type":"assistant","uuid":"message-%s","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"SERVICE_RESULT_%s"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n" "$n"
       printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
       case "$frame" in
+        # Adds to the transcript once the turn is over, starting no other.
+        *TRAILING_OUTPUT*)
+          (
+            attempts=0
+            while [ ! -e "$HOME/../trailing-output" ]; do
+              attempts=$((attempts + 1))
+              [ "$attempts" -lt 1000 ] || exit 1
+              sleep 0.01
+            done
+            for part in 1 2 3 4; do
+              printf '{"type":"system","subtype":"local_command_output","uuid":"trailing-%s","content":"Trailing output"}\n' "$part"
+              sleep 0.1
+            done
+          ) &
+          ;;
         *SELF_RESUMED_TURN*)
           attempts=0
           while [ ! -e "$HOME/../resume-turn" ]; do
@@ -7695,6 +7710,26 @@ fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
     // The fixture has no usage reading to date the reset by.
     assert_eq!(limit.resets_at, None);
     assert_eq!(member.state_label(), Some("limited"));
+    // A phone's listing, which reads no accounts, tells a limit from a failure too.
+    let Reply::Context(context) = process(
+        &host,
+        Authority::default(),
+        Operation::Context {
+            scope: crate::agent_execution::directory::Scope::All,
+            standing: false,
+        },
+    )
+    .unwrap() else {
+        panic!("context reply");
+    };
+    let plain = context
+        .sessions
+        .sessions
+        .iter()
+        .find(|member| member.session.id == session)
+        .expect("the limited session is listed");
+    assert_eq!(plain.limit.as_ref(), Some(limit));
+    assert_eq!(plain.account, None);
     // The read older CLIs make keeps its layout and reports no limit.
     let Reply::Directory(directory) = process(
         &host,

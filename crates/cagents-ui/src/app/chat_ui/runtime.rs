@@ -4076,7 +4076,7 @@ impl Runtime {
                     self.preparation.forget(key);
                     let mut cached = CachedItem::preparing(item, theme);
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(false);
+                    cached.figures = self.figures.shared(false).finished(item.at);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
                     if is_parent {
@@ -4122,7 +4122,7 @@ impl Runtime {
                     cached.diagnostic = true;
                     cached.item = Some(item.clone());
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some());
+                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
                     cached.reader_context.clone_from(&context);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
@@ -4146,7 +4146,7 @@ impl Runtime {
                         CachedItem::updated(&item.content, theme, previous, false, false, None);
                     cached.item = Some(item.clone());
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some());
+                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
                     cached.reader_context.clone_from(&context);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
@@ -4320,7 +4320,7 @@ impl Runtime {
                         cached.placeholder |= report_reveal;
                     }
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some());
+                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
                     cached.reader_context.clone_from(&context);
                     if self.preparation.was_deferred() {
                         // A saved row that waits is met again at the head of
@@ -4350,7 +4350,7 @@ impl Runtime {
                 });
             if let Some(cached) = cache.get_mut(key) {
                 cached.reader_memory = self.scroll_memory.clone();
-                cached.figures = self.figures.shared(context.is_some());
+                cached.figures = self.figures.shared(context.is_some()).finished(item.at);
                 cached.reader_context.clone_from(&context);
                 if is_picture(&item.content) {
                     // Snapshot items are immutable. A retained Arc makes the
@@ -4409,7 +4409,7 @@ impl Runtime {
             }
             cached.item = Some(item.clone());
             cached.reader_memory = self.scroll_memory.clone();
-            cached.figures = self.figures.shared(context.is_some());
+            cached.figures = self.figures.shared(context.is_some()).finished(item.at);
             cached.reader_context.clone_from(&context);
             cache.insert(key.to_owned(), cached);
             presentation_changed = true;

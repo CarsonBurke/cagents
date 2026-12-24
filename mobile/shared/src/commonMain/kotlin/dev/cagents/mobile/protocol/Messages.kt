@@ -653,6 +653,8 @@ data class WorkChanges(
     val uncommitted: List<FileChange> = emptyList(),
     /** How many files the two lists leave out. */
     @SerialName("more_files") val moreFiles: Int = 0,
+    /** How many of [moreFiles] aren't committed; null when none are left out, or an older computer doesn't say. */
+    @SerialName("more_uncommitted") val moreUncommitted: Int? = null,
 )
 
 @Serializable
@@ -711,8 +713,10 @@ data class BranchPush(
     val branch: String = "",
     /** What the remote lacks, newest first, without merges. */
     val commits: List<WorkCommit> = emptyList(),
-    /** It lacks older commits that [commits] leaves out. */
+    /** It lacks older commits that [commits] leaves out, or may do where nothing says what it has. */
     @SerialName("more_commits") val moreCommits: Boolean = false,
+    /** How many older ones, without merges, where that is known. */
+    @SerialName("earlier_commits") val earlierCommits: Int? = null,
     /** The remote's name on the computer, and where it is. */
     val remote: String = "",
     val address: String = "",

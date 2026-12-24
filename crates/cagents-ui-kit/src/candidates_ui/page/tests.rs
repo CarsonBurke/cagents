@@ -50,6 +50,7 @@ fn show(page: &mut Page, comparison: Arc<git::Comparison>) {
                         new: DiffSide::Text {
                             bytes: text.len() as u64,
                             text,
+                            executable: false,
                         },
                         old_label: "main".into(),
                         new_label: "topic".into(),

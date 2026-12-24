@@ -1135,7 +1135,9 @@ compare the commits with. `commits` are
 newest first, at most 100, with `more_commits` when there are older ones.
 `files` is what the commits change and `uncommitted` what is changed in the
 checkout besides, as one change per file whether or not it is staged. They
-list 1,000 files between them, and `more_files` says how many are left out.
+list 1,000 files between them, those of `uncommitted` first. `more_files` says
+how many are left out, and `more_uncommitted` how many of those aren't
+committed; a computer from before that field doesn't say.
 
 `work.file` reads the patch of a listed file. Send its `path` and `from` as
 listed, with the answer's own `range` for one of `files`, and without `range`
@@ -1178,7 +1180,9 @@ when there is nothing to do or it can't be done yet:
   name, the `address` Git sends them to, without credentials, and the
   `remote_branch`, which `creates` says isn't there yet. A branch that Git is
   configured to push elsewhere than it follows, as to a fork, goes there.
-  `more_commits` says older ones go too.
+  `more_commits` says older ones go too, or may where nothing says what the
+  remote has. `earlier_commits` says how many, and is absent when that isn't
+  known or there are more than 10,000 commits.
 - `pull_request` is offered once the branch is pushed and has no open one. It
   has the `repository` it is opened in, its `base` and `head`, and a `title`
   and `body` to begin with from the commits.
@@ -1194,7 +1198,8 @@ has changed another file. So a repeated op does nothing twice. Nothing is
 ever forced, and no hook is skipped. `unavailable` means it wasn't done, with
 what Git, a hook or GitHub said. What was staged for a commit a hook refused is
 unstaged again, except what an agent staged since; the message says what stays
-staged, and what was staged before and isn't any more. `outcome_unknown` means
+staged, names what else was staged meanwhile, and says what was staged before
+and isn't any more. `outcome_unknown` means
 it may have been done: read `work.next` again.
 `done` has a `text` for the person and the `url` of a new pull request. The
 `work` event follows by itself. One step runs at a time on a connection.
