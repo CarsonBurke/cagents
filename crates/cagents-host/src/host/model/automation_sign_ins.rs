@@ -241,7 +241,7 @@ impl Registry {
                         params![START, now_ms.saturating_sub(START_GRACE_MS), MISSED],
                         |row| {
                             Ok((
-                                row.get(0)?,
+                                row.get::<_, String>(0)?,
                                 row.get(1)?,
                                 row.get(2)?,
                                 row.get::<_, String>(3)?,
