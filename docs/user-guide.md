@@ -81,6 +81,7 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
 - Trusting a project, or not, doesn't change a chat's permission mode by itself: it starts in the mode shown beside the message box. A project you trust can set one in its own configuration, as it can add rules. In Codex, a chat whose mode nothing sets stays read-only until you choose another, where Codex's terminal lets a trusted project be edited.
 - A terminal is the provider's own app, so its own question appears there.
 - An agent that may write in the project can change what it brings, so the next chat you start there has those rules too, as it would in the provider's own terminal.
+- Codex can't start in a project it trusts while the project's `.codex/config.toml` has a mistake in it. Such a chat starts without the project's trust instead, and names the file to correct.
 - cagents never trusts a project for an agent that another agent started. Its chat says what is off, and has it once you trust the project in the provider itself.
 - A permission rule that holds a password or key, such as an approved command with a token in it, isn't passed to Claude Code, so that command asks again.
 - A submodule, or a repository made with `--separate-git-dir`, that you added as a project of its own isn't trusted. The provider starts there as it does without cagents.
