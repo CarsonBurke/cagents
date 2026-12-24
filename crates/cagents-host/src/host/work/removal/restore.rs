@@ -1,0 +1,234 @@
+//! Makes a removed worktree again from the snapshot its removal kept.
+//!
+//! Everything that can refuse does so before Git makes anything. The snapshot
+//! stays afterwards: it is small, and the person may still want what they
+//! change next to be compared with it.
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
+
+use crate::{
+    process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
+    work::{Restore, Restored},
+    worktree_content::SNAPSHOT_REFS,
+};
+
+use super::branch::git_command;
+
+/// Checking out a large repository takes minutes on a slow disk.
+const CHECKOUT_TIME: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// What a snapshot says of the worktree it was taken from.
+#[derive(Debug, PartialEq, Eq)]
+struct Origin {
+    path: PathBuf,
+    branch: Option<String>,
+    head: String,
+}
+
+fn run(command: CommandSpec, cancellation: &CancellationToken) -> Result<String, String> {
+    SystemProcessExecutor
+        .execute(&command, cancellation)
+        .and_then(|output| output.require_success(&command.program))
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
+        .map_err(|error| error.reported_detail())
+}
+
+fn read(
+    repository: &Path,
+    arguments: &[&str],
+    cancellation: &CancellationToken,
+) -> Result<String, String> {
+    run(
+        git_command(repository)
+            .args(arguments)
+            .output_limits(64 * 1024, 64 * 1024),
+        cancellation,
+    )
+}
+
+/// Whether `name` is one a removal gives a snapshot: a time and a commit.
+fn names_snapshot(name: &str) -> bool {
+    name.strip_prefix(SNAPSHOT_REFS)
+        .and_then(|name| name.split_once('-'))
+        .is_some_and(|(time, commit)| {
+            !time.is_empty()
+                && time.bytes().all(|byte| byte.is_ascii_digit())
+                && !commit.is_empty()
+                && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+fn origin(
+    repository: &Path,
+    snapshot: &str,
+    cancellation: &CancellationToken,
+) -> Result<Origin, String> {
+    if !names_snapshot(snapshot) {
+        return Err(format!("{snapshot} is not the name of a snapshot"));
+    }
+    let shown = read(
+        repository,
+        &[
+            "show",
+            "--no-patch",
+            "--no-show-signature",
+            "--format=%P%x00%s%x00%(trailers:key=Cagents-Worktree,valueonly,separator=%x00)",
+            snapshot,
+            "--",
+        ],
+        cancellation,
+    )
+    .map_err(|error| format!("The snapshot {snapshot} could not be read: {error}"))?;
+    parse_origin(&shown)
+        .ok_or_else(|| format!("{snapshot} doesn't say which worktree it was taken from"))
+}
+
+fn parse_origin(shown: &str) -> Option<Origin> {
+    let mut fields = shown.trim_end().split('\0');
+    let head = fields.next()?.split(' ').next()?;
+    // "WIP on <branch>: <commit>", where a branch name holds no colon.
+    let (branch, short) = fields.next()?.strip_prefix("WIP on ")?.rsplit_once(": ")?;
+    let path = PathBuf::from(fields.next()?);
+    // A name that isn't text was kept with replacement characters in it, so
+    // it names some other folder.
+    (path.is_absolute()
+        && !path.to_str()?.contains('\u{fffd}')
+        && !short.is_empty()
+        && head.starts_with(short))
+    .then(|| Origin {
+        path,
+        branch: (branch != "(no branch)" && !branch.contains('\u{fffd}'))
+            .then(|| branch.to_owned()),
+        head: head.to_owned(),
+    })
+}
+
+/// How the worktree gets its commit back.
+#[derive(Debug, PartialEq, Eq)]
+enum Checkout {
+    Branch(String),
+    /// The branch went with the worktree.
+    NewBranch(String),
+    /// On no branch, and why, unless it was on none before.
+    Detached(Option<String>),
+}
+
+fn checkout(
+    repository: &Path,
+    origin: &Origin,
+    cancellation: &CancellationToken,
+) -> Result<Checkout, String> {
+    let Some(branch) = &origin.branch else {
+        return Ok(Checkout::Detached(None));
+    };
+    let full = format!("refs/heads/{branch}");
+    let tip = read(
+        repository,
+        &["for-each-ref", "--format=%(refname) %(objectname)", &full],
+        cancellation,
+    )?;
+    // The pattern also matches branches below one of that name.
+    let tip = tip
+        .lines()
+        .filter_map(|line| line.rsplit_once(' '))
+        .find(|(name, _)| *name == full)
+        .map(|(_, commit)| commit);
+    let Some(tip) = tip else {
+        return Ok(Checkout::NewBranch(branch.clone()));
+    };
+    if tip != origin.head {
+        return Ok(Checkout::Detached(Some(format!(
+            "{branch} has moved on since, so the worktree is on the commit it was on and on no branch"
+        ))));
+    }
+    let elsewhere = crate::repository::RepositoryService::system("git")
+        .list_worktrees(repository, cancellation)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|record| record.branch.as_deref() == Some(full.as_str()));
+    Ok(match elsewhere {
+        None => Checkout::Branch(branch.clone()),
+        Some(record) => Checkout::Detached(Some(format!(
+            "{branch} is checked out in {}, so the worktree is on no branch",
+            record.path.display()
+        ))),
+    })
+}
+
+/// Makes the worktree again where it was and puts its unsaved work back.
+pub(in crate::host) fn restore(
+    request: &Restore,
+    cancellation: &CancellationToken,
+) -> Result<Restored, String> {
+    let repository = request.project.as_path();
+    if !repository.is_absolute() {
+        return Err("The project's path must be absolute".into());
+    }
+    let origin = origin(repository, &request.snapshot, cancellation)?;
+    match origin.path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!("Cannot look at {}: {error}", origin.path.display()));
+        }
+        Ok(_) => {
+            return Err(format!(
+                "{} exists already. Move it away and try again.",
+                origin.path.display()
+            ));
+        }
+    }
+    let checkout = checkout(repository, &origin, cancellation)?;
+    let mut add = git_command(repository)
+        .timeout(CHECKOUT_TIME)
+        .args(["worktree", "add", "--quiet"]);
+    add = match &checkout {
+        Checkout::Branch(branch) => add.args([
+            OsStr::new("--no-guess-remote"),
+            OsStr::new("--"),
+            origin.path.as_os_str(),
+            OsStr::new(branch),
+        ]),
+        Checkout::NewBranch(branch) => add.args([
+            OsStr::new("--no-track"),
+            OsStr::new("-b"),
+            OsStr::new(branch),
+            OsStr::new("--"),
+            origin.path.as_os_str(),
+            OsStr::new(&origin.head),
+        ]),
+        Checkout::Detached(_) => add.args([
+            OsStr::new("--detach"),
+            OsStr::new("--"),
+            origin.path.as_os_str(),
+            OsStr::new(&origin.head),
+        ]),
+    };
+    run(add, cancellation)
+        .map_err(|error| format!("The worktree could not be made again: {error}"))?;
+    // It is at the very commit the snapshot was taken on, so nothing can
+    // conflict. `--index` also brings back which changes were staged.
+    let apply = git_command(&origin.path)
+        .timeout(CHECKOUT_TIME)
+        .args(["stash", "apply", "--index", "--quiet", &request.snapshot]);
+    run(apply, cancellation).map_err(|error| {
+        format!(
+            "The worktree is back at {}, but not its unsaved work, which is still in {}: {error}",
+            origin.path.display(),
+            request.snapshot
+        )
+    })?;
+    let (branch, note) = match checkout {
+        Checkout::Branch(branch) | Checkout::NewBranch(branch) => (Some(branch), None),
+        Checkout::Detached(note) => (None, note),
+    };
+    Ok(Restored {
+        path: origin.path,
+        branch,
+        note,
+    })
+}
+
+#[cfg(test)]
+mod tests;
