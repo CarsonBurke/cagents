@@ -3818,7 +3818,8 @@ fn frozen_viewport_keeps_the_row_of_an_unresolved_absolute_anchor() {
 
 #[test]
 fn a_view_goes_from_prompt_to_prompt() {
-    use super::super::ipc::TerminalScroll;
+    use super::super::ipc::TerminalScroll::{self, Lines, Prompts};
+    use ghostty_vt::terminal::ScrollViewport;
 
     let (mut worker, _) = capture_worker();
     let rows = worker.current_size.rows;
@@ -3834,34 +3835,48 @@ fn a_view_goes_from_prompt_to_prompt() {
     let maximum = bottom.scroll.max_offset();
 
     let mut view = None;
-    let mut go = |worker: &mut _, presses: &[i64]| {
-        for prompts in presses {
-            view = ViewportAnchor::for_scroll(
-                view.as_deref(),
-                TerminalScroll::Prompts(*prompts),
-                maximum,
-                None,
-            )
-            .map(Arc::new);
+    let mut go = |worker: &mut _, moves: &[TerminalScroll]| {
+        for scroll in moves {
+            view =
+                ViewportAnchor::for_scroll(view.as_deref(), *scroll, maximum, None).map(Arc::new);
         }
         let anchor = view.as_ref().unwrap();
-        read_anchored_viewport(worker, anchor, rows).scroll.offset
+        let offset = read_anchored_viewport(worker, anchor, rows).scroll.offset;
+        (offset, anchor.follows())
     };
-    assert_eq!(go(&mut worker, &[-1]), block * 2);
+    assert_eq!(go(&mut worker, &[Prompts(-1)]), (block * 2, false));
     // Presses between two frames each count.
-    assert_eq!(go(&mut worker, &[-1, -1]), 0);
-    assert_eq!(go(&mut worker, &[-1]), 0, "there is no earlier one");
-    assert_eq!(go(&mut worker, &[1]), block);
-    assert_eq!(go(&mut worker, &[1]), block * 2);
+    assert_eq!(go(&mut worker, &[Prompts(-1), Prompts(-1)]), (0, false));
+    assert_eq!(go(&mut worker, &[Prompts(-1)]), (0, false), "the first");
+    // Back and at once forward again is where it was, not the bottom.
+    assert_eq!(go(&mut worker, &[Prompts(-1), Prompts(1)]), (0, false));
+    assert_eq!(go(&mut worker, &[Prompts(1)]), (block, false));
+    // So does the wheel, in the order it was turned.
     assert_eq!(
-        go(&mut worker, &[1]),
-        maximum,
+        go(&mut worker, &[Prompts(1), Lines(-3)]),
+        (block * 2 - 3, false)
+    );
+    assert_eq!(
+        go(&mut worker, &[Prompts(-1), Lines(-3), Prompts(-1)]),
+        (0, false)
+    );
+    assert_eq!(go(&mut worker, &[Prompts(2)]), (block * 2, false));
+    assert_eq!(
+        go(&mut worker, &[Prompts(1)]),
+        (maximum, true),
         "past the last is the bottom"
     );
-    assert!(view.unwrap().follows());
-    // The grid's own view was only lent.
-    let after = read_worker_viewport(&mut worker, None, rows, false);
-    assert_eq!(after.scroll.offset, maximum);
+
+    // The grid's own view is only lent, wherever it is.
+    for own in [ScrollViewport::Bottom, ScrollViewport::Row(5)] {
+        worker.terminal.scroll_viewport(own);
+        let before = worker.terminal.scrollbar().unwrap().offset;
+        let anchor =
+            Arc::new(ViewportAnchor::for_scroll(None, Prompts(-1), maximum, None).unwrap());
+        let shown = read_anchored_viewport(&mut worker, &anchor, rows);
+        assert_eq!(shown.scroll.offset, block * 2);
+        assert_eq!(worker.terminal.scrollbar().unwrap().offset, before);
+    }
     worker.run();
 }
 
