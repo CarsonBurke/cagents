@@ -1321,6 +1321,7 @@ impl Cagents {
             read: None,
             attended: false,
             from_candidates: None,
+            asking_about: Vec::new(),
         }
     }
 

@@ -30,17 +30,25 @@ impl Cagents {
     }
 
     /// The same for `quote`, lines of the pull request selected on `card`,
-    /// for [`Self::put_lines_in_agents_chat`].
-    pub(super) fn ask_agent_about_lines(
-        &self,
-        card: CardId,
-        target: ReviewTarget,
-        quote: String,
-    ) -> Task<Message> {
+    /// for [`Self::put_lines_in_agents_chat`]. Asked again before that is
+    /// known, they still go there once.
+    pub(super) fn ask_agent_about_lines(&mut self, card: CardId, quote: String) -> Task<Message> {
+        let focused = self.workspace.focused();
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
+            return Task::none();
+        };
+        let Some(target) = pane.review.target().cloned() else {
+            return Task::none();
+        };
+        if pane.asking_about.contains(&quote) {
+            return Task::none();
+        }
+        pane.asking_about.push(quote.clone());
         let workers = workers_on(&target);
         cosmic::task::future(async move {
             Message::LinesAsked {
                 card,
+                focused,
                 quote,
                 target: Box::new(target),
                 workers: workers.await,
@@ -49,15 +57,35 @@ impl Cagents {
     }
 
     /// Puts `quote` in the chat [`Self::chat_working_on`] the pull request, or
-    /// else in one beside `card` of the same project, or else in a new one.
-    /// Nothing is sent.
+    /// else in one beside `card` in the checkout it is read from, or else in a
+    /// new one there. Whoever went on to something else since is not taken
+    /// from it. Nothing is sent.
     pub(in crate::app) fn put_lines_in_agents_chat(
         &mut self,
         card: CardId,
+        focused: Option<CardId>,
         quote: String,
         target: ReviewTarget,
         workers: &[TerminalId],
     ) -> Task<Message> {
+        let mut still_there = false;
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+            pane.asking_about.retain(|asked| *asked != quote);
+            still_there = pane.review.target().is_some_and(|shown| {
+                shown.repository == target.repository
+                    && shown.pull_request.number == target.pull_request.number
+            });
+        }
+        if !still_there || self.workspace.focused() != focused {
+            self.report_notice(TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "You left pull request #{} before its lines were added to a chat. Select them there to ask again.",
+                    target.pull_request.number
+                ),
+            ));
+            return Task::none();
+        }
         let Some((chat, session)) = self.chat_working_on(&target, workers) else {
             let beside = self.chat_beside(card, &target.worktree);
             return self.quote_beside(card, beside, target.worktree, quote);
@@ -456,9 +484,10 @@ mod tests {
         let maker = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("maker"));
         let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
         write(&mut app, maker, "First this.");
-        drop(app.workspace.focus(card));
         let put = |app: &mut Cagents, workers: &[TerminalId]| {
-            drop(app.put_lines_in_agents_chat(card, LINES.into(), ask.target.clone(), workers));
+            drop(app.workspace.focus(card));
+            let target = ask.target.clone();
+            drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), target, workers));
         };
         let workers = [session(&app, maker)];
         put(&mut app, &workers);
@@ -473,6 +502,41 @@ mod tests {
         put(&mut app, &[TerminalId::new()]);
         assert_eq!(chat_runtime(&app, other).composer.text().trim(), "");
         assert_eq!(chats(&app), 3);
+    }
+
+    #[test]
+    fn lines_go_nowhere_once_the_person_left_their_pull_request() {
+        const LINES: &str = "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n";
+        let (mut app, card, ask) = asking("");
+        let folder = tempfile::tempdir().unwrap();
+        let maker = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("maker"));
+        let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
+        let workers = [session(&app, maker)];
+        drop(app.workspace.focus(card));
+        // Pressed twice, they are on their way once.
+        for _ in 0..2 {
+            drop(app.ask_about_lines(card, LINES.into()));
+            let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+                panic!("a pull request pane");
+            };
+            assert_eq!(pane.asking_about, [LINES]);
+        }
+        drop(app.workspace.focus(other));
+        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &workers));
+        assert_eq!(app.workspace.focused(), Some(other));
+        assert_eq!(chat_runtime(&app, maker).composer.text().trim(), "");
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("You left pull request #7"))
+        );
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+            panic!("a pull request pane");
+        };
+        assert!(
+            pane.asking_about.is_empty(),
+            "they can be asked about again"
+        );
     }
 
     /// Whoever has gone to another pane isn't taken from it.
