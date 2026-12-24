@@ -2,6 +2,7 @@ package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.ConversationState
+import dev.cagents.mobile.protocol.DeliveryKind
 import dev.cagents.mobile.protocol.CommandAction
 import dev.cagents.mobile.protocol.FileChange
 import dev.cagents.mobile.protocol.Item
@@ -77,8 +78,8 @@ sealed interface TimelineRow {
         override val key: String get() = "failure"
     }
 
-    /** How the last turn ended, and when. */
-    data class Ended(val outcome: TurnOutcome, val at: Long) : TimelineRow {
+    /** How the last turn ended, and when; [stop] is the computer's own words where it was stopped. */
+    data class Ended(val outcome: TurnOutcome, val at: Long, val stop: String? = null) : TimelineRow {
         override val key: String get() = "ended"
     }
 }
@@ -93,14 +94,25 @@ fun conversationTimeline(rows: List<TranscriptRow>, state: ConversationState): L
     if (state.busy && state.requests.isEmpty()) {
         working(out, rows.lastOrNull())?.let { out += TimelineRow.Working(it) }
     }
-    state.error?.takeIf { it.isNotBlank() }?.let { out += TimelineRow.Failure(it) }
     val finished = state.finished
+    // The computer marks a stop where it happened; the closing row says it, with its time, instead.
+    val stop = (out.lastOrNull() as? TimelineRow.Prose)?.item?.stopNotice
+        ?.takeIf { !state.busy && finished?.at != null && finished.outcome == TurnOutcome.Stopped }
+    if (stop != null) out.removeAt(out.lastIndex)
+    state.error?.takeIf { it.isNotBlank() }?.let { out += TimelineRow.Failure(it) }
     // The computer has already told a failure from a notice, such as a
     // message that wasn't sent, in the outcome; an error standing beside it
     // doesn't change how the turn ended.
-    if (!state.busy && finished?.at != null) out += TimelineRow.Ended(finished.outcome, finished.at)
+    if (!state.busy && finished?.at != null) out += TimelineRow.Ended(finished.outcome, finished.at, stop)
     return out
 }
+
+/** How the computer marks where a turn stopped: the notices `is_stopped_notice` in src/chat.rs knows. */
+private val STOP_NOTICES = setOf("You stopped this turn", "cagents stopped this turn to update", "This turn was cut off")
+
+/** What [this] says of a stop, when that is all it is. */
+val Item.stopNotice: String?
+    get() = (body as? ItemBody.Delivery)?.takeIf { it.delivery == DeliveryKind.Notice && it.body.isBlank() }?.summary?.takeIf { it in STOP_NOTICES }
 
 /**
  * What the closing row says while a turn works, as the desktop's
