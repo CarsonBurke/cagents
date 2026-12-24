@@ -868,7 +868,7 @@ fn link_form<'a>(state: &'a State, provider: Provider, path: &'a str) -> Element
     widget::container(
         widget::column::with_children(vec![
             design::heading(title).into(),
-            design::caption(format!("Choose the folder {name} keeps its login and chats in. They stay where they are, and removing the account from cagents leaves them there."))
+            design::caption(format!("Choose the folder {name} keeps its chats and settings in. They stay where they are, and removing the account from cagents leaves them there."))
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into(),
             crate::ui_controls::field::text("Full path to the folder", path)
