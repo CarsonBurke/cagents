@@ -2946,6 +2946,7 @@ impl Cagents {
             let attempted = attempt.target;
             if let Some(runtime) = self.chat_runtime_mut(target) {
                 runtime.idle_resume = Some((attempted, pending));
+                let _ = runtime.present();
             }
         } else {
             self.say_wake_refused(target, &pending);

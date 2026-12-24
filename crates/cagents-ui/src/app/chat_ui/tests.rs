@@ -22495,6 +22495,28 @@ fn failed_resume_of_parked_chat_surfaces_try_again_recovery() {
     );
 }
 
+/// A message that woke its chat goes once the provider is ready, though
+/// another chat is shown by then, and the chat is followed no longer than that.
+#[test]
+fn a_message_that_woke_its_chat_goes_while_another_is_shown() {
+    let (mut app, card, target) = parked_claude_chat();
+    write(&mut app, card, "Go on");
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let live = finish_parked_resume(&mut app, card, false);
+    let runtime = chat_runtime_mut(&mut app, card);
+    let resumed = runtime.target;
+    runtime.show(false);
+    assert!(live.is_visible_for_test(), "its message is still to go");
+
+    republish(&live, |snapshot| snapshot.ready = true);
+    drop(app.handle_chat_ui(Action::Wake(resumed, Wake::Changed)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.idle_resume.is_none());
+    assert!(!runtime.commands.is_idle(), "the message went");
+    assert!(runtime.composer.text().trim().is_empty());
+    assert!(!live.is_visible_for_test());
+}
+
 /// A message that woke a parked chat stays in the composer, which says that
 /// it wasn't sent, however the chat's provider fails to come up.
 #[test]

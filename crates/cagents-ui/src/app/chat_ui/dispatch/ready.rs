@@ -698,16 +698,15 @@ impl Cagents {
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
                 let mut idle_resume_action = None;
                 if let Some(runtime) = self.chat_card_runtime_mut(target)
-                    && let Some((attempted, pending)) = runtime.idle_resume.take()
+                    && let Some(&(attempted, _)) = runtime.idle_resume.as_ref()
                 {
                     if !confirmed || attempted != target {
-                        self.say_wake_refused(target, &pending);
+                        self.end_idle_resume(attempted);
                     } else if runtime.snapshot.ready || runtime.silently_parked() {
-                        idle_resume_action = Some(pending);
-                    } else {
-                        // Wait for the resumed provider's first ready Wake::Changed.
-                        runtime.idle_resume = Some((attempted, pending));
+                        idle_resume_action = runtime.take_idle_resume(target);
                     }
+                    // Otherwise it waits for the resumed provider's first
+                    // ready Wake::Changed.
                 }
                 let automatic_mode = automatic_submit
                     .filter(|send| !disconnected && send.cancelled.is_none())

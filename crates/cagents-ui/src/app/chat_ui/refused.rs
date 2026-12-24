@@ -379,10 +379,7 @@ impl Cagents {
             return;
         };
         let target = runtime.target;
-        if let Some((_, pending)) = runtime
-            .idle_resume
-            .take_if(|(waits_for, _)| *waits_for == attempted)
-        {
+        if let Some(pending) = runtime.take_idle_resume(attempted) {
             self.say_wake_refused(target, &pending);
         }
     }

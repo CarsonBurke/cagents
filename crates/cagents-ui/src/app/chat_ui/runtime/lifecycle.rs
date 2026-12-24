@@ -241,8 +241,24 @@ impl Runtime {
 
     /// Whether something here acts on the chat's metadata while it is hidden.
     pub(in crate::app) fn sends_while_hidden(&self) -> bool {
-        // A message asked back returns only on the provider's word.
-        self.queued.is_some() || !self.followups.is_empty() || self.awaits_recall()
+        // A message asked back returns only on the provider's word, and what
+        // woke the chat goes once its provider is ready.
+        self.queued.is_some()
+            || !self.followups.is_empty()
+            || self.awaits_recall()
+            || self.idle_resume.is_some()
+    }
+
+    /// Takes what waits for the start `attempted` to have its provider up.
+    pub(in crate::app::chat_ui) fn take_idle_resume(
+        &mut self,
+        attempted: Target,
+    ) -> Option<IdleResumeAction> {
+        let (_, pending) = self
+            .idle_resume
+            .take_if(|(waits_for, _)| *waits_for == attempted)?;
+        let _ = self.present();
+        Some(pending)
     }
 
     /// Whether this chat's presentation stays in place while it is hidden.

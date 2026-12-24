@@ -375,10 +375,7 @@ impl Cagents {
                 let queue_changed = before.queued_messages != runtime.snapshot.queued_messages;
                 let ended = runtime.snapshot.exited || runtime.disconnected;
                 let deferred_idle_resume = if !ended && runtime.snapshot.ready {
-                    runtime
-                        .idle_resume
-                        .take_if(|(attempt_target, _)| *attempt_target == target)
-                        .map(|(_, pending)| pending)
+                    runtime.take_idle_resume(target)
                 } else {
                     None
                 };
