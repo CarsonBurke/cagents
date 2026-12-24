@@ -257,6 +257,8 @@ impl RepositoryRuntime {
                 let background_changed =
                     (std::mem::take(&mut self.background_file_refresh) && changed) || head_moved;
                 if background_changed {
+                    // The rows being read stay until Git's replace them.
+                    self.retain_displayed_diff();
                     self.drop_mutable_diffs();
                 }
                 let refresh_selected =
@@ -2092,6 +2094,9 @@ impl RepositoryRuntime {
                 previous,
                 result,
             } => {
+                if !previous.is_immutable() {
+                    return self.settle_departed_change(&identity, &previous, result);
+                }
                 // A comparison that cannot be named for this `HEAD` is
                 // remembered, so the next read does not ask again until
                 // `HEAD` moves; one waiting only on the reader, who moved on
@@ -2135,7 +2140,9 @@ impl RepositoryRuntime {
                 }
                 self.capture_native_viewport();
                 // The comparison it replaces names commits that no longer
-                // describe the branch.
+                // describe the branch. Its rows stay until the new ones are
+                // read, and the reader on their line.
+                self.hand_over_rows(&basis);
                 self.diffs.retain(|(candidate, _)| *candidate != previous);
                 self.diff_basis = basis;
                 let load = self.ensure_current_diff(identity.card);
@@ -2148,6 +2155,8 @@ impl RepositoryRuntime {
                 }
                 self.capture_native_viewport();
                 self.basis_resolution = None;
+                self.followed = None;
+                self.departed = None;
                 self.set_source_surface(SourceSurface::Diff);
                 self.diff_basis = basis;
                 self.reset_diff_viewports();

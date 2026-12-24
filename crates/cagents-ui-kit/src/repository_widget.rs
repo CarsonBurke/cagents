@@ -2665,6 +2665,25 @@ impl Drop for DiffState {
     }
 }
 
+/// A change on screen that Git lists no more: committed or discarded.
+struct Departed {
+    path: PathBuf,
+    basis: DiffBasis,
+    old_path: Option<PathBuf>,
+    /// It isn't in the last commit either, rather than being looked for there.
+    gone: bool,
+}
+
+/// A comparison the pane went over to because an agent staged, unstaged or
+/// committed the change being read.
+struct Followed {
+    path: PathBuf,
+    basis: DiffBasis,
+    /// The comparison the file was opened as.
+    reviewed: DiffBasis,
+    old_path: Option<PathBuf>,
+}
+
 /// A comparison kept on screen after it stopped being current.
 struct RetainedDiff {
     path: PathBuf,
@@ -3111,6 +3130,10 @@ pub struct RepositoryRuntime {
     /// The file whose comparison stays as chosen once staging has emptied it;
     /// see [`RepositoryRuntime::keep_comparison`].
     kept_comparison: Option<(PathBuf, DiffBasis)>,
+    /// The change on screen, once Git no longer lists it.
+    departed: Option<Departed>,
+    /// The comparison the pane went over to by itself.
+    followed: Option<Followed>,
     /// Whose disk and Git answer this pane's reads, listings and
     /// comparisons.
     host: FileHost,
@@ -3777,29 +3800,82 @@ fn resolve_basis(worktree: &Path, choice: CommittedChoice) -> Result<ResolvedBas
                 },
             })
         }
-        CommittedChoice::LastCommit => {
-            let page = service
-                .history(
-                    &HistoryRequest {
-                        worktree: worktree.to_path_buf(),
-                        revision: HistoryRevision::Head,
-                        page: 0,
-                        path: None,
-                    },
-                    &cancellation,
-                )
-                .map_err(|error| error.to_string())?;
-            // History is newest first, so `HEAD`'s own commit is the first
-            // entry and its first parent is what it was written against.
-            Ok(match page.first() {
-                Some(head) => ResolvedBasis::Ready(DiffBasis::CommitToParent {
-                    oid: head.oid.clone(),
-                    parent: head.parents.first().cloned(),
-                }),
-                None => ResolvedBasis::NoCommit,
-            })
-        }
+        CommittedChoice::LastCommit => last_commit(worktree, None),
     }
+}
+
+/// `HEAD`'s own commit against its first parent, or with `path` the last
+/// commit that changed it.
+fn last_commit(worktree: &Path, path: Option<RepoPath>) -> Result<ResolvedBasis, String> {
+    let page = RepositoryService::system("git")
+        .history(
+            &HistoryRequest {
+                worktree: worktree.to_path_buf(),
+                revision: HistoryRevision::Head,
+                page: 0,
+                path,
+            },
+            &CancellationToken::new(),
+        )
+        .map_err(|error| error.to_string())?;
+    // History is newest first, so the commit is the first entry and its first
+    // parent is what it was written against.
+    Ok(match page.first() {
+        Some(commit) => ResolvedBasis::Ready(DiffBasis::CommitToParent {
+            oid: commit.oid.clone(),
+            parent: commit.parents.first().cloned(),
+        }),
+        None => ResolvedBasis::NoCommit,
+    })
+}
+
+/// The last commit that changed `path`, if it is where the change in `shown`
+/// went when it left the worktree: the commit left the file as shown, or took
+/// it from what `shown` starts from to its `current` text on disk, which the
+/// rows can be a moment behind. A discarded change is in no commit, and
+/// neither is one another branch doesn't have.
+fn committed_change(
+    host: &FileHost,
+    git: &dyn crate::repository::PullRequestGit,
+    worktree: &Path,
+    path: &Path,
+    old_path: Option<&Path>,
+    shown: &DiffModel,
+    current: Option<&str>,
+) -> Result<ResolvedBasis, String> {
+    let found = host.last_commit_of(worktree, path)?;
+    let ResolvedBasis::Ready(basis) = &found else {
+        return Ok(found);
+    };
+    let content = host.diff(
+        git,
+        worktree,
+        path,
+        basis,
+        old_path,
+        &CancellationToken::new(),
+    )?;
+    // Git may store other line endings than the worktree has.
+    let is = |side: &DiffSide, text: Option<&str>| match (side, text) {
+        (DiffSide::Text { text: side, .. }, Some(text)) => side.lines().eq(text.lines()),
+        (DiffSide::Absent, None) => true,
+        _ => false,
+    };
+    let [before, after] = [
+        (!shown.absent[0]).then_some(&*shown.before),
+        (!shown.absent[1]).then_some(&*shown.after),
+    ];
+    let holds = matches!(
+        &content,
+        DiffContent::Comparison { old, new, .. }
+            if old != new
+                && (is(new, after) || current.is_some() && is(old, before) && is(new, current))
+    );
+    Ok(if holds {
+        found
+    } else {
+        ResolvedBasis::NoCommit
+    })
 }
 
 fn resolved_branch_basis(

@@ -2728,6 +2728,7 @@ fn diff_review_controls<'a>(
         crate::interaction::tooltip(
             widget::container(
                 if runtime.mutation_refresh_pending
+                    || runtime.finds_change()
                     || (runtime.stale_diff.is_some()
                         && matches!(
                             runtime.diff_state(&runtime.diff_basis),
@@ -2877,6 +2878,10 @@ pub(super) fn diff_surface<'a>(
             information_state("Comparison unavailable", message.clone())
         }
         None => match runtime.displayed_diff_state() {
+            None if runtime.lost_change() => information_state(
+                "No changes left",
+                "This file has no uncommitted changes any more.",
+            ),
             None if runtime.diff_basis == DiffBasis::IndexToWorktree
                 && runtime.subject_has_changes(true)
                 && !runtime.subject_has_changes(false) =>

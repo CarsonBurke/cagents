@@ -1336,13 +1336,13 @@ fn read_committed(
     runtime.set_diff_state(basis.clone(), DiffState::ready(staged_text_diff(model)));
 }
 
-fn numbered(lines: std::ops::RangeInclusive<u32>) -> String {
+pub(super) fn numbered(lines: std::ops::RangeInclusive<u32>) -> String {
     lines.map(|line| format!("line {line}\n")).collect()
 }
 
 /// Scrolls the comparison so that new-side `line` is the first row, as the
 /// reader would.
-fn read_line(runtime: &mut RepositoryRuntime, card: CardId, line: u32) {
+pub(super) fn read_line(runtime: &mut RepositoryRuntime, card: CardId, line: u32) {
     let row = runtime
         .diff_model()
         .unwrap()
@@ -1365,7 +1365,7 @@ fn read_line(runtime: &mut RepositoryRuntime, card: CardId, line: u32) {
 }
 
 /// The text of the first row on screen.
-fn top_text(runtime: &RepositoryRuntime) -> String {
+pub(super) fn top_text(runtime: &RepositoryRuntime) -> String {
     let Some(diff_layout::Anchor::Row { row, .. }) = runtime.current_diff_viewport().row else {
         panic!("a row is at the top");
     };

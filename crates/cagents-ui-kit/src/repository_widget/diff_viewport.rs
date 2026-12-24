@@ -155,6 +155,8 @@ impl RepositoryRuntime {
             .is_some_and(|(basis, _)| *basis == previous);
         if named == head
             || opened_directly
+            // The change being read is in that commit, not in a later one.
+            || self.followed().is_some()
             || self.basis_resolution.is_some()
             || self.is_saving()
             || self.head_refresh.as_ref().is_some_and(|attempt| {
@@ -299,6 +301,11 @@ impl RepositoryRuntime {
         {
             return old_path.clone();
         }
+        if let Some(followed) = self.followed()
+            && followed.basis.is_immutable()
+        {
+            return followed.old_path.clone();
+        }
         self.subject_file()?.previous_path(&self.diff_basis)
     }
 
@@ -357,6 +364,8 @@ impl RepositoryRuntime {
         self.source_surface = SourceSurface::Diff;
         self.diff_basis = basis.clone();
         self.committed_selection = Some((basis.clone(), old_path.clone()));
+        self.followed = None;
+        self.departed = None;
         if !follows {
             self.apply_diff_viewport(
                 self.viewports.diff[self.diff_mode_index()]
@@ -547,6 +556,8 @@ impl RepositoryRuntime {
             self.push_lsp_close();
         }
         self.committed_selection = None;
+        self.followed = None;
+        self.departed = None;
         self.selected = Some(file.clone());
         self.original_read_attested = false;
         self.reload_input = retain_buffer.then_some(self.last_editor_input);

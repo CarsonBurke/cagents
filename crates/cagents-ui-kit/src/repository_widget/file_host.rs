@@ -14,7 +14,7 @@ use std::{path::Path, sync::Arc};
 use super::device_host;
 pub use super::device_host::DeviceFiles;
 use super::{
-    CommittedChoice, FileListRead, FileMatches, RepositoryFile, ResolvedBasis,
+    CommittedChoice, FileListRead, FileMatches, RepositoryFile, ResolvedBasis, last_commit,
     load_directory_files, load_directory_listing, read_repository_files, resolve_basis,
     resolved_branch_basis, search_directory_files,
 };
@@ -23,7 +23,7 @@ use crate::{
     diff_view::read_repository_diff,
     editor::{FileIoError, FileRead, PdfTone},
     repository::{
-        CancellationToken, DiffBasis, DiffContent, FileInventoryDigest, PullRequestGit,
+        CancellationToken, DiffBasis, DiffContent, FileInventoryDigest, PullRequestGit, RepoPath,
         ValidatedRefName,
     },
 };
@@ -171,6 +171,20 @@ impl FileHost {
             Self::Device(device) => Self::connect(device).and_then(|mut session| {
                 device_host::resolve_basis(session.as_mut(), worktree, choice)
             }),
+        }
+    }
+
+    /// The last commit that changed `path`, against its first parent.
+    pub(super) fn last_commit_of(
+        &self,
+        worktree: &Path,
+        path: &Path,
+    ) -> Result<ResolvedBasis, String> {
+        let path = Some(RepoPath::parse(path).map_err(|error| error.to_string())?);
+        match self {
+            Self::Local => last_commit(worktree, path),
+            Self::Device(device) => Self::connect(device)
+                .and_then(|mut session| device_host::last_commit(session.as_mut(), worktree, path)),
         }
     }
 

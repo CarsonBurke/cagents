@@ -2183,6 +2183,222 @@ async fn a_commit_moves_the_chosen_committed_comparison_along() {
     assert_eq!(runtime.diff_basis, opened, "an opened commit stays put");
 }
 
+/// The file an agent goes on working on while its change is read: line 120 of
+/// `notes.md`, which the change is around, is the first on screen.
+async fn reading_change(root: &Path, staged: bool) -> (CardId, RepositoryRuntime) {
+    let new = tests::numbered(1..=200);
+    let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.name", "Fixture"]);
+    git(root, &["config", "user.email", "fixture@example.invalid"]);
+    std::fs::write(root.join("notes.md"), old).unwrap();
+    std::fs::write(root.join("other.md"), "other\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "one"]);
+    std::fs::write(root.join("notes.md"), &new).unwrap();
+    if staged {
+        git(root, &["add", "notes.md"]);
+        std::fs::write(root.join("notes.md"), format!("{new}more\n")).unwrap();
+    }
+
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::new(RepositoryView {
+        project: crate::model::ProjectId::new(),
+        repository: root.join(".git"),
+        worktree: root.into(),
+        selected_file: None,
+        reveal: None,
+    });
+    refresh(&mut runtime, card).await;
+    let file = runtime.file(Path::new("notes.md")).unwrap().clone();
+    let basis = if staged {
+        DiffBasis::HeadToIndex
+    } else {
+        DiffBasis::IndexToWorktree
+    };
+    let task = runtime.update(RepositoryAction::OpenWorkingDiff { card, file, basis });
+    settle(&mut runtime, task).await;
+    tests::read_line(&mut runtime, card, 120);
+    assert_eq!(tests::top_text(&runtime), "line 120");
+    (card, runtime)
+}
+
+/// The pane's own read of the worktree, as it does every few seconds.
+async fn refresh(runtime: &mut RepositoryRuntime, card: CardId) {
+    let task = runtime.refresh_visible(card);
+    settle(runtime, task).await;
+}
+
+fn assert_reading(runtime: &RepositoryRuntime, basis: &DiffBasis) {
+    assert!(runtime.shows_diff(), "the diff stays on screen");
+    assert_eq!(runtime.diff_basis, *basis);
+    assert!(
+        matches!(runtime.diff_state(basis), Some(DiffState::Ready(..))),
+        "{basis:?} was read"
+    );
+    assert_eq!(tests::top_text(runtime), "line 120");
+}
+
+fn head_change(root: &Path, revision: &str) -> DiffBasis {
+    let parents = git(root, &["rev-list", "--parents", "-n1", revision]);
+    let mut parents = parents
+        .split(' ')
+        .map(|oid| crate::repository::Oid::parse(oid).unwrap());
+    DiffBasis::CommitToParent {
+        oid: parents.next().unwrap(),
+        parent: parents.next(),
+    }
+}
+
+/// An agent stages, then commits, the change being read. The pane goes where
+/// the change went, on the same line, and stays there.
+#[tokio::test]
+async fn staging_and_committing_the_change_being_read_keeps_the_line() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, false).await;
+
+    git(root, &["add", "notes.md"]);
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &DiffBasis::HeadToIndex);
+    assert_eq!(runtime.reviewed_basis(), &DiffBasis::IndexToWorktree);
+    assert!(
+        runtime.selected_staging_selection(true).is_none(),
+        "there is nothing left to stage"
+    );
+
+    git(root, &["commit", "-qm", "two"]);
+    refresh(&mut runtime, card).await;
+    let committed = head_change(root, "HEAD");
+    assert_reading(&runtime, &committed);
+    assert_eq!(runtime.reviewed_basis(), &DiffBasis::IndexToWorktree);
+
+    git(root, &["commit", "-qm", "three", "--allow-empty"]);
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &committed);
+}
+
+#[tokio::test]
+async fn the_change_being_read_is_found_in_the_commit_it_went_into() {
+    // Several commits since the last read, and an amended one.
+    let commands: [&[&[&str]]; 2] = [
+        &[
+            &["commit", "-qam", "two"],
+            &["commit", "-qm", "three", "--allow-empty"],
+        ],
+        &[
+            &["commit", "-qam", "two", "--amend"],
+            &["commit", "-qm", "three", "--allow-empty"],
+        ],
+    ];
+    for commands in commands {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        for command in commands {
+            git(root, command);
+        }
+        refresh(&mut runtime, card).await;
+        assert_reading(&runtime, &head_change(root, "HEAD~1"));
+    }
+}
+
+/// A discarded change, and one another branch doesn't have, are nowhere to be
+/// shown. The pane says so instead of showing them as if they still were, or
+/// opening the file to edit.
+#[tokio::test]
+async fn a_change_that_is_gone_is_not_shown_as_current() {
+    let commands: [&[&[&str]]; 3] = [
+        &[&["checkout", "-q", "--", "notes.md"]],
+        &[&["reset", "-q", "--hard"]],
+        &[
+            &["checkout", "-q", "-b", "topic"],
+            &["commit", "-qam", "two"],
+            &["checkout", "-q", "main"],
+        ],
+    ];
+    for commands in commands {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        for command in commands {
+            git(root, command);
+        }
+        refresh(&mut runtime, card).await;
+        assert!(runtime.shows_diff(), "{commands:?}");
+        assert!(runtime.lost_change(), "{commands:?}");
+        assert!(runtime.displayed_diff_state().is_none(), "{commands:?}");
+        assert!(!runtime.shows_comparison(), "{commands:?}");
+
+        // Another change to the file is shown once there is one.
+        std::fs::write(root.join("notes.md"), "again\n").unwrap();
+        refresh(&mut runtime, card).await;
+        assert!(!runtime.lost_change());
+        assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
+        assert!(runtime.displayed_diff_state().is_some());
+    }
+}
+
+/// What is staged of a file with other changes too goes into a commit, or
+/// back to the worktree.
+#[tokio::test]
+async fn a_staged_change_being_read_is_followed_when_the_file_has_others() {
+    for commits in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, true).await;
+        let expected = if commits {
+            git(root, &["commit", "-qm", "two"]);
+            head_change(root, "HEAD")
+        } else {
+            git(root, &["reset", "-q"]);
+            DiffBasis::IndexToWorktree
+        };
+        refresh(&mut runtime, card).await;
+        assert_reading(&runtime, &expected);
+        assert_eq!(runtime.reviewed_basis(), &DiffBasis::HeadToIndex);
+    }
+}
+
+#[tokio::test]
+async fn a_change_with_unsaved_edits_is_not_left_when_its_file_is_committed() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, false).await;
+    let task = runtime.update(RepositoryAction::ApplySourceSurface { card, diff: false });
+    settle(&mut runtime, task).await;
+    type_text(card, &mut runtime, "mine\n").await;
+    let task = runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true });
+    settle(&mut runtime, task).await;
+    git(root, &["commit", "-qam", "two"]);
+    refresh(&mut runtime, card).await;
+    assert!(runtime.shows_diff() && runtime.is_dirty());
+    assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
+    assert!(!runtime.lost_change());
+}
+
+/// What the person stages themselves leaves the pane on the comparison it was
+/// staged from, and a commit after that doesn't open the file to edit.
+#[tokio::test]
+async fn staging_the_change_oneself_still_keeps_its_comparison() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, false).await;
+    runtime.keep_comparison();
+    git(root, &["add", "notes.md"]);
+    let task = runtime.refresh_after_mutation(card);
+    settle(&mut runtime, task).await;
+    assert!(runtime.shows_diff() && !runtime.lost_change());
+    assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
+    assert!(runtime.displayed_diff_state().is_none());
+
+    git(root, &["commit", "-qm", "two"]);
+    refresh(&mut runtime, card).await;
+    assert!(runtime.shows_diff() && runtime.lost_change());
+}
+
 /// A Git action in a file pane's folder, or a save through a symbolic link,
 /// asks the pane to refresh after a mutation. A file pane reads no file
 /// list, so that refresh used to stay pending and reopen the file after
