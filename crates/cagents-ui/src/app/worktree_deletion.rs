@@ -596,18 +596,12 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
 /// fill again.
 fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<String> {
     let disposable = crate::repository::default_disposable_ignored_directories();
-    let notable = inspection
-        .ignored
-        .iter()
-        .filter(|entry| {
-            let name = Path::new(&entry.path).file_name();
-            !(entry.directory
-                && name.is_some_and(|name| disposable.iter().any(|other| name == other.as_str())))
-        })
-        .map(|entry| entry.path.as_str())
-        .collect::<Vec<_>>();
     // Only the first entries are listed; what the rest are is unknown.
-    let unlisted = (inspection.ignored_total as usize).saturating_sub(inspection.ignored.len());
+    let (notable, unlisted) = crate::repository::ignored_beyond(
+        &disposable,
+        &inspection.ignored,
+        inspection.ignored_total,
+    );
     if notable.is_empty() && unlisted > 0 {
         return Some(format!(
             "{} will be lost.",

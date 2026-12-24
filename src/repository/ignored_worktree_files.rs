@@ -37,7 +37,8 @@ pub fn default_disposable_ignored_directories() -> Vec<String> {
 /// and how many of the `total` the inspection counted without listing. A
 /// directory by a `disposable` name is left out, and so is one listed only
 /// because all it holds is ignored: Git then lists what that is as well, such
-/// as `build/.env`, and each of those is judged by itself.
+/// as `build/.env`, and each of those is judged by itself. A name that isn't
+/// text could stand for another's, so nothing is left out by one.
 pub fn ignored_beyond<'a>(
     disposable: &[String],
     ignored: &'a [crate::worktree_content::IgnoredEntry],
@@ -50,6 +51,9 @@ pub fn ignored_beyond<'a>(
     let made = ignored
         .iter()
         .filter(|entry| {
+            if entry.path.contains(char::REPLACEMENT_CHARACTER) {
+                return true;
+            }
             let path = Path::new(&entry.path);
             let named = path
                 .file_name()
