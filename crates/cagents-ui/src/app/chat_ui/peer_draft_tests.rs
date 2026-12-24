@@ -427,6 +427,65 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
     }
 }
 
+/// Another window switched the chat to its terminal. What is typed here comes
+/// back with the chat, and never goes to another conversation's terminal.
+#[test]
+fn a_peers_switch_to_the_terminal_keeps_this_windows_unsent_draft() {
+    for same in [true, false] {
+        let mut peer = peer();
+        let mut open = started(&peer.draft);
+        open.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        let handle = ClientHandle::fixture(
+            open.clone(),
+            Snapshot {
+                session_id: open.launch.session_id.clone(),
+                ready: true,
+                ..Snapshot::default()
+            },
+        );
+        open.proof = handle.proof();
+        drop(project(
+            &mut peer.app,
+            peer.channel,
+            peer.card,
+            CardKind::Chat(open.clone()),
+        ));
+        let attach = attempt_target(&peer);
+        drop(peer.app.handle_chat_ui(Action::Ready(
+            attach,
+            Ready(Arc::new(Mutex::new(Some(Ok(Arc::new(handle)))))),
+        )));
+        write(&mut peer.app, peer.card, "Keep this unsent note");
+
+        let mut shown = open.launch.clone();
+        if !same {
+            shown.session_id = Some(uuid::Uuid::new_v4().to_string());
+        }
+        let CardKind::Terminal(mut terminal) = crate::app::tests::terminal_card_state().kind else {
+            unreachable!()
+        };
+        terminal.launch = shown.terminal_recipe().expect("the chat has a terminal");
+        drop(project(
+            &mut peer.app,
+            peer.channel,
+            peer.card,
+            CardKind::Terminal(terminal),
+        ));
+        assert!(!matches!(
+            peer.app.cards.get(&peer.card),
+            Some(CardRuntime::Chat(_))
+        ));
+        assert_eq!(
+            peer.app
+                .chat_ui
+                .drafts
+                .get(&peer.card)
+                .map(|draft| draft.trim()),
+            same.then_some("Keep this unsent note")
+        );
+    }
+}
+
 /// The other window's start failed or was cancelled while this one was still
 /// attaching: it returns to the draft, and the late answer changes nothing.
 #[test]

@@ -881,3 +881,106 @@ fn a_daemon_that_exits_after_the_close_keeps_the_successor_hosted() {
     assert!(!successor.is_completed());
     successor.close().unwrap();
 }
+
+/// Another window shows the same conversation with something typed in it. It
+/// keeps that only where the daemon says which process goes on for which.
+#[test]
+fn windows_keep_what_is_typed_through_an_account_change() {
+    use crate::{
+        model::{CardId, CardKind, ProjectKind},
+        workspace_model::{
+            ModelEdit,
+            views::{Change, Pane, Scope},
+        },
+    };
+    // A pane can lack the conversation its provider named since it was saved.
+    for named in [true, false] {
+        let chat = AccountMove::new(false);
+        let directory = chat.source.launch.recipe.working_directory.clone();
+        let registry =
+            super::super::model::Registry::at(&directory.join("account-move.sqlite")).unwrap();
+        let registry = Arc::new(std::sync::Mutex::new(registry));
+        chat.host
+            .services()
+            .set_execution_registry(Some(registry.clone()));
+        let mut shown = chat.source.clone();
+        if !named {
+            shown.launch.session_id = None;
+        }
+        let pane = Pane {
+            id: CardId::new(),
+            title: "Chat".into(),
+            user_title: None,
+            agent_title: None,
+            kind: CardKind::Chat(shown.clone()),
+            width_fraction: 1.0,
+            scope: Some(directory.clone()),
+            pending_terminal_start: false,
+        };
+        let scope = Scope::Worktree {
+            repository: directory.clone(),
+            path: directory.clone(),
+        };
+        let revision = {
+            let mut registry = registry.lock().unwrap();
+            registry
+                .apply(&ModelEdit::OpenProject {
+                    repository: directory.clone(),
+                    name: "Account change".into(),
+                    kind: ProjectKind::Folder,
+                })
+                .unwrap();
+            registry
+                .apply(&ModelEdit::SeedView {
+                    scope: scope.clone(),
+                    panes: vec![pane.clone()],
+                    closed: vec![],
+                })
+                .unwrap();
+            registry.view_revision(&scope).unwrap()
+        };
+        let save = |to: &Session, revision| {
+            super::super::workspace::edit_delta(
+                &chat.host,
+                1,
+                ModelEdit::ChangeView {
+                    scope: scope.clone(),
+                    expected_revision: revision,
+                    operation: uuid::Uuid::new_v4(),
+                    change: Change::Update {
+                        before: pane.clone(),
+                        pane: Pane {
+                            kind: CardKind::Chat(to.clone()),
+                            ..pane.clone()
+                        },
+                    },
+                },
+            )
+        };
+        let (response, _) = chat.run(|_| {});
+        let ServerResponse::ChatAttached { session: moved, .. } = response.unwrap() else {
+            panic!("the conversation was not opened on the other account")
+        };
+        let saved = save(&moved, revision).unwrap();
+        let proof = saved
+            .effects
+            .chat_transfer_source
+            .expect("the daemon names the process that goes on");
+        assert_eq!((proof.previous, &proof.current), (shown.id, &moved));
+        assert!(
+            registry
+                .lock()
+                .unwrap()
+                .model()
+                .unwrap()
+                .chat_pane_keeps_draft(pane.id, &shown, &moved),
+            "named: {named}"
+        );
+        process(
+            &chat.host,
+            1,
+            ClientRequest::ChatClose { chat_id: moved.id },
+        )
+        .unwrap();
+    }
+}

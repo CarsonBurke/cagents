@@ -927,6 +927,13 @@ impl Cagents {
                                 ))
                             {
                                 self.stash_unsent_chat(pane.id);
+                            } else if let CardKind::Terminal(terminal) = &pane.kind
+                                && matches!(self.cards.get(&pane.id), Some(CardRuntime::Chat(runtime))
+                                    if runtime.goes_on_in_terminal(&terminal.launch))
+                            {
+                                // Kept for when the conversation is a chat
+                                // again, as in the window that switched it.
+                                self.stash_unsent_chat(pane.id);
                             }
                             self.cards.remove(&pane.id);
                             self.lifecycle.remove(pane.id);
