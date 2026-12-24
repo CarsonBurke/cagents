@@ -70,17 +70,26 @@ pub(in crate::app) enum External {
 impl Cagents {
     pub(in crate::app) fn open_image_externally(&mut self, external: External) -> Task<Message> {
         match external {
-            External::Url(url) => cosmic::task::future(async move {
-                let path = (url.scheme() == "file").then(|| url.to_file_path().ok());
-                match path.flatten() {
-                    Some(path) => Message::SystemFileOpened {
-                        name: super::super::file_ui::file_name(&path),
-                        in_dialog: false,
-                        result: open_external(url).await,
-                    },
-                    None => Message::ExternalLinkOpened(open_external(url).await.map(drop)),
+            External::Url(url) => {
+                let path = (url.scheme() == "file")
+                    .then(|| url.to_file_path().ok())
+                    .flatten();
+                if let Some(path) = &path
+                    && self.refuse_in_deleting_worktree(path)
+                {
+                    return Task::none();
                 }
-            }),
+                cosmic::task::future(async move {
+                    match path {
+                        Some(path) => Message::SystemFileOpened {
+                            name: super::super::file_ui::file_name(&path),
+                            in_dialog: false,
+                            result: open_external(url).await,
+                        },
+                        None => Message::ExternalLinkOpened(open_external(url).await.map(drop)),
+                    }
+                })
+            }
             External::Device(path) => self.open_device_file_in_system(path),
             External::Stored { reference, remote } => {
                 self.open_stored_image_in_system(reference, remote)

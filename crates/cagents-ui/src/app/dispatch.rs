@@ -2299,6 +2299,11 @@ impl Cagents {
                 reference,
                 result,
             } => self.stored_image_kept(label, reference, result),
+            Message::PageChecked {
+                shown,
+                destination,
+                result,
+            } => self.page_checked(&shown, destination, result),
             Message::NewBrowser => self.add_browser(
                 Url::parse("https://github.com/").expect("default browser URL is valid"),
             ),
