@@ -175,15 +175,19 @@ pub struct Hit {
     identity: u64,
     byte: usize,
 }
+/// The items of the groups under `key`: two, where a provider gave the first
+/// item of each the same ID.
 fn items<'a>(runtime: &'a Runtime, key: &str) -> Vec<&'a Arc<chat::Item>> {
     if runtime.selected_subagent.is_some() {
-        return runtime.active_item(key).into_iter().collect();
+        return raw_items(runtime)
+            .iter()
+            .filter(|item| item.id == key)
+            .collect();
     }
     runtime
         .turns
         .iter()
-        .find(|turn| turn.key == key)
-        .into_iter()
+        .filter(|turn| turn.key == key)
         .flat_map(|turn| {
             turn.prompt.iter().copied().chain(
                 turn.steps
@@ -227,9 +231,9 @@ fn report_holder(runtime: &Runtime, item: &str) -> Option<String> {
 }
 fn sources_match(runtime: &Runtime, pending: &Pending) -> bool {
     pending.sources.iter().all(|(id, source)| {
-        runtime
-            .active_item(id)
-            .is_some_and(|item| source.as_ptr() == Arc::as_ptr(item))
+        raw_items(runtime)
+            .iter()
+            .any(|item| item.id == *id && source.as_ptr() == Arc::as_ptr(item))
     })
 }
 fn document_epoch(runtime: &Runtime) -> DocumentEpoch {
@@ -395,7 +399,7 @@ impl Cagents {
                 && runtime.prepared_prompt(item).is_none())
                 || runtime
                     .presentation_cache()
-                    .get(&item.id)
+                    .get(runtime.cache_key(item))
                     .is_none_or(|cached| {
                         cached.placeholder
                             || cached
@@ -1558,18 +1562,18 @@ impl Runtime {
             .raw
             .accepted
             .as_ref()
-            .and_then(|result| result.groups.iter().find(|(group, _)| group == key))
             .into_iter()
+            .flat_map(|result| result.groups.iter())
+            .filter(|(group, _)| group == key)
             .flat_map(|(_, plans)| plans.iter())
             .filter(|plan| {
                 (plan.own && canonical(&plan.id) == item) || plan.report.as_deref() == Some(item)
             })
             .cloned()
             .collect();
-        let stamped = stamped_group(self, key);
         let in_group = plans
             .iter()
-            .map(|plan| plan_in_group(stamped, plan))
+            .map(|plan| plan_in_group(self, key, plan))
             .collect();
         (plans, in_group)
     }
@@ -2709,21 +2713,28 @@ fn find_places(runtime: &Runtime) -> (whole::Window, HashMap<String, u64>) {
     (window, places)
 }
 
-/// The group that draws `item`, if the window holds it.
+/// The group that draws `item`, if the window holds it: of several rows that
+/// share its ID, the one the search found something in.
 fn group_of(runtime: &Runtime, item: &str) -> Option<String> {
     let holder = report_holder(runtime, item);
-    let item = holder.as_deref().unwrap_or(item);
+    let shown_in = holder.as_deref().unwrap_or(item);
     let items = raw_items(runtime);
-    raw_groups(runtime)
+    let mut keys: Vec<String> = raw_groups(runtime)
         .into_iter()
-        .find(|(_, group)| {
+        .filter(|(_, group)| {
             group.iter().any(|(index, _)| {
                 items
                     .get(*index)
-                    .is_some_and(|shown| canonical(&shown.id) == item)
+                    .is_some_and(|shown| canonical(&shown.id) == shown_in)
             })
         })
         .map(|(key, _)| key)
+        .collect();
+    let found = keys
+        .iter()
+        .position(|key| !runtime.current_plans(key, item).0.is_empty())
+        .unwrap_or(0);
+    (found < keys.len()).then(|| keys.swap_remove(found))
 }
 
 fn current_groups(runtime: &Runtime) -> indexmap::IndexSet<String> {
@@ -2755,25 +2766,16 @@ fn current_groups(runtime: &Runtime) -> indexmap::IndexSet<String> {
         .collect()
 }
 
-type StampedSources = [(SourceProof<chat::Item>, Vec<(u64, SourceProof<str>)>)];
-
-/// The sources the current stamp holds for the group under `key`.
-fn stamped_group<'a>(runtime: &'a Runtime, key: &str) -> Option<&'a StampedSources> {
-    runtime
-        .find_navigation
-        .raw
-        .stamp
-        .as_ref()
-        .and_then(|stamp| stamp.groups.iter().find(|(group, _)| group == key))
-        .map(|(_, sources)| sources.as_slice())
-}
-
-fn plan_in_group(stamped: Option<&StampedSources>, plan: &ItemPlan) -> bool {
-    stamped.is_some_and(|sources| {
-        sources
-            .iter()
-            .any(|(source, _)| source.0.ptr_eq(&plan.source))
-    })
+/// Whether the current stamp holds the source of `plan` in a group under
+/// `key`.
+fn plan_in_group(runtime: &Runtime, key: &str, plan: &ItemPlan) -> bool {
+    let stamp = runtime.find_navigation.raw.stamp.as_ref();
+    stamp
+        .into_iter()
+        .flat_map(|stamp| stamp.groups.iter())
+        .filter(|(group, _)| group == key)
+        .flat_map(|(_, sources)| sources.iter())
+        .any(|(source, _)| source.0.ptr_eq(&plan.source))
 }
 
 struct MetadataBudget {

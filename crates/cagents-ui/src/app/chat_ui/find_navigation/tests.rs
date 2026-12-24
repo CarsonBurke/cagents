@@ -1716,7 +1716,7 @@ fn landing(app: &mut Cagents, target: Target) -> Option<(u64, usize)> {
 fn asked(runtime: &Runtime) -> Arc<chat::Item> {
     raw_items(runtime)
         .iter()
-        .find(|item| item.role == chat::Role::User)
+        .find(|item| item.id == "sent" && item.role == chat::Role::User)
         .cloned()
         .expect("the message is shown")
 }
@@ -1760,11 +1760,22 @@ fn find_opens_the_quote_or_the_question_a_match_is_in() {
         at: None,
         started_at: None,
     });
+    let mut earlier = (*sent).clone();
+    earlier.id = "earlier".into();
+    if let ItemContent::Text { text, .. } = &mut earlier.content {
+        *text = "Check the status.".into();
+    }
+    let earlier = Arc::new(earlier);
     for (scope, items, child) in [
         ("the conversation", vec![sent.clone()], false),
         (
             "a row that shares its ID",
-            vec![same_id, sent.clone()],
+            vec![same_id.clone(), sent.clone()],
+            false,
+        ),
+        (
+            "a row of an earlier turn that shares its ID",
+            vec![earlier, same_id, sent.clone()],
             false,
         ),
         ("a subagent", vec![sent.clone()], true),
