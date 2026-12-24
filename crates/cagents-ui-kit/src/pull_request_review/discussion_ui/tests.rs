@@ -1743,6 +1743,100 @@ fn press_in_box(state: &State, name: &str) -> Option<Action> {
     asked.first().map(|action| (*action).clone())
 }
 
+/// What Ctrl+Enter in the box `id` of `element` asks for, unfenced.
+fn sent_from<'a>(
+    element: Element<'a, super::super::Action>,
+    id: &widget::Id,
+) -> Vec<super::super::Action> {
+    use cosmic::iced::advanced::{clipboard, mouse, widget::operation::focusable};
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut ui = UserInterface::build(
+        element,
+        iced::Size::new(900.0, 2000.0),
+        Cache::default(),
+        &mut renderer,
+    );
+    ui.operate(&renderer, &mut focusable::focus(id.clone()));
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter),
+            modified_key: Key::Named(Named::Enter),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::COMMAND,
+            text: None,
+            repeat: false,
+        })],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    messages
+        .into_iter()
+        .map(|message| match message {
+            super::super::Action::Discussion(Action::Fenced { action, .. }) => {
+                super::super::Action::Discussion(*action)
+            }
+            other => other,
+        })
+        .collect()
+}
+
+/// It only puts the comment in a chat, unsent. Posting it takes its button.
+#[test]
+fn ctrl_enter_in_the_comment_box_asks_an_agent() {
+    let (state, _) = commented("Rename this");
+    let id = widget::Id::unique();
+    let asked = sent_from(state.comment_box(id.clone()).expect("it is open"), &id);
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [super::super::Action::Discussion(Action::AskAgent)]
+        ),
+        "{asked:?}"
+    );
+}
+
+/// Choosing a line is followed by typing, and by Ctrl+Enter, which does what
+/// the comment's first button does.
+#[test]
+fn a_comment_on_a_line_is_written_and_sent_from_the_keyboard() {
+    let mut state = ready();
+    let id = state.question_ids.composer.clone();
+    let begun = state.update_discussion(Action::Begin(anchor()));
+    assert!(crate::ui_controls::focuses(begun, &id));
+    let sent = |state: &State| {
+        sent_from(
+            state.annotation("file.rs", None, Some(7), false),
+            &state.question_ids.composer,
+        )
+    };
+    assert!(sent(&state).is_empty(), "nothing is written yet");
+    drop(
+        state.update_discussion(Action::Composer(text_editor::Action::Edit(
+            text_editor::Edit::Insert('x'),
+        ))),
+    );
+    let posted = sent(&state);
+    assert!(
+        matches!(
+            posted.as_slice(),
+            [super::super::Action::Discussion(Action::SaveNow)]
+        ),
+        "{posted:?}"
+    );
+    // Another line takes the comment there, and the keyboard with it.
+    let moved = state.update_discussion(Action::Begin(Anchor {
+        line: 8,
+        ..anchor()
+    }));
+    assert!(crate::ui_controls::focuses(moved, &id));
+}
+
 #[test]
 fn a_comment_goes_out_once_and_leaves_the_box_when_it_is_posted() {
     let (mut state, api) = commented("Reads well.");

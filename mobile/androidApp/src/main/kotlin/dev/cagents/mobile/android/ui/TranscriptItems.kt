@@ -87,6 +87,7 @@ import dev.cagents.mobile.client.diffHint
 import dev.cagents.mobile.client.fullOutputHint
 import dev.cagents.mobile.client.imageHint
 import dev.cagents.mobile.client.isBlankThinking
+import dev.cagents.mobile.client.stopNotice
 import dev.cagents.mobile.protocol.CommandAction
 import dev.cagents.mobile.protocol.DetailKind
 import dev.cagents.mobile.protocol.Item
@@ -122,7 +123,7 @@ internal fun TranscriptItem(item: Item, context: TimelineContext) {
                 ImageRow(item.id, body, onDetail, hint)
             }
         }
-        is ItemBody.Delivery -> Delivery(item.id, body)
+        is ItemBody.Delivery -> item.stopNotice?.let { StopRow(it) } ?: Delivery(item.id, body)
         is ItemBody.Unknown -> SystemLine("Something this app can't show yet (${body.kind.ifBlank { "unknown" }})")
     }
 }

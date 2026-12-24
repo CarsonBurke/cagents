@@ -2193,8 +2193,16 @@ impl Cagents {
             Message::OpenPageWindow {
                 opener,
                 url,
+                background,
                 window,
-            } => self.add_browser_pane(url, Some((opener, window))),
+            } => {
+                let page = super::pane_startup::OpenedByPage {
+                    opener,
+                    background,
+                    window,
+                };
+                self.add_browser_pane(url, Some(page))
+            }
             #[cfg(target_os = "linux")]
             Message::PageClosed(card) => self.page_closed(card),
             Message::OpenBrowserInSystem(card) => self.open_browser_in_system(card),
@@ -2297,14 +2305,21 @@ impl Cagents {
                 self.browser_toolbar_action(card, task)
             }
             #[cfg(target_os = "linux")]
-            Message::BrowserReload(card) => {
+            Message::BrowserReload(card) | Message::BrowserReloadPastCache(card) => {
+                let past_cache = matches!(message, Message::BrowserReloadPastCache(_));
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
                 }
                 let task = self.person_load(
                     card,
                     crate::browser::DocumentArrival::Reload,
-                    |handle| handle.reload(),
+                    |handle| {
+                        if past_cache {
+                            handle.reload_past_cache()
+                        } else {
+                            handle.reload()
+                        }
+                    },
                     |handle| handle.reload_fresh(),
                 );
                 self.browser_toolbar_action(card, task)

@@ -5142,7 +5142,7 @@ fn presentation_scoped_chrome_includes_retained_utility_and_keeps_focus() {
     assert_eq!(app.workspace.focused(), Some(utility));
     assert_eq!(app.card_state(utility), Some(&utility_state));
     assert_eq!(app.card_state(pane.id).unwrap().title, "Beside settings");
-    assert_eq!(app.card_chrome[&pane.id].title, browser_host::TITLE);
+    assert_eq!(app.card_chrome[&pane.id].title, "example.com");
     assert_eq!(app.card_chrome[&utility].title, "Settings");
 }
 
@@ -5279,7 +5279,7 @@ fn presentation_inactive_scope_refreshes_changed_active_primary_chrome() {
         "Manual conversation name"
     );
     assert_eq!(app.card_state(pane.id).unwrap().title, "Held local title");
-    assert_eq!(app.card_chrome[&pane.id].title, browser_host::TITLE);
+    assert_eq!(app.card_chrome[&pane.id].title, "example.com");
     let observed = (
         app.card_chrome[&first.id].title.clone(),
         app.card_chrome[&second.id].title.clone(),

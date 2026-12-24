@@ -226,11 +226,20 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
         self.inner = self.inner.wrapping(wrapping);
         self
     }
+    /// What a key does while this editor has the keyboard.
+    ///
+    /// The native editor asks for every key pressed in the window, whichever
+    /// control has the keyboard, so an answer to one would send or close what
+    /// is written here for a key meant elsewhere.
     pub fn key_binding(
         mut self,
         binding: impl Fn(text_editor::KeyPress) -> Option<text_editor::Binding<Message>> + 'a,
     ) -> Self {
-        self.inner = self.inner.key_binding(binding);
+        self.inner = self.inner.key_binding(move |press| {
+            matches!(press.status, text_editor::Status::Focused { .. })
+                .then(|| binding(press))
+                .flatten()
+        });
         self
     }
     pub fn style(
@@ -1402,6 +1411,55 @@ mod tests {
             );
         }
         assert!(messages.is_empty(), "{messages:?}");
+    }
+    /// A key pressed while the keyboard is elsewhere does nothing here.
+    #[test]
+    fn only_the_editor_with_the_keyboard_answers_a_key() {
+        use cosmic::iced::advanced::widget::operation::Focusable;
+        use cosmic::iced::keyboard;
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let content = text_editor::Content::with_text("Rename the flag");
+        let mut editor = TextEditor::new("Feedback", &content)
+            .on_action(|_| "edited")
+            .key_binding(|_| Some(text_editor::Binding::Custom("sent")));
+        let mut tree = Tree::new(&editor as &dyn Widget<&str, Theme, Renderer>);
+        let node = editor.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 180.0)),
+        );
+        let key = keyboard::Key::Named(keyboard::key::Named::Enter);
+        let press = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        });
+        for (focused, answered) in [(false, &[] as &[&str]), (true, &["sent"])] {
+            if focused {
+                tree.children[0]
+                    .state
+                    .downcast_mut::<text_editor::State<PlainText>>()
+                    .focus();
+            }
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            editor.update(
+                &mut tree,
+                &press,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &Layout::new(&node).bounds(),
+            );
+            assert_eq!(shell.is_event_captured(), focused);
+            assert_eq!(messages, answered);
+        }
     }
 
     /// A focused editor that stops taking any action, such as a message box
