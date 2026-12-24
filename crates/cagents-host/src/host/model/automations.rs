@@ -1053,10 +1053,10 @@ impl Registry {
         firing.state = FiringState::Failed;
         firing.finished_ms = Some(now_ms);
         firing.diagnostic = Some(diagnostic);
-        firing.stopped_by = pause.filter(|_| automation.execution_revision == firing.revision);
+        firing.stopped_by = pause
+            .filter(|_| automation.enabled && automation.execution_revision == firing.revision);
         automation.release(firing.id);
         automation.updated_ms = now_ms;
-        let was_enabled = automation.enabled;
         if firing.stopped_by.is_some() {
             automation.enabled = false;
             automation.next = None;
@@ -1072,14 +1072,12 @@ impl Registry {
                 LifecycleCause::StartPaused,
                 Some(firing.id),
             )?;
-            if was_enabled {
-                automation_notifications::queue(
-                    &tx,
-                    &automation,
-                    LifecycleCause::StartPaused,
-                    Some(firing.id),
-                )?;
-            }
+            automation_notifications::queue(
+                &tx,
+                &automation,
+                LifecycleCause::StartPaused,
+                Some(firing.id),
+            )?;
         }
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
             .map_err(|e| e.to_string())?;
@@ -4125,10 +4123,10 @@ fn refuse_start(
     firing.state = FiringState::Failed;
     firing.finished_ms = Some(now_ms);
     firing.diagnostic = Some(diagnostic);
-    firing.stopped_by = pause.filter(|_| automation.execution_revision == firing.revision);
+    firing.stopped_by =
+        pause.filter(|_| automation.enabled && automation.execution_revision == firing.revision);
     automation.release(firing.id);
     if firing.stopped_by.is_some() {
-        let was_enabled = automation.enabled;
         automation.enabled = false;
         automation.next = None;
         automation.updated_ms = now_ms;
@@ -4138,14 +4136,12 @@ fn refuse_start(
         write_firing(tx, firing)?;
         write_automation(tx, automation)?;
         automation_audit::record(tx, automation, LifecycleCause::StartPaused, Some(firing.id))?;
-        if was_enabled {
-            automation_notifications::queue(
-                tx,
-                automation,
-                LifecycleCause::StartPaused,
-                Some(firing.id),
-            )?;
-        }
+        automation_notifications::queue(
+            tx,
+            automation,
+            LifecycleCause::StartPaused,
+            Some(firing.id),
+        )?;
     }
     Ok(())
 }

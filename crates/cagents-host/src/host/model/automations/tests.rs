@@ -4740,6 +4740,9 @@ fn a_refused_start_with_a_run_already_accepted_tells_of_the_pause_once() {
 fn an_automation_its_owner_had_off_is_not_said_to_be_paused_by_cagents() {
     let (mut registry, _directory, mut definition) = fixture();
     let repository = definition.agent.target.repository.clone();
+    let plain = registry
+        .create_automation(definition.clone(), 100, test_identity())
+        .unwrap();
     definition.precheck = Some(crate::automations::Precheck {
         command: "true".into(),
         timeout_seconds: 1,
@@ -4766,7 +4769,21 @@ fn an_automation_its_owner_had_off_is_not_said_to_be_paused_by_cagents() {
             )
             .unwrap();
         assert_eq!(why_paused(&registry, id), None);
+        let firing = registry.automation_firing(claim.firing.id).unwrap();
+        assert_eq!(firing.stopped_by, None);
     }
+    // Nor does the notice of a run refused after it was accepted.
+    let accepted = run_by_hand(&mut registry, plain.id, 200);
+    assert!(accepted.accepted.is_some());
+    registry
+        .fail_automation_start(
+            accepted.firing.id,
+            "private folder diagnostic".into(),
+            300,
+            Some(StartProblem::Folder),
+        )
+        .unwrap();
+    assert_eq!(run_notice(&registry), "");
     registry
         .apply(&ModelEdit::CloseProject { repository })
         .unwrap();
