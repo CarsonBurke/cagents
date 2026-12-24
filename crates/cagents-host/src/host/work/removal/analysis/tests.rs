@@ -1080,9 +1080,9 @@ fn a_listing_past_the_limit_is_refused_in_plain_words() {
         quarantine: None,
         cancellation: &cancellation,
     };
-    let listing = git
-        .command(["ls-files", "-z", "--others"])
-        .output_limits(4, DEFAULT_STDERR_LIMIT);
+    let listing = git.command(["ls-files", "-z", "--others"]);
+    assert_eq!(listing.stdout_limit, MAX_FILE_INVENTORY_OUTPUT_BYTES);
+    let listing = listing.output_limits(4, DEFAULT_STDERR_LIMIT);
     let error = git.checked(&listing).unwrap_err();
     assert!(matches!(error, ContentError::TooMuchToRead), "{error}");
     assert!(!error.to_string().contains("byte"), "{error}");

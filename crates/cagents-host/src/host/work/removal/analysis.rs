@@ -39,7 +39,7 @@ pub(super) enum ContentError {
     Changed,
     #[error("the inspection was cancelled")]
     Cancelled,
-    #[error("the worktree has too many files to check what removing it would lose")]
+    #[error("the worktree holds too much to check what removing it would lose")]
     TooMuchToRead,
 }
 
@@ -344,6 +344,10 @@ impl Git<'_> {
                 .unwrap_or(&output)
                 .split(|byte| *byte == 0)
                 .collect::<Vec<_>>();
+            // A path left out would be one whose filter nobody checked.
+            if fields.len() != 3 * names.len() * paths.len() {
+                return Err(ContentError::Git("unexpected check-attr output".into()));
+            }
             attributes.extend(
                 fields
                     .as_chunks::<3>()
