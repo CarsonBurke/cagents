@@ -426,9 +426,9 @@ mod tests {
             .map(|run| {
                 run.glyphs
                     .iter()
-                    // The shaper's own ellipsis covers all it stands for.
+                    // The shaper's own ellipsis stands for no text.
                     .map(|glyph| match &run.text[glyph.start..glyph.end] {
-                        elided if elided.chars().count() > 3 => ELLIPSIS,
+                        "" => ELLIPSIS,
                         shown => shown,
                     })
                     .collect()
@@ -466,7 +466,7 @@ mod tests {
             let shown = lines("Export keeps the old file name", 130.0, query);
             assert_eq!(shown.len(), 2, "{shown:?}");
             assert_eq!(
-                shown.concat().split_whitespace().collect::<Vec<_>>(),
+                shown.join(" ").split_whitespace().collect::<Vec<_>>(),
                 ["Export", "keeps", "the", "old", "file", "name"],
                 "{shown:?}"
             );
