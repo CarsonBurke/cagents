@@ -13,6 +13,9 @@ pub struct Found {
     profile: Profile,
     sites: Vec<Site>,
     selected: BTreeSet<String>,
+    /// What an earlier scan's choice left out, kept while the profile can't
+    /// be read.
+    left_out: BTreeSet<String>,
     error: Option<cagents_browser_import::Error>,
 }
 
@@ -28,11 +31,17 @@ impl Found {
     /// Leaves out the sites that were left out of `before`, an earlier scan of
     /// the same profile.
     fn keep_choice(&mut self, before: &Self) {
-        for site in &before.sites {
-            if !before.selected.contains(&site.host) {
-                self.selected.remove(&site.host);
-            }
-        }
+        self.left_out = if before.error.is_some() {
+            before.left_out.clone()
+        } else {
+            before
+                .sites
+                .iter()
+                .filter(|site| !before.selected.contains(&site.host))
+                .map(|site| site.host.clone())
+                .collect()
+        };
+        self.selected.retain(|host| !self.left_out.contains(host));
     }
 }
 
@@ -57,6 +66,7 @@ mod tests {
             },
             selected: sites.iter().map(|site| site.host.clone()).collect(),
             sites,
+            left_out: BTreeSet::new(),
             error: None,
         }
     }
@@ -253,9 +263,18 @@ mod tests {
         drop(app.update_browser_import(Action::Shown(true)));
         assert_eq!(selected(&app), 10);
 
-        app.browser_import.phase = Phase::Scanning;
-        drop(app.update_browser_import(Action::Scanned(generation, Ok(vec![profile(86)]))));
-        assert_eq!(selected(&app), 11, "those, and the site that is new");
+        // The browser holds this profile while another is read.
+        let busy = Found {
+            error: Some(cagents_browser_import::Error::Busy),
+            ..profile(0)
+        };
+        let mut other = profile(1);
+        other.profile.database = PathBuf::from("/fixture/other.sqlite");
+        for (found, expected) in [(vec![busy, other], 0), (vec![profile(86)], 11)] {
+            app.browser_import.phase = Phase::Scanning;
+            drop(app.update_browser_import(Action::Scanned(generation, Ok(found))));
+            assert_eq!(selected(&app), expected, "those, and the site that is new");
+        }
     }
 
     #[test]
@@ -958,12 +977,14 @@ fn scan_profiles(
                     selected: sites.iter().map(|site| site.host.clone()).collect(),
                     profile,
                     sites,
+                    left_out: BTreeSet::new(),
                     error: None,
                 },
                 Err(error) => Found {
                     profile,
                     sites: Vec::new(),
                     selected: BTreeSet::new(),
+                    left_out: BTreeSet::new(),
                     error: Some(error),
                 },
             }
@@ -1630,14 +1651,23 @@ impl Cagents {
                             .into(),
                         );
                     }
-                    let selected = state.found.iter().any(|found| !found.selected.is_empty());
+                    let selected = state
+                        .found
+                        .iter()
+                        .flat_map(|found| &found.selected)
+                        .collect::<HashSet<_>>()
+                        .len();
                     dialog_ui::confirmation_actions_beside(
                         Some(scan(button::quiet("Scan again").outdent()).into()),
                         back("Cancel", Action::Cancel),
-                        button::primary("Import selected")
-                            .id(widget::Id::new("dialog.browser-import.import"))
-                            .disabled_reason("Select at least one site")
-                            .on_press_maybe(selected.then(|| message(Action::Import))),
+                        // The filter can hide sites this imports too.
+                        button::primary(match selected {
+                            0 => "Import".to_owned(),
+                            selected => format!("Import {}", count(selected, "site")),
+                        })
+                        .id(widget::Id::new("dialog.browser-import.import"))
+                        .disabled_reason("Select at least one site")
+                        .on_press_maybe((selected > 0).then(|| message(Action::Import))),
                     )
                 }
                 Phase::Finished(outcome) => {

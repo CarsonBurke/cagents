@@ -10,7 +10,7 @@ another browser**.
 **Find browsers** grants access to local profile metadata and cookie
 databases. The scan lists browsers, profiles, and cookie hosts; it does not
 decrypt values. All discovered sites start selected. Deselect any site or whole
-profile before choosing **Import selected**, which needs at least one site.
+profile before choosing **Import**, which needs at least one site.
 When profiles contain the same cookie, the first selected profile wins.
 
 Selected cookies are installed in the in-app browser's own profile, which every
