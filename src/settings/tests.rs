@@ -377,6 +377,14 @@ fn native_chat_preferences_default_and_round_trip() {
     }
 }
 
+/// Each setting the file holds that could not be used, and why.
+fn unusable_notes(loaded: &Loaded) -> Vec<(String, &str)> {
+    loaded
+        .unusable()
+        .map(|(path, reason)| (dotted(path), reason))
+        .collect()
+}
+
 #[test]
 fn invalid_pane_preferences_fall_back_without_losing_other_settings() {
     let directory = tempfile::tempdir_in("/var/tmp").unwrap();
@@ -401,10 +409,7 @@ fn invalid_pane_preferences_fall_back_without_losing_other_settings() {
         defaults.panes_side_by_side
     );
     assert_eq!(loaded.settings.default_column_fraction, 0.6);
-    let notes = loaded
-        .unusable()
-        .map(|(path, reason)| (dotted(path), reason))
-        .collect::<Vec<_>>();
+    let notes = unusable_notes(&loaded);
     assert_eq!(notes.len(), 2, "{notes:?}");
     for (key, reason) in [
         (
@@ -3976,12 +3981,9 @@ fn an_unreadable_value_in_a_list_entry_is_kept() {
     });
     let loaded = load_detailed(&path).unwrap();
     assert!(loaded.settings.language_servers[0].root_markers.is_empty());
-    let notes = loaded.unusable().collect::<Vec<_>>();
+    let notes = unusable_notes(&loaded);
     assert_eq!(notes.len(), 1);
-    assert!(
-        notes[0].contains("“language_servers[0].root_markers”"),
-        "{notes:?}"
-    );
+    assert_eq!(notes[0].0, "language_servers[0].root_markers");
     save(&path, &loaded.settings).unwrap();
     assert_eq!(
         saved(&path)["language_servers"][0]["root_markers"],
@@ -3995,11 +3997,11 @@ fn an_unreadable_value_in_a_list_entry_is_kept() {
     let original = saved(&path)["language_servers"].clone();
     let loaded = load_detailed(&path).unwrap();
     assert_eq!(loaded.settings, AppSettings::default());
-    let notes = loaded.unusable().collect::<Vec<_>>();
+    let notes = unusable_notes(&loaded);
     assert_eq!(notes.len(), 1);
-    assert!(notes[0].contains("“language_servers”"), "{notes:?}");
+    assert_eq!(notes[0].0, "language_servers");
     assert!(
-        !notes[0].contains("missing field"),
+        !notes[0].1.contains("missing field"),
         "the reason is the value, not the fallback: {notes:?}"
     );
     let desired = AppSettings {
@@ -4016,9 +4018,10 @@ fn an_unreadable_value_in_a_list_entry_is_kept() {
         server_mut(document, 0).insert("root_markers".into(), future.clone().into());
         server_mut(document, 1).remove("command");
     });
-    let notes = load_detailed(&path).unwrap().unusable().collect::<Vec<_>>();
+    let loaded = load_detailed(&path).unwrap();
+    let notes = unusable_notes(&loaded);
     assert_eq!(notes.len(), 1);
-    assert!(notes[0].contains("missing field"), "{notes:?}");
+    assert!(notes[0].1.contains("missing field"), "{notes:?}");
 }
 
 /// Each `f32` is compared at the form it is written in, so a fallback for
@@ -4063,20 +4066,17 @@ fn a_value_this_build_does_not_accept_falls_back_alone_and_is_kept() {
         defaults.keyboard_shortcuts.new_terminal
     );
     assert_eq!(settings.keyboard_shortcuts.search_projects, ["Alt+S"]);
-    let notes = loaded
-        .unusable()
-        .map(|(path, reason)| (dotted(path), reason))
-        .collect::<Vec<_>>();
+    let notes = unusable_notes(&loaded);
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(
         notes
             .iter()
-            .any(|note| note.contains("“ui_scale”") && note.contains("ui_scale must be between"))
+            .any(|(setting, why)| setting == "ui_scale" && why.contains("ui_scale must be between"))
     );
     assert!(
         notes
             .iter()
-            .any(|note| note.contains("“keyboard_shortcuts.new_terminal”"))
+            .any(|(setting, _)| setting == "keyboard_shortcuts.new_terminal")
     );
 
     let desired = AppSettings {
