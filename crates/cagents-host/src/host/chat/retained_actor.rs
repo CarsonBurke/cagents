@@ -1559,17 +1559,27 @@ mod startup_retryability_tests {
 
     #[test]
     fn a_question_is_announced_again_after_the_sandbox_approval_that_took_its_notice() {
-        use crate::chat::{Request, RequestKind};
+        use crate::chat::{Field, Request, RequestKind};
         use crate::host::sandbox_approvals::notify_chat_changed;
         use crate::notifications::RequestType;
 
         let root = crate::fixture_tempdir().unwrap();
+        let field = |label: &str, secret| Field {
+            id: label.into(),
+            label: label.into(),
+            description: String::new(),
+            choices: Vec::new(),
+            multiple: false,
+            secret,
+            initial: String::new(),
+            choices_only: false,
+        };
         let question = Request {
             id: "question".into(),
             title: "Which one?".into(),
-            description: String::new(),
+            description: crate::chat::QUESTION_WAITING[0].into(),
             kind: RequestKind::Question,
-            fields: Vec::new(),
+            fields: vec![field("Which region?", false), field("Access token", true)],
             actions: Vec::new(),
             subject: None,
         };
@@ -1590,10 +1600,36 @@ mod startup_retryability_tests {
         let [again] = <[_; 1]>::try_from(queued()).unwrap();
         assert_eq!(again.evidence.kind, crate::notifications::Kind::Waiting);
         assert_eq!(asked(&again), Some(RequestType::Question));
+        assert_eq!(again.content.as_ref().unwrap().preview, "Which region?");
 
         // Nothing more is said of it, however often the chat changes.
         notify_chat_changed(&host, chat, None);
         assert_eq!(queued(), [again]);
+    }
+
+    #[test]
+    fn a_sandbox_approval_is_announced_again_after_the_one_that_took_its_notice() {
+        use crate::host::sandbox_approvals::notify_chat_changed;
+
+        let root = crate::fixture_tempdir().unwrap();
+        let (host, target, queued) =
+            attention_target(root.path(), Handle::fixture_asking_remote(Vec::new()));
+        let chat = target.source.id;
+        let approvals = host.services().sandbox_approvals();
+        let [first, second] = [(); 2].map(|()| {
+            let approval = begin_sandbox_approval(&host, chat);
+            notify_chat_changed(&host, chat, Some(&approval));
+            approval
+        });
+
+        approvals.finish_wait(chat, &second);
+        notify_chat_changed(&host, chat, None);
+        let [again] = <[_; 1]>::try_from(queued()).unwrap();
+        assert!(again.evidence.key.starts_with(&format!("sandbox:{first}:")));
+
+        approvals.finish_wait(chat, &first);
+        notify_chat_changed(&host, chat, None);
+        assert!(queued().is_empty());
     }
 
     #[test]

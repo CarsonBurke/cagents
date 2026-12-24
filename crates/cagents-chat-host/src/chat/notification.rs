@@ -207,7 +207,7 @@ pub(crate) fn waiting_fingerprint(requests: &[Request]) -> Option<String> {
 }
 
 /// What a notice calls a request of this `kind`.
-pub fn request_type(kind: RequestKind) -> RequestType {
+fn request_type(kind: RequestKind) -> RequestType {
     match kind {
         RequestKind::Approval => RequestType::Approval,
         RequestKind::Plan => RequestType::Plan,

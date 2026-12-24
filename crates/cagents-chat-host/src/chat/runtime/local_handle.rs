@@ -1577,7 +1577,6 @@ impl LocalHandle {
             .clone()
     }
     /// Bounded resident metadata only; never reads or hydrates transcript pages.
-    #[cfg(test)]
     pub(crate) fn notification_content(
         &self,
         kind: crate::notifications::Kind,

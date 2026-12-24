@@ -1401,6 +1401,17 @@ impl Handle {
             }
         }
     }
+    /// What a notice says of the leading pending request, without anything
+    /// secret it asks for.
+    pub fn waiting_content(&self) -> crate::notifications::Content {
+        let kind = crate::notifications::Kind::Waiting;
+        match &self.0 {
+            Owner::Local(local) => local.notification_content(kind),
+            Owner::Remote(remote) => {
+                super::super::notification::notification_content(&remote.state(), kind)
+            }
+        }
+    }
     /// How the provider read `action` of the pending request `request_id`
     /// when it asked it: `None` for an action it reads neither way, and for
     /// any action of a retained helper that predates sending its readings.
