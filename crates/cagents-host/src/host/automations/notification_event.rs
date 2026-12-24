@@ -80,7 +80,7 @@ fn event(
 fn preview(cause: LifecycleCause) -> &'static str {
     match cause {
         LifecycleCause::ReleaseBlocked => {
-            "Its last chat could not be closed. End that chat, then enable the automation again."
+            "Its last run is over, but the chat is still open. End that chat, then enable the automation again."
         }
         cause => cause.label(),
     }
