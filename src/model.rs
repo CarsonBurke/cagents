@@ -694,6 +694,10 @@ pub struct UnconfirmedMessage {
     /// same, so that one the conversation shows later is this one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub distinct: bool,
+    /// Whether what it was sent to went down before the conversation showed
+    /// it, so that nothing has it unless the conversation does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lost: bool,
     /// The earlier times it was sent, oldest first. Each may have arrived.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<MessageSending>,

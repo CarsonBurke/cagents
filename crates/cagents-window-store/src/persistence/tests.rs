@@ -2335,6 +2335,7 @@ fn a_closed_chats_unconfirmed_messages_outlive_an_older_builds_save() {
                 service: None,
             },
             distinct: false,
+            lost: false,
             earlier: Vec::new(),
         }],
         closed_at_unix_ms: now_unix_ms(),

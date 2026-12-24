@@ -385,6 +385,8 @@ pub(super) struct Outgoing {
     service: Option<HostSessionProof>,
     /// See [`UnconfirmedMessage::distinct`].
     distinct: bool,
+    /// See [`UnconfirmedMessage::lost`].
+    pub(super) lost: bool,
     /// The earlier times this was sent, oldest first, where the reader sent
     /// it again from not confirmed. It goes back there, not to the composer,
     /// unless the copy is taken: any of them may still have arrived.
@@ -442,6 +444,7 @@ impl Outgoing {
             delivery: chat::DeliveryKey::new_v4(),
             service: None,
             distinct: false,
+            lost: false,
             again: Vec::new(),
             sent: SentFrom::ThisConnection,
         };
@@ -469,6 +472,7 @@ impl Outgoing {
             attachments: self.prompt.attachments.clone(),
             mode: self.mode,
             distinct: self.distinct && sending.key == self.delivery,
+            lost: self.lost,
             sending,
             earlier,
         }
@@ -494,6 +498,7 @@ impl Outgoing {
             delivery: saved.sending.key,
             service: saved.sending.service,
             distinct: saved.distinct,
+            lost: saved.lost,
             again: saved.earlier,
             sent: SentFrom::EarlierRuntime,
         }
@@ -512,6 +517,7 @@ impl Outgoing {
         self.generation = snapshot.generation;
         self.busy_seen = false;
         self.sent = SentFrom::ThisConnection;
+        self.lost = false;
         let text = self.prompt.text().trim();
         self.distinct = items
             && ends_there(snapshot)
@@ -573,14 +579,41 @@ impl Outgoing {
     /// once that turn is over. A snapshot without its items, as a hidden
     /// chat's is, can only show where the message is held.
     fn settled_by(&self, snapshot: &Snapshot, items: bool) -> bool {
-        (items && self.newer_user_message_in(snapshot))
-            || held_messages(snapshot).any(|id| !self.held.iter().any(|held| held == id))
+        self.reached(snapshot, items)
             || (snapshot.turn_generation > self.turns && !snapshot.busy)
             || (self.mode == PromptMode::Steer
                 && snapshot.generation > self.generation
                 && !snapshot.busy)
             || (items && snapshot.has_later && snapshot.turn_generation > self.turns)
             || snapshot.exited
+    }
+
+    /// Whether `snapshot` shows a message that arrived since this one went,
+    /// in the transcript or among those held for later.
+    fn reached(&self, snapshot: &Snapshot, items: bool) -> bool {
+        (items && self.newer_user_message_in(snapshot))
+            || held_messages(snapshot).any(|id| !self.held.iter().any(|held| held == id))
+    }
+
+    /// Whether `snapshot` shows the provider gone, or its turn failed, before
+    /// this message, steered into that turn, had its place in it.
+    fn went_down_in(&self, snapshot: &Snapshot, items: bool) -> bool {
+        self.mode == PromptMode::Steer
+            && !self.reached(snapshot, items)
+            && (snapshot.exited
+                || (snapshot.generation > self.generation
+                    && !snapshot.busy
+                    && snapshot.error.is_some()
+                    && snapshot.error != self.error))
+    }
+
+    /// The command that sends this message.
+    fn command(&self) -> Command {
+        Command::Prompt {
+            text: self.prompt.text().to_owned(),
+            attachments: self.prompt.attachments.clone(),
+            mode: self.mode,
+        }
     }
 
     /// Whether the reader's newest message in `snapshot` arrived since this
@@ -790,9 +823,6 @@ pub(super) struct Unconfirmed {
     pub(super) outgoing: Outgoing,
     command: Command,
     doubt: Doubt,
-    /// Whether the computer restarted after the provider took it, so that
-    /// nothing has it unless the conversation does.
-    pub(super) lost: bool,
 }
 
 /// What this window knows of a message whose outcome was never confirmed.
@@ -1286,6 +1316,7 @@ impl Commands {
             outgoing.delivery = before.key;
             outgoing.service = before.service;
             outgoing.distinct = false;
+            outgoing.lost = false;
         }
         self.keep_unconfirmed(outgoing, command, Doubt::Unknown);
     }
@@ -1300,7 +1331,6 @@ impl Commands {
                 outgoing,
                 command,
                 doubt,
-                lost: false,
             },
         );
     }
@@ -1390,7 +1420,9 @@ impl Commands {
                 Effect::Outgoing(mut outgoing) => {
                     let waited = settling.accepted.elapsed() >= TURN_PATIENCE;
                     let quiet = outgoing.quiet_in(snapshot, waited);
-                    if outgoing.settled_by(snapshot, items) || (quiet && !outgoing.stopped) {
+                    if outgoing.went_down_in(snapshot, items) {
+                        self.keep_lost(outgoing);
+                    } else if outgoing.settled_by(snapshot, items) || (quiet && !outgoing.stopped) {
                     } else if outgoing.failed_in(snapshot, waited) || quiet {
                         settled.failed.push(outgoing);
                     } else {
@@ -1429,16 +1461,21 @@ impl Commands {
         for settling in std::mem::take(&mut self.settling) {
             match settling.effect {
                 Effect::Outgoing(outgoing) if outgoing.before_restart(boot) => {
-                    let command = Command::Prompt {
-                        text: outgoing.prompt.text().to_owned(),
-                        attachments: outgoing.prompt.attachments.clone(),
-                        mode: outgoing.mode,
-                    };
-                    self.hold_unconfirmed(outgoing, command);
+                    self.keep_lost(outgoing);
                 }
                 _ => self.settling.push(settling),
             }
         }
+    }
+
+    /// Keeps `outgoing`, whose provider took it and went down before the
+    /// conversation showed it, as not confirmed. The daemon isn't asked: it
+    /// only knows that it was taken.
+    fn keep_lost(&mut self, mut outgoing: Outgoing) {
+        outgoing.lost = true;
+        let command = outgoing.command();
+        self.accepted_changed = true;
+        self.keep_unconfirmed(outgoing, command, Doubt::Unknown);
     }
 
     /// Whether the messages the provider took, which are saved until the
@@ -1479,7 +1516,9 @@ impl Commands {
     /// this window reaches it again. Only it can say now: see [`SentFrom`].
     pub(super) fn ask_all_unconfirmed_again(&mut self) {
         for unconfirmed in &mut self.unconfirmed {
-            unconfirmed.doubt = Doubt::ToAsk;
+            if !unconfirmed.outgoing.lost {
+                unconfirmed.doubt = Doubt::ToAsk;
+            }
             if unconfirmed.outgoing.sent == SentFrom::ThisConnection {
                 unconfirmed.outgoing.sent = SentFrom::EarlierConnection;
             }
@@ -1519,8 +1558,9 @@ impl Commands {
     /// Takes the daemon's answer about the message sent under `key`. Returns
     /// it where it never arrived, and never can: it is the reader's again.
     /// A copy of one that may have arrived gives way to that one instead.
-    /// One taken before the computer restarted, which now runs as `boot`, may
-    /// have gone down with what took it: only the conversation tells.
+    /// One sent before the computer restarted, which now runs as `boot`, went
+    /// down with what took it, unless the conversation shows it: the daemon
+    /// knows no more, even where its own record was cut short.
     pub(super) fn became(
         &mut self,
         key: chat::DeliveryKey,
@@ -1534,13 +1574,15 @@ impl Commands {
             .position(|unconfirmed| unconfirmed.outgoing.delivery == key)?;
         match became {
             Became::Pending => self.unconfirmed[index].doubt = Doubt::Delivering,
+            Became::Taken | Became::Unknown
+                if self.unconfirmed[index].outgoing.before_restart(boot) =>
+            {
+                self.unconfirmed[index].doubt = Doubt::Unknown;
+                self.unconfirmed[index].outgoing.lost = true;
+            }
             // An earlier question can fail after a later one was answered.
             Became::Unknown if self.unconfirmed[index].doubt == Doubt::Delivering => {}
             Became::Unknown => self.unconfirmed[index].doubt = Doubt::Unknown,
-            Became::Taken if self.unconfirmed[index].outgoing.before_restart(boot) => {
-                self.unconfirmed[index].doubt = Doubt::Unknown;
-                self.unconfirmed[index].lost = true;
-            }
             Became::Taken => {
                 self.unconfirmed.remove(index);
             }
@@ -1619,12 +1661,13 @@ impl Commands {
     /// [`Self::unconfirmed_to_save`], which the daemon is to be asked about.
     pub(super) fn restore_unconfirmed(&mut self, messages: Vec<UnconfirmedMessage>) {
         for message in messages {
-            let command = Command::Prompt {
-                text: message.text.clone(),
-                attachments: message.attachments.clone(),
-                mode: message.mode,
-            };
-            self.hold_unconfirmed(Outgoing::saved(message), command);
+            let outgoing = Outgoing::saved(message);
+            let command = outgoing.command();
+            if outgoing.lost {
+                self.keep_unconfirmed(outgoing, command, Doubt::Unknown);
+            } else {
+                self.hold_unconfirmed(outgoing, command);
+            }
         }
     }
 
@@ -1653,6 +1696,7 @@ impl Commands {
         } = self.unconfirmed.remove(index);
         let key = std::mem::replace(&mut outgoing.delivery, chat::DeliveryKey::new_v4());
         let service = outgoing.service.take();
+        outgoing.lost = false;
         outgoing.again.push(MessageSending { key, service });
         Some((outgoing, command))
     }
@@ -3156,6 +3200,7 @@ mod tests {
             mode: PromptMode::Send,
             sending: MessageSending { key, service: None },
             distinct: false,
+            lost: false,
             earlier: Vec::new(),
         }]);
         assert!(!commands.schedule_delivering());
@@ -3307,15 +3352,55 @@ mod tests {
         );
         assert!(same.unconfirmed().is_empty());
 
-        let mut commands = commands;
-        for _ in 0..2 {
-            commands = next_window(&commands);
-            let asked = commands.ask_unconfirmed();
-            let returned = commands.became(asked[0].key, Became::Taken, Some(&second));
-            assert!(returned.is_none());
-            let _ = commands.settle(&third_turn(&["Fix the tests"]), true);
-            assert_eq!(commands.unconfirmed()[0].doubt, Doubt::Unknown);
-            assert!(commands.unconfirmed()[0].lost);
+        // A power cut can take the daemon's last records with it.
+        for became in [Became::Taken, Became::Unknown] {
+            let mut next = next_window(&commands);
+            let asked = next.ask_unconfirmed();
+            assert!(next.became(asked[0].key, became, Some(&second)).is_none());
+            let mut later = next_window(&next);
+            assert!(later.ask_unconfirmed().is_empty());
+            later.ask_all_unconfirmed_again();
+            assert!(later.ask_unconfirmed().is_empty());
+            for commands in [&mut next, &mut later] {
+                let _ = commands.settle(&third_turn(&["Fix the tests"]), true);
+                assert_eq!(commands.unconfirmed()[0].doubt, Doubt::Unknown);
+                assert!(commands.unconfirmed()[0].outgoing.lost);
+            }
+            // Sent again, it is a message like any other.
+            let (copy, _) = later.take_unconfirmed(asked[0].key).unwrap();
+            assert!(!copy.lost);
+        }
+    }
+
+    /// A provider that goes down, as in an orderly restart of the computer,
+    /// takes a message steered into its turn with it.
+    #[test]
+    fn a_steered_message_outlives_the_provider_that_took_it() {
+        let before = third_turn(&["Fix the tests"]);
+        let mut exited = before.clone();
+        exited.generation += 1;
+        exited.busy = false;
+        let mut failed = exited.clone();
+        failed.error = Some("The provider went away".into());
+        let ended = exited.clone();
+        exited.exited = true;
+        for (down, kept) in [(exited, true), (failed, true), (ended, false)] {
+            for items in [true, false] {
+                let mut commands = steered("Leave the docs alone", &before);
+                assert!(commands.settle(&down, items).changed);
+                assert!(commands.take_accepted_changed());
+                assert_eq!(commands.accepted().count(), 0);
+                assert_eq!(commands.unconfirmed().len(), usize::from(kept));
+                let saved = commands.unconfirmed_to_save(Leaving::Window);
+                assert_eq!(saved.iter().filter(|saved| saved.lost).count(), saved.len());
+                assert_eq!(saved.len(), usize::from(kept));
+
+                // A hidden chat finds it once it is shown.
+                let mut shown = down.clone();
+                shown.items.push(user_text("u-1", "Leave the docs alone"));
+                let _ = commands.settle(&shown, true);
+                assert!(commands.unconfirmed().is_empty());
+            }
         }
     }
 
@@ -3375,6 +3460,7 @@ mod tests {
             mode: PromptMode::Send,
             sending: MessageSending { key, service: None },
             distinct: false,
+            lost: false,
             earlier: Vec::new(),
         }]);
         let snapshot = Snapshot {

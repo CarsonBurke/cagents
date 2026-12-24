@@ -89,8 +89,8 @@ impl Runtime {
             && self.snapshot.read_only_reason.is_none()
             && self.auth_error().is_none()
             && self.unanswered().is_none()
-            // One lost with the restart that cut this off waits for nothing.
-            && self.commands.unconfirmed().iter().all(|message| message.lost)
+            // One lost with what cut this off waits for nothing.
+            && self.commands.unconfirmed().iter().all(|message| message.outgoing.lost)
             && self.finished_outcome() != view::TurnOutcome::Unknown
             && !self.failure_closes()
             && self.failed_reply().is_none())
