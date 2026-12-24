@@ -2630,6 +2630,77 @@ mod tests {
         );
     }
 
+    /// The newest page of a long Claude conversation, read from its end and
+    /// then as every page was read before: from an index of the whole file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "opt-in transcript measurement"]
+    fn measure_claude_page() {
+        use std::{io::Write as _, time::Instant};
+
+        let megabytes = std::env::var("CAGENTS_TRANSCRIPT_MEGABYTES").unwrap();
+        let bytes = megabytes.parse::<u64>().unwrap() * 1024 * 1024;
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let (mut source, _) = codex_source(&cwd);
+        source.launch.provider = Provider::Claude;
+        let id = source.launch.session_id.clone().unwrap();
+        source.launch.recipe.environment.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            cwd.join("claude").display().to_string(),
+        );
+        let project = cwd
+            .to_str()
+            .unwrap()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        let directory = cwd.join("claude/projects").join(project);
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut file = std::io::BufWriter::new(
+            std::fs::File::create(directory.join(format!("{id}.jsonl"))).unwrap(),
+        );
+        let (mut written, mut parent, mut count) = (0, None::<String>, 0_u64);
+        while written < bytes {
+            let uuid = uuid::Uuid::from_u128(u128::from(count) + 1).to_string();
+            let text = format!("{count} {}", "word ".repeat(800));
+            let message = if count.is_multiple_of(2) {
+                serde_json::json!({"role":"user","content":text})
+            } else {
+                serde_json::json!({"role":"assistant","id":format!("m{count}"),
+                    "content":[{"type":"text","text":text}]})
+            };
+            let record = serde_json::json!({"type":message["role"],"uuid":uuid,
+                "parentUuid":parent,"sessionId":id,"message":message});
+            let line = format!("{record}\n");
+            file.write_all(line.as_bytes()).unwrap();
+            written += line.len() as u64;
+            parent = Some(uuid);
+            count += 1;
+        }
+        file.into_inner().unwrap().sync_all().unwrap();
+        let mut query = query(None);
+        query.limit = 20;
+        let measure = |name: &str, read: &dyn Fn() -> Entries| {
+            let start = Instant::now();
+            let entries = read();
+            let took = start.elapsed();
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let peak = status.lines().find(|line| line.starts_with("VmHWM:"));
+            println!("{name}, {megabytes} MiB: {took:?}, {}", peak.unwrap());
+            serde_json::to_vec(&entries).unwrap()
+        };
+        let end = measure("from the end", &|| {
+            source
+                .page(&Rollouts::default(), &query, |_| None)
+                .unwrap()
+                .1
+        });
+        let whole = measure("whole file", &|| {
+            let history = chat::protocol::create_history(&source.launch).unwrap();
+            page(&mut Claude::new(history).unwrap(), &query, |_| None).unwrap()
+        });
+        assert_eq!(end, whole);
+    }
+
     #[test]
     fn transcript_source_does_not_block_on_host_mutex() {
         let host = crate::host::service::test_host();
