@@ -99,7 +99,7 @@ fun WorkScreen(
             val agents by on.vm.agents.collectAsStateWithLifecycle()
             val states = remember(agents) { agents?.let { states(it) }.orEmpty() }
             val outdated = on.link.loaded && !on.link.work
-            remember(on.name, work, on.link.live, states, outdated) {
+            remember(on.name, work, on.link.live, states, outdated, agents?.tree) {
                 // What an older computer's agents work on, short of what it can't list.
                 val listed = if (outdated) agents?.tree?.let(::branchesOf) else work.work
                 ListedWork(on.id, on.name, listed, outdated, work.failure.takeIf { !outdated }, on.link.live, states)
@@ -109,7 +109,7 @@ fun WorkScreen(
     val merged = remember(listed) { MergedWork.of(listed) }
     val outdated = all.filter { it.link.loaded && !it.link.work }.map { it.name }
     // Only older computers: they have no pull requests to list.
-    val onlyBranches = outdated.isNotEmpty() && all.none { it.link.work }
+    val onlyBranches = all.all { it.link.loaded && !it.link.work }
     val chosen by app.showsBranches.collectAsStateWithLifecycle()
     val branches = chosen || onlyBranches
     val (withPullRequest, without) = remember(merged) { merged.items.partition { it.item.pullRequest != null } }
@@ -222,7 +222,7 @@ private fun WorkList(
                 selected = selected?.computer == placed.computer && selected.item == placed.item.id,
                 now = now,
                 onOpen = { onOpen(placed) },
-                modifier = Modifier.animateItem().then(returnFocusTo(placed.item.id, placed.computer)),
+                modifier = Modifier.animateItem().then(returnFocusTo(placed.session ?: placed.item.id, placed.computer)),
             )
         }
     }
