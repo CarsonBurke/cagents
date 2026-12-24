@@ -1,0 +1,138 @@
+//! The desktop's primary selection in a page, run for real: selecting sets
+//! it, and a middle click pastes it.
+//!
+//! It needs the CEF runtime the build linked, and no display.
+
+#[allow(dead_code, reason = "each test uses part of the shared support")]
+mod support;
+
+use std::time::Duration;
+
+use cagents_browser::protocol::{Event, MouseButton, Pointer, Request};
+use support::{Host, PANE};
+
+/// A word to select over a field that says what it holds.
+const FIELD: &str = "<title>field</title><style>* { margin: 0; font-size: 40px }\
+    p { height: 100px } textarea { width: 390px; height: 150px }</style>\
+    <p>selected</p><textarea></textarea><script>\
+    document.querySelector('textarea').addEventListener('input',\
+      (event) => { document.title = `holds ${event.target.value}`; });\
+    </script>";
+
+/// A link, and how long after a middle click on it the next press came.
+const LINK: &str = "<title>link</title><style>* { margin: 0; font-size: 80px }</style>\
+    <a href='/other'>a link to it</a><script>\
+    let clicked = 0;\
+    addEventListener('mouseup', (event) => {\
+      if (event.button === 1) clicked = performance.now();\
+    });\
+    addEventListener('mousedown', (event) => {\
+      if (event.button === 2 && clicked)\
+        document.title = `after ${Math.round(performance.now() - clicked)}`;\
+    });\
+    </script>";
+
+fn click(host: &Host, x: f32, y: f32, button: MouseButton) {
+    for action in [
+        Pointer::Move,
+        Pointer::Press { button },
+        Pointer::Release { button },
+    ] {
+        host.send(Request::Pointer {
+            pane: PANE,
+            x,
+            y,
+            action,
+        });
+    }
+}
+
+/// Chromium drops clicks until it has drawn the page, so each is tried until
+/// it is heard.
+fn until_heard<T>(host: &Host, act: impl Fn(), wanted: impl Fn(&Event) -> Option<T>) -> T {
+    (0..30)
+        .find_map(|_| {
+            act();
+            host.within(Duration::from_secs(1), &wanted)
+        })
+        .expect("the page heard no click")
+}
+
+#[test]
+fn selected_text_is_the_primary_selection_and_a_middle_click_pastes_it() {
+    let base = support::serve(|_| FIELD.into());
+    let host = Host::start("primary-selection");
+    host.open(base, None);
+    let selected = until_heard(
+        &host,
+        || {
+            click(&host, 60.0, 25.0, MouseButton::Left);
+            click(&host, 60.0, 25.0, MouseButton::Left);
+        },
+        |event| match event {
+            Event::ClipboardWrite {
+                text,
+                primary: true,
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        },
+    );
+    assert_eq!(selected.trim(), "selected");
+
+    click(&host, 100.0, 150.0, MouseButton::Middle);
+    let id = host.until(|event| match event {
+        Event::ClipboardRead { id, primary, .. } => {
+            assert!(primary, "it asked for the clipboard");
+            Some(*id)
+        }
+        _ => None,
+    });
+    host.send(Request::Paste {
+        pane: PANE,
+        id,
+        text: Some("from elsewhere".into()),
+    });
+    host.until(|event| {
+        matches!(event, Event::Title { title: Some(title), .. } if title == "holds from elsewhere")
+            .then_some(())
+    });
+}
+
+/// Input after a middle click waits for its paste, but not where there is
+/// none: opening links one after another must not stutter.
+#[test]
+fn what_follows_a_middle_click_on_a_link_is_not_kept_waiting() {
+    let base = support::serve(|_| LINK.into());
+    let host = Host::start("middle-click");
+    host.open(base, None);
+    // The fastest of a few: a busy computer is slow by itself, but a wait
+    // that has to run out slows every one.
+    let fastest = (0..5)
+        .map(|_| {
+            until_heard(
+                &host,
+                || {
+                    click(&host, 60.0, 40.0, MouseButton::Middle);
+                    click(&host, 60.0, 40.0, MouseButton::Right);
+                },
+                |event| match event {
+                    Event::Title {
+                        title: Some(title), ..
+                    } => title.strip_prefix("after ")?.parse::<u32>().ok(),
+                    Event::ClipboardRead { id, .. } => {
+                        host.send(Request::Paste {
+                            pane: PANE,
+                            id: *id,
+                            text: None,
+                        });
+                        None
+                    }
+                    _ => None,
+                },
+            )
+        })
+        .min()
+        .unwrap();
+    assert!(fastest < 200, "it waited {fastest} ms");
+}

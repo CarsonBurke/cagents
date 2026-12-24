@@ -28,7 +28,8 @@ pub use crate::host::PASTE_MESSAGE;
 /// Both ways: a read's token, then, back to the renderer, the text the
 /// person let the page have, or null.
 pub use crate::host::READ_MESSAGE;
-/// Renderer to browser: a paste finished, so the keys typed since may run.
+/// Renderer to browser: a paste finished, or a middle click began none, so the
+/// input held back since may run.
 pub const PASTED_MESSAGE: &str = "cagents.pasted";
 /// Renderer to browser: the frame's script, which carries its clipboard,
 /// started, or went with its document. A frame that runs no scripts never
@@ -169,6 +170,7 @@ wrap_v8_handler! {
                         *retval = v8_value_create_int(token);
                     }
                 }
+                Some("unpasted") => send(&frame, PASTED_MESSAGE, |_| {}),
                 _ => {}
             }
             1
