@@ -1157,35 +1157,43 @@ fn a_refused_shared_fresh_reports_the_reason_and_keeps_the_composer_text() {
     use crate::app::workspace_model_sync::ModelUpdate;
     use crate::workspace_model::{ModelEdit, views::Change};
 
-    let (mut app, card, requests) = shared_fresh_app(true);
-    let requests = requests.unwrap();
-    let (scope, operation) = std::iter::from_fn(|| requests.try_recv().ok())
-        .find_map(|edit| match edit {
-            ModelEdit::ChangeView {
-                scope,
-                operation,
-                change: Change::Update { pane, .. },
-                ..
-            } if pane.id == card => Some((scope, operation)),
-            _ => None,
-        })
-        .expect("Fresh publishes a source edit before starting");
-    let error = "This pane's chat is already starting or running, perhaps from another window. Nothing was changed. Try again if it doesn't open here.";
-    drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
-        scope,
-        operation,
-        error: error.into(),
-    }));
-    // It is said where Start a new conversation was pressed.
-    assert_eq!(chat_runtime(&app, card).composer_note(), Some(error));
-    assert!(app.status.is_none());
-    assert!(!app.chat_ui.fresh_starts.contains_key(&card));
-    assert!(app.chat_ui.attempt(card).is_none());
-    assert!(app.chat_offers_fresh_conversation(card));
-    assert_eq!(
-        chat_runtime(&app, card).composer.text(),
-        "Keep this unsent note."
-    );
+    let busy = crate::workspace_model::views::PANE_EDIT_BUSY;
+    for (refusal, said) in [
+        (busy, busy),
+        (
+            "the shared workspace model store is unavailable",
+            "A new chat couldn't be started here. Try again.",
+        ),
+    ] {
+        let (mut app, card, requests) = shared_fresh_app(true);
+        let requests = requests.unwrap();
+        let (scope, operation) = std::iter::from_fn(|| requests.try_recv().ok())
+            .find_map(|edit| match edit {
+                ModelEdit::ChangeView {
+                    scope,
+                    operation,
+                    change: Change::Update { pane, .. },
+                    ..
+                } if pane.id == card => Some((scope, operation)),
+                _ => None,
+            })
+            .expect("Fresh publishes a source edit before starting");
+        drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+            scope,
+            operation,
+            error: refusal.into(),
+        }));
+        // It is said where Start a new conversation was pressed.
+        assert_eq!(chat_runtime(&app, card).composer_note(), Some(said));
+        assert!(app.status.is_none());
+        assert!(!app.chat_ui.fresh_starts.contains_key(&card));
+        assert!(app.chat_ui.attempt(card).is_none());
+        assert!(app.chat_offers_fresh_conversation(card));
+        assert_eq!(
+            chat_runtime(&app, card).composer.text(),
+            "Keep this unsent note."
+        );
+    }
 }
 
 #[test]

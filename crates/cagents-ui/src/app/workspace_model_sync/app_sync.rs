@@ -1370,7 +1370,14 @@ impl Cagents {
                     // says there why it still shows the old one.
                     if let Some(card) = fresh {
                         let projected = self.reconcile_shared_views();
-                        self.say_in_chat(card, error);
+                        // Any other refusal is worded for the trace.
+                        let busy = crate::workspace_model::views::PANE_EDIT_BUSY;
+                        let said = if error == busy {
+                            busy
+                        } else {
+                            "A new chat couldn't be started here. Try again."
+                        };
+                        self.say_in_chat(card, said);
                         return projected;
                     }
                     let Some(card) = closed else {
