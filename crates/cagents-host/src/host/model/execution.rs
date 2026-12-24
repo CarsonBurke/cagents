@@ -4,6 +4,7 @@ mod admission;
 pub(super) mod limits;
 pub(super) mod saved_conversation;
 
+pub(in crate::host) use admission::Selection;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
 pub(in crate::host) use limits::HeldRun;
@@ -20,6 +21,10 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Prefixes the key of the run that sends an agent's first prompt again after
+/// its provider asked it to sign in; the first run's ID follows.
+pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
 
 // Archived automation agents keep their records and session IDs for Run
 // history. The view excludes them before any live inventory or limit is read.
@@ -2676,6 +2681,24 @@ impl Registry {
             )
             .map_err(|error| error.to_string())?;
         decode(&request)
+    }
+
+    /// The images and files `run`'s prompt carries. They are kept beside the
+    /// request rather than in it: a repeat, whose files are kept at other
+    /// paths, is the same request. A daemon from before them ignores them.
+    pub(crate) fn agent_request_attachments(
+        &self,
+        run: RunId,
+    ) -> Result<Vec<crate::chat::Attachment>, String> {
+        let attachments: Option<String> = self
+            .db
+            .query_row(
+                "SELECT json_extract(request, '$.attachments') FROM agent_runs WHERE id = ?1",
+                [run.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        attachments.map_or_else(|| Ok(Vec::new()), |attachments| decode(&attachments))
     }
 
     /// How firmly `agent` holds to its account, by whether the request that

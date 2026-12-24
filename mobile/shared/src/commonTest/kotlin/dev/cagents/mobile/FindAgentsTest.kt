@@ -14,6 +14,7 @@ import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.ProjectChannel
 import dev.cagents.mobile.protocol.Session
+import dev.cagents.mobile.protocol.SessionLimit
 import dev.cagents.mobile.protocol.Surface
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -134,6 +135,7 @@ class FindAgentsTest {
         val tree = AgentsTree.of(
             listOf(
                 failed,
+                session("limited", failure = "Usage limit reached").copy(limit = SessionLimit()),
                 cleared,
                 session("cut", exited = true),
                 session("ended", exited = true),
@@ -152,6 +154,7 @@ class FindAgentsTest {
         assertEquals(
             mapOf(
                 "failed" to AgentState.NotFinished,
+                "limited" to AgentState.NotFinished,
                 "cleared" to AgentState.Done,
                 "cut" to AgentState.NotFinished,
                 "ended" to AgentState.Done,

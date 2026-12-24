@@ -598,6 +598,28 @@ impl Attachment {
     }
 }
 
+/// `text` naming every image of `attachments`. An image is sent where the text
+/// names it, and text that leaves one unnamed is refused; whoever wrote it may
+/// not have known the number the image store gave it. Each is named after the
+/// text, unless the text already does.
+pub fn naming_images(mut text: String, attachments: &[Attachment]) -> String {
+    for reference in attachments
+        .iter()
+        .filter_map(|attachment| attachment.reference.as_ref())
+    {
+        let token = reference.token();
+        if text.contains(&token) {
+            continue;
+        }
+        if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+            // On a line of its own, it cannot fall on a closing code fence.
+            text.push(if text.contains('\n') { '\n' } else { ' ' });
+        }
+        text.push_str(&token);
+    }
+    text
+}
+
 pub mod attachment_assets;
 
 /// The file extensions every provider's image input recognises.

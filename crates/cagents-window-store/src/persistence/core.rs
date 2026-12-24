@@ -295,6 +295,9 @@ pub struct WorkspaceManifest {
     pub chat_draft_models: HashMap<CardId, crate::model::ChatDraftModel>,
     pub chat_waiting_messages: HashMap<CardId, crate::model::SavedQueue>,
     pub chat_update_held: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
+    /// What of `chat_drafts` waits in `chat_update_held` instead, until
+    /// [`held_queue::unfold`] puts it there.
+    pub(super) chat_reader_held: HashMap<CardId, held_queue::ReaderHeld>,
     pub chat_unconfirmed: HashMap<CardId, Vec<crate::model::UnconfirmedMessage>>,
     pub recovered_chat_prompts: Vec<crate::model::RecoveredChatPrompts>,
     pub kept_chat_drafts: HashMap<CardId, crate::model::KeptChatDraft>,
@@ -2573,6 +2576,7 @@ impl StateStore {
         let Some(mut manifest) = load_workspace_manifest_connection(&transaction, id)? else {
             return Ok(None);
         };
+        held_queue::unfold(&mut manifest);
         let unread_device_layouts =
             manifest.unread_device_layouts + admit_device_layouts(&mut manifest);
 

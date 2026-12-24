@@ -15,6 +15,7 @@ const CURRENT: Daemon = Daemon {
     limit_waits: true,
     stages_files: true,
     tells_what_was_sent: true,
+    starts_attached: true,
     merges: true,
 };
 
@@ -84,6 +85,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "publish",
             "usage",
             "account_default",
+            "pictures",
             "merge",
             "answer_unwatched",
             "history",
@@ -91,6 +93,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "attach_files",
             "resume_uploads",
             "message_keys",
+            "start_attachments",
         ])
     );
 }
@@ -122,6 +125,15 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
     assert!(!bare.features.contains(&api::Feature::AttachFiles));
     assert!(!bare.features.contains(&api::Feature::ResumeUploads));
     assert!(!bare.features.contains(&api::Feature::MessageKeys));
+    // Nor files with a first message to a phone that may start none.
+    assert!(!bare.features.contains(&api::Feature::StartAttachments));
+    let reader = Scope {
+        start_work: false,
+        ..ALL
+    };
+    let reading = super::welcome(api::API_VERSION, reader, None, CURRENT);
+    assert!(reading.features.contains(&api::Feature::AttachFiles));
+    assert!(!reading.features.contains(&api::Feature::StartAttachments));
     assert!(!welcome.features.contains(&api::Feature::Unknown));
     let mut unique = welcome.features.clone();
     unique.sort();
@@ -141,18 +153,20 @@ fn a_phone_paired_without_start_work_is_told_it_is_withheld() {
     let follow = Scope::from(Allowed::follow());
     let welcome = welcome(api::API_VERSION, follow, None, CURRENT);
     assert!(!welcome.features.contains(&api::Feature::StartWork));
+    assert!(!welcome.features.contains(&api::Feature::Pictures));
     assert_eq!(
         welcome.withheld,
         [
             api::Feature::StartWork,
             api::Feature::Publish,
-            api::Feature::Merge
+            api::Feature::Merge,
+            api::Feature::Pictures
         ]
     );
     let line = serde_json::to_value(api::ServerLine::Welcome(welcome)).unwrap();
     assert_eq!(
         line["withheld"],
-        serde_json::json!(["start_work", "publish", "merge"])
+        serde_json::json!(["start_work", "publish", "merge", "pictures"])
     );
     // One allowed when the question named only starting agents may still
     // start them, and is refused the rest by name.
