@@ -3765,6 +3765,9 @@ pub(super) fn close_owned(
     drop(store);
     if let (Some(_), Some(HostedSession::Chat(session))) = (&lost_holder_fence, &agent.session) {
         super::chat::let_go_of_lost(host, session);
+        // An update may have left it unattached; closed, it owes no answer.
+        super::state::retire_unattached_upgrade_chat(host, session.id);
+        super::state::retire_recovered_upgrade_chat(host, session.id);
     }
     drop(lost_holder_fence);
     host.execution_startups().remove(&id);
