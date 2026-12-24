@@ -2983,6 +2983,14 @@ pub(super) fn retired(host: &SharedHost, session: &chat::Session) -> Result<(), 
     let Ok(registry) = registry(host) else {
         return Ok(());
     };
+    // Closing cancels the run that waits to go on, too.
+    let agent = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_for_session(session.id)?;
+    if let Some(agent) = agent {
+        keep_cut_turn_of(host, &registry, agent.id);
+    }
     let changed = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
