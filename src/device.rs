@@ -1776,6 +1776,19 @@ fn session_ssh(route: &shared_ssh::Route) -> Command {
     };
     command
 }
+/// Whether this computer can reach saved device `name` and sign in to it,
+/// found by running nothing there. SSH keeps 255 for its own failures.
+pub fn reachable(name: &str) -> io::Result<bool> {
+    let device = saved(name)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the device isn't saved"))?;
+    let status = plain_ssh()
+        .args(["--", &device.host, "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    Ok(status.code().is_some_and(|code| code != 255))
+}
 fn plain_ssh() -> Command {
     let mut command = Command::new("ssh");
     ssh_options(&mut command);
