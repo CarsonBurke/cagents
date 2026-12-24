@@ -30,16 +30,29 @@ impl SubjectKind {
 }
 
 impl Subject {
+    /// Reads a number, with or without its `#`, or a link as a person copies
+    /// it: from any tab of the item's page, or to a comment on it.
     pub fn parse(kind: SubjectKind, value: &str) -> Result<Self, String> {
         let invalid_number = "Use a positive GitHub item number";
+        let value = value.trim();
+        let value = value
+            .strip_prefix('#')
+            .filter(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or(value);
+        let link = item_link(value);
+        let value = link.as_deref().unwrap_or(value);
         let (repository, number) = if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
         {
             (None, value.parse().map_err(|_| invalid_number)?)
         } else if kind == SubjectKind::PullRequest {
-            let key = PullRequestKey::from_url(value)?;
+            let key = PullRequestKey::from_url(value).map_err(
+                |_| "Use a number, or a link such as https://github.com/owner/repository/pull/7",
+            )?;
             (Some(key.repository), key.number)
         } else {
-            let url = Url::parse(value).map_err(|_| "Use an HTTPS GitHub issue URL")?;
+            let url = Url::parse(value).map_err(
+                |_| "Use a number, or a link such as https://github.com/owner/repository/issues/7",
+            )?;
             if url.scheme() != "https"
                 || !url.username().is_empty()
                 || url.password().is_some()
@@ -108,6 +121,18 @@ impl Subject {
     }
 }
 
+/// `value` without what follows the item in its link: a tab of the page, a
+/// comment, or how the page was reached. `None` when it is not a link.
+fn item_link(value: &str) -> Option<String> {
+    let mut url = Url::parse(value).ok()?;
+    let item: Vec<_> = url.path_segments()?.take(4).collect();
+    let item = item.join("/");
+    url.set_path(&item);
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.into())
+}
+
 /// Commands support the public GitHub host. Restrict names before using them
 /// in a URL or an API path, including identifiers decoded directly from IPC.
 fn validate_repository(repository: &GitHubRepoKey) -> Result<(), String> {
@@ -171,11 +196,30 @@ mod tests {
             "https://github.com/owner/repo/issues/0",
             "https://token@github.com/owner/repo/issues/1",
             "https://github.com/owner/repo/pull/1",
-            "https://github.com/owner/repo/issues/1?n=1",
-            "https://github.com/owner/repo/issues/1#foo",
+            "https://github.com/owner/repo/issues",
+            "#",
+            "#x",
             "https://github.com/x%2Fy/repo/issues/1",
         ] {
             assert!(Subject::parse(SubjectKind::Issue, url).is_err(), "{url}");
+        }
+        for (kind, copied) in [
+            (SubjectKind::Issue, " #7 "),
+            (SubjectKind::Issue, "https://github.com/x/y/issues/7?n=1"),
+            (
+                SubjectKind::Issue,
+                "https://github.com/x/y/issues/7#issuecomment-12",
+            ),
+            (
+                SubjectKind::PullRequest,
+                "https://github.com/x/y/pull/7/files",
+            ),
+            (
+                SubjectKind::PullRequest,
+                "https://github.com/x/y/pull/7/commits/abc?w=1#diff-1",
+            ),
+        ] {
+            assert_eq!(Subject::parse(kind, copied).unwrap().number, 7, "{copied}");
         }
     }
 }
