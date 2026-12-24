@@ -33,7 +33,7 @@ pub struct SessionFilter {
 /// is waiting or failed. Exited sessions need no attention.
 pub fn member_needs_attention(member: &Member) -> bool {
     !member.exited
-        && (member.limit.is_some()
+        && (member.shown() == Some(Shown::Limited)
             || failed(member)
             || member.session.state.waits_on_user()
             || member
@@ -49,11 +49,11 @@ pub fn member_needs_attention(member: &Member) -> bool {
 }
 
 /// Whether what went wrong with `member` still wants a look. What its
-/// provider said of it stays after the user settled it.
+/// provider said of it stays after the user settled it or it went on.
 fn failed(member: &Member) -> bool {
     match member.standing {
         Some(Standing::Failed(_)) => true,
-        Some(Standing::Idle) => false,
+        Some(Standing::Idle | Standing::Background) => false,
         _ => member.failure.is_some(),
     }
 }
@@ -601,18 +601,17 @@ fn member_rank(member: &Member) -> (u8, u8, &str, TerminalId) {
     } else {
         1
     };
-    let activity_tier = if member.exited {
-        4
-    } else if is_waiting(member) {
-        0
-    } else if member.session.state == ActivityState::Working {
-        1
-    } else if member.session.state.runs_in_background()
-        || member.session.state == ActivityState::Scheduled
-    {
-        2
-    } else {
-        3
+    let activity_tier = match member.shown() {
+        Some(Shown::Exited) => 5,
+        _ if is_waiting(member) => 0,
+        Some(Shown::Limited | Shown::Failed(_)) => 1,
+        Some(Shown::Starting | Shown::Stopping | Shown::Reported(ActivityState::Working)) => 2,
+        Some(Shown::Reported(activity))
+            if activity.runs_in_background() || activity == ActivityState::Scheduled =>
+        {
+            3
+        }
+        _ => 4,
     };
     let title = member.session.title.as_deref().unwrap_or("");
     (caller_tier, activity_tier, title, member.session.id)
@@ -898,6 +897,18 @@ mod tests {
             ..agent(ActivityState::Idle, Some(Standing::Idle))
         };
         assert!(!member_needs_attention(&settled));
+        let went_on = Member {
+            failure: Some("The provider refused the request".into()),
+            ..agent(ActivityState::Background, Some(Standing::Background))
+        };
+        assert!(!member_needs_attention(&went_on));
+        // The limit can be known before the listing has its words for it.
+        let refused = agent(ActivityState::Idle, Some(Standing::Limited));
+        assert!(member_needs_attention(&refused));
+        assert!(
+            member_rank(&refused).1 < member_rank(&agent(ActivityState::Working, None)).1,
+            "one held up comes before those at work"
+        );
         let crashed = agent(
             ActivityState::Unknown,
             Some(Standing::Failed(Failure::Crashed)),

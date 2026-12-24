@@ -38,6 +38,7 @@ pub(super) mod older_clients;
 use older_clients::{is_cli_peer, older_client};
 
 mod abandonment;
+mod device_files;
 mod dispatch;
 use dispatch::process_admitted_request;
 mod named;

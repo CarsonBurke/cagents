@@ -107,6 +107,9 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         // and a change opens in an editor pane on the device's checkout, so
         // the Changes panel works as a local one does.
         | SidebarAction::ChangeGroup { .. }
+        | SidebarAction::SelectChanges { .. }
+        | SidebarAction::ClearPickedChanges { .. }
+        | SidebarAction::ChangePicked { .. }
         | SidebarAction::ChangePage { .. }
         | SidebarAction::OpenCommit { .. }
         | SidebarAction::CloseCommit { .. }

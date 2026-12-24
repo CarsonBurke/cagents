@@ -2316,6 +2316,24 @@ fn image_url_file_name(url: &str) -> Option<String> {
     }
 }
 
+/// What a step's own `status` says of it, in the app-server's spelling or a
+/// rollout's.
+fn step_status(status: Option<&str>, done: bool) -> ToolStatus {
+    match status {
+        Some("failed") => ToolStatus::Failed,
+        Some("declined") => ToolStatus::Denied,
+        // A collaboration call cut short with its turn.
+        Some("interrupted") => ToolStatus::Stopped,
+        // Still in progress when its item or turn ended: the turn ended it
+        // unfinished, as a stop does, and nothing will finish it later.
+        Some("inProgress" | "in_progress") if done => ToolStatus::Stopped,
+        Some("inProgress" | "in_progress") => ToolStatus::Running,
+        Some("completed") => ToolStatus::Succeeded,
+        _ if done => ToolStatus::Succeeded,
+        _ => ToolStatus::Running,
+    }
+}
+
 fn parse_item(value: &Value, done: bool, turn: &str) -> Result<Vec<Item>, String> {
     parse_item_with_windows(value, done, turn, |_, _| {})
 }
@@ -2348,19 +2366,10 @@ fn parse_item_with_windows(
     // detail line, which is where a reader who needs it looks, and only what
     // Codex itself reports as an error - a failed status, an error payload, an
     // explicit `success: false` - marks the step failed.
-    let status = match value["status"].as_str() {
-        _ if value["success"] == false || value["error"].is_object() => ToolStatus::Failed,
-        Some("failed") => ToolStatus::Failed,
-        Some("declined") => ToolStatus::Denied,
-        // A collaboration call cut short with its turn.
-        Some("interrupted") => ToolStatus::Stopped,
-        // Still in progress when its item or turn ended: the turn ended it
-        // unfinished, as a stop does, and nothing will finish it later.
-        Some("inProgress") if done => ToolStatus::Stopped,
-        Some("inProgress") => ToolStatus::Running,
-        Some("completed") => ToolStatus::Succeeded,
-        _ if done => ToolStatus::Succeeded,
-        _ => ToolStatus::Running,
+    let status = if value["success"] == false || value["error"].is_object() {
+        ToolStatus::Failed
+    } else {
+        step_status(value["status"].as_str(), done)
     };
     let tool_call = |name: String, input: String, output: String| {
         vec![Item {

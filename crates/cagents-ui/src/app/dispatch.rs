@@ -2299,6 +2299,11 @@ impl Cagents {
                 reference,
                 result,
             } => self.stored_image_kept(label, reference, result),
+            Message::PageChecked {
+                shown,
+                destination,
+                result,
+            } => self.page_checked(&shown, destination, result),
             Message::NewBrowser => self.add_browser(
                 Url::parse("https://github.com/").expect("default browser URL is valid"),
             ),
@@ -3041,6 +3046,13 @@ impl Cagents {
                 target,
                 workers,
             } => self.put_lines_in_agents_chat(card, focused, quote, *target, &workers),
+            Message::DiffLinesAsked {
+                card,
+                focused,
+                quote,
+                worktree,
+                workers,
+            } => self.put_diff_lines_in_agents_chat(card, focused, quote, worktree, &workers),
             Message::ReviewStepFile { card, forward } => {
                 if self.modal_is_open() {
                     return Task::none();
