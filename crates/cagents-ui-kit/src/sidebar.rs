@@ -1983,6 +1983,15 @@ pub struct SidebarWorktree {
     chrome: WorktreeChrome,
 }
 
+/// How many commits a branch is ahead of its upstream and behind it, once
+/// they were counted.
+fn compared(tracking: &TrackingState) -> (Option<u64>, Option<u64>) {
+    match tracking {
+        TrackingState::Compared { ahead, behind, .. } => (Some(*ahead), Some(*behind)),
+        TrackingState::NoUpstream | TrackingState::Unknown { .. } => (None, None),
+    }
+}
+
 impl SidebarWorktree {
     /// See [`SidebarProject::draws_as`]. Without `status`, only what places,
     /// finds and names a pane by its checkout counts.
@@ -2126,10 +2135,7 @@ impl SidebarWorktree {
     }
 
     pub fn from_repository(record: &WorktreeRecord, status: Option<&StatusSnapshot>) -> Self {
-        let (ahead, behind) = match status.map(|status| &status.tracking) {
-            Some(TrackingState::Compared { ahead, behind, .. }) => (Some(*ahead), Some(*behind)),
-            _ => (None, None),
-        };
+        let (ahead, behind) = status.map_or((None, None), |status| compared(&status.tracking));
 
         let mut row = Self::new(
             record.id,
@@ -2190,16 +2196,22 @@ impl SidebarWorktree {
         self.apply_status_parts(status, status);
     }
 
-    fn apply_status_parts(&mut self, status: &StatusSnapshot, changes: &StatusSnapshot) {
-        let (ahead, behind) = match &status.tracking {
-            TrackingState::Compared { ahead, behind, .. } => (Some(*ahead), Some(*behind)),
-            _ => (None, None),
-        };
-        if self.untracked_omitted == changes.untracked_omitted
+    /// Whether the row already shows what [`Self::apply_status`] would.
+    pub fn shows_status(&self, status: &StatusSnapshot) -> bool {
+        let (ahead, behind) = compared(&status.tracking);
+        self.shows(status, ahead, behind)
+    }
+
+    fn shows(&self, changes: &StatusSnapshot, ahead: Option<u64>, behind: Option<u64>) -> bool {
+        self.untracked_omitted == changes.untracked_omitted
             && self.dirty.as_ref() == Some(&changes.dirty)
             && self.ahead == ahead
             && self.behind == behind
-        {
+    }
+
+    fn apply_status_parts(&mut self, status: &StatusSnapshot, changes: &StatusSnapshot) {
+        let (ahead, behind) = compared(&status.tracking);
+        if self.shows(changes, ahead, behind) {
             return;
         }
         self.dirty = Some(changes.dirty.clone());

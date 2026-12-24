@@ -522,11 +522,12 @@ async fn run(task: Task<Message>) {
     }
 }
 
-/// A checkout that has a pull request opens it on GitHub rather than
-/// offering to create another.
+/// A checkout that has a pull request opens it where the settings say, on
+/// GitHub or in this window's review, rather than offering to create another.
 #[tokio::test]
 async fn a_device_checkout_with_a_pull_request_opens_it() {
     let mut device = Device::new();
+    device.app.settings.pull_request_open_target = PullRequestOpenTarget::Link;
     device.read(ready(vec![pull_request(7, "feat/reporting")]));
     let opened = device.record_links();
     let linked = device.linked.clone();
@@ -547,6 +548,68 @@ async fn a_device_checkout_with_a_pull_request_opens_it() {
     run(task).await;
     assert_eq!(*opened.lock().unwrap(), vec![url]);
     assert!(device.app.dialogs.pull_request.is_none());
+
+    device.app.settings.pull_request_open_target = PullRequestOpenTarget::Review;
+    let repository = device.project().repository.clone();
+    assert!(device.app.pull_requests_card(&repository).is_none());
+    drop(
+        device
+            .app
+            .route_device_sidebar_action(device_ui::SidebarRoute::PullRequest {
+                project_id: device.project_id,
+                worktree_id: Some(device.worktree_id(&linked)),
+            }),
+    );
+    assert!(device.app.pull_requests_card(&repository).is_some());
+    assert_eq!(opened.lock().unwrap().len(), 1);
+}
+
+/// Every checkout shows what it holds, and keeps showing it while the
+/// project is read again.
+#[test]
+fn device_checkouts_show_their_changes_through_reloads() {
+    use crate::repository::{DirtyState, TrackingState};
+
+    let mut device = Device::new();
+    let linked = device.linked.clone();
+    let shown = |device: &Device, path: &Path| {
+        let row = device
+            .project()
+            .worktrees
+            .iter()
+            .find(|row| row.path == path)
+            .unwrap();
+        (row.dirty.as_ref().map(|dirty| dirty.unstaged), row.ahead)
+    };
+    assert_eq!(shown(&device, &linked), (None, None));
+    let status = StatusSnapshot {
+        untracked_omitted: true,
+        tracking: TrackingState::Compared {
+            upstream: "origin/feat/reporting".into(),
+            ahead: 2,
+            behind: 0,
+        },
+        dirty: DirtyState {
+            unstaged: 3,
+            ..DirtyState::default()
+        },
+        ..StatusSnapshot::default()
+    };
+    drop(device.app.update(Message::DeviceStatusesRead {
+        project_id: device.project_id,
+        result: Ok(vec![
+            (linked.clone(), status),
+            ("/srv/device-only/removed".into(), StatusSnapshot::default()),
+        ]),
+    }));
+    assert_eq!(shown(&device, &linked), (Some(3), Some(2)));
+    device.load(2);
+    assert_eq!(shown(&device, &linked), (Some(3), Some(2)));
+    drop(device.app.update(Message::DeviceStatusesRead {
+        project_id: device.project_id,
+        result: Err("the connection closed".into()),
+    }));
+    assert_eq!(shown(&device, &linked), (Some(3), Some(2)));
 }
 
 /// A device project's repository opens on GitHub at the repository the

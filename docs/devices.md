@@ -122,7 +122,9 @@ editor reports that the file was saved with unconfirmed durability. The new
 content becomes the saved baseline; the warning means crash durability could
 not be confirmed. File operations refuse symlink traversal outside their chosen
 directory.
-Git subprocesses have output bounds and a 30-second timeout.
+Git subprocesses have output bounds and time limits: 90 seconds for a push,
+because its hooks or its size can take a while, and 30 seconds for most others.
+A save waits only for another save of the same file, not for a commit or push.
 
 On Linux, an SSH login without `XDG_RUNTIME_DIR` uses the existing
 `/run/user/<uid>` directory when it belongs to the current user and has mode
@@ -312,11 +314,13 @@ The first device-window implementation uses Device files for remote filesystem
 and essential Git operations. The device's `gh` reads each project's GitHub
 repository and pull requests, so the sidebar shows a checkout's pull request
 and checks as a local window does, and **Open or create pull request…**
-creates one with the device's `gh`; pull requests and the repository open on
-GitHub, since reviewing one fetches it into a checkout on this computer. A
-device whose cagents predates this says to update it. The existing rich
-repository editor, language servers, local history resume picker, in-app
-pull-request review and advanced worktree management are not remote services yet; unsupported local operations are
+opens the checkout's pull request where Settings says, for review here or on
+GitHub, or creates one with the device's `gh`. A
+device whose cagents predates this says to update it. Every checkout's row
+shows its changes and its commits ahead and behind. They are read again with
+the project, less often when the device takes long to read them. The existing rich
+repository editor, language servers, local history resume picker
+and advanced worktree management are not remote services yet; unsupported local operations are
 refused in device windows and tracked in [#688](https://github.com/CarsonBurke/cagents/issues/688). Run advanced Git/worktree tools
 in a remote terminal. Accounts, native provider sign-in, and managed account
 creation, linking, registration, and removal belong to the selected device.

@@ -216,6 +216,11 @@ pub enum Message {
         project_id: ProjectId,
         result: Result<crate::repository::GitHubRead, String>,
     },
+    /// The changes and commits a device's checkouts of a project hold.
+    DeviceStatusesRead {
+        project_id: ProjectId,
+        result: Result<Vec<(PathBuf, StatusSnapshot)>, String>,
+    },
     /// The GitHub repository an opening project's remotes name, ahead of
     /// what gh says of it.
     RepositoryIdentified {

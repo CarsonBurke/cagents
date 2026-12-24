@@ -51,6 +51,7 @@ mod device_load_ui;
 mod device_mirrors;
 mod device_reconnect;
 mod device_refusals;
+mod device_statuses;
 mod device_ui;
 mod device_update_ui;
 pub(crate) mod dialog_ui;

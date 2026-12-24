@@ -192,6 +192,7 @@ pub(super) struct State {
     /// they come back by themselves within seconds of the connection.
     pub(super) disconnected: HashSet<ProjectId>,
     pub(super) probe: LostProbe,
+    pub(super) statuses: super::device_statuses::State,
 }
 
 impl State {
@@ -272,6 +273,7 @@ impl State {
         self.disconnected.remove(&project);
         self.probe.forget(project);
         self.probe.retain(&self.disconnected);
+        self.statuses.forget(project);
     }
 }
 
@@ -661,6 +663,7 @@ impl Default for State {
             repositories_read: HashSet::new(),
             disconnected: HashSet::new(),
             probe: LostProbe::default(),
+            statuses: super::device_statuses::State::default(),
         }
     }
 }
@@ -1195,9 +1198,21 @@ impl Cagents {
                 existence: Existence::Open,
             }));
         }
+        // A row keeps the changes and commits last read for it until they
+        // are read again.
+        let mut shown = std::mem::take(&mut project.worktrees)
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect::<HashMap<_, _>>();
         project.worktrees = records
             .iter()
-            .map(|record| SidebarWorktree::from_repository(record, None))
+            .map(|record| {
+                let mut row = shown
+                    .remove(&record.id)
+                    .unwrap_or_else(|| SidebarWorktree::from_repository(record, None));
+                row.apply_repository(record, None, None);
+                row
+            })
             .collect();
         project.unreachable = None;
         let asked = std::mem::take(&mut project.reloading);
@@ -1230,6 +1245,7 @@ impl Cagents {
         // is removed: the device's Git records, not this computer's, say.
         self.remember_worktree_branches(project_id);
         let github = self.device_checkouts_listed(project_id, records, asked);
+        let statuses = self.read_device_statuses(project_id, asked);
         let pull_requests = if was_disconnected {
             // Reconnecting lifts transient transport backoff for this device
             // without touching any active GitHub rate-limit cooldown.
@@ -1248,6 +1264,7 @@ impl Cagents {
         Task::batch([
             reconciled,
             github,
+            statuses,
             pull_requests,
             self.enter_chosen_device_project(),
         ])
@@ -1761,16 +1778,18 @@ impl Cagents {
                         Some(TransientNotice::warning(Raised::Asked, CHECKOUT_NOT_LOADED));
                     return Task::none();
                 };
-                match row.pull_request() {
-                    Some(pr) => self.open_clicked_link(pr.url.clone()),
-                    None => {
-                        let worktree = Some(row.path.clone());
-                        self.dispatch(Message::Sidebar(SidebarAction::CreatePullRequest {
-                            project_id,
-                            worktree,
-                        }))
-                    }
-                }
+                let action = match row.pull_request() {
+                    Some(pr) => SidebarAction::OpenPullRequest {
+                        project_id,
+                        number: pr.number,
+                        url: pr.url.clone(),
+                    },
+                    None => SidebarAction::CreatePullRequest {
+                        project_id,
+                        worktree: Some(row.path.clone()),
+                    },
+                };
+                self.dispatch(Message::Sidebar(action))
             }
             SidebarRoute::GitHub { project_id } => self.open_device_github(project_id),
             SidebarRoute::Unavailable(reason) => {
