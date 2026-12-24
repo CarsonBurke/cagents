@@ -300,6 +300,29 @@ impl Cagents {
         Task::batch([open, read])
     }
 
+    /// Opens `link`, clicked in a run's result: a web page, or a file by its
+    /// URL or its full path.
+    fn open_result_link(&mut self, link: &str) -> Task<Message> {
+        if let Ok(url) = url::Url::parse(link)
+            && matches!(url.scheme(), "https" | "http" | "file")
+        {
+            return self.open_clicked_link(url);
+        }
+        let (path, _) = crate::document_link::file_position(link);
+        if path.starts_with("~/") || std::path::Path::new(path).is_absolute() {
+            return self.open_clicked_document_link_from(self.placement_anchor(), None, link);
+        }
+        let refusal = if url::Url::parse(path).is_ok() {
+            "Only web links and files can be opened from here.".to_owned()
+        } else {
+            // A run can work in a worktree of its own, so its path read
+            // against the automation's folder could open another copy.
+            format!("Can't open {path:?} from here. Open the run's chat and follow the link there.")
+        };
+        self.status = Some(TransientNotice::error(Raised::Asked, refusal));
+        Task::none()
+    }
+
     pub(super) fn update_automation_ui(&mut self, action: Action) -> Task<Message> {
         if matches!(action, Action::ShowCommands) {
             return self.show_commands();
@@ -308,18 +331,7 @@ impl Cagents {
             return self.open_session_link(session.to_string());
         }
         if let Action::OpenLink(link) = &action {
-            return match url::Url::parse(link) {
-                Ok(url) if matches!(url.scheme(), "https" | "http" | "file") => {
-                    self.open_clicked_link(url)
-                }
-                _ => {
-                    self.status = Some(TransientNotice::error(
-                        Raised::Asked,
-                        "Only web links and files can be opened from here.",
-                    ));
-                    Task::none()
-                }
-            };
+            return self.open_result_link(link);
         }
         // Turning on an automation that answers permission prompts changes
         // what the sessions' prompts say, so that is read along with them.

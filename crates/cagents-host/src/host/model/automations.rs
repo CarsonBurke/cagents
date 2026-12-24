@@ -1753,6 +1753,7 @@ impl Registry {
             diagnostic: None,
             skipped_occurrences: None,
             account: None,
+            said: None,
         };
         insert_firing(&tx, &firing, &key, None)?;
         if automation.definition.precheck.is_some() {
