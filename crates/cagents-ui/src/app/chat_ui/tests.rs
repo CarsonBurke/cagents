@@ -13914,7 +13914,13 @@ fn placeholders_save_with_the_navigation_that_opens_and_leaves_them() {
 
     drop(app.navigate_to_worktree(FIXTURE_DIRECTORY.into(), true));
     let used = app.workspace.focused().unwrap();
+    app.navigation_save = None;
     write(&mut app, used, "keep this message");
+    assert_eq!(
+        app.navigation_save,
+        Some(crate::app::DeferredSave::Views),
+        "other windows show it once it holds something"
+    );
     let before = persists();
     drop(app.navigate_to_worktree("/workspace/elsewhere".into(), true));
     assert_eq!(
