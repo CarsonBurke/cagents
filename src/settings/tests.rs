@@ -1317,19 +1317,23 @@ fn old_settings_keep_lines_unwrapped_and_wrap_choice_survives_restart() {
     old.as_table_mut().unwrap().remove("editor_wrap_lines");
     old.as_table_mut().unwrap().remove("editor_wrap_prose");
     old.as_table_mut().unwrap().remove("diff_hide_unchanged");
+    old.as_table_mut().unwrap().remove("diff_ignore_whitespace");
     fs::write(&path, toml::to_string(&old).unwrap()).unwrap();
     let mut settings = load(&path).unwrap();
     assert!(!settings.editor_wrap_lines);
     // Prose wraps for a settings file from before the choice existed.
     assert!(settings.editor_wrap_prose);
     assert!(settings.diff_hide_unchanged);
+    assert!(!settings.diff_ignore_whitespace);
     settings.editor_wrap_lines = true;
     settings.editor_wrap_prose = false;
     settings.diff_hide_unchanged = false;
+    settings.diff_ignore_whitespace = true;
     save(&path, &settings).unwrap();
     assert!(load(&path).unwrap().editor_wrap_lines);
     assert!(!load(&path).unwrap().editor_wrap_prose);
     assert!(!load(&path).unwrap().diff_hide_unchanged);
+    assert!(load(&path).unwrap().diff_ignore_whitespace);
 }
 
 #[test]

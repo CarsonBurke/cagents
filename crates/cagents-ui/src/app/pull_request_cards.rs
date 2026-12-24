@@ -527,6 +527,7 @@ impl Cagents {
         );
         runtime.set_syntax_theme(self.settings.syntax_theme());
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
+        runtime.set_diff_ignore_whitespace(self.settings.diff_ignore_whitespace);
         runtime.set_external_editors((*self.sidebar_model.external_editors).clone());
         let released = self.released_repository_navigation.remove(&card);
         if let Some(navigation) = self

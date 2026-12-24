@@ -127,6 +127,7 @@ pub enum SettingsField {
     EditorWrapLines,
     EditorWrapProse,
     DiffHideUnchanged,
+    DiffIgnoreWhitespace,
     ChatEnterSends,
     ChatExpandToolGroups,
     ChatContentFraction,
@@ -391,6 +392,7 @@ impl SettingsField {
             Self::EditorWrapLines => "Wrap long lines",
             Self::EditorWrapProse => "Wrap Markdown and text",
             Self::DiffHideUnchanged => "Hide unchanged lines in diffs",
+            Self::DiffIgnoreWhitespace => "Ignore whitespace in diffs",
             Self::EditorFontFamily => "Font",
             Self::EditorFontSize => "Font size",
             Self::BrowserSearchUrl => "Search with",
@@ -565,7 +567,8 @@ impl SettingsField {
             | Self::EditorSyntaxTheme
             | Self::EditorFontFamily
             | Self::EditorFontSize
-            | Self::DiffHideUnchanged => SettingsCategory::Editor,
+            | Self::DiffHideUnchanged
+            | Self::DiffIgnoreWhitespace => SettingsCategory::Editor,
             Self::CheckForUpdates | Self::RelaunchAgentsOnUpgrade => SettingsCategory::About,
             Self::Experiment(_) => SettingsCategory::Experimental,
             Self::LinkOpenDestination
@@ -846,6 +849,7 @@ pub struct SettingsDraft {
     pub(crate) editor_wrap_lines: bool,
     pub(crate) editor_wrap_prose: bool,
     pub(crate) diff_hide_unchanged: bool,
+    pub(crate) diff_ignore_whitespace: bool,
     pub(crate) editor_syntax_theme: settings::EditorSyntaxTheme,
     /// Whether each routine question is asked, as `AppSettings::asks` reads it.
     pub(crate) confirmations: BTreeMap<settings::Confirmation, bool>,
@@ -1018,6 +1022,7 @@ impl SettingsDraft {
             editor_wrap_lines: settings.editor_wrap_lines,
             editor_wrap_prose: settings.editor_wrap_prose,
             diff_hide_unchanged: settings.diff_hide_unchanged,
+            diff_ignore_whitespace: settings.diff_ignore_whitespace,
             confirmations: settings::Confirmation::ALL
                 .into_iter()
                 .map(|kind| (kind, settings.asks(kind)))
@@ -1111,6 +1116,7 @@ impl SettingsDraft {
             SettingsField::EditorWrapLines => self.editor_wrap_lines = value == "true",
             SettingsField::EditorWrapProse => self.editor_wrap_prose = value == "true",
             SettingsField::DiffHideUnchanged => self.diff_hide_unchanged = value == "true",
+            SettingsField::DiffIgnoreWhitespace => self.diff_ignore_whitespace = value == "true",
             SettingsField::Confirm(kind) => {
                 self.confirmations.insert(kind, value == "true");
             }
@@ -1765,6 +1771,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.diff_hide_unchanged = enabled)
             .map_err(|_| "Choose whether unchanged diff lines are folded.".to_owned()),
+        SettingsField::DiffIgnoreWhitespace => value
+            .parse::<bool>()
+            .map(|enabled| next.diff_ignore_whitespace = enabled)
+            .map_err(|_| "Choose whether diffs ignore whitespace.".to_owned()),
         SettingsField::AppTheme => AppTheme::from_key(value)
             .map(|theme| next.app_theme = theme)
             .ok_or_else(|| "Choose one of the listed app themes.".to_owned()),

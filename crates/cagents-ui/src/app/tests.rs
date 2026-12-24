@@ -3675,7 +3675,7 @@ fn resetting_unchanged_notification_preferences_sends_nothing() {
     assert_eq!(app.settings, AppSettings::default());
 }
 
-/// A palette or font family change drops comparisons styled the old
+/// A palette, font family or whitespace change drops comparisons built the old
 /// way; whichever settings path makes it must request them again, or
 /// the diff on screen reads "Nothing to compare".
 #[test]
@@ -3683,6 +3683,7 @@ fn presentation_settings_request_the_comparison_on_screen_again() {
     let fields = [
         (SettingsField::EditorSyntaxTheme, "mocha"),
         (SettingsField::EditorFontFamily, "DejaVu Serif"),
+        (SettingsField::DiffIgnoreWhitespace, "true"),
     ];
     for (field, value) in fields {
         let mut app = context_inspector_test_app(false);
@@ -3699,6 +3700,37 @@ fn presentation_settings_request_the_comparison_on_screen_again() {
         drop(app.apply_setting_input(field, value.into()));
         let runtime = repository_runtime(&app, card);
         assert!(runtime.requests_shown_diff(), "{field:?}");
+    }
+}
+
+/// A diff's own button is the setting: it is kept, and every open diff
+/// follows it.
+#[test]
+fn ignoring_whitespace_in_one_diff_is_remembered_for_them_all() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    app.settings_path = Some(directory.path().join("settings.toml"));
+    app.settings_write_blocked = false;
+    let cards = [CardId::new(), CardId::new()];
+    for card in cards {
+        app.cards.insert(
+            card,
+            CardRuntime::Repository(Box::new(RepositoryRuntime::shown_diff_fixture(card))),
+        );
+    }
+    let saves = app.settings_persistence.save_generation;
+    drop(app.update(Message::Repository(
+        RepositoryAction::SetDiffIgnoreWhitespace {
+            card: cards[0],
+            ignore: true,
+        },
+    )));
+    assert!(app.settings.diff_ignore_whitespace);
+    assert!(app.settings_persistence.save_generation > saves);
+    for card in cards {
+        let runtime = repository_runtime(&app, card);
+        assert!(runtime.diff_ignore_whitespace());
+        assert!(runtime.requests_shown_diff());
     }
 }
 

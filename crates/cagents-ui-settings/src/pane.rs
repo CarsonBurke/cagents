@@ -1158,6 +1158,14 @@ vec![settings_group("", "", fields),            settings_group(
                     )
                     .keywords("hide unchanged diff lines diff_hide_unchanged"),
                 );
+                options.push(
+                    toggle(
+                        SettingsField::DiffIgnoreWhitespace,
+                        "Re-indented lines read as unchanged.",
+                        draft.diff_ignore_whitespace,
+                    )
+                    .keywords("diff whitespace indent spaces diff_ignore_whitespace"),
+                );
                 options
             }),
         ],

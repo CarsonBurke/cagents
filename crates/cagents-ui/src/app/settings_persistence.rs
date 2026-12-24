@@ -1185,6 +1185,9 @@ impl Cagents {
                 ));
             }
         }
+        if previous.diff_ignore_whitespace != self.settings.diff_ignore_whitespace {
+            tasks.extend(self.update_diff_ignore_whitespace());
+        }
         if previous.expand_description_sections != self.settings.expand_description_sections {
             self.synchronize_descriptions();
         }
