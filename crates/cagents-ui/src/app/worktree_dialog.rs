@@ -225,7 +225,7 @@ pub struct WorktreeDialog {
     /// The branches there were when the dialog opened, once they are read.
     refs: Option<Box<WorktreeRefs>>,
     /// How far local branches are ahead of and behind their remote copies,
-    /// as each was asked about, `None` until or unless Git says.
+    /// as each was asked about, `None` until Git says.
     pub(super) compared: HashMap<LocalCopy, Option<(u64, u64)>>,
     /// Where the repository's computer puts a worktree by default, once it
     /// has said. A device's setting is its own, and until it answers its
@@ -499,6 +499,23 @@ impl Cagents {
         })
     }
 
+    /// Keeps what Git counted. One it couldn't count is asked about again the
+    /// next time the input leads to it.
+    pub(super) fn finish_worktree_base_comparison(
+        &mut self,
+        copy: LocalCopy,
+        counts: Option<(u64, u64)>,
+    ) {
+        let Some(dialog) = &mut self.dialogs.worktree else {
+            return;
+        };
+        if counts.is_some() {
+            dialog.compared.insert(copy, counts);
+        } else if dialog.compared.get(&copy).is_some_and(Option::is_none) {
+            dialog.compared.remove(&copy);
+        }
+    }
+
     /// Asks the repository's computer what the open dialog shows about it.
     fn load_worktree_project(&mut self) -> Task<Message> {
         let managed_directory = self.settings.managed_worktree_directory.clone();
@@ -542,6 +559,7 @@ impl Cagents {
             // An older device still creates worktrees, with less to choose.
             Err(Unanswered::Outdated(notice)) => {
                 let (project_id, draft) = (dialog.project_id, dialog.draft.clone());
+                dialog.cancel();
                 self.dialogs.worktree = None;
                 return self.open_outdated_device_worktrees(project_id, &draft, notice);
             }
@@ -866,6 +884,7 @@ impl Cagents {
                 let draft = dialog.draft.clone();
                 let replaces = dialog.replaces;
                 request.setup_intent = dialog.setup_intent();
+                dialog.refs_probe.cancel();
                 self.dialogs.worktree = None;
                 if let Some(replaced) = replaces {
                     let _ = self.dismiss_worktree_operation(replaced);
@@ -2201,6 +2220,15 @@ mod tests {
             ("Creates a new branch from your local main.".into(), None)
         );
         let copy = dialog(app).outcome().unwrap().local_copy.unwrap();
+        // One that failed is asked about again, not given up on.
+        assert!(dialog(app).compared.contains_key(&copy));
+        drop(app.update(Message::WorktreeBaseCompared {
+            copy: Box::new(copy.clone()),
+            counts: None,
+        }));
+        assert!(!dialog(app).compared.contains_key(&copy));
+        drop(app.update(Message::WorktreeBranchChanged("feature/two".into())));
+        assert!(dialog(app).compared.contains_key(&copy));
         let counts = git
             .ahead_behind(&refs.directory, &copy.oid, &copy.remote_oid, &token)
             .unwrap();
