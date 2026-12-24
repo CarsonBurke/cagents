@@ -4833,7 +4833,6 @@ pub fn repository_key(directory: &Path) -> Result<PathBuf, String> {
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .current_dir(directory)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output()
         .map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -4842,6 +4841,11 @@ pub fn repository_key(directory: &Path) -> Result<PathBuf, String> {
                 format!("could not run git: {error}")
             }
         })?;
+    if !output.status.success()
+        && crate::git_requirement::is_macos_stand_in(&String::from_utf8_lossy(&output.stderr))
+    {
+        return Err(crate::git_requirement::missing().to_owned());
+    }
     if !output.status.success() {
         // Named without a hint about which argument to correct: the same
         // derivation serves `channel --repository` and a positional `project`

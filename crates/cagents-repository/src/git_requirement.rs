@@ -38,8 +38,14 @@ pub fn missing() -> &'static str {
 /// Says that `version` is too old for cagents.
 pub fn too_old(version: &str) -> String {
     let (major, minor) = MINIMUM_GIT;
+    // A supported distribution's own packages can stop below the minimum.
+    let how = if cfg!(target_os = "macos") {
+        "Update Git"
+    } else {
+        "Get a newer one from https://git-scm.com/install/linux"
+    };
     format!(
-        "Git {} is too old. cagents needs {major}.{minor} or newer. Update Git, then try again.",
+        "Git {} is too old. cagents needs {major}.{minor} or newer. {how}, then try again.",
         number(version)
     )
 }
