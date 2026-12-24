@@ -34,7 +34,7 @@ WORKFLOW = ".github/workflows/rust.yml"
 # What no later build reads: tests' scratch space.
 LEFT_OUT = ("tmp/*",)
 INCREMENTAL = "debug/incremental"
-# Clippy's settings, which Cargo follows only once a build has read them.
+# Clippy's settings. Cargo follows one only once a build has read it.
 SETTINGS = ("clippy.toml", ".clippy.toml")
 
 
@@ -111,7 +111,9 @@ class GitHub:
 
 
 def settings(files):
-    return {path for path in files if path.rpartition("/")[2] in SETTINGS}
+    """Clippy's settings among FILES. A changed one can leave rustc's state replaying what
+    Clippy said by the old one."""
+    return {path: identity for path, identity in files.items() if path.rpartition("/")[2] in SETTINGS}
 
 
 def unpack(packed, target):
@@ -147,8 +149,8 @@ def start(root, target, state, lane, github, *, renews, branch="main"):
         age = (now - kept["clean"]) / 3.6e12
         if renews and age > CLEAN_HOURS:
             raise Cold(f"the output goes back {age:.0f} hours, and main starts over after {CLEAN_HOURS}")
-        if settings(found) != settings(kept["files"]):
-            raise Cold("Clippy's settings came or went")
+        if settings(found) != settings({path: identity for path, (identity, _) in kept["files"].items()}):
+            raise Cold("Clippy's settings changed")
         dated = times(found, kept["files"], now)
         give(root, dated)
         aside.rename(target)
@@ -172,21 +174,33 @@ def vendored(root):
         yield said.get("lib", {}).get("name", said["package"]["name"]).replace("-", "_")
 
 
-def without(root, finished):
-    """What of rustc's incremental state is not kept, for a build of ROOT that
-    FINISHED or was stopped. Rust 1.93 writes into the last session's files while it
-    works on the next, so one stopped halfway can leave a mix of the two, which a
-    later compile would trust. Vendored crates hardly change, and theirs is large."""
-    return [f"{INCREMENTAL}/{crate}-*" for crate in vendored(root)] if finished else [INCREMENTAL]
+def superseded(target):
+    """The incremental sessions below TARGET that a later one of their crate replaced,
+    or that never ended."""
+    for crate in (target / INCREMENTAL).glob("*"):
+        ended = [session for session in crate.glob("s-*") if session.is_dir() and not session.name.endswith("-working")]
+        newest = max(ended, key=lambda session: session.stat().st_mtime_ns, default=None)
+        yield from (session for session in crate.glob("s-*") if session.is_dir() and session != newest)
 
 
-def keep(root, target, state, out, sha, *, finished):
+def without(root, target, built):
+    """What of rustc's incremental state is not kept, for a build of ROOT into TARGET
+    that succeeded if BUILT. A compiler that was killed can leave state that a later one
+    would trust or crash on, run after run, so any other build keeps none. Vendored
+    crates hardly change, and theirs is large."""
+    if not built:
+        return [INCREMENTAL]
+    return [*(f"{INCREMENTAL}/{crate}-*" for crate in vendored(root)),
+            *(str(session.relative_to(target)) for session in superseded(target))]
+
+
+def keep(root, target, state, out, sha, *, built):
     """Packs TARGET, built from ROOT, and what STATE says of the files it was built
-    from, into OUT. FINISHED says that the build ended by itself, passed or failed."""
+    from, into OUT. BUILT says that all of the build succeeded."""
     out.mkdir(parents=True)
     record = json.loads(state.read_text())
     (out / RECORD).write_text(json.dumps({**record, "sha": sha}))
     # Cargo compares times below a second, which only this format keeps.
     subprocess.run(["tar", "--create", "--format=posix", "--use-compress-program=zstd -T0 -3", "--file", str(out / ARCHIVE),
-                    "--directory", str(target), *(f"--exclude=./{path}" for path in (*LEFT_OUT, *without(root, finished))), "."], check=True)
+                    "--directory", str(target), *(f"--exclude=./{path}" for path in (*LEFT_OUT, *without(root, target, built))), "."], check=True)
     return f"kept {(out / ARCHIVE).stat().st_size / 1e6:.0f} MB"

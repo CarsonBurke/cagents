@@ -341,6 +341,12 @@ def run(command, log, environment, answer=None):
     return process.returncode
 
 
+def build_host_helper(out, environment):
+    """Builds the daemon the host lane's tests start, whose path OUT gets; returns the status."""
+    helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"), *lane_command(ROOT, "host")[2:]]
+    return run(helper, out / "build.log", environment, answer=out / "host-helper")
+
+
 def program(part, longest, command):
     """Becomes COMMAND, a test program as Cargo starts it, if PART of the lane
     has it: `longest` has the program LONGEST, and `others` every other."""
@@ -586,17 +592,18 @@ def main(arguments=None):
             return 0
         if options.command == "keep":
             print(warm_target.keep(ROOT, ROOT / "target", out / "warm.json", options.directory, git(ROOT, "rev-parse", "HEAD").strip(),
-                                   finished=(out / "build.exit").exists()))
+                                   built=(out / "built").exists()))
             return 0
         if options.command == "build":
             # Warnings show here and fail the test step, so the tests still run.
             command = [*lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
             environment = lane_environment(options.lane)
             status = run(command, out / "build.log", environment)
-            if status or options.lane != "host":
-                return status
-            helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"), *lane_command(ROOT, "host")[2:]]
-            return run(helper, out / "build.log", environment, answer=out / "host-helper")
+            if not status and options.lane == "host":
+                status = build_host_helper(out, environment)
+            if not status:
+                (out / "built").touch()
+            return status
         if options.command == "test":
             environment = lane_environment(options.lane)
             if options.lane == "host":

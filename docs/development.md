@@ -2746,7 +2746,7 @@ anything into another's build. Cargo goes by the files' times, which a new check
 doesn't have: `scripts/warm_target.py` gives each file the time its content first
 appeared in that chain of runs. The output includes rustc's incremental state for
 the repository's own crates, so a small edit to a large crate doesn't compile it
-whole. A build that was stopped keeps none, as its state can't be trusted. Cargo can't see a change to the machine's own
+whole. A build that failed or was stopped keeps none, as a compiler that was killed can leave state that a later one can't trust. Cargo can't see a change to the machine's own
 libraries, or a `m/mod.rs` added beside `m.rs`, so once a day a run of `main` builds everything again. When the output
 is missing or can't be read, the lane does too; its "Start from main's build
 output" step says which it was. To rule the warm start out as the cause of a

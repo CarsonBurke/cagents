@@ -338,6 +338,33 @@ class Running(unittest.TestCase):
                 self.assertEqual((ci.main(["test", "host"]), len(runs)), (2, 3))
                 self.assertIn("no daemon for the tests to start", error.getvalue())
 
+    def test_a_build_counts_as_built_only_once_all_of_it_succeeded(self):
+        class Killed(Exception):
+            """What a step that reaches its limit looks like from here."""
+
+        def ends(*statuses):
+            left = list(statuses)
+
+            def run(command, log, environment, answer=None):
+                if (status := left.pop(0)) is None:
+                    raise Killed
+                return status
+
+            with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, \
+                    mock.patch.dict(os.environ, {"RUST_CI_OUT": out}), mock.patch.object(ci, "run", run), \
+                    mock.patch.object(ci, "lane_environment", lambda lane: {}), contextlib.redirect_stdout(io.StringIO()):
+                with contextlib.suppress(Killed):
+                    ci.main(["build", "host" if len(statuses) == 2 else "cli"])
+                with mock.patch.object(ci.warm_target, "keep") as keep, mock.patch.object(ci, "git", lambda *arguments: SHA):
+                    ci.main(["keep", "host", f"{out}/warm"])
+                return keep.call_args.kwargs["built"]
+
+        self.assertTrue(ends(0))
+        self.assertTrue(ends(0, 0))
+        # Cargo says 101 of a compiler that was killed as well as of a compile error.
+        for statuses in ((101,), (None,), (0, 101), (0, None)):
+            self.assertFalse(ends(*statuses), statuses)
+
     def test_the_longest_program_runs_beside_the_others_and_each_runs_once(self):
         # A Cargo that starts three programs through its runner, one after another, and ends as the last failure.
         cargo = f"""#!{sys.executable}
@@ -424,6 +451,7 @@ print("said by", os.path.basename(sys.argv[0]))
                 self.assertEqual((environment["CAGENTS_BUILD_METADATA_SUPPLIED"], environment["CAGENTS_BUILD_METADATA"]), ("1", ""))
                 self.assertLessEqual(int(ci.lane_environment("ui")["CARGO_BUILD_JOBS"]), 3)
                 self.assertEqual(environment["RUSTC_WORKSPACE_WRAPPER"], str(driver))
+                self.assertEqual(environment["CARGO_INCREMENTAL"], "1")
                 self.assertEqual(environment["CARGO_NET_OFFLINE"], "true")
 
     def test_a_lane_only_the_build_host_runs_is_refused(self):
@@ -883,7 +911,7 @@ class WarmStart(unittest.TestCase):
             for file in kept.iterdir():
                 packed.write(file, file.name)
 
-    def run_lane(self, builds=(), renews=True, finished=True):
+    def run_lane(self, builds=(), renews=True, built=True):
         """One run at the origin's head, which builds the outputs it is told to; returns
         its checkout and what `start` said."""
         root = self.scratch / f"run-{self.now}"
@@ -900,7 +928,7 @@ class WarmStart(unittest.TestCase):
         (root / "target/tmp").mkdir(parents=True, exist_ok=True)
         (root / "target/tmp/scratch").write_text("")
         self.runs.append(self.scratch / f"kept-{self.now}")
-        warm.keep(root, root / "target", self.scratch / "rust-ci/warm.json", self.runs[-1], SHA, finished=finished)
+        warm.keep(root, root / "target", self.scratch / "rust-ci/warm.json", self.runs[-1], SHA, built=built)
         self.now += self.HOUR
         return root, said
 
@@ -942,17 +970,26 @@ class WarmStart(unittest.TestCase):
         # That run is the first of a new chain.
         self.assertIn("first built 1.0 hours ago", self.run_lane()[1])
 
-    def test_rustcs_state_is_kept_for_the_repositorys_crates_unless_a_build_was_stopped(self):
+    def test_rustcs_state_is_kept_for_the_repositorys_crates_only_after_a_build_that_succeeded(self):
         self.write({"vendor/lib-big/Cargo.toml": '[package]\nname = "lib-big"\n[lib]\nname = "big-one"\n',
                     "vendor/small/Cargo.toml": '[package]\nname = "small-one"\n'})
         states = ["app-1/s", "big_one-1/s", "big_one_more-1/s", "small_one-1/s"]
         self.run_lane(["lib", *(f"incremental/{state}" for state in states)])
-        root, _ = self.run_lane(finished=False)
+        root, _ = self.run_lane(built=False)
         self.assertEqual([state for state in states if (root / "target/debug/incremental" / state).exists()],
                          ["app-1/s", "big_one_more-1/s"])
         root, _ = self.run_lane()
         self.assertTrue((root / "target/debug/lib").exists())
         self.assertFalse((root / "target/debug/incremental").exists())
+
+    def test_only_the_newest_session_of_a_crate_is_kept(self):
+        root = self.scratch / "sessions"
+        crate = root / warm.INCREMENTAL / "app-1"
+        for age, session in enumerate(("s-c-1-working", "s-b-1-hash", "s-a-1-hash")):
+            (crate / session).mkdir(parents=True)
+            os.utime(crate / session, ns=(self.now - age, self.now - age))
+        (crate / "s-b-1.lock").write_text("")
+        self.assertEqual({path.name for path in warm.superseded(root)}, {"s-c-1-working", "s-a-1-hash"})
 
     def test_the_repositorys_vendored_crates_are_found(self):
         found = set(warm.vendored(ROOT))
@@ -966,11 +1003,13 @@ class WarmStart(unittest.TestCase):
         self.assertIn("building from nothing: ", said)
         self.assertFalse((root / "target/debug").exists())
 
-    def test_clippy_settings_that_come_or_go_start_over(self):
+    def test_clippy_settings_that_change_start_over(self):
         self.run_lane(["lib"])
         self.write({"crates/a/clippy.toml": ""})
         self.assertIn("building from nothing: Clippy's settings", self.run_lane()[1])
         self.assertIn("starting from", self.run_lane()[1])
+        self.write({"crates/a/clippy.toml": "msrv = '1.90'"})
+        self.assertIn("building from nothing: Clippy's settings", self.run_lane()[1])
         self.write({"crates/a/clippy.toml": None})
         self.assertIn("building from nothing: Clippy's settings", self.run_lane()[1])
 
