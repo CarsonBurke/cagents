@@ -3662,6 +3662,7 @@ impl Cagents {
                     && self.source_control_is_active(&key)
                     && !self.waited_on_remote(&key);
                 if askable {
+                    self.index_change_questioned(&key, operation);
                     let settled =
                         handled!(self.index_mutation_settled(key.clone(), operation, None, false));
                     let ask = self.dispatch(Message::Sidebar(

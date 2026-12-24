@@ -236,6 +236,14 @@ impl Cagents {
             }
             _ => Task::none(),
         };
+        if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
+            && let Some(line) = runtime.take_reverted_line()
+        {
+            self.status = Some(TransientNotice::success(
+                Raised::Asked,
+                format!("Reverted the change at line {line}"),
+            ));
+        }
         // Every buffer transition the action caused is recorded on the
         // runtime and has so far reached nothing. Draining here rather
         // than at the individual actions is what makes that true of all

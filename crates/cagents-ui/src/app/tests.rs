@@ -15394,10 +15394,11 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
                 .contains_key(&key.canonical_path)
         );
         assert!(source_control(&app).error.is_none());
-        assert_eq!(app.notices.len(), 1);
+        let said: Vec<_> = app.notices.recent().collect();
+        assert_eq!(said.len(), 2);
+        assert_eq!(said[0].notice.message, "Staged the changes");
         assert_eq!(
-            app.notices.recent().next().unwrap(),
-            &original,
+            said[1], &original,
             "Stage(B) success does not resolve Stage(A)'s failure or uncertainty"
         );
     }

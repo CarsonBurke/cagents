@@ -83,6 +83,7 @@ impl RepositoryRuntime {
             background_file_refresh: false,
             mutation_refresh_pending: false,
             index_mutation_in_flight: false,
+            reverted_line: None,
             stale_diff: None,
             disk_comparison: None,
             diff_presentation: 0,
@@ -4258,8 +4259,15 @@ impl RepositoryRuntime {
             .retire_completions(&mut self.completion_intent);
         if let Applied::Changed(protocol) = document.restore(start, end, restored) {
             self.push_lsp_change(protocol);
+            self.reverted_line = Some(hunk.hunk.after.start + 1);
         }
         Task::batch([self.markdown_task(card), self.working_diff_task(card)])
+    }
+
+    /// The line, counted from one, of a change reverted since this was last
+    /// asked, for the host to say that it was.
+    pub fn take_reverted_line(&mut self) -> Option<u32> {
+        self.reverted_line.take()
     }
 
     /// Re-announces the open buffer to a replaced language-server manager.

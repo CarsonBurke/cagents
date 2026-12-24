@@ -3437,6 +3437,9 @@ pub struct RepositoryRuntime {
     /// A Git mutation of this worktree has been admitted and has not
     /// finished, so the comparison on screen may already be out of date.
     index_mutation_in_flight: bool,
+    /// The line of the change last reverted, until the host has said so; see
+    /// [`RepositoryRuntime::take_reverted_line`].
+    reverted_line: Option<u32>,
     /// Last comparison stays readable while Git refreshes this file, or
     /// while it is rebuilt in a new presentation.
     stale_diff: Option<RetainedDiff>,
