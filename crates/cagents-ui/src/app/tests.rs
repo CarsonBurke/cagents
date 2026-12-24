@@ -10479,6 +10479,18 @@ pub(super) fn terminal_card_state() -> CardState {
     }
 }
 
+/// An older version could save a title with nothing to read in it.
+#[test]
+fn a_pane_with_an_unreadable_saved_title_can_be_duplicated() {
+    let mut app = context_inspector_test_app(true);
+    let source = app.durable.cards[0].id;
+    app.card_state_mut(source).unwrap().title = "\u{7}".into();
+    let _unpolled = app.clone_focused_pane();
+    let cloned = app.workspace.focused().unwrap();
+    assert_ne!(cloned, source);
+    assert_eq!(app.workspace.cards()[1].accessible_name, "Pane");
+}
+
 #[test]
 fn pane_clone_is_adjacent_and_never_shares_terminal_continuity() {
     let mut app = context_inspector_test_app(true);

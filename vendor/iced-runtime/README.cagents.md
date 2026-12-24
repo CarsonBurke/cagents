@@ -60,5 +60,4 @@ interaction, and `draw` and `operate` lay out the overlay they collect.
 
 `the_actions_the_pointer_moves_to_are_laid_out_as_themselves` in
 `crates/cagents-ui-transcript/src/chat_ui/hover.rs` covers both, for a button
-and for a container. Remove this
-when upstream lays out the overlay it draws.
+and for a container. Remove this when upstream lays out the overlay it draws.
