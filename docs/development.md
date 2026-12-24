@@ -922,14 +922,12 @@ forecast that falls short shows. The extra shares overcommit the
 slice's `MemoryHigh`, below: where builds run in scopes, it throttles builds
 whose peaks coincide after all.
 
-The main sentinel tries background checks, bisection and tests at idle CPU
-priority with private Cargo jobs and opportunistic memory admission. On a
-busy host, these attempts can exit 124 and resume later. After half an hour of
-that for a check, or two deferrals for bisection and tests, the
-work joins the ordinary queue and uses the build slice's CPU weight and
-shared jobserver while holding shares.
-A check moves on to the newest commit until its first lane has run, and then
-resumes the same revision. Tests resume a pass with completed lanes on
+The main sentinel's check of a commit takes its place in the ordinary queue at
+once, since nothing else compiles what it does. It tries bisection and tests at
+idle CPU priority first, with private Cargo jobs and opportunistic memory
+admission. On a busy host, these attempts can exit 124 and resume later. After
+two such deferrals, the work joins the ordinary queue and uses the build slice's
+CPU weight and shared jobserver while holding shares. Tests resume a pass with completed lanes on
 its exact revision, including lanes that reported a code failure.
 I/O priority hints apply only on schedulers that honor them. Tests that
 have released their shares keep reduced CPU priority. Native Before builds
@@ -1084,8 +1082,7 @@ On fw16, `scripts/main-build-sentinel --repository /absolute/path/to/cagents`
 fetches main at most once every two minutes. It checks the newest commit
 GitHub's Rust workflow has started testing, so that both can vouch for the same
 one, or main's newest commit once the oldest unchecked one is an hour old.
-While builds leave it no slot, it gives way for up to half an hour, moving on to
-the newest such commit. A passing tip vouches for the commits merged before it: for one of them
+It gives way to no other build. A passing tip vouches for the commits merged before it: for one of them
 to hide a break, a later one would have to undo it. When the tip fails after a
 passing check, the sentinel bisects the first-parent commits in between for
 each lane the tip fails, checking only that lane, and comments on the issue
@@ -1209,7 +1206,8 @@ WORKFLOW failed**, with a link to the run, the commits since the last run that
 passed, the jobs and steps that failed, and their failed tests or errors. A later
 run that passes closes it; a cancelled or replaced run changes nothing, and
 neither does a push that a workflow doesn't run for, such as one that leaves the
-website alone. It reads at the start of a tick and after each lane, at most once
+website alone. It reads at the start of a tick and while a lane or a
+release's tests run, at most once
 in five minutes, with one conditional request that covers every workflow and one
 more for a failed run's jobs and each failed job's log. When GitHub limits
 requests, it waits as long as the answer says. What it last read is in

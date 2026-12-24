@@ -857,6 +857,53 @@ impl State {
         None
     }
 
+    /// How `account` stands as one to start new chats on: why it can't be
+    /// chosen, else its plan and what it has left. `None` where neither its
+    /// plan nor its usage is reported.
+    fn choice_standing(&self, account: &AccountState, mode: AccountUsageDisplay) -> Option<String> {
+        if let Some(conflict) = self.login_conflict(account) {
+            let label = conflict.label();
+            // The one in use is chosen already.
+            let chosen = !self.registry.automatic(account.account.provider)
+                && self.registry.is_default(&account.account);
+            return Some(if chosen {
+                label.to_owned()
+            } else {
+                format!("{label}, can't be chosen")
+            });
+        }
+        let chip = choice_chip(account, self.now_ms, mode);
+        let usage = (chip.known || account::reports_usage_limits(account.account.provider))
+            .then_some(chip.text);
+        let words: Vec<String> = account.plan().into_iter().chain(usage).collect();
+        (!words.is_empty()).then(|| words.join(" · "))
+    }
+
+    /// Whether naming account `id` `name` would give it the name another of
+    /// its provider's accounts goes by. Keeping the name it has is always
+    /// allowed.
+    fn name_taken(&self, id: &AccountId, name: &str) -> bool {
+        let (Some(account), Some(name)) = (self.account(id), account::clean_label(name)) else {
+            return false;
+        };
+        if self.registry.label(&account.account) == Some(name.as_str()) {
+            return false;
+        }
+        let name = name.to_lowercase();
+        self.of(account.account.provider)
+            .filter(|other| other.id != account.id)
+            .any(|other| {
+                self.display_name(other).to_lowercase() == name
+                    || [
+                        self.registry.label(&other.account),
+                        other.email(&self.registry),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|taken| taken.trim().to_lowercase() == name)
+            })
+    }
+
     /// Whether `account`'s login is trusted to be the one it is listed as,
     /// which archiving a duplicate of it relies on.
     fn login_trusted(&self, account: &AccountState) -> bool {
@@ -934,6 +981,23 @@ impl State {
             .min_by_key(|other| !other.account.is_system())
     }
 
+    /// The archived accounts of the providers in use, in list order.
+    fn archived(&self) -> impl Iterator<Item = &AccountState> {
+        self.accounts
+            .iter()
+            .filter(|account| !self.listed(account) && self.uses(account.account.provider))
+    }
+
+    /// The listed account that uses the home of the archived `account`, which
+    /// restoring would list twice. Another home with the same login can be
+    /// restored: each has its own files, and either can then be archived.
+    fn restored_twin(&self, account: &AccountState) -> Option<&AccountState> {
+        let home = resolved_home(&account.account)?;
+        self.of(account.account.provider)
+            .filter(|other| other.id != account.id && !other.account.is_brokered())
+            .find(|other| resolved_home(&other.account).as_ref() == Some(&home))
+    }
+
     /// The accounts of `provider`, in list order, whether or not the
     /// provider is turned off: a conversation still open on it keeps its
     /// account, its limit handling and its login checks. What is listed or
@@ -943,6 +1007,15 @@ impl State {
             .iter()
             .filter(move |account| account.account.provider == provider)
             .filter(|account| self.listed(account))
+    }
+
+    /// The accounts that can take a copy of `account`'s saved chats.
+    fn copy_targets<'a>(
+        &'a self,
+        account: &'a AccountState,
+    ) -> impl Iterator<Item = &'a AccountState> {
+        self.of(account.account.provider)
+            .filter(|other| other.id != account.id && !other.account.is_brokered())
     }
 
     /// Whether `provider` is in use, rather than turned off in the settings.
@@ -1002,6 +1075,12 @@ impl State {
         Account::REPORTED
             .into_iter()
             .filter(|provider| self.turned_off.contains(provider))
+    }
+
+    /// Starts the usage charts at the range last picked, in this window or
+    /// another. Each window then keeps its own until it closes.
+    pub(super) fn start_chart_range(&mut self, settings: &AppSettings) {
+        self.table.range = forecast::ChartRange::from_days(settings.usage_history_days);
     }
 
     /// Takes the providers `settings` turns off; whether that changed them.
@@ -2289,7 +2368,26 @@ pub enum Action {
     Remove(AccountId),
     RemoveConfirm(AccountId),
     RemoveCancel,
+    /// How many saved chats the account being removed has.
+    RemovalPlanned {
+        id: AccountId,
+        result: Result<account::remote::RemovalPlan, RequestError>,
+    },
+    /// Chooses the account that gets a copy of the removed one's saved
+    /// chats; `None` leaves them with it.
+    RemoveCopyTo(Option<AccountId>),
+    /// A managed account was signed out and archived, or why it wasn't.
+    /// `copied_to` names the account its chats were copied to.
+    Archived {
+        id: AccountId,
+        copied_to: Option<String>,
+        result: Result<account::remote::Archived, RequestError>,
+    },
     ArchiveDuplicate(AccountId),
+    /// Shows or hides the archived accounts.
+    ShowArchived(bool),
+    /// Lists an archived account again.
+    Unarchive(AccountId),
     /// A removal finished: the registry as it now stands and what was left
     /// behind, or why it was not removed.
     Removed {
@@ -2367,7 +2465,10 @@ impl Action {
                 | Self::RenameCommit
                 | Self::Remove(_)
                 | Self::RemoveConfirm(_)
+                | Self::RemoveCopyTo(_)
                 | Self::ArchiveDuplicate(_)
+                | Self::ShowArchived(_)
+                | Self::Unarchive(_)
                 | Self::Menu(Some(_))
                 | Self::AddMenu(true)
                 | Self::OwnCodexConfig(_)
@@ -2924,23 +3025,16 @@ fn chip_with_window(
 ) -> Chip {
     let Some(snapshot) = &account.usage().snapshot else {
         return match &account.usage().failure {
-            // Whether an ACP agent is signed in is not known, which its
-            // popover offers to settle with Sign in.
-            Some(failure) if account.account.provider.speaks_acp() => Chip {
+            // Nothing is known of the account's usage, least of all that the
+            // provider has none to give. The popover offers Try again.
+            Some(failure) => Chip {
                 text: "Check failed".into(),
                 when: None,
                 usage_fraction: None,
                 tone: ChipTone::Stale,
                 known: false,
-                tooltip: RichTip::new(format!("cagents could not check {name}: {failure}")),
-            },
-            Some(failure) => Chip {
-                text: "Unavailable".into(),
-                when: None,
-                usage_fraction: None,
-                tone: ChipTone::Stale,
-                known: false,
-                tooltip: RichTip::new(format!("{name} usage could not be read: {failure}")),
+                tooltip: RichTip::new(format!("cagents could not check {name}: {failure}"))
+                    .note("Click to try again"),
             },
             None => Chip {
                 text: "Checking…".into(),
@@ -4048,7 +4142,9 @@ fn with_callback_unread(unread: Option<String>, outcome: Outcome) -> Outcome {
             Outcome::Answered {
                 identity, snapshot, ..
             },
-        ) if !probe::confirms_login(identity.as_ref(), snapshot.status) => Outcome::Failed(error),
+        ) if !probe::confirms_login(identity.as_ref(), snapshot.status) => {
+            Outcome::Failed(error.into())
+        }
         _ => outcome,
     }
 }

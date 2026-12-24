@@ -145,12 +145,14 @@ impl Cagents {
     /// tick, after the accounts are found again, as on opening the pane.
     /// Fresh figures, from this window, another or a running conversation,
     /// are not read again, and when nothing would be read the accounts are
-    /// not looked for either: going back and forth costs nothing.
+    /// not looked for either: going back and forth costs only the read of
+    /// which accounts there are.
     pub(in crate::app) fn accounts_pane_shown_again(&mut self) -> Task<Message> {
         if self.account_ui.focus_discovery_pending {
             // The return to the window this came with already does both.
             return Task::none();
         }
+        let registry = self.follow_registry();
         let now = now_ms();
         let focused = self.refresh_ui.watching();
         let antigravity = self.antigravity_probes_needed();
@@ -165,9 +167,9 @@ impl Cagents {
                         || state.probe.due(Trigger::Focus, now, focused))
             });
         if !due {
-            return Task::none();
+            return registry;
         }
-        Task::batch([self.locate_accounts(), self.refresh_forecasts()])
+        Task::batch([registry, self.locate_accounts(), self.refresh_forecasts()])
     }
 
     pub(super) fn antigravity_probes_needed(&self) -> bool {
@@ -430,6 +432,17 @@ impl Cagents {
         })
     }
 
+    /// Reads the registry again while its accounts are on show: `cagents
+    /// account` can change it from a terminal of this very window, which then
+    /// has no return to notice. A device's list is read with its accounts,
+    /// as the pane opens and as the window is returned to.
+    fn follow_registry(&mut self) -> Task<Message> {
+        if crate::device::is_remote() {
+            return Task::none();
+        }
+        self.reload_registry()
+    }
+
     /// Applies `change` to the registry on the blocking pool and reports the
     /// result as [`Action::Saved`].
     pub(super) fn save_registry(
@@ -561,7 +574,7 @@ impl Cagents {
         if !self.settings.show_status_bar {
             self.close_account_popover();
         }
-        self.locate_accounts()
+        Task::batch([self.follow_registry(), self.locate_accounts()])
     }
 
     /// Called with the main window's focus changes, after `refresh_ui` has
@@ -1103,7 +1116,7 @@ impl Cagents {
                 let outcome = tokio::time::timeout(probe::ROUTING_TIMEOUT, read)
                     .await
                     .unwrap_or_else(|_| Err("Account usage did not refresh in time".into()))
-                    .unwrap_or_else(Outcome::Failed);
+                    .unwrap_or_else(|error| Outcome::Failed(error.into()));
                 Message::AccountUi(Action::ProbeFinished(request.answered(outcome, false)))
             }));
         }
@@ -1113,14 +1126,10 @@ impl Cagents {
         let invalidate_plan = login_changed
             .then(|| cache.clone().zip(account.cache_key()))
             .flatten();
-        // Only the system Claude login can have a second record, and only
-        // while it exports no home of its own (as the probe reads it).
-        let settle = (request.record_finished_login()
-            && account.provider == Provider::Claude
-            && matches!(account.home, account::AccountHome::System)
-            && account.launch_home().is_none())
-        .then(|| cache.clone().zip(account.cache_key()))
-        .flatten();
+        let signed_in = request.record_finished_login();
+        let settle = signed_in
+            .then(|| cache.clone().map(|cache| (cache, account.clone())))
+            .flatten();
         let probe = cosmic::task::future(async move {
             if !crate::device::is_remote()
                 && let Some((cache, key)) = invalidate_plan
@@ -1130,46 +1139,43 @@ impl Cagents {
                     .map_err(|error| error.to_string())
                     .and_then(|result| result.map_err(|error| error.to_string()));
                 if let Err(error) = invalidated {
-                    let outcome = Outcome::Failed(format!(
-                        "The signed-in account’s plan could not be refreshed: {error}"
-                    ));
+                    let outcome = Outcome::Failed(
+                        format!("The signed-in account’s plan could not be refreshed: {error}")
+                            .into(),
+                    );
                     return Message::AccountUi(Action::ProbeFinished(
                         request.answered(outcome, false),
                     ));
                 }
             }
-            if let Some((cache, key)) = settle
+            if let Some((cache, account)) = settle
                 && !crate::device::is_remote()
             {
-                let settled = tokio::task::spawn_blocking(move || {
-                    let at = crate::chat::now_ms().ok_or_else(|| {
-                        std::io::Error::other("The system clock is before the Unix epoch")
-                    })?;
-                    cache.settle(&key, Some(account::cache::Settled::SignedIn { at }))
-                })
-                .await;
+                let settled =
+                    tokio::task::spawn_blocking(move || probe::record_sign_in(&account, &cache))
+                        .await;
                 if let Ok(Err(error)) = settled {
                     tracing::debug!(%error, "cannot record the finished sign-in");
                 }
             }
             let outcome = if crate::device::is_remote() {
+                // The device settles whose login it is itself: only it knows
+                // whether the account can have a second record.
+                use crate::terminal_ipc::named::SignIn;
+                let sign_in = if signed_in {
+                    SignIn::Finished
+                } else if login_changed {
+                    SignIn::Possible
+                } else {
+                    SignIn::Unknown
+                };
                 tokio::task::spawn_blocking(move || {
-                    let operation = if login_changed {
-                        crate::device_service::Operation::AccountProbeAfterLogin { account }
-                    } else {
-                        crate::device_service::Operation::AccountProbe { account, force }
-                    };
-                    match crate::device_service::request(operation)? {
-                        crate::device_service::Reply::AccountProbe(value) => {
-                            serde_json::from_value(value).map_err(|error| error.to_string())
-                        }
-                        _ => Err("The device did not return account usage".into()),
-                    }
+                    crate::device_service::check_account(account, force || login_changed, sign_in)
                 })
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result)
-                .unwrap_or_else(Outcome::Failed)
+                .unwrap_or_else(|error| Outcome::Failed(error.into()))
             } else {
                 probe::run(account, cache, force).await
             };
@@ -1664,8 +1670,9 @@ impl Cagents {
             Action::LeaveSignIn(card) => self.leave_sign_in(card),
             Action::SendAgainShown(card) => self.send_again_shown(card),
             Action::Tick => {
+                let registry = self.follow_registry();
                 let probe = self.probe_accounts(Trigger::Tick);
-                Task::batch([probe, self.refresh_forecasts()])
+                Task::batch([registry, probe, self.refresh_forecasts()])
             }
             Action::Forecasted(forecasts) => {
                 self.account_ui.forecasting = false;
@@ -2342,12 +2349,7 @@ impl Cagents {
                 }),
             Action::SetDefault(id) => {
                 self.account_ui.table.close_popups();
-                let Some(account) = self
-                    .account_ui
-                    .account(&id)
-                    .filter(|state| self.account_ui.login_conflict(state).is_none())
-                    .map(|state| state.account.clone())
-                else {
+                let Some(account) = self.account_to_start_on(&id) else {
                     return Task::none();
                 };
                 self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
@@ -2363,12 +2365,7 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                let Some(account) = self
-                    .account_ui
-                    .account(&id)
-                    .filter(|state| self.account_ui.login_conflict(state).is_none())
-                    .map(|state| state.account.clone())
-                else {
+                let Some(account) = self.account_to_start_on(&id) else {
                     return Task::none();
                 };
                 self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
@@ -2416,6 +2413,13 @@ impl Cagents {
             Action::Install(provider) => self.install_agent(provider),
             Action::Installed(card) => self.leave_install(card),
             Action::RenameCommit => {
+                // The field stays, with what was typed, and says why.
+                if let Some((id, draft)) = &self.account_ui.table.rename
+                    && self.account_ui.name_taken(id, draft)
+                {
+                    return iced::widget::operation::focus(table::rename_id())
+                        .map(cosmic::Action::App);
+                }
                 let Some((id, draft)) = self.account_ui.table.rename.take() else {
                     return Task::none();
                 };
@@ -2451,7 +2455,8 @@ impl Cagents {
                         .account_ui
                         .account(&id)
                         .is_some_and(|state| state.account.can_forget());
-                    return iced::widget::operation::focus(
+                    // One that is archived first has its chats counted.
+                    let focus = iced::widget::operation::focus(
                         dialog_ui::Question::ForgetHome.initial_focus_if(
                             removable,
                             table::forget_cancel_id(&id),
@@ -2459,6 +2464,7 @@ impl Cagents {
                         ),
                     )
                     .map(cosmic::Action::App);
+                    return Task::batch([focus, self.count_saved_chats(id)]);
                 }
                 Task::none()
             }
@@ -2468,7 +2474,80 @@ impl Cagents {
                     .map(cosmic::Action::App),
                 None => Task::none(),
             },
-            Action::RemoveConfirm(id) => self.remove_account(id),
+            Action::RemovalPlanned { id, result } => {
+                let table = &mut self.account_ui.table;
+                if table.confirm_remove.as_ref() == Some(&id) {
+                    table.confirm_chats = match result {
+                        Ok(plan) => table::SavedChats::Counted(plan.conversations),
+                        Err(error) => {
+                            tracing::warn!(%error, "couldn't count an account's saved chats");
+                            table::SavedChats::Unknown
+                        }
+                    };
+                }
+                Task::none()
+            }
+            Action::RemoveCopyTo(target) => {
+                self.account_ui.table.confirm_copy_to = target;
+                Task::none()
+            }
+            Action::RemoveConfirm(id) => {
+                if self
+                    .account_ui
+                    .account(&id)
+                    .is_some_and(|state| state.account.can_archive())
+                {
+                    self.archive_account(id)
+                } else {
+                    self.remove_account(id)
+                }
+            }
+            Action::Archived {
+                id,
+                copied_to,
+                result,
+            } => {
+                self.account_ui.removing.remove(&id);
+                let name = self.account_ui.account(&id).map_or_else(
+                    || "The account".to_owned(),
+                    |state| self.account_ui.display_name(state),
+                );
+                let notice = match result {
+                    Ok(archived) => {
+                        let copied = match (archived.moved, copied_to) {
+                            (0, _) | (_, None) => String::new(),
+                            (count, Some(target)) => format!(
+                                " {} now also on {target}.",
+                                if count == 1 {
+                                    "Its saved chat is".to_owned()
+                                } else {
+                                    format!("Its {count} saved chats are")
+                                }
+                            ),
+                        };
+                        TransientNotice::success(
+                            Raised::Asked,
+                            format!("{name} is signed out and in Archived.{copied}"),
+                        )
+                    }
+                    Err(RequestError::Refused(refusal)) => TransientNotice::warning(
+                        Raised::Asked,
+                        format!(
+                            "{}, so {name} was not removed. Try again in a moment.",
+                            refusal.cause()
+                        ),
+                    ),
+                    // It may be archived with its sign-out unfinished, which
+                    // the list read again below shows.
+                    Err(RequestError::Failed(error)) => TransientNotice::failure(
+                        Raised::Asked,
+                        format!("Couldn't finish removing {name}."),
+                        error,
+                    ),
+                };
+                self.status = Some(notice.with_key(NoticeKey::AccountRemove(id)));
+                self.reload_registry()
+            }
             Action::ArchiveDuplicate(id) => {
                 let Some((key, retained)) = self.account_ui.account(&id).and_then(|account| {
                     Some((
@@ -2490,6 +2569,36 @@ impl Cagents {
                             == expected_retained.as_ref()
                     {
                         registry.archive_duplicate(key, &retained);
+                    }
+                })
+            }
+            Action::ShowArchived(shown) => {
+                self.account_ui.table.archived = shown;
+                Task::none()
+            }
+            Action::Unarchive(id) => {
+                let state = &self.account_ui;
+                let Some((account, key)) = state
+                    .account(&id)
+                    .and_then(|account| Some((account, account.account.registry_key()?)))
+                else {
+                    return Task::none();
+                };
+                if let Some(twin) = state.restored_twin(account) {
+                    let message = format!(
+                        "{} stays archived. {} already uses the same files.",
+                        state.display_name(account),
+                        state.referred_name(twin)
+                    );
+                    self.status = Some(TransientNotice::warning(Raised::Asked, message));
+                    return Task::none();
+                }
+                let expected = state.registry.find(key).cloned();
+                self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
+                    // Nothing to do where another window already restored or
+                    // removed it.
+                    if registry.find(key) == expected.as_ref() {
+                        registry.unarchive(key);
                     }
                 })
             }
@@ -2596,7 +2705,8 @@ impl Cagents {
                     return Task::none();
                 }
                 self.account_ui.table.range = range;
-                self.refresh_forecasts()
+                self.settings.usage_history_days = range.days();
+                Task::batch([self.save_settings_task(false), self.refresh_forecasts()])
             }
         }
     }
@@ -3882,7 +3992,7 @@ impl Cagents {
                     Err(RequestError::Refused(Refusal::Busy)) => {
                         return Message::AccountUi(Action::LoginRefusedBusy(key));
                     }
-                    Err(error) => Outcome::Failed(error.to_string()),
+                    Err(error) => Outcome::Failed(error.to_string().into()),
                 }
             } else {
                 probe::run(account, None, true).await
@@ -4215,8 +4325,9 @@ impl Cagents {
     }
 
     /// Uses the same scoped daemon lifecycle operation on this device and
-    /// remote devices. Managed deletion is unsupported; linked forget keeps
-    /// all files and still requires the daemon's live-owner reservation.
+    /// remote devices. It keeps all files and still requires the daemon's
+    /// live-owner reservation. A managed Claude or Codex account is archived
+    /// instead, by [`Self::archive_account`].
     pub(super) fn remove_account(&mut self, id: AccountId) -> Task<Message> {
         self.remove_account_via(id, remote_lifecycle::<(Registry, Option<String>)>)
     }
@@ -4250,6 +4361,78 @@ impl Cagents {
             Message::AccountUi(Action::Removed {
                 id,
                 result: result.map(Box::new),
+            })
+        })
+    }
+
+    /// Asks the daemon how many saved chats the account being removed has,
+    /// where they are the person's to place.
+    fn count_saved_chats(&mut self, id: AccountId) -> Task<Message> {
+        let table = &mut self.account_ui.table;
+        table.confirm_chats = table::SavedChats::default();
+        table.confirm_copy_to = None;
+        if !self
+            .account_ui
+            .account(&id)
+            .is_some_and(|state| state.account.can_archive())
+        {
+            return Task::none();
+        }
+        cosmic::task::future(async move {
+            let counted = id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                remote_lifecycle(account::remote::Operation::RemovalPlan { id: counted })
+            })
+            .await
+            .map_err(|error| RequestError::Failed(error.to_string()))
+            .and_then(|result| result);
+            Message::AccountUi(Action::RemovalPlanned { id, result })
+        })
+    }
+
+    /// Signs a managed account out and archives it, after copying its saved
+    /// chats where the question says to. Also finishes a sign-out that was
+    /// interrupted, whose chats are copied already.
+    fn archive_account(&mut self, id: AccountId) -> Task<Message> {
+        self.archive_account_via(id, remote_lifecycle)
+    }
+
+    pub(super) fn archive_account_via(
+        &mut self,
+        id: AccountId,
+        request: impl FnOnce(
+            account::remote::Operation,
+        ) -> Result<account::remote::Archived, RequestError>
+        + Send
+        + 'static,
+    ) -> Task<Message> {
+        let table = &mut self.account_ui.table;
+        let asked = table.confirm_remove.as_ref() == Some(&id);
+        let move_to = table.confirm_copy_to.take().filter(|_| asked);
+        table.close_popups();
+        let state = &mut self.account_ui;
+        if state.account(&id).is_none() || !state.removing.insert(id.clone()) {
+            return Task::none();
+        }
+        let copied_to = move_to
+            .as_ref()
+            .and_then(|target| state.account(target))
+            .map(|target| state.referred_name(target));
+        cosmic::task::future(async move {
+            let archived = id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                request(account::remote::Operation::Archive {
+                    id: archived,
+                    move_to,
+                })
+            })
+            .await
+            .map_err(|error| RequestError::Failed(error.to_string()))
+            .and_then(|result| result);
+            Message::AccountUi(Action::Archived {
+                id,
+                copied_to,
+                result,
             })
         })
     }
@@ -4817,6 +5000,22 @@ impl Cagents {
         })
     }
 
+    /// The account new chats were asked to start on, unless its login can't
+    /// be told apart from another's, which a notice then explains.
+    fn account_to_start_on(&mut self, id: &AccountId) -> Option<Account> {
+        let state = self.account_ui.account(id)?;
+        let Some(conflict) = self.account_ui.login_conflict(state) else {
+            return Some(state.account.clone());
+        };
+        let message = format!(
+            "New chats can't start on {}. {}",
+            self.account_ui.referred_name(state),
+            conflict.detail()
+        );
+        self.status = Some(TransientNotice::warning(Raised::Asked, message));
+        None
+    }
+
     /// The per-provider default choices the settings pane offers.
     pub(in crate::app) fn default_account_choices(&self) -> Vec<(Provider, Vec<DefaultChoice>)> {
         let state = &self.account_ui;
@@ -4838,6 +5037,8 @@ impl Cagents {
                         .map(|account| DefaultChoice {
                             id: account.id.clone(),
                             label: state.display_name(account),
+                            standing: state
+                                .choice_standing(account, self.settings.account_usage_display),
                             selected: !state.registry.automatic(provider)
                                 && state.registry.is_default(&account.account),
                         })
