@@ -1790,23 +1790,6 @@ fn a_console_refuses_an_answer_kept_for_later_chats() {
     let terminal = waiting["agent"]["console"]["id"].as_str().unwrap();
     let requests = fixture.cli(&["agent", "requests", agent]);
     let request = requests["requests"][0]["id"].as_str().unwrap();
-    let answer = |action: &str, shown: &str| {
-        fixture.cli(&[
-            "terminal",
-            "write",
-            terminal,
-            &format!("/answer {request} {action}\n"),
-        ]);
-        fixture.cli(&[
-            "terminal",
-            "wait",
-            terminal,
-            "--text",
-            shown,
-            "--timeout",
-            "10",
-        ]);
-    };
     fixture.cli(&[
         "terminal",
         "wait",
@@ -1816,10 +1799,25 @@ fn a_console_refuses_an_answer_kept_for_later_chats() {
         "--timeout",
         "10",
     ]);
-    answer("proceed_always", "is kept for later chats");
+    fixture.cli(&[
+        "terminal",
+        "write",
+        terminal,
+        &format!("/answer {request} proceed_always\n"),
+    ]);
+    fixture.cli(&[
+        "terminal",
+        "wait",
+        terminal,
+        "--text",
+        "is kept for later chats",
+        "--timeout",
+        "10",
+    ]);
     let still = fixture.cli(&["agent", "requests", agent]);
     assert_eq!(still["requests"][0]["id"], request, "{still}");
-    answer("proceed_once", "Turned on debugging in config.toml.");
+    // The command it names instead works.
+    fixture.cli(&["agent", "answer", agent, request, "proceed_always"]);
     let completed = fixture.wait(&["agent", "wait", run, "--timeout", "10"], 0);
     assert_eq!(completed["run"]["state"], "Succeeded", "{completed}");
 }

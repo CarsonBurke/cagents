@@ -752,23 +752,27 @@ pub fn outlasts_chat(action: &chat::Choice) -> bool {
     {
         return true;
     }
+    let says_always = [&action.id, &action.label]
+        .iter()
+        .any(|words| words.to_ascii_lowercase().contains("always"));
     let ends_with_it = matches!(
         action.id.as_str(),
         "allow_session" | "acceptForSession" | "grant-session" | chat::ALLOW_TOOL_IN_CHAT
-    ) || matches!(
-        // An ACP agent words its own options, and these say which kind one is.
-        action.description.as_str(),
-        chat::ACP_ALLOW_ONCE_DESCRIPTION | chat::ACP_REJECT_ONCE_DESCRIPTION
-    ) || action.label.ends_with(chat::FOR_THIS_CHAT)
+    ) || !says_always
+        && matches!(
+            // An ACP agent words its own options, and these say which kind one is.
+            // One it calls "always" isn't taken at that word.
+            action.description.as_str(),
+            chat::ACP_ALLOW_ONCE_DESCRIPTION | chat::ACP_REJECT_ONCE_DESCRIPTION
+        )
+        || action.label.ends_with(chat::FOR_THIS_CHAT)
         || matches!(
             action.label.as_str(),
             "Allow once" | "Allow for session" | "Grant for session"
         );
     !ends_with_it
         && (LASTING_ACTIONS.contains(&action.id.as_str())
-            || [&action.id, &action.label]
-                .iter()
-                .any(|words| words.to_ascii_lowercase().contains("always"))
+            || says_always
             || LASTING_WORDS
                 .iter()
                 .any(|words| action.label.starts_with(words))

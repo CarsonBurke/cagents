@@ -6018,6 +6018,42 @@ fn a_person_approving_a_limited_agent_s_child_leaves_the_child_with_it() {
             .unwrap()
     );
 
+    // The person answers another agent's child from the CLI too, as a console
+    // that refuses an answer tells them to. Another agent can't.
+    let followup = submit(
+        &host,
+        &lead,
+        Submit {
+            name: None,
+            destination: Destination::Existing(child.agent.id),
+            prompt: "ASK_PERMISSION from the CLI".into(),
+            idempotency_key: "from-the-cli".into(),
+        },
+    )
+    .unwrap();
+    let asked = pending(&host, &lead, child.agent.id);
+    let [asked] = asked.as_slice() else {
+        panic!("{asked:?}")
+    };
+    let answer = |authority: Authority| {
+        process(
+            &host,
+            authority,
+            Operation::Control {
+                agent: child.agent.id,
+                command: Control::Answer {
+                    request_id: asked.id.clone(),
+                    action: "allow".into(),
+                    answers: Vec::new(),
+                },
+            },
+        )
+    };
+    let refused = answer(agent_authority(&host, child.agent.id)).unwrap_err();
+    assert!(refused.contains("does not own the agent"), "{refused}");
+    answer(Authority::default()).unwrap();
+    assert_eq!(settled(&host, followup.run.id).state, State::Succeeded);
+
     // The agent still answers and refuses its child's next request itself.
     let followup = submit(
         &host,
@@ -6050,7 +6086,7 @@ fn a_person_approving_a_limited_agent_s_child_leaves_the_child_with_it() {
     assert_eq!(settled(&host, followup.run.id).state, State::Succeeded);
     assert_eq!(
         std::fs::read_to_string(root.join("decisions")).unwrap(),
-        "allow\ndeny\n"
+        "allow\nallow\ndeny\n"
     );
 }
 
@@ -6667,8 +6703,8 @@ fn an_owner_answers_and_interrupts_only_its_own_active_run() {
     .unwrap_err();
     assert!(error.contains("no active run"), "{error}");
 
-    // Once a person takes the agent over, the question its next turn raises
-    // is theirs, though its owner may still see it.
+    // Once a person takes the agent over, its turns are theirs to stop. Its
+    // owner may still see the question the next one raises.
     let followup = submit(
         &host,
         &owner,
@@ -6687,34 +6723,15 @@ fn an_owner_answers_and_interrupts_only_its_own_active_run() {
         .unwrap()
         .claim_agent_interaction(agent, None)
         .unwrap();
-    for command in [
-        answer(&asked[0].id, "deny", Vec::new()),
-        Control::Interrupt {
-            including_subagents: false,
-        },
-    ] {
-        let error = control(command).unwrap_err();
-        assert!(error.contains("took this agent over"), "{error}");
-    }
+    let error = control(Control::Interrupt {
+        including_subagents: false,
+    })
+    .unwrap_err();
+    assert!(error.contains("took this agent over"), "{error}");
     assert_eq!(pending_requests(&host, agent), asked);
     assert_eq!(status(&host, &owner, agent).unwrap().1.id, followup.run.id);
-    // The person answers it at the agent's own controls.
-    let (agent_record, _) = status(&host, &owner, agent).unwrap();
-    let handle = host
-        .lock()
-        .unwrap()
-        .chats
-        .get(&agent_record.session.as_ref().unwrap().id())
-        .unwrap()
-        .handle()
-        .clone();
-    handle
-        .command(Command::Answer {
-            request_id: asked[0].id.clone(),
-            action: "deny".into(),
-            answers: Vec::new(),
-        })
-        .unwrap();
+    // The person answers it, since this owner is one.
+    control(answer(&asked[0].id, "deny", Vec::new())).unwrap();
     assert_eq!(settled(&host, followup.run.id).state, State::Succeeded);
     assert_eq!(
         std::fs::read_to_string(root.join("decisions")).unwrap(),

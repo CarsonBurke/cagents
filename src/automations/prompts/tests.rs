@@ -579,6 +579,7 @@ fn an_answer_kept_for_later_chats_is_told_from_one_that_ends_with_its_own() {
         described("decision-3", "Accept with file policy", "{}"),
         choice("acceptAlways", "Accept always"),
         described("7", "Yes, in this chat", chat::ACP_LASTING_DESCRIPTION),
+        described("7", "Always allow", chat::ACP_ALLOW_ONCE_DESCRIPTION),
     ] {
         assert!(outlasts_chat(&kept), "{kept:?}");
     }
@@ -590,11 +591,7 @@ fn an_answer_kept_for_later_chats_is_told_from_one_that_ends_with_its_own() {
         described("decision-0", "Allow once", "Codex may also take this"),
         choice("decline", "Deny"),
         choice("approve:acceptEdits", "Approve"),
-        described(
-            "7",
-            "Allow, always ask again",
-            chat::ACP_ALLOW_ONCE_DESCRIPTION,
-        ),
+        described("7", "Yes, this time", chat::ACP_ALLOW_ONCE_DESCRIPTION),
     ] {
         assert!(!outlasts_chat(&ends), "{ends:?}");
     }

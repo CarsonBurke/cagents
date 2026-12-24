@@ -4006,17 +4006,21 @@ fn owned_provider(
     id: AgentId,
 ) -> Result<(Agent, Run, chat::runtime::Handle), String> {
     let (agent, run) = status(host, authority, id)?;
+    let handle = open_provider(host, &agent)?;
+    Ok((agent, run, handle))
+}
+
+/// The live provider of `agent`, which must be open.
+fn open_provider(host: &SharedHost, agent: &Agent) -> Result<chat::runtime::Handle, String> {
     if agent.closed {
         return Err("The agent is closed".into());
     }
     let Some(HostedSession::Chat(session)) = &agent.session else {
         return Err("The agent has no live provider to control".into());
     };
-    let handle = host
-        .chat_presentation()
+    host.chat_presentation()
         .non_completed_handle_for_process(session)
-        .ok_or_else(|| no_live_provider(host, session))?;
-    Ok((agent, run, handle))
+        .ok_or_else(|| no_live_provider(host, session))
 }
 
 /// Why nothing can control the provider of `session`. That of a held agent
@@ -4177,6 +4181,12 @@ fn noting_withdrawn(error: String, withdrawn: usize) -> String {
 /// still wait on a decision. The owner may still turn that down, since a
 /// refusal authorizes no work, but approving it needs an active run.
 ///
+/// The person answers any agent's request, whoever started it and whether or
+/// not they took it over, as they do in its pane: a console refuses what is
+/// kept for later chats and sends them here. The daemon proves who they are,
+/// since a process it hosts can't connect without its session's authority
+/// unless the person typed it in a shell of theirs.
+///
 /// The requests still waiting come back, with what an interrupt did to the
 /// agent's queue.
 fn control(
@@ -4187,15 +4197,26 @@ fn control(
 ) -> Result<(Vec<chat::Request>, Interrupted), String> {
     use crate::agent_execution::Control;
     let mut interrupted = Interrupted::default();
+    let by_person =
+        matches!(command, Control::Answer { .. }) && caller_ceiling(host, authority)?.is_none();
     // Ownership first, so a caller cannot make the daemon keep a gate for an
     // agent it does not own.
-    status(host, authority, id)?;
+    let standing = || match by_person {
+        true => {
+            let registry = registry(host)?;
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            Ok((registry.agent(id)?, registry.standing_agent_run(id)?))
+        }
+        false => status(host, authority, id),
+    };
+    standing()?;
     let gate = agent_gate(host, id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
-    if registry(host)?
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_is_interactive(id)?
+    if !by_person
+        && registry(host)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_is_interactive(id)?
     {
         return Err("A person took this agent over; its controls are theirs".into());
     }
@@ -4215,7 +4236,10 @@ fn control(
     };
     // With no provider live to interrupt, the interrupt still withdraws
     // what the owner queued behind the run it ended.
-    let (agent, run, handle) = match owned_provider(host, authority, id) {
+    let (agent, run, handle) = match standing().and_then(|(agent, run)| {
+        let handle = open_provider(host, &agent)?;
+        Ok((agent, run, handle))
+    }) {
         Ok((agent, run, handle)) => (agent, run, Some(handle)),
         Err(_) if forgone => {
             let (agent, run) = status(host, authority, id)?;
@@ -4790,8 +4814,11 @@ fn console(
                     .find(|request| request.id == *request_id)
                     .ok_or_else(|| format!("No pending request {request_id}"))?;
                 if answer_outlasts_chat(request, action) {
+                    use crate::pull_request_signals::shell_quote;
                     return Err(format!(
-                        "The answer {action} is kept for later chats too, so it can't be given in this console. Choose one that ends with this chat, or run `cagents agent answer {id} {request_id} {action}` in a terminal you opened yourself."
+                        "The answer {action} is kept for later chats too, so it can't be given in this console. Choose one that ends with this chat, or run `cagents agent answer {id} {} {}` in a terminal you opened yourself.",
+                        shell_quote(request_id),
+                        shell_quote(action),
                     )
                     .into());
                 }
