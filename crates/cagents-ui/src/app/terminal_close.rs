@@ -653,9 +653,13 @@ impl Cagents {
     pub(super) fn queue_card_close_behind_question(&mut self, card: CardId, unasked: bool) {
         self.queue_card_close(card, unasked);
         let me = self.pane_name(card);
+        let asked = self
+            .chat_close_asking()
+            .and_then(|chat| self.notice_pane_name(chat))
+            .unwrap_or_else(|| "the chat that is closing".to_owned());
         self.report_close_waiting(
             card,
-            format!("{me} closes once you answer the question about the chat that is closing."),
+            format!("{me} closes once you answer the question about {asked}."),
         );
     }
 
