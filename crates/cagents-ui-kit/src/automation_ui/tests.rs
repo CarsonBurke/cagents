@@ -2017,6 +2017,29 @@ fn the_section_tabs_count_the_proposals_waiting_for_approval() {
     );
 }
 
+/// A proposal is known by its repository's Git directory, which nobody opened:
+/// its row names the project's folder, as the rest of the page does.
+#[test]
+fn a_proposal_names_its_projects_folder() {
+    let mut state = State {
+        list_status: ListStatus::Loaded,
+        ..Default::default()
+    };
+    state.set_pending_requests(
+        &[crate::automations::ProposalSummary {
+            id: Uuid::from_u128(55),
+            revision: 4,
+            repository: std::path::PathBuf::from("/fixture/project/.git"),
+            name: "Weekday recap".into(),
+        }],
+        0,
+    );
+    let outline = Outline::of(&state, 900.0, 700.0);
+    outline.text("Weekday recap");
+    outline.text("/fixture/project");
+    assert!(!outline.says(".git"));
+}
+
 #[test]
 fn refreshing_with_an_automation_open_reads_the_list_it_and_its_newest_runs() {
     use crate::automations::FiringState;

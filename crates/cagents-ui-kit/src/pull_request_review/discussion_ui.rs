@@ -2049,9 +2049,6 @@ impl State {
                 && !unread;
             let submit = (enabled && !drafting && !empty_comment && !reading)
                 .then_some(Action::PrepareSubmit);
-            if own {
-                rows.push(design::caption("GitHub allows comments on your own pull request, but not approval or requests for changes.").into());
-            }
             let editor =
                 crate::ui_controls::field::editor("Review summary", &self.discussion.summary)
                     .id(self.question_ids.summary.clone())

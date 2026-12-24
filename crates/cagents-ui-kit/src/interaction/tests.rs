@@ -1639,6 +1639,32 @@ fn a_control_inside_without_a_tip_to_show_leaves_the_rows_open() {
     }
 }
 
+/// A menu's control with the pointer resting on it puts its tip away when a
+/// shortcut opens the menu, and shows it again once the menu has closed.
+#[test]
+fn a_menus_control_shows_no_tip_over_its_open_menu() {
+    let control = |open: bool| {
+        menu_tooltip_above(
+            cosmic::widget::button::text("Default").on_press(1u8),
+            "Choose permissions",
+            open,
+        )
+    };
+    let mut tips = Tips::new(control(false));
+    tips.point(tips.node.bounds().center());
+    tips.frame(2 * TOOLTIP_DELAY);
+    assert_eq!(tips.shown(), [true], "while the menu is closed");
+
+    tips.rebuild(control(true));
+    tips.frame(4 * TOOLTIP_DELAY);
+    assert_eq!(tips.shown(), [false], "while it is open");
+
+    tips.rebuild(control(false));
+    tips.frame(5 * TOOLTIP_DELAY);
+    tips.frame(8 * TOOLTIP_DELAY);
+    assert_eq!(tips.shown(), [true], "once it has closed");
+}
+
 /// A focused control that a rebuilt view disables keeps focus, and puts
 /// its tip away: it offers what the control can't do now (#5845).
 #[test]

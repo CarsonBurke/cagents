@@ -1063,6 +1063,21 @@ pub fn tooltip_above<'a, Message: 'a>(
     tooltip_positioned(content, label, TipPlacement::Above)
 }
 
+/// [`tooltip_above`] for the control of a menu that opens above it too, such
+/// as a composer footer's picker. While the menu is `open` there is no tip,
+/// which would be drawn over the menu's choices.
+pub fn menu_tooltip_above<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<TipBody<'a>>,
+    open: bool,
+) -> Element<'a, Message> {
+    if open {
+        tipless_tooltip(content)
+    } else {
+        tooltip_above(content, label)
+    }
+}
+
 /// Like [`tooltip_above`], but builds its body on demand while open and
 /// refreshes it only when `generation` advances. Used by live status
 /// indicators that redraw without rebuilding the window's view.

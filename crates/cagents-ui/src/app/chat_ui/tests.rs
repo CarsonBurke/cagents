@@ -27146,6 +27146,19 @@ fn a_chat_with_no_conversation_to_return_to_opens_its_provider_cli() {
     }
 }
 
+/// Only a chat that came from a terminal has one to return to. One that
+/// began as a chat offers to open it in a terminal, named or not.
+#[test]
+fn a_chat_that_never_was_a_terminal_offers_to_open_one() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    assert_eq!(app.chat_switch_label(card), "Open in terminal");
+    let runtime = chat_runtime_mut(&mut app, card);
+    let recipe = runtime.session.launch.recipe.clone();
+    runtime.session.terminal = Some(Box::new(crate::app::fresh_terminal_session(recipe)));
+    assert_eq!(app.chat_switch_label(card), "Return to terminal");
+}
+
 /// A failed card whose conversation the provider did name goes back to
 /// that conversation in its CLI, but never beside an actor that might
 /// still be holding it.
@@ -27163,7 +27176,7 @@ fn a_failed_chat_with_a_known_conversation_resumes_it_in_its_cli() {
         };
         session.launch.session_id = Some(KNOWN_THREAD.into());
         let resume = session.launch.terminal_recipe().unwrap();
-        assert_eq!(app.chat_switch_label(card), "Return to terminal");
+        assert_eq!(app.chat_switch_label(card), "Open in terminal");
         let _ = app.update(Message::ChatUi(Action::Switch(card)));
         assert!(errors(&app).is_empty(), "{:?}", errors(&app));
         let (target, plan) = local_return(&app);

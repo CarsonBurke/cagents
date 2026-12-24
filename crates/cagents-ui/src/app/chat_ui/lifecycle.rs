@@ -2743,16 +2743,17 @@ impl Cagents {
     pub(in crate::app) fn chat_switch_label(&self, card: CardId) -> &'static str {
         match self.card_state(card).map(|state| &state.kind) {
             Some(CardKind::Chat(session)) => {
-                let named = match self.cards.get(&card) {
-                    Some(CardRuntime::Chat(runtime)) => {
+                let (named, session) = match self.cards.get(&card) {
+                    Some(CardRuntime::Chat(runtime)) => (
                         runtime.session.launch.session_id.is_some()
-                            || runtime.snapshot.session_id.is_some()
-                    }
-                    _ => session.launch.session_id.is_some(),
+                            || runtime.snapshot.session_id.is_some(),
+                        &runtime.session,
+                    ),
+                    _ => (session.launch.session_id.is_some(), session),
                 };
-                // A conversation the provider never named has no terminal to
-                // go back to, only a place to open one.
-                if named {
+                // A chat that never was in a terminal, or that the provider
+                // never named, has none to go back to, only one to open.
+                if named && session.terminal.is_some() {
                     "Return to terminal"
                 } else {
                     "Open in terminal"

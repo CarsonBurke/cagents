@@ -95,7 +95,7 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
 
 ### Open terminals, chats and other panes
 
-- Each worktree has a horizontal strip of panes: terminals, native chats,
+- Each worktree has a horizontal strip of panes: terminals, chats,
   editors, repository views, and browsers. A tab strip contains only its
   selected worktree or channel. A **pane** is one independently focused surface;
   editor **tabs** select files within an editor pane.
@@ -108,18 +108,18 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   showing **Files** to pick one from. **New editor** is also in
   the command palette, and on a worktree with nothing open.
 - **Clone focused pane** (`Ctrl+Shift+D`) opens another pane of the same kind:
-  terminals launch a separate process, native chats start a separate
+  terminals launch a separate process, chats start a separate
   chat, and browser and repository panes open at the same location.
   Clones never share the original process or chat.
 - **Rename focused pane** (`F2`) gives a pane and its tab a name of your own.
-- Editor tabs use the ceditor mark; recognized agent terminals and native chats
-  use their provider's mark. Antigravity (`agy`) and Muse run as native chats
+- Editor tabs use the ceditor mark; recognized agent terminals and chats
+  use their provider's mark. Antigravity (`agy`) and Muse run as chats
   too.
 
 ### Group chats in channels
 
 - **New channel** (`Ctrl+Shift+G`, or the channel-plus button on a project header)
-  starts an independent native chat in the project's main worktree.
+  starts an independent chat in the project's main worktree.
   Channels have their own sidebar rows and panes. A channel holds the chats
   opened while it was selected, and its row shows how many when there is more
   than one.
@@ -259,12 +259,12 @@ These act only while the experiment they name is on:
 | Put the focused channel or pane row, or else the focused pane, in workspace slot 1–9 (`workspace_view`) | `Alt+Shift+1` through `Alt+Shift+9` | `Cmd+Option+1` through `Cmd+Option+9` |
 | Open a channel or pane row in a new workspace slot (`workspace_view`) | Middle-click, `Ctrl+Enter` on the focused row, or **Open in new slot** in its menu | Middle-click, or **Open in new slot** in its menu |
 
-Workspace, native chat, and review shortcuts are configurable; see
+Workspace, chat, and review shortcuts are configurable; see
 [Configuration](configuration.md#keyboard-shortcuts).
 
 ### Shortcuts by where you are
 
-The chat selection shortcuts apply to the focused native chat. Opened with one,
+The chat selection shortcuts apply to the focused chat. Opened with one,
 or with Enter on its control, a picker takes the keyboard: use Up/Down or
 Tab/Shift+Tab to choose an account or permissions, Enter to select, and Escape
 to close. The model picker, and an account picker listing more than three
@@ -1502,9 +1502,9 @@ finishes. Agents may read plans, but only you can remove a worktree.
 `cagents ui` activates the primary window.
 
 New windows copy the window they came from once, then keep their own selection, pane
-widths, inspector, and scroll positions. Terminal and native-chat sessions are
+widths, inspector, and scroll positions. Chats and terminals are
 owned by the daemon, so input and explicit process closure affect every window
-showing that session. Closing a window leaves its processes running.
+showing that chat or terminal. Closing a window leaves its processes running.
 
 ## Scheduled automations
 
@@ -2179,7 +2179,7 @@ cannot be resumed. An unresponsive daemon is never restarted automatically.
 The daemon delivers alerts even with every window closed. Clicking one opens its
 owning window and selects the session. Review-request alerts bring their window
 forward while preserving the current pane; open the review explicitly from
-**Pull requests**. Native chats use explicit provider turn
+**Pull requests**. Chats use explicit provider turn
 outcomes. Terminal Codex sessions use main CLI rollout completion/cancellation
 records; Claude sessions use their exact main transcript's `end_turn` and
 PID-scoped waiting state. Unsupported providers or log formats remain activity
@@ -2370,13 +2370,13 @@ channel, or the command of the same name in the command palette. Search by
 chat title, provider, project path, or account. Use the arrow keys and
 Enter, or click a chat to open it.
 
-The picker includes saved native chats that were closed in an earlier run and
+The picker includes saved chats that were closed in an earlier run and
 chat history from the configured Claude, Codex, and OMP accounts. It
 keeps the exact chat, original account, and working directory; an
 already-open chat takes you to its existing pane. A chat whose
 agent has ended in a terminal pane continues in chat in that pane's place, as
 **Switch to chat** on the pane does. Claude's terminal
-resume picker excludes SDK sessions, so use this picker for native Claude chats.
+resume picker leaves these chats out, so use this picker for them.
 Closing a pane does not delete its saved chat.
 
 If the folder a Claude chat ran in is gone, the chat opens to
@@ -2635,12 +2635,12 @@ work clears it until the chat settles again. Imported history whose
 completion time is unknown has no marker. This time records completion, not a
 guarantee that a provider's prompt cache remains available.
 
-See [native chat provider parity](native-chat-parity.md) for the supported
+See [chat provider parity](native-chat-parity.md) for the supported
 operations and remaining provider-specific differences.
 
 ## Dictation
 
-Speak messages directly into a native chat composer without sending audio off
+Speak messages directly into a chat's composer without sending audio off
 your machine. Speech recognition runs locally in the companion `cagents-dictate`
 helper, which starts when you dictate. The microphone stops when you do. The
 helper stays ready for two minutes, using about 900 MB of memory, and then exits.
@@ -2803,7 +2803,7 @@ Proxy, certificate, and generic cloud variables remain available to the agent's
 tools. Provider settings files, credential helpers, and administrator policies
 remain user-controlled. This policy does not rewrite those settings or an
 already-running chat. If a terminal later exports an excluded variable,
-switching it to native chat refuses before stopping the CLI. Recovery retains
+switching it to chat refuses before stopping the CLI. Recovery retains
 the recorded account selection; choose the provider's own login (such as **Codex's own login**) to
 inherit credentials.
 
@@ -2848,7 +2848,7 @@ separate stable Oh My Pi from Stencil's official release service. It requires
 `curl` on the daemon's PATH. Put the printed directory first on your login
 shell's PATH to select the managed copy. Each launch uses the native resources
 for its selected version. Native resource caches stay with their versions. A
-new native chat reads its model list from the version it starts.
+new chat reads its model list from the version it starts.
 
 Run `cagents provider update omp` to check immediately. Scheduled updates also
 require `update.auto: true` in Oh My Pi's global settings. Managed updates
@@ -2864,11 +2864,13 @@ including the Claude Code and Oh My Pi copies you installed separately.
 
 Supported OMP, Claude, Codex, Antigravity and Muse terminal sessions offer
 **Switch to chat**,
-and the New tab menu starts a native chat without a terminal.
+and the New tab menu starts a chat without a terminal.
 The focused tab has a switch button next to its close control; the same action
-is in its context menu. **Return to terminal** resumes an existing chat
-in the provider's TUI. **Open in terminal** starts the selected provider's CLI
-when the chat has not started, preserving its account and permission settings.
+is in its context menu. **Return to terminal** resumes a chat that came
+from a terminal in the provider's TUI. A chat that never was in one offers
+**Open in terminal** instead, which resumes it there the same way, or starts
+the selected provider's CLI when the chat has not started, preserving its
+account and permission settings.
 
 The switch uses the provider's exact chat identity, never terminal-text
 scraping, a most-recent-session lookup, or a fork, and there is no
@@ -3256,7 +3258,7 @@ preserving the original line wrapping and column coordinates.
   can't tell it from one that would have finished.
 - OMP status comes from its terminal-title lifecycle, Codex from its local
   shared-daemon API, Claude from `agents --json` for the detected CLI and
-  account, and native chats from provider protocol events. When evidence is
+  account, and chats from provider protocol events. When evidence is
   unsupported or unavailable, status stays unknown; output volume alone never
   counts as working.
 - Status queries are bounded, cached, run outside the terminal input loop, and

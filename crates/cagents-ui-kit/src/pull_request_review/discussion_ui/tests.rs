@@ -2183,6 +2183,30 @@ fn review_popover_is_disclosed_on_demand_and_closing_it_drops_a_confirmation() {
     );
 }
 
+/// On your own pull request the popover says once, beside the choices it
+/// greys, that you can only comment, and on another's not at all.
+#[test]
+fn a_review_of_your_own_pull_request_says_once_what_you_cannot_do() {
+    for own in [true, false] {
+        let mut state = ready();
+        state.context.as_mut().unwrap().viewer_is_author = own;
+        drop(state.update_discussion(Action::ToggleReview));
+        let texts = crate::pull_request_review::tests::element_texts(state.review_popup_for_test());
+        let said: Vec<_> = texts
+            .iter()
+            .filter(|text| text.contains("your own pull request"))
+            .collect();
+        if own {
+            assert_eq!(
+                said,
+                ["You can’t approve or request changes on your own pull request."]
+            );
+        } else {
+            assert!(said.is_empty(), "{said:?}");
+        }
+    }
+}
+
 #[test]
 fn a_submitted_review_closes_its_popover_and_resets_the_draft() {
     let mut state = ready();
