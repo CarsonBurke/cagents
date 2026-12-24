@@ -15,8 +15,8 @@ pub(super) struct Commands {
     pub(super) catalog: Catalog,
     /// A read is in flight; another change while it is reads once more
     /// after it, rather than racing it.
-    reading: bool,
-    stale: bool,
+    pub(super) reading: bool,
+    pub(super) stale: bool,
     pub(super) pane: crate::command_ui::State,
 }
 
@@ -143,7 +143,7 @@ impl Cagents {
                     .pane
                     .set_catalog(&self.commands.rows, self.commands.catalog.clone());
                 // An open palette lists the commands as they are now.
-                self.refresh_palette();
+                self.show_read_commands();
                 let reread = if std::mem::take(&mut self.commands.stale) {
                     self.update_commands(Action::Changed)
                 } else {

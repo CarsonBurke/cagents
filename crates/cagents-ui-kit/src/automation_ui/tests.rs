@@ -750,6 +750,98 @@ fn newer_runs_join_the_loaded_history_and_update_last_outcome() {
         [newer.id],
         "a complete page that no longer lists a settled run drops it"
     );
+
+    // A run that joined an open page may have gone unseen, unlike those the
+    // user asks for or comes back to.
+    newer.run = Some(crate::model::RunId::new());
+    let mut refresh = |sequence, returned| {
+        if returned {
+            state.reopened();
+        }
+        state.pending = Some((sequence, Pending::RefreshHistory { scope: None }));
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
+                firings: vec![newer.clone()],
+                next: None,
+            }))),
+        });
+        state.take_listed_runs()
+    };
+    assert!(refresh(3, false).is_empty());
+    assert_eq!(refresh(4, true), newer.run.as_slice());
+    assert!(refresh(5, false).is_empty());
+    state.pending = None;
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::History) else {
+        panic!("history request expected");
+    };
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
+            firings: vec![newer.clone()],
+            next: None,
+        }))),
+    });
+    assert_eq!(state.take_listed_runs(), newer.run.as_slice());
+    assert!(state.take_listed_runs().is_empty());
+}
+
+#[test]
+fn runs_behind_an_open_run_are_seen_once_it_is_closed_after_coming_back() {
+    use crate::automations::{FiringState, HistoryPage};
+    let automation = automation();
+    let mut shown = history_firing(100, FiringState::Succeeded);
+    let mut failed = history_firing(200, FiringState::Failed);
+    shown.automation = automation.id;
+    failed.automation = automation.id;
+    failed.run = Some(crate::model::RunId::new());
+    let detail = RunDetail {
+        chat_detached: false,
+        definition: automation.definition.clone(),
+        firing: shown.clone(),
+        agent: None,
+        run: None,
+    };
+    for (selected, left) in [
+        (None, Action::CloseRun),
+        (None, Action::New),
+        (Some(automation.clone()), Action::CloseRun),
+    ] {
+        let mut state = State {
+            run: Some(detail.clone()),
+            history: vec![shown.clone()].into(),
+            history_status: HistoryStatus::Loaded,
+            ..Default::default()
+        };
+        match selected {
+            Some(selected) => state.selected = Some(selected),
+            None => state.set_section(Section::RunHistory),
+        }
+        state.reopened();
+        // Only the open run is read, so nothing behind it was seen.
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+            panic!("run read expected");
+        };
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::Detail(Box::new(detail.clone())))),
+        });
+        assert!(state.take_listed_runs().is_empty());
+
+        assert!(state.update(left).is_none());
+        state.draft = None;
+        assert!(state.read_owed(), "the runs behind it are read again");
+        let scope = state.selected.as_ref().map(|selected| selected.id);
+        state.pending = Some((90, Pending::RefreshHistory { scope }));
+        state.update(Action::Received {
+            sequence: 90,
+            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
+                firings: vec![failed.clone(), shown.clone()],
+                next: None,
+            }))),
+        });
+        assert_eq!(state.take_listed_runs(), failed.run.as_slice());
+    }
 }
 
 #[test]
@@ -1915,7 +2007,7 @@ fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices(
         for text in [
             "Retained partial result",
             "This result was shortened to keep history bounded.",
-            "Session release pending. New runs cannot start until cleanup finishes.",
+            "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
             "Cancel run",
             "Open agent",
             "Run history",
@@ -6085,6 +6177,64 @@ fn a_run_that_could_not_open_says_why_until_the_next_choice() {
     assert_eq!(state.error.as_deref(), Some(refusal));
     state.update(Action::Browse);
     assert!(state.error.is_none());
+}
+
+#[test]
+fn an_automation_stopped_at_a_run_leads_to_that_run() {
+    let mut stuck = automation();
+    stuck.active_firing = Some(Uuid::new_v4());
+    let shown = |automation: &Automation| {
+        let state = State {
+            selected: Some(automation.clone()),
+            ..Default::default()
+        };
+        buttons(&state, 900.0)
+            .into_iter()
+            .any(|button| button == ("See the run".into(), true))
+    };
+    assert!(!shown(&stuck), "a run that goes on is in the history");
+    stuck.blocked = Some("Its session could not be closed".into());
+    assert!(shown(&stuck));
+    assert_eq!(blocking_run(&stuck), stuck.active_firing);
+    stuck.also_active = vec![Uuid::new_v4()];
+    assert!(!shown(&stuck), "nothing says which of them it is");
+}
+
+#[test]
+fn an_automation_says_why_it_cannot_be_removed_and_how_it_goes_on_after_cleanup() {
+    use crate::automations::LifecycleCause;
+    let mut held = automation();
+    assert_eq!(held_reason(&held, None), None);
+    held.active_firing = Some(Uuid::new_v4());
+    assert!(held_reason(&held, None).unwrap().contains("cancel it"));
+    held.blocked = Some("Its session could not be closed".into());
+    assert!(held_reason(&held, None).unwrap().contains("stopped at"));
+    let cleaning = held_reason(&held, Some(LifecycleCause::PrecheckInterrupted));
+    assert!(cleaning.unwrap().contains("Restarting the computer"));
+
+    let resumes = |blocked: bool, cause| {
+        let mut paused = automation();
+        paused.enabled = false;
+        paused.blocked = blocked.then(|| "Its session could not be closed".into());
+        let state = State {
+            pause_cause: Some(PauseCause {
+                id: paused.id,
+                updated_ms: paused.updated_ms,
+                cause: Some(cause),
+            }),
+            selected: Some(paused),
+            ..Default::default()
+        };
+        Outline::of(&state, 900.0, 700.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text.starts_with("Nothing holds this automation up"))
+    };
+    assert!(resumes(false, LifecycleCause::ReleaseBlocked));
+    assert!(resumes(false, LifecycleCause::RunInterrupted));
+    assert!(resumes(false, LifecycleCause::PrecheckInterrupted));
+    assert!(!resumes(true, LifecycleCause::ReleaseBlocked));
+    assert!(!resumes(false, LifecycleCause::ProjectClosed));
 }
 
 #[test]

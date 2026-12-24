@@ -70,6 +70,11 @@ pub enum Action {
         place: Place,
         result: Result<Option<Queue>, String>,
     },
+    /// A run was asked to stop; the queue is read again as its item changes.
+    Stopped {
+        place: Place,
+        result: Result<(), String>,
+    },
 }
 
 impl Cagents {
@@ -93,6 +98,28 @@ impl Cagents {
             }
             Command::OpenAgent(agent) => {
                 self.handle_chat_ui(chat_ui::Action::OpenAgent(agent.to_string()))
+            }
+            Command::StopRun { automation, firing } => {
+                if self.refuse_workspace_write() {
+                    return Task::none();
+                }
+                let context = super::automation_ui::transport::Context::capture();
+                cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        context
+                            .request(crate::automations::Request::Cancel {
+                                id: automation,
+                                firing,
+                            })
+                            .map(drop)
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        let activity = request_failure::Activity::RunAutomations;
+                        Err(request_failure::Failure::of(activity, error).into_text())
+                    });
+                    Message::Steward(Action::Stopped { place, result })
+                })
             }
         }
     }
@@ -128,7 +155,17 @@ impl Cagents {
                         self.read_steward_queue()
                     }
                 }
-                Err(error) => self.steward_change_failed(place, error),
+                Err(error) => self.steward_change_failed(
+                    place,
+                    "The steward queue couldn’t be changed.",
+                    error,
+                ),
+            },
+            Action::Stopped { place, result } => match result {
+                Ok(()) => self.read_steward_queue(),
+                Err(error) => {
+                    self.steward_change_failed(place, "The run couldn’t be stopped.", error)
+                }
             },
         }
     }
@@ -145,15 +182,17 @@ impl Cagents {
         }
     }
 
-    fn steward_change_failed(&mut self, place: Place, error: String) -> Task<Message> {
+    fn steward_change_failed(
+        &mut self,
+        place: Place,
+        what: &'static str,
+        error: String,
+    ) -> Task<Message> {
         match place {
             Place::Candidates => {
                 self.status = Some(
-                    TransientNotice::warning(
-                        Raised::Asked,
-                        "The steward queue couldn’t be changed.",
-                    )
-                    .with_details(design::failure_cause(&error)),
+                    TransientNotice::warning(Raised::Asked, what)
+                        .with_details(design::failure_cause(&error)),
                 );
             }
             Place::Candidate(visit) => {

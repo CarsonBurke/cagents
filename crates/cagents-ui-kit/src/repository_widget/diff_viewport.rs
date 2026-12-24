@@ -294,6 +294,7 @@ impl RepositoryRuntime {
         if self.blocks_navigation() || self.directory_only || !basis.is_immutable() {
             return Task::none();
         }
+        self.leave_place();
         let path = path.as_path().to_path_buf();
         let old_path = old_path.map(|path| path.as_path().to_path_buf());
         let retained = self
@@ -304,7 +305,13 @@ impl RepositoryRuntime {
             .map(|(_, anchors)| anchors);
         self.retain_viewports();
         self.retain_current_file_history();
+        // What the reader looks for in one file of a review they look for in
+        // the next.
+        let find = self.find_carried_to_next_diff();
         self.push_lsp_close();
+        if let Some(find) = find {
+            self.carry_diff_find(find);
+        }
         self.viewports = retained.unwrap_or_default();
         self.preview_scroll_seen.set(None);
         self.preview_user_scrolled.set(false);
@@ -400,6 +407,9 @@ impl RepositoryRuntime {
         }
         let path = file.path.clone();
         let reopening = self.selected.as_ref().is_some_and(|file| file.path == path);
+        if !reopening || self.committed_selection.is_some() {
+            self.leave_place();
+        }
         // The file actions are the file's: another file's may have no More to
         // hold them, which would keep it open unseen until one does.
         if !reopening {
@@ -413,6 +423,7 @@ impl RepositoryRuntime {
             .and_then(|navigation| navigation.editor)
             .map(|editor| (path.clone(), editor));
         self.pending_fragment = None;
+        self.trail.opening_preview = None;
         self.pending_editor_navigation = place;
         self.pending_line = None;
         self.pending_editor_focus = None;

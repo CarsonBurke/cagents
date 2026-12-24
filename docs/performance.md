@@ -786,6 +786,13 @@ presentation, which the traced phases leave out: working spinners present about
 60 frames a second without redrawing a widget, so frames a second alone says
 little about how much is being rebuilt.
 
+A native session says a screen reader is running, so that its driver can find
+controls by name, and the window then builds its accessibility tree on every
+frame that draws. That was about a third of the traced time here, and a window
+without a screen reader spends none of it. The scene turns it off for every step
+but switching, which finds channels by name; do the same in another scene before
+ranking costs by its `A11y` and `Operate` phases.
+
 ## Launching and opening in a busy workspace
 
 `tests/fixtures/busy-workspace-scene.sh` times what a person waits for in a

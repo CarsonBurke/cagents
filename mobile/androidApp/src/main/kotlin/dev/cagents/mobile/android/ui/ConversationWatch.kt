@@ -80,8 +80,8 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
         }
     }
 
-    /** Where the conversation's sheet was opened from, while it is open. */
-    var sheet by mutableStateOf<SheetFrom?>(null)
+    /** What the message box has opened, while it is open. */
+    var sheet by mutableStateOf<ChatSheet?>(null)
 
     /** Asks the composer's field for focus, as choosing "Commands" does; counts requests. */
     var focusRequests by mutableIntStateOf(0)

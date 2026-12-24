@@ -3281,6 +3281,45 @@ fn an_exited_root_keeps_the_conversation_last_observed() {
     worker.run();
 }
 
+/// An agent closing its conversation is seen in none for a moment, then only
+/// by its command line, which names the one it was started in (#9435).
+#[test]
+fn a_look_that_finds_nothing_does_not_bring_back_the_first_conversation() {
+    let conversation = |id: &str| LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "agy".into(),
+        arguments: vec!["--conversation".into(), id.into()],
+        working_directory: "/".into(),
+        environment: BTreeMap::new(),
+    };
+    let hint =
+        |id| crate::model::agent_recovery::observed_hint_from_launch(&conversation(id)).unwrap();
+    let (mut worker, _events) = capture_worker_for(LaunchRecipe {
+        program: "/bin/sleep".into(),
+        arguments: vec!["5".into()],
+        ..conversation("")
+    });
+    let agent = crate::model::agent_recovery::AgentProcessIdentity { pid: 7, start: 5 };
+    let (first, later) = (
+        hint("45b36806-695e-4c11-a704-bccc3406e757"),
+        hint("5f0f4c3e-0b0b-4b7e-9d1c-3a0f7d1f7a55"),
+    );
+    let source = |shown| {
+        Some(crate::model::agent_recovery::HintSource {
+            process: agent,
+            shown,
+        })
+    };
+    worker.adopt_resume_hint(Some(first.clone()), source(false), false);
+    assert_eq!(worker.resume_hint.as_ref(), Some(&first));
+    worker.adopt_resume_hint(Some(later.clone()), source(true), false);
+    assert_eq!(worker.resume_hint.as_ref(), Some(&later));
+    worker.adopt_resume_hint(None, None, false);
+    assert_eq!(worker.resume_hint, None);
+    worker.adopt_resume_hint(Some(first), source(false), false);
+    assert_eq!(worker.resume_hint, Some(later));
+}
+
 /// A dying root can hold its terminal's foreground after its command line is
 /// gone. This one is never recognized as an agent, and only whether it is
 /// exiting changes.
@@ -3425,6 +3464,22 @@ fn parser_metadata_storm_is_collapsed_before_semantic_delivery() {
         ]
     );
     worker.run();
+}
+
+#[test]
+fn a_program_asking_for_a_notification_rings_the_bell() {
+    for (output, rings) in [
+        ("\x1b]9;Build finished\x07", true),
+        ("\x1b]777;notify;Build;finished\x1b\\", true),
+        // Progress, which is no request to look.
+        ("\x1b]9;4;1;50\x07", false),
+    ] {
+        let (mut worker, events) = capture_worker();
+        worker.process_output(output.as_bytes().to_vec());
+        let rang = events.try_iter().any(|event| event == TerminalEvent::Bell);
+        assert_eq!(rang, rings, "{output:?}");
+        worker.run();
+    }
 }
 
 #[test]
@@ -3814,6 +3869,70 @@ fn frozen_viewport_keeps_the_row_of_an_unresolved_absolute_anchor() {
         read_after_scroll(Some(&pending), TerminalScroll::Lines(-1)),
         live.scroll.offset - omitted - 1
     );
+}
+
+#[test]
+fn a_view_goes_from_prompt_to_prompt() {
+    use super::super::ipc::TerminalScroll::{self, Lines, Prompts};
+    use ghostty_vt::terminal::ScrollViewport;
+
+    let (mut worker, _) = capture_worker();
+    let rows = worker.current_size.rows;
+    let mut output = String::new();
+    for command in 0..3 {
+        output += &format!("\x1b]133;A\x07$ \x1b]133;B\x07run {command}\r\n\x1b]133;C\x07");
+        output += &format!("output of {command}\r\n").repeat(usize::from(rows) * 2);
+        output += "\x1b]133;D;0\x07";
+    }
+    worker.process_output(output.into_bytes());
+    let block = u64::from(rows) * 2 + 1;
+    let bottom = read_worker_viewport(&mut worker, None, rows, false);
+    let maximum = bottom.scroll.max_offset();
+
+    let mut view = None;
+    let mut go = |worker: &mut _, moves: &[TerminalScroll]| {
+        for scroll in moves {
+            view =
+                ViewportAnchor::for_scroll(view.as_deref(), *scroll, maximum, None).map(Arc::new);
+        }
+        let anchor = view.as_ref().unwrap();
+        let offset = read_anchored_viewport(worker, anchor, rows).scroll.offset;
+        (offset, anchor.follows())
+    };
+    assert_eq!(go(&mut worker, &[Prompts(-1)]), (block * 2, false));
+    // Presses between two frames each count.
+    assert_eq!(go(&mut worker, &[Prompts(-1), Prompts(-1)]), (0, false));
+    assert_eq!(go(&mut worker, &[Prompts(-1)]), (0, false), "the first");
+    // Back and at once forward again is where it was, not the bottom.
+    assert_eq!(go(&mut worker, &[Prompts(-1), Prompts(1)]), (0, false));
+    assert_eq!(go(&mut worker, &[Prompts(1)]), (block, false));
+    // So does the wheel, in the order it was turned.
+    assert_eq!(
+        go(&mut worker, &[Prompts(1), Lines(-3)]),
+        (block * 2 - 3, false)
+    );
+    assert_eq!(
+        go(&mut worker, &[Prompts(-1), Lines(-3), Prompts(-1)]),
+        (0, false)
+    );
+    assert_eq!(go(&mut worker, &[Prompts(2)]), (block * 2, false));
+    assert_eq!(
+        go(&mut worker, &[Prompts(1)]),
+        (maximum, true),
+        "past the last is the bottom"
+    );
+
+    // The grid's own view is only lent, wherever it is.
+    for own in [ScrollViewport::Bottom, ScrollViewport::Row(5)] {
+        worker.terminal.scroll_viewport(own);
+        let before = worker.terminal.scrollbar().unwrap().offset;
+        let anchor =
+            Arc::new(ViewportAnchor::for_scroll(None, Prompts(-1), maximum, None).unwrap());
+        let shown = read_anchored_viewport(&mut worker, &anchor, rows);
+        assert_eq!(shown.scroll.offset, block * 2);
+        assert_eq!(worker.terminal.scrollbar().unwrap().offset, before);
+    }
+    worker.run();
 }
 
 #[test]

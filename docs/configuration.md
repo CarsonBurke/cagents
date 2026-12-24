@@ -61,14 +61,39 @@ with a warning and remain in the file until that setting is changed.
 Unsupported schema versions and malformed TOML are
 errors. A file that fails to load is reported when the
 app starts. That session then runs on defaults and does not write the file, so
-your file is not overwritten. To replace a broken file from the app, use
-**Reset all settings** at the end of Settings → About.
+your file is not overwritten.
 
-Each window reads the file when it opens. A save re-reads the file and writes
-only the fields that window changed since its last save, so several windows can
-share the file and edits you make by hand while the app runs are kept. Running
-windows do not pick up hand edits; windows opened afterwards do. If a hand edit
-leaves the file invalid, saves from running windows fail until it is fixed.
+To edit the file, run **Open settings.toml** from the command palette. It makes
+the file from your current settings if there is none.
+
+Open windows pick up what you save to the file, and what other windows save to
+it, without a restart:
+
+- A save from a window re-reads the file and writes only the fields that window
+  changed since its last save, so several windows and your editor can share it.
+- If the file cannot be read, nothing changes in an open window. A notice says
+  what is wrong and on which line, and goes once the file is fixed. Until then
+  windows cannot save; what you changed in one meanwhile is saved after the fix.
+- If only a value cannot be used, that setting stays as the window has it and
+  the rest applies.
+- `sidebar_width`, `inspector_width`, `inspector_fit`, the two
+  `*_pull_request_filter` keys, `expand_description_sections`,
+  `editor_find_options` and `editor_replace_preserve_case` belong to each
+  window. An open window keeps its own, and a new one starts from the file
+  unless it restores a saved layout.
+- A save from a window lays the file out anew, so comments and the order of keys
+  you wrote are lost. It happens whenever cagents keeps something there: a
+  setting changed in the app, a font zoomed, a command run from the palette.
+- Agent permissions and models in the file apply to chats you start afterwards,
+  not to running ones, just as when they are chosen in a chat's menus.
+- Deleting the file changes nothing in open windows. The next save makes it
+  again from the settings of the window that saves.
+
+**Reset all settings**, at the end of Settings → About, first copies the file to
+`settings.toml.bak-` and the date and time, beside it, and says the name. It
+never replaces an earlier copy, and without a copy it does not reset. Values
+from a newer version stay in the new file. To go back, copy the file you want
+over `settings.toml`. cagents does not delete these copies.
 
 ### Example
 
@@ -154,6 +179,9 @@ next_decision = ["Alt+Shift+A"]
 end_chat = []
 previous_decision = ["Alt+Shift+Z"]
 quick_chat = ["Ctrl+Shift+A"]
+go_back = ["Alt+Left"]
+go_forward = ["Alt+Right"]
+go_to_line = ["Ctrl+G"]
 
 [notifications]
 enabled = true
@@ -188,6 +216,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `terminal_scroll_size` | integer | `2` | `1` through `10` lines per mouse-wheel notch. Trackpad scrolling stays proportional |
 | `terminal_cursor_style` | string | `"beam"` | `"application"` uses the cursor shape the program requests. `"block"`, `"beam"`, and `"underline"` override that request |
 | `terminal_theme` | string or table | `"auto"` | `"auto"` follows the application theme: a named app theme such as `"dracula"` uses its own palette, and `"system"`, `"dark"` or `"light"` use the Dark or Light preset to match. Otherwise choose one of the 25 terminal presets (see [Terminal themes](#terminal-themes)). When **Custom** is selected, the file stores the palette here as a `[terminal_theme.custom]` table |
+| `terminal_minimum_contrast` | string | `"standard"` | The least contrast terminal text keeps with its background: `"off"` shows the program's own colors, `"standard"` lifts them to 3:1 and `"high"` to 4.5:1 |
 | `terminal_font_size` | float | `14.0` | `8.0` through `40.0` logical pixels |
 | `terminal_font_family` | string | `""` | Empty for the system monospace font, or a family name of up to 128 bytes that is not only whitespace. The terminal grid needs one character width. A family whose glyph widths differ falls back to the system monospace font |
 | `editor_font_family` | optional string | absent | Follows the terminal family when absent; otherwise a font family of up to 128 bytes |
@@ -197,18 +226,30 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `sidebar_width` | float | `260.0` | `180.0` through `420.0` |
 | `inspector_width` | float | `380.0` | `200.0` through `480.0`. The widest an inspector gets, in a pane with room for it; see [Inspector width](#inspector-width) |
 | `inspector_fit` | table | empty | Widths chosen by dragging an inspector in a narrower pane; see [Inspector width](#inspector-width) |
+| `inspector_open_by_default` | boolean | `true` | Opens each new pane's inspector with it |
+| `inspector_show_work` | boolean | `true` | Lists the pull requests and worktrees a chat worked on in its inspector |
+| `inspector_show_activity` | boolean | `true` | No longer used; kept for older versions sharing the file |
 | `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace every new pane takes beside others (Settings → Appearance → **New panes take**) |
 | `panes_side_by_side` | integer | `6` | `2` through `8`. The most panes **Fit panes to window** lays out across the workspace, and the narrowest **Cycle pane width** preset, one of this many. Fewer fit where a pane would be narrower than 480 logical pixels, so a 2560 px window with the sidebar open fits four |
 | `terminal_scrollback_mib` | integer | `16` | `0` through `1024` MiB, allocated lazily. Applies to terminals started after the change. Legacy line preferences migrate at 1 KiB per requested line, rounded up to MiB; an explicit MiB value wins |
 | `link_open_destination` | string | `"integrated_browser"` | Where an ordinary link click opens: `"integrated_browser"` or `"system_default"` |
 | `link_open_gesture` | string | `"control_click"` | The gesture that always opens a link in the system browser, and a file link in a chat in the file's default application: `"control_click"` or `"control_shift_click"`. The other gesture always opens a link in the in-app browser and a file in the app |
 | `pull_request_open_target` | string | `"review"` | What opening a pull request in the sidebar does: `"review"` opens the in-app review pane, and `"link"` opens the pull request's web page as a link, using the settings above |
+| `pull_request_copy_format` | string | `"number"` | What copying pull requests from an inspector gives: `"number"`, `"link"` or `"markdown"` |
+| `show_mentioned_pull_requests` | boolean | `false` | Also lists pull requests a channel only mentioned |
 | `managed_worktree_directory` | string | `".worktrees/"` | A path that is not blank and has no control characters. It can be absolute or relative to the repository root; an in-checkout destination is excluded clone-locally on creation |
 | `worktree_sort` | string | `"newest"` | `"newest"`, `"oldest"`, or `"alphabetical"`. The main worktree always comes first. Imported worktrees with no known creation date come after dated ones, sorted by path |
 | `sidebar_worktrees` | string | `"hidden"` | How the sidebar shows each project's worktrees: `"grouped"`, `"expanded"`, or `"hidden"`. Hidden lists each open pane under its project instead, and applies to every project whatever its own mode. The sidebar header's **Show worktrees** button switches between hidden and the visible mode last used. Takes effect only with the `sidebar_checkouts` experiment on; while it is off the sidebar lists panes and keeps this value for later |
+| `sidebar_worktrees_when_shown` | string | `"grouped"` | The mode showing worktrees again returns to: `"grouped"` or `"expanded"`. Written by cagents |
+| `sidebar_worktree_overrides.<project>` | string | absent | One project's own mode in place of `sidebar_worktrees`, by the project's ID. Set from the project's menu |
+| `show_worktree_changes_icons` | boolean | `true` | Marks worktrees with uncommitted changes in the sidebar |
+| `sidebar_titles` | string | `"two_lines"` | How the sidebar shows a chat's title that is longer than its row: over a second line (`"two_lines"`), or on one line that fades at its end (`"one_line"`) |
+| `default_worktree_pane` | string | `"native_chat"` | What an empty worktree opens with: `"native_chat"` or `"terminal"` |
+| `default_channel_pane` | string | `"native_chat"` | What an empty channel opens with: `"native_chat"` or `"terminal"` |
 | `editor_auto_save` | boolean | `true` | Saves edited files after a pause. Auto-save stops when there is a conflict or a save error |
 | `editor_wrap_lines` | boolean | `false` | Wraps long lines in the native editor. When it is off, you scroll sideways |
 | `editor_wrap_prose` | boolean | `true` | Wraps Markdown and plain-text (`.txt`, `.text`) files even when `editor_wrap_lines` is off. Code files follow `editor_wrap_lines` only |
+| `diff_hide_unchanged` | boolean | `true` | Folds the unchanged lines between changes in diffs |
 | `expand_description_sections` | boolean | `false` | Whether the sections of a pull request's description start open instead of folded to a line each. The description's **Expand all sections** and **Collapse all sections** button sets it |
 | `editor_find_options` | table | all options `false` | Persisted Find matching options; see the three fields below |
 | `editor_find_options.case_sensitive` | boolean | `false` | Match case in the native editor Find strip |
@@ -217,15 +258,27 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `editor_replace_preserve_case` | boolean | `false` | Preserve upper, lower and title case in plain-text replacements |
 | `editor_syntax_theme` | string | `"auto"` | Syntax colors for editors, diffs and chat code blocks: `"auto"` (follows the app theme: a named theme's palette colors keywords magenta, functions blue, types and builtins cyan, numbers and constants yellow, strings green, invalid code red, and comments in a muted italic; a light `"system"` or `"light"` colors them the same way from the Light terminal preset, and a dark `"system"` or `"dark"` takes Ocean), `"solarized_dark"`, `"mocha"`, `"ocean"`, `"eighties"`, or `"inspired_github"` (`"inspired_git_hub"`, written by earlier versions, is also read) |
 | `confirm_terminal_close` | boolean | `true` | Asks before closing a terminal that has a foreground program or background jobs. An idle shell closes without asking |
+| `confirmations.<question>` | boolean | absent (asks) | `false` stops one routine question: `stop_working_chat`, `delete_channel`, `remove_project` or `delete_sidebar_selection`. Questions about losing work or files always ask |
 | `chat_enter_sends` | boolean | `true` | When on, Enter sends a chat message and Shift+Enter starts a new line. When off, Enter starts a new line and Ctrl+Enter sends |
+| `chat_expand_tool_groups` | boolean | `false` | Shows an agent's grouped tool calls opened instead of folded to a line |
+| `chat_content_fraction` | float | `0.5` | `0.25` through `1.0`. No longer used; kept for older versions sharing the file |
+| `composer_status_bar.*` | boolean | see right | What the bar under a chat's message box shows. `account`, `model`, `permissions` and `context` are on by default; `branch`, `cost` and `schedule` are off |
 | `dictation_model` | optional string | absent (`"parakeet-tdt-0.6b-v3"`) | Catalog ID of the local speech model for [dictation](user-guide.md#dictation) (`"parakeet-tdt-0.6b-v3"` for 25 European languages, or `"parakeet-tdt-0.6b-v2"` for English). Set under **Settings → Chats → Dictation** |
 | `dictation_sends` | boolean | `false` | When on, stopping dictation with the microphone button or `dictate` shortcut sends the message once final words arrive. **Done** and **Escape** always leave the text in the draft. Set under **Settings → Chats → Dictation** |
 | `show_status_bar` | boolean | `true` | Shows the bar at the bottom of the window: what is left on the account the agent in front runs on, any other account in use that is nearly out, and how loaded the device is. Hiding it also stops the usage checks that feed it, unless the Accounts pane is open |
+| `account_usage_display` | string | `"left"` | Whether an account's allowances show what is `"left"` or `"used"` |
+| `context_usage_display` | string | `"used"` | Whether a chat's context shows what is `"used"` or `"left"` |
+| `usage_preview_rows.<provider>` | array of strings | absent | Which of a provider's usage rows the status bar previews. Set from the bar's own menu |
+| `usage_history.<provider>` | boolean | absent | Shows or hides a provider's usage history in Accounts; absent, it shows once there is some |
+| `providers.<provider>` | boolean | absent (on) | `false` turns a provider off, by its command, such as `muse`: cagents neither offers nor checks it |
 | `relaunch_agents_on_upgrade` | boolean | `true` | When a daemon upgrade finds an agent whose conversation cannot be resumed exactly, relaunches it into its provider's resume picker (or a fresh conversation, when it had none yet) instead of refusing the upgrade. Other running jobs still block the upgrade. `cagents daemon prepare-upgrade` and `install.sh --restart-daemon` follow this unless told otherwise; see [Daemon and upgrades](daemon.md#full-daemon-upgrades) |
 | `resume_sessions_after_reboot` | boolean | `false` | After this computer restarts, the first daemon to run, at boot or the first time the app or a `cagents` command starts it, reopens every stopped chat and agent that an earlier boot ran, as `cagents resume --all` would, without waiting for a window; that includes ones already stopped before the restart. Each waits idle for its next message, except agents cut off while they worked, which go on by themselves whether this is on or off ([Results and retries](agent-execution.md#results-and-retries)). One that cannot resume, such as one whose provider's sign-in needs attention, gets a **Did not resume when this computer started** notification naming `cagents resume ID`; the ones it leaves untried, such as chats paired with their provider's terminal, share one. Both follow the **An agent fails or is stopped** notification setting. `cagents resume` lists the ones still stopped, and counts those only the app can resume, which is how to see them on a computer with no window; the app resumes each. Once it has run, a daemon restarted within the same boot, as by an update, resumes nothing by itself; one held back for recovery, or interrupted, leaves it to the next daemon of that boot. Turn on **Reopen chats and agents** under **Settings → General** for the computer the window runs on, or with `cagents daemon boot enable --resume-sessions` (`--no-resume-sessions` turns it off) on the computer it applies to, for example over SSH; the daemon reads it from this file. See [Resume a saved conversation](user-guide.md#resume-a-saved-conversation) |
 | `send_problems_back` | boolean | `true` | When a pull request of work you handed over conflicts with its base branch, fails a check or is refused by a reviewer, tells its agent, which carries on and counts against your usage limit; see [Problems go back to the agent](user-guide.md#problems-go-back-to-the-agent). Set it under **Settings → Projects → Pull requests** for the computer the window runs on; the daemon reads it from this file |
+| `credit_cagents_in_commits` | boolean | `false` | Has agents credit cagents as co-author of the commits they make |
 | `work_stale_after_days` | integer | `7` | Days without a commit, a file change, agent activity or a change to its pull request after which a [Work board](user-guide.md#work-board) card moves to **Stale**. Between 1 and 365; set it under **Settings → Projects → Work**. The daemon reads it from this file too |
 | `candidates_enabled` | boolean | `true` | Offers [candidates](user-guide.md#candidates), your open pull requests and branches in progress as one list to go through. When `false`, the window removes the Candidates view, its header button, its links on worktrees and pull request conversations, the **Open candidates** palette entry and shortcut, and stops reading candidates from the daemon. The `open_candidates` chords then go to any other action you bind them to, and come back when candidates are turned on if they are still free. The `cagents candidates` commands still work. Set it under **Settings → Projects → Work** |
+| `work_pull_request_filter` | string | `"any"` | Which work the Worktrees view lists by its pull request: `"any"`, `"with"` or `"without"` |
+| `candidates_pull_request_filter` | string | `"with"` | The same for the Candidates view |
 | `terminal_keeps_shell_keys` | boolean | `true` | While a terminal has focus, gives the program in it the default shortcuts that shells and terminal programs use too. When `false`, those shortcuts act in cagents. Set it under **Settings → Keyboard**; see [Keys a terminal keeps](#keys-a-terminal-keeps) |
 | `check_for_updates` | boolean | `true` | Looks for a new release at startup, every six hours, and on opening **Settings → About** when the last check is over 15 minutes old. A check that cannot reach the release server is retried with backoff, and About offers **Try again**. With this off, About's **Check for updates** checks on request |
 | `update_providers_automatically` | boolean | `true` | Lets the daemon check enrolled provider CLIs at startup and every four hours. Run `cagents provider status` for the last result |
@@ -234,6 +287,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `lsp_max_sessions` | integer | `8` | Global language-server limit (1–64); idle servers are evicted in least recently used order, active documents are preserved |
 | `language_servers` | array of tables | built-in list | See [Language servers](#language-servers). An empty list turns off language servers |
 | `shortcut_defaults_revision` | integer | `11` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
+| `palette_recents` | array of strings | `[]` | What was last run from the command palette. Written by cagents |
 | `preference_defaults_revision` | integer | `4` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `keyboard_shortcuts.*` | array of strings | shown above | See [Keyboard shortcuts](#keyboard-shortcuts) |
 | `experiments.*` | boolean | absent (off) | Features still being worked out, turned on under **Settings → Experimental**. Each key names one experiment, such as `multi_device_window`, `workspace_view` or `sidebar_checkouts`; turning one off removes its key. A key this version does not offer, from a newer version or a retired experiment, is kept and ignored. See [Experiments](experiments.md) |
@@ -391,8 +445,7 @@ There are 25 dark and light terminal presets. The values are `"dark"`,
 To make your own palette:
 
 1. Add a `[custom_terminal_theme]` table after the top-level keys.
-2. Restart the app.
-3. Choose **Custom** in the terminal color theme dropdown.
+2. Choose **Custom** in the terminal color theme dropdown.
 
 cagents keeps this table when you switch to a preset. On load, this table
 replaces any palette stored under `terminal_theme`, so editing the table
@@ -552,8 +605,9 @@ them back as version 3 the next time it saves.
   `review_previous_file` (Alt+Up), `review_next_unviewed` (Alt+Shift+Down),
   `review_next_change` (Alt+J), `review_previous_change` (Alt+K),
   `fit_panes` (Alt+Shift+W), `toggle_tab_focus` (Ctrl+Shift+M),
-  `next_decision` (Alt+Shift+A), `previous_decision` (Alt+Shift+Z), and
-  `quick_chat` (Ctrl+Shift+A). If another action already uses that chord, the
+  `next_decision` (Alt+Shift+A), `previous_decision` (Alt+Shift+Z),
+  `quick_chat` (Ctrl+Shift+A), `go_back` (Alt+Left), `go_forward` (Alt+Right),
+  and `go_to_line` (Ctrl+G). If another action already uses that chord, the
   existing binding is kept and the new action stays unbound (`[]`) until you
   give it a free chord.
 - **Your bindings:** any binding you set yourself is kept, including an empty
@@ -580,7 +634,9 @@ error and does not fall back to the JSON file.
 - cagents sets the configuration directory to mode `0700` and the settings file
   to mode `0600`.
 - Both must be owned by the effective user.
-- If any component of the path is a symbolic link, cagents rejects the path.
+- If any component of the path is a symbolic link, cagents rejects the path. A
+  `settings.toml` linked from a dotfiles repository is therefore not read, at a
+  start or while windows are open; keep the file itself there.
 - Saves write a temporary file and rename it into place.
 - A `settings.toml.lock` file keeps separate windows from saving at the same
   time.

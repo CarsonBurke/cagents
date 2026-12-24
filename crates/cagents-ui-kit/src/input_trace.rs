@@ -20,7 +20,7 @@ use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, input_method, layout, overlay, renderer,
     widget::{Id, Operation, Tree, operation},
 };
-use cosmic::iced::core::id::IdEq;
+use cosmic::iced::core::id::{IdEq, Internal};
 use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, keyboard, mouse, time::Instant};
 use cosmic::{Element, Renderer, Theme};
 
@@ -83,7 +83,9 @@ impl KeyboardPlace {
 
 static SIDEBAR: LazyLock<Id> = LazyLock::new(|| Id::new("keyboard-place.sidebar"));
 static SIDEBAR_POPOVER: LazyLock<Id> = LazyLock::new(|| Id::new("keyboard-place.sidebar-popover"));
-static INSPECTOR: LazyLock<Id> = LazyLock::new(|| Id::new("keyboard-place.inspector"));
+/// What the ids of inspectors begin with; the pane follows. Several panes show
+/// theirs at once, and an id names one widget in the window.
+const INSPECTOR: &str = "keyboard-place.inspector.";
 
 /// Marks `content` as the sidebar, for [`InputTrace::keyboard`].
 pub fn sidebar<'a, Message: 'static>(
@@ -100,11 +102,24 @@ pub fn sidebar_popover<'a, Message: 'static>(
     cosmic::widget::id_container(content, SIDEBAR_POPOVER.clone()).into()
 }
 
-/// Marks `content` as a pane's inspector, for [`InputTrace::keyboard`].
+/// Marks `content` as the inspector of `pane`, for [`InputTrace::keyboard`].
 pub fn inspector<'a, Message: 'static>(
+    pane: impl std::fmt::Display,
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    cosmic::widget::id_container(content, INSPECTOR.clone()).into()
+    cosmic::widget::id_container(content, Id::new(format!("{INSPECTOR}{pane}"))).into()
+}
+
+/// The place a text field is in when it is in the part of the window marked
+/// `id`.
+fn marked(id: &Id) -> Option<KeyboardPlace> {
+    if matches!(&id.0, Internal::Custom(_, name) if name.starts_with(INSPECTOR)) {
+        return Some(KeyboardPlace::InspectorField);
+    }
+    [&*SIDEBAR, &*SIDEBAR_POPOVER]
+        .into_iter()
+        .any(|part| IdEq::eq(&id.0, &part.0))
+        .then_some(KeyboardPlace::SidebarField)
 }
 
 /// Handed to an operation by a text editor right after it reports itself as a
@@ -138,15 +153,7 @@ impl FindKeyboard {
 
 impl Operation for FindKeyboard {
     fn container(&mut self, id: Option<&Id>, _bounds: Rectangle) {
-        self.entering = id.filter(|_| self.within.is_none()).and_then(|id| {
-            [
-                (&*SIDEBAR, KeyboardPlace::SidebarField),
-                (&*SIDEBAR_POPOVER, KeyboardPlace::SidebarField),
-                (&*INSPECTOR, KeyboardPlace::InspectorField),
-            ]
-            .into_iter()
-            .find_map(|(part, place)| IdEq::eq(&id.0, &part.0).then_some(place))
-        });
+        self.entering = id.filter(|_| self.within.is_none()).and_then(marked);
     }
 
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
@@ -679,13 +686,14 @@ mod tests {
         use cosmic::iced::advanced::{clipboard, widget::operation::focusable::focus};
         use cosmic::widget::{button, column, text_input};
 
-        let ids: [Id; 6] = std::array::from_fn(|_| Id::unique());
+        let ids: [Id; 7] = std::array::from_fn(|_| Id::unique());
         let [
             side_field,
             side_button,
             inspector_field,
             inspector_editor,
             inspector_button,
+            other_inspector_field,
             pane_field,
         ] = &ids;
         let content = cosmic::iced::widget::text_editor::Content::new();
@@ -702,14 +710,21 @@ mod tests {
                     press(side_button).into(),
                 ])),
                 field(pane_field).into(),
-                inspector(column::with_children(vec![
-                    field(inspector_field).into(),
-                    editor.into(),
-                    press(inspector_button).into(),
-                ])),
+                inspector(
+                    "left",
+                    column::with_children(vec![
+                        field(inspector_field).into(),
+                        editor.into(),
+                        press(inspector_button).into(),
+                    ]),
+                ),
+                inspector("right", field(other_inspector_field)),
             ]),
             &trace,
         );
+        // Panics when two widgets have one id: rebuilding the window would
+        // keep the state of only one of them.
+        drop(Tree::new(&window).take_all_named());
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let viewport = Rectangle::with_size(Size::new(400.0, 400.0));
         let mut tree = Tree::new(&window);
@@ -745,6 +760,7 @@ mod tests {
             (inspector_field, KeyboardPlace::InspectorField),
             (inspector_editor, KeyboardPlace::InspectorField),
             (inspector_button, KeyboardPlace::InspectorControl),
+            (other_inspector_field, KeyboardPlace::InspectorField),
             (pane_field, KeyboardPlace::Pane),
         ] {
             assert_eq!(send(id, &chord), place);

@@ -198,6 +198,8 @@ last column.
 | Stage / unstage the open file | `Ctrl+Shift+S` | `Cmd+Shift+S` |
 | Save file | `Ctrl+S` | `Cmd+S` |
 | Make Tab move focus out of file editors, or indent again | `Ctrl+Shift+M` | `Cmd+Ctrl+M` |
+| Go to a line of the open file | `Ctrl+G` | `Cmd+L` |
+| Go back to where you were before a jump / forward again | `Alt+Left` / `Alt+Right` | `Cmd+Ctrl+Left` / `Cmd+Ctrl+Right` |
 
 These act only while the experiment they name is on:
 
@@ -234,10 +236,10 @@ determine which models and permissions are available.
 - Other workspace shortcuts act in a terminal too, such as **Alt+Q** for the
   previous pane, **Alt+W** for its width and **Alt+I** for its inspector.
   **Ctrl+P** and the chat, editor and review shortcuts go to its program.
-- **Ctrl+F** finds in the focused chat transcript, editor or web page, in
+- **Ctrl+F** finds in the focused chat transcript, editor, diff or web page, in
   settings, and on a board. In any other pane, and in a text field in the
-  sidebar or an inspector, it searches projects. The
-  review chords act in pull request and local diff panes.
+  sidebar or an inspector, it searches projects. The review chords act in pull
+  request and local diff panes.
 - Settings from an older version move to the current defaults wherever they
   still hold an old default; shortcuts you changed are kept. See
   [Upgrading older settings files](configuration.md#upgrading-older-settings-files).
@@ -267,7 +269,9 @@ determine which models and permissions are available.
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
   nothing now is left out. Start the search with `>` for actions only, `/` for saved
-  commands, `@` for panes, or `#` for channels and worktrees. **Up** and **Down**, or
+  commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
+  or `:42:7` goes to that line and column of it, and so does its path with them, as
+  a compiler prints it. **Up** and **Down**, or
   **Tab** and **Shift+Tab**, move the highlight while you keep typing;
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
   highlighted saved command.
@@ -1159,8 +1163,17 @@ mark at the row's agent, or `C` on the row, to open its chat and carry on. If
 there is nothing left to do, select the row and press **Mark as done**, and it
 stops saying so. Usage limits show only for chats this window has loaded.
 
+A **bold title** is work you haven't opened since it last changed: since its
+last commit was pushed, or without a pull request, since anything in its branch
+changed. Work an agent filed without a pull request is bold until you open its
+page, and again when the agent updates it. Opening work from this list, or a
+pull request anywhere in cagents, makes its title regular. To do that without
+opening it, select it and press **Mark as read**.
+
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
-its worktree when it has none. `Space` selects the row, holding `Shift` selects
+its worktree when it has none. A pull request opened with `Enter` leaves the
+keyboard on its row while the list is in view beside it, so `↓` and `Enter` go
+on to the next. `Space` selects the row, holding `Shift` selects
 as you move, and `Ctrl+A` selects every row listed. With the mouse, press the
 mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows you select
 stay selected when a filter hides them, but are left alone until they are
@@ -1366,11 +1379,12 @@ nothing.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory with a bounded timeout.
-Exit zero permits the prompt; another exit skips it. Cancellation and timeout
+Exit zero permits the prompt; another exit skips it, however much it prints. Cancellation and timeout
 terminate and reap the precheck's descendants before releasing capacity. An
 uncertain result after daemon loss is recorded as interrupted and never resent
 automatically. Precheck supervision uses two short-lived helper processes per
-active precheck, with at most four prechecks at once.
+active precheck, with at most four prechecks at once. A scheduled run that is due
+while four are running waits for one to end, for up to 15 minutes.
 
 A run that reaches the limit on concurrent agent runs is not failed. It stays
 **Queued** and its details say how many runs hold the slots. It starts when
@@ -1434,8 +1448,8 @@ conversation stays in run history, and in the window while its pane is open.
 **Never** keeps it for as long as it stays open. Changing it keeps the
 automation on. A ready provider still finishing ordinary work retains the run’s
 slot until verified idle. The schedule stays enabled, overlapping occurrences
-are skipped, and the finished prompt is never resent. History shows “session
-release pending” during cleanup. Explicitly pausing the schedule stays effective
+are skipped, and the finished prompt is never resent. History shows
+“Session still closing” during cleanup. Explicitly pausing the schedule stays effective
 after cleanup. Permission requests and uncertain ownership still require attention.
 If you take over the conversation, automatic cleanup and reuse
 stop until ownership is resolved. Closing the automation's conversation does not
@@ -1683,10 +1697,17 @@ automation for one project takes that project's items before one for every
 project does, and each run uses an account as the automation's other runs would.
 An item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
-A run that waits for your answer keeps its place, so with one **At once** the
-next item waits too. Answer it in its chat, or with `cagents agent requests` and
-`cagents agent answer`. While an item waits you can move it or take it off the
-queue; while an agent works on it, stop its run first. The queue is kept when cagents restarts, and no item is
+One marked **Steward and merge** whose run finished without merging its pull
+request says **Finished · not merged**. Once it merges, its work leaves the list,
+and its pull request says **Merged**.
+A run that waits for your answer doesn't count towards **At once**, so one
+question doesn't hold up the items after it; an automation still has at most 8
+runs open. Answer the question in its chat, or with `cagents agent requests` and
+`cagents agent answer`. An item also waits while another agent is working in its
+worktree, or needs you there. A row that waits for more than its turn says
+**held up**, or **no automation on**, and hovering over it says why. While an
+item waits you can move it or take it off the queue; while an agent works on it,
+choose **Stop its run** first. The queue is kept when cagents restarts, and no item is
 given to two runs. An item whose pull request merged or closed before its turn is
 marked finished without a run. Finished items stay listed for 30 days.
 
@@ -1932,6 +1953,10 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   palette offers the same actions. **Ctrl+Space** requests completion; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
+- **Alt+Left**, or the mouse's back button, returns to where you were before a
+  definition, a line or another file took you away, and **Alt+Right** goes forward
+  again. **Ctrl+G**, or a press on the line and column in the toolbar, asks for a
+  line to go to; `:42:7` in the command palette goes to line 42, column 7.
 
 ### Images and diffs in the editor
 
@@ -1949,9 +1974,11 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   **Page Down** move the caret, and select with **Shift**.
 - The changes listed in a chat, and a comparison of two copies of a file, can be
   selected and copied with the pointer in the same way.
-- **Ctrl+F** finds text in a diff, in removed and added lines alike. A line both
-  sides share counts once. A match among folded lines opens just enough of the
-  fold, and a fold says how many matches it still hides.
+- **Ctrl+F** finds text in a diff, a pull request's included, in removed and
+  added lines alike. A line both sides share counts once. A match among folded
+  lines opens just enough of the fold, and a fold says how many matches it still
+  hides. In a pull request, a commit or a branch's changes, the search goes
+  along to the next file you open.
 - Right-click a selection or a line of a diff for the rest. **Copy as patch**
   gives a patch of just those lines, which `git apply` takes on the old
   version. **Copy line reference** gives `path:12-18`, and says `(old)` for
@@ -2238,7 +2265,8 @@ removed but not taken back.
 
 **Stop** also takes back everything waiting, so nothing you wrote before it
 starts work by itself: the messages return to the composer in the order you
-wrote them, above anything typed since, with their attachments. What you write
+wrote them, above anything typed since, with their attachments. A message that
+reads **Sent** is already with the agent and can't be taken back. What you write
 after pressing it goes once the turn has stopped: the composer then says **Send
 once it has stopped**. When the turn is stopped from another window, your phone
 or the command line, the messages stay in the queue. They read **Waits for you
@@ -2702,6 +2730,10 @@ it, and provider session storage remains the source for resumed history.
 - **Ctrl+Shift+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
   navigate matches; the search controls can match case. The current match has
   a stronger highlight than the other matches.
+- **Shift+PageUp** and **Shift+PageDown** scroll by a page, **Shift+Home** and
+  **Shift+End** to either end. **Ctrl+Shift+PageUp** and **Ctrl+Shift+PageDown**
+  go to the previous and next command, in a shell that marks its prompts: fish
+  does so by itself, other shells with their OSC 133 integration.
 - Right-click for copy, paste, select all, clear scrollback and link actions.
   **Shift+Insert** pastes. A multiline paste asks before sending commands to a
   shell unless bracketed paste is active; the confirmation can be disabled in
@@ -2719,6 +2751,9 @@ it, and provider session storage remains the source for resumed history.
   text. Hold Alt to send a drag to the agent, or Shift to select text in other
   mouse-aware terminal applications. Empty rows and right-side padding do not
   start selections.
+
+A program that rings the bell or asks for a notification (OSC 9 or OSC 777)
+marks its pane as having something new until you look at it.
 
 ### Search a finished terminal
 

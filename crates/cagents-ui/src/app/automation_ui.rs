@@ -397,6 +397,10 @@ impl Cagents {
         if let Some(automation) = self.automation_ui.take_opened() {
             self.acknowledge_automation_pauses(automation);
         }
+        let listed = self.automation_ui.take_listed_runs();
+        if !listed.is_empty() {
+            self.acknowledge_listed_failures(&listed);
+        }
         match effect {
             None if self.automation_ui.question().is_some()
                 && self.automation_ui.question() != was_asking =>
@@ -594,7 +598,7 @@ impl Cagents {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 format!(
-                    "This agent's exact pane is no longer available in a single view.{remains}"
+                    "cagents can't tell which channel or worktree this agent's pane is in.{remains}"
                 ),
             ));
             return None;

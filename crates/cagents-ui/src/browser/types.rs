@@ -244,6 +244,15 @@ pub enum BrowserInput {
         id: i32,
         point: DevicePoint,
     },
+    /// The person is dragging files over the page, or no longer is.
+    DragFiles {
+        at: Option<DevicePoint>,
+    },
+    /// The person dropped these files on the page.
+    DropFiles {
+        point: DevicePoint,
+        paths: Vec<PathBuf>,
+    },
     Key {
         state: ButtonState,
         key: String,
