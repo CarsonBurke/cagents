@@ -32,7 +32,15 @@ impl Connection<'_> {
 impl Transport for Connection<'_> {
     fn send(&mut self, request: Request, deadline: Option<Instant>) -> Result<Response, AppError> {
         let authority = self.context.authority.clone();
-        self.client()?
+        let client = self.client()?;
+        // Reading a run is what a wait repeats, so it outlasts the daemon.
+        if matches!(request, Request::ShowRun { .. }) && deadline.is_some() {
+            return super::patience::patiently(client, deadline, |client| {
+                client.command_before(authority.clone(), request.clone(), deadline)
+            })
+            .map_err(request_error);
+        }
+        client
             .command_before(authority, request, deadline)
             .map_err(request_error)
     }

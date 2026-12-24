@@ -49,6 +49,7 @@ mod linear;
 mod messages;
 mod mobile_notify;
 mod mobile_phones;
+mod patience;
 #[cfg(test)]
 mod project_channel_authority_tests;
 mod providers;
@@ -2701,9 +2702,21 @@ fn terminal_output(
             text,
             timeout,
         } => {
-            let snapshot = client
-                .wait_for_text(terminal_id, &text, Duration::from_secs_f64(timeout))
-                .map_err(protocol_error)?;
+            let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+            let snapshot = patience::patiently(&mut client, Some(deadline), |client| {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                client.wait_for_text(terminal_id, &text, remaining)
+            })
+            .map_err(|error| {
+                protocol_error(if is_timeout_error(&error) && Instant::now() >= deadline {
+                    ControlError::WaitTimeout {
+                        terminal_id,
+                        text: text.clone(),
+                    }
+                } else {
+                    error
+                })
+            })?;
             Ok(CommandOutput {
                 command: "terminal.wait",
                 data: json!({ "matched": true, "text": text, "snapshot": snapshot }),
@@ -2723,6 +2736,9 @@ fn protocol_error(error: ControlError) -> AppError {
             cagents::agent_execution::concurrency::LimitReached::recognize(message, *retryable)
     {
         return limit_reached(*code, message.clone(), &refusal);
+    }
+    if matches!(error, ControlError::UnsupportedVersion { .. }) {
+        return daemon_connection_error(error);
     }
     let kind = match &error {
         ControlError::WaitTimeout { .. }
