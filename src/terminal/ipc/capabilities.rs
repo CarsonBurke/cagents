@@ -90,6 +90,7 @@ pub enum Capability {
     AttendedSide,
     WorktreeCreation,
     EndCodexForChat,
+    AgentStandings,
 }
 
 impl Capability {
@@ -171,6 +172,7 @@ impl Capability {
         Self::AttendedSide,
         Self::WorktreeCreation,
         Self::EndCodexForChat,
+        Self::AgentStandings,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -254,6 +256,7 @@ impl Capability {
             Self::AttendedSide => "notifications.attended.v1",
             Self::WorktreeCreation => "device.worktree.creation.v1",
             Self::EndCodexForChat => "terminal.end_codex_for_chat.v1",
+            Self::AgentStandings => "agent.standing.v1",
         }
     }
 
