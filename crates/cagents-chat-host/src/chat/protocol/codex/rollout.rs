@@ -33,9 +33,11 @@ use crate::chat::{
     ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role, ToolStatus,
 };
 
-/// Rollouts are append-only JSON lines; a conversation this large is refused
-/// rather than read into memory.
-const MAX_ROLLOUT: u64 = 256 * 1024 * 1024;
+/// About how much of a rollout one page of a saved conversation covers. Turns
+/// stay whole, so one can cover more.
+const PAGE_BYTES: u64 = 1024 * 1024;
+/// How many items a page holds before it stops taking in earlier turns.
+const PAGE_ITEMS: usize = 100;
 /// Keep an opening lookup cheap even when a conversation begins with images,
 /// tool output or lengthy instructions.
 const OPENING_BYTES: u64 = 16 * 1024 * 1024;
@@ -62,6 +64,53 @@ pub fn read(path: &Path) -> Result<Vec<Item>, String> {
     Ok(Rollout::open(path)?.read().0)
 }
 
+/// A finished conversation, read from its end a page at a time: it can be far
+/// too long to hold at once.
+pub struct Pages {
+    rollout: Rollout,
+    batches: Vec<Batch>,
+    /// How many of the batches, oldest first, were not handed over yet.
+    remaining: usize,
+}
+
+impl Pages {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let rollout = Rollout::open(path)?;
+        let batches = rollout
+            .batches(PAGE_BYTES, false)
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            remaining: batches.len(),
+            rollout,
+            batches,
+        })
+    }
+
+    pub fn are_several(&self) -> bool {
+        self.batches.len() > 1
+    }
+
+    pub fn has_earlier(&self) -> bool {
+        self.remaining > 0
+    }
+
+    /// The items before those already handed over, oldest first. A failed
+    /// read can be tried again.
+    pub fn earlier(&mut self) -> std::io::Result<Vec<Item>> {
+        let mut remaining = self.remaining;
+        let mut read = Vec::new();
+        let mut count = 0;
+        while remaining > 0 && count < PAGE_ITEMS {
+            let items = self.rollout.replay(&self.batches[remaining - 1])?;
+            remaining -= 1;
+            count += items.len();
+            read.push(items);
+        }
+        self.remaining = remaining;
+        Ok(read.into_iter().rev().flatten().collect())
+    }
+}
+
 /// One securely opened rollout and the file version we observed on opening it.
 pub struct Rollout {
     file: File,
@@ -72,9 +121,6 @@ pub struct Rollout {
 impl Rollout {
     pub fn open(path: &Path) -> Result<Self, String> {
         let (file, metadata) = open(path)?;
-        if metadata.len() > MAX_ROLLOUT {
-            return Err("The Codex rollout must be a regular file smaller than 256 MiB".into());
-        }
         Ok(Self {
             file,
             metadata,
@@ -137,15 +183,46 @@ impl Rollout {
     /// Index whole turns and physical line numbers. Cold cursor reads also
     /// capture potential explicit IDs without decoding ordinary records.
     pub fn batches(&self, target_bytes: u64, capture_ids: bool) -> std::io::Result<Vec<Batch>> {
+        self.batches_from(Position::default(), target_bytes, capture_ids)
+    }
+
+    /// The batches of a rollout that has only grown since `known` were
+    /// indexed with the same target. The last of them can have grown too, so
+    /// reading starts over from there.
+    pub fn grown_batches(
+        &self,
+        known: &[Batch],
+        target_bytes: u64,
+        capture_ids: bool,
+    ) -> std::io::Result<Vec<Batch>> {
+        let Some((last, whole)) = known.split_last() else {
+            return self.batches(target_bytes, capture_ids);
+        };
+        let mut batches = whole.to_vec();
+        batches.extend(self.batches_from(last.start, target_bytes, capture_ids)?);
+        Ok(batches)
+    }
+
+    /// Index from `first`, which has to begin the file or a turn.
+    fn batches_from(
+        &self,
+        first: Position,
+        target_bytes: u64,
+        capture_ids: bool,
+    ) -> std::io::Result<Vec<Batch>> {
         const TURN_MARKER_BYTES: u64 = 4096;
         let record_bytes = if capture_ids {
             ID_RECORD_BYTES
         } else {
             TURN_MARKER_BYTES
         };
-        let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, self.metadata.len()));
+        let length = self.metadata.len().saturating_sub(first.byte);
+        let mut reader = BufReader::with_capacity(64 * 1024, self.span(first.byte, length));
         let mut batches = Vec::new();
-        let mut start = Boundary::default();
+        let mut start = Boundary {
+            position: first,
+            ..Boundary::default()
+        };
         let mut turn = start;
         let mut next = start;
         let mut explicit = capture_ids.then(Vec::new);
@@ -238,6 +315,24 @@ impl Rollout {
         Ok(items)
     }
 
+    /// What the rollout ended on when it was opened.
+    pub fn ending(&self) -> std::io::Result<Ending> {
+        const BYTES: u64 = 4096;
+        let end = self.metadata.len();
+        let mut bytes = vec![0; end.min(BYTES) as usize];
+        let start = end - bytes.len() as u64;
+        self.file.read_exact_at(&mut bytes, start)?;
+        Ok(Ending { end, bytes })
+    }
+
+    /// Whether the rollout still holds `ending` where it was. Codex only
+    /// appends to a rollout, so one that does still has all that came before.
+    pub fn continues(&self, ending: &Ending) -> bool {
+        let mut bytes = vec![0; ending.bytes.len()];
+        let start = ending.end - ending.bytes.len() as u64;
+        self.file.read_exact_at(&mut bytes, start).is_ok() && bytes == ending.bytes
+    }
+
     fn span(&self, offset: u64, bytes: u64) -> std::io::Take<Positioned<'_>> {
         Positioned {
             file: &self.file,
@@ -266,13 +361,28 @@ struct Position {
     line: usize,
 }
 
+/// The last bytes of a rollout and where they ended.
+pub struct Ending {
+    end: u64,
+    bytes: Vec<u8>,
+}
+
+impl Ending {
+    /// How long the rollout was.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+}
+
 /// A range beginning at the file's start or a confirmed turn boundary.
+#[derive(Clone)]
 pub struct Batch {
     start: Position,
     end: Position,
     explicit: ExplicitIds,
 }
 
+#[derive(Clone)]
 enum ExplicitIds {
     Unscanned,
     Known(Arc<[IdHint]>),
@@ -721,7 +831,7 @@ fn open(path: &Path) -> Result<(File, Metadata), String> {
         .map_err(|error| format!("Cannot open the Codex rollout: {error}"))?;
     let metadata = file.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() {
-        return Err("The Codex rollout must be a regular file smaller than 256 MiB".into());
+        return Err("The Codex rollout must be a regular file".into());
     }
     Ok((file, metadata))
 }
@@ -730,8 +840,12 @@ fn open(path: &Path) -> Result<(File, Metadata), String> {
 /// reach its start. Read only the account's exact rollout and stop at the first
 /// user text that names the conversation.
 pub(super) fn opening_title(home: &Path, id: &str) -> Option<crate::chat::OpeningTitle> {
-    let path = crate::agent::codex_rollout(home, id).ok()?;
-    let (file, metadata) = open(&path).ok()?;
+    opening_title_at(&crate::agent::codex_rollout(home, id).ok()?, id)
+}
+
+/// [`opening_title`] from the rollout at `path`.
+pub(super) fn opening_title_at(path: &Path, id: &str) -> Option<crate::chat::OpeningTitle> {
+    let (file, metadata) = open(path).ok()?;
     let mut reader = BufReader::new(file.take(metadata.len().min(OPENING_BYTES)));
     let mut line = Vec::new();
     let mut exact = false;
@@ -1628,6 +1742,140 @@ mod tests {
 
     thread_local! {
         pub(super) static LINE_HASHES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn a_saved_conversation_reads_from_its_end_one_page_at_a_time() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout.jsonl");
+        let mut records = String::new();
+        let padding = "x".repeat(PAGE_BYTES as usize / 40);
+        for turn in 0..160 {
+            records.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n");
+            for text in [format!("Reply {turn}"), padding.clone()] {
+                records.push_str(&message("assistant", &text).to_string());
+                records.push('\n');
+            }
+        }
+        std::fs::write(&path, records).unwrap();
+        let whole = read(&path).unwrap();
+        assert_eq!(whole.len(), 320);
+        let mut pages = Pages::open(&path).unwrap();
+        assert!(pages.are_several());
+        let newest = pages.earlier().unwrap();
+        assert!((PAGE_ITEMS..whole.len()).contains(&newest.len()));
+        assert!(pages.has_earlier());
+        let mut read = vec![newest];
+        while pages.has_earlier() {
+            read.insert(0, pages.earlier().unwrap());
+        }
+        assert_eq!(read.concat(), whole);
+        assert!(pages.earlier().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_index_follows_a_growing_rollout_as_if_read_whole() {
+        use std::io::Write as _;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout.jsonl");
+        let mut records = String::new();
+        for turn in 0..40 {
+            records.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n");
+            // Turns under, around and well over the size of a batch.
+            for reply in 0..turn % 7 {
+                let text = format!("Reply {turn}.{reply} {}", "x".repeat(turn * 5));
+                records.push_str(&message("assistant", &text).to_string());
+                records.push('\n');
+            }
+        }
+        let spans = |batches: &[Batch]| {
+            batches
+                .iter()
+                .map(|batch| (batch.start.byte, batch.start.line, batch.end.byte))
+                .collect::<Vec<_>>()
+        };
+        std::fs::write(&path, "").unwrap();
+        let mut known = Vec::new();
+        // Pieces end within records as well as between them.
+        for piece in records.as_bytes().chunks(701) {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(piece)
+                .unwrap();
+            let rollout = Rollout::open(&path).unwrap();
+            known = rollout.grown_batches(&known, 600, true).unwrap();
+            assert_eq!(spans(&known), spans(&rollout.batches(600, true).unwrap()));
+        }
+        assert!(known.len() > 10);
+    }
+
+    #[test]
+    fn a_long_finished_conversation_opens_on_its_end_and_loads_what_came_before() {
+        use crate::chat::{Command, Event, Launch};
+        let id = "01a1b0ba-e200-7000-8000-000000000002";
+        let root = tempfile::tempdir().unwrap();
+        let day = root.path().join("sessions/2026/11/06");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = day.join(format!("rollout-2026-11-06T12-00-00-{id}.jsonl"));
+        let mut records = format!(
+            "{}\n",
+            json!({"type":"session_meta","payload":{"id":id,"cwd":"/tmp"}})
+        );
+        for turn in 0..4 {
+            records.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n");
+            for (role, text) in [
+                ("user", format!("Question {turn}")),
+                ("assistant", "x".repeat(PAGE_BYTES as usize)),
+            ] {
+                records.push_str(&message(role, &text).to_string());
+                records.push('\n');
+            }
+        }
+        std::fs::write(&path, records).unwrap();
+        let mut recipe = crate::model::LaunchRecipe::shell("/tmp".into()).unwrap();
+        for name in ["HOME", "CODEX_HOME"] {
+            recipe
+                .environment
+                .insert(name.into(), root.path().to_str().unwrap().to_owned());
+        }
+        let launch = Launch {
+            provider: crate::agent::Provider::Codex,
+            recipe,
+            session_id: Some(id.into()),
+            draft_model: None,
+        };
+        let (_, mut adapter) = super::super::create_history_for_start(&launch, "Finished").unwrap();
+        let mut step = adapter.initialize().unwrap();
+        assert!(
+            step.events
+                .iter()
+                .any(|event| matches!(event, Event::OpeningTitle(_)))
+        );
+        let mut read: Vec<Item> = Vec::new();
+        let mut pages = 0;
+        loop {
+            let (items, has_earlier) = step
+                .events
+                .into_iter()
+                .find_map(|event| match event {
+                    Event::History {
+                        items, has_earlier, ..
+                    } => Some((items, has_earlier)),
+                    _ => None,
+                })
+                .unwrap();
+            read.splice(0..0, items);
+            pages += 1;
+            if !has_earlier {
+                break;
+            }
+            step = adapter.command(Command::LoadEarlier).unwrap();
+        }
+        assert!(pages > 1);
+        assert_eq!(read, super::read(&path).unwrap());
+        assert!(adapter.command(Command::LoadEarlier).is_err());
     }
 
     #[test]

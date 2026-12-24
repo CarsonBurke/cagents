@@ -15814,6 +15814,163 @@ fn claude_history_correlation_budget_counts_only_retained_rewritten_carriers() {
     assert_eq!(page[1].tool_calls[&0]["input"]["new_string"], "new-2");
 }
 
+/// The end of a transcript reads as the whole one does, or not at all.
+#[test]
+fn the_end_of_a_transcript_never_reads_differently_from_the_whole() {
+    let session = "00000000-0000-4000-8000-000000000001";
+    let mut file = tempfile::tempfile().unwrap();
+    let mut parent = Value::Null;
+    let mut starts = Vec::new();
+    let mut write = |uuid: String, message: Option<String>, content: Value| {
+        starts.push(file.stream_position().unwrap());
+        let role = if message.is_some() {
+            "assistant"
+        } else {
+            "user"
+        };
+        let mut record = json!({"type":role,"uuid":uuid,"parentUuid":parent,
+            "sessionId":session,"message":{"role":role,"content":content}});
+        if let Some(message) = message {
+            record["message"]["id"] = json!(message);
+        }
+        writeln!(file, "{record}").unwrap();
+        parent = json!(uuid);
+    };
+    let text = |text: &str| json!([{"type":"text","text":text}]);
+    write(
+        "early-call".into(),
+        Some("early".into()),
+        json!([correlation_call("early", "/project/a.rs")]),
+    );
+    for turn in 0..60 {
+        // One message, with a record for each block and a result among them.
+        let message = Some(format!("message-{turn}"));
+        let call = format!("edit-{turn}");
+        write(
+            format!("ask-{turn}"),
+            None,
+            json!(format!("Question {turn}")),
+        );
+        write(format!("say-{turn}"), message.clone(), text("I will edit"));
+        write(
+            format!("call-{turn}"),
+            message.clone(),
+            json!([correlation_call(&call, "/project/a.rs")]),
+        );
+        write(
+            format!("done-{turn}"),
+            None,
+            json!([correlation_result(&call, false)]),
+        );
+        write(format!("end-{turn}"), message, text("Edited"));
+        if turn == 10 {
+            write(
+                "late-result".into(),
+                None,
+                json!([correlation_result("early", false)]),
+            );
+        }
+    }
+    let end = file.stream_position().unwrap();
+    let open = |bytes: u64| {
+        let mut file = file.try_clone().unwrap();
+        file.rewind().unwrap();
+        History::index_ending(file, session, Vec::new(), &HashSet::new(), bytes).unwrap()
+    };
+    let shown = |page: Vec<HistoryRecord>| {
+        page.into_iter()
+            .map(|record| (record.frame.clone(), record.tool_calls.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut whole = open(u64::MAX);
+    let mut pages = Vec::new();
+    while whole.offset > 0 {
+        pages.push(shown(whole.page().unwrap()));
+    }
+    assert!(pages.len() > 2, "{} pages", pages.len());
+    let mut read = 0;
+    for start in &starts[1..starts.len() - 5] {
+        let mut ending = open(end - start);
+        // The page with the beginning of what was indexed isn't whole, nor
+        // is one with the result of an earlier call.
+        let error = pages.iter().enumerate().find_map(|(index, expected)| {
+            match ending.page() {
+                Ok(page) => assert_eq!(&shown(page), expected, "page {index} from {start}"),
+                Err(error) => return Some(error),
+            }
+            read += 1;
+            None
+        });
+        assert_eq!(error.as_deref(), Some(super::history::BEFORE_ENDING));
+    }
+    assert!(read > starts.len() / 2, "{read} pages came from an end");
+}
+
+/// A conversation that outgrows the index opens on its newest part.
+#[test]
+fn a_transcript_too_long_to_index_whole_opens_on_its_end() {
+    let session = "00000000-0000-4000-8000-000000000001";
+    let mut file = tempfile::tempfile().unwrap();
+    let mut parent = Value::Null;
+    let mut write = |uuid: String, role: &str, content: Value| {
+        writeln!(
+            file,
+            "{}",
+            json!({"type":role,"uuid":uuid,"parentUuid":parent,"sessionId":session,
+                "message":{"role":role,"content":content}})
+        )
+        .unwrap();
+        parent = json!(uuid);
+    };
+    for turn in 0..40 {
+        write(
+            format!("ask-{turn}"),
+            "user",
+            json!(format!("Question {turn} about the build")),
+        );
+        let mut call = correlation_call(&format!("edit-{turn}"), "/project/a.rs");
+        call["input"]["new_string"] = json!("new");
+        write(format!("call-{turn}"), "assistant", json!([call]));
+        write(
+            format!("result-{turn}"),
+            "user",
+            json!([correlation_result(&format!("edit-{turn}"), false)]),
+        );
+    }
+    let open = |tools: usize| {
+        let mut file = file.try_clone().unwrap();
+        file.rewind().unwrap();
+        History::index_with_tool_budget(file, session, 1024 * 1024, tools).unwrap()
+    };
+    let mut whole = open(200);
+    assert_eq!(whole.chain.len(), 120);
+    let mut history = open(20);
+    // The newest history is there, with the calls its results answer.
+    let kept = history.chain.len() - 1;
+    assert!((15..60).contains(&kept), "{kept} records were kept");
+    assert_eq!(history.chain[1..], whole.chain[120 - kept..]);
+    let text = |page: &[HistoryRecord]| {
+        page.iter()
+            .filter_map(|record| record.frame["message"]["content"].as_str())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let page = history.page().unwrap();
+    assert_eq!(text(&page).last().unwrap(), "Question 39 about the build");
+    assert_eq!(
+        page.last().unwrap().tool_calls[&0]["input"]["new_string"],
+        "new"
+    );
+    // Where it begins, the reader is told that there is more.
+    assert_eq!(history.offset, 0);
+    assert!(page[0].gap.is_some_and(|gap| gap.earlier));
+    // It keeps the name its first prompt gave it.
+    assert!(history.opening_title.is_some());
+    assert_eq!(history.opening_title, whole.opening_title);
+    whole.page().unwrap();
+    assert!(whole.chain.iter().all(|link| link.offset().is_some()));
+}
+
 #[test]
 fn a_failed_earlier_page_replays_the_same_records_after_repair() {
     let history = correlation_history(vec![
@@ -21384,7 +21541,7 @@ fn opening_a_conversation_reads_back_its_blocked_calls_in_their_scopes() {
             .unwrap();
     }
     saved::retention::collect_fixture(&saved, now).unwrap();
-    let history = History::open(&config, &cwd, SESSION, Some(&saved)).unwrap();
+    let history = History::open(&config, &cwd, SESSION, Some(&saved), None).unwrap();
     assert_eq!(history.blocked_calls, calls.iter().cloned().collect());
     let reopened = std::fs::metadata(blocked_directory.join(".accessed"))
         .unwrap()
@@ -21406,7 +21563,7 @@ fn opening_a_conversation_reads_back_its_blocked_calls_in_their_scopes() {
     });
     assert_eq!(status, Some(ToolStatus::Denied));
     // Without its saved root, the same conversation has nothing to read back.
-    let history = History::open(&config, &cwd, SESSION, None).unwrap();
+    let history = History::open(&config, &cwd, SESSION, None, None).unwrap();
     assert!(history.blocked_calls.is_empty());
 }
 

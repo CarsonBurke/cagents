@@ -126,13 +126,20 @@ pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String
 pub(crate) fn create_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    create_inner(launch, None, false)
+    create_inner(launch, None, false, None)
 }
 
 pub(super) fn create_history_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    create_inner(launch, None, true)
+    create_inner(launch, None, true, None)
+}
+
+pub(super) fn create_history_ending(
+    launch: &Launch,
+    bytes: u64,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
+    create_inner(launch, None, true, Some(bytes))
 }
 
 /// Whether a non-JSON stdout line carries a complete Claude frame next to other
@@ -281,6 +288,7 @@ pub fn create_with_resume_settings(
             settings,
         }),
         false,
+        None,
     )
 }
 
@@ -289,13 +297,14 @@ pub(crate) fn create_prepared(
     identity: PreparedIdentity,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     identity.validate(launch)?;
-    create_inner(launch, Some(identity), false).map_err(|error| error.to_string())
+    create_inner(launch, Some(identity), false, None).map_err(|error| error.to_string())
 }
 
 fn create_inner(
     launch: &Launch,
     prepared: Option<PreparedIdentity>,
     forced_history: bool,
+    ending: Option<u64>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
     if forced_history
         && (launch
@@ -346,7 +355,7 @@ fn create_inner(
         Some(saved::Source::claude(config, cwd))
     });
     let (history, history_error) = match transcript
-        .map(|((config, cwd), id)| History::open(&config, &cwd, id, saved_root.as_deref()))
+        .map(|((config, cwd), id)| History::open(&config, &cwd, id, saved_root.as_deref(), ending))
         .transpose()
     {
         Ok(history) => (history, None),
@@ -2946,11 +2955,13 @@ fn skipped_reasons(damaged: usize, oversized: usize) -> Vec<String> {
 }
 
 /// What a transcript's skipped messages were, or `None` when none were
-/// skipped. `marked` says each is marked where it was in the conversation.
+/// skipped. `marked` says each is marked where it was in the conversation, and
+/// `whole` that the conversation is shown from its start.
 fn skipped_records(
     damaged: usize,
     oversized: usize,
     marked: bool,
+    whole: bool,
     resumes: bool,
 ) -> Option<String> {
     let mut lines = skipped_reasons(damaged, oversized);
@@ -2967,14 +2978,17 @@ fn skipped_records(
             .into(),
         );
     }
-    lines.push(
-        if resumes {
+    let rest = match (whole, resumes) {
+        (true, true) => {
             "Everything else in the conversation is shown, and Claude Code continues it as usual."
-        } else {
-            "Everything else in the conversation is shown."
         }
-        .into(),
-    );
+        (true, false) => "Everything else in the conversation is shown.",
+        (false, true) => "Claude Code continues the conversation as usual.",
+        (false, false) => "",
+    };
+    if !rest.is_empty() {
+        lines.push(rest.into());
+    }
     Some(lines.join(" "))
 }
 
@@ -2984,7 +2998,14 @@ fn gap_item(gap: Gap) -> Item {
         at,
         damaged,
         oversized,
+        earlier,
     } = gap;
+    if earlier {
+        return history_notice(
+            "Earlier messages are not shown",
+            "This conversation is too long to show from its start. Its transcript still holds everything before this point.".into(),
+        );
+    }
     let total = damaged + oversized;
     let summary = match (damaged, oversized) {
         (1, 0) => "A message here could not be read".to_owned(),
