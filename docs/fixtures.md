@@ -50,6 +50,7 @@ person.
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
 | A device with projects and agent histories of its own, for Resume chat in a device window | `native-evidence seed-device fixture-device --profile website --seed 5`; see [A device](#a-device) |
 | A day of ten things handed to agents: a usage limit, a restart, a conflict, failed checks and two reviewers' "no", until all ten are merged; or ten things spread over three accounts | [`tests/fixtures/factory-day.py`](#a-day-of-ten-things-handed-over), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
+| A chat that takes a real ambition from one message to a finished project, with a real Claude, and every message a person would still have had to write | [`tests/fixtures/ambition-run.py`](#one-ambition-and-nobody-there), run over plain SSH with a matched `cagents` and `cagentsd` and a signed-in Claude folder |
 | A chat that carries on by itself, once, when the agents it started end: over a daemon restart, after a Stop or a close, and when one fails or asks | [`tests/fixtures/agents-done.py`](#a-chat-that-goes-on-when-its-agents-end), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
 
@@ -707,6 +708,26 @@ tests/fixtures/agents-done.py run --live "$(command -v claude)" --root DIR --bin
 For a picture of the chat as the person finds it afterwards, run
 `tests/fixtures/agents-done-scene.sh` as the steps file of a
 [native-evidence](development.md#native-evidence) session.
+
+## One ambition and nobody there
+
+[`tests/fixtures/ambition-run.py`](../tests/fixtures/ambition-run.py) gives one chat a
+project with ten things to build, leaves, and counts each message a person coming back
+would have had to write. Unlike the runs above it uses a real Claude Code, on Haiku
+unless told otherwise, so it spends the usage of the login it is given:
+
+```sh
+tests/fixtures/ambition-run.py run --binaries DIR --claude "$(command -v claude)" \
+    --config ~/.claude
+```
+
+The agents push to, check, review and merge on
+[`ambition-forge.py`](../tests/fixtures/ambition-forge.py), a GitHub on this disk whose
+checks run the project's own tests. Everything happens in a `bwrap` sandbox that hides
+the person's keys and GitHub login, and lets only the root and the Claude folder be
+written. The script tries the ten things on main itself. `report.json`, `ledger.jsonl`
+and `commands.log` stay in the root; the conversations are in the Claude folder.
+`--restart MINUTES` kills the daemon once on the way, and `--linked DIR` adds an account.
 
 ## An offline GitHub
 
