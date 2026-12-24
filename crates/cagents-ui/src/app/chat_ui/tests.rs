@@ -7799,27 +7799,419 @@ fn a_draft_send_starts_on_the_account_the_daemon_routes_it_to() {
         "once a start begins, the next Send routes under an identity of its own"
     );
 
-    // A draft that names a skill, read from the account it shows, starts
-    // there without asking.
-    let skilled = draft_chat(&mut app);
-    let skilled = chat_runtime(&app, skilled).target;
-    let runtime = app.chat_runtime_mut(skilled).unwrap();
-    Arc::make_mut(&mut runtime.snapshot).skills = vec![chat::Skill {
+    // A draft that resumes a conversation finds it on the account it shows,
+    // so it asks for no other.
+    let resuming = draft_chat(&mut app);
+    let resuming = chat_runtime(&app, resuming).target;
+    app.chat_runtime_mut(resuming)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("/resume layout"));
+    assert!(!app.draft_routes_through_daemon(resuming));
+}
+
+/// A draft that names a skill goes to the account the daemon chooses where
+/// that skill is the same, still naming it as the provider invokes it.
+/// Otherwise it starts on the account it shows, or keeps its message where
+/// that one is out.
+#[test]
+fn a_draft_naming_a_skill_starts_only_where_the_skill_is_the_same() {
+    const REVIEW: &str = "[$review](/skills/review/SKILL.md)";
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let storage = tempfile::tempdir().unwrap();
+    open_session_at(
+        &mut app,
+        storage.path().join("skill-route-test.sqlite3"),
+        "chat-skill-route-test",
+    );
+    let shown = Account::system(Provider::Codex).id();
+    let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let review = chat::Skill {
         name: "review".into(),
         description: String::new(),
-        invocation: "$review".into(),
-    }];
-    // Named as the composer spells it, or as the provider does.
-    for draft in ["/review the layout", "$review the layout"] {
-        let runtime = app.chat_runtime_mut(skilled).unwrap();
-        runtime.replace_draft(text_editor::Content::with_text(draft));
-        assert!(crate::chat::compose::names_skill(
-            &runtime.composer.text(),
-            &runtime.snapshot.skills
-        ));
+        invocation: REVIEW.into(),
+    };
+    let draft = |app: &mut Cagents, listed: &[chat::Skill]| {
+        let card = draft_chat(app);
+        choose_read_only(app, card);
+        let runtime = chat_runtime_mut(app, card);
+        Arc::make_mut(&mut runtime.snapshot).skills = listed.to_vec();
+        runtime.replace_draft(text_editor::Content::with_text("/review the layout"));
+        (card, runtime.target)
+    };
+    let send = |app: &mut Cagents, target: Target| {
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        app.chat_ui.capacity_routes[&target].receipt.clone()
+    };
+    let started = |app: &Cagents, card: CardId| {
+        let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+        assert_eq!(checkpoint.resolved_text, format!("{REVIEW} the layout"));
+        app.chat_account(Provider::Codex, &checkpoint.candidate.launch.recipe)
+    };
+
+    let (card, target) = draft(&mut app, std::slice::from_ref(&review));
+    let receipt = send(&mut app, target);
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        route_draft_reply(&alternate),
+    )));
+    assert_eq!(started(&app, card), Some(alternate.clone()));
+
+    let (card, target) = draft(&mut app, std::slice::from_ref(&review));
+    let receipt = send(&mut app, target);
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        CapacityRouteOutcome::LacksSkill,
+    )));
+    assert_eq!(started(&app, card), Some(shown.clone()));
+
+    // Skills that load while the daemon chooses were not compared with the
+    // chosen account's.
+    let (card, target) = draft(&mut app, &[]);
+    let receipt = send(&mut app, target);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).skills = vec![review.clone()];
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        route_draft_reply(&alternate),
+    )));
+    assert!(!app.chat_start_pending(card));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("The skills this message names changed while choosing its account. Send it again.")
+    );
+
+    let (card, target) = draft(&mut app, &[review]);
+    report_codex_quota(&mut app, &shown, false);
+    let receipt = send(&mut app, target);
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        CapacityRouteOutcome::LacksSkill,
+    )));
+    assert!(!app.chat_start_pending(card));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim(),
+        "/review the layout"
+    );
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some(
+            "The account with usage left doesn't have the same skill. Choose an account, or remove the skill, and send again."
+        )
+    );
+}
+
+/// A local draft that names a skill, whose permissions aren't known, starts
+/// on the account it shows while that one has usage left. One that names
+/// none is routed as before.
+#[test]
+fn a_skill_draft_with_unknown_permissions_stays_while_its_account_has_usage() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let storage = tempfile::tempdir().unwrap();
+        open_session_at(
+            &mut app,
+            storage.path().join("unknown-mode-test.sqlite3"),
+            "chat-unknown-mode-test",
+        );
+        let shown = Account::system(provider).id();
+        let alternate = app.account_ui.add_managed_fixture(provider, 105);
+        let draft = |app: &mut Cagents, text: &str| {
+            let card = draft_with_unknown_permissions(app, provider, text);
+            (card, chat_runtime(app, card).target)
+        };
+        let started = |app: &Cagents, card: CardId| {
+            let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+            app.chat_account(provider, &checkpoint.candidate.launch.recipe)
+        };
+
+        let (_, plain) = draft(&mut app, "Fix the layout");
+        drop(app.handle_chat_ui(Action::Submit(plain, PromptMode::Send)));
+        assert!(app.chat_ui.capacity_routes.contains_key(&plain));
+
+        let (card, target) = draft(&mut app, "/review the layout");
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(!app.chat_ui.capacity_routes.contains_key(&target));
+        assert_eq!(started(&app, card), Some(shown.clone()));
+
+        // Its account was out when it was sent, and has usage again by the
+        // time the daemon answers.
+        let (card, target) = draft(&mut app, "/review the layout");
+        report_codex_quota(&mut app, &shown, false);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
+        report_codex_quota(&mut app, &shown, true);
+        drop(app.handle_chat_ui(Action::CapacityRouted(
+            target,
+            receipt,
+            route_draft_reply(&alternate),
+        )));
+        assert_eq!(started(&app, card), Some(shown));
     }
-    drop(app.handle_chat_ui(Action::Submit(skilled, PromptMode::Send)));
-    assert!(!app.chat_ui.capacity_routes.contains_key(&skilled));
+}
+
+/// A local Codex draft that names a skill doesn't go to another account while
+/// its permissions aren't known: once its own is out, the message is kept.
+#[test]
+fn a_skill_draft_with_unknown_permissions_is_kept_once_its_account_is_out() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let storage = tempfile::tempdir().unwrap();
+    open_session_at(
+        &mut app,
+        storage.path().join("unknown-mode-out-test.sqlite3"),
+        "chat-unknown-mode-out-test",
+    );
+    let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = draft_with_unknown_permissions(&mut app, Provider::Codex, "/review the layout");
+    let target = chat_runtime(&app, card).target;
+    report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), false);
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
+    // Its settings were read, and name no mode.
+    chat_runtime_mut(&mut app, card).draft_permission.pending = None;
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        route_draft_reply(&alternate),
+    )));
+    assert!(!app.chat_start_pending(card));
+    let draft = chat_runtime(&app, card);
+    assert_eq!(draft.composer.text().trim(), "/review the layout");
+    assert_eq!(
+        draft.composer_note(),
+        Some("Couldn't confirm this draft's permissions. Choose a mode before switching accounts.")
+    );
+}
+
+/// Has the person choose Read only for the Codex draft in `card`, which any
+/// account then starts it with.
+fn choose_read_only(app: &mut Cagents, card: CardId) {
+    let runtime = chat_runtime_mut(app, card);
+    runtime.draft_permission.pending = None;
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("readOnly".into());
+    set_draft_permission_mode(
+        &mut runtime.session.launch.recipe,
+        Provider::Codex,
+        "readOnly",
+    );
+    let session = runtime.session.clone();
+    app.replace_chat_conversation(card, session);
+}
+
+/// A draft on `provider`'s system account whose permissions nothing has
+/// reported, which offers a skill `/review` names.
+fn draft_with_unknown_permissions(app: &mut Cagents, provider: Provider, text: &str) -> CardId {
+    let card = draft_chat_for_provider(app, provider);
+    let runtime = chat_runtime_mut(app, card);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.permission_mode = None;
+    snapshot.skills = vec![chat::Skill {
+        name: "review".into(),
+        description: String::new(),
+        invocation: if provider == Provider::Codex {
+            "[$review](/skills/review/SKILL.md)".into()
+        } else {
+            "/review".into()
+        },
+    }];
+    runtime.replace_draft(text_editor::Content::with_text(text));
+    card
+}
+
+/// A device draft whose permissions aren't known, whether their read is under
+/// way or gave none, starts on the account it shows while that one has usage
+/// left. Once it is out, the message is kept where the mode has to be known.
+#[test]
+fn a_device_draft_with_unknown_permissions_stays_while_its_account_has_usage() {
+    if !on_fixture_device(
+        "a_device_draft_with_unknown_permissions_stays_while_its_account_has_usage",
+    ) {
+        return;
+    }
+    for provider in [Provider::Claude, Provider::Codex] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let storage = tempfile::tempdir().unwrap();
+        open_session_at(
+            &mut app,
+            storage.path().join("device-unknown-mode-test.sqlite3"),
+            "chat-device-unknown-mode-test",
+        );
+        let shown = Account::system(provider).id();
+        let alternate = app.account_ui.add_managed_fixture(provider, 105);
+        for read in [Some(u64::MAX), None] {
+            let card = draft_with_unknown_permissions(&mut app, provider, "Fix the layout");
+            let runtime = chat_runtime_mut(&mut app, card);
+            runtime.draft_permission.pending = read;
+            let target = runtime.target;
+            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            assert!(!app.chat_ui.capacity_routes.contains_key(&target));
+            let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+            assert_eq!(
+                app.chat_account(provider, &checkpoint.candidate.launch.recipe),
+                Some(shown.clone())
+            );
+        }
+
+        let card = draft_with_unknown_permissions(&mut app, provider, "Fix the layout");
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.draft_permission.pending = Some(u64::MAX);
+        let target = runtime.target;
+        report_codex_quota(&mut app, &shown, false);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
+        drop(app.handle_chat_ui(Action::CapacityRouted(
+            target,
+            receipt,
+            route_draft_reply(&alternate),
+        )));
+        assert!(!app.chat_start_pending(card));
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim(),
+            "Fix the layout"
+        );
+    }
+}
+
+/// A draft in a device window starts on the account the device's daemon
+/// chooses, though the one it shows has usage left. A device whose daemon is
+/// too old to choose starts it where it shows, or on another account once
+/// that one is out, unless the draft names a skill only read from there.
+#[test]
+fn a_device_window_draft_starts_where_the_device_s_daemon_routes_it() {
+    if !on_fixture_device("a_device_window_draft_starts_where_the_device_s_daemon_routes_it") {
+        return;
+    }
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let storage = tempfile::tempdir().unwrap();
+    open_session_at(
+        &mut app,
+        storage.path().join("device-route-test.sqlite3"),
+        "chat-device-route-test",
+    );
+    let shown = Account::system(Provider::Codex).id();
+    let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let draft = |app: &mut Cagents, text: &str| {
+        let card = draft_chat(app);
+        let runtime = chat_runtime_mut(app, card);
+        // The device has said which mode the account it shows starts in,
+        // one that no draft can ask another account for.
+        runtime.draft_permission.pending = None;
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.permission_mode = Some("untrusted/read-only".into());
+        snapshot.skills = vec![chat::Skill {
+            name: "review".into(),
+            description: String::new(),
+            invocation: "$review".into(),
+        }];
+        runtime.replace_draft(text_editor::Content::with_text(text));
+        (card, runtime.target)
+    };
+    let answer = |app: &mut Cagents, target: Target, outcome: CapacityRouteOutcome| {
+        assert!(app.draft_routes_through_daemon(target));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
+        drop(app.handle_chat_ui(Action::CapacityRouted(target, receipt, outcome)));
+    };
+    let started = |app: &Cagents, card: CardId| {
+        let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+        assert!(checkpoint.backend.is_some());
+        app.chat_account(Provider::Codex, &checkpoint.candidate.launch.recipe)
+    };
+
+    let (card, target) = draft(&mut app, "Routed by the device");
+    choose_read_only(&mut app, card);
+    answer(&mut app, target, route_draft_reply(&alternate));
+    assert_eq!(started(&app, card), Some(alternate.clone()));
+
+    let (card, target) = draft(&mut app, "Permissions only its own account has");
+    answer(&mut app, target, route_draft_reply(&alternate));
+    assert_eq!(started(&app, card), Some(shown.clone()));
+
+    let (card, target) = draft(&mut app, "An older device");
+    answer(&mut app, target, CapacityRouteOutcome::Unsupported);
+    assert_eq!(started(&app, card), Some(shown.clone()));
+
+    let (plain, plain_target) = draft(&mut app, "An older device, its account out");
+    let (skilled, skilled_target) = draft(&mut app, "/review the layout");
+    report_codex_quota(&mut app, &shown, false);
+    report_codex_quota(&mut app, &alternate, true);
+    answer(&mut app, plain_target, CapacityRouteOutcome::Unsupported);
+    assert_eq!(started(&app, plain), Some(alternate));
+    answer(&mut app, skilled_target, CapacityRouteOutcome::Unsupported);
+    assert!(!app.chat_start_pending(skilled));
+    assert_eq!(
+        chat_runtime(&app, skilled).composer.text().trim(),
+        "/review the layout"
+    );
+}
+
+/// The daemon asked is the window's own, which can't choose among the
+/// accounts of another device a pane is on.
+#[test]
+fn a_draft_on_another_device_than_the_window_s_is_not_routed() {
+    let (mut app, card, target) = draft_app();
+    app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    write(&mut app, card, "Start on the other computer");
+    assert!(app.draft_routes_through_daemon(target));
+    crate::app::device_keys::place_card_on(&mut app, card, crate::app::device_keys::away());
+    assert!(!app.draft_routes_through_daemon(target));
+}
+
+/// An account whose home links the shown one's skills has the same ones; one
+/// with a copy of its own, or none, doesn't.
+#[test]
+fn an_account_has_a_draft_s_skills_only_where_its_home_shares_them() {
+    use super::account_routing::SkilledDraft;
+
+    let homes = tempfile::tempdir().unwrap();
+    let home = |name: &str| homes.path().join(name);
+    for name in ["shown", "copied"] {
+        let skill = home(name).join("skills/review");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: review\ndescription: Review the change\n---\n",
+        )
+        .unwrap();
+    }
+    for name in ["linked", "without"] {
+        std::fs::create_dir_all(home(name)).unwrap();
+    }
+    std::os::unix::fs::symlink(home("shown").join("skills"), home("linked").join("skills"))
+        .unwrap();
+    let launch = |name: &str| chat::Launch {
+        provider: Provider::Codex,
+        recipe: LaunchRecipe {
+            unset_environment: Default::default(),
+            program: Provider::Codex.executable().into(),
+            arguments: Vec::new(),
+            working_directory: homes.path().into(),
+            environment: [
+                ("HOME".into(), home("person").display().to_string()),
+                ("CODEX_HOME".into(), home(name).display().to_string()),
+            ]
+            .into(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    let account = Account::system(Provider::Codex).id();
+    for (name, same) in [
+        ("shown", true),
+        ("linked", true),
+        ("copied", false),
+        ("without", false),
+    ] {
+        let draft = SkilledDraft {
+            text: "/review the layout".into(),
+            skills: chat::skills::discover(&launch("shown")),
+            launches: [(account.clone(), launch(name))].into(),
+        };
+        assert_eq!(draft.keeps_its_skills_on(&account), same, "{name}");
+    }
 }
 
 #[test]

@@ -209,6 +209,18 @@ pub fn names_skill(message: &str, skills: &[Skill]) -> bool {
     !named(message, skills).is_empty()
 }
 
+/// Whether `message` names the same skills, invoked the same way, among
+/// `there` as among `here`.
+pub fn same_skills(message: &str, here: &[Skill], there: &[Skill]) -> bool {
+    let (here, there) = (named(message, here), named(message, there));
+    here.len() == there.len()
+        && here.iter().zip(&there).all(|(here, there)| {
+            here.start == there.start
+                && here.skill.name == there.skill.name
+                && here.skill.invocation == there.skill.invocation
+        })
+}
+
 /// The message with each skill it names spelled the way the provider
 /// invokes it, wherever in the message it is named.
 ///
@@ -615,6 +627,43 @@ mod tests {
             invocations("/foo /Foo $Bar /bAR", &codex),
             "$foo $Foo $bar $bar"
         );
+    }
+
+    /// A message goes to another account as it is only where every skill it
+    /// names is the same one there.
+    #[test]
+    fn a_message_names_the_same_skills_only_where_each_is_invoked_alike() {
+        let linked = |name: &str, path: &str| Skill {
+            name: name.into(),
+            description: String::new(),
+            invocation: format!("[${name}]({path}/{name}/SKILL.md)"),
+        };
+        let here = [linked("review", "/shared"), linked("commits", "/shared")];
+        let same = |message: &str, there: &[Skill]| same_skills(message, &here, there);
+
+        assert!(same("/review then $commits", &here));
+        // Only the skills it names count, however many others there are.
+        assert!(same("/review this", &[linked("review", "/shared")]));
+        assert!(!same(
+            "/review then /commits",
+            &[linked("review", "/shared")]
+        ));
+        assert!(!same("/review this", &[]));
+        // A copy of the skill is another file, which may say something else.
+        assert!(!same("/review this", &[linked("review", "/own")]));
+        // Two skills sharing the name leave it naming neither.
+        assert!(!same(
+            "/review this",
+            &[linked("review", "/shared"), linked("review", "/own")]
+        ));
+        // Plain words here would be a skill there.
+        assert!(!same(
+            "/deploy this",
+            &[linked("review", "/shared"), linked("deploy", "/shared")]
+        ));
+        // Quoted as code, it names nothing on either.
+        assert!(same("explain `/review`", &[]));
+        assert!(same("plain words", &[]));
     }
 
     /// The hint names exactly the skills the provider will send as words.
