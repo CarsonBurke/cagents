@@ -6052,6 +6052,8 @@ fn presentation_duplicate_local_placement_uses_full_recovery_and_keeps_active_dr
     };
     let target = runtime.target;
     compose_default_chat(&mut app, target);
+    // So is the message, now that the placeholder holds one.
+    drop(app.update(Message::NavigationSaveDue(app.navigation_save_generation)));
     let Some(CardRuntime::Chat(runtime)) = app.cards.get(&draft) else {
         panic!("draft runtime")
     };
