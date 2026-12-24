@@ -3100,15 +3100,23 @@ where
         ) {
             match update {
                 Update::Click(click) => {
+                    // With Shift every press moves the selection's end, as a
+                    // drag does, and none is the first of a double click.
+                    let extends = state.modifiers.shift();
                     let action = match click.kind() {
+                        _ if extends => Action::Drag(click.position()),
                         mouse::click::Kind::Single => Action::Click(click.position()),
                         mouse::click::Kind::Double => Action::SelectWord,
                         mouse::click::Kind::Triple => Action::SelectLine,
                     };
 
                     state.focus = Some(Focus::now());
-                    state.last_click = Some(click);
-                    state.drag_click = Some(click.kind());
+                    state.last_click = (!extends).then_some(click);
+                    state.drag_click = Some(if extends {
+                        mouse::click::Kind::Single
+                    } else {
+                        click.kind()
+                    });
 
                     shell.publish(on_edit(action));
                     shell.capture_event();

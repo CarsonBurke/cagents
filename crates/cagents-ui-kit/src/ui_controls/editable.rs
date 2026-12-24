@@ -882,6 +882,44 @@ mod tests {
     }
 
     #[test]
+    fn shift_and_a_click_extend_the_selection_in_a_text_editor() {
+        use cosmic::iced::keyboard::{self, Modifiers};
+        use widget::text_editor::{Action, Content};
+
+        let (start, end) = (1.0, 390.0);
+        let modified = |held| Event::Keyboard(keyboard::Event::ModifiersChanged(held));
+        let released = || Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let mut content = Content::with_text("one line");
+        let mut tree = editor_tree(&content);
+        let mut send = |x, event| {
+            let actions = point_in_editor(&mut content, &mut tree, x, event);
+            (actions, content.selection())
+        };
+
+        send(start, pressed(mouse::Button::Left));
+        send(start, released());
+        send(start, modified(Modifiers::SHIFT));
+        // The second press soon after the first is no double click.
+        for _ in 0..2 {
+            let (actions, selected) = send(end, pressed(mouse::Button::Left));
+            assert!(matches!(actions[..], [Action::Drag(_)]), "{actions:?}");
+            assert_eq!(selected.as_deref(), Some("one line"));
+            send(end, released());
+        }
+
+        // Held, it goes on as a drag.
+        send(end, pressed(mouse::Button::Left));
+        assert_eq!(send(start, moved(start)).1, None);
+        assert_eq!(send(end, moved(end)).1.as_deref(), Some("one line"));
+        send(end, released());
+
+        send(end, modified(Modifiers::empty()));
+        let (actions, selected) = send(end, pressed(mouse::Button::Left));
+        assert!(matches!(actions[..], [Action::Click(_)]), "{actions:?}");
+        assert_eq!(selected, None);
+    }
+
+    #[test]
     fn text_editor_drops_a_pending_paste_when_content_is_replaced() {
         use cosmic::iced::{
             advanced::{text::highlighter::PlainText, widget::operation::Focusable},

@@ -248,3 +248,10 @@ form editors use the widget without that menu, so their first click after a
 right click was lost. The click now clears it and still places the caret.
 Coverage: `ui_controls::editable::tests` in `crates/cagents-ui-kit`. Remove this
 when upstream's click does both.
+
+## Shift and a click in `TextEditor`
+
+A press with Shift held moves the selection's end there, from the caret when
+nothing is selected, and goes on as a drag, as in other text fields. Upstream it
+dropped the selection. Coverage: `ui_controls::editable::tests` in
+`crates/cagents-ui-kit`. Remove this when upstream's `TextEditor` extends it.

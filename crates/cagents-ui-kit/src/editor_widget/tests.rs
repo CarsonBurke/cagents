@@ -2762,6 +2762,90 @@ fn wheel_editor<'a>(
         .on_action(|action| action)
 }
 
+/// What the editor of `content` answers to `event` with the pointer at `x` in
+/// its first line, once `content` has done it.
+fn perform_event(
+    content: &mut Content,
+    tree: &mut widget::Tree,
+    renderer: &cosmic::Renderer,
+    x: f32,
+    event: Event,
+) -> Vec<Action> {
+    let viewport = Rectangle::with_size(WHEEL_VIEWPORT);
+    let mut published = Vec::new();
+    {
+        let mut editor = wheel_editor(content, Wrapping::None);
+        let node = editor.layout(
+            tree,
+            renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        editor.update(
+            tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Available(Point::new(x, 12.0)),
+            renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut published),
+            &viewport,
+        );
+    }
+    for action in &published {
+        content.perform(action.clone());
+    }
+    published
+}
+
+fn wheel_editor_tree(content: &Content) -> widget::Tree {
+    let editor = wheel_editor(content, Wrapping::None);
+    widget::Tree::new(&editor as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>)
+}
+
+#[test]
+fn shift_and_a_click_extend_the_selection() {
+    use cosmic::iced::keyboard::Modifiers;
+
+    let renderer = headless_renderer();
+    let (start, end) = (1.0, WHEEL_VIEWPORT.width - 40.0);
+    let modified = |held| Event::Keyboard(keyboard::Event::ModifiersChanged(held));
+    let pressed = || Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let released = || Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    let moved = |x| {
+        Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(x, 12.0),
+        })
+    };
+    let mut content = Content::with_text("one line");
+    let mut tree = wheel_editor_tree(&content);
+    let mut send = |x, event| {
+        let actions = perform_event(&mut content, &mut tree, &renderer, x, event);
+        (actions, content.selection())
+    };
+
+    send(start, pressed());
+    send(start, released());
+    send(start, modified(Modifiers::SHIFT));
+    // The second press soon after the first is no double click.
+    for _ in 0..2 {
+        let (actions, selected) = send(end, pressed());
+        assert!(matches!(actions[..], [Action::Drag(_)]), "{actions:?}");
+        assert_eq!(selected.as_deref(), Some("one line"));
+        send(end, released());
+    }
+
+    // Held, it goes on as a drag.
+    send(end, pressed());
+    assert_eq!(send(start, moved(start)).1, None);
+    assert_eq!(send(end, moved(end)).1.as_deref(), Some("one line"));
+    send(end, released());
+
+    send(end, modified(Modifiers::empty()));
+    let (actions, selected) = send(end, pressed());
+    assert!(matches!(actions[..], [Action::Click(_)]), "{actions:?}");
+    assert_eq!(selected, None);
+}
+
 /// Sweeping the pointer across text publishes nothing until it rests on
 /// one character for the dwell: a hover that never reached the
 /// application needs no ending, and each published message costs the
