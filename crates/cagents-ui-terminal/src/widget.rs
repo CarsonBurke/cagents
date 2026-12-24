@@ -3777,6 +3777,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                             {
                                 draw_decorations(
                                     renderer,
+                                    &geometry,
                                     bounds,
                                     default_foreground,
                                     Underline::Single,
@@ -4022,6 +4023,7 @@ fn draw_row(
         };
         draw_decorations(
             renderer,
+            geometry,
             bounds,
             color(foreground).scale_alpha(if faint {
                 f32::from(FAINT_ALPHA) / 255.0
@@ -4224,23 +4226,76 @@ fn runs<Key: PartialEq, F: Fn(&CellSnapshot) -> Key>(
 }
 
 /// Draws the rules for a span of cells that share a colour and decoration set.
+/// One mark of a cell's underline, in physical pixels from the cell's left
+/// edge and up from its bottom one, to the mark's top.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnderlineMark {
+    x: u32,
+    width: u32,
+    up: u32,
+    height: u32,
+}
+
+/// The marks that make up one cell of an underline drawn in pieces, so that
+/// the next cell's continue the pattern. An unbroken one has none.
+fn underline_marks(
+    underline: Underline,
+    cell_width_px: u32,
+    scale_factor: f32,
+) -> Vec<UnderlineMark> {
+    let stroke = (scale_factor.round() as u32).max(1);
+    let mark = |start: u32, end: u32, up, height| UnderlineMark {
+        x: start,
+        width: end.saturating_sub(start).max(1),
+        up,
+        height,
+    };
+    match underline {
+        Underline::None | Underline::Single | Underline::Double => Vec::new(),
+        // One wave to a cell, rising and falling a pixel at a time.
+        Underline::Curly => {
+            let rise = 2 * stroke;
+            let steps = (2 * rise).min(cell_width_px.max(1));
+            (0..steps)
+                .map(|step| {
+                    mark(
+                        step * cell_width_px / steps,
+                        (step + 1) * cell_width_px / steps,
+                        stroke + step.min(steps - step).min(rise),
+                        stroke,
+                    )
+                })
+                .collect()
+        }
+        Underline::Dotted => {
+            let half = cell_width_px / 2;
+            let dot = cell_width_px.div_ceil(4);
+            [0, half]
+                .map(|start| mark(start, start + dot, 2 * stroke, 2 * stroke))
+                .to_vec()
+        }
+        Underline::Dashed => vec![mark(
+            cell_width_px / 5,
+            cell_width_px * 4 / 5,
+            2 * stroke,
+            stroke,
+        )],
+    }
+}
+
 fn draw_decorations(
     renderer: &mut Renderer,
+    geometry: &TerminalGeometry,
     bounds: Rectangle,
     foreground: Color,
     underline: Underline,
     strikethrough: bool,
     overline: bool,
 ) {
-    let line = |renderer: &mut Renderer, y: f32, height: f32| {
+    let fill = |renderer: &mut Renderer, bounds: Rectangle| {
         renderer.fill_quad(
             renderer::Quad {
-                bounds: Rectangle {
-                    x: bounds.x,
-                    y,
-                    width: bounds.width,
-                    height,
-                },
+                bounds,
                 border: Border::default(),
                 shadow: Shadow::default(),
                 snap: true,
@@ -4248,7 +4303,35 @@ fn draw_decorations(
             foreground,
         );
     };
-    if underline != Underline::None {
+    let line = |renderer: &mut Renderer, y: f32, height: f32| {
+        fill(
+            renderer,
+            Rectangle {
+                y,
+                height,
+                ..bounds
+            },
+        );
+    };
+    let marks = underline_marks(underline, geometry.cell_width_px, geometry.scale_factor);
+    if !marks.is_empty() {
+        let pixels = |count: u32| count as f32 / geometry.scale_factor;
+        let cells = (bounds.width / geometry.cell_width).ceil() as u32;
+        for cell in 0..cells {
+            let left = bounds.x + cell as f32 * geometry.cell_width;
+            for mark in &marks {
+                let mark = Rectangle {
+                    x: left + pixels(mark.x),
+                    y: bounds.y + bounds.height - pixels(mark.up),
+                    width: pixels(mark.width),
+                    height: pixels(mark.height),
+                };
+                if let Some(mark) = mark.intersection(&bounds) {
+                    fill(renderer, mark);
+                }
+            }
+        }
+    } else if underline != Underline::None {
         let thickness = if underline == Underline::Double {
             1.0
         } else {
