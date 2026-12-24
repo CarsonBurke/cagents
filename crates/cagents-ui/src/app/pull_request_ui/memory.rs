@@ -600,7 +600,10 @@ fn unchanged_rows(
                 })
         };
         let row = incoming.find(|row| same_identity(row) || consistent(row))?;
-        if !same_identity(row) || !same_conversation_link(held, row) {
+        if !same_identity(row)
+            || !same_conversation_link(held, row)
+            || held.current_branch != row.current_branch
+        {
             return None;
         }
         if let (Some(incoming), Some(known)) = (&row.pull_request, &held.pull_request) {
