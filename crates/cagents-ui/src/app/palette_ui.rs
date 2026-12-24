@@ -3552,7 +3552,9 @@ impl Cagents {
             | Command::ReviewPreviousFile
             | Command::ReviewNextUnviewed
             | Command::ReviewNextChange
-            | Command::ReviewPreviousChange => {
+            | Command::ReviewPreviousChange
+            | Command::ReviewNextPullRequest
+            | Command::ReviewPreviousPullRequest => {
                 let Some(card) = self.workspace.focused() else {
                     return Task::none();
                 };
@@ -3563,6 +3565,10 @@ impl Cagents {
                     return Task::none();
                 }
                 let action = match command {
+                    Command::ReviewNextPullRequest => return self.step_pull_request(card, true),
+                    Command::ReviewPreviousPullRequest => {
+                        return self.step_pull_request(card, false);
+                    }
                     Command::ReviewToggleViewed => {
                         pull_request_review::Action::ToggleViewedAndAdvance
                     }

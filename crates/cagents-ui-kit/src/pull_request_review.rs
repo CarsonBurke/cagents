@@ -4051,6 +4051,69 @@ impl State {
         rows
     }
 
+    /// The numbers of the list's rows, in the order it shows them.
+    fn browser_numbers(&self) -> Vec<u64> {
+        (self.browser_matches().iter())
+            .map(|row| row.pull_request.number)
+            .chain(self.request_only_rows().iter().map(|row| row.entry.number))
+            .collect()
+    }
+
+    /// Opens the pull request after the open one in the list, as it is
+    /// filtered now, or the one before it. One that has left the list, as by
+    /// merging, still has its place in it, by its number. Past the last row
+    /// loaded, it loads more.
+    pub fn neighbor(&self, forward: bool) -> Option<Action> {
+        let numbers = self.browser_numbers();
+        let index = match self.open_number_shown() {
+            None => 0,
+            Some(open) => match numbers.iter().position(|number| *number == open) {
+                Some(index) if forward => index + 1,
+                Some(index) => index.checked_sub(1)?,
+                // The list is newest first.
+                None if forward => numbers
+                    .iter()
+                    .position(|number| *number < open)
+                    .unwrap_or(numbers.len()),
+                None => numbers.iter().rposition(|number| *number > open)?,
+            },
+        };
+        let Some(&number) = numbers.get(index) else {
+            return Some(Action::LoadMore);
+        };
+        Some(if self.listed_pull_request(number).is_some() {
+            Action::Select(number)
+        } else {
+            Action::OpenNumber(number)
+        })
+    }
+
+    /// The pull request that is open, or on its way.
+    fn open_number_shown(&self) -> Option<u64> {
+        let open = self.target.as_ref();
+        self.opening
+            .or_else(|| open.map(|target| target.pull_request.number))
+    }
+
+    /// Scrolls the list just far enough to show the open pull request's row.
+    pub fn reveal_open(&mut self) -> ActionTask {
+        let numbers = self.browser_numbers();
+        let open = self.open_number_shown();
+        let Some(index) = numbers.iter().position(|number| Some(*number) == open) else {
+            return ActionTask::none();
+        };
+        let current = self.browser_viewport.current();
+        let offset = BROWSER_ROWS.reveal(index, self.browser_view(), numbers.len(), current);
+        if offset == current {
+            return ActionTask::none();
+        }
+        self.browser_viewport.scroll_to(offset);
+        iced::widget::operation::scroll_to(
+            widget::Id::new("pr.browser"),
+            iced::widget::operation::AbsoluteOffset { x: 0.0, y: offset },
+        )
+    }
+
     pub fn browser<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
         if self.source.is_none() {
             let reason = design::caption(self.unavailable_reason.as_deref().unwrap_or(NO_SOURCE))
@@ -5392,6 +5455,15 @@ pub mod test_support {
 
     pub fn pull_request(number: u64) -> PullRequest {
         crate::github::fixture_pull_request(number)
+    }
+
+    /// Lists these pull requests, as if GitHub had just answered.
+    pub fn list(state: &mut State, numbers: &[u64]) {
+        let rows = numbers
+            .iter()
+            .map(|number| Arc::new(pull_request(*number)))
+            .map(|request| ListedPullRequest::from_arc(request, browser_unix_ms(), None));
+        state.list = ListState::Ready(rows.collect());
     }
 
     pub fn target(number: u64) -> ReviewTarget {

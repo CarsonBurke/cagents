@@ -230,6 +230,28 @@ impl Cagents {
     /// Routes one review action to a pull request card and carries out what
     /// the review asks of the shell: which file its runtime shows, which link
     /// to open, and which pull request the card remembers.
+    /// Opens the pull request after the one `card` shows in its list, or the
+    /// one before, and brings its row into view.
+    pub(super) fn step_pull_request(&mut self, card: CardId, forward: bool) -> Task<Message> {
+        let step = match self.cards.get(&card) {
+            Some(CardRuntime::PullRequests(pane)) => pane.review.neighbor(forward),
+            _ => None,
+        };
+        let Some(step) = step else {
+            return Task::none();
+        };
+        let opened = self.handle_pull_request_review(card, step);
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
+            return opened;
+        };
+        let revealed = pane
+            .review
+            .reveal_open()
+            .map(move |action| Message::PullRequestReview { card, action })
+            .map(cosmic::Action::App);
+        Task::batch([opened, revealed])
+    }
+
     pub(super) fn handle_pull_request_review(
         &mut self,
         card: CardId,
@@ -891,6 +913,27 @@ mod tests {
             "Reads it once.\n\n## Testing\n\nRan it. Twice.\n\n```sh\nmise run test\n```",
         );
         card
+    }
+
+    /// The pull requests around the open one open from the keyboard.
+    #[test]
+    fn a_step_opens_the_pull_request_beside_the_open_one() {
+        use workspace_widget::GlobalShortcut::{ReviewNextPullRequest, ReviewPreviousPullRequest};
+        let (mut app, _) = pull_request_test_app(&[9, 7, 5]);
+        let card = open_review(&mut app);
+        let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
+        };
+        review::list(&mut open.review, &[9, 7, 5]);
+        let step = |app: &mut Cagents, command| {
+            drop(app.run_workspace_command(command, keyboard::Modifiers::empty()));
+            let target = pane(app, card).review.target();
+            target.map(|target| target.pull_request.number)
+        };
+        assert_eq!(step(&mut app, ReviewNextPullRequest), Some(5));
+        assert_eq!(step(&mut app, ReviewPreviousPullRequest), Some(7));
+        assert_eq!(step(&mut app, ReviewPreviousPullRequest), Some(9));
+        assert_eq!(step(&mut app, ReviewPreviousPullRequest), Some(9));
     }
 
     /// What is chosen on one description holds for them all, the ones opened
