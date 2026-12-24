@@ -683,13 +683,10 @@ impl Cagents {
         self.report_close_kept(card, notice.while_close_kept(condition));
     }
 
-    /// A pane's title in quotes for a notice, which is read away from the
-    /// pane, or "another pane" when it has none.
+    /// [`Self::notice_pane_name`], or "another pane" for one without a name.
     pub(super) fn pane_name(&self, card: CardId) -> String {
-        self.card_state(card)
-            .map(|state| self.card_display_title(state).to_owned())
-            .filter(|name| !name.is_empty())
-            .map_or_else(|| "another pane".to_owned(), |name| format!("“{name}”"))
+        self.notice_pane_name(card)
+            .unwrap_or_else(|| "another pane".to_owned())
     }
 
     /// Whether `card`'s close only waits its turn behind another pane's, with
