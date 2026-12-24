@@ -1482,9 +1482,10 @@ impl SidebarProject {
         })
     }
 
-    /// Whether an open pull request merges into `branch`.
+    /// Whether an open pull request merges into `branch`, going by the last
+    /// list read while GitHub gives no newer one.
     pub fn pull_requests_target(&self, branch: &str) -> bool {
-        self.pull_requests.iter().any(|pull_request| {
+        self.display_pull_requests().iter().any(|pull_request| {
             pull_request.base_ref == branch
                 && matches!(
                     pull_request.state,

@@ -3945,6 +3945,8 @@ fn a_merged_branch_goes_with_its_worktree_unless_unticked() {
         open.base_ref = base.into();
         open.state = Some(crate::sidebar::WorktreePullRequestState::Open);
         app.sidebar_model.projects[0].pull_requests = vec![open];
+        // As after every reload, until GitHub answers again.
+        app.sidebar_model.projects[0].revoke_github();
         drop(app.handle_project_action(Action::Command {
             project_id: project,
             worktree_id: Some(id),
