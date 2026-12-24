@@ -4702,29 +4702,32 @@ pub(in crate::host) fn interrupt(
     control(host, authority, agent, command).map(|(_, interrupted)| interrupted)
 }
 
-/// What each open agent the caller owns lost when it stopped; see
+/// What each open agent whose status the caller may read lost when it
+/// stopped, those the person didn't start included; see
 /// [`crate::terminal_ipc::named::AgentsLost`].
 pub(in crate::host) fn lost(
     host: &SharedHost,
     authority: &Authority,
 ) -> Result<Vec<crate::terminal_ipc::named::AgentLost>, String> {
-    let origin = origin(host, authority)?;
+    let answerer = Answerer::of(host, authority)?;
     let Some(unfinished) = host.services().unfinished() else {
         return Ok(Vec::new());
     };
+    let owner = (!answerer.person).then_some(&answerer.origin);
     let agents = registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .agents(Some(&origin))?;
+        .agents(owner)?;
     Ok(agents
         .into_iter()
+        .filter(|agent| answerer.may_answer(agent))
         .filter_map(|agent| {
             let Some(HostedSession::Chat(session)) = &agent.session else {
                 return None;
             };
             Some(crate::terminal_ipc::named::AgentLost {
                 agent: agent.id,
-                why: unfinished.lost(session.id)?,
+                why: unfinished.lost(session)?,
             })
         })
         .collect())

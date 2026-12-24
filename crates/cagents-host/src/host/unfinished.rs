@@ -352,6 +352,22 @@ impl Record {
         !taken_up.is_empty()
     }
 
+    /// See [`Handle::lost`]. Matched as [`Self::observe`] takes it up.
+    fn lost(&self, session: &Session) -> Option<String> {
+        if let Some(entry) = self.entries.get(&session.id) {
+            return entry.lost();
+        }
+        let conversation = session.launch.session_id.as_ref()?;
+        self.entries
+            .values()
+            .filter(|entry| {
+                entry.provider == session.launch.provider
+                    && entry.conversation.as_ref() == Some(conversation)
+            })
+            .max_by_key(|entry| entry.changed_at)
+            .and_then(Entry::lost)
+    }
+
     /// The chat's last turn failed, by its provider's account.
     fn failed(&mut self, session: &Session, now: u64) -> bool {
         let id = session.id;
@@ -754,9 +770,15 @@ impl Handle {
             .any(|id| inner.record.halted.contains_key(id))
     }
 
-    /// What chat `id` lost when it stopped, in a line, until it works again
-    /// or the person settles it.
-    pub(super) fn lost(&self, id: TerminalId) -> Option<String> {
+    /// What the conversation of `session` lost when it stopped, in a line,
+    /// until it works again or the person settles it. A session that reopened
+    /// it may be another than the one that stopped.
+    pub(super) fn lost(&self, session: &Session) -> Option<String> {
+        self.lock().record.lost(session)
+    }
+
+    /// As [`Self::lost`], of what session `id` itself lost.
+    pub(super) fn lost_in(&self, id: TerminalId) -> Option<String> {
         self.lock().record.entries.get(&id).and_then(Entry::lost)
     }
 

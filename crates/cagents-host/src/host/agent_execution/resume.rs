@@ -118,7 +118,6 @@ fn listed(
         .map(|member| member.session.lineage)
         .collect();
     let unfinished = host.services().unfinished();
-    let lost = |id| unfinished.as_ref().and_then(|record| record.lost(id));
     let mut candidates: Vec<&Member> = listing
         .members()
         .filter(|member| {
@@ -231,7 +230,11 @@ fn listed(
                     provider,
                     title: member.session.title.clone(),
                     agent: agent.map(|agent| agent.id),
-                    failure: member.failure.clone().or_else(|| lost(member.session.id)),
+                    failure: member.failure.clone().or_else(|| {
+                        unfinished
+                            .as_ref()
+                            .and_then(|record| record.lost_in(member.session.id))
+                    }),
                 },
             )
         },
@@ -283,7 +286,7 @@ fn listed(
             provider: session.launch.provider,
             title: agent.name.clone(),
             agent: Some(agent.id),
-            failure: lost(session.id),
+            failure: unfinished.as_ref().and_then(|record| record.lost(session)),
         });
     }
     Ok(Listing {

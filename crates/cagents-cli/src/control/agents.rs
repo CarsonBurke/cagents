@@ -426,6 +426,9 @@ type StoppedAgents = std::collections::HashMap<AgentId, String>;
 /// How long a list or status may wait to learn why agents stopped.
 const STOPPED_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Said when it couldn't be learned in that time.
+const STOPPED_UNKNOWN: &str = "Couldn't check whether anything was cut off";
+
 /// Why the agent of `summary` stopped, once its run is over: one still going
 /// is taken up by itself.
 fn stopped_note<'a>(summary: &Summary, stopped: &'a StoppedAgents) -> Option<&'a str> {
@@ -1073,27 +1076,25 @@ impl Session {
         )
     }
 
-    /// Why the caller's stopped agents stopped, where the daemon knows. A run
-    /// that succeeded says nothing of the command its agent had left running,
-    /// which ended with the daemon or the computer. Read only briefly, and a
-    /// late reply must not answer this session's next request.
-    fn stopped(&mut self) -> StoppedAgents {
+    /// Why the caller's stopped agents stopped, where the daemon knows, or
+    /// `None` if it didn't say. A run that succeeded says nothing of the
+    /// command its agent had left running, which ended with the daemon or the
+    /// computer. Read only briefly.
+    fn stopped(&mut self) -> Option<StoppedAgents> {
         let authority = self.context.authority.clone();
         let deadline = Instant::now() + STOPPED_TIMEOUT;
-        let read = self
-            .client()
-            .ok()
-            .map(|client| client.agents_lost(authority, deadline));
-        match read {
-            Some(Ok(Some(lost))) => lost
-                .into_iter()
-                .map(|lost| (lost.agent, lost.why))
-                .collect(),
-            Some(Err(_)) => {
+        match self.client().ok()?.agents_lost(authority, deadline) {
+            Ok(lost) => Some(
+                lost.unwrap_or_default()
+                    .into_iter()
+                    .map(|lost| (lost.agent, lost.why))
+                    .collect(),
+            ),
+            Err(_) => {
+                // A late reply must not answer this session's next request.
                 self.connection = None;
-                StoppedAgents::new()
+                None
             }
-            _ => StoppedAgents::new(),
         }
     }
 
@@ -1613,11 +1614,16 @@ pub(super) fn execute_with_context(
             let mut data = status.data();
             data["timed_out"] = json!(false);
             standing_json(&mut data, member, now);
-            if status.run.state.is_terminal()
-                && let Some(why) = session.stopped().remove(&status.agent.id)
-            {
-                human = with_stop(&human, &why);
-                data["stopped"] = json!(why);
+            if status.run.state.is_terminal() {
+                match session.stopped() {
+                    Some(mut stopped) => {
+                        if let Some(why) = stopped.remove(&status.agent.id) {
+                            human = with_stop(&human, &why);
+                            data["stopped"] = json!(why);
+                        }
+                    }
+                    None => human = format!("{human}\n{STOPPED_UNKNOWN}"),
+                }
             }
             Ok(CommandOutput {
                 command: "agent.status",
@@ -1639,12 +1645,17 @@ pub(super) fn execute_with_context(
                     .map(|(_, projects)| projects)
                     .unwrap_or_default()
             };
-            let stopped = if summaries.iter().any(|summary| summary.state.is_terminal()) {
+            let read = if summaries.iter().any(|summary| summary.state.is_terminal()) {
                 session.stopped()
             } else {
-                StoppedAgents::new()
+                Some(StoppedAgents::new())
             };
-            let human = list_human(&summaries, &projects, &stopped, &super::format::program());
+            let unknown = read.is_none();
+            let stopped = read.unwrap_or_default();
+            let mut human = list_human(&summaries, &projects, &stopped, &super::format::program());
+            if unknown {
+                human = format!("{human}\n{STOPPED_UNKNOWN}");
+            }
             // Each agent's whole record is `agent status`'s to print.
             let detail = Detail::of(&fields);
             let rows = summaries

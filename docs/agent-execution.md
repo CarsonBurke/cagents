@@ -78,7 +78,9 @@ A run that succeeded may have left a command running, and the agent waiting for
 it. When the computer or cagents stops before that command ends, a STOPPED
 column says so (`stopped` with `--json`, and a `Stopped:` line in
 `agent status`), as does the list `cagents resume` prints. Nothing restarts the
-command. `cagents agent send` reopens the conversation and goes on.
+command. `cagents agent send` reopens the conversation and goes on; one it
+refuses is reopened with `cagents resume` first. An agent whose console is open
+in a terminal isn't covered.
 
 In a terminal you opened you can also read and answer an agent you didn't start,
 one that another agent or an automation did: `agent status`, `requests` and

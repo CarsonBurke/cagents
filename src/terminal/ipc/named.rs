@@ -657,8 +657,9 @@ impl Operation for InterruptAgent {
     type Reply = crate::agent_execution::Interrupted;
 }
 
-/// Reads what each open agent `authority` owns lost when it was cut off or
-/// crashed, in a line, until it works again or the person settles it. An
+/// Reads what each open agent whose status `authority` may read lost when it
+/// was cut off or crashed, in a line, until it works again or the person
+/// settles it. An
 /// agent's last run may have succeeded with a command still running, so its
 /// run alone doesn't say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

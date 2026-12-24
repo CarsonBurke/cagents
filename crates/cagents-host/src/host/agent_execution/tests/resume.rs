@@ -509,7 +509,7 @@ fn resume_starts_no_second_writer_for_a_successor_that_never_started() {
 }
 
 /// An agent whose run had succeeded, but whose command still ran when the
-/// computer stopped, is listed with what it lost, shown in a pane or not.
+/// computer stopped, is listed with what it lost, until its conversation works again.
 #[test]
 fn a_stopped_agent_says_which_command_was_cut_off() {
     if in_child("a_stopped_agent_says_which_command_was_cut_off") {
@@ -532,12 +532,46 @@ fn a_stopped_agent_says_which_command_was_cut_off() {
         why().as_deref(),
         Some("cut off; 1 command was still running: Run host tests")
     );
-    let lost = super::super::lost(&host, &Authority::default()).unwrap();
-    assert_eq!(lost.len(), 1);
-    assert_eq!(
-        (lost[0].agent, Some(&lost[0].why)),
-        (accepted.agent.id, why().as_ref())
-    );
+    let lost = |authority: &Authority| -> Vec<_> {
+        super::super::lost(&host, authority)
+            .unwrap()
+            .into_iter()
+            .map(|lost| (lost.agent, lost.why))
+            .collect()
+    };
+    let person = Authority::default();
+    let known = vec![(accepted.agent.id, why().unwrap())];
+    assert_eq!(lost(&person), known);
+    // The person reads it of an agent another one started too, as they read
+    // its status; an agent reads only its own.
+    let agent = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(session.id)
+        .unwrap();
+    assert!(lost(&agent).is_empty());
+    let other = serde_json::to_string(&super::super::origin(&host, &agent).unwrap()).unwrap();
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute(
+            "UPDATE agents SET origin=?1, record=json_set(record,'$.origin',json(?1))",
+            [other],
+        )
+        .unwrap();
+    assert_eq!(lost(&person), known);
+    assert_eq!(lost(&agent), known);
+    // Another session that reopened the conversation has not made it good.
+    let unfinished = host.services().unfinished().unwrap();
+    let mut reopened = session.clone();
+    reopened.id = crate::model::TerminalId::new();
+    assert_eq!(unfinished.lost(&reopened).as_ref(), Some(&known[0].1));
+    crate::host::unfinished::activity(&host, &reopened, crate::agent::ActivityState::Working);
+    assert_eq!(unfinished.lost(&reopened), None);
+    assert!(lost(&person).is_empty());
 }
 
 /// An agent no pane shows is listed in the scope it was placed in, and only

@@ -256,7 +256,7 @@ impl ControlClient {
         })
     }
 
-    /// What each open agent the caller owns lost when it stopped, answered by
+    /// What each open agent the caller may read lost when it stopped, answered by
     /// `deadline`; see [`crate::terminal_ipc::named::AgentsLost`]. `Ok(None)`
     /// from a daemon that predates it.
     pub fn agents_lost(
