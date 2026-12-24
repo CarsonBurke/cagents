@@ -82,6 +82,9 @@ sealed interface Event {
     data class Sessions(val sessions: List<Session>, val projects: List<Project>? = null) : Event
     data class Notifications(val notices: List<Notice>) : Event
     data class WorkUpdated(val work: Work) : Event
+
+    /** [Welcome.computers] as they are now. */
+    data class Computers(val computers: List<IntroducedComputer>) : Event
     data class TerminalScreenUpdated(val screen: TerminalScreen) : Event
     data class TerminalWatchEnded(val ending: TerminalEnded) : Event
     data class Conversation(val update: ConversationUpdate) : Event
@@ -135,6 +138,7 @@ fun decodeServerLine(line: String): ServerLine {
 private fun decodeEvent(name: String?, data: JsonElement): Event = when (name) {
     "sessions" -> WireJson.decodeFromJsonElement<SessionList>(data).let { Event.Sessions(it.sessions, it.projects) }
     "notifications" -> Event.Notifications(WireJson.decodeFromJsonElement<NoticeList>(data).notices)
+    "computers" -> Event.Computers(WireJson.decodeFromJsonElement<IntroducedComputerList>(data).computers)
     "work" -> Event.WorkUpdated(WireJson.decodeFromJsonElement(data))
     "conversation" -> Event.Conversation(WireJson.decodeFromJsonElement(data))
     "terminal_screen" -> Event.TerminalScreenUpdated(WireJson.decodeFromJsonElement(data))

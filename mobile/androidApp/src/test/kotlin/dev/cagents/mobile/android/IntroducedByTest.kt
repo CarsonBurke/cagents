@@ -6,11 +6,15 @@ import dev.cagents.mobile.android.data.SavedComputers
 import dev.cagents.mobile.android.ssh.introducedBy
 import dev.cagents.mobile.android.ssh.pairedWith
 import dev.cagents.mobile.pairing.PairingCode
+import dev.cagents.mobile.protocol.Event
 import dev.cagents.mobile.protocol.IntroducedComputer
+import dev.cagents.mobile.protocol.ServerLine
+import dev.cagents.mobile.protocol.decodeServerLine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class IntroducedByTest {
@@ -36,6 +40,20 @@ class IntroducedByTest {
         assertTrue(both.named("laptop").ownPins)
         assertEquals("desk", both.current?.name)
         assertEquals(listOf("desk", "laptop", "home-server"), both.told(laptop, server).all.map { it.name })
+    }
+
+    @Test
+    fun oneThatArrivesByEventAppearsOnce() {
+        fun item(name: String, port: Int) =
+            """{"name":"$name","user":"sam","port":$port,"host_key":"SHA256:${name.padEnd(43, 'A')}","hosts":["$name.example"]}"""
+        val line = """{"type":"event","event":"computers","data":{"computers":[${item("bad", 0)},${item("laptop", 22)}]}}"""
+        fun arrives(computers: Computers): Computers {
+            val event = assertIs<Event.Computers>(assertIs<ServerLine.EventLine>(decodeServerLine(line)).event)
+            return computers.introducedBy(deskKey, event.computers)
+        }
+        val both = arrives(desk)
+        assertEquals(listOf("desk", "laptop"), both.all.map { it.name })
+        assertEquals(both, arrives(both))
     }
 
     @Test

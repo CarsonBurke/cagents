@@ -1,5 +1,6 @@
 package dev.cagents.mobile
 
+import dev.cagents.mobile.protocol.Event
 import dev.cagents.mobile.protocol.IntroducedComputer
 import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.decodeServerLine
@@ -54,7 +55,8 @@ class IntroducedComputersTest {
             one(hosts = "[]"),
             one(hosts = "[null]"),
             one(hosts = List(17) { "\"h$it.example\"" }.toString()),
-        ) + listOf("", "-oProxyCommand=x", "a b", "a/b", "user@host", "a..b", "a".repeat(64), "fe80::1%wlan0", "1::2::3", "1:2:3", ":::", "::")
+        ) + (listOf("", "-oProxyCommand=x", "a b", "a/b", "user@host", "a..b", "a".repeat(64), "fe80::1%wlan0", "1::2::3", "1:2:3", ":::") +
+            THIS_PHONE)
             .map { one(hosts = """["laptop.example","$it"]""") }
         for (entry in bad) {
             assertEquals(listOf("before", "after"), read("[${one(name = "before")},$entry,${one(name = "after")}]").map { it.name }, entry)
@@ -63,13 +65,28 @@ class IntroducedComputersTest {
 
     @Test
     fun anAddressIsANameOrAnIpAddress() {
-        for (host in listOf("laptop", "my_pc.local", "laptop.tail1234.ts.net.", "10.0.0.7", "::1", "fe80::a:1", "1:2:3:4:5:6:7:8", "::ffff:10.0.0.7")) {
+        for (host in listOf("laptop", "my_pc.local", "laptop.tail1234.ts.net.", "10.0.0.7", "2001:db8::a:1", "1:2:3:4:5:6:7:8", "::ffff:10.0.0.7")) {
             assertEquals(listOf(host), read("[${one(hosts = """["$host"]""")}]").single().hosts)
         }
     }
 
     @Test
+    fun anEventTellsOfThemAsTheWelcomeDoes() {
+        val line = """{"type":"event","event":"computers","data":{"computers":[${one()},${one(port = "0")}]}}"""
+        val event = assertIs<Event.Computers>(assertIs<ServerLine.EventLine>(decodeServerLine(line)).event)
+        assertEquals(read("[${one()}]"), event.computers)
+    }
+
+    @Test
     fun noMoreThanTheLimitAreRead() {
         assertEquals(32, read(List(40) { one(name = "c$it") }.toString()).size)
+    }
+
+    private companion object {
+        /** Loopback, unspecified and link-local, however they are written. */
+        val THIS_PHONE = listOf(
+            "localhost", "LOCALHOST.", "a.localhost", "127.0.0.1", "127.1", "2130706433", "0x7f.1", "0177.0.0.1", "0.0.0.0", "169.254.1.1",
+            "::", "::1", "0:0:0:0:0:0:0:1", "::127.0.0.1", "::ffff:127.0.0.1", "::ffff:7f00:1", "::ffff:169.254.1.1", "fe80::1", "febf::1",
+        )
     }
 }

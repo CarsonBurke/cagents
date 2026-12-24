@@ -111,7 +111,7 @@ class ComputerLink(
         }
         // Pairing one that was itself introduced lets it introduce, by what it said already.
         scope.launch {
-            combine(controller.state.map { it.welcome?.computers.orEmpty() }, settings.map { it.byCode }) { told, byCode ->
+            combine(controller.state.map { it.computers }, settings.map { it.byCode }) { told, byCode ->
                 if (byCode) told else emptyList()
             }.distinctUntilChanged().collect { if (it.isNotEmpty()) onIntroduced(it) }
         }
