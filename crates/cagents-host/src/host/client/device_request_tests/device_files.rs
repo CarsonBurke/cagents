@@ -14,15 +14,24 @@ use crate::{
 /// Long before a request with nothing to say is answered.
 const SOON: Duration = Duration::from_secs(60);
 
+/// Asks what is known of `targets` until each is watched or can't be, as a
+/// window does: a checkout's folders take a moment to find.
 fn watch(client: &mut ControlClient, targets: Vec<Watched>) -> Vec<Observed> {
-    let asked = file_watch::Request { targets };
-    let reply = client
-        .watch_files(asked.encode().unwrap(), SOON)
-        .unwrap()
-        .expect("this daemon watches files for a window");
-    let reply = file_watch::Reply::decode(&reply).unwrap();
-    assert_eq!(reply.observed.len(), asked.targets.len());
-    reply.observed
+    let mut asked = file_watch::Request { targets };
+    loop {
+        let reply = client
+            .watch_files(asked.encode().unwrap(), SOON)
+            .unwrap()
+            .expect("this daemon watches files for a window");
+        let reply = file_watch::Reply::decode(&reply).unwrap();
+        assert_eq!(reply.observed.len(), asked.targets.len());
+        if !reply.observed.contains(&Observed::Waiting) {
+            return reply.observed;
+        }
+        for (target, seen) in asked.targets.iter_mut().zip(reply.observed) {
+            target.seen = Some(seen);
+        }
+    }
 }
 
 fn unseen(target: Target) -> Watched {
