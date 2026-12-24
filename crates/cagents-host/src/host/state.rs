@@ -4806,6 +4806,8 @@ fn not_found(terminal_id: TerminalId) -> ProtocolError {
 mod bounded_input_upgrade_tests;
 #[cfg(test)]
 mod native_upgrade_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod parked_restart_tests;
 #[cfg(test)]
 mod redraw_identity_tests;
 #[cfg(test)]

@@ -160,8 +160,11 @@ impl Snapshot {
                 Some(job) if job.phase == UpdatePhase::Failed && job.daemon_timeout =>
                     "The background service did not finish starting. Open cagents to see how to recover.".into(),
                 Some(job) if !job.phase.is_terminal() =>
-                    "The update stopped before it said it was done. Opening cagents is safe: it checks the installation first.".into(),
-                _ => "Opening cagents is safe: it checks the installation first, doesn't start the update again and keeps your saved work.".into(),
+                    "The update stopped before it said it was done. Open cagents to check the installation and whether its background service can start.".into(),
+                Some(job) if job.phase == UpdatePhase::Cancelled => "Opening cagents is safe: it checks the installation first, doesn't start the update again and keeps your saved work.".into(),
+                // The background service may still refuse to start on a
+                // failed update's work, so this can't promise that it opens.
+                _ => "Open cagents to check the installation and whether its background service can start. That doesn't start the update again, and your saved work is kept.".into(),
             };
         }
         let Some(job) = &self.job else {

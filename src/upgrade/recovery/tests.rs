@@ -308,7 +308,6 @@ fn ready_pre_effects_retry_requires_a_dead_exact_first_attempt_and_one_unused_sl
     assert_eq!(fs::read(first_path).unwrap(), first_bytes);
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn ready_retry_requires_exact_receipts_before_any_restoration() {
     let directory = tempfile::tempdir().unwrap();
@@ -316,16 +315,9 @@ fn ready_retry_requires_exact_receipts_before_any_restoration() {
     let authority = &preparation.authority;
     let mut proof = authority.source.clone();
     proof.host_incarnation = HostIncarnation::new("first Ready attempt");
-    let claim = ready_claim_record(
-        authority,
-        "capture",
-        &proof,
-        crate::daemon::holder_registry::Process { pid: 20, start: 1 },
-        None,
-    );
     let path = |name| ready_evidence_path(authority, name).unwrap();
     let receipt = |stage| serde_json::to_vec(&ReadyWorkspaceStage::new(stage, &proof)).unwrap();
-    let accepts = || verify_ready_workspace_retry(authority, &claim).is_ok();
+    let accepts = || verify_ready_workspace_retry(authority, &proof).is_ok();
     assert!(accepts());
 
     save(&path("effects"), &serde_json::to_vec(&proof).unwrap());
@@ -357,6 +349,115 @@ fn ready_retry_requires_exact_receipts_before_any_restoration() {
 
     std::os::unix::fs::symlink("missing", path("restore")).unwrap();
     assert!(!accepts(), "any restoration marker closes this retry");
+}
+
+#[test]
+fn a_selected_start_repeats_only_the_latest_unfinished_initialization() {
+    let directory = tempfile::tempdir().unwrap();
+    let preparation = preparation(directory.path());
+    let authority = &preparation.authority;
+    let claimant = |name| HostSessionProof {
+        host_session_id: HostSessionId::new(name),
+        host_incarnation: HostIncarnation::new(name),
+        boot_id: authority.source.boot_id.clone(),
+    };
+    let (first, retry) = (claimant("first"), claimant("retry"));
+    let path = |stage: &str| ready_evidence_path(authority, stage).unwrap();
+    let write = |stage, claimant| {
+        let receipt = ReadyWorkspaceStage::new(stage, claimant);
+        save(&path(stage), &serde_json::to_vec(&receipt).unwrap());
+    };
+    let selected = |retry| verify_selected_initialization(authority, &first, retry).is_ok();
+    let unselected = || verify_ready_workspace_retry(authority, &first).is_ok();
+
+    assert!(selected(None) && unselected());
+    write("init-start", &first);
+    assert!(!selected(None), "initialization precedes its effects");
+    write("effects", &authority.source);
+    assert!(!selected(None), "another writer changed the workspace");
+    write("effects", &first);
+    assert!(selected(None), "nothing was granted yet");
+    assert!(!unselected(), "only the selected version may repeat it");
+    assert!(
+        !selected(Some(&retry)),
+        "an unfinished first claimant admitted no retry"
+    );
+
+    write("restore", &first);
+    assert!(
+        !selected(None),
+        "restoring follows a finished initialization"
+    );
+    fs::remove_file(path("init-start")).unwrap();
+    write("init-complete", &first);
+    assert!(!selected(None), "initialization finished without starting");
+    write("init-start", &first);
+    assert!(selected(None), "the claimant finished before it restored");
+    assert!(!unselected(), "restoring closes the unselected retry");
+    fs::remove_file(path("restore")).unwrap();
+    assert!(unselected());
+
+    write("retry-effects", &retry);
+    write("retry-init-start", &retry);
+    assert!(selected(Some(&retry)), "the retry stopped before restoring");
+    assert!(!selected(Some(&first)), "the retry is another claimant's");
+    write("restore", &retry);
+    assert!(
+        !selected(Some(&retry)),
+        "restoring follows its own initialization"
+    );
+    write("retry-init-complete", &retry);
+    assert!(selected(Some(&retry)));
+}
+
+#[cfg(all(target_os = "macos", feature = "host"))]
+#[test]
+fn a_selected_start_waits_for_its_unfinished_claimant_to_exit() {
+    use crate::daemon::holder_registry::Process;
+    use std::process::Stdio;
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let mut preparation = preparation(directory.path());
+    preparation.authority.source.boot_id = crate::daemon::read_boot_id().unwrap();
+    let authority = &preparation.authority;
+    let plan = ReadyPlanEvidence {
+        authority: Cow::Borrowed(authority),
+        checkpoint: (0, 0),
+        capture_digest: digest(b"original inventory capture"),
+    };
+    let claimant = HostSessionProof {
+        host_session_id: HostSessionId::new("claimant"),
+        host_incarnation: HostIncarnation::new("claimant"),
+        boot_id: authority.source.boot_id.clone(),
+    };
+    let mut child = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let claim = ready_claim_record(
+        authority,
+        &plan.capture_digest,
+        &claimant,
+        Process::read(child.id() as i32).unwrap(),
+        None,
+    );
+    save(
+        &ready_evidence_path(authority, "claim").unwrap(),
+        &serde_json::to_vec(&claim).unwrap(),
+    );
+    for stage in ["effects", "init-start"] {
+        save(
+            &ready_evidence_path(authority, stage).unwrap(),
+            &serde_json::to_vec(&ReadyWorkspaceStage::new(stage, &claimant)).unwrap(),
+        );
+    }
+    let while_live = plan.verify_parked_workspace_initialization();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(while_live.is_err());
+    plan.verify_parked_workspace_initialization().unwrap();
+    assert!(plan.require_pre_effects_retry().is_err());
 }
 
 #[cfg(target_os = "macos")]

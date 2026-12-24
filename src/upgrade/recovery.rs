@@ -77,6 +77,9 @@ mod ready_admission;
 pub use ready_admission::ReadyAdmission;
 #[allow(unused_imports)]
 pub(crate) use ready_admission::*;
+#[cfg(all(target_os = "macos", feature = "host", feature = "test-support"))]
+#[doc(hidden)]
+pub mod ready_rehearsal;
 mod retirement;
 #[cfg(any(test, feature = "test-support"))]
 pub use retirement::archive_test_hook;
@@ -1862,12 +1865,15 @@ impl ReadyPlanEvidence<'_> {
 
     fn retry_predecessor(&self) -> Result<(ReadyClaim, String), String> {
         let (claim, fingerprint) = self.first_claim()?;
-        if claim.successor_proof.is_none() || !claim.exited()? {
-            return Err("The update's first successor could not be confirmed stopped before workspace changes".into());
+        const LIVE: &str =
+            "The update's first successor could not be confirmed stopped before workspace changes";
+        let claimant = claim.successor_proof.as_ref().ok_or(LIVE)?;
+        if !claim.exited()? {
+            return Err(LIVE.into());
         }
         // Observe the boundary after exit so the first claimant cannot
         // start restoring between this read and the process check.
-        verify_ready_workspace_retry(&self.authority, &claim)?;
+        verify_ready_workspace_retry(&self.authority, claimant)?;
         Ok((claim, fingerprint))
     }
 
@@ -1878,12 +1884,19 @@ impl ReadyPlanEvidence<'_> {
 
     #[cfg(feature = "host")]
     pub(crate) fn verify_parked_workspace_initialization(&self) -> Result<(), String> {
+        const UNPROVED: &str = "The installed update has no exact claimant proof";
         let (first, _) = self.first_claim()?;
-        verify_ready_initialization(&self.authority, &first, false)?;
-        if ready_evidence_exists(&self.authority, "retry-claim")? {
-            verify_ready_initialization(&self.authority, &self.latest_claim()?, true)?;
+        let latest = self.latest_claim()?;
+        // Observe the receipts after the exit, so none can still appear.
+        if !latest.exited()? {
+            return Err("The installed update's claimant is still running".into());
         }
-        Ok(())
+        let retry = match &latest.retry_of {
+            Some(_) => Some(latest.successor_proof.as_ref().ok_or(UNPROVED)?),
+            None => None,
+        };
+        let first = first.successor_proof.as_ref().ok_or(UNPROVED)?;
+        verify_selected_initialization(&self.authority, first, retry)
     }
 
     fn exact_checkpoint(&self) -> Result<File, String> {

@@ -203,6 +203,15 @@ fn failed_or_terminal_status_does_not_override_real_held_or_unknown_ownership() 
         let running = projected(phase, LockState::Held, LockState::Unknown);
         assert!(!running.explanation().contains("Couldn't check"));
     }
+    // An update that did not end cleanly can leave work its background
+    // service refuses to start on, so only a cancelled one is called safe.
+    let says_safe = |phase| {
+        projected(phase, LockState::Free, LockState::Free)
+            .explanation()
+            .contains("is safe")
+    };
+    assert!(says_safe(UpdatePhase::Cancelled));
+    assert!(!says_safe(UpdatePhase::Failed) && !says_safe(UpdatePhase::Installing));
     let mut failed = projected(UpdatePhase::Failed, LockState::Free, LockState::Free);
     failed.job.as_mut().unwrap().daemon_timeout = true;
     assert!(failed.heading().contains("did not complete"));

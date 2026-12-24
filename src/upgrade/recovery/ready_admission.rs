@@ -255,7 +255,7 @@ pub(super) fn record_held_return_actor(
     crate::update::persist_ready_evidence(&path, &bytes).map_err(|error| error.to_string())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn ready_evidence_path(authority: &Authority, name: &str) -> Result<PathBuf, String> {
     let job = uuid::Uuid::parse_str(&authority.job).map_err(|error| error.to_string())?;
     if job.to_string() != authority.job {
@@ -268,7 +268,7 @@ pub(super) fn ready_evidence_path(authority: &Authority, name: &str) -> Result<P
     Ok(state.join(format!("{job}.ready-{name}.json")))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn ready_evidence_exists(authority: &Authority, name: &str) -> Result<bool, String> {
     match fs::symlink_metadata(ready_evidence_path(authority, name)?) {
         Ok(_) => Ok(true),
@@ -300,7 +300,7 @@ pub(super) fn require_no_ready_effects_or_retry(authority: &Authority) -> Result
 
 /// Versioned receipts distinguish startup with a fenced restoration boundary
 /// from older successors that could enter restoration at any point after effects.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReadyWorkspaceStage {
@@ -309,7 +309,7 @@ pub(super) struct ReadyWorkspaceStage {
     pub(super) claimant: HostSessionProof,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 impl ReadyWorkspaceStage {
     pub(super) fn new(stage: &str, claimant: &HostSessionProof) -> Self {
         Self {
@@ -320,10 +320,22 @@ impl ReadyWorkspaceStage {
     }
 }
 
-#[cfg(target_os = "macos")]
+/// What one claimant's receipts prove about its workspace initialization.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadyInitialization {
+    /// It never started, or finished.
+    Settled,
+    /// It started and left no proof that it finished.
+    Interrupted,
+}
+
+/// An unselected retry may still hand the work back to its source, so its
+/// predecessor must have settled the workspace and restored nothing.
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn verify_ready_workspace_retry(
     authority: &Authority,
-    claim: &ReadyClaim,
+    claimant: &HostSessionProof,
 ) -> Result<(), String> {
     if ready_evidence_exists(authority, "retry-claim")?
         || ready_evidence_exists(authority, "retry-effects")?
@@ -331,19 +343,53 @@ pub(super) fn verify_ready_workspace_retry(
     {
         return Err("The installed successor began restoring or already used its retry".into());
     }
-    verify_ready_initialization(authority, claim, false)
+    match ready_initialization(authority, claimant, false)? {
+        ReadyInitialization::Settled => Ok(()),
+        ReadyInitialization::Interrupted => {
+            Err("The installed successor did not finish workspace initialization".into())
+        }
+    }
 }
 
-#[cfg(target_os = "macos")]
-pub(super) fn verify_ready_initialization(
+/// Whether the selected version may initialize the workspace after `first`,
+/// and the `retry` that followed it, exited with the originals still parked.
+///
+/// Initialization commits idempotent steps and grants no original, so the
+/// selected version finishes an interrupted one by repeating it under strict
+/// durability. A claimant records `restore` only after `init-complete` and
+/// before its first grant: `restore` beside an interrupted initialization
+/// contradicts that order, and nothing then proves what was granted.
+///
+/// The caller first proves the claimant exited, so no receipt can still appear.
+#[cfg(any(all(target_os = "macos", feature = "host"), test))]
+pub(super) fn verify_selected_initialization(
     authority: &Authority,
-    claim: &ReadyClaim,
-    retry: bool,
+    first: &HostSessionProof,
+    retry: Option<&HostSessionProof>,
 ) -> Result<(), String> {
-    let claimant = claim
-        .successor_proof
-        .as_ref()
-        .ok_or("The Ready retry predecessor has no successor proof")?;
+    let mut latest = ready_initialization(authority, first, false)?;
+    if let Some(retry) = retry {
+        // Only a settled first claimant could have admitted a retry.
+        if latest != ReadyInitialization::Settled {
+            return Err("The installed update retried an unfinished initialization".into());
+        }
+        latest = ready_initialization(authority, retry, true)?;
+    }
+    if latest == ReadyInitialization::Interrupted && ready_evidence_exists(authority, "restore")? {
+        return Err(
+            "The installed successor began restoring without finishing workspace initialization"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn ready_initialization(
+    authority: &Authority,
+    claimant: &HostSessionProof,
+    retry: bool,
+) -> Result<ReadyInitialization, String> {
     let read = |name| {
         let Some(bytes) = read_checkpoint(&ready_evidence_path(authority, name)?)? else {
             return Ok::<_, String>(false);
@@ -363,13 +409,13 @@ pub(super) fn verify_ready_initialization(
     } else {
         ("effects", "init-start", "init-complete")
     };
-    let effects = read(effects)?;
-    let start = read(start)?;
-    let complete = read(complete)?;
-    if start != complete || (!effects && start) {
-        return Err("The installed successor did not finish workspace initialization".into());
+    match (read(effects)?, read(start)?, read(complete)?) {
+        (_, false, false) | (true, true, true) => Ok(ReadyInitialization::Settled),
+        (true, true, false) => Ok(ReadyInitialization::Interrupted),
+        (false, true, _) | (_, false, true) => {
+            Err("The installed successor's workspace receipts are out of order".into())
+        }
     }
-    Ok(())
 }
 
 /// Both attempts leave an immutable record before taking workspace ownership.
