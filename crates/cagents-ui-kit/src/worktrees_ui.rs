@@ -57,6 +57,42 @@ const ROW_ESTIMATE: f32 = 58.0;
 /// edge to the project's glyph above them.
 const ROW_INSET: f32 = design::list::INSET;
 
+/// How far the setup commands of a new worktree got, in the terminal they
+/// run in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Setup {
+    Running,
+    Finished,
+    Failed,
+    /// Its terminal didn't start, so nothing ran.
+    NotStarted,
+    /// Its terminal was lost while the commands ran, or before.
+    Interrupted,
+}
+
+impl Setup {
+    fn words(self) -> &'static str {
+        match self {
+            Self::Running => "Setting up",
+            Self::Finished => "Setup finished",
+            Self::Failed => "Setup failed",
+            Self::NotStarted => "Setup didn't start",
+            Self::Interrupted => "Setup was interrupted",
+        }
+    }
+
+    fn mark<'a>(self) -> Element<'a, Action> {
+        let (icon, color): (_, fn(&cosmic::Theme) -> iced::Color) = match self {
+            Self::Running => return crate::sidebar::attention_mark(AttentionState::Working, 12),
+            Self::Finished => (Icon::Check, design::success_color),
+            Self::Failed | Self::NotStarted | Self::Interrupted => {
+                (Icon::Warning, design::destructive_color)
+            }
+        };
+        crate::work_ui::sized_glyph(icon, color, design::COMPACT_ICON_SIZE)
+    }
+}
+
 /// What an agent or terminal working in a checkout is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {
@@ -71,6 +107,8 @@ pub enum AgentState {
     Starting,
     /// A shell running no agent.
     Shell,
+    /// The terminal that runs the checkout's setup commands.
+    Setup(Setup),
 }
 
 impl AgentState {
@@ -85,6 +123,7 @@ impl AgentState {
             Self::Idle => "idle",
             Self::Starting => "starting",
             Self::Shell => "terminal",
+            Self::Setup(setup) => setup.words(),
         }
     }
 }
@@ -93,17 +132,22 @@ impl AgentState {
     /// Where a session sorts: what needs the user, then what is running.
     fn rank(self) -> u8 {
         match self {
-            Self::Waiting(_) => 0,
-            Self::Working => 1,
+            Self::Waiting(_)
+            | Self::Setup(Setup::Failed | Setup::NotStarted | Setup::Interrupted) => 0,
+            Self::Working | Self::Setup(Setup::Running) => 1,
             Self::Starting => 2,
             Self::Background => 3,
             Self::Idle => 4,
-            Self::Shell => 5,
+            Self::Shell | Self::Setup(Setup::Finished) => 5,
         }
     }
 
     fn active(self) -> bool {
-        matches!(self, Self::Waiting(_) | Self::Working | Self::Starting)
+        match self {
+            Self::Waiting(_) | Self::Working | Self::Starting => true,
+            Self::Setup(setup) => setup != Setup::Finished,
+            Self::Background | Self::Idle | Self::Shell => false,
+        }
     }
 }
 
@@ -186,14 +230,16 @@ fn agent_order(agent: &Agent) -> impl Ord {
 /// one of them that sorts first: a chat opened to go on with a channel takes
 /// the channel's name, as the first one did, and is not listed twice. A pane
 /// with a title of its own is listed under it, so a session reads as the tab
-/// it goes to.
+/// it goes to. A setup terminal is always apart, for its state to show.
 fn sessions(agents: &[Agent]) -> Vec<Session> {
     let mut sorted: Vec<&Agent> = agents.iter().collect();
     sorted.sort_by_cached_key(|agent| agent_order(agent));
     let mut sessions: Vec<Session> = Vec::new();
     let mut alike: HashMap<(ChannelId, &str), usize> = HashMap::new();
     for agent in sorted {
-        if let Some(channel) = agent.channel {
+        if let Some(channel) = agent.channel
+            && !matches!(agent.state, AgentState::Setup(_))
+        {
             match alike.entry((channel.id, agent.title.as_str())) {
                 hash_map::Entry::Occupied(index) => {
                     sessions[*index.get()].panes += 1;
@@ -278,6 +324,8 @@ pub enum Action {
         row: (ProjectId, WorktreeId),
         all: bool,
     },
+    /// A row has shown why its worktree is still there.
+    DeletionReasonShown(WorktreeId),
 }
 
 impl Action {
@@ -305,6 +353,8 @@ pub enum Effect {
     /// Remember the pull request filter.
     SavePullRequestFilter(PullRequestFilter),
     OpenCandidate(CandidateId),
+    /// The person can read on its row why this worktree wasn't deleted.
+    DeletionReasonShown(WorktreeId),
 }
 
 /// One line of the list, by position in the project model and by identity,
@@ -569,6 +619,7 @@ impl State {
                 Some(Effect::Sidebar(action))
             }
             Action::FocusPane(card) => Some(Effect::FocusPane(card)),
+            Action::DeletionReasonShown(worktree) => Some(Effect::DeletionReasonShown(worktree)),
             Action::PullRequestMenu(open) => {
                 self.pull_request_menu = open;
                 if open {
@@ -606,6 +657,7 @@ impl State {
         device: Option<&'a str>,
         current: Option<(ProjectId, WorktreeId)>,
         modal_open: bool,
+        focused: bool,
         shortcuts: &'a crate::settings::KeyboardShortcuts,
     ) -> Element<'a, Action> {
         let view = View {
@@ -615,6 +667,7 @@ impl State {
             device,
             current,
             modal_open,
+            focused,
             shortcuts,
         };
         widget::column::with_children(vec![view.header(), design::horizontal_rule(), view.body()])
@@ -730,8 +783,8 @@ fn row_name(
     let mut name = match &worktree.deletion {
         // Pressing a row being deleted goes nowhere.
         Some(RowDeletion::Deleting) => format!("{}, deleting", worktree.label()),
-        Some(RowDeletion::Failed { review, .. }) => format!(
-            "Open {}, {}",
+        Some(RowDeletion::Failed { reason, review, .. }) => format!(
+            "Open {}, {}: {reason}",
             worktree.label(),
             if *review {
                 "not deleted"
@@ -794,6 +847,8 @@ struct View<'a> {
     /// The checkout of the pane the user was last in.
     current: Option<(ProjectId, WorktreeId)>,
     modal_open: bool,
+    /// Whether this is the focused pane, which is then on screen.
+    focused: bool,
     /// For the chord of opening a project, which the sidebar binds.
     shortcuts: &'a crate::settings::KeyboardShortcuts,
 }
@@ -1542,9 +1597,7 @@ impl<'a> View<'a> {
                     .into(),
             ),
             Some(RowDeletion::Failed {
-                reason,
-                can_keep,
-                review,
+                can_keep, review, ..
             }) => {
                 let (said, tone, again, keep) = if *review {
                     (
@@ -1561,10 +1614,7 @@ impl<'a> View<'a> {
                         "Keep the worktree and dismiss the failed deletion",
                     )
                 };
-                second.push(crate::interaction::tooltip(
-                    badge(said, Tone::Themed(tone)),
-                    reason.to_string(),
-                ));
+                second.push(badge(said, Tone::Themed(tone)));
                 second.push(
                     crate::ui_controls::button::secondary(again)
                         .on_press_maybe(self.sidebar(SidebarAction::RetryWorktreeDeletion {
@@ -1592,19 +1642,28 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center)
                 .into(),
         ];
-        // Nothing failed, so what stopped it is worth reading without a hover.
-        if let Some(RowDeletion::Failed {
-            reason,
-            review: true,
-            ..
-        }) = deletion
-        {
-            details.push(
-                design::caption(reason.to_string())
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .width(Length::Fill)
-                    .into(),
-            );
+        // The row says why. Read in the focused pane, the status bar stops
+        // saying it too.
+        if let Some(RowDeletion::Failed { reason, review, .. }) = deletion {
+            let said = design::caption(reason.to_string())
+                .class(cosmic::theme::Text::Custom(if *review {
+                    design::warning_text
+                } else {
+                    design::destructive_text
+                }))
+                .width(Length::Fill);
+            let id = worktree.id;
+            // A dialog over the pane refuses the report. The sensor is made
+            // afresh each time the reason can be read again.
+            details.push(if self.focused && !self.modal_open {
+                iced::widget::sensor(said)
+                    .key((id, reason.clone()))
+                    .delay(std::time::Duration::from_secs(1))
+                    .on_show(move |_| Action::DeletionReasonShown(id))
+                    .into()
+            } else {
+                said.into()
+            });
         }
         // The panes get a line of their own, so a busy checkout's path keeps
         // its width instead of shrinking to its first characters.
@@ -1835,6 +1894,7 @@ impl<'a> View<'a> {
                 AttentionState::Background,
                 design::COMPACT_ICON_SIZE,
             ),
+            (AgentState::Setup(setup), _) => setup.mark(),
             (_, Some(provider)) => widget::icon(crate::ui_controls::provider_icon(provider))
                 .size(design::COMPACT_ICON_SIZE)
                 .into(),
@@ -1850,9 +1910,12 @@ impl<'a> View<'a> {
             glyph,
             // Every session is as wide as the others, so a long title fades
             // at the same length as its neighbours'.
-            crate::ui_controls::FadeText::caption(session.title.as_str())
-                .width(Length::Fill)
-                .into(),
+            crate::ui_controls::FadeText::caption(match session.state {
+                AgentState::Setup(setup) => setup.words(),
+                _ => session.title.as_str(),
+            })
+            .width(Length::Fill)
+            .into(),
         ];
         if session.panes > 1 {
             content.push(

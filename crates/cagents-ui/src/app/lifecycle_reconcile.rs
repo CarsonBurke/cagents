@@ -241,6 +241,7 @@ impl Cagents {
             // unload it while it was away no longer matters.
             if transition.to == VisibilityClass::Visible {
                 self.resolve_notice(NoticeKey::PaneUnload(transition.id));
+                tasks.push(self.look_at_automation_pane(transition.id));
             }
             // Whether an unreachable agent still runs can change while its
             // card is out of sight, so it is asked again whenever it is shown.
@@ -282,6 +283,7 @@ impl Cagents {
             }
         }
         self.trim_warm_chats();
+        tasks.push(self.leave_automation_panes());
         if update.offset_changed {
             if synchronize_scroll {
                 tasks.push(self.synchronize_workspace_scroll());
@@ -923,6 +925,7 @@ impl Cagents {
                     signal,
                     intentional,
                 } => {
+                    self.terminal_ui.left_running.remove(&card);
                     self.retire_ended_terminal(card, exit_code, signal.as_deref(), intentional);
                     self.refresh_completed_terminal_find(card);
                     durable_changed = true;
@@ -955,6 +958,14 @@ impl Cagents {
                             card, &pane, operation, message,
                         ));
                     }
+                }
+                // The pane keeps its output and says so under it.
+                TerminalEvent::Error {
+                    operation: "wait for processes left running",
+                    ..
+                } => {
+                    metadata_changed = true;
+                    self.terminal_ui.left_running.insert(card, worker);
                 }
                 TerminalEvent::Error { operation, message } => {
                     metadata_changed = true;

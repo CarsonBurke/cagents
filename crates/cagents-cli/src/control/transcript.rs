@@ -8,16 +8,36 @@ use cagents::agent_execution::{
 };
 use cagents::chat::{DeliveryKind, ToolStatus};
 
+mod follow;
+mod markdown;
+
 pub(super) fn read(arguments: TranscriptArgs) -> Result<CommandOutput, AppError> {
-    let selected = arguments.fields;
     let query = Query {
+        limit: arguments.page(),
         session: arguments.session,
         before: arguments.before,
-        limit: arguments.limit,
         tools: arguments.tools,
         full: arguments.full,
     };
     let mut client = control_daemon_client()?;
+    if arguments.markdown {
+        return markdown::export(query, arguments.limit, |query| page(&mut client, query));
+    }
+    if arguments.follow {
+        return follow::print(query, &arguments.fields, |query| page(&mut client, query));
+    }
+    let selected = arguments.fields;
+    let page = page(&mut client, &query)?;
+    Ok(format::listing_output(
+        "transcript",
+        &page,
+        super::human_output(),
+        |page| human(page, &query, &format::program(), sessions::now_ms()),
+        |page| page_json(page, &selected),
+    ))
+}
+
+fn page(client: &mut ControlClient, query: &Query) -> Result<Page, AppError> {
     let reply = match client.agent(
         Authority::from_environment(),
         Operation::Transcript(query.clone()),
@@ -46,22 +66,13 @@ pub(super) fn read(arguments: TranscriptArgs) -> Result<CommandOutput, AppError>
             return Err(error);
         }
     };
-    let page = match reply {
-        Reply::Transcript(page) => page,
-        _ => {
-            return Err(AppError::new(
-                "transcript",
-                "Unexpected transcript response",
-            ));
-        }
-    };
-    Ok(format::listing_output(
-        "transcript",
-        &page,
-        super::human_output(),
-        |page| human(page, &query, &format::program(), sessions::now_ms()),
-        |page| page_json(page, &selected),
-    ))
+    match reply {
+        Reply::Transcript(page) => Ok(page),
+        _ => Err(AppError::new(
+            "transcript",
+            "Unexpected transcript response",
+        )),
+    }
 }
 
 /// The page as `--json` reports it: the session as a listing's row, with
@@ -407,7 +418,7 @@ mod tests {
         );
     }
 
-    fn session() -> Member {
+    pub(super) fn session() -> Member {
         let id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
         let session = Session {
             id,
@@ -441,7 +452,7 @@ mod tests {
         }
     }
 
-    fn query(session: &str) -> Query {
+    pub(super) fn query(session: &str) -> Query {
         Query {
             session: session.into(),
             before: None,
@@ -451,7 +462,7 @@ mod tests {
         }
     }
 
-    fn entry(id: &str, content: Content) -> Entry {
+    pub(super) fn entry(id: &str, content: Content) -> Entry {
         Entry {
             id: id.into(),
             at: None,
@@ -459,7 +470,7 @@ mod tests {
         }
     }
 
-    fn text(text: &str, omitted: usize) -> Text {
+    pub(super) fn text(text: &str, omitted: usize) -> Text {
         Text {
             text: text.into(),
             omitted,

@@ -169,6 +169,25 @@ fn default_pane_preferences_update_independently_and_reject_invalid_choices() {
 }
 
 #[test]
+fn the_terminal_keys_choice_applies_to_settings_and_draft() {
+    let mut settings = AppSettings::default();
+    let mut draft = SettingsDraft::from_settings(&settings);
+    assert!(draft.terminal_keeps_shell_keys);
+    for keeps in [false, true] {
+        let field = SettingsField::TerminalKeepsShellKeys;
+        draft.set(field, keeps.to_string());
+        let SettingsDecision::Persist(updated) =
+            settings_update(&settings, field, &keeps.to_string())
+        else {
+            panic!("changing which program gets the keys must request persistence");
+        };
+        settings = updated;
+        assert_eq!(draft.terminal_keeps_shell_keys, keeps);
+        assert_eq!(settings.terminal_keeps_shell_keys, keeps);
+    }
+}
+
+#[test]
 fn panes_side_by_side_takes_the_whole_count_the_stepper_writes() {
     let settings = AppSettings::default();
     assert_eq!(
@@ -221,11 +240,6 @@ fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
             "Enter a folder for worktrees.",
         ),
         (
-            SettingsField::MaxHotCards,
-            "0",
-            "Panes kept ready must be a whole number, at least 1.",
-        ),
-        (
             SettingsField::PanesSideBySide,
             "9",
             "Most panes side by side must be 2–8.",
@@ -254,14 +268,9 @@ fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
         assert_eq!(refusal(field, value), explanation, "{value:?}");
     }
     assert!(refusal(SettingsField::DefaultColumnFraction, "not a number").contains("number"));
-    for message in [
-        refusal(SettingsField::MaxHotCards, "0"),
-        refusal(SettingsField::HibernationDelayMs, "-1"),
-        refusal(SettingsField::ShortcutNewTerminal, "Ctrl+"),
-    ] {
-        assert!(!message.contains('_'), "{message} quotes a settings key");
-        assert!(message.ends_with('.'), "{message} is not a sentence");
-    }
+    let message = refusal(SettingsField::ShortcutNewTerminal, "Ctrl+");
+    assert!(!message.contains('_'), "{message} quotes a settings key");
+    assert!(message.ends_with('.'), "{message} is not a sentence");
 }
 
 #[test]
@@ -370,6 +379,10 @@ fn newer_shortcuts_are_listed_beside_the_ones_they_belong_with() {
             SettingsField::ShortcutNextDecision,
             SettingsField::ShortcutPreviousDecision,
         ),
+        (
+            SettingsField::ShortcutNewThread,
+            SettingsField::ShortcutQuickChat,
+        ),
     ] {
         let at = listed.iter().position(|field| *field == beside).unwrap();
         assert_eq!(listed[at + 1], placed);
@@ -407,10 +420,13 @@ fn every_choice_saved_by_0_2_19_keeps_its_value() {
 
     let (loaded, saved) = settings_from_0_2_19();
     assert_eq!(loaded, saved, "saving again changes nothing");
+    // Set only in the file, so no control of Settings reads them back.
+    assert_eq!(
+        (saved.max_hot_cards, saved.hibernation_delay_ms),
+        (72, 12345)
+    );
     let defaults = AppSettings::default();
     for (field, value) in [
-        (SettingsField::MaxHotCards, "72"),
-        (SettingsField::HibernationDelayMs, "12345"),
         (SettingsField::FocusFollowsMouse, "false"),
         (SettingsField::AppTheme, "nord"),
         (SettingsField::UiScale, "1.125"),

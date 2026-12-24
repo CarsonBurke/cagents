@@ -419,7 +419,7 @@ use crate::account::WindowKind;
 use crate::app::tests::context_inspector_test_app;
 
 #[test]
-fn usage_preview_toggle_preserves_the_default_row_and_rejects_unknown_rows() {
+fn usage_preview_toggle_adds_only_that_row_and_rejects_unknown_rows() {
     let mut app = context_inspector_test_app(false);
     let account = app
         .account_ui
@@ -458,23 +458,18 @@ fn usage_preview_toggle_preserves_the_default_row_and_rejects_unknown_rows() {
             included: true,
         });
     }
-    assert_eq!(
-        app.settings.usage_preview_rows["claude"],
-        ["window:five_hour", "window:weekly"]
-    );
+    assert_eq!(app.settings.usage_preview_rows["claude"], ["window:weekly"]);
     let _ = app.update_account_ui(Action::PreviewRow {
         id: id.clone(),
         key: "window:missing".into(),
         included: true,
     });
-    assert_eq!(app.settings.usage_preview_rows["claude"].len(), 2);
-    for key in ["window:five_hour", "window:weekly"] {
-        let _ = app.update_account_ui(Action::PreviewRow {
-            id: id.clone(),
-            key: key.into(),
-            included: false,
-        });
-    }
+    assert_eq!(app.settings.usage_preview_rows["claude"].len(), 1);
+    let _ = app.update_account_ui(Action::PreviewRow {
+        id,
+        key: "window:weekly".into(),
+        included: false,
+    });
     assert!(app.settings.usage_preview_rows["claude"].is_empty());
     assert!(!app.settings.usage_preview_rows.contains_key("codex"));
 }
@@ -2350,6 +2345,53 @@ fn an_accounts_file_written_from_scratch_replaces_the_one_the_window_held() {
             .label(&Account::system(Provider::Codex)),
         Some("again")
     );
+}
+
+/// An older automation's runs may leave only the default account, and only
+/// for another there is; a project's own account is the one place they go.
+#[test]
+fn older_automations_may_leave_the_default_account() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().join("project");
+    std::fs::create_dir(&repository).unwrap();
+    let mut app = context_inspector_test_app(false);
+    let left = |app: &Cagents| {
+        let mut left = app.automation_accounts_left(&repository).to_vec();
+        left.retain(|id| id.as_str().starts_with("codex/"));
+        left
+    };
+    let system = Account::system(Provider::Codex);
+    app.account_ui.registry.set_default(&system);
+    app.account_ui
+        .accounts
+        .retain(|state| state.account.provider != Provider::Codex || state.account.is_system());
+    assert!(left(&app).is_empty(), "there is no other");
+
+    let accounts = linked_logins(
+        &mut app,
+        directory.path(),
+        &["first@example.com", "second@example.com"],
+    );
+    assert_eq!(left(&app), [system.id()]);
+    let own = app
+        .account_ui
+        .account(&accounts[0].1)
+        .unwrap()
+        .account
+        .clone();
+    app.account_ui.registry.set_default(&own);
+    assert_eq!(left(&app), [own.id()]);
+    app.account_ui.registry.set_automatic(Provider::Codex);
+    assert!(left(&app).is_empty(), "without a default each was chosen");
+
+    app.account_ui
+        .registry
+        .set_project_default(&repository, &own);
+    let mut others = left(&app);
+    others.sort();
+    let mut expected = vec![system.id(), accounts[1].1.clone()];
+    expected.sort();
+    assert_eq!(others, expected);
 }
 
 #[test]
@@ -4986,7 +5028,7 @@ fn only_the_readers_default_is_left_while_it_is_out() {
     assert_eq!(now(&app, "/repo/subdir"), own);
     assert_eq!(later(&app, "/repo"), own);
 
-    // With no default, what is saved is what cagents would choose now.
+    // With no default, it is what cagents would choose now.
     app.choose_accounts_for_test(|registry| registry.set_automatic(provider));
     assert_eq!(later(&app, "/other"), now(&app, "/other"));
 }

@@ -1096,8 +1096,8 @@ fn work_setup_cli_shows_trusts_and_prepares_worktree_config() {
         .unwrap()
         .to_owned();
 
-    // Prepare is refused before trust.
-    let untrusted = match execute_with_context(
+    // Before trust, prepare copies `.env` but gives no command.
+    let untrusted = execute_with_context(
         WorkCommand::Setup {
             command: WorkSetupCommand::Prepare {
                 worktree: linked.clone(),
@@ -1106,11 +1106,13 @@ fn work_setup_cli_shows_trusts_and_prepares_worktree_config() {
             },
         },
         &user,
-    ) {
-        Err(error) => error,
-        Ok(_) => panic!("prepare must fail before trust"),
-    };
-    assert_eq!(untrusted.kind, "work_setup_trust_required");
+    )
+    .unwrap();
+    assert_eq!(untrusted.data["prepared"]["trust_required"], true);
+    assert!(untrusted.data["prepared"]["command"].is_null());
+    assert!(!untrusted.human.contains("echo ready"));
+    assert!(untrusted.human.contains("cagents work setup trust"));
+    std::fs::remove_file(linked.join(".env")).unwrap();
 
     // Hosted agent sessions cannot grant trust.
     let agent_trust = match execute_with_context(
@@ -1226,6 +1228,7 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
     };
     assert_eq!(untrusted.kind, "work_setup_trust_required");
     assert!(!linked.join("setup-ran.txt").exists());
+    assert!(!linked.join(".env").exists());
 
     // --skip short-circuits even before execution.
     let skipped = execute_with_context(

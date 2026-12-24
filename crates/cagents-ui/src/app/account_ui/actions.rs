@@ -78,6 +78,34 @@ impl Cagents {
         choices
     }
 
+    /// The accounts that an automation's run in `repository` may leave although
+    /// the automation names them, where nobody chose them for it.
+    pub(in crate::app) fn automation_accounts_left(&self, repository: &Path) -> Arc<[AccountId]> {
+        use crate::account::routing::Reach;
+        let accounts = &self.account_ui;
+        accounts
+            .accounts
+            .iter()
+            .filter(|state| {
+                let only = match accounts.registry.reach(
+                    Some(repository),
+                    state.account.provider,
+                    Some(&state.account),
+                    None,
+                    accounts.homes.as_ref(),
+                ) {
+                    Reach::Stays => return false,
+                    Reach::Only(account) => Some(account.id()),
+                    Reach::Anywhere => None,
+                };
+                accounts
+                    .alternate_accounts(&state.account, only.as_ref())
+                    .any(|other| table::listed(accounts, other))
+            })
+            .map(|state| state.id.clone())
+            .collect()
+    }
+
     /// The usage surfaces and the existing background policy for providers
     /// whose work can go on another account, which is chosen by what each has
     /// left. An Accounts pane behind another tab is not one: it catches up
@@ -1902,16 +1930,11 @@ impl Cagents {
                 if !known {
                     return Task::none();
                 }
-                let automatic = snapshot
-                    .lead_window(self.account_ui.now_ms)
-                    .map(|window| preview_window_key(provider, window))
-                    .into_iter()
-                    .collect();
                 let rows = self
                     .settings
                     .usage_preview_rows
-                    .entry(account.account.provider.executable().to_owned())
-                    .or_insert(automatic);
+                    .entry(provider.executable().to_owned())
+                    .or_default();
                 rows.retain(|row| row != &key);
                 if included {
                     rows.push(key);
@@ -4610,10 +4633,9 @@ impl Cagents {
         }
     }
 
-    /// The account to save with work that will start in the project at
-    /// `repository` later: the one chosen for it, by its project or as the
-    /// reader's default, even while it is out, or the one cagents would choose
-    /// now.
+    /// The account that work saved for later in the project at `repository`
+    /// has where nobody chose one for it: the project's own or the reader's
+    /// default, even while that is out, or the one cagents would choose now.
     pub(in crate::app) fn lasting_account_for_repository(
         &self,
         provider: Provider,

@@ -1694,6 +1694,8 @@ fn revision_8_moves_shortcuts_still_on_their_default_off_shift() {
         let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
         document.insert("shortcut_defaults_revision".into(), 7.into());
         let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        // Quick chat came later, onto the account picker's old default.
+        shortcuts.remove("quick_chat");
         for (action, old, _) in revision_7 {
             shortcuts.insert(action.into(), vec![old].into());
         }
@@ -1860,6 +1862,61 @@ fn revision_10_moves_the_account_picker_off_select_all() {
     fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
     let loaded = load(&path).unwrap();
     assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+E"]);
+}
+
+/// Revision 11 adds a second chord to close a pane, for a focused terminal,
+/// only where closing was still on its default and nothing else holds it.
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn revision_11_adds_a_close_chord_only_to_the_untouched_default() {
+    let load_revision_10 = |listed: &[(&str, &[&str])]| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.remove("terminal_keeps_shell_keys");
+        document.insert("shortcut_defaults_revision".into(), 10.into());
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.insert("close_focused_column".into(), vec!["Ctrl+W"].into());
+        for (action, chords) in listed {
+            shortcuts.insert((*action).into(), chords.to_vec().into());
+        }
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+        loaded
+    };
+
+    let loaded = load_revision_10(&[]);
+    assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+    assert_eq!(
+        loaded.keyboard_shortcuts.close_focused_column,
+        ["Ctrl+W", "Ctrl+Shift+W"]
+    );
+    assert!(
+        loaded.terminal_keeps_shell_keys,
+        "the default for old files"
+    );
+
+    for chosen in [&["Ctrl+Alt+W"][..], &["Ctrl+W", "F9"]] {
+        let loaded = load_revision_10(&[("close_focused_column", chosen)]);
+        assert_eq!(loaded.keyboard_shortcuts.close_focused_column, chosen);
+    }
+    let loaded = load_revision_10(&[("new_terminal", &["Ctrl+Shift+W"])]);
+    assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Ctrl+Shift+W"]);
+    assert_eq!(loaded.keyboard_shortcuts.close_focused_column, ["Ctrl+W"]);
+}
+
+#[test]
+fn the_terminal_keys_choice_is_saved() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let settings = AppSettings {
+        terminal_keeps_shell_keys: false,
+        ..AppSettings::default()
+    };
+    save(&path, &settings).unwrap();
+    assert!(!load(&path).unwrap().terminal_keeps_shell_keys);
 }
 
 /// A table written before panes could be fitted to the window gains
@@ -2142,8 +2199,8 @@ fn turning_an_experiment_on_restores_its_unbound_shortcuts_default_where_free() 
 }
 
 /// macOS's account picker moved off `Cmd+Shift+A` at revision 9 and off
-/// `Cmd+A`, Select All, at revision 10, and neither chord it left is held
-/// in the table that replaced it.
+/// `Cmd+A`, Select All, at revision 10. Nothing holds `Cmd+A` since, and
+/// `Cmd+Shift+A` went to quick chat.
 #[test]
 fn macos_retires_the_account_pickers_earlier_chords() {
     let retired = |revision| {
@@ -2157,14 +2214,13 @@ fn macos_retires_the_account_pickers_earlier_chords() {
     assert_eq!(retired(10), ["Cmd+A"]);
     let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
     assert_eq!(mac.chat_account, ["Cmd+E"]);
-    for old in ["Cmd+Shift+A", "Cmd+A"] {
-        assert!(
-            mac.actions()
-                .iter()
-                .all(|chords| !chords.iter().any(|chord| chord == old)),
-            "no macOS default holds the retired {old}"
-        );
-    }
+    assert_eq!(mac.quick_chat, ["Cmd+Shift+A"]);
+    assert!(
+        mac.actions()
+            .iter()
+            .all(|chords| !chords.iter().any(|chord| chord == "Cmd+A")),
+        "no macOS default holds the retired Cmd+A"
+    );
     assert_eq!(
         mac.fault_on(ShortcutPlatform::MacOs).map(|f| f.action),
         None
@@ -2350,7 +2406,7 @@ fn shortcuts_on_retired_defaults_move_to_the_current_ones() {
     );
     assert_eq!(
         file["keyboard_shortcuts"]["close_focused_column"],
-        vec!["Ctrl+W"].into()
+        vec!["Ctrl+W", "Ctrl+Shift+W"].into()
     );
     assert_eq!(load(&path).unwrap(), desired);
 }
@@ -2415,7 +2471,7 @@ fn pane_shortcuts_restore_revision_two_and_three_defaults_without_losing_choices
             fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
             let loaded = load(&path).unwrap();
             let expected_close = if matches!(revision, 2 | 3) && close == ["Ctrl+Shift+W"] {
-                vec!["Ctrl+W"]
+                vec!["Ctrl+W", "Ctrl+Shift+W"]
             } else {
                 close
             };
@@ -2556,7 +2612,7 @@ fn a_shortcut_the_user_chose_survives_the_move_to_new_defaults() {
     assert_eq!(shortcuts.next_column, ["Alt+W"]);
     assert!(shortcuts.cycle_pane_width.is_empty());
     assert_eq!(shortcuts.previous_column, ["Alt+Q", "Ctrl+PageUp"]);
-    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W"]);
+    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W", "Ctrl+Shift+W"]);
 
     // Once upgraded, an old default chosen again is a choice too.
     let mut desired = loaded.clone();
@@ -2576,7 +2632,7 @@ fn a_new_default_another_action_already_binds_is_not_taken() {
     let loaded = load(&path).unwrap();
     let shortcuts = &loaded.keyboard_shortcuts;
     assert_eq!(shortcuts.clone_pane, ["Ctrl+Shift+D"]);
-    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W"]);
+    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W", "Ctrl+Shift+W"]);
     assert_eq!(shortcuts.review_toggle_viewed, ["Ctrl+PageDown"]);
     // Only the chord still free of the new default moves in.
     assert_eq!(shortcuts.next_column, ["Alt+R"]);
@@ -2612,7 +2668,7 @@ new_thread = "Alt+Shift+G"
     .unwrap();
     let shortcuts = load(&path).unwrap().keyboard_shortcuts;
     assert_eq!(shortcuts.new_terminal, ["Ctrl+Shift+T"]);
-    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W"]);
+    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W", "Ctrl+Shift+W"]);
     assert_eq!(shortcuts.search_projects, ["Ctrl+Shift+F"]);
     // A single string predates chord lists, when Alt+Q alone was the
     // default; a list holding it alone was a choice, since lists shipped
@@ -4882,6 +4938,47 @@ fn an_older_table_keeps_its_own_use_of_the_open_candidates_chord() {
             assert!(loaded.keyboard_shortcuts.open_candidates.is_empty());
         } else {
             assert_eq!(loaded.keyboard_shortcuts.open_candidates, chord);
+        }
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+    }
+}
+
+/// Quick chat has a chord of its own on each platform. A table from before
+/// it existed keeps a chord it bound to something else, and takes the new
+/// default only where it is free.
+#[test]
+fn quick_chat_takes_its_chord_only_where_it_is_free() {
+    let linux = KeyboardShortcuts::for_platform(ShortcutPlatform::Linux);
+    let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
+    assert_eq!(linux.quick_chat, ["Ctrl+Shift+A"]);
+    assert_eq!(mac.quick_chat, ["Cmd+Shift+A"]);
+    assert_eq!(
+        linux.fault_on(ShortcutPlatform::Linux).map(|f| f.action),
+        None
+    );
+    assert_eq!(
+        mac.fault_on(ShortcutPlatform::MacOs).map(|f| f.action),
+        None
+    );
+
+    let chord = KeyboardShortcuts::default().quick_chat;
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for taken in [false, true] {
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("quick_chat");
+        if taken {
+            shortcuts.insert("new_terminal".into(), chord.clone().into());
+        }
+        fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        if taken {
+            assert_eq!(loaded.keyboard_shortcuts.new_terminal, chord);
+            assert!(loaded.keyboard_shortcuts.quick_chat.is_empty());
+        } else {
+            assert_eq!(loaded.keyboard_shortcuts.quick_chat, chord);
         }
         save(&path, &loaded).unwrap();
         assert_eq!(load(&path).unwrap(), loaded);

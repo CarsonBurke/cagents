@@ -189,7 +189,6 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
         ],
         Message::Sidebar(SidebarAction::MarkAllRead) => &["mark read", "clear unread"],
         Message::Sidebar(SidebarAction::OpenWork) => &["board", "work", "branches"],
-        Message::AgentsUi(_) => &["agents", "running agents"],
         _ => &[],
     }
 }
@@ -223,6 +222,7 @@ fn command_names(command: Command) -> &'static [&'static str] {
             "thread",
             "new thread",
         ],
+        Command::QuickChat => &["chat anywhere", "ask an agent", "new chat here"],
         Command::ToggleInspector => &["inspector", "details"],
         Command::OpenSettings => &["settings", "preferences", "options", "configuration"],
         Command::OpenWorktrees => &["worktrees", "checkouts"],

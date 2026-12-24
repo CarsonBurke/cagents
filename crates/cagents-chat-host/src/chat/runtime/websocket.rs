@@ -344,6 +344,11 @@ fn join_launched_with_clock(
     }
 }
 
+/// What a reader needs of a connection that failed, before what it failed with.
+fn connection_lost(detail: impl std::fmt::Display) -> String {
+    format!("{}\n{detail}", crate::chat::failure::CONNECTION_LOST)
+}
+
 fn startup_halt_reason(child: Option<&ChildGuard>, cancelled: bool) -> Option<&'static str> {
     if cancelled {
         return Some("Provider startup cancelled");
@@ -441,14 +446,18 @@ impl Actor {
             match handshake {
                 Ok((socket, _)) => break socket,
                 Err(HandshakeError::Failure(error)) => {
-                    return Err(format!("Codex WebSocket handshake: {error}"));
+                    return Err(connection_lost(format!(
+                        "Codex WebSocket handshake: {error}"
+                    )));
                 }
                 Err(HandshakeError::Interrupted(mut pending)) => {
                     if self.stop.load(Ordering::Acquire) {
                         return Ok(());
                     }
                     if self.started.elapsed() > IO_TIMEOUT {
-                        return Err("Codex WebSocket handshake timed out after 30 seconds".into());
+                        return Err(connection_lost(
+                            "Codex WebSocket handshake timed out after 30 seconds",
+                        ));
                     }
                     // A short bounded wait also handles interrupted writes without
                     // polling a writable socket in a busy loop while awaiting HTTP.
@@ -504,7 +513,9 @@ impl Actor {
                     match socket.close(None) {
                         Ok(()) => {}
                         Err(error) if would_block(&error) => {}
-                        Err(error) => return Err(format!("Codex WebSocket close: {error}")),
+                        Err(error) => {
+                            return Err(connection_lost(format!("Codex WebSocket close: {error}")));
+                        }
                     }
                     close_sent = true;
                     flushing = true;
@@ -513,7 +524,12 @@ impl Actor {
             }
             if closing.is_some_and(|at: Instant| at.elapsed() > crate::chat::INTERRUPT_TIMEOUT) {
                 return Err(format!(
-                    "Codex interruption/close was not confirmed within 30 seconds ({interrupt_error}); backend work may still be active. Inspect exact provider session before recovery"
+                    "Codex didn't confirm that it stopped within 30 seconds, so it may still be working. Check what it did before you continue.{}",
+                    if interrupt_error.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({interrupt_error})")
+                    }
                 ));
             }
             let mut idle_close_granted = false;
@@ -527,7 +543,9 @@ impl Actor {
                     match socket.write(Message::Text(text.into())) {
                         Ok(()) => {}
                         Err(error) if would_block(&error) => {}
-                        Err(error) => return Err(format!("Codex WebSocket write: {error}")),
+                        Err(error) => {
+                            return Err(connection_lost(format!("Codex WebSocket write: {error}")));
+                        }
                     }
                     flushing = true;
                 }
@@ -544,7 +562,9 @@ impl Actor {
                     }
                     Err(WsError::ConnectionClosed) => return self.websocket_closed(busy),
                     Err(error) if would_block(&error) => {}
-                    Err(error) => return Err(format!("Codex WebSocket flush: {error}")),
+                    Err(error) => {
+                        return Err(connection_lost(format!("Codex WebSocket flush: {error}")));
+                    }
                 }
             }
             let stream = socket.get_mut();
@@ -604,12 +624,16 @@ impl Actor {
                     Err(error) if would_block(&error) => {
                         read_again = socket.get_ref().budget == 0;
                     }
-                    Err(error) => return Err(format!("Codex WebSocket read: {error}")),
+                    Err(error) => {
+                        return Err(connection_lost(format!("Codex WebSocket read: {error}")));
+                    }
                 }
             }
             let partial_started = socket.get_ref().progress.partial_started();
             if partial_started.is_some_and(|at| at.elapsed() > IO_TIMEOUT) {
-                return Err("Codex WebSocket message remained incomplete for 30 seconds".into());
+                return Err(connection_lost(
+                    "Codex WebSocket message remained incomplete for 30 seconds",
+                ));
             }
             let initializing = !self.first_frame || self.adapter.initialization_pending();
             if closing.is_none()
@@ -629,7 +653,9 @@ impl Actor {
                 .write_started
                 .is_some_and(|at| at.elapsed() > IO_TIMEOUT)
             {
-                return Err("Codex WebSocket write stalled for 30 seconds".into());
+                return Err(connection_lost(
+                    "Codex WebSocket write stalled for 30 seconds",
+                ));
             }
             self.retry_receipts();
             if self.dirty
@@ -683,7 +709,9 @@ impl Actor {
             || (!self.stop.load(Ordering::Acquire)
                 && (!self.first_frame || self.adapter.initialization_pending()))
         {
-            Err("Codex shared connection closed before pending work was confirmed; inspect the exact thread before recovery".into())
+            Err(connection_lost(
+                "Codex closed the connection before pending work was confirmed",
+            ))
         } else {
             Ok(())
         }

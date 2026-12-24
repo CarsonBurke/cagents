@@ -193,16 +193,24 @@ fn a_replacement_channel_is_opened_only_with_its_accepted_run() {
              BEGIN SELECT RAISE(ABORT, 'injected acceptance failure'); END;",
         )
         .unwrap();
-    let failed = placement_claim(&mut registry, automation.id, Uuid::new_v4(), 300);
-    assert_eq!(failed.firing.state, FiringState::Failed);
+    let refused = placement_claim(&mut registry, automation.id, Uuid::new_v4(), 300);
+    assert_eq!(
+        refused.firing.waits_for(),
+        Some(crate::automations::AWAITING_RETRY)
+    );
     assert_eq!(placement_channels(&registry), before);
     registry
         .db
         .execute_batch("DROP TRIGGER refuse_run")
         .unwrap();
 
-    let claim = placement_claim(&mut registry, automation.id, Uuid::new_v4(), 400);
-    let replacement = claim.accepted.unwrap().agent.channel().unwrap();
+    let SlotRetry::Started(accepted) = registry
+        .retry_automation_slot(refused.firing.id, 400)
+        .unwrap()
+    else {
+        panic!("the refused run starts once it can");
+    };
+    let replacement = accepted.agent.channel().unwrap();
     let mut expected = before;
     expected.push(replacement);
     assert_eq!(placement_channels(&registry), expected);

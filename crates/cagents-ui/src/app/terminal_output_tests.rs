@@ -901,12 +901,16 @@ fn a_program_copies_only_from_the_focused_terminal_of_the_window_in_use() {
         clipboard_writes(app.write_program_clipboard(card, Standard, "yanked".into()))
     };
     app.refresh_ui.focused = true;
+    app.set_exposure(card, Exposure::Visible);
     assert_eq!(app.workspace.focused(), Some(card));
     assert_eq!(copy(&app, card), ["yanked"]);
     assert!(copy(&app, CardId::new()).is_empty());
     app.refresh_ui.focused = false;
     assert!(copy(&app, card).is_empty());
     app.refresh_ui.focused = true;
+    app.set_exposure(card, Exposure::Offscreen);
+    assert!(copy(&app, card).is_empty());
+    app.set_exposure(card, Exposure::Visible);
     app.settings.terminal_clipboard_write = false;
     assert!(copy(&app, card).is_empty());
 }
@@ -2313,10 +2317,21 @@ fn a_program_that_leaves_a_process_running_keeps_its_output_on_screen() {
         app.cards.get(&card),
         Some(CardRuntime::Terminal(_))
     ));
-    assert!(app.notices.entries.iter().any(|entry| {
-        entry.notice.severity == NoticeSeverity::Warning
-            && entry.notice.message.contains("may still be running")
-    }));
+    // The pane says it, and nothing else does.
+    assert!(app.notices.entries.is_empty());
+    assert!(app.ended_terminal(card).is_none());
+    assert!(!app.terminal_takes_input(card));
+    let Some(crate::app::pane_retention::TerminalFooterProps::LeftRunning {
+        headline,
+        close_asks: true,
+    }) = app.terminal_footer_props(card, false, false)
+    else {
+        panic!("the footer says what still runs");
+    };
+    assert!(
+        headline.ends_with("ended. Something it started is still running."),
+        "{headline}"
+    );
 
     // The end is reported once the process is gone.
     let generation = peer.publish(Some(WireTerminalEvent::Completed {
@@ -2326,6 +2341,53 @@ fn a_program_that_leaves_a_process_running_keeps_its_output_on_screen() {
     }));
     drop(app.update(Message::TerminalWake { card, generation }));
     assert!(app.ended_terminal(card).is_some());
+    assert!(app.terminal_left_running(card).is_none());
+    assert!(matches!(
+        app.terminal_footer_props(card, false, false),
+        Some(crate::app::pane_retention::TerminalFooterProps::Ended(_))
+    ));
+}
+
+/// The end of a program that failed is recorded before the terminal knows that
+/// something it started still runs.
+#[test]
+fn a_failed_program_that_leaves_a_process_running_says_so_until_it_ends() {
+    let (mut app, card, mut peer) = fixture();
+    let left_running = |app: &Cagents| match app.terminal_footer_props(card, false, false) {
+        Some(crate::app::pane_retention::TerminalFooterProps::Ended(footer)) => footer.left_running,
+        _ => panic!("the footer says how the program ended"),
+    };
+    let end = |exited: bool| {
+        let (exit_code, signal, intentional) = (3, None, false);
+        Some(if exited {
+            WireTerminalEvent::Exited {
+                exit_code,
+                signal,
+                intentional,
+            }
+        } else {
+            WireTerminalEvent::Completed {
+                exit_code,
+                signal,
+                intentional,
+            }
+        })
+    };
+    apply(&mut app, card, &mut peer, end(true));
+    assert!(!left_running(&app));
+    apply(
+        &mut app,
+        card,
+        &mut peer,
+        Some(WireTerminalEvent::Error {
+            operation: "wait for processes left running".into(),
+            message: "Terminal process cleanup remains unconfirmed".into(),
+        }),
+    );
+    assert!(left_running(&app));
+    assert!(!app.terminal_takes_input(card));
+    apply(&mut app, card, &mut peer, end(false));
+    assert!(!left_running(&app));
 }
 
 #[test]

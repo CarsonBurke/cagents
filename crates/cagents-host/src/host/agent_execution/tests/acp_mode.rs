@@ -496,7 +496,11 @@ fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
         },
         "the provider queue did not advance to turn B",
     );
-    interrupt_ahead(&host, agent, next.run.id, None, target).unwrap();
+    assert_eq!(
+        interrupt_ahead(&host, agent, next.run.id, None, target),
+        Err(Rejection::Refused(chat::runtime::ANOTHER_TURN.into())),
+        "the turn that began meanwhile was not the one to stop"
+    );
     let (retried, receipt) = prompt(&host, &person, follow_up.clone(), true).unwrap();
     assert_eq!((retried.run.id, retried.created), (next.run.id, false));
     assert_eq!(receipt, Start::Queued { behind: None });
@@ -528,12 +532,8 @@ fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
         true,
     )
     .unwrap();
-    assert_eq!(
-        receipt,
-        Start::Queued {
-            behind: Some(next.run.id)
-        }
-    );
+    // The later of two that interrupt goes first.
+    assert_eq!(receipt, Start::Queued { behind: None });
     eventually(|| handle.is_idle(), "turn C was not interrupted");
     assert_eq!(
         frames(&peer)
@@ -543,10 +543,10 @@ fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
         1,
         "only the interrupt scoped to the still-current turn should reach the provider",
     );
-    assert!(matches!(start(&host, &next).unwrap(), Start::Sent { .. }));
-    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
     assert!(matches!(start(&host, &last).unwrap(), Start::Sent { .. }));
     assert_eq!(settled(&host, last.run.id).state, State::Succeeded);
+    assert!(matches!(start(&host, &next).unwrap(), Start::Sent { .. }));
+    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
     assert!(close(&host, &person, agent).unwrap().closed);
 }
 

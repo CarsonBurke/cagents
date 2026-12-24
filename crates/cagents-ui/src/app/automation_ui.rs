@@ -218,6 +218,19 @@ impl Cagents {
             .set_turned_off(self.account_ui.turned_off().collect());
     }
 
+    /// Names the accounts in an open pane as they are now, at the end of an
+    /// update that may have changed them: nothing else reads the pane again
+    /// when one is found or says who it is signed in as.
+    pub(super) fn sync_automation_accounts(&mut self) {
+        let revision = self.account_ui.revision();
+        if self.automation_accounts != revision
+            && self.utility_card(&CardKind::Automations).is_some()
+        {
+            self.automation_accounts = revision;
+            self.refresh_automation_labels();
+        }
+    }
+
     /// Everything a draft about to open copies its choices from.
     fn refresh_automation_choices(&mut self) {
         let mut targets = Vec::new();
@@ -231,6 +244,7 @@ impl Cagents {
                     (provider, account.id())
                 })
                 .collect();
+            let may_leave = self.automation_accounts_left(&project.repository);
             targets.extend(
                 automation_directories(project).map(|directory| TargetChoice {
                     label: format!("{} · {}", project.name, display_path(directory)),
@@ -240,6 +254,7 @@ impl Cagents {
                         placement: None,
                     },
                     defaults: defaults.clone(),
+                    may_leave: Arc::clone(&may_leave),
                 }),
             );
         }
@@ -315,6 +330,22 @@ impl Cagents {
             self.automation_ui.set_session_titles(titles);
         }
         Task::batch([task, answering])
+    }
+
+    /// Applies a daemon's reply. One that shows a run on an account added
+    /// elsewhere has the accounts read again, so that it can be named.
+    pub(super) fn automation_received(
+        &mut self,
+        action: Action,
+        receipt_source: Option<(CardId, HostSessionProof)>,
+        open_from: Option<(CardId, u64)>,
+    ) -> Task<Message> {
+        let task = self.apply_automation_ui(action, receipt_source, open_from);
+        if self.automation_ui.take_unlisted_account() {
+            Task::batch([task, self.reload_registry()])
+        } else {
+            task
+        }
     }
 
     pub(super) fn apply_automation_ui(

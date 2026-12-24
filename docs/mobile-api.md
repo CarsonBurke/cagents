@@ -908,6 +908,9 @@ from the text it holds: an address or path names nothing here. It sends only
 PNG, JPEG, GIF and WebP files, whatever the text names, up to 8 MiB. Images in
 the person's own text have no `pictures`, and neither have those on the web:
 nobody fetches them, since that would tell their host about the conversation.
+A picture named by its GitHub address at a full commit, such as a pull
+request's, is read from the conversation's own repository when that holds the
+commit.
 Files are looked at when the text first names them, and again when a watch begins
 and when a turn ends.
 

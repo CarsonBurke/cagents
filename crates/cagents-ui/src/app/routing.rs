@@ -226,9 +226,12 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         ),
         Message::ChannelUi(action) => !action.answers_own_dialog(),
         Message::SidebarSelection(_) => false,
-        Message::CandidatesSelection(_) | Message::MergePullRequest(_) => false,
+        Message::CandidatesSelection(_)
+        | Message::MergePullRequest(_)
+        | Message::Steward(_) => false,
         Message::AccountUi(action) => action.blocked_while_modal(),
         Message::Start(action) => action.is_from_reader(),
+        Message::QuickChat(action) => action.is_from_reader(),
         Message::AutomationUi(action) => !action.background() && !action.answers_draft_dialog(),
         Message::Commands(action) => action.is_from_reader(),
         Message::PromptAnswering(action) => !matches!(
@@ -251,12 +254,6 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                     crate::candidates_ui::Action::Refresh | crate::candidates_ui::Action::Tick
                 )
         }
-        Message::AgentsUi(action) => !matches!(
-            action,
-            crate::agents_ui::Action::Loaded { .. }
-                | crate::agents_ui::Action::Refresh
-                | crate::agents_ui::Action::Due
-        ),
         Message::DecisionInbox(_) => true,
         Message::UpdateUi(update_ui::Action::Apply) => true,
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
@@ -372,6 +369,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::WorktreeBaseChanged(_)
                 | Message::WorktreeDestinationChanged(_)
                 | Message::ToggleWorktreeAdvanced
+                | Message::UseWorktreeBase(_)
                 | Message::ToggleWorktreeSetupSkip
                 | Message::TrustWorktreeSetup
                 | Message::SubmitWorktree
@@ -502,7 +500,6 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::NextDecision
                     | SidebarAction::NextFailed
             )
-            | Message::AgentsUi(crate::agents_ui::Action::Open)
             | Message::DecisionInbox(_)
     )
 }

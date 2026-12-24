@@ -466,11 +466,18 @@ impl Event {
                     Kind::AutomationPaused | Kind::AutomationBlocked => {
                         self.evidence.key == format!("automation:{id}:lifecycle:{sequence}")
                     }
-                    // Its work waits for the reader to sign in to its account.
-                    Kind::Waiting => self
+                    // Its work waits for the reader to sign in to its account,
+                    // or to see to what keeps it from starting.
+                    Kind::Waiting => ["sign-in", "start"].into_iter().any(|what| {
+                        self.evidence
+                            .key
+                            .starts_with(&format!("automation:{id}:{what}:"))
+                    }),
+                    // Its schedule skipped a run.
+                    Kind::Failed => self
                         .evidence
                         .key
-                        .starts_with(&format!("automation:{id}:sign-in:")),
+                        .starts_with(&format!("automation:{id}:skipped:")),
                     _ => false,
                 }
                 || self.source_session.is_some()

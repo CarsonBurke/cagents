@@ -121,9 +121,6 @@ impl Cagents {
                         let provider = account.account.provider;
                         let key = preview_window_key(provider, window);
                         let included = preview_row_included(
-                            provider,
-                            snapshot,
-                            now,
                             self.settings
                                 .usage_preview_rows
                                 .get(account.account.provider.executable()),
@@ -212,9 +209,6 @@ impl Cagents {
                                     account,
                                     "credits".into(),
                                     preview_row_included(
-                                        account.account.provider,
-                                        snapshot,
-                                        now,
                                         self.settings
                                             .usage_preview_rows
                                             .get(account.account.provider.executable()),

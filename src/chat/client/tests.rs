@@ -454,6 +454,12 @@ fn only_the_stopped_restart_refusal_reads_as_stopped_by_the_update() {
     use ipc::ProtocolErrorCode;
 
     let stopped = update_restart_stopped("Codex server exited before opening its local socket");
+    assert_eq!(
+        update_restart_stopped(
+            "Provider exited with exit status: 1\nCodex server exited before opening its local socket"
+        ),
+        stopped.replace("local socket.", "local socket (exit status: 1).")
+    );
     let failure = start_failure(ipc::ProtocolError::new(
         ProtocolErrorCode::UpdateRestartStopped,
         stopped.clone(),
@@ -7888,6 +7894,7 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
         home: None,
         retry: false,
         known: None,
+        words: false,
     }
 }
 
@@ -7985,13 +7992,14 @@ fn find_is_answered_on_the_chats_own_connection() {
         end: 0,
         next: Place {
             item: 1,
-            inside: None,
+            ..Place::default()
         },
         known: None,
         newest: None,
         since: None,
         done: true,
         earlier: Earlier::None,
+        words: false,
     };
     let answer = found.clone();
     let (client, peer) = attached_for_find(true, move |server, codec| {

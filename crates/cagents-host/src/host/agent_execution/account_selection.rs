@@ -491,21 +491,6 @@ pub(in crate::host) fn selected_account(spec: &Spec) -> Result<Account, String> 
     AccountSelection::installation()?.select(spec)
 }
 
-/// The account to save with an automation, which every run then uses. The
-/// reader's default is kept even while it is out: by the time a run starts it
-/// may long be back.
-pub(in crate::host) fn lasting_account(spec: &Spec) -> Result<Account, String> {
-    let accounts = AccountSelection::installation()?;
-    if spec.account.is_none() && !accounts.registry.automatic(spec.provider) {
-        return Ok(accounts.registry.project_default_account(
-            &spec.target.repository,
-            spec.provider,
-            accounts.homes.as_ref(),
-        ));
-    }
-    accounts.select(spec)
-}
-
 /// Where the conversation `chat` runs as can go on once its account is out.
 pub(in crate::host) fn reach(host: &SharedHost, chat: &chat::Session) -> Result<Reach, String> {
     let accounts = AccountSelection::installation()?;
@@ -608,16 +593,34 @@ impl AccountSelection {
             .select_running(provider, &handle)
     }
 
-    /// Where new work in `repository` that is to start on `account` can go
-    /// instead.
-    pub(in crate::host) fn reach(&self, repository: &std::path::Path, account: &Account) -> Reach {
+    /// Where new work of `spec` that would start on `account` can go instead,
+    /// given how firmly it was `asked` to hold to that.
+    pub(in crate::host) fn reach(
+        &self,
+        spec: &Spec,
+        account: &Account,
+        asked: Option<Hold>,
+    ) -> Reach {
         self.registry.reach(
-            Some(repository),
-            account.provider,
+            Some(&spec.target.repository),
+            spec.provider,
             Some(account),
-            None,
+            asked,
             self.homes.as_ref(),
         )
+    }
+
+    /// The default account of `spec`'s provider where it comes first for this
+    /// work, and is left only once it can take no more. None where the work
+    /// or its project names an account, or every one is compared.
+    pub(in crate::host) fn preferred(&self, spec: &Spec) -> Option<Account> {
+        (spec.account.is_none()
+            && !self.registry.automatic(spec.provider)
+            && self.may_route(Some(&spec.target.repository), spec.provider))
+        .then(|| {
+            self.registry
+                .default_account(spec.provider, self.homes.as_ref())
+        })
     }
 
     /// Counts the conversations each account hosts and the launches reserved
@@ -904,6 +907,16 @@ impl AccountSelection {
             .filter(|key| Some(key) != own.as_ref())
             .collect();
         self.refresh_of(host, account.provider, others)
+    }
+
+    /// Every account but `account`, for a choice only that one may win.
+    pub(in crate::host) fn but(&self, account: &AccountId) -> BTreeSet<AccountId> {
+        self.registry
+            .accounts(self.homes.as_ref())
+            .iter()
+            .map(Account::id)
+            .filter(|id| id != account)
+            .collect()
     }
 
     /// The name the reader gave `account`, if any.
@@ -1202,6 +1215,34 @@ impl AccountSelection {
         )
     }
 
+    /// What `account` lacks to take this work, where
+    /// [`Self::select_elsewhere`] doesn't choose it.
+    pub(in crate::host) fn lacks(
+        &self,
+        account: &Account,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Lack {
+        let Some(reading) = self.reading(account) else {
+            return Lack::Reading;
+        };
+        match self.block_for(account, model, reasoning_effort) {
+            Some(AdmissionBlock::LoginNeeded) => return Lack::SignIn,
+            Some(AdmissionBlock::Exhausted { .. }) => return Lack::Usage,
+            Some(AdmissionBlock::ModelNotOffered) => return Lack::Model,
+            None => {}
+        }
+        if !routing::available(reading.snapshot(), self.now) {
+            Lack::Reading
+        } else if self.refuses(account, model, reasoning_effort) {
+            Lack::ModelUsage
+        } else if model.is_some_and(|model| reading.offers(model, self.now) == Some(false)) {
+            Lack::Model
+        } else {
+            Lack::Reading
+        }
+    }
+
     fn block_for(
         &self,
         account: &Account,
@@ -1219,6 +1260,19 @@ impl AccountSelection {
         }
         readings.get(&account.cache_key()?)
     }
+}
+
+/// What keeps an account from taking a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::host) enum Lack {
+    /// Its sign-in.
+    SignIn,
+    Usage,
+    /// Usage for the model, though it has some for others.
+    ModelUsage,
+    Model,
+    /// A current reading of its usage.
+    Reading,
 }
 
 /// Only the provider reads. The caller rechecks admission and reloads the
@@ -1480,8 +1534,7 @@ pub(in crate::host) mod tests {
 
     /// The reader's default takes new work for as long as it can, whatever
     /// the others have left, and takes it again once it is back. An account
-    /// chosen for a project is never left, and an automation, which runs for
-    /// longer than any account is out, is saved with the default.
+    /// chosen for a project is never left.
     #[test]
     fn new_work_leaves_a_default_only_while_it_is_out() {
         let Some(root) = isolated("new_work_leaves_a_default_only_while_it_is_out") else {
@@ -1521,7 +1574,6 @@ pub(in crate::host) mod tests {
             assert_eq!(started(default), on(other), "{out:?}");
             // A draft opened meanwhile shows the account it found.
             assert_eq!(started(other), on(other), "{out:?}");
-            assert_eq!(lasting_account(&spec).unwrap().id(), default.id());
             accounts.keep(default, UsageStatus::Ok, 0.9);
             assert_eq!(started(other), on(default), "back after {out:?}");
         }

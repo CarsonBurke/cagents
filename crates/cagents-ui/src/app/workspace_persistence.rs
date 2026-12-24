@@ -29,16 +29,20 @@ impl Cagents {
 
     /// What was typed outside the chats and not sent, which the window saves.
     pub(super) fn unsent_text(&self) -> crate::model::UnsentText {
+        let (chat, chat_picture) = self.unsent_quick_chat();
         crate::model::UnsentText {
             feedback: self.candidates_ui.unsent_feedback(),
             runs: self.palette.unsent_runs(),
             commits: self.sidebar_state.unsent_commits(),
             device_commits: self.device_ui.unsent_commits(),
+            chat,
+            chat_picture,
         }
     }
 
     /// Puts back what a window saved of what was typed in it, as it starts.
-    pub(super) fn restore_unsent_text(&mut self, unsent: crate::model::UnsentText) {
+    pub(super) fn restore_unsent_text(&mut self, mut unsent: crate::model::UnsentText) {
+        self.restore_quick_chat(&mut unsent);
         self.candidates_ui = crate::candidates_ui::State::with_unsent_feedback(unsent.feedback);
         self.palette.restore_unsent_runs(unsent.runs);
         self.sidebar_state.restore_unsent_commits(unsent.commits);
@@ -375,6 +379,11 @@ impl Cagents {
         if self.chat_has_reopening_attachment(card) {
             return;
         }
+        if self.quick_chat.card(card).is_some() {
+            // No channel holds it yet; it is saved with what is typed in it.
+            self.install_chat_session(card, session);
+            return;
+        }
         match self.install_chat_session(card, session) {
             Some(true) => {
                 let saved = self.shared_window_snapshot();
@@ -448,7 +457,11 @@ impl Cagents {
         session: crate::chat::Session,
     ) {
         let expected = match self.card_state(card).map(|state| &state.kind) {
-            Some(CardKind::Chat(current)) if current != &session => current.id,
+            Some(CardKind::Chat(current))
+                if current != &session && self.quick_chat.card(card).is_none() =>
+            {
+                current.id
+            }
             _ => return self.commit_chat_session(card, session),
         };
         if self.install_chat_session(card, session.clone()).is_none() {

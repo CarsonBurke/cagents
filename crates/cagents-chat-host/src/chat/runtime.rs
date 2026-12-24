@@ -44,6 +44,7 @@ mod execution;
 mod handle;
 mod local_handle;
 mod process;
+pub(super) use execution::STDERR_KEPT;
 use process::{
     ChildGuard, DetachedDecision, QueuedPromptWrite, QueuedWrite, REMAINING_OUTPUT_WAIT,
     limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
@@ -102,6 +103,9 @@ pub(crate) use store::history_test;
 /// provider's active turn, so a caller can tell a turn that ended first
 /// from a provider that would not stop.
 pub const RUN_NO_LONGER_ACTIVE: &str = "The requested run is no longer the provider's active turn";
+
+/// The refusal to stop a turn that ended while another began, which goes on.
+pub const ANOTHER_TURN: &str = "the turn to stop had ended, and another one began";
 
 /// The refusal of a conditional idle close whose actor was idle at a newer
 /// generation. Nothing closed, so the caller may take a new snapshot and
@@ -581,9 +585,8 @@ pub enum Update {
         generation: u64,
         schedule: super::Schedule,
     },
-    /// The commands the provider runs in the background changed, or what
-    /// ended there; see [`super::Snapshot::background_commands`] and
-    /// [`super::Snapshot::background_ends`]. For the daemon alone, which
+    /// The commands the provider runs in the background changed; see
+    /// [`super::Snapshot::background_commands`]. For the daemon alone, which
     /// reads a retained helper's from its resident metadata.
     #[serde(skip)]
     BackgroundCommands(Vec<String>),
@@ -1167,8 +1170,6 @@ struct Actor {
     published_schedule: super::Schedule,
     /// The commands last published with [`Update::BackgroundCommands`].
     published_commands: Vec<String>,
-    /// The ends last published with them.
-    published_ends: Vec<crate::agent::background::End>,
     published_error: Option<String>,
     last_present: Instant,
     first_frame: bool,
@@ -1268,6 +1269,35 @@ fn exit_report(child: &ChildGuard, status: std::process::ExitStatus) -> String {
     match killer {
         Some(killer) => memory_exit_report(killer, !scope.keeps_commands_apart(), &exited),
         None => exited,
+    }
+}
+
+/// A server its holder kept that ended without being asked to. `error` is what
+/// the connection to it said meanwhile, which only the details need.
+pub(super) fn native_exit_report(
+    status: Option<std::process::ExitStatus>,
+    error: Option<&str>,
+) -> String {
+    let mut report = match status {
+        Some(status) => format!("{}{status}", super::failure::PROVIDER_EXITED),
+        None => format!("{}no recorded status", super::failure::PROVIDER_EXITED),
+    };
+    if let Some(error) = error {
+        report.push('\n');
+        // The connection was lost because it ended: that is said already.
+        let detail = error
+            .strip_prefix(super::failure::CONNECTION_LOST)
+            .unwrap_or(error);
+        report.push_str(detail.trim_start());
+    }
+    report
+}
+
+/// `report` with the end of what the provider printed as errors.
+pub(super) fn with_printed_errors(report: String, stderr: &[u8]) -> String {
+    match execution::printed_errors(stderr) {
+        Some(printed) => format!("{report}{}{printed}", super::failure::PRINTED_ERRORS),
+        None => report,
     }
 }
 

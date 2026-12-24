@@ -8,25 +8,43 @@
 //! for a sign-in and for capacity too, for as long as that takes and only
 //! while an agent slot is free for it, and that its firing says so.
 
+use super::super::{publish_automation_pane, registry};
 use super::{
     After, Attempt, Continuations, HeldRun, Kept, LimitWait, Outcome, RETRY, SharedHost, Turn,
-    account_selection::{self, AccountSelection},
+    account_selection::{self, AccountSelection, ReservationGuard},
     after, change, give_up, lineage_of, now,
     waits::Followed,
     with_registry,
 };
 use crate::{
-    account::{Account, AccountId},
+    account::{
+        Account, AccountId,
+        routing::{CapacityScore, Selected},
+    },
     agent::Provider,
-    agent_execution::{HostedSession, Spec},
-    automations::{AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_SIGN_IN, AWAITING_USAGE},
+    agent_execution::{Accepted, HostedSession},
+    automations::{
+        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_SIGN_IN, AWAITING_USAGE, AccountReason,
+        Definition, LeftAccount, LeftBecause, RunAccount,
+    },
     chat,
+    commands::RoutingReason,
     host::model::{AccountRoute, AccountWait, AutomationWait, Cause, WaitsFor},
     model::TerminalId,
     moment::{Calendar, timestamp_ms},
     update::in_flight::ResumePoint,
 };
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+impl From<Cause> for LeftBecause {
+    fn from(cause: Cause) -> Self {
+        match cause {
+            Cause::Usage => Self::Usage,
+            Cause::SignIn => Self::SignIn,
+            Cause::Capacity => Self::Capacity,
+        }
+    }
+}
 
 /// How soon the accounts a firing waits for may be read again.
 const READ_AGAIN: Duration = Duration::from_secs(60);
@@ -48,47 +66,74 @@ impl Run {
     }
 }
 
-/// What a firing says while its work waits. `back` is when the first account
-/// it may use is back, in Unix milliseconds; `every` says that more than one
-/// may take it and none can.
-fn waiting(
+/// What keeps an automation's work from its account.
+struct Stop<'a> {
     cause: Cause,
-    run: Run,
     provider: Provider,
-    name: Option<&str>,
+    /// The account's name.
+    name: Option<&'a str>,
+    /// More than one account may take the work, and none can.
     every: bool,
-    back: Option<u64>,
-    calendar: &Calendar,
-) -> String {
-    let (provider, verb) = (provider.label(), run.verb());
-    let account = || name.map_or_else(|| format!("the {provider} account"), str::to_owned);
-    match cause {
-        Cause::Usage => {
-            let out = if every {
-                format!("every {provider} account")
-            } else {
-                account()
-            };
-            let until = back
-                .and_then(timestamp_ms)
-                .and_then(|back| calendar.until(back));
-            match until {
-                Some(until) => format!(
-                    "{AWAITING_USAGE}: {out} is out until {until}. The run {verb} by itself then."
-                ),
-                None => format!(
-                    "{AWAITING_USAGE}: {out} is out. The run {verb} by itself once there is usage again."
-                ),
+    /// When the first of them is back.
+    until: Option<String>,
+}
+
+impl Stop<'_> {
+    /// What its firing says of it.
+    fn says(&self) -> String {
+        let provider = self.provider.label();
+        let account = || match self.name {
+            Some(name) => name.to_owned(),
+            None => format!("the {provider} account"),
+        };
+        match self.cause {
+            Cause::Usage => {
+                let out = if self.every {
+                    format!("every {provider} account")
+                } else {
+                    account()
+                };
+                match &self.until {
+                    Some(until) => format!("{out} is out until {until}."),
+                    None => format!("{out} is out."),
+                }
+            }
+            Cause::SignIn => {
+                format!("{} is signed out. Sign in to it under Accounts", account())
+            }
+            Cause::Capacity => format!("{provider} has no capacity for it now."),
+        }
+    }
+
+    /// What its firing says while `run` waits for that to pass.
+    fn waiting(&self, run: Run) -> String {
+        let (says, verb) = (self.says(), run.verb());
+        match self.cause {
+            Cause::Usage if self.until.is_some() => {
+                format!("{AWAITING_USAGE}: {says} The run {verb} by itself then.")
+            }
+            Cause::Usage => format!(
+                "{AWAITING_USAGE}: {says} The run {verb} by itself once there is usage again."
+            ),
+            Cause::SignIn => {
+                format!("{AWAITING_SIGN_IN}: {says}, and the run {verb} by itself.")
+            }
+            Cause::Capacity => {
+                format!("{AWAITING_CAPACITY}: {says} The run {verb} by itself once it has.")
             }
         }
-        Cause::SignIn => format!(
-            "{AWAITING_SIGN_IN}: {} is signed out. Sign in to it under Accounts, and the run {verb} by itself.",
-            account()
-        ),
-        Cause::Capacity => format!(
-            "{AWAITING_CAPACITY}: {provider} has no capacity for it now. The run {verb} by itself once it has."
-        ),
     }
+
+    /// What its firing says where the work can't wait.
+    fn refusal(&self) -> String {
+        let says = self.says();
+        format!("Could not start: {}.", says.trim_end_matches('.'))
+    }
+}
+
+/// How a firing says when `back`, in Unix milliseconds, is.
+fn until(back: Option<u64>, calendar: &Calendar) -> Option<String> {
+    calendar.until(timestamp_ms(back?)?)
 }
 
 /// Reads the accounts a firing waits for without holding up the scheduler,
@@ -119,51 +164,136 @@ fn read_aside(
     }
 }
 
-/// The account an automation's new agent starts on, from what is known of
-/// `spec`'s now. An account known to be out or signed out gets no work: one
-/// nobody chose is left for another with room, and otherwise the firing
-/// waits. It stays so while nothing newer is known, since no agent may be
-/// running whose usage would tell.
-pub(in crate::host) fn route(host: &SharedHost, spec: &Spec) -> Result<AccountRoute, String> {
-    let accounts = AccountSelection::current(host)?;
-    let saved = accounts.select(spec)?;
-    let (model, effort) = (spec.model.as_deref(), spec.reasoning_effort.as_deref());
-    let Some(cause) = accounts
-        .stops(&saved, model, effort)
-        .or_else(|| accounts.stopped_when_read(&saved, model, effort))
-    else {
-        return Ok(AccountRoute::Saved);
-    };
-    let login = (cause == Cause::SignIn)
-        .then(|| accounts.prepare_login_refresh(host, &saved, 0))
-        .flatten();
-    let usage = accounts.prepare_refresh(host, &saved, model, effort);
-    let refreshes: Vec<_> = login.into_iter().chain(usage).collect();
-    if !refreshes.is_empty() {
-        read_aside(host, &saved.id(), refreshes);
-    }
-    let reach = accounts.reach(&spec.target.repository, &saved);
-    let (others, barred) = accounts.others(spec.provider, &saved.id(), &reach);
-    if !others.is_empty() {
-        let reservations = Arc::clone(host.account_reservations());
-        let mut routing = account_selection::Routing::lock(&reservations);
-        let accounts = AccountSelection::current(host)?.with_load(host, &mut routing);
-        let left = barred.iter().chain([&saved]).map(Account::id).collect();
-        if let Some(selected) = accounts.select_elsewhere(spec.provider, &left, model, effort) {
-            return Ok(AccountRoute::Other(selected.account.id()));
+/// The account a new run of an automation starts on, reserved for it until
+/// it does.
+pub(in crate::host) struct Routed {
+    pub route: AccountRoute,
+    reservation: Option<ReservationGuard>,
+}
+
+impl Routed {
+    /// Without a reservation: nothing starts, or none can be made.
+    pub(in crate::host) fn to(route: AccountRoute) -> Self {
+        Self {
+            route,
+            reservation: None,
         }
     }
-    Ok(AccountRoute::Wait(AccountWait {
-        why: waiting(
-            cause,
-            Run::New,
-            spec.provider,
-            accounts.label(&saved),
-            !others.is_empty() && barred.is_empty(),
-            first_back(&accounts, others.iter().chain([&saved]), model, effort),
+
+    /// Hands the reservation to the run that was `accepted` for it. A run in
+    /// an agent the automation keeps goes where that is instead.
+    pub(in crate::host) fn accepted(self, accepted: Option<&Accepted>) {
+        if let (AccountRoute::On(on), Some(reservation), Some(accepted)) =
+            (&self.route, self.reservation, accepted)
+            && accepted.agent.spec.account.as_ref() == Some(&on.account)
+        {
+            reservation.bind(accepted.run.id);
+        }
+    }
+}
+
+/// The account a new agent of an automation starts on, by what is known of
+/// the accounts now, as a command is routed. An account known to be out or
+/// signed out gets no work: one that nobody chose is left for another with
+/// room, and otherwise the firing waits. It stays so while nothing newer is
+/// known, since no agent may be running whose usage would tell.
+pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Result<Routed, String> {
+    let spec = &definition.agent;
+    let reservations = Arc::clone(host.account_reservations());
+    let mut routing = account_selection::Routing::lock(&reservations);
+    let accounts = AccountSelection::current(host)?.with_load(host, &mut routing);
+    let (model, effort) = (spec.model.as_deref(), spec.reasoning_effort.as_deref());
+    let first = accounts.select_scored(spec)?;
+    let account = first.account.clone();
+    let on = |selected: Selected, instead_of: Option<LeftAccount>| {
+        let route = AccountRoute::On(RunAccount {
+            account: selected.account.id(),
+            reason: match selected.score {
+                Some(score) => AccountReason::Routed(RoutingReason::capacity(&score)),
+                None if spec.account.is_some() => AccountReason::Chosen,
+                None => AccountReason::Default,
+            },
+            instead_of,
+        });
+        let reservation = routing.reserve(
+            &selected.account,
+            accounts.proposal().autonomous,
+            accounts.now(),
+            selected.decision,
+        );
+        Routed {
+            route,
+            reservation: Some(reservation),
+        }
+    };
+    let stopped = |account: &Account| {
+        accounts
+            .stops(account, model, effort)
+            .or_else(|| accounts.stopped_when_read(account, model, effort))
+    };
+    let Some(cause) = stopped(&account) else {
+        let left = accounts
+            .preferred(spec)
+            .filter(|preferred| preferred.id() != account.id())
+            .map(|preferred| LeftAccount {
+                because: stopped(&preferred).map(Into::into),
+                account: preferred.id(),
+            });
+        return Ok(on(first, left));
+    };
+    let reach = accounts.reach(spec, &account, definition.hold());
+    let (others, barred) = accounts.others(spec.provider, &account.id(), &reach);
+    let elsewhere =
+        |left: &BTreeSet<AccountId>| accounts.select_elsewhere(spec.provider, left, model, effort);
+    let left = barred.iter().chain([&account]).map(Account::id).collect();
+    let routed = match elsewhere(&left) {
+        Some(selected) => Some(on(
+            selected,
+            Some(LeftAccount {
+                account: account.id(),
+                because: Some(cause.into()),
+            }),
+        )),
+        None => {
+            // Frees the routing lock.
+            drop(on);
+            None
+        }
+    };
+    let login = (cause == Cause::SignIn)
+        .then(|| accounts.prepare_login_refresh(host, &account, 0))
+        .flatten();
+    let usage = accounts.prepare_refresh(host, &account, model, effort);
+    let refreshes: Vec<_> = login.into_iter().chain(usage).collect();
+    if !refreshes.is_empty() {
+        read_aside(host, &account.id(), refreshes);
+    }
+    if let Some(routed) = routed {
+        return Ok(routed);
+    }
+    let stop = Stop {
+        cause,
+        provider: spec.provider,
+        name: accounts.label(&account),
+        every: !others.is_empty() && barred.is_empty(),
+        until: until(
+            first_back(&accounts, others.iter().chain([&account]), model, effort),
             &Calendar::now(),
         ),
-        sign_in: (cause == Cause::SignIn).then(|| saved.id()),
+    };
+    let mut why = stop.waiting(Run::New);
+    let room_elsewhere = !barred.is_empty() && elsewhere(&BTreeSet::from([account.id()])).is_some();
+    if room_elsewhere && accounts.may_route(Some(&spec.target.repository), spec.provider) {
+        why.push_str(
+            " To use an account with room now, press Cancel run, choose Auto as the automation's account, then press Run now.",
+        );
+    }
+    Ok(Routed::to(AccountRoute::Wait {
+        wait: AccountWait {
+            why,
+            sign_in: (cause == Cause::SignIn).then(|| account.id()),
+        },
+        refusal: stop.refusal(),
     }))
 }
 
@@ -367,15 +497,14 @@ impl Attempt<'_> {
                 .as_ref()
                 .and_then(|on| accounts.label_of(provider, on));
             AccountWait {
-                why: waiting(
-                    automation.cause,
-                    Run::Stopped,
+                why: Stop {
+                    cause: automation.cause,
                     provider,
-                    own,
-                    !waits.own,
-                    waits.until_ms,
-                    &Calendar::now(),
-                ),
+                    name: own,
+                    every: !waits.own,
+                    until: until(waits.until_ms, &Calendar::now()),
+                }
+                .waiting(Run::Stopped),
                 sign_in: self
                     .wait
                     .on
@@ -384,6 +513,29 @@ impl Attempt<'_> {
             }
         });
         self.say_that(said);
+    }
+
+    /// Has the firing of an automation's run say that the run went on under
+    /// `account` once it `left` another.
+    pub(super) fn went_on(&self, account: &Account, left: AccountId, score: Option<CapacityScore>) {
+        let (Some(run), Some(automation)) = (self.wait.run, self.wait.automation) else {
+            return;
+        };
+        let on = RunAccount {
+            account: account.id(),
+            reason: score.map_or(AccountReason::Default, |score| {
+                AccountReason::Routed(RoutingReason::capacity(&score))
+            }),
+            instead_of: Some(LeftAccount {
+                account: left,
+                because: Some(automation.cause.into()),
+            }),
+        };
+        if let Err(error) = with_registry(self.host, |registry| {
+            registry.automation_run_went_on(run, on)
+        }) {
+            tracing::warn!(%run, %error, "cannot record which account an automation's run went on under");
+        }
     }
 
     /// What is left of the attempt where an automation's run is to go on and
@@ -405,6 +557,42 @@ impl Attempt<'_> {
                 tracing::warn!(%run, %error, "cannot tell whether an automation's run has an agent slot");
                 Some(Outcome::after(After::Slot))
             }
+        }
+    }
+
+    /// Has an automation's run go on in a new channel where its own was
+    /// deleted while it waited: nothing is sent to an agent without one. What
+    /// is left of the attempt where that failed.
+    pub(super) fn lacks_channel(&self) -> Option<Outcome> {
+        let run = self.wait.run?;
+        match with_registry(self.host, |registry| registry.rehome_automation_run(run)) {
+            Ok(Some(_)) => {
+                change(self.host, run, |_| Ok(true));
+                None
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%run, %error, "cannot give an automation's run a new channel");
+                Some(Outcome::refused())
+            }
+        }
+    }
+
+    /// Shows an automation's conversation again where its channel was deleted
+    /// while its run waited. One that is shown, that the person closed or that
+    /// its automation keeps in the background is left as it is.
+    pub(super) fn shows_automation(&self) {
+        let Some(run) = self.wait.run else { return };
+        let shown = registry(self.host).and_then(|registry| {
+            let agent = {
+                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                registry.agent_run(run)?.agent
+            };
+            publish_automation_pane(self.host, &registry, agent, run)
+        });
+        // It is tried again as the prompt is sent, and as the run ends.
+        if let Err(error) = shown {
+            tracing::warn!(%run, %error, "cannot show the automation's conversation");
         }
     }
 
@@ -442,9 +630,22 @@ mod tests {
     #[test]
     fn a_wait_names_the_account_and_what_ends_it() {
         let back = Some(1_772_548_200_000);
-        let say = |cause, run, name, every, back| {
-            waiting(cause, run, Provider::Claude, name, every, back, &calendar())
+        let stop = |cause, name, every, back| Stop {
+            cause,
+            provider: Provider::Claude,
+            name,
+            every,
+            until: until(back, &calendar()),
         };
+        let say = |cause, run, name, every, back| stop(cause, name, every, back).waiting(run);
+        assert_eq!(
+            stop(Cause::Usage, Some("Work"), false, back).refusal(),
+            "Could not start: Work is out until tomorrow."
+        );
+        assert_eq!(
+            stop(Cause::SignIn, Some("Work"), false, None).refusal(),
+            "Could not start: Work is signed out. Sign in to it under Accounts."
+        );
         assert_eq!(
             say(Cause::Usage, Run::New, Some("Work"), false, back),
             "Waiting for usage: Work is out until tomorrow. The run starts by itself then."

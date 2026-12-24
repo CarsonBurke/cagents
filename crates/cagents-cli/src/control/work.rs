@@ -14,6 +14,7 @@ use cagents_work_client::{self as work_client, BOARD_TIMEOUT, FRESH_BOARD_TIMEOU
 
 mod holders;
 mod show;
+mod steward;
 use holders::{holder_cell, holder_json};
 
 /// How long a board may wait on its first scan or a fresh rescan, on top of
@@ -161,6 +162,7 @@ pub(super) fn execute_with_context(
         WorkCommand::Rm(arguments) => remove(arguments, context),
         WorkCommand::Snapshots { project, limit } => snapshots(project, limit, context),
         WorkCommand::Comments { command } => comments::execute(command, context),
+        WorkCommand::Steward { command } => steward::execute(command, context),
         WorkCommand::Setup { command } => setup(command, context),
     }
 }
@@ -443,6 +445,11 @@ fn setup(
                 ));
                 if let Some(command) = &prepared.command {
                     lines.push(format!("Setup command:\n{command}"));
+                } else if prepared.trust_required {
+                    lines.push(
+                        "Setup commands aren't trusted. Review them with `cagents work setup show`, then approve them with `cagents work setup trust`."
+                            .to_owned(),
+                    );
                 }
             }
             Ok(CommandOutput {
@@ -477,9 +484,24 @@ fn setup(
                     human: format!("No .cagents/worktree.toml in {}", primary.display()),
                 });
             };
+            // Asked to run commands it may not, this copies nothing either.
+            if !skip
+                && !cagents::worktree_setup::is_trusted(&primary, &plan, &cancel)
+                    .map_err(setup_error)?
+            {
+                return Err(setup_error(
+                    cagents::worktree_setup::SetupError::TrustRequired,
+                ));
+            }
             let prepared =
                 cagents::worktree_setup::prepare(&primary, &worktree, &plan, skip, &cancel)
                     .map_err(setup_error)?;
+            // Trust was withdrawn while the files were copied.
+            if prepared.trust_required {
+                return Err(setup_error(
+                    cagents::worktree_setup::SetupError::TrustRequired,
+                ));
+            }
             if prepared.skipped {
                 return Ok(CommandOutput {
                     command: "work.setup.run",

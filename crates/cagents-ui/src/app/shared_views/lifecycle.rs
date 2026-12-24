@@ -1453,7 +1453,7 @@ impl Cagents {
     }
 
     pub(super) fn keeps_interacting_automation_pane(&self, id: CardId, view: &View) -> bool {
-        self.shared_views.automation_interaction.protects(id) && !self.pane_retired(id, view)
+        self.holds_automation_pane(id) && !self.pane_retired(id, view)
     }
 
     /// A cached automatic pane does not get to seed itself into a view after
@@ -1489,7 +1489,7 @@ impl Cagents {
     }
 
     pub(super) fn can_withdraw_automation_pane(&self, id: CardId, scope: &Scope) -> bool {
-        !self.shared_views.automation_interaction.protects(id)
+        !self.holds_automation_pane(id)
             && self.shared_views.attached.contains(&id)
             && !self.shared_views.quarantined.contains(&id)
             && !self.reopen_pending(id)
@@ -1621,6 +1621,12 @@ impl Cagents {
             .find(|row| row.id == channel)
         {
             local.cards.retain(|card| !panes.contains(card));
+        }
+        // The registry took them out of the view it removed. Still listed as
+        // that view's, one shown in another channel later would be published
+        // as this window's own move out of it, which the registry refuses.
+        if let Some(shared) = self.shared_views.baseline.get_mut(&Scope::Channel(channel)) {
+            shared.retain(|pane| !panes.contains(&pane.id));
         }
     }
 
@@ -1809,7 +1815,8 @@ impl Cagents {
         self.automation_for_card(card).is_some()
     }
 
-    pub(super) fn automation_for_card(&self, card: CardId) -> Option<uuid::Uuid> {
+    /// The automation whose run `card` shows.
+    pub(in crate::app) fn automation_for_card(&self, card: CardId) -> Option<uuid::Uuid> {
         let agent = self
             .workspace_model
             .agents

@@ -66,8 +66,7 @@ impl Cagents {
     /// pane no longer shown, a hidden channel's for example, is not drawn
     /// and must not hold the pointer's focus everywhere.
     pub(in crate::app) fn chat_menu_open(&self) -> bool {
-        self.workspace
-            .focused()
+        self.composing_card()
             .and_then(|card| self.cards.get(&card))
             .is_some_and(
                 |runtime| matches!(runtime, CardRuntime::Chat(runtime) if runtime.has_open_menu()),
@@ -130,10 +129,7 @@ impl Cagents {
                 runtime.is_draft()
                     || (capabilities.model_selection && !runtime.snapshot.models.is_empty())
             }
-            GlobalShortcut::ChatPermissions => {
-                !capabilities.permission_modes.is_empty()
-                    && !runtime.permission_change_waits_for_turn()
-            }
+            GlobalShortcut::ChatPermissions => !capabilities.permission_modes.is_empty(),
             _ => false,
         }
     }
@@ -145,7 +141,7 @@ impl Cagents {
         command: crate::workspace_widget::GlobalShortcut,
     ) -> Task<Message> {
         use crate::workspace_widget::GlobalShortcut;
-        let Some(card) = self.workspace.focused() else {
+        let Some(card) = self.composing_card() else {
             return Task::none();
         };
         if self.pane_content_inputs_blocked(card) {
@@ -211,12 +207,7 @@ impl Cagents {
                 return Task::none();
             }
             GlobalShortcut::ChatPermissions => {
-                let note = if runtime.snapshot.capabilities.permission_modes.is_empty() {
-                    format!("{provider} offers no permissions here.")
-                } else {
-                    runtime.permission_change_turn_refusal()
-                };
-                self.say_in_chat(card, note);
+                self.say_in_chat(card, format!("{provider} offers no permissions here."));
                 return Task::none();
             }
             _ => return Task::none(),
@@ -297,8 +288,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn chat_picker_owns_keyboard(&self) -> bool {
-        self.workspace
-            .focused()
+        self.composing_card()
             .filter(|card| !self.pane_content_inputs_blocked(*card))
             .and_then(|card| self.cards.get(&card))
             .is_some_and(|card| {
@@ -316,7 +306,7 @@ impl Cagents {
         if !self.chat_picker_owns_keyboard() {
             return None;
         }
-        let card = self.workspace.focused()?;
+        let card = self.composing_card()?;
         if self.pane_content_inputs_blocked(card) {
             return None;
         }
@@ -409,13 +399,18 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return None;
         };
-        runtime.find.get_or_insert_with(String::new);
+        let target = runtime.target;
         // Find shows its matches in the transcript the viewer covers.
         runtime.dismiss_image_viewer();
-        Some(
-            iced::widget::operation::focus(card_control_id(card, "chat-find"))
+        let field = card_control_id(card, "chat-find");
+        Some(Task::batch([
+            self.open_find(target),
+            // What was searched for last is there to be searched for again,
+            // or to be typed over.
+            iced::widget::operation::focus(field.clone())
+                .chain(iced::widget::operation::select_all(field))
                 .map(cosmic::Action::App),
-        )
+        ]))
     }
 
     pub(super) fn refresh_file_suggestions(
@@ -1327,11 +1322,12 @@ impl Cagents {
 
     /// Reads the other accounts again where none is known to have room, for
     /// what the conversation does next or what the person can choose for it.
-    pub(super) fn refresh_alternates_for_limit(&mut self, target: Target) -> Task<Message> {
+    pub(super) fn refresh_alternates(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
         };
-        if !runtime.reported_account_limit() {
+        let signed_out = runtime.auth_error().is_some();
+        if !runtime.reported_account_limit() && !signed_out {
             return Task::none();
         }
         let launch = &runtime.session.launch;
@@ -1341,7 +1337,11 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let only = self.chat_account_limited_to(runtime);
+        // The person can leave an account that is signed out for any other,
+        // whichever one its project has chosen.
+        let only = self
+            .chat_account_limited_to(runtime)
+            .filter(|_| !signed_out);
         if self
             .available_routing_account(&current, only.as_ref(), runtime.chosen_model().id)
             .is_some()

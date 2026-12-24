@@ -1392,6 +1392,18 @@ impl Cagents {
         }
     }
 
+    /// The chord a tooltip shows for `action`: the first that runs it from the
+    /// pane in focus.
+    fn shortcut_here(&self, action: workspace_widget::GlobalShortcut) -> Option<String> {
+        workspace_widget::shortcut_keys_in(
+            action,
+            &self.settings.keyboard_shortcuts,
+            self.focused_pane(),
+        )
+        .first()
+        .cloned()
+    }
+
     fn new_tab_control(&self) -> Element<'_, Message> {
         let enabled = !self.modal_is_open();
         let control = command(
@@ -1409,7 +1421,7 @@ impl Cagents {
                 ]
                 .into_iter()
                 .filter_map(|(label, action)| {
-                    workspace_widget::primary_shortcut(action, &self.settings.keyboard_shortcuts)
+                    self.shortcut_here(action)
                         .map(|chord| crate::interaction::TipRow::shortcut(label, chord))
                 }),
             ),
@@ -1592,6 +1604,11 @@ impl Cagents {
             ),
             None => self.editor_unavailable_reason().to_owned(),
         };
+        let tip = |action| {
+            crate::interaction::RichTip::new(workspace_widget::shortcut_descriptor(action).label)
+                .shortcut_maybe(self.shortcut_here(action))
+                .into()
+        };
         let items = new_tab_choices().map(|(label, description, kind, id)| {
             let description: std::borrow::Cow<'_, str> = match kind {
                 NewTab::Editor => editor.clone().into(),
@@ -1604,21 +1621,9 @@ impl Cagents {
                 NewTab::Editor => Icon::TextFile.handle(),
             };
             let tooltip: crate::interaction::TipBody<'_> = match kind {
-                NewTab::Thread => workspace_widget::shortcut_tooltip(
-                    workspace_widget::GlobalShortcut::NewThread,
-                    &self.settings.keyboard_shortcuts,
-                )
-                .into(),
-                NewTab::Terminal => workspace_widget::shortcut_tooltip(
-                    workspace_widget::GlobalShortcut::NewTerminal,
-                    &self.settings.keyboard_shortcuts,
-                )
-                .into(),
-                NewTab::Editor => workspace_widget::shortcut_tooltip(
-                    workspace_widget::GlobalShortcut::NewEditor,
-                    &self.settings.keyboard_shortcuts,
-                )
-                .into(),
+                NewTab::Thread => tip(workspace_widget::GlobalShortcut::NewThread),
+                NewTab::Terminal => tip(workspace_widget::GlobalShortcut::NewTerminal),
+                NewTab::Editor => tip(workspace_widget::GlobalShortcut::NewEditor),
                 NewTab::Browser | NewTab::Resume => description.clone().into(),
             };
             crate::interaction::tooltip(
@@ -3023,6 +3028,52 @@ impl Cagents {
         }
     }
 
+    /// What `id`'s tab marks. A chat that is out of usage says so in the
+    /// sidebar and above its composer, so its tab does only where neither is
+    /// in sight.
+    fn tab_attention(&self, id: CardId) -> sidebar::AttentionSummary {
+        let attention = self.sidebar_state.card_attention(id);
+        if attention.limited == 0 {
+            return attention;
+        }
+        let said = self.limit_line_shown(id) || self.channel_row_marks_limit(id);
+        sidebar::AttentionSummary {
+            limited: if said { 0 } else { attention.limited },
+            ..attention
+        }
+    }
+
+    /// Whether the sidebar draws a row of a channel holding `id` with the
+    /// mark for a usage limit. A row marks one thing, so another chat's
+    /// question takes that mark's place, and the folded sidebar and a folded
+    /// project speak for more than the channel.
+    fn channel_row_marks_limit(&self, id: CardId) -> bool {
+        if self.projects_sidebar_mode() != SidebarMode::Expanded {
+            return false;
+        }
+        channels_holding(&self.durable.channels, id).any(|channel| {
+            let marks = self
+                .sidebar_model
+                .projects
+                .iter()
+                .filter(|project| project.id == channel.project_id)
+                .flat_map(|project| &project.channels)
+                .any(|row| {
+                    row.id == channel.id
+                        && row.attention.state() == Some(sidebar::AttentionState::Limited)
+                });
+            // A search lists its matches in folded projects too, and
+            // nothing else. Only then is the whole list worth filtering.
+            marks
+                && if self.sidebar_state.query().trim().is_empty() {
+                    self.sidebar_state.project_expanded(channel.project_id)
+                } else {
+                    self.visible_sidebar_rows()
+                        .contains(&sidebar::SelectionRow::Channel(channel.id))
+                }
+        })
+    }
+
     fn column_header(&self, id: CardId, focused: bool, width: f32) -> Element<'_, Message> {
         let card = self.card_state(id);
         let labels = self.card_labels(card.map(|card| &card.kind));
@@ -3162,7 +3213,7 @@ impl Cagents {
                     .into(),
             );
         }
-        if let Some(indicator) = sidebar::attention_indicator(attention) {
+        if let Some(indicator) = sidebar::attention_indicator(self.tab_attention(id)) {
             children.push(indicator);
         }
         // A shrunk tab keeps its room for the title: the switch stays in
@@ -3202,12 +3253,13 @@ impl Cagents {
                         )
                     };
                     if focused {
-                        workspace_widget::shortcut_tooltip_named(
-                            workspace_widget::GlobalShortcut::CloseFocusedCard,
-                            &self.settings.keyboard_shortcuts,
-                            label.into_owned(),
-                        )
-                        .into()
+                        crate::interaction::RichTip::new(label.into_owned())
+                            .shortcut_maybe(
+                                self.shortcut_here(
+                                    workspace_widget::GlobalShortcut::CloseFocusedCard,
+                                ),
+                            )
+                            .into()
                     } else {
                         crate::interaction::TipBody::from(label)
                     }

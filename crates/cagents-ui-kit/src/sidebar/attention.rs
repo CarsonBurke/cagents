@@ -230,7 +230,7 @@ impl Failure {
         match fact.kind.as_str() {
             unfinished::CUT_OFF => Some(Self::CutOff),
             unfinished::CRASHED => Some(Self::Crashed),
-            unfinished::FAILED => Some(Self::Failed),
+            unfinished::FAILED | super::START_REFUSED => Some(Self::Failed),
             _ => None,
         }
     }

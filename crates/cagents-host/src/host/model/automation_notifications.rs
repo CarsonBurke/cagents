@@ -74,7 +74,20 @@ fn actionable(cause: LifecycleCause) -> bool {
             | LifecycleCause::StartPaused
             | LifecycleCause::PrecheckInterrupted
             | LifecycleCause::PrecheckPaused
+            | LifecycleCause::ReleaseBlocked
     )
+}
+
+/// Undoes what an older daemon can't read: it refuses a whole page of pending
+/// attention for one cause it never sends itself.
+pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute(
+        "DELETE FROM automation_notifications
+         WHERE json_extract(record,'$.cause')='release_blocked'",
+        [],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
 }
 
 pub(super) fn resolves_retired_attention(cause: LifecycleCause) -> bool {
@@ -212,9 +225,9 @@ pub(super) fn queue(
     if state != (event.revision, false, event.occurred_ms) {
         return Err("Automation attention does not match the saved state".into());
     }
-    // Accepted provider runs already have AgentRun attention. Only exact
-    // no-run state transitions belong to this first slice; never duplicate
-    // accepted-run delivery or change its lifecycle ownership.
+    // Accepted provider runs already have AgentRun attention, which says how
+    // the run ended. Never duplicate it or change its lifecycle ownership.
+    // That its session can't be released is said nowhere else.
     for id in [firing, automation.active_firing].into_iter().flatten() {
         let (owner, run): (String, Option<String>) = tx
             .query_row(
@@ -226,7 +239,7 @@ pub(super) fn queue(
         if owner != automation.id.to_string() {
             return Err("Automation attention firing belongs to another definition".into());
         }
-        if run.is_some() {
+        if run.is_some() && cause != LifecycleCause::ReleaseBlocked {
             return Ok(());
         }
     }
@@ -457,6 +470,7 @@ mod tests {
                     visibility: None,
                     session_mode: SessionMode::Reuse,
                     reuse_minutes: None,
+                    account_chosen: false,
                     precheck: None,
                 },
                 100,
@@ -535,6 +549,7 @@ mod tests {
                 skip: None,
                 diagnostic: None,
                 skipped_occurrences: None,
+                account: None,
             };
             tx.execute("INSERT OR IGNORE INTO automation_firings(id,automation,revision,occurrence_key,record,created_ms,state,run_id)
                 VALUES(?1,?2,?3,?4,?5,?6,'interrupted',NULL)",

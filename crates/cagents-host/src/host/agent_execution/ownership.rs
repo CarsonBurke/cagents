@@ -96,6 +96,16 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
             false,
         ));
     }
+    // A background run is shown because it asked something, so answering it is
+    // what the person was asked for. The conversation stays the automation's,
+    // whose next run goes on with it, until they send a message of their own.
+    let claims = claims
+        && !(answers_request(&request)
+            && registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .automation_shown_while_waiting(&agent)
+                .map_err(unavailable)?);
     // A conversation this daemon restarted may not have taken its agent over
     // when it started, as when the earlier process was not yet known to have
     // ended. Adoption proves that again under the agent's gate, so a window
@@ -175,23 +185,62 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
     apply(request)
 }
 
+/// Takes the agent whose conversation `chat` is, if it is one's, over from its
+/// owner, as a message the person sends it does.
+pub(in crate::host) fn take_over(
+    host: &SharedHost,
+    client: ClientId,
+    chat: TerminalId,
+) -> Result<(), ProtocolError> {
+    let Some(registry) = host.services().execution_registry() else {
+        return Ok(());
+    };
+    let unavailable =
+        |message: String| ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true);
+    let agent = || {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_for_session(chat)
+            .map_err(unavailable)
+    };
+    let Some(bound) = agent()?.filter(|agent| !agent.closed) else {
+        return Ok(());
+    };
+    if super::terminals::acting_for(host, client).is_some() {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            super::terminals::Guardrail::AgentTakeover.refusal(),
+            false,
+        ));
+    }
+    let gate = agent_gate(host, bound.id);
+    let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    // Read under the gate: an adoption may have moved the agent since.
+    let Some(agent) = agent()?.filter(|agent| agent.id == bound.id) else {
+        return Err(unavailable(delivery::UNFOLLOWED_RESTART.into()));
+    };
+    let detached = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .claim_chat_interaction(&agent)
+        .map_err(unavailable)?;
+    if detached {
+        announce(host, &registry);
+    }
+    Ok(())
+}
+
 fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {
-    // A side question reads the conversation without joining it, so asking
-    // one takes no agent over from its owner.
-    !matches!(
-        command,
-        Command::Refresh
-            | Command::LoadEarlier
-            | Command::SideQuestion(_)
-            // Stopping a scheduled run, or running one the agent missed now,
-            // leaves who directs the agent as it is. Only the daemon shows or
-            // runs a schedule, so a person's request for either is refused
-            // without taking anything over.
-            | Command::StopScheduled(_)
-            | Command::RunMissed(_)
-            | Command::ShowSchedule(_)
-            | Command::RunScheduled { .. }
-    ) && !stops_for_update(host, command)
+    command.directs_agent() && !stops_for_update(host, command)
+}
+
+fn answers_request(request: &ClientRequest) -> bool {
+    matches!(
+        request,
+        ClientRequest::ChatCommand { command, .. } | ClientRequest::ChatDeliver { command, .. }
+            if command.answered_request().is_some()
+    )
 }
 
 fn answers_sandbox_request(command: &Command) -> bool {

@@ -209,6 +209,12 @@ enum InputPayload {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         by_owner: bool,
     },
+    /// Stops the parent turn with this [`CloseObservation::turn_generation`],
+    /// and nothing once another began. Only a helper that publishes
+    /// [`Resident::stops_one_turn`] is sent it.
+    InterruptTurn {
+        generation: u64,
+    },
     /// An answer given in the person's place. A helper that predates it
     /// refuses it as unsupported, which leaves the request for the person.
     Reviewed(Box<chat::ReviewedAnswer>),
@@ -351,10 +357,6 @@ pub struct Resident {
     /// it reports none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_commands: Vec<String>,
-    /// See [`chat::Snapshot::background_ends`]. A helper that predates it
-    /// reports none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub background_ends: Vec<crate::agent::background::End>,
     /// See [`chat::Snapshot::worked_at_exit`]. A helper that predates it
     /// reports none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -388,6 +390,11 @@ pub struct Resident {
     /// reports none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_turn: Option<bool>,
+    /// Whether the helper can be asked to stop only one turn
+    /// ([`InputPayload::InterruptTurn`]). One that predates it reports false,
+    /// and is never asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stops_one_turn: bool,
     /// The last confirmed turn known to have ended. A helper that predates
     /// it reports none, so no Stop is held back from its conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -859,69 +866,6 @@ impl RemoteActor {
         remote.identity.record.build = Some(build);
         actor
     }
-    /// A chat of a current helper at rest or, given what its provider asks,
-    /// one that waits for the answers.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(in crate::chat::runtime) fn current_fixture(requests: Vec<chat::Request>) -> Self {
-        let mut actor = if requests.is_empty() {
-            Self::fixture()
-        } else {
-            Self::open_waiting_fixture()
-        };
-        let remote = Arc::get_mut(&mut actor.0).expect("a new fixture proxy is unshared");
-        let mut build = registry::BuildIdentity::current(Kind::Native);
-        build.capabilities.extend(
-            [
-                crate::agent_execution::mailbox::EVIDENCE_CAPABILITY,
-                crate::agent_execution::mailbox::CAGENTS_FRAMES_CAPABILITY,
-            ]
-            .map(Into::into),
-        );
-        remote.identity.record.build = Some(build);
-        Arc::make_mut(remote.state.get_mut().unwrap()).requests = requests;
-        actor
-    }
-    /// [`Self::current_fixture`] at rest since its provider refused a turn with
-    /// `failure`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(in crate::chat::runtime) fn refused_fixture(failure: &str) -> Self {
-        let actor = Self::current_fixture(Vec::new());
-        Arc::make_mut(&mut actor.0.state.lock().unwrap()).failure = Some(failure.into());
-        actor
-    }
-    /// [`Self::current_fixture`] at rest since `ends` came in its background.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(in crate::chat::runtime) fn ends_fixture(ends: Vec<crate::agent::background::End>) -> Self {
-        let actor = Self::current_fixture(Vec::new());
-        Arc::make_mut(&mut actor.0.state.lock().unwrap()).background_ends = ends;
-        actor
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    pub(in crate::chat::runtime) fn publish_ends_fixture(
-        &self,
-        ends: Vec<crate::agent::background::End>,
-        subagents_work: bool,
-    ) {
-        let mut state = self.0.state.lock().unwrap();
-        let state = Arc::make_mut(&mut state);
-        state.background_ends = ends;
-        state.activity = if subagents_work {
-            crate::agent::ActivityState::Working
-        } else {
-            crate::agent::ActivityState::Idle
-        };
-    }
-    /// Closes as an idle stop does, with a helper that lists nothing any more.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(in crate::chat::runtime) fn stop_idle_fixture(&self, parked: bool) {
-        let mut resident = Resident::clone(&self.state());
-        resident.background_ends.clear();
-        let snapshot = Snapshot {
-            provider_parked: parked,
-            ..Snapshot::default()
-        };
-        self.publish_closed_inner(snapshot, Some(resident));
-    }
     /// A fixture proxy for `source`'s retained actor, held under `scope`, whose
     /// helper socket is `socket`. Its holder record names `source`'s terminal
     /// and boot, so the daemon can register and settle its exact ownership.
@@ -1006,7 +950,6 @@ impl RemoteActor {
             interrupt_stops_background: true,
             background_tasks: Some(0),
             background_commands: Vec::new(),
-            background_ends: Vec::new(),
             worked_at_exit: None,
             latest: Default::default(),
             schedule_pending_until: None,
@@ -1014,6 +957,7 @@ impl RemoteActor {
             stops_schedule: false,
             scheduled_turn: Some(false),
             parent_turn: Some(false),
+            stops_one_turn: true,
             ended_turn: None,
             work_hold: None,
             account_reports: Vec::new(),
@@ -1151,6 +1095,17 @@ impl RemoteActor {
         remote.proof = self.0.proof.clone();
         remote.source = self.0.source.clone();
         other
+    }
+    /// Model the helper reporting a turn under way, as one that can stop only
+    /// that turn or as an older one.
+    #[cfg(test)]
+    pub(in crate::chat::runtime) fn begin_turn_fixture(&self, turn: u64, stops_one_turn: bool) {
+        let mut state = self.0.state.lock().unwrap();
+        let state = Arc::make_mut(&mut state);
+        state.busy = true;
+        state.parent_turn = Some(true);
+        state.close.turn_generation = turn;
+        state.stops_one_turn = stops_one_turn;
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn publish_session_fixture(&self, session: String) {
@@ -2327,9 +2282,7 @@ impl RemoteActor {
                     schedule: resident.schedule.clone(),
                 });
             }
-            if resident.background_commands != state.background_commands
-                || resident.background_ends != state.background_ends
-            {
+            if resident.background_commands != state.background_commands {
                 updates.push(Update::BackgroundCommands(
                     resident.background_commands.clone(),
                 ));

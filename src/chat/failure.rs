@@ -177,6 +177,11 @@ pub fn command_stop_text(item: &super::Item) -> Option<&str> {
 }
 /// Opens the runtime's report of a provider process that exited on its own.
 pub const PROVIDER_EXITED: &str = "Provider exited with ";
+/// Leads, in such a report, the end of what the provider printed as errors.
+pub const PRINTED_ERRORS: &str = "\nProvider stderr (last 16 KiB): ";
+/// Opens the runtime's report of a connection it lost to a provider still
+/// running. What it failed with follows on lines of its own.
+pub const CONNECTION_LOST: &str = "The connection to this chat's agent was lost, and it may still be working. Check what it did before you continue.";
 
 /// The exact Oh My Pi request was refused before it accepted the prompt.
 pub const OMP_PROMPT_REFUSED: &str = "Oh My Pi refused the prompt.";
@@ -299,9 +304,103 @@ pub fn not_installed_provider(message: &str) -> Option<Provider> {
     Provider::from_program(program).filter(|provider| provider.label() == name)
 }
 
-/// What a runtime exit report says happened to the provider, in words: the
-/// signal or status itself stays in the details.
-fn exit_summary(name: &str, message: &str) -> String {
+/// How many of a provider's last lines can say why it ended. Errors before
+/// them are ones it carried on after.
+const LAST_LINES: usize = 8;
+
+/// The last lines a runtime exit report holds of what the provider printed
+/// as errors. None for one ended by a signal from outside, which nothing it
+/// printed explains.
+fn last_words(report: &str) -> Vec<String> {
+    let Some((head, printed)) = report
+        .strip_prefix(PROVIDER_EXITED)
+        .and_then(|report| report.split_once(PRINTED_ERRORS))
+    else {
+        return Vec::new();
+    };
+    if [
+        "(SIGKILL)",
+        "(SIGTERM)",
+        "(SIGINT)",
+        "(SIGHUP)",
+        "(SIGQUIT)",
+    ]
+    .iter()
+    .any(|signal| head.lines().next().unwrap_or_default().contains(signal))
+    {
+        return Vec::new();
+    }
+    // Bounded work: a listing reads this each time it is drawn.
+    let mut start = printed.len().saturating_sub(4096);
+    while !printed.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut lines: Vec<_> = crate::process::readable_lines(&printed.as_bytes()[start..])
+        .filter_map(|line| said_line(&line).map(str::to_owned))
+        .collect();
+    lines.drain(..lines.len().saturating_sub(LAST_LINES));
+    lines
+}
+
+/// What a printed line says, without the time and level a log leads it with.
+/// `None` for one that gives no reason: a log line below an error, a stack
+/// frame, a hint about traces, or a line without words.
+fn said_line(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if !line.contains(char::is_alphanumeric)
+        || line.starts_with("at ")
+        || line.starts_with("note: ")
+        || line.starts_with("Node.js v")
+    {
+        return None;
+    }
+    // `2026-01-02T03:04:05.678Z ERROR codex_core: it failed`
+    let logged = line
+        .split_once(char::is_whitespace)
+        .filter(|(time, _)| time.starts_with(|c: char| c.is_ascii_digit()) && time.contains(':'))
+        .map_or(line, |(_, logged)| logged.trim_start());
+    match logged.split_once(char::is_whitespace) {
+        Some(("ERROR", said)) => Some(said.trim_start()),
+        Some(("WARN" | "INFO" | "DEBUG" | "TRACE", _)) => None,
+        _ => Some(line),
+    }
+}
+
+/// The one of `lines` that best says why the provider ended, in one bounded
+/// line: the last that names an error, else the last.
+fn stated_reason(lines: &[String]) -> Option<String> {
+    const LIMIT: usize = 160;
+    let named = lines.iter().rposition(|line| {
+        let line = line.to_ascii_lowercase();
+        ["error", "fatal", "panicked at"]
+            .iter()
+            .any(|word| line.contains(word))
+    });
+    let mut at = named.or(lines.len().checked_sub(1))?;
+    // A Rust panic says where it happened on a line of its own first.
+    if lines[at].contains("panicked at") && lines[at].ends_with(':') && at + 1 < lines.len() {
+        at += 1;
+    }
+    let line = lines[at].trim_end_matches(['.', ':']);
+    Some(match line.char_indices().nth(LIMIT) {
+        Some((cut, _)) => format!("{}\u{2026}", line[..cut].trim_end()),
+        None => line.to_owned(),
+    })
+}
+
+/// What a runtime exit report says happened to the provider, in words, with
+/// the reason it gave last, if it gave one. The signal itself stays in the
+/// details.
+fn exit_summary(name: &str, message: &str, last_words: &[String]) -> String {
+    let mut summary = exit_outcome(name, message);
+    if let Some(reason) = stated_reason(last_words) {
+        summary.push_str(": ");
+        summary.push_str(&reason);
+    }
+    summary
+}
+
+fn exit_outcome(name: &str, message: &str) -> String {
     let status = message
         .find(PROVIDER_EXITED)
         .and_then(|at| message[at + PROVIDER_EXITED.len()..].lines().next())
@@ -347,6 +446,10 @@ pub struct Failure<'a> {
     pub details: &'a str,
 }
 
+fn bounded_prefix(text: &str) -> String {
+    text.chars().take(8192).collect()
+}
+
 impl<'a> Failure<'a> {
     /// Call only for provider error/system/tool-failure surfaces, never arbitrary
     /// user or assistant prose. Unknown failures retain the caller's fallback.
@@ -363,7 +466,24 @@ impl<'a> Failure<'a> {
         let reported_kind = code
             .filter(|code| *code == "rate_limit")
             .map(|_| FailureKind::AccountLimit);
-        let prefix: String = text.chars().take(8192).collect();
+        // The runtime's words carry on with what the connection failed with,
+        // which is no failure of the reader's network.
+        if text.starts_with(CONNECTION_LOST) {
+            return None;
+        }
+        let last_words = last_words(text);
+        let prefix: String = if text.starts_with(PROVIDER_EXITED) {
+            // How it ended and what it said last, not what the connection to
+            // it said meanwhile, nor errors it had carried on after.
+            let mut said = bounded_prefix(text.lines().next().unwrap_or_default());
+            for line in &last_words {
+                said.push('\n');
+                said.push_str(line);
+            }
+            said
+        } else {
+            bounded_prefix(text)
+        };
         let (structured_kind, signal) = match classification_signal(&prefix) {
             Some(classified) => classified,
             None => (Some(reported_kind?), Cow::Borrowed("")),
@@ -524,7 +644,7 @@ impl<'a> Failure<'a> {
                 "The agent was told the command failed.",
             ),
             (FailureKind::Exited, _) => (
-                exit_summary(program, &signal),
+                exit_summary(program, &signal, &last_words),
                 // The stopped chat's controls offer what fits, Resume or Try
                 // again, and the notice's details hold what it reported.
                 "",
@@ -699,7 +819,12 @@ pub fn connection_cause(provider: Provider, message: &str) -> Cow<'_, str> {
         return "Codex can't be reached for this chat.".into();
     }
     if let Some(failure) = Failure::parse(provider, message) {
-        return format!("{}.", failure.summary).into();
+        let end = if failure.summary.ends_with('\u{2026}') {
+            ""
+        } else {
+            "."
+        };
+        return format!("{}{end}", failure.summary).into();
     }
     const OURS: &[&str] = &[
         "actor",
@@ -2054,6 +2179,119 @@ mod tests {
             assert_eq!(failure.summary, summary, "{raw}");
             assert!(!failure.action.contains("Resume"), "{raw}");
             assert_eq!(failure.details, raw);
+        }
+    }
+
+    #[test]
+    fn an_exit_says_what_the_agent_printed_last() {
+        let summary = |status: &str, printed: &str| {
+            let report = format!("{PROVIDER_EXITED}{status}{PRINTED_ERRORS}{printed}");
+            let failure = Failure::parse(Provider::Codex, &report).unwrap();
+            assert_eq!(failure.kind, FailureKind::Exited, "{report}");
+            assert_eq!(failure.details, report);
+            assert!(!failure.summary.contains('\n'));
+            failure.summary
+        };
+        for (printed, reason) in [
+            (
+                "Error: config.toml is invalid.",
+                "Error: config.toml is invalid",
+            ),
+            // An error outranks what is printed after it.
+            (
+                "error: no such model\nshutting down",
+                "error: no such model",
+            ),
+            ("going down", "going down"),
+            // As a build before the output was cleaned recorded it.
+            (
+                "\u{1b}[31m2026-01-02T03:04:05.678Z ERROR\u{1b}[0m codex_core: disk is full\n2026-01-02T03:04:06Z  INFO codex: error count 1",
+                "codex_core: disk is full",
+            ),
+            (
+                "thread 'main' panicked at src/main.rs:1:2:\nindex out of bounds\nnote: run with `RUST_BACKTRACE=1`",
+                "index out of bounds",
+            ),
+            (
+                "Error: spawn ENOENT\n    at Process.onexit (node:internal/child_process:1:2)\n\nNode.js v22.1.0",
+                "Error: spawn ENOENT",
+            ),
+        ] {
+            assert_eq!(
+                summary("exit status: 3", printed),
+                format!("Codex quit unexpectedly with code 3: {reason}")
+            );
+        }
+        assert_eq!(
+            summary(
+                "signal: 6 (SIGABRT) (core dumped)",
+                "fatal runtime error: stack overflow"
+            ),
+            "Codex crashed: fatal runtime error: stack overflow"
+        );
+        // Nothing it printed explains being stopped from outside, and what
+        // did isn't guessed.
+        for (signal, summarized) in [
+            ("signal: 9 (SIGKILL)", "Codex was force-stopped"),
+            ("signal: 15 (SIGTERM)", "Codex was stopped"),
+        ] {
+            assert_eq!(summary(signal, "ERROR you are not logged in"), summarized);
+        }
+        assert_eq!(
+            summary("exit status: 1", "2026-01-02T03:04:06Z WARN codex: slow"),
+            "Codex quit unexpectedly with code 1"
+        );
+        let long = summary("exit status: 1", &"\u{e9}".repeat(20_000));
+        assert!(long.ends_with('\u{2026}') && long.chars().count() < 220);
+        assert!(
+            !connection_cause(
+                Provider::Codex,
+                &format!(
+                    "{PROVIDER_EXITED}exit status: 1{PRINTED_ERRORS}{}",
+                    "x".repeat(900)
+                )
+            )
+            .ends_with('.')
+        );
+    }
+
+    /// What the connection said as the agent ended isn't why it ended, and
+    /// neither is an error the agent carried on after.
+    #[test]
+    fn an_exit_is_not_mistaken_for_an_earlier_or_lesser_failure() {
+        let reset = "Codex WebSocket read: IO error: Connection reset by peer (os error 104)";
+        let report = format!("{PROVIDER_EXITED}signal: 9 (SIGKILL)\n{reset}");
+        let failure = Failure::parse(Provider::Codex, &report).unwrap();
+        assert_eq!(failure.kind, FailureKind::Exited);
+        assert_eq!(failure.summary, "Codex was force-stopped");
+        let earlier = format!(
+            "{PROVIDER_EXITED}exit status: 1{PRINTED_ERRORS}ERROR quota exceeded\n{}",
+            "carrying on\n".repeat(20)
+        );
+        assert_eq!(
+            Failure::parse(Provider::Codex, &earlier).unwrap().kind,
+            FailureKind::Exited
+        );
+        let last =
+            format!("{PROVIDER_EXITED}exit status: 1\n{reset}{PRINTED_ERRORS}ERROR Not logged in");
+        assert_eq!(
+            Failure::parse(Provider::Codex, &last).unwrap().kind,
+            FailureKind::Authentication
+        );
+    }
+
+    #[test]
+    fn a_lost_connection_says_what_to_do_rather_than_how_it_failed() {
+        let report = format!(
+            "{CONNECTION_LOST}\nCodex WebSocket read: IO error: Connection reset by peer (os error 104)"
+        );
+        assert!(Failure::parse(Provider::Codex, &report).is_none());
+        for said in [
+            headline(&report),
+            summary(Provider::Codex, &report),
+            connection_cause(Provider::Codex, &report),
+        ] {
+            assert_eq!(said, CONNECTION_LOST);
         }
     }
 

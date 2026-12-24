@@ -66,6 +66,8 @@ struct QuestionIds {
     offer_dismiss: widget::Id,
     offer_confirm: widget::Id,
     checkout: widget::Id,
+    /// Steward, which opens its menu.
+    steward: widget::Id,
 }
 
 impl Default for QuestionIds {
@@ -81,6 +83,7 @@ impl Default for QuestionIds {
             offer_dismiss: widget::Id::unique(),
             offer_confirm: widget::Id::unique(),
             checkout: widget::Id::unique(),
+            steward: widget::Id::unique(),
         }
     }
 }
@@ -94,6 +97,7 @@ pub mod discussion_ui;
 pub mod file_pages;
 mod merging;
 pub mod request_ui;
+mod stewarding;
 mod viewed;
 
 /// Indent per tree level, matching the sidebar's file tree.
@@ -344,6 +348,11 @@ pub enum Action {
     Description(crate::github_markdown::Action),
     /// Asks about merging the open pull request.
     Merge(crate::github::merging::Asked),
+    /// Opens or closes what the steward queue offers for it.
+    StewardMenu(bool),
+    /// Escape closed that menu: focus goes back to what opened it.
+    DismissStewardMenu(widget::Id),
+    Steward(crate::steward_ui::Command),
     /// Opens every section of a description, or folds them.
     SetDescriptionsOpen(bool),
     SelectFile(RepoPath),
@@ -428,6 +437,8 @@ pub enum Effect {
     DescriptionsOpen(bool),
     /// Ask the person about merging it.
     Merge(crate::github::merging::Asked),
+    /// Change the steward queue, or open the agent that works on it.
+    Steward(crate::steward_ui::Command),
     /// Put what the person wrote about it in an agent's chat.
     AskAgent(AgentAsk),
 }
@@ -811,6 +822,11 @@ pub struct State {
     checkout_device: Option<String>,
     /// Whether the shell merges pull requests, so the review offers it.
     merges: bool,
+    /// The steward queue, where the shell has one.
+    steward: crate::steward_ui::Shared,
+    /// The review whose steward menu is open, by its generation, so that
+    /// turning to another pull request closes it.
+    steward_menu: Option<u64>,
     parked_discussions: Vec<(ReviewTarget, discussion_ui::DiscussionState)>,
     api: Arc<dyn GitHubReviewApi>,
     cache: Option<Arc<dyn cache::Store>>,
@@ -1116,6 +1132,8 @@ impl State {
             existing_checkout: checkout_ui::Confirmation::default(),
             checkout_device: None,
             merges: false,
+            steward: None,
+            steward_menu: None,
             parked_discussions: Vec::new(),
             api,
             cache: None,
@@ -1496,6 +1514,8 @@ pub struct AppliedRepositoryEffects {
     pub descriptions_open: Option<bool>,
     /// The pull request the person asked to merge, if any (last wins).
     pub merge: Option<crate::github::merging::Asked>,
+    /// What the person asked of the steward queue, if anything (last wins).
+    pub steward: Option<crate::steward_ui::Command>,
     /// What the person wants to ask an agent, if anything (last wins).
     pub ask_agent: Option<AgentAsk>,
 }
@@ -1523,6 +1543,7 @@ impl State {
             selection_changed: None,
             descriptions_open: None,
             merge: None,
+            steward: None,
             ask_agent: None,
         };
         for effect in self.take_effects() {
@@ -1557,6 +1578,7 @@ impl State {
                 Effect::SelectionChanged(number) => applied.selection_changed = Some(number),
                 Effect::DescriptionsOpen(open) => applied.descriptions_open = Some(open),
                 Effect::Merge(asked) => applied.merge = Some(asked),
+                Effect::Steward(command) => applied.steward = Some(command),
                 Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
             }
         }
@@ -1928,6 +1950,20 @@ impl State {
             }
             Action::Merge(asked) => {
                 self.effects.push(Effect::Merge(asked));
+                ActionTask::none()
+            }
+            Action::StewardMenu(open) => {
+                self.show_steward_menu(open);
+                ActionTask::none()
+            }
+            Action::DismissStewardMenu(opener) => {
+                self.show_steward_menu(false);
+                crate::ui_controls::return_focus(opener)
+            }
+            Action::Steward(command) => {
+                self.show_steward_menu(false);
+                self.notice = None;
+                self.effects.push(Effect::Steward(command));
                 ActionTask::none()
             }
             Action::SetDescriptionsOpen(open) => {
@@ -3155,6 +3191,7 @@ impl State {
             ),
         };
         let mut controls: Vec<Element<'_, Action>> = first.into_iter().collect();
+        controls.extend(self.steward_control(modal_open));
         controls.extend([
             checkout.id(self.question_ids.checkout.clone()).into(),
             icon_button(Icon::PopOut, "Open on GitHub")
@@ -3260,6 +3297,7 @@ impl State {
             );
             rows.extend(self.merge_notes());
         }
+        rows.extend(self.steward_note());
         if let Some(confirmation) = self.existing_checkout_view(modal_open) {
             rows.push(confirmation);
         }
@@ -3947,6 +3985,8 @@ impl State {
         matches
     }
 
+    /// The current review requests the list hasn't loaded, newest first as it
+    /// is.
     fn request_only_rows(&self) -> Vec<&crate::github::review_requests::scan::Requested> {
         if !self.requests.is_confirmed(self.browser_held_at) {
             return Vec::new();
@@ -3957,7 +3997,8 @@ impl State {
             self.browser_filter,
             BrowserFilter::NeedsReview | BrowserFilter::ReRequested
         ) {
-            for request in self.requests.requested().values() {
+            let author_query = query.trim_start_matches('@');
+            for request in self.requests.requested().values().rev() {
                 let entry = &request.entry;
                 let listed = self.listed_pull_request(entry.number).is_some();
                 if listed
@@ -3966,6 +4007,9 @@ impl State {
                             != crate::github::review_requests::scan::History::ReRequested)
                     || !(query.is_empty()
                         || entry.title.to_lowercase().contains(&query)
+                        || entry.author.as_ref().is_some_and(|author| {
+                            author.login.to_lowercase().contains(author_query)
+                        })
                         || entry.number.to_string() == query.trim_start_matches('#'))
                 {
                     continue;
@@ -4087,27 +4131,21 @@ impl State {
         for request in request_only_rows {
             let entry = &request.entry;
             has_matching_rows = true;
-            rows.push(crate::ui_controls::owned(
-                entry.number,
-                button::custom(widget::column::with_children(vec![
-                    design::body(entry.title.as_str()).into(),
-                    design::caption(format!(
-                        "#{} · {}",
-                        entry.number,
-                        self.requests
-                            .label(entry.number)
-                            .unwrap_or("Needs your review")
-                    ))
-                    .into(),
-                ]))
-                .class(sidebar_button_style(false))
-                .width(Length::Fill)
-                .padding([space::XS, space::S])
-                .on_press_maybe((!modal_open).then_some(Action::BrowserFenced {
-                    generation: self.browser_generation,
-                    action: Box::new(Action::OpenNumber(entry.number)),
-                })),
-            ));
+            let row: Element<'a, Action> = widget::container(request_row(
+                entry,
+                self.requests.label(entry.number),
+                self.target
+                    .as_ref()
+                    .is_some_and(|target| target.pull_request.number == entry.number),
+                modal_open,
+            ))
+            .height(design::PULL_REQUEST_BROWSER_ROW_HEIGHT)
+            .align_y(Alignment::Center)
+            .into();
+            rows.push(row.map(|action| Action::BrowserFenced {
+                generation: self.browser_generation,
+                action: Box::new(action),
+            }));
         }
         if (matches!(self.list, ListState::Ready(_)) || search.is_some()) && !has_matching_rows {
             let message = if !query.is_empty() && search.is_none() {
@@ -4473,60 +4511,122 @@ fn browser_row<'a>(
         detail.push(label.into());
     }
     // The checks keep their tone on their words, now the glyph has the state.
-    let checks: Option<(&str, fn(&cosmic::Theme) -> iced::widget::text::Style)> = match checks {
+    let checks: Option<(
+        &'static str,
+        fn(&cosmic::Theme) -> iced::widget::text::Style,
+    )> = match checks {
         CheckStatus::Passing => Some(("Checks passing", design::success_text)),
         CheckStatus::Pending => Some(("Checks pending", design::muted_text)),
         CheckStatus::Failing => Some(("Checks failing", design::destructive_text)),
         CheckStatus::Unknown => None,
     };
-    let content = widget::row::with_children(vec![
-        widget::container(glyph)
-            .center_x(Length::Fixed(ROW_ICON_WIDTH))
-            .into(),
-        widget::column::with_children(vec![
-            crate::ui_controls::fade_text(pull_request.title.as_str())
-                .width(Length::Fill)
+    BrowserRow {
+        number: pull_request.number,
+        title: &pull_request.title,
+        glyph,
+        status,
+        detail,
+        checks,
+        selected,
+    }
+    .view((!modal_open).then_some(Action::Select(pull_request.number)))
+}
+
+/// The browser's row for a review request on a pull request the list hasn't
+/// loaded, which says what the request's own read does: not its checks.
+fn request_row<'a>(
+    entry: &'a crate::github::review_requests::Entry,
+    review_request: Option<&str>,
+    selected: bool,
+    modal_open: bool,
+) -> Element<'a, Action> {
+    // Only open pull requests are read for requests.
+    let state = if entry.is_draft {
+        WorktreePullRequestState::Draft
+    } else {
+        WorktreePullRequestState::Open
+    };
+    let mut detail = vec![format!("#{}", entry.number)];
+    detail.extend(entry.author.as_ref().map(|author| author.login.clone()));
+    detail.extend(review_request.map(str::to_owned));
+    BrowserRow {
+        number: entry.number,
+        title: &entry.title,
+        glyph: crate::ui_controls::pull_request_state_glyph(Some(state), ROW_ICON_SIZE),
+        status: Some(state.label_in_sentence().to_owned()),
+        detail,
+        checks: None,
+        selected,
+    }
+    .view((!modal_open).then_some(Action::OpenNumber(entry.number)))
+}
+
+/// What a row of the browser shows, whichever read it came from.
+struct BrowserRow<'a> {
+    number: u64,
+    title: &'a str,
+    glyph: Element<'a, Action>,
+    /// Its state in words, for its name.
+    status: Option<String>,
+    detail: Vec<String>,
+    checks: Option<(
+        &'static str,
+        fn(&cosmic::Theme) -> iced::widget::text::Style,
+    )>,
+    selected: bool,
+}
+
+impl<'a> BrowserRow<'a> {
+    fn view(self, on_press: Option<Action>) -> Element<'a, Action> {
+        let Self {
+            number,
+            title,
+            glyph,
+            status,
+            detail,
+            checks,
+            selected,
+        } = self;
+        let mut facts = vec![crate::ui_controls::FadeText::caption(detail.join(" · ")).into()];
+        if let Some((label, tone)) = checks {
+            facts.push(
+                crate::ui_controls::FadeText::caption(format!(" · {label}"))
+                    .class(cosmic::theme::Text::Custom(tone))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        let content = widget::row::with_children(vec![
+            widget::container(glyph)
+                .center_x(Length::Fixed(ROW_ICON_WIDTH))
                 .into(),
-            {
-                let mut facts =
-                    vec![crate::ui_controls::FadeText::caption(detail.join(" · ")).into()];
-                if let Some((label, tone)) = checks {
-                    facts.push(
-                        crate::ui_controls::FadeText::caption(format!(" · {label}"))
-                            .class(cosmic::theme::Text::Custom(tone))
-                            .width(Length::Fill)
-                            .into(),
-                    );
-                }
-                widget::row::with_children(facts).into()
-            },
-        ])
-        .width(Length::Fill)
-        .into(),
-    ])
-    .spacing(space::S)
-    .align_y(Alignment::Center);
-    // Rows are positional: a refresh that inserts or removes a pull request
-    // above a held row must not move its press or focus to another number.
-    crate::ui_controls::owned(
-        pull_request.number,
-        button::custom(content)
-            .class(sidebar_button_style(selected))
-            .name(match status {
-                Some(status) => format!(
-                    "Review pull request #{} {}, {status}",
-                    pull_request.number, pull_request.title
-                ),
-                None => format!(
-                    "Review pull request #{} {}",
-                    pull_request.number, pull_request.title
-                ),
-            })
-            .selected(selected)
-            .padding([space::XS, space::S])
+            widget::column::with_children(vec![
+                crate::ui_controls::fade_text(title)
+                    .width(Length::Fill)
+                    .into(),
+                widget::row::with_children(facts).into(),
+            ])
             .width(Length::Fill)
-            .on_press_maybe((!modal_open).then_some(Action::Select(pull_request.number))),
-    )
+            .into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center);
+        // Rows are positional: a refresh that inserts or removes a pull request
+        // above a held row must not move its press or focus to another number.
+        crate::ui_controls::owned(
+            number,
+            button::custom(content)
+                .class(sidebar_button_style(selected))
+                .name(match status {
+                    Some(status) => format!("Review pull request #{number} {title}, {status}"),
+                    None => format!("Review pull request #{number} {title}"),
+                })
+                .selected(selected)
+                .padding([space::XS, space::S])
+                .width(Length::Fill)
+                .on_press_maybe(on_press),
+        )
+    }
 }
 
 /// The box that says whether a file, or how much of a folder, was viewed, with

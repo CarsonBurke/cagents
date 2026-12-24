@@ -1,5 +1,18 @@
 use super::*;
 
+/// Says why [`Cagents::new_draft_session`] made no draft: only binding the
+/// folder's account to the launch can fail.
+pub(super) fn account_binding_failed(provider: Provider, error: String) -> TransientNotice {
+    TransientNotice::failure(
+        Raised::Asked,
+        format!(
+            "Couldn't start a {} chat with the account this folder uses. Pick a different account for it in Accounts, then try again.",
+            provider.label()
+        ),
+        error,
+    )
+}
+
 impl Cagents {
     /// The conversation this window's own first send from draft `card` has
     /// already queued for storage, while that send is still saving.
@@ -1032,8 +1045,7 @@ impl Cagents {
     /// Whether the focused chat shows one of the pickers
     /// [`Self::dismiss_chat_picker`] puts away.
     pub(in crate::app) fn chat_picker_is_open(&self) -> bool {
-        self.workspace
-            .focused()
+        self.composing_card()
             .and_then(|card| self.cards.get(&card))
             .is_some_and(|card| {
                 matches!(card, CardRuntime::Chat(runtime)
@@ -1047,7 +1059,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn dismiss_chat_picker(&mut self) -> bool {
-        let Some(card) = self.workspace.focused() else {
+        let Some(card) = self.composing_card() else {
             return false;
         };
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
@@ -1121,15 +1133,7 @@ impl Cagents {
         let session = match self.new_draft_session(provider, working_directory.clone()) {
             Ok(session) => session,
             Err(error) => {
-                // Only binding the folder's account to the launch can fail.
-                self.status = Some(TransientNotice::failure(
-                    Raised::Asked,
-                    format!(
-                        "Couldn't start a {} chat with the account this folder uses. Pick a different account for it in Accounts, then try again.",
-                        provider.label()
-                    ),
-                    error,
-                ));
+                self.status = Some(account_binding_failed(provider, error));
                 return (None, Task::none());
             }
         };
@@ -1494,7 +1498,8 @@ impl Cagents {
             snapshot.reasoning = reasoning;
         }
         let target = self.chat_ui.next_target(card);
-        let visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
+        let visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+            || self.quick_chat.shown_card() == Some(card);
         let mut runtime = Runtime::draft(
             target,
             session,
@@ -1881,6 +1886,8 @@ impl Cagents {
             && !draft.is_empty()
         {
             let mut composer = text_editor::Content::with_text(&draft);
+            // Whoever is still typing goes on after what is there.
+            composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
             if let Some(selection) = selection {
                 selection.restore_for_draft(&runtime.session, &draft, &mut composer);
             }
@@ -1917,6 +1924,11 @@ impl Cagents {
         // they are queued before anything can be.
         if let Some(held) = self.chat_ui.held_for_update.remove(&card) {
             runtime.hold_update_prompts(held);
+        }
+        if let Some(note) = self.chat_ui.move_notes.get(&card)
+            && note.is_recent()
+        {
+            runtime.note_attempt(note.text.clone());
         }
     }
 

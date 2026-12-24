@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    account::{AccountId, routing::Hold},
     agent_execution,
     model::{AgentId, ChannelId, RunId},
 };
@@ -151,7 +152,7 @@ impl Request {
 pub enum Response {
     Listed(Vec<Summary>),
     Automation(Box<Automation>),
-    Firing(Firing),
+    Firing(Box<Firing>),
     History(HistoryPage),
     Detail(Box<RunDetail>),
     Removed,
@@ -476,20 +477,37 @@ pub enum When {
     PullRequestMerged {
         scope: PromptScope,
     },
+    /// The steward queue having items. Each run works on one, in its worktree,
+    /// and the automation's prompt is all it is told, with the placeholders
+    /// for the item filled in; see [`crate::candidates::steward`].
+    StewardQueue {
+        scope: PromptScope,
+        /// How many of its runs may be under way at once.
+        #[serde(default = "one")]
+        at_once: u32,
+    },
+}
+
+fn one() -> u32 {
+    1
 }
 
 impl When {
     pub fn schedule(&self) -> Option<&Schedule> {
         match self {
             Self::Schedule(schedule) => Some(schedule),
-            Self::PermissionPrompt { .. } | Self::PullRequestMerged { .. } => None,
+            Self::PermissionPrompt { .. }
+            | Self::PullRequestMerged { .. }
+            | Self::StewardQueue { .. } => None,
         }
     }
 
     pub fn schedule_mut(&mut self) -> Option<&mut Schedule> {
         match self {
             Self::Schedule(schedule) => Some(schedule),
-            Self::PermissionPrompt { .. } | Self::PullRequestMerged { .. } => None,
+            Self::PermissionPrompt { .. }
+            | Self::PullRequestMerged { .. }
+            | Self::StewardQueue { .. } => None,
         }
     }
 
@@ -497,13 +515,34 @@ impl When {
     pub fn scope(&self) -> Option<PromptScope> {
         match self {
             Self::Schedule(_) => None,
-            Self::PermissionPrompt { scope } | Self::PullRequestMerged { scope } => Some(*scope),
+            Self::PermissionPrompt { scope }
+            | Self::PullRequestMerged { scope }
+            | Self::StewardQueue { scope, .. } => Some(*scope),
         }
     }
 
     /// Whether it answers agents' permission prompts.
     pub fn answers_prompts(&self) -> bool {
         matches!(self, Self::PermissionPrompt { .. })
+    }
+
+    /// Whether it goes on after a run of it lost its provider, whose agent is
+    /// then closed, rather than waiting for the person to look into that.
+    pub fn outlives_interruption(&self) -> bool {
+        self.answers_prompts() || self.stewards()
+    }
+
+    /// Whether it works through the steward queue.
+    pub fn stewards(&self) -> bool {
+        matches!(self, Self::StewardQueue { .. })
+    }
+
+    /// How many of its runs may be under way at once.
+    pub fn at_once(&self) -> usize {
+        match self {
+            Self::StewardQueue { at_once, .. } => (*at_once).max(1) as usize,
+            _ => 1,
+        }
     }
 
     /// Whether an event starts it, rather than a schedule. One an event
@@ -529,6 +568,14 @@ impl When {
             Self::PullRequestMerged {
                 scope: PromptScope::Project,
             } => Some("When a pull request of a worktree in this project merges"),
+            Self::StewardQueue {
+                scope: PromptScope::Everywhere,
+                ..
+            } => Some("When the steward queue has items"),
+            Self::StewardQueue {
+                scope: PromptScope::Project,
+                ..
+            } => Some("When the steward queue has items of this project"),
         }
     }
 }
@@ -536,7 +583,9 @@ impl When {
 /// Where the event that starts an automation may happen. A prompt goes to
 /// one [`When::PermissionPrompt`] automation: one for its own project before
 /// one for every project, then the oldest. A merge starts every
-/// [`When::PullRequestMerged`] automation that covers its project.
+/// [`When::PullRequestMerged`] automation that covers its project. An item of
+/// the steward queue goes to one [`When::StewardQueue`] automation, chosen as
+/// for a prompt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptScope {
@@ -602,6 +651,16 @@ pub struct Definition {
     /// place for it, and a peer from before it drops it when saving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuse_minutes: Option<u32>,
+    /// Someone chose [`agent.account`](agent_execution::Spec::account) for
+    /// its runs, which then stay on it. One saved before this was kept may
+    /// name an account only because every definition did, so without it the
+    /// runs hold to that account as they did then; see [`Self::hold`]. A
+    /// writer needn't say it: the daemon [settles it](Self::settle_account)
+    /// as it saves.
+    ///
+    /// Carried only as JSON, as [`Self::reuse_minutes`] is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_chosen: bool,
     pub precheck: Option<Precheck>,
     /// None on a write from a client that did not specify a mode.
     /// Saved definitions without a mode appear in the workspace by default.
@@ -622,10 +681,40 @@ impl Definition {
     /// consent and the automation's schedule.
     pub fn same_execution_as(&self, other: &Self) -> bool {
         self.prompt == other.prompt
-            && self.agent == other.agent
+            && self.same_launch_as(other)
             && self.when == other.when
-            && self.session_mode == other.session_mode
             && self.precheck == other.precheck
+    }
+
+    /// Whether an agent started for `other` could take this one's runs.
+    pub fn same_launch_as(&self, other: &Self) -> bool {
+        self.agent == other.agent
+            && self.account_chosen == other.account_chosen
+            && self.session_mode == other.session_mode
+    }
+
+    /// Settles, as this is saved in place of `saved`, whether its account was
+    /// chosen for it. Naming one is a choice, but for the one `saved` names:
+    /// an edit of something else sends that along.
+    pub fn settle_account(&mut self, saved: Option<&Self>) {
+        self.account_chosen = match (&self.agent.account, saved) {
+            (None, _) => false,
+            (account, Some(saved)) if *account == saved.agent.account => {
+                self.account_chosen || saved.account_chosen
+            }
+            _ => true,
+        };
+    }
+
+    /// How firmly its runs hold to their account. `None` for one saved before
+    /// that was kept: only the reader's default can be told from an account
+    /// someone chose, as [`Registry::hold`](crate::account::registry::Registry::hold)
+    /// does.
+    pub fn hold(&self) -> Option<Hold> {
+        match self.agent.account {
+            None => Some(Hold::Preferred),
+            Some(_) => self.account_chosen.then_some(Hold::Pinned),
+        }
     }
 
     /// Refuses a saved definition that can no longer start, saying how to
@@ -692,6 +781,29 @@ impl Definition {
                 prompts::check_answerer(&self.agent)?;
             }
             When::PullRequestMerged { .. } => {}
+            When::StewardQueue { at_once, .. } => {
+                // Each run is about other work in another folder.
+                if self.session_mode == SessionMode::Reuse {
+                    return Err(
+                        "An automation that works through the steward queue starts a new agent for each item"
+                            .into(),
+                    );
+                }
+                // A precheck runs in the automation's own folder and would
+                // take the item before it is known whether anything runs.
+                if self.precheck.is_some() {
+                    return Err(
+                        "An automation that works through the steward queue runs without a precheck"
+                            .into(),
+                    );
+                }
+                let most = crate::candidates::steward::MAX_AT_ONCE;
+                if !(1..=most).contains(at_once) {
+                    return Err(format!(
+                        "Between 1 and {most} steward queue items can be worked on at once"
+                    ));
+                }
+            }
         }
         if let Some(precheck) = &self.precheck {
             if precheck.command.trim().is_empty()
@@ -745,12 +857,50 @@ pub struct Automation {
     pub reuse_agent: Option<AgentId>,
     pub channel: Option<ChannelId>,
     pub blocked: Option<String>,
+    /// The runs under way beside [`Self::active_firing`], oldest first, of an
+    /// automation that may have several at once. None without that one.
+    /// Carried as [`Self::requested_by`] is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_active: Vec<Uuid>,
     /// The conversation whose proposal the person approved to create this
     /// automation; `None` for one the person made, or saved before it was
     /// recorded. Saved records carry it; the positional IPC layout does not,
     /// so older peers read the same bytes as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<agent_execution::Lineage>,
+}
+
+impl Automation {
+    /// The runs it holds, which are under way or not let go of yet.
+    pub fn held(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.active_firing
+            .into_iter()
+            .chain(self.also_active.iter().copied())
+    }
+
+    pub fn holds(&self, firing: Uuid) -> bool {
+        self.held().any(|held| held == firing)
+    }
+
+    /// Whether another run may start beside those it holds.
+    pub fn has_room(&self) -> bool {
+        self.held().count() < self.definition.when.at_once()
+    }
+
+    pub fn hold(&mut self, firing: Uuid) {
+        if self.active_firing.is_none() {
+            self.active_firing = Some(firing);
+        } else if !self.holds(firing) {
+            self.also_active.push(firing);
+        }
+    }
+
+    pub fn release(&mut self, firing: Uuid) {
+        self.also_active.retain(|held| *held != firing);
+        if self.active_firing == Some(firing) {
+            self.active_firing = (!self.also_active.is_empty()).then(|| self.also_active.remove(0));
+        }
+    }
 }
 
 /// How an automation relates to the conversation a
@@ -845,25 +995,36 @@ pub enum Trigger {
         number: u64,
     },
     /// A candidate was queued for stewarding, which is retired: nothing starts
-    /// a run this way and the registry restates any that did. It holds the last
-    /// position, so a later trigger gets a tag of its own.
+    /// a run this way and the registry restates any that did. It holds its
+    /// position, so the triggers after it keep their tags.
     #[serde(rename = "candidate_steward")]
     RetiredCandidateSteward {
         attempt: Uuid,
         candidate: crate::candidates::CandidateId,
         mode: crate::candidates::StewardMode,
     },
+    /// An item of the steward queue. The firing's input says all about it.
+    StewardQueue {
+        /// This try at the item; one queued again gets another.
+        attempt: Uuid,
+        /// Its branch, or the name of its worktree's folder.
+        work: String,
+        /// The address of its pull request.
+        pull_request: Option<String>,
+        mode: crate::candidates::steward::Mode,
+    },
 }
 
 /// A client from before [`AUTOMATION_TRIGGERS`] is sent a firing permission
 /// prompts started as one started by hand, the trigger it knows; one from
 /// before [`AUTOMATION_MERGES`] receives a merge firing the same way; and one
-/// from before [`AUTOMATION_STEWARD`] receives a candidate-steward firing the
-/// same way.
+/// from before [`AUTOMATION_STEWARD`] or [`STEWARD_QUEUE`] receives a steward
+/// firing the same way.
 ///
 /// [`AUTOMATION_TRIGGERS`]: crate::terminal_ipc::AUTOMATION_TRIGGERS
 /// [`AUTOMATION_MERGES`]: crate::terminal_ipc::AUTOMATION_MERGES
 /// [`AUTOMATION_STEWARD`]: crate::terminal_ipc::AUTOMATION_STEWARD
+/// [`STEWARD_QUEUE`]: crate::terminal_ipc::STEWARD_QUEUE
 impl Serialize for Trigger {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -883,6 +1044,11 @@ impl Serialize for Trigger {
                 if crate::terminal_ipc::encoding_before(
                     crate::terminal_ipc::AUTOMATION_STEWARD,
                 ) =>
+            {
+                Trigger::serialize(&Self::Manual { request: *attempt }, serializer)
+            }
+            Self::StewardQueue { attempt, .. }
+                if crate::terminal_ipc::encoding_before(crate::terminal_ipc::STEWARD_QUEUE) =>
             {
                 Trigger::serialize(&Self::Manual { request: *attempt }, serializer)
             }
@@ -911,6 +1077,7 @@ impl Trigger {
             Self::PermissionPrompts { .. } => "Permission prompt",
             Self::PullRequestMerged { .. } => "Pull request merged",
             Self::RetiredCandidateSteward { .. } => "Candidate steward",
+            Self::StewardQueue { .. } => "Steward queue",
         }
     }
 }
@@ -938,14 +1105,16 @@ impl FiringState {
     }
 
     /// How the state reads to a person. A firing's own
-    /// [`Firing::state_label`] also says what it waits for.
+    /// [`Firing::state_label`] also says what it waits for. One that succeeded
+    /// reads as finished: its turn ended, which says nothing of whether the
+    /// agent did what it was asked.
     pub fn label(self) -> &'static str {
         match self {
             Self::Prechecking => "Checking",
             Self::Accepted => "Queued",
             Self::Running => "Running",
             Self::Waiting => "Waiting for input",
-            Self::Succeeded => "Succeeded",
+            Self::Succeeded => "Finished",
             Self::Failed => "Failed",
             Self::Skipped => "Skipped",
             Self::Cancelled => "Cancelled",
@@ -979,6 +1148,7 @@ pub const HISTORY_RETAINED_ROWS: usize = 500;
 pub const REMOVED_HISTORY_RETENTION_DAYS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Firing {
     pub id: Uuid,
     pub automation: Uuid,
@@ -1006,6 +1176,97 @@ pub struct Firing {
     /// most recent exact occurrence. Legacy and unenumerated downtime rows use None.
     #[serde(default)]
     pub skipped_occurrences: Option<SkippedOccurrences>,
+    /// The account its run went to last, and why. None before it has a run,
+    /// and for one from before this was recorded.
+    ///
+    /// Carried only as JSON: the positional layout older peers read has no
+    /// place for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<RunAccount>,
+}
+
+/// The account a run went to, and why it was that one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunAccount {
+    pub account: AccountId,
+    pub reason: AccountReason,
+    /// The account it would have used, or was using, which could take no more
+    /// work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_of: Option<LeftAccount>,
+}
+
+/// An account a run left, or did not start on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftAccount {
+    pub account: AccountId,
+    /// What kept the work from it, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub because: Option<LeftBecause>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftBecause {
+    Usage,
+    SignIn,
+    Capacity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountReason {
+    /// The automation names it.
+    Chosen,
+    /// New work in its project starts on it.
+    Default,
+    /// The run went on in the automation's agent, which was on it.
+    SameAgent,
+    /// It was compared with the provider's other accounts.
+    Routed(crate::commands::RoutingReason),
+}
+
+impl RunAccount {
+    /// The account as `name` has it, with why the run went there: what follows
+    /// "Ran on".
+    fn describe(&self, name: impl Fn(&AccountId) -> String) -> String {
+        use crate::commands::RoutingReason;
+        let mut says = name(&self.account);
+        let capacity = match &self.reason {
+            AccountReason::Routed(RoutingReason::Capacity {
+                remaining_basis_points,
+                safe,
+                ..
+            }) => {
+                says.push_str(&format!(
+                    " with {}% left when it started",
+                    (remaining_basis_points + 50) / 100
+                ));
+                Some(*safe)
+            }
+            _ => None,
+        };
+        if let Some(left) = &self.instead_of {
+            let why = match left.because {
+                Some(LeftBecause::Usage) => "was out of usage",
+                Some(LeftBecause::SignIn) => "was signed out",
+                Some(LeftBecause::Capacity) => "had no capacity for the model",
+                None => "could take no more work",
+            };
+            return format!("{says}, because {} {why}.", name(&left.account));
+        }
+        let why = match (&self.reason, capacity) {
+            (_, Some(true)) => ", which would most likely have gone unused".into(),
+            (_, Some(false)) => {
+                ". Every account may run out, and this one holds up the least work".into()
+            }
+            (AccountReason::Chosen, _) => ", the account this automation names".into(),
+            (AccountReason::Default, _) => ", the default account for its project".into(),
+            (AccountReason::SameAgent, _) => ", the account its agent was already on".into(),
+            (AccountReason::Routed(reason), _) => format!(": {}", reason.describe()),
+        };
+        format!("{says}{why}.")
+    }
 }
 
 /// What a firing reads as while it waits for an agent slot.
@@ -1050,6 +1311,16 @@ impl Firing {
             .find(|label| self.state == FiringState::Accepted && self.says(label))
     }
 
+    /// Which account its run went to, named as `name` has it, and why.
+    pub fn describe_account(&self, name: impl Fn(&AccountId) -> String) -> Option<String> {
+        let verb = match self.state {
+            FiringState::Running => "Running on",
+            state if state.is_active() => "On",
+            _ => "Ran on",
+        };
+        Some(format!("{verb} {}", self.account.as_ref()?.describe(name)))
+    }
+
     /// Why its run could not start, where it is tried again.
     pub fn retry_cause(&self) -> Option<&str> {
         self.diagnostic
@@ -1076,6 +1347,15 @@ impl Firing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_whose_turn_ended_reads_as_finished_and_keeps_its_saved_state() {
+        assert_eq!(FiringState::Succeeded.label(), "Finished");
+        assert_eq!(
+            serde_json::to_value(FiringState::Succeeded).unwrap(),
+            "succeeded"
+        );
+    }
 
     #[test]
     fn a_scheduled_definition_keeps_its_saved_shape_and_an_event_names_itself() {
@@ -1153,6 +1433,67 @@ mod tests {
         assert_eq!(read.reuse_minutes, None);
         read.visibility = without.visibility;
         assert_eq!(read, without);
+    }
+
+    /// Whether an account was chosen is kept only where it was, so that one
+    /// saved before reads as it was written, and an older cagents reads what
+    /// this one writes.
+    #[test]
+    fn an_account_is_chosen_once_someone_names_another() {
+        let target = agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        };
+        let auto = builtin::default(builtin::MERGED_WORKTREES, target).unwrap();
+        let named = |key: &str, chosen| {
+            let mut definition = auto.clone();
+            definition.agent.account = Some(key.parse().unwrap());
+            definition.account_chosen = chosen;
+            definition
+        };
+        let (older, chosen) = (named("codex/system", false), named("codex/system", true));
+        let other = named("codex/5f0f3c1e-6d0f-4c3b-9d25-2f0f6f9b1a11", false);
+        assert_eq!(auto.hold(), Some(Hold::Preferred));
+        assert_eq!(older.hold(), None);
+        assert_eq!(chosen.hold(), Some(Hold::Pinned));
+        for (sent, saved, expected) in [
+            (&older, None, true),
+            (&older, Some(&older), false),
+            (&chosen, Some(&older), true),
+            // A peer from before this drops it from what it saves.
+            (&older, Some(&chosen), true),
+            (&other, Some(&older), true),
+            (&older, Some(&auto), true),
+            (&auto, Some(&chosen), false),
+            (&auto, None, false),
+        ] {
+            let mut settled = sent.clone();
+            settled.settle_account(saved);
+            assert_eq!(settled.account_chosen, expected, "{sent:?} over {saved:?}");
+        }
+        assert!(!chosen.same_execution_as(&older));
+
+        let saved = serde_json::to_value(&older).unwrap();
+        assert!(saved.get("account_chosen").is_none());
+        assert_eq!(serde_json::from_value::<Definition>(saved).unwrap(), older);
+        let mut saved = serde_json::to_value(&chosen).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Definition>(saved.clone()).unwrap(),
+            chosen
+        );
+        // A key this cagents doesn't know, as this one is to an older.
+        saved["kept_later"] = true.into();
+        assert_eq!(serde_json::from_value::<Definition>(saved).unwrap(), chosen);
+        let positional = |definition: &Definition| {
+            let mut definition = definition.clone();
+            definition.when = When::Schedule(Schedule {
+                pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+                timezone: "UTC".into(),
+            });
+            postcard::to_allocvec(&definition).unwrap()
+        };
+        assert_eq!(positional(&chosen), positional(&older));
     }
 
     #[test]
@@ -1243,6 +1584,7 @@ mod tests {
                 }),
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
+                account_chosen: false,
                 precheck: None,
                 visibility: Some(Visibility::Headless),
                 builtin: None,
@@ -1260,6 +1602,7 @@ mod tests {
             channel: None,
             blocked: None,
             requested_by: None,
+            also_active: Vec::new(),
         };
         let requested = Automation {
             requested_by: Some(agent_execution::Lineage(crate::model::TerminalId::new())),
@@ -1345,6 +1688,10 @@ pub struct Summary {
     pub next: Option<Occurrence>,
     pub active_firing: Option<Uuid>,
     pub last_state: Option<FiringState>,
+    /// What its active run waits for, as [`Firing::waits_for`] has it. Read
+    /// from that run for each list rather than saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
     pub blocked: Option<String>,
     #[serde(default)]
     pub visibility: Visibility,
@@ -1368,6 +1715,7 @@ impl Automation {
             next: self.next.clone(),
             active_firing: self.active_firing,
             last_state,
+            waiting: None,
             blocked: self.blocked.clone(),
             visibility: self.definition.visibility.unwrap_or_default(),
             event: self

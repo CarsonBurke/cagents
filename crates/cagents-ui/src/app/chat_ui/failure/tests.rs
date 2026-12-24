@@ -909,6 +909,32 @@ fn a_local_error_stays_where_it_was_reported() {
     assert_eq!(incident.at, Some(1));
 }
 
+/// One reported while an earlier page is shown has no place on that page. It
+/// takes the end of the conversation once that is back, and keeps it.
+#[test]
+fn a_local_error_seen_over_an_earlier_page_is_placed_once_the_latest_is_back() {
+    let (mut runtime, handle) = live_runtime(
+        Provider::Claude,
+        vec![
+            text("ask:0", chat::Role::User, "First"),
+            text("reply", chat::Role::Assistant, "Done."),
+        ],
+    );
+    publish_runtime(&mut runtime, &handle, |page| page.has_later = true);
+    runtime.error = Some("The exact agent session is no longer attached".into());
+    runtime.refresh_failure_ui();
+    publish_runtime(&mut runtime, &handle, |page| page.has_later = false);
+    let first = runtime.turns[0].key.clone();
+    publish_runtime(&mut runtime, &handle, |next| {
+        next.items
+            .push(Arc::new(text("ask-2:0", chat::Role::User, "Again")));
+    });
+    assert_eq!(runtime.turns.len(), 2);
+    let incident = &runtime.failure_ui.incidents[0];
+    assert_eq!(incident.anchor.as_deref(), Some(first.as_str()));
+    assert_eq!(incident.at, Some(1));
+}
+
 #[test]
 fn notice_stays_below_a_reply_that_spans_several_groups() {
     let provider = Provider::Claude;

@@ -1,7 +1,8 @@
 //! Tells the reader, once, of a signed-out account that automations wait
-//! for. As with the other automation attention, nothing waits for the
-//! notification journal under the registry's lock, and what the journal
-//! hasn't confirmed is sent again after a restart.
+//! for, of what keeps an automation from starting its run, or of a run its
+//! schedule skipped. As with the other automation attention, nothing waits for the notification journal
+//! under the registry's lock, and what the journal hasn't confirmed is sent
+//! again after a restart.
 use std::{
     sync::mpsc,
     time::{Duration, Instant},
@@ -9,16 +10,33 @@ use std::{
 
 use super::notifications::{RECEIPT_POLL, RETRY};
 use crate::{
+    automations::SkipReason,
     host::{
         agent_execution::SharedRegistry, model::automation_sign_ins::Untold, notifications::Handle,
     },
     notifications::{Content, Event, Evidence, Kind, Target, presentation},
 };
 
-/// Which account isn't said: the desktop shows this outside the app. The
-/// automation, which the notice opens, says it.
-const PREVIEW: &str =
+/// Which account isn't said, nor why a run can't start: the desktop shows this
+/// outside the app. The automation, which the notice opens, says it.
+const SIGNED_OUT: &str =
     "Its account is signed out. Sign in to it under Accounts, and it goes on by itself.";
+const REFUSED: &str =
+    "Its run can't start. Open the run to see what stops it; it starts by itself once it can.";
+
+/// What a notice says of a run that was skipped for `reason`.
+fn skipped(reason: &SkipReason) -> &'static str {
+    match reason {
+        SkipReason::MissedDeadline => {
+            "cagents couldn't start it in time, as when this computer is asleep or off. You can run it now."
+        }
+        SkipReason::Overlap => "The run before it hadn't finished.",
+        SkipReason::Capacity => "Too many automations were running their first command at once.",
+        SkipReason::PrecheckExit | SkipReason::DefinitionChanged | SkipReason::Disabled => {
+            "Its history says why."
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Transfer {
@@ -66,22 +84,23 @@ impl Transfer {
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .told_of_sign_in(told)?;
+                .told_of_wait(told)?;
             self.sent = None;
         }
         let over = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .sign_in_notices_over()?;
+            .wait_notices_over()?;
         if over != self.over {
             if !over.is_empty() {
                 notifications.reconcile_automation_attention();
             }
             self.over = over;
         }
+        let now = super::service::now()?;
         let untold = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            registry.untold_sign_in()?.map(|untold| {
+            registry.untold_wait(now)?.map(|untold| {
                 let name = registry
                     .automation(untold.automation)
                     .map(|automation| automation.definition.name)
@@ -92,6 +111,26 @@ impl Transfer {
         let Some((untold, name)) = untold else {
             return Ok(None);
         };
+        let previous = (untold.automation.to_string(), untold.sequence);
+        if self.over.contains(&previous) {
+            // The journal can't tell the two apart until the last is withdrawn
+            // and forgotten.
+            let withdrawn = notifications.is_restored()
+                && !notifications
+                    .unread_automation_notices()
+                    .iter()
+                    .any(|(_, id, sequence)| {
+                        (*id, *sequence) == (untold.automation, untold.sequence)
+                    });
+            if !withdrawn {
+                return Ok(Some(RECEIPT_POLL));
+            }
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .forget_wait_notice(untold.automation)?;
+            self.over.retain(|over| *over != previous);
+        }
         let receipt = notifications.record_committed(event(&untold, &name))?;
         self.sent = Some((untold, receipt));
         Ok(Some(RECEIPT_POLL))
@@ -111,11 +150,19 @@ fn event(untold: &Untold, name: &str) -> Event {
         destination: None,
         evidence: Evidence {
             key: untold.evidence_key(),
-            kind: Kind::Waiting,
+            kind: if untold.skipped.is_some() {
+                Kind::Failed
+            } else {
+                Kind::Waiting
+            },
         },
         content: (!conversation.is_empty()).then(|| Content {
             conversation,
-            preview: presentation::plain_preview(PREVIEW),
+            preview: presentation::plain_preview(match &untold.skipped {
+                Some(reason) => skipped(reason),
+                None if untold.is_refused_start() => REFUSED,
+                None => SIGNED_OUT,
+            }),
             request: None,
         }),
     }

@@ -319,6 +319,12 @@ pub const AUTOMATION_MERGES: u16 = 313;
 /// a firing as one started by hand. No daemon starts one since.
 pub const AUTOMATION_STEWARD: u16 = 318;
 
+/// A firing may say that an item of the steward queue started it
+/// (`Trigger::StewardQueue`). A client from before it is sent such a firing as
+/// one started by hand, and is refused, or not listed, the automation, as one
+/// before [`AUTOMATION_MERGES`] is an automation a merge starts.
+pub const STEWARD_QUEUE: u16 = 329;
+
 /// `TerminalSpawnOptions` and `ClientRequest::SetTheme` carry the user's
 /// `minimum_contrast` setting so the terminal host enforces Off, 3:1, or 4.5:1.
 pub const TERMINAL_MINIMUM_CONTRAST: u16 = 310;

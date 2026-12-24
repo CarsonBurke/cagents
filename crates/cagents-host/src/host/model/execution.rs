@@ -505,17 +505,6 @@ pub(crate) const NOT_CONTINUED_AFTER_UPDATE: &str =
 /// The rest of [`NOT_CONTINUED_AFTER_UPDATE`], after the reason.
 const QUEUE_GOES_ON: &str = "Prompts queued behind it are sent after the update, in order";
 
-/// Whether a cagents update alone cut `run` short, or left unrecorded how it
-/// ended, rather than anyone who meant to stop it.
-pub(in crate::host) fn ended_by_update(run: &Run) -> bool {
-    run.state == State::Cancelled
-        && run.result.diagnostic.as_deref().is_some_and(|diagnostic| {
-            diagnostic == CARRIED_THROUGH_UPDATE
-                || diagnostic != STOPPED_FOR_UPDATE_BRIEF
-                    && diagnostic.starts_with(STOPPED_FOR_UPDATE_BRIEF)
-        })
-}
-
 /// Runs that go on with the turn a confirmed update stopped: each was taken
 /// back into its agent's queue, at its head, so whichever daemon serves next
 /// asks its conversation to carry on rather than sending its prompt again.
@@ -2476,8 +2465,10 @@ impl Registry {
         Ok(Authority::session(token))
     }
 
-    /// The earliest unfinished run of the agent that was accepted before
-    /// `run`, which `run` waits behind.
+    /// The earliest unfinished run of the agent ahead of `run`, which `run`
+    /// waits behind: one accepted before it, unless `run` interrupted the
+    /// agent's work and so went ahead of what still waited unsent
+    /// ([`Self::submit_agent_next`]).
     pub(crate) fn run_ahead_of(&self, run: RunId) -> Result<Option<RunId>, String> {
         self.db
             .query_row(
@@ -2704,8 +2695,7 @@ impl Registry {
     }
 
     /// How firmly `agent` holds to its account, by whether the request that
-    /// created it named one. `None` for an automation, whose account is
-    /// settled when it is saved, whoever chose it.
+    /// created it, or its automation, named one. `None` where neither says.
     pub(crate) fn agent_hold(&self, agent: &Agent) -> Result<Option<Hold>, String> {
         agent_hold(&self.db, agent)
     }
@@ -3009,14 +2999,13 @@ impl Registry {
     }
 
     /// Records the console that was made for the agent `id`, whose provider is
-    /// `expected`. With `in_pane`, its pane shows the console where it shows
-    /// that conversation, as [`Self::unbind_agent_console`] left it.
+    /// `expected`. Its pane shows the console where it shows that conversation,
+    /// as [`Self::unbind_agent_console`] left it.
     pub(crate) fn bind_agent_console(
         &mut self,
         id: AgentId,
         expected: &HostedSession,
         console: crate::model::TerminalSession,
-        in_pane: bool,
     ) -> Result<Agent, String> {
         let tx = self
             .db
@@ -3031,17 +3020,15 @@ impl Registry {
             return Err("The provider session changed before its console was attached".into());
         }
         require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
-        if in_pane {
-            super::views::switch_agent_pane(
-                &tx,
-                id,
-                |shown| {
-                    matches!((shown, expected), (CardKind::Chat(shown), HostedSession::Chat(bound))
-                        if crate::agent_execution::same_chat_process(shown, bound))
-                },
-                CardKind::Terminal(console.clone()),
-            )?;
-        }
+        super::views::switch_agent_pane(
+            &tx,
+            id,
+            |shown| {
+                matches!((shown, expected), (CardKind::Chat(shown), HostedSession::Chat(bound))
+                    if crate::agent_execution::same_chat_process(shown, bound))
+            },
+            CardKind::Terminal(console.clone()),
+        )?;
         agent.console = Some(console);
         Self::save_agent_console(&tx, &agent)?;
         tx.commit().map_err(|e| e.to_string())?;
@@ -3051,13 +3038,14 @@ impl Registry {
     /// Drops `console`, which its caller has proved ended, from the agent `id`
     /// that runs in `session`. A pane that showed it shows that conversation,
     /// in the same transaction, so that it never names a console the agent
-    /// hasn't. Returns whether one did.
+    /// hasn't. A replacement that was under way for that console ended with it,
+    /// and would stand in the way of the next one's.
     pub(in crate::host) fn unbind_agent_console(
         &mut self,
         id: AgentId,
         session: &crate::chat::Session,
         console: &crate::model::TerminalSession,
-    ) -> Result<bool, String> {
+    ) -> Result<(), String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3071,7 +3059,7 @@ impl Registry {
         {
             return Err("The agent changed before its ended console was put away".into());
         }
-        let shown = super::views::switch_agent_pane(
+        super::views::switch_agent_pane(
             &tx,
             id,
             // A window may have saved how it ended, so not by its proof.
@@ -3084,10 +3072,56 @@ impl Registry {
                 ..session.clone()
             }),
         )?;
+        tx.execute(
+            "DELETE FROM console_relaunches WHERE agent = ?1",
+            [id.to_string()],
+        )
+        .map_err(|error| error.to_string())?;
         agent.console = None;
         Self::save_agent_console(&tx, &agent)?;
-        tx.commit().map_err(|error| error.to_string())?;
-        Ok(shown)
+        tx.commit().map_err(|error| error.to_string())
+    }
+
+    /// Drops the console an open agent still records although its helper, which
+    /// the caller authenticated as `released` with the exact aliases it issued
+    /// in `retained`, has none: a daemon ended that console and was gone before
+    /// it could save so. Nothing changes unless the helper itself once had this
+    /// very console, and none is about to replace it. Returns whether it did.
+    pub(in crate::host) fn drop_released_console(
+        &mut self,
+        retained: &[HostedSession],
+        released: &crate::chat::Session,
+    ) -> Result<bool, String> {
+        use crate::agent_execution::{same_chat_process, same_terminal_process};
+        let Some(agent) = self.agent_for_session(released.id)? else {
+            return Ok(false);
+        };
+        let (Some(console), Some(HostedSession::Chat(bound))) = (&agent.console, &agent.session)
+        else {
+            return Ok(false);
+        };
+        let issued = || {
+            retained.iter().filter_map(|source| match source {
+                HostedSession::Chat(source) => Some(source),
+                HostedSession::Terminal(_) => None,
+            })
+        };
+        let gave_up = released.terminal.is_none()
+            && crate::agent_execution::console_agent(&console.launch) == Some(agent.id)
+            && issued().any(|source| same_chat_process(source, bound))
+            && issued()
+                .filter_map(|source| source.terminal.as_deref())
+                .any(|had| same_terminal_process(had, console));
+        if !gave_up || self.agent_console_relaunch(agent.id)?.is_some() {
+            return Ok(false);
+        }
+        // An alias the helper issued, so that the pane is adopted with it.
+        let alone = issued()
+            .filter(|source| source.terminal.is_none() && same_chat_process(source, bound))
+            .max_by_key(|source| source.launch.session_id.is_some())
+            .unwrap_or(bound);
+        self.unbind_agent_console(agent.id, alone, console)?;
+        Ok(true)
     }
 
     /// Publish the CLI view of a live managed chat. Both continue to address
@@ -4601,12 +4635,14 @@ fn state_key(state: State) -> &'static str {
 /// [`Registry::agent_hold`], inside the caller's transaction.
 fn agent_hold(db: &Connection, agent: &Agent) -> Result<Option<Hold>, String> {
     if let Origin::Automation { id } = agent.origin {
-        // It names the account it was saved with. An agent started on another
-        // was sent there because that one had no room.
-        let Some(saved) = super::automations::saved_account(db, id)? else {
+        let Some(saved) = super::automations::saved_definition(db, id)? else {
             return Ok(None);
         };
-        return Ok((agent.spec.account != saved).then_some(Hold::Preferred));
+        // One on another account than an older automation names was sent there
+        // because that one had no room.
+        return Ok(saved
+            .hold()
+            .or_else(|| (agent.spec.account != saved.agent.account).then_some(Hold::Preferred)));
     }
     let first: Option<String> = db
         .query_row(

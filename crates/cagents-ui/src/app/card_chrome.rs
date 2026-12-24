@@ -7,6 +7,7 @@ impl Cagents {
     pub(super) fn card_state(&self, id: CardId) -> Option<&CardState> {
         self.card_index(id)
             .and_then(|index| self.durable.cards.get(index))
+            .or_else(|| self.quick_chat.card(id))
     }
 
     pub(super) fn card_index(&self, id: CardId) -> Option<usize> {
@@ -16,7 +17,9 @@ impl Cagents {
     /// Copy-on-write access; callers must confirm a change is needed first, as
     /// this clones the workspace while the writer thread holds the last snapshot.
     pub(super) fn card_state_mut(&mut self, id: CardId) -> Option<&mut CardState> {
-        let index = self.card_index(id)?;
+        let Some(index) = self.card_index(id) else {
+            return self.quick_chat.card_mut(id);
+        };
         Arc::make_mut(&mut self.durable).cards.get_mut(index)
     }
 
@@ -109,6 +112,32 @@ impl Cagents {
             .filter(|session| terminal_ended(session))
     }
 
+    /// Whether something the terminal's program started still runs after it.
+    pub(super) fn program_left_something_running(&self, id: CardId) -> bool {
+        let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id) else {
+            return false;
+        };
+        self.terminal_ui
+            .left_running
+            .get(&id)
+            .is_some_and(|worker| handle.execution_instance() == *worker)
+    }
+
+    /// A terminal whose program finished while something it started still runs.
+    /// Its end is recorded, and a restart offered, once that has ended too. The
+    /// end of a program that failed is recorded at once.
+    pub(super) fn terminal_left_running(&self, id: CardId) -> Option<&TerminalSession> {
+        self.settled_terminal(id)
+            .filter(|session| !terminal_ended(session) && self.program_left_something_running(id))
+    }
+
+    /// Whether a program is there to take what is typed or pasted.
+    pub(super) fn terminal_takes_input(&self, id: CardId) -> bool {
+        self.ended_terminal(id).is_none()
+            && !self.program_left_something_running(id)
+            && !self.terminal_close_pending(id)
+    }
+
     /// Renames a card to the title its own runtime reported, and answers whether
     /// the durable state changed.
     ///
@@ -192,7 +221,6 @@ impl Cagents {
             projection_stage!("worktree_panes", self.refresh_sidebar_worktree_panes());
         projection_stage!("worktrees_pane", self.refresh_worktrees_pane());
         projection_stage!("candidates_pane", self.refresh_candidates_pane());
-        projection_stage!("agents_pane", self.sync_agents_panes());
         // Ahead of the rebind, which pins what the inspector drawing source
         // control chose: a pane that has just arrived, closed or taken focus
         // must not show the last binding for a frame.
@@ -1083,9 +1111,6 @@ impl Cagents {
         if card.kind == CardKind::Work && self.work_ui.shows_candidates() {
             return "Candidates";
         }
-        if card.kind == CardKind::Work && self.work_ui.shows_agents() {
-            return "Agents";
-        }
         // So is the Automations pane while it shows Commands.
         if card.kind == CardKind::Automations && self.automation_ui.shows_commands() {
             return "Commands";
@@ -1315,7 +1340,6 @@ impl Cagents {
                     self.work_ui.reset();
                     self.worktrees_ui.reset();
                     self.candidates_ui.reset();
-                    self.agents_ui.reset();
                 }
                 CardRuntime::Loading
                 | CardRuntime::Failed(_)
@@ -1359,6 +1383,8 @@ impl Cagents {
             .retain(|target| *target != card);
         self.slots_ui.recent_panes.retain(|target| *target != card);
         self.tab_history.retain(|target| target != card);
+        // The usage limit of a closed chat stops nobody's work.
+        self.refresh_candidate_halts();
     }
 
     pub(super) fn fail_runtime(&mut self, card: CardId, message: String) {

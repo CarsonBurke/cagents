@@ -631,3 +631,98 @@ raise SystemExit(1)
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// #1188: a key saved once is found by sessions without the shell's
+/// environment, and never leaves the keyring by way of output or arguments.
+#[test]
+fn a_saved_key_is_checked_stored_used_and_removed() {
+    let f = Fixture::new();
+    // A keyring of one file per account, named by the last argument.
+    let helper = f.path().join("bin/secret-tool");
+    fs::write(
+        &helper,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >>\"$LINEAR_FIXTURE/keyring-argv\"\n\
+         operation=$1\nfor account; do :; done\nfile=\"$LINEAR_FIXTURE/key-$account\"\n\
+         case $operation in\nstore) cat >\"$file\" ;;\nlookup) [ -f \"$file\" ] && cat \"$file\" ;;\n\
+         clear) rm -f \"$file\" ;;\nesac\n",
+    )
+    .unwrap();
+    f.read(json!({"viewer":{"name":"Ada","organization":{"name":"Fixture Works"}}}));
+    let run = |args: &[&str], stdin: &str| {
+        let output = capture(f.without_api_key(args).stdin(stdin.as_bytes().to_vec()));
+        for printed in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(printed).contains("saved-secret"));
+        }
+        output
+    };
+    let data = |output: &ProcessOutput| {
+        assert!(
+            output.success,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].clone()
+    };
+
+    // An agent's session can't change the key every session uses.
+    for change in ["set", "remove"] {
+        let refused = capture(
+            f.without_api_key(&["linear", "key", change])
+                .env(cagents::agent_execution::AUTHORITY_ENV, "not-a-person")
+                .stdin(b"saved-secret\n".to_vec()),
+        );
+        assert!(!refused.success);
+        let refused = serde_json::from_slice::<Value>(&refused.stderr).unwrap();
+        assert_eq!(refused["error"]["kind"], "permission_denied");
+    }
+
+    let nothing = run(&["linear", "key", "set"], "\n");
+    assert!(!nothing.success);
+    assert_eq!(f.calls(), 0);
+
+    // A key that couldn't be checked isn't saved.
+    fs::write(f.path().join("fail"), "").unwrap();
+    assert!(!run(&["linear", "key", "set"], "saved-secret\n").success);
+    assert!(!f.path().join("key-default").exists());
+    fs::remove_file(f.path().join("fail")).unwrap();
+
+    let saved = data(&run(&["linear", "key", "set"], "saved-secret\n"));
+    assert_eq!(saved["organization"], "Fixture Works");
+    assert_eq!(saved["overridden_by"], Value::Null);
+    assert_eq!(
+        fs::read_to_string(f.path().join("key-default")).unwrap(),
+        "saved-secret"
+    );
+    assert!(f.request().contains("Authorization: saved-secret"));
+
+    f.read(json!({"issue":{"id": ISSUE_ID}}));
+    data(&run(&["linear", "issue", "ENG-12"], ""));
+    assert!(f.request().contains("Authorization: saved-secret"));
+
+    // A workspace's key is its own, and the one in the environment wins.
+    f.read(json!({"viewer":{"name":"Ada","organization":{"name":"Fixture Works"}}}));
+    let work = data(&run(
+        &["linear", "--workspace", "work", "key", "set"],
+        "saved-secret-2\n",
+    ));
+    assert_eq!(work["overridden_by"], "CAGENTS_LINEAR_API_KEY_WORK");
+    assert!(f.path().join("key-workspace:WORK").exists());
+
+    assert_eq!(
+        data(&run(&["linear", "key", "remove"], ""))["removed"],
+        true
+    );
+    assert!(!f.path().join("key-default").exists());
+    assert!(f.path().join("key-workspace:WORK").exists());
+    assert_eq!(
+        data(&run(&["linear", "key", "remove"], ""))["removed"],
+        false
+    );
+    let missing = run(&["linear", "issue", "ENG-12"], "");
+    let missing = serde_json::from_slice::<Value>(&missing.stderr).unwrap();
+    let message = missing["error"]["message"].as_str().unwrap();
+    assert!(message.contains("`cagents linear key set`"), "{message}");
+
+    let arguments = fs::read_to_string(f.path().join("keyring-argv")).unwrap();
+    assert!(!arguments.contains("saved-secret"), "{arguments}");
+}

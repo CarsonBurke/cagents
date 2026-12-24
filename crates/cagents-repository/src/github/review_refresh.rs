@@ -74,6 +74,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 &data["repository"],
                 &key.repository,
                 objections.as_deref(),
+                super::sidebar::unix_ms(),
             ),
             files: PullRequestFilePage {
                 files: connection.nodes,

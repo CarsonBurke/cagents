@@ -1372,6 +1372,50 @@ pub fn paint_ranges(
     });
 }
 
+/// How a find match is painted: the ground under it, and the outline that,
+/// with a stronger ground, tells the `current` one from the others and from a
+/// selection.
+pub fn find_mark(theme: &Theme, current: bool) -> (iced::Color, iced::Border) {
+    if current {
+        (
+            crate::design::find_current_wash(theme),
+            iced::Border {
+                color: crate::design::accent_color(theme),
+                width: 1.0,
+                radius: 2.0.into(),
+            },
+        )
+    } else {
+        (
+            crate::design::find_match_wash(theme),
+            iced::Border::default(),
+        )
+    }
+}
+
+/// Paints find matches against the paragraph's shaped glyph runs, as
+/// [`find_mark`] says for `current`, without reshaping it.
+pub fn paint_find_marks(
+    renderer: &mut Renderer,
+    theme: &Theme,
+    paragraph: &Paragraph,
+    ranges: &[Range<usize>],
+    translation: Vector,
+    current: bool,
+) {
+    let (fill, border) = find_mark(theme, current);
+    visit_range_bounds(paragraph, ranges, |bounds| {
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: bounds + translation,
+                border,
+                ..Default::default()
+            },
+            fill,
+        );
+    });
+}
+
 /// The rounded surface a span's highlight paints, such as inline code's
 /// chip, in the frame its washes are painted in.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1574,12 +1618,7 @@ fn paint_current_mark(
     let Some(current) = marks.current.and_then(|index| marks.ranges.get(index)) else {
         return;
     };
-    let fill = crate::design::find_current_wash(theme);
-    let outline = iced::Border {
-        color: crate::design::accent_color(theme),
-        width: 1.0,
-        radius: 2.0.into(),
-    };
+    let (fill, outline) = find_mark(theme, true);
     visit_ranges(
         paragraph,
         std::slice::from_ref(current),
