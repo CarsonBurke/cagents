@@ -1,2 +1,0 @@
-{"type": "system", "subtype": "background_tasks_changed", "uuid": "fixture-level-2", "tasks": []}
-{"type": "system", "subtype": "task_notification", "uuid": "fixture-build-ended-1", "task_id": "fixture-build-1", "tool_use_id": "toolu_build_1", "status": "completed", "output_file": "/tmp/fixture-build-1.output", "summary": "Background command \"Build the workspace\" completed (exit code 0)"}
