@@ -4540,7 +4540,7 @@ fn loaded_automation_pages_refresh_outcomes_without_moving_native_search_or_pagi
     let _ = ui.into_cache();
     state.update(messages.remove(0));
     state.update(Action::Search("Job 0051".into()));
-    Outline::of(&state, 900.0, 700.0).text("Last: Succeeded");
+    Outline::of(&state, 900.0, 700.0).text("Last: Finished");
     let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
         panic!()
     };
