@@ -2387,6 +2387,12 @@ pub(super) fn restore_upgrade_checkpoint(
             } else {
                 terminal.source.clone()
             };
+            // The view's own command can hold the permission options it once
+            // started with, and the thread may have changed mode in its chat
+            // since. Reopened without them, it keeps the thread's own.
+            let execution = pair
+                .map(|chat| chat.launch.terminal_recipe_with_permission_mode(None))
+                .transpose()?;
             if pair.is_none() {
                 session.launch = terminal.recipe.clone();
             }
@@ -2421,7 +2427,7 @@ pub(super) fn restore_upgrade_checkpoint(
                 None,
                 previous,
                 None,
-                pair.is_some().then(|| terminal.recipe.clone()),
+                execution,
             )
             .map_err(|error| error.message)?;
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());

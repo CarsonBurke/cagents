@@ -339,16 +339,20 @@ fn paired_source(mode: &str) -> PairedSource {
         environment.insert("PATH".into(), path);
     }
     environment.insert("CODEX_HOME".into(), home.display().to_string());
+    let mut arguments = vec!["--remote".into(), format!("unix://{}", socket.display())];
+    if mode == "bypass" {
+        arguments.push(crate::agent::codex::BYPASS_SWITCH.into());
+    }
     let fresh = LaunchRecipe {
         program: executable.to_string_lossy().into_owned(),
-        arguments: vec!["--remote".into(), format!("unix://{}", socket.display())],
+        arguments,
         working_directory: cwd.clone(),
         environment,
         unset_environment: Default::default(),
     };
     let exact = crate::model::agent_recovery::bind_session(&fresh, ID).unwrap();
     let issued = match mode {
-        "exact" | "settling-input" => exact.clone(),
+        "exact" | "bypass" | "settling-input" => exact.clone(),
         "fresh" | "fresh-chat" => fresh.clone(),
         // The shell leaves a job behind that is no part of the agent's
         // tree, then becomes the agent.
@@ -514,6 +518,12 @@ fn run_pair(mode: &str) {
         saved,
     } = paired_source(mode);
     let expected_execution = saved.launch.terminal_recipe().unwrap();
+    // The thread keeps its own permissions, so its view restarts naming none.
+    let restored_execution = saved
+        .launch
+        .terminal_recipe_with_permission_mode(None)
+        .unwrap();
+    assert_eq!(restored_execution != expected_execution, mode == "bypass");
     // The review predicts this terminal restarts, as preparing finds below.
     let impact =
         super::update::inspect(&original, crate::update::impact::Policy::Interrupt, false).unwrap();
@@ -540,7 +550,7 @@ fn run_pair(mode: &str) {
     checkpoint_source.continuity = saved.terminal.as_ref().unwrap().continuity.clone();
     assert_eq!(checkpoint_source, **saved.terminal.as_ref().unwrap());
     assert_eq!(prepared.terminals[0].recipe, expected_execution);
-    if mode != "exact" {
+    if !matches!(mode, "exact" | "bypass") {
         assert_ne!(prepared.terminals[0].source.launch, expected_execution);
     }
     finish_upgrade(&original).unwrap();
@@ -664,7 +674,7 @@ fn run_pair(mode: &str) {
             if let Some(process) = current_terminal.observe_agent_process() {
                 assert_eq!(
                     crate::model::agent_recovery::resume_recipe(&process.recovery).as_ref(),
-                    Some(&expected_execution)
+                    Some(&restored_execution)
                 );
                 break;
             }
@@ -847,6 +857,16 @@ fn legacy_paired_exact_recipe_survives_checkpoint_restore_and_strict_client_iden
         return;
     }
     run_pair("exact");
+}
+
+/// A view started without approvals, by hand or by an older daemon, would set
+/// the thread back to that if an upgrade ran its command again.
+#[test]
+fn a_paired_view_restarts_without_the_permission_options_it_started_with() {
+    if isolated() {
+        return;
+    }
+    run_pair("bypass");
 }
 
 #[test]

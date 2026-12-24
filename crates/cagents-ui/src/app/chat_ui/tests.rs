@@ -1983,8 +1983,29 @@ fn a_codex_chat_waits_for_its_permission_change_before_its_terminal() {
         Some(Phase::Returning { .. })
     ));
 
+    // A change Codex never reports doesn't hold the return for good.
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .commands
+        .age(commands::CHOICE_PATIENCE);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.handoff_blocker(), None);
+    assert_eq!(runtime.local_return_blocker(), None);
+
+    drop(app.chat_send(
+        target,
+        Command::SetPermissionMode {
+            mode: "workspaceWrite".into(),
+        },
+        false,
+    ));
+    settle(&mut app, card, Ok(()));
+    assert_eq!(
+        chat_runtime(&app, card).handoff_blocker(),
+        Some(PERMISSION_BLOCKER)
+    );
     publish(&mut app, target, &handle, |snapshot| {
-        snapshot.permission_mode = Some("readOnly".into());
+        snapshot.permission_mode = Some("workspaceWrite".into());
     });
     assert_eq!(chat_runtime(&app, card).handoff_blocker(), None);
 }

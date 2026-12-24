@@ -3074,7 +3074,9 @@ impl Cagents {
                         let items = runtime.presents();
                         runtime.settle_commands(&snapshot, items);
                         runtime.prepare_local_prompt();
-                        if runtime.commands.turn_coming(&snapshot) {
+                        if runtime.commands.turn_coming(&snapshot)
+                            || runtime.commands.permission_mode_coming()
+                        {
                             due = commands_due(target);
                         }
                         if pending.page == Some(view::Page::Latest)
