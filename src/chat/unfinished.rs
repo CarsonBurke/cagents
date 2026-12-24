@@ -34,6 +34,11 @@ pub struct Fact {
     /// without notice, the last change it had saved.
     #[serde(default)]
     pub at_ms: Option<u64>,
+    /// When the computer started, in Unix milliseconds, where that was after
+    /// the chat stopped: nothing the agent had running on it is left. Absent
+    /// from a daemon that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restarted_at_ms: Option<u64>,
     /// What there is to say beyond `words`, such as the commands that were
     /// running. From the conversation, so as private as it is.
     #[serde(default)]
@@ -181,6 +186,7 @@ mod tests {
                 unfinished: false,
                 at_ms: None,
                 detail: None,
+                restarted_at_ms: None,
                 pull_request: None,
             },
         };

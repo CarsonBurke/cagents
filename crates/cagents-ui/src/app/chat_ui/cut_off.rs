@@ -13,6 +13,8 @@ pub(super) struct CutOff {
     crashed: bool,
     /// The commands that were running, in a sentence without its full stop.
     commands: Option<String>,
+    /// When the computer started, if that was since.
+    restarted_at: Option<u64>,
 }
 
 impl CutOff {
@@ -26,7 +28,14 @@ impl CutOff {
         Some(Self {
             crashed,
             commands: fact.detail.clone(),
+            restarted_at: fact.restarted_at_ms,
         })
+    }
+
+    /// That the computer restarted since, without a full stop.
+    fn restarted(&self) -> Option<String> {
+        let when = chat::schedule::when(self.restarted_at?, chat::now_ms().unwrap_or_default());
+        Some(format!("The computer restarted at {when}"))
     }
 
     /// What Check and continue asks.
@@ -41,8 +50,14 @@ impl CutOff {
             .as_ref()
             .map(|commands| format!(" {commands}."))
             .unwrap_or_default();
+        let running = match self.restarted() {
+            Some(restarted) => {
+                format!("{restarted}, so no command or subagent you had running on it still runs, though agents you started with cagents may have gone on.")
+            }
+            None => "Commands and subagents you had running may have stopped, so look at which still run before you start any again.".into(),
+        };
         format!(
-            "{stopped}{commands} Check what you had already done, then carry on from where you left off. A command, push, message or comment may have gone through even if its result isn't above, so find out before you do it again. Commands and subagents you had running may have stopped, so look at which still run before you start any again. If you had asked a question or for permission and it has no answer above, ask again."
+            "{stopped}{commands} Check what you had already done, then carry on from where you left off. A command, push, message or comment may have gone through even if its result isn't above, so find out before you do it again. {running} If you had asked a question or for permission and it has no answer above, ask again."
         )
     }
 }
@@ -100,7 +115,14 @@ impl Runtime {
             format!("{provider} was cut off")
         };
         let mut text: Vec<String> = Vec::new();
-        text.extend(cut_off.commands.map(|commands| format!("{commands}.")));
+        let restarted = cut_off.restarted();
+        text.extend(
+            cut_off
+                .commands
+                .into_iter()
+                .chain(restarted)
+                .map(|sentence| format!("{sentence}.")),
+        );
         // The provider runs such a chat again by itself, press or none.
         let again = self.runs_again();
         text.extend(again.as_ref().map(|again| format!("This chat {again}.")));

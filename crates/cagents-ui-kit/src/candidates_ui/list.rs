@@ -1539,6 +1539,7 @@ mod tests {
                     unfinished: true,
                     at_ms,
                     detail: None,
+                    restarted_at_ms: None,
                     pull_request: None,
                 }),
                 true,

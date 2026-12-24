@@ -27,6 +27,17 @@ fn answered() -> (Cagents, CardId, Target, Arc<ClientHandle>) {
 
 /// The daemon says the chat left `kind`, or nothing.
 fn told(app: &mut Cagents, card: CardId, kind: Option<&str>, detail: Option<&str>) {
+    told_since(app, card, kind, detail, None);
+}
+
+/// As [`told`], by a computer that started at `restarted_at` since.
+fn told_since(
+    app: &mut Cagents,
+    card: CardId,
+    kind: Option<&str>,
+    detail: Option<&str>,
+    restarted_at: Option<u64>,
+) {
     let session = chat_runtime(app, card).session.clone();
     let chats = kind.map(|kind| Chat {
         session: session.id,
@@ -39,6 +50,7 @@ fn told(app: &mut Cagents, card: CardId, kind: Option<&str>, detail: Option<&str
             unfinished: true,
             at_ms: Some(1),
             detail: detail.map(str::to_owned),
+            restarted_at_ms: restarted_at,
             pull_request: None,
         },
     });
@@ -85,6 +97,30 @@ fn a_chat_that_lost_its_background_command_says_so_and_goes_on_once_asked() {
     // Asked once: a second press finds nothing left to ask.
     drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
     assert_eq!(sent(&app).len(), 1);
+}
+
+/// After a restart of the computer nothing the agent ran there is left, so it
+/// needn't look for it, and the reader learns why the chat stopped.
+#[test]
+fn a_chat_cut_off_by_a_restart_of_the_computer_says_so() {
+    let (mut app, card, _, _handle) = answered();
+    let request = |app: &Cagents| chat_runtime(app, card).cut_off_request().unwrap();
+    told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
+    assert!(request(&app).contains("look at which still run"));
+    let shown = visible_text(&app, card).join("\n");
+    assert!(!shown.contains("The computer restarted"), "{shown}");
+
+    let at = chat::now_ms().unwrap();
+    told_since(&mut app, card, Some(CUT_OFF), Some(COMMANDS), Some(at));
+    let restarted = format!("The computer restarted at {}", chat::clock_label(at));
+    let shown = visible_text(&app, card).join("\n");
+    assert!(
+        shown.contains(&format!("{COMMANDS}. {restarted}.")),
+        "{shown}"
+    );
+    let asked = request(&app);
+    assert!(asked.contains(&restarted), "{asked}");
+    assert!(!asked.contains("look at which still run"), "{asked}");
 }
 
 /// What the reader has written is theirs to send, and is the other way on.
