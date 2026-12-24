@@ -13,8 +13,8 @@
 use super::*;
 use crate::ui_controls::{accessible_bounds::place, listbox::option_id};
 use iced_accessibility::{
-    A11yId, A11yNode, A11yTree,
-    accesskit::{HasPopup, Node, Rect, Role},
+    A11yId, A11yNode, A11yTree, IdEq,
+    accesskit::{Action, HasPopup, Node, Rect, Role},
 };
 
 pub(super) fn surface<'a, Message: Clone + 'static>(
@@ -249,6 +249,39 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         {
             tree.state.downcast_mut::<MenuItems>().open = false;
         }
+        // An assistive technology chose an item, which has no place in the
+        // widget tree of its own to be told. A folder is the overlay's to open.
+        if let Event::A11y(id, request) = event
+            && request.action == Action::Click
+            && tree.state.downcast_ref::<MenuItems>().open
+        {
+            let chosen = self
+                .native
+                .open_menus(&tree.children[0])
+                .iter()
+                .enumerate()
+                .find_map(|(depth, menu)| {
+                    menu.items
+                        .iter()
+                        .find(|item| {
+                            item.enabled
+                                && !item.folder
+                                && IdEq::eq(id, &item_id(depth, item.index))
+                        })
+                        .map(|item| (depth, item.index))
+                });
+            if let Some((depth, index)) = chosen
+                && let Some(message) = self.native.activation(&tree.children[0], depth, index)
+            {
+                tree.state.downcast_mut::<MenuItems>().open = false;
+                tree.children = vec![self.native_tree()];
+                shell.publish(message);
+                shell.capture_event();
+                shell.invalidate_layout();
+                shell.request_redraw();
+                return;
+            }
+        }
         // A freshly mounted row may be right-clicked before a view diff. The
         // native widget initializes its *real* menu item tree only in diff(),
         // not in state()/children(); opening first otherwise leaves an empty
@@ -416,6 +449,18 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
             (left + menu_width - anchor.x).max(f32::EPSILON),
             0.5,
         ));
+        let folders = self
+            .native
+            .open_menus(&tree.children[0])
+            .iter()
+            .enumerate()
+            .flat_map(|(depth, menu)| {
+                menu.items
+                    .iter()
+                    .filter(|item| item.folder && item.enabled)
+                    .map(move |item| (item_id(depth, item.index), item.bounds.center()))
+            })
+            .collect();
         let native = self.native.overlay(
             &mut tree.children[0],
             Layout::new(&self.footprint),
@@ -431,14 +476,23 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
                 self.items = 0;
             }
         }
-        native.map(|inner| overlay::Element::new(Box::new(PointerAwareMenu { inner, anchor })))
+        native.map(|inner| {
+            overlay::Element::new(Box::new(PointerAwareMenu {
+                inner,
+                anchor,
+                folders,
+            }))
+        })
     }
+}
+
+/// One such menu is open at a time, so a row's place names it.
+fn item_id(depth: usize, index: usize) -> Id {
+    option_id(format!("context-menu.{depth}.{index}"))
 }
 
 /// `menus`, each a submenu of the highlighted item in the one before it.
 fn menu_nodes(menus: Vec<widget::context_menu::OpenMenu>) -> A11yTree {
-    // One such menu is open at a time, so a row's place names it.
-    let item_id = |depth: usize, index: usize| option_id(format!("context-menu.{depth}.{index}"));
     let bounds = |bounds: Rectangle| {
         Rect::new(
             f64::from(bounds.x),
@@ -462,7 +516,9 @@ fn menu_nodes(menus: Vec<widget::context_menu::OpenMenu>) -> A11yTree {
             if let Some(checked) = item.checked {
                 node.set_toggled(checked.into());
             }
-            if !item.enabled {
+            if item.enabled {
+                node.add_action(Action::Click);
+            } else {
                 node.set_disabled();
             }
             node.set_bounds(bounds(item.bounds));
@@ -495,6 +551,8 @@ fn menu_nodes(menus: Vec<widget::context_menu::OpenMenu>) -> A11yTree {
 struct PointerAwareMenu<'a, Message> {
     inner: overlay::Element<'a, Message, Theme, Renderer>,
     anchor: Point,
+    /// The folders shown, and where each is.
+    folders: Vec<(Id, Point)>,
 }
 impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_, Message> {
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
@@ -528,6 +586,12 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
             Event::Touch(cosmic::iced::touch::Event::FingerPressed { position, .. }) => {
                 Some(*position)
             }
+            // A folder an assistive technology chose opens as under a pointer.
+            Event::A11y(id, request) if request.action == Action::Click => self
+                .folders
+                .iter()
+                .find(|(folder, _)| IdEq::eq(folder, id))
+                .map(|(_, at)| *at),
             _ => None,
         };
         let mut messages = Vec::new();
@@ -2255,5 +2319,110 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A reader chooses an item by its node, and a disabled one offers nothing.
+    #[test]
+    fn a_reader_chooses_an_item_of_an_open_menu() {
+        use iced_accessibility::accesskit::{Action as A11yAction, ActionRequest, NodeId, TreeId};
+        use widget::menu::Item;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Size::new(900.0, 600.0);
+        let viewport = Rectangle::with_size(window);
+        let mut element = surface(widget::menu::items(
+            &std::collections::HashMap::new(),
+            vec![
+                Item::Button("Rename…", None, RowAction(7)),
+                Item::ButtonDisabled("Copy path", None, RowAction(1)),
+                Item::Folder("Worktrees", vec![Item::Button("New…", None, RowAction(2))]),
+            ],
+        ));
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(window, window),
+        );
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            Layout::new(&node),
+            mouse::Cursor::Available(Point::new(20.0, 20.0)),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &viewport,
+        );
+        let overlaid = |element: &mut Element<'_, usize>, tree: &mut Tree, event: &Event| {
+            let mut popup = element
+                .as_widget_mut()
+                .overlay(tree, Layout::new(&node), &renderer, &viewport, Vector::ZERO)
+                .expect("the menu is open");
+            let measured = popup.as_overlay_mut().layout(&renderer, window);
+            popup.as_overlay_mut().update(
+                event,
+                Layout::new(&measured),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+            );
+        };
+        overlaid(
+            &mut element,
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(Instant::now())),
+        );
+        let read = |element: &Element<'_, usize>, tree: &Tree| -> Vec<(NodeId, Node)> {
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), tree, mouse::Cursor::Unavailable)
+                .into()
+        };
+        let find = |nodes: &[(NodeId, Node)], name: &str| {
+            nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(name))
+                .cloned()
+        };
+        let click = |target: NodeId| {
+            Event::A11y(
+                Id::from(target.0),
+                ActionRequest {
+                    action: A11yAction::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: target,
+                    data: None,
+                },
+            )
+        };
+        let choose = |element: &mut Element<'_, usize>, tree: &mut Tree, event: &Event| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            messages
+        };
+        let nodes = read(&element, &tree);
+        let (folder, _) = find(&nodes, "Worktrees").unwrap();
+        overlaid(&mut element, &mut tree, &click(folder));
+        let nodes = read(&element, &tree);
+        assert!(find(&nodes, "New…").is_some(), "the folder opened");
+
+        let (disabled, item) = find(&nodes, "Copy path").unwrap();
+        assert!(!item.supports_action(A11yAction::Click));
+        assert!(choose(&mut element, &mut tree, &click(disabled)).is_empty());
+
+        let (rename, _) = find(&nodes, "Rename…").unwrap();
+        assert_eq!(choose(&mut element, &mut tree, &click(rename)), [7]);
+        assert!(read(&element, &tree).is_empty(), "the menu closed");
     }
 }

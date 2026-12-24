@@ -420,7 +420,7 @@ impl History {
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let (value, count) = match serde_json::from_slice::<Value>(&line) {
+            let (value, count) = match history_scan::record(&line) {
                 Ok(value) => (value, count),
                 Err(_) => {
                     if line.last() != Some(&b'\n') && through.is_none() {

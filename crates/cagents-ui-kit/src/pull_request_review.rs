@@ -24,6 +24,8 @@ use cosmic::{
 };
 use url::Url;
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::repository::RepositoryService;
 use crate::{
     design::{self, ROW_ICON_SIZE, space},
     github::{
@@ -33,8 +35,8 @@ use crate::{
     question::Question,
     repository::{
         CancellationToken, ChangeKind, DiffBasis, DiffEntry, Oid, PullRequestFetch,
-        PullRequestRange, RepoPath, RepositoryError, RepositoryService, ValidatedBranchName,
-        build_change_tree, line_change_counts,
+        PullRequestRange, RepoPath, RepositoryError, ValidatedBranchName, build_change_tree,
+        line_change_counts,
     },
     sidebar::{
         CheckStatus, FileListMode, WorktreePullRequestState, is_folded, sidebar_button_style,
@@ -97,8 +99,9 @@ impl Default for QuestionIds {
     }
 }
 
+pub use cagents::pull_request_checkout as checkout;
 pub use cagents::review_cache as cache;
-pub mod checkout;
+pub use checkout::CheckoutTarget;
 pub mod checkout_ui;
 mod description;
 pub mod discussion;
@@ -134,40 +137,6 @@ pub struct ReviewTarget {
     pub repository: GitHubRepoKey,
     pub worktree: PathBuf,
     pub pull_request: Arc<PullRequest>,
-}
-
-/// A checkout always starts from the exact commit shown by the review. The
-/// private fetch ref can move when another window refreshes the same PR.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckoutTarget {
-    pub repository: PathBuf,
-    pub number: u64,
-    pub head: crate::repository::Oid,
-    pub pull_request: Option<PullRequestKey>,
-    pub head_ref_name: String,
-    pub head_repository: Option<GitHubRepoKey>,
-}
-
-impl CheckoutTarget {
-    /// A caller without a forge identity can still request a local commit checkout.
-    pub fn read_only(repository: PathBuf, number: u64, head: crate::repository::Oid) -> Self {
-        Self {
-            repository,
-            number,
-            head,
-            pull_request: None,
-            head_ref_name: String::new(),
-            head_repository: None,
-        }
-    }
-
-    pub fn suggested_branch(&self) -> String {
-        if self.head_ref_name.is_empty() {
-            format!("pr/{}", self.number)
-        } else {
-            self.head_ref_name.clone()
-        }
-    }
 }
 
 /// Whether a file's local viewed mark matches GitHub's.
@@ -866,10 +835,6 @@ pub struct State {
     unavailable_link: Option<Url>,
     discussion: discussion_ui::DiscussionState,
     existing_checkout: checkout_ui::Confirmation,
-    /// The device a device window's review runs on. Checking a pull request
-    /// out works this computer's worktrees, so the pane says where to do it
-    /// instead of offering it.
-    checkout_device: Option<String>,
     /// Whether the shell merges pull requests, so the review offers it.
     merges: bool,
     /// The steward queue, where the shell has one.
@@ -1211,7 +1176,6 @@ impl State {
             unavailable_link: None,
             discussion: discussion_ui::DiscussionState::default(),
             existing_checkout: checkout_ui::Confirmation::default(),
-            checkout_device: None,
             merges: false,
             steward: None,
             steward_menu: None,
@@ -1470,39 +1434,6 @@ impl State {
         self.notice = Some(format!("Could not prepare PR checkout. {error}"));
     }
 
-    /// Reviews on `device`, which can't yet check a pull request out into a
-    /// worktree: Check out pull request is then unavailable, and says how
-    /// to check it out on the device instead.
-    pub fn set_checkout_device(&mut self, device: Option<String>) {
-        self.checkout_device = device;
-    }
-
-    /// How to check out the pull request on the review's device, when the
-    /// pane can't, as Check out pull request's tooltip says it.
-    pub fn checkout_guidance(&self) -> Option<String> {
-        self.guidance_for(self.target.as_ref()?.pull_request.number)
-    }
-
-    fn guidance_for(&self, number: u64) -> Option<String> {
-        let device = self.checkout_device.as_deref()?;
-        Some(format!(
-            "Checking out isn't available in a device window yet. \
-             Run \"gh pr checkout {number}\" in a terminal on {device}."
-        ))
-    }
-
-    /// Shows how to check out pull request `number` on the device as the
-    /// pane's notice, for a checkout asked for other than by its button.
-    /// Whether one was shown.
-    pub fn report_checkout_guidance(&mut self, number: u64) -> bool {
-        let guidance = self.guidance_for(number);
-        let shown = guidance.is_some();
-        if shown {
-            self.notice = guidance;
-        }
-        shown
-    }
-
     /// The pane's notice, as text.
     pub fn notice_text(&self) -> Option<&str> {
         self.notice.as_deref()
@@ -1727,9 +1658,29 @@ impl State {
         action: Action,
         runtime: &mut crate::repository_widget::RepositoryRuntime,
     ) -> (ActionTask, AppliedRepositoryEffects) {
-        let task = self.update(action);
+        // Back goes to another file or version than the one this would mark.
+        let task = if matches!(action, Action::MarkViewedAndAdvance) && self.is_left_in(runtime) {
+            self.notice = Some(
+                "The diff on screen isn’t the one under review. Choose a file to go back to it."
+                    .into(),
+            );
+            ActionTask::none()
+        } else {
+            self.update(action)
+        };
         let applied = self.apply_repository_effects(card, runtime);
         (task, applied)
+    }
+
+    /// Whether `runtime` shows another file or version than the selected one,
+    /// which hasn't just changed.
+    fn is_left_in(&self, runtime: &crate::repository_widget::RepositoryRuntime) -> bool {
+        let (Some(selected), Some(shown)) = (&self.selected, runtime.selected_path()) else {
+            return false;
+        };
+        self.context.is_some()
+            && !self.opening_waits
+            && (selected.as_path() != shown || !self.is_current(runtime.selected_diff_basis()))
     }
 
     /// Takes the effects accumulated since the last drain, oldest first.
@@ -2183,13 +2134,6 @@ impl State {
                 if self.context.is_none() {
                     return ActionTask::none();
                 }
-                if self.opening_waits {
-                    // What is on the screen isn't what would be marked.
-                    self.notice = Some(
-                        "This file changed, and what is new in it is still being read.".into(),
-                    );
-                    return ActionTask::none();
-                }
                 let Some(index) = self
                     .selected
                     .as_ref()
@@ -2200,6 +2144,9 @@ impl State {
                 if self.files[index].sync == ViewedSync::Unknown {
                     self.notice = Some("Viewed state is still loading. Wait for the remaining files, then try again.".into());
                     self.pages.hydrate_all = true;
+                    return ActionTask::none();
+                }
+                if self.refuses_unread(&[index]) {
                     return ActionTask::none();
                 }
                 let task = self.set_viewed(vec![index], true);
@@ -2239,11 +2186,6 @@ impl State {
                 ActionTask::none()
             }
             Action::Checkout => {
-                if let Some(number) = self.target.as_ref().map(|t| t.pull_request.number)
-                    && self.report_checkout_guidance(number)
-                {
-                    return ActionTask::none();
-                }
                 if !self.refreshing
                     && !self.existing_checkout.busy()
                     && let (Some(target), Some(context), Some(range)) =
@@ -3060,9 +3002,12 @@ impl State {
         // The base branch moving on by itself changes neither what is compared
         // nor what was seen.
         let version = viewed::Version::of(&loaded.range);
-        if self.range.as_ref().map(viewed::Version::of) != Some(version)
-            || !self.seen.is_of(&loaded.context.viewer)
-        {
+        // What the open file is compared with was another account's.
+        let other_viewer = self.range.is_some() && !self.seen.is_of(&loaded.context.viewer);
+        if other_viewer {
+            self.show_whole.clear();
+        }
+        if other_viewer || self.range.as_ref().map(viewed::Version::of) != Some(version) {
             self.updated.clear();
             self.before_mark.clear();
             self.comparisons = viewed::Comparisons::default();
@@ -3146,12 +3091,13 @@ impl State {
         }
         if let Some(selected) = self.selected.clone() {
             match self.file_index(&selected) {
-                Some(index) if basis_changed || self.opening_waits => {
+                Some(index) if basis_changed || other_viewer || self.opening_waits => {
                     self.open_when_compared(index)
                 }
                 Some(_) => {}
                 None => {
                     self.selected = None;
+                    self.opening_waits = false;
                     self.effects.push(Effect::CloseFile);
                 }
             }
@@ -3402,18 +3348,15 @@ impl State {
         })
         .center(Length::Fixed(ROW_ICON_WIDTH))
         .into();
-        let checkout = match self.checkout_guidance() {
-            Some(guidance) => icon_button(Icon::Branch, guidance).focus_stop(),
-            None => icon_button(Icon::Branch, "Check out pull request").on_press_maybe(
-                (!modal_open
-                    && !busy
-                    && !preparing_checkout
-                    && !self.existing_checkout.busy()
-                    && self.context.is_some()
-                    && self.range.is_some())
-                .then(|| self.fenced(Action::Checkout)),
-            ),
-        };
+        let checkout = icon_button(Icon::Branch, "Check out pull request").on_press_maybe(
+            (!modal_open
+                && !busy
+                && !preparing_checkout
+                && !self.existing_checkout.busy()
+                && self.context.is_some()
+                && self.range.is_some())
+            .then(|| self.fenced(Action::Checkout)),
+        );
         let mut controls: Vec<Element<'_, Action>> = first.into_iter().collect();
         controls.extend(self.steward_control(modal_open));
         controls.extend([

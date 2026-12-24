@@ -261,9 +261,12 @@ its rows are shared widgets with no names of their own (cagents #9687).
 `menu_items` now names each row it makes and `Tree::named` names a custom one;
 `ContextMenu::open_menus` lists the menus open now with their rows' names,
 states and bounds. cagents' menu surface makes its accessibility nodes from it.
+`ContextMenu::activation` is the message a row sends, for the surface to publish
+when a screen reader chooses that row's node.
 
 `interaction::context_menu::tests::an_open_menu_reads_as_a_menu_of_its_items`
-in `crates/cagents-ui-kit` covers it.
+and `a_reader_chooses_an_item_of_an_open_menu` in `crates/cagents-ui-kit` cover
+it.
 
 # Applications hear that Tab moved the focus
 
@@ -300,3 +303,14 @@ shared between slots") could share neither it nor any crate built on it, which
 is every UI crate. Debug builds now embed the translations as release builds
 do, with `debug-embed`. `deterministic-timestamps` leaves out the files'
 modification times, which differ between checkouts and which nothing reads.
+
+# A hidden field's menu copies nothing
+
+`text_input` refused Ctrl+C and Ctrl+X while its value was hidden, but its
+context menu still offered Copy and Cut, which put the value itself on the
+clipboard. `TextInput::selected_text` now answers `None` for a hidden field, and
+the Wayland popup asks it too instead of reading the selection itself, so
+neither menu offers them. A field showing its value copies as before.
+
+`ui_controls::editable::tests::a_hidden_fields_menu_has_nothing_to_copy` in
+`crates/cagents-ui-kit` covers it.

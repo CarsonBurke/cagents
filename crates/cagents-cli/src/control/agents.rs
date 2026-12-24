@@ -7,7 +7,8 @@ use cagents::control::transcript_output::{ARRIVED, PLACED_IN, PlacedIn};
 use cagents::{
     agent_execution::{
         Accepted, Agent, Authority, Control, Destination, HostedSession, Operation, Placement,
-        ProviderExit, Reply, Run, Spec, State, Submit, Summary, Surface, Target,
+        ProviderExit, Reply, Run, Spec, State, Submit, Summary, Surface,
+        TAKEN_OVER_AFTER_INTERRUPTION, Target,
         directory::{Member, Scope, UsageLimit},
     },
     model::{AgentId, RunId},
@@ -246,10 +247,12 @@ pub(super) fn state_label(state: cagents::agent_execution::State) -> &'static st
 }
 
 /// A compact row for an agent, separate from the full record printed by `agent status`. `created_at` is in Unix seconds.
+/// `taken_over` is whether a person took it over after its run was interrupted.
 fn summary_row(
     summary: &Summary,
     projects: &[ModelProject],
     stopped: &[AgentLost],
+    taken_over: bool,
     detail: Detail,
 ) -> Value {
     use super::fields::{Row, seconds, word};
@@ -270,6 +273,7 @@ fn summary_row(
         .put("model", &agent.spec.model)
         .put("account", &agent.spec.account)
         .put("state", word(summary.state))
+        .put("taken_over", taken_over)
         .put("run", summary.run)
         .put("stopped", stopped_note(summary, stopped))
         .put(
@@ -510,6 +514,32 @@ fn with_second_line(lines: &str, line: &str) -> String {
         Some((head, rest)) => format!("{head}\n{line}\n{rest}"),
         None => format!("{lines}\n{line}"),
     }
+}
+
+/// Whether the run of `status` was interrupted and a person then took its
+/// agent over.
+fn taken_over(status: &ObservedStatus) -> bool {
+    status.run.state == State::Interrupted
+        && status
+            .run
+            .result
+            .diagnostic
+            .as_deref()
+            .is_some_and(|said| said.starts_with(TAKEN_OVER_AFTER_INTERRUPTION))
+}
+
+/// Names the listed agents whose interrupted work a person may have gone on
+/// with, so their owner doesn't start it again unawares.
+fn taken_over_note(agents: &[String]) -> Option<String> {
+    let (them, their) = match agents {
+        [] => return None,
+        [_] => ("it", "its chat"),
+        _ => ("them", "their chats"),
+    };
+    Some(format!(
+        "A person took over {} and may have had {them} carry on with the interrupted work. Check {their} before starting that work again.",
+        agents.join(", ")
+    ))
 }
 
 /// How long naming an accepted run may wait on the agent list.
@@ -1763,11 +1793,32 @@ pub(super) fn execute_with_context(
             if unknown {
                 human = format!("{human}\n{STOPPED_UNKNOWN}");
             }
+            // The listing alone doesn't say that a person took an agent over,
+            // only the interrupted run's own status does.
+            let taken_over: Vec<AgentId> = summaries
+                .iter()
+                .filter(|summary| summary.state == State::Interrupted)
+                .map(|summary| summary.agent.id)
+                .filter(|agent| {
+                    session
+                        .call(Operation::Status(*agent))
+                        .and_then(status_reply)
+                        .is_ok_and(|status| taken_over(&status))
+                })
+                .collect();
+            let handles = Handles::among(&summaries, &[]);
+            let names: Vec<_> = taken_over.iter().map(|agent| handles.name(agent)).collect();
+            if let Some(note) = taken_over_note(&names) {
+                human.push_str(&format!("\n\n{note}"));
+            }
             // Each agent's whole record is `agent status`'s to print.
             let detail = Detail::of(&fields);
             let rows = summaries
                 .iter()
-                .map(|summary| summary_row(summary, &projects, &stopped, detail))
+                .map(|summary| {
+                    let taken_over = taken_over.contains(&summary.agent.id);
+                    summary_row(summary, &projects, &stopped, taken_over, detail)
+                })
                 .collect();
             let mut data = match detail {
                 Detail::Sparse => json!({ "agents": rows }),

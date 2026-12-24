@@ -443,9 +443,33 @@ impl Sender {
 }
 
 impl State {
+    /// Whether the selected file waits to open and is one of these, as what
+    /// is on the screen then isn't what would be marked.
+    pub(super) fn refuses_unread(&mut self, indices: &[usize]) -> bool {
+        let refused = self.opening_waits
+            && self
+                .selected
+                .as_ref()
+                .and_then(|path| self.file_index(path))
+                .is_some_and(|index| indices.contains(&index));
+        if refused {
+            self.notice =
+                Some("This file changed, and what is new in it is still being read.".into());
+        }
+        refused
+    }
+
+    /// Whether the selected file waits to open on what is new in it.
+    pub fn waits_to_open(&self) -> bool {
+        self.opening_waits
+    }
+
     /// Marks files at once and sends the marks in bounded batches, each of
     /// which reports its own answer.
     pub(super) fn set_viewed(&mut self, indices: Vec<usize>, viewed: bool) -> ActionTask {
+        if viewed && self.refuses_unread(&indices) {
+            return ActionTask::none();
+        }
         if indices
             .iter()
             .any(|index| self.files[*index].sync == ViewedSync::Unknown)
@@ -916,8 +940,10 @@ impl State {
                     "Changed since you viewed it, by the base branch too. These are all of its changes.",
                 )
             } else if compared.head.contains(&file.entry.path) {
-                // Only the comment being written on an old line is in the way.
-                None
+                // Without the comment being written on an old line it can.
+                self.writes_on_old_line_of(&file.entry.path).then_some(
+                    "Changed since you viewed it. Your comment is on a line that only all of its changes have.",
+                )
             } else {
                 Some(UNKNOWN)
             };
@@ -1221,6 +1247,51 @@ mod tests {
             assert_eq!(!state.comparisons.running.is_empty(), asked);
             answer(&mut state, None);
         }
+    }
+
+    #[test]
+    fn a_file_waiting_to_open_is_not_marked_and_stops_waiting_when_it_goes() {
+        let (mut state, _) = state();
+        open_with(&mut state, at("a", &[("a.rs", Viewed), ("b.rs", Unviewed)]));
+        select(&mut state, "a.rs");
+        finish_load(
+            &mut state,
+            at("d", &[("a.rs", Dismissed), ("b.rs", Unviewed)]),
+        );
+        assert!(state.waits_to_open());
+        drop(state.update(Action::ToggleViewed(path("a.rs"))));
+        assert!(state.viewed.is_idle());
+        assert!(!state.files[0].viewed);
+        assert!(
+            state
+                .notice
+                .as_ref()
+                .is_some_and(|said| said.contains("still being read"))
+        );
+        drop(state.update(Action::ToggleViewed(path("b.rs"))));
+        assert!(state.files[1].viewed, "another file can be marked");
+
+        finish_load(&mut state, at("e", &[("b.rs", Unviewed)]));
+        assert_eq!(state.selected, None);
+        assert!(!state.waits_to_open());
+        assert!(matches!(
+            state.take_effects().as_slice(),
+            [.., Effect::CloseFile]
+        ));
+    }
+
+    #[test]
+    fn another_account_does_not_keep_what_the_first_one_viewed_on_screen() {
+        let (mut state, _) = state();
+        open_with(&mut state, at("a", &[("a.rs", Viewed)]));
+        push(&mut state, &[("a.rs", Dismissed)], &["a.rs"], &[]);
+        assert_eq!(select(&mut state, "a.rs"), Some(oid("a")));
+        let mut other = at("d", &[("a.rs", Unviewed)]);
+        other.context.viewer = "other-account".into();
+        finish_load(&mut state, other);
+        assert_eq!(opened_since(&mut state), None);
+        let whole = state.range.as_ref().unwrap().basis();
+        assert_eq!(state.shown_part(Path::new("a.rs"), &whole), None);
     }
 
     #[test]

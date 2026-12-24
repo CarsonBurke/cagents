@@ -372,7 +372,11 @@ impl Standing {
                 if firing.started_ms.is_none()
                     && (firing.state == FiringState::Skipped || unwanted && !sent)
                 {
-                    Self::Back { note }
+                    // One skipped says why by its reason alone.
+                    let why = || Some(firing.skip.as_ref()?.why().trim_end_matches('.').into());
+                    Self::Back {
+                        note: note.or_else(why),
+                    }
                 } else {
                     let note = note.or_else(|| {
                         (firing.state == FiringState::Cancelled)

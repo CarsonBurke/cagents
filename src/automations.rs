@@ -386,6 +386,11 @@ pub struct RunDetail {
     /// The chat belongs to the workspace after interactive takeover.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat_detached: bool,
+    /// The prompt its agent was sent, once it was: the automation's
+    /// instructions with whatever the run was about filled in. Absent from
+    /// a daemon that doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

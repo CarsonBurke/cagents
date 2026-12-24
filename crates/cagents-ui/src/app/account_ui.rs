@@ -30,28 +30,6 @@ static NEXT_ACCOUNT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 use super::*;
 
-/// Where a provider says how to install its CLI.
-pub(super) fn install_url(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Claude => "https://code.claude.com/docs/en/setup",
-        Provider::Codex => "https://developers.openai.com/codex/cli/",
-        Provider::Omp => "https://github.com/can1357/oh-my-pi",
-        Provider::Antigravity => "https://antigravity.google/docs/cli/install",
-        Provider::Muse => "https://dev.meta.ai/docs/muse-code",
-    }
-}
-
-/// The command each provider publishes for installing its CLI on Linux and
-/// macOS, for the person to run themselves.
-pub(super) fn install_command(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Claude => "curl -fsSL https://claude.ai/install.sh | bash",
-        Provider::Codex => "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
-        Provider::Omp => "curl -fsSL https://omp.sh/install | sh",
-        Provider::Antigravity => "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-        Provider::Muse => "curl -fsSL https://dev.meta.ai/install.sh | bash",
-    }
-}
 #[cfg(test)]
 use cagents_ui_accounts::probe::Request;
 use cagents_ui_accounts::probe::{
@@ -77,6 +55,8 @@ use crate::settings::AccountUsageDisplay;
 mod actions;
 mod address_display;
 mod forecast;
+mod installs;
+pub(super) use installs::InstallEnd;
 mod readiness;
 pub(super) mod resets;
 mod sign_in_return;
@@ -154,15 +134,6 @@ pub(super) fn account_popover_width() -> f32 {
     crate::ui_controls::scrolling_width(POPOVER_WIDTH)
 }
 
-/// Whom a read of the accounts and their CLIs answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Discovery {
-    Asked,
-    /// The start page looks for an agent being installed again and again. A
-    /// look that fails is followed by another, so it says nothing.
-    Watching,
-}
-
 pub(super) struct State {
     address_display: AddressDisplay,
     accounts: Vec<AccountState>,
@@ -172,8 +143,12 @@ pub(super) struct State {
     installed_provisional: bool,
     /// Local metadata reads are superseded independently of usage probes.
     discovery_generation: u64,
-    /// The read `discovery_generation` counts, until it answers.
-    discovery_running: Option<Discovery>,
+    /// Whether the read `discovery_generation` counts has yet to answer.
+    discovery_running: bool,
+    /// Whether that read's last answer was that it couldn't be done.
+    discovery_failed: bool,
+    /// The installs whose tab is open in this window.
+    installs: Vec<installs::Install>,
     /// Ordinary probes wait for the refocused window to read shared usage.
     focus_discovery_pending: bool,
     /// Explicit refresh intent survives coalesced discovery; the owner still
@@ -325,6 +300,31 @@ impl State {
                 state.probe.initialize_presence(installed);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn looking_for_test(&self) -> bool {
+        self.discovery_running
+    }
+
+    /// Answers the look under way: whether `provider` is installed.
+    #[cfg(test)]
+    pub(in crate::app) fn found_for_test(&mut self, provider: Provider, found: bool) {
+        self.set_cli_for_test(provider, found);
+        self.discovery_running = false;
+    }
+
+    /// Answers the look under way: it couldn't be done.
+    #[cfg(test)]
+    pub(in crate::app) fn look_failed_for_test(&mut self) {
+        self.discovery_running = false;
+        self.discovery_failed = true;
+    }
+
+    /// Leaves the open installs to be found, as after a restart.
+    #[cfg(test)]
+    pub(in crate::app) fn forget_installs_for_test(&mut self) {
+        self.installs.clear();
     }
 
     /// `provider`'s own account as it is while its home doesn't exist.
@@ -491,7 +491,9 @@ impl State {
             installed: BTreeMap::new(),
             installed_provisional: false,
             discovery_generation: 0,
-            discovery_running: None,
+            discovery_running: false,
+            discovery_failed: false,
+            installs: Vec::new(),
             focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
             registry,
@@ -2209,7 +2211,10 @@ pub enum Action {
     /// The conversation a sign-in led back to shows what sends its message
     /// again, or `None` where something else holds the keyboard.
     SendAgainShown(Option<CardId>),
+    /// Installs a provider's CLI, in a terminal that shows it.
     Install(Provider),
+    /// The CLI that `CardId`'s terminal installed was found.
+    Installed(CardId),
     Tick,
     /// Moves the clock while an agent on the start page is being checked, so
     /// a check that takes too long stops reading as one.

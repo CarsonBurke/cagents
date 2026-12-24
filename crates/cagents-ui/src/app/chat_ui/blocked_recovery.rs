@@ -294,7 +294,9 @@ impl Cagents {
         // asks before discarding it. A close that discards it keeps nothing
         // for a reopened card (see `kept_draft`).
         (runtime.start_blocked.is_some()
-            && (!runtime.composer.text().trim().is_empty() || !runtime.attachments.is_empty()))
+            && (!runtime.composer.text().trim().is_empty()
+                || !runtime.attachments.is_empty()
+                || !runtime.history.set_aside().is_empty()))
         .then_some(runtime.session.id)
     }
 
@@ -602,7 +604,7 @@ impl Cagents {
         // Closing discards what the card kept unsent, so it is shown, and can
         // be copied, before the button that discards it.
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
-            let text = runtime.unsent_text();
+            let text = runtime.unsent_drafts_text();
             if !text.trim().is_empty() {
                 rows.push(
                     widget::column::with_children(vec![

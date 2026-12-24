@@ -1824,7 +1824,9 @@ impl State {
                 if drafting {
                     if let Some(composer) = &self.discussion.composer {
                         let mut editor =
-                            text_editor::TextEditor::new(&composer.content).height(100);
+                            crate::ui_controls::field::editor("Review comment", &composer.content)
+                                .placeholder("Leave a review comment…")
+                                .height(100);
                         if !self.holds(cache::Sent::Composer) {
                             editor = editor.on_action(Action::Composer);
                         }

@@ -319,7 +319,14 @@ pub(in crate::host) fn record_agent_search_path(launch: &mut chat::Launch) {
     if launch.recipe.unset_environment.contains("PATH") {
         return;
     }
-    let path = daemon_shell_search_path(None, true).and_then(|shell| {
+    let shell = daemon_shell_search_path(None, true);
+    // Without the shell's word, a path already chosen for it stands.
+    if crate::account::probe::shell_search_path().is_none()
+        && launch.recipe.environment.contains_key("PATH")
+    {
+        return;
+    }
+    let path = shell.and_then(|shell| {
         let launcher = launch.recipe.environment.get("PATH").map(String::as_str);
         crate::account::probe::login_path::merge_provider_path(None, launcher, &shell)
     });
@@ -337,7 +344,7 @@ pub(in crate::host) fn record_agent_search_path(launch: &mut chat::Launch) {
 pub(in crate::host) fn record_agent_login_path(
     launch: &mut chat::Launch,
 ) -> Result<(), ProtocolError> {
-    let Some(login) = crate::account::probe::shell_search_path() else {
+    let Some(login) = crate::account::probe::current_search_path() else {
         return Ok(());
     };
     let materialized = prepare_native_process_launch(
