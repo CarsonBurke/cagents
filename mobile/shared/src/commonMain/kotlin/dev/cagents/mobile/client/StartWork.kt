@@ -686,14 +686,16 @@ data class StartChoices(
         // Each says why a default isn't what was chosen for new chats, until the person chooses here,
         // or that what they chose here is gone, as once the computer has read its models again.
         val agentGone = provider != null && agent != null && agent.id != provider
-        val replaced = if (agentGone) listOf("The agent you chose isn't offered here now.") else listOfNotNull(
-            options.defaultProviderReplaced.takeIf { agent != named && agent?.id == options.defaultProvider },
-            offer.modelReplaced.takeIf { chosenModel == null }
-                ?: "The model you chose isn't offered here now.".takeIf { model != null && model.model != DEFAULT_ALIAS && chosenModel?.model != model.model },
-            offer.permissionModeReplaced.takeIf { picked == null }
-                ?: "The permissions you chose aren't offered here now.".takeIf { permissionMode != null && picked == null },
-            "The account you chose isn't offered here now.".takeIf { this.account != null && account?.id != this.account },
+        val gone = listOfNotNull(
+            "model".takeIf { model != null && model.model != DEFAULT_ALIAS && chosenModel?.model != model.model && offer.modelReplaced == null },
+            "permissions".takeIf { permissionMode != null && picked == null && offer.permissionModeReplaced == null },
+            "account".takeIf { this.account != null && account?.id != this.account },
         )
+        val replaced = listOfNotNull(
+            options.defaultProviderReplaced.takeIf { agent != named && agent?.id == options.defaultProvider },
+            offer.modelReplaced.takeIf { chosenModel == null },
+            offer.permissionModeReplaced.takeIf { picked == null },
+        ) + (if (agentGone) listOf("agent") else gone).map { "The $it you chose ${if (it == "permissions") "aren't" else "isn't"} offered here now." }
         val checkout = when (checkout) {
             CheckoutChoice.Main -> CheckoutChoice.Main
             is CheckoutChoice.Worktree -> checkout.takeIf { it.name in options.worktrees } ?: CheckoutChoice.Main
