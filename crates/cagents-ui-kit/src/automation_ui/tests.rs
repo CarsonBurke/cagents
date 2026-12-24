@@ -8046,6 +8046,21 @@ fn a_permission_saved_by_another_name_is_shown_as_what_it_allows() {
     assert!(!choices.contains(&"manual".to_owned()));
 }
 
+/// With no permission chosen, Codex's agents read only, which the others' may
+/// not.
+#[test]
+fn an_unset_permission_says_that_codex_only_reads() {
+    let effect = |provider| permission_effect(provider, None, "then");
+    assert_eq!(
+        effect(Provider::Codex),
+        "Reads files without changing them, unless Codex's own settings allow more. A run that has to ask stops until you answer it, then."
+    );
+    assert_eq!(
+        effect(Provider::Claude),
+        "What Claude Code's own settings allow. A run that has to ask stops until you answer it, then."
+    );
+}
+
 /// A placeholder pressed right after a word is one of its own; after an
 /// opening bracket or a "#" it belongs to that.
 #[test]

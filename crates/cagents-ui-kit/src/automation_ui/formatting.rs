@@ -195,6 +195,10 @@ pub(super) fn while_asking(stewards: bool, merges: bool) -> &'static str {
 /// becomes of it when it has to ask, and `meanwhile` of the runs after it.
 pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhile: &str) -> String {
     let allows = match mode {
+        // Codex reads only until something chooses more.
+        None if provider == Provider::Codex => {
+            "Reads files without changing them, unless Codex's own settings allow more".to_owned()
+        }
         None => format!("What {}'s own settings allow", provider.label()),
         Some(mode) => match (provider, mode) {
             (Provider::Codex, "never" | "on-request" | "on-failure" | "untrusted") => {
