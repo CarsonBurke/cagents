@@ -17,6 +17,7 @@ mod browser_cdp;
 mod candidates;
 mod chat;
 mod chat_activity;
+mod checkout_watch;
 mod client;
 mod commands;
 mod control_gate;
@@ -66,6 +67,7 @@ mod user_fixture;
 mod wake;
 mod work;
 mod workspace;
+mod worktree_creation;
 mod worktree_removal;
 
 use std::{

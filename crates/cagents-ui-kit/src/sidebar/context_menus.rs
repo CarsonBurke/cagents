@@ -116,8 +116,8 @@ fn project_menu_icon(command: &ProjectCommand) -> Icon {
 }
 
 /// What a window's project and checkout menus can offer beyond the row
-/// itself: this computer's external editors, and the device the window
-/// works on, if it isn't this computer.
+/// itself: the external editors that open its files, and the device the
+/// window works on, if it isn't this computer.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ProjectMenus<'a> {
     pub(super) editors: &'a [SidebarEditor],
@@ -126,39 +126,10 @@ pub(super) struct ProjectMenus<'a> {
     pub(super) primary: bool,
 }
 
-/// The commands a device window's menu offers for a project row
-/// (`worktree_id` `None`) or a checkout row, alone or as one of several
-/// selected rows. The app checks that its device routing runs every one.
-pub fn device_menu_commands(
-    project_id: ProjectId,
-    worktree_id: Option<WorktreeId>,
-    device: &str,
-) -> Vec<ProjectCommand> {
-    [None, Some(2)]
-        .into_iter()
-        .flat_map(|selection_count| {
-            project_menu_commands(
-                project_id,
-                worktree_id,
-                true,
-                true,
-                ProjectMenus {
-                    editors: &[],
-                    device: Some(device),
-                    primary: false,
-                },
-                selection_count,
-            )
-        })
-        .map(|(_, _, command)| command)
-        .collect()
-}
-
 /// The commands a project or checkout row's menu lists, before grouping.
 /// A device window lists only what runs on the device, and says where: its
-/// files open in cagents' own browser, its GitHub commands use the device's
-/// gh, and this computer's editors are left out rather than offered as dead
-/// ends.
+/// files open in cagents' own browser, and its GitHub commands use the
+/// device's gh.
 pub(super) fn project_menu_commands(
     project_id: ProjectId,
     worktree_id: Option<WorktreeId>,
@@ -167,7 +138,6 @@ pub(super) fn project_menu_commands(
     menus: ProjectMenus<'_>,
     selection_count: Option<usize>,
 ) -> Vec<(String, Option<icon::Handle>, ProjectCommand)> {
-    let local = menus.device.is_none();
     let mut commands = vec![
         (
             match menus.device {
@@ -213,8 +183,7 @@ pub(super) fn project_menu_commands(
             ProjectCommand::ResetSidebarOrder,
         ));
     }
-    // Editors run on this computer, so a device window has none to offer.
-    commands.extend(menus.editors.iter().filter(|_| local).map(|editor| {
+    commands.extend(menus.editors.iter().map(|editor| {
         (
             editor.open_label(),
             Some(editor_icon(editor)),
@@ -491,7 +460,7 @@ impl widget::menu::Action for FileContextCommand<'_> {
 }
 
 /// What a file row's menu can offer beyond copying its path: the host's
-/// willingness to mutate the working tree, this computer's external editors,
+/// willingness to mutate the working tree, the external editors that open it,
 /// and the device the window works on, if it isn't this computer.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct FileMenus<'a> {
@@ -504,12 +473,7 @@ impl<'a> FileMenus<'a> {
     pub(super) fn of(model: &'a SidebarModel) -> Self {
         let device = model.device.as_deref();
         Self {
-            // Editors run on this computer, so a device's files have none.
-            editors: if device.is_some() {
-                &[]
-            } else {
-                &model.external_editors
-            },
+            editors: &model.external_editors,
             file_management: device.is_none()
                 && model.file_management
                 && matches!(model.data_state, SidebarDataState::Ready),

@@ -861,7 +861,7 @@ impl Cagents {
                 }
                 self.open_file_in_editor(
                     key.canonical_path.join(path.as_path()),
-                    None,
+                    crate::external_editor::Item::File(None),
                     editor_id,
                 )
             }

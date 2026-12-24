@@ -89,10 +89,11 @@ impl Cagents {
                         self.update_device(device_ui::Action::ChooseProject),
                     );
                 }
-                // Project and worktree management reads this computer's
+                // The rest of project management reads this computer's
                 // Git; a device's is in Device files. A repository pane's
-                // actions pass, since the pane works on the device's files.
-                Message::ProjectUi(_) | Message::SubmitWorktree => {
+                // actions pass, since the pane works on the device's files,
+                // and so does the worktree dialog, which asks the device.
+                Message::ProjectUi(_) => {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
                         "Manage a device's projects and worktrees from the device menu",
@@ -839,6 +840,9 @@ impl Cagents {
                 task
             }
             Message::Repository(RepositoryAction::OpenExternal { card, editor_id }) => {
+                if self.refuse_card_elsewhere(card) {
+                    return Task::none();
+                }
                 let target = match self.cards.get(&card) {
                     Some(CardRuntime::Repository(runtime)) if runtime.can_open_external() => {
                         runtime.selected_path().map(|path| {
@@ -851,7 +855,11 @@ impl Cagents {
                     _ => None,
                 };
                 target.map_or_else(Task::none, |(path, caret)| {
-                    self.open_file_in_editor(path, caret, editor_id)
+                    self.open_file_in_editor(
+                        path,
+                        crate::external_editor::Item::File(caret),
+                        editor_id,
+                    )
                 })
             }
             Message::Repository(RepositoryAction::StageSelected { card, stage }) => {
@@ -2191,6 +2199,7 @@ impl Cagents {
                     activation,
                 ])
             }
+            Message::ActivateNotice { notice, token } => self.open_device_notice(notice, token),
             Message::OpenBrowserFromPage(url) => self.add_browser(url),
             #[cfg(target_os = "linux")]
             Message::OpenPageWindow {
@@ -2543,13 +2552,16 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Message::WorktreeSetupLoaded {
-                project_id,
-                repository,
-                result,
-            } => {
-                self.finish_worktree_setup_load(project_id, repository, result);
-                Task::none()
+            Message::DeviceWorktreeLost {
+                operation,
+                generation,
+                reason,
+            } => self.lose_device_worktree(operation, generation, &reason),
+            Message::DeviceWorktreesListed { settled, result } => {
+                self.restore_device_worktrees(settled, result)
+            }
+            Message::WorktreeProjectLoaded { dialog, result } => {
+                self.finish_worktree_project_load(dialog, result.map(|project| *project))
             }
             Message::ToggleWorktreeSetupSkip => {
                 if let Some(dialog) = &mut self.dialogs.worktree {
@@ -2559,11 +2571,11 @@ impl Cagents {
             }
             Message::TrustWorktreeSetup => self.trust_worktree_setup(),
             Message::WorktreeSetupTrusted {
-                project_id,
+                dialog,
                 fingerprint,
                 result,
             } => {
-                self.finish_worktree_setup_trust(project_id, fingerprint, result);
+                self.finish_worktree_setup_trust(dialog, fingerprint, result);
                 Task::none()
             }
             Message::WorktreeSetupPrepared { worktree, result } => {
@@ -2614,6 +2626,13 @@ impl Cagents {
                 worktree,
                 warnings,
             } => {
+                if crate::device::is_remote() {
+                    return self.enter_created_device_worktree(
+                        project_id,
+                        worktree.path,
+                        &warnings,
+                    );
+                }
                 if let Some(session) = &self.session {
                     session.save_worktrees([WorktreeState {
                         id: worktree.id,
@@ -3276,6 +3295,7 @@ impl Cagents {
                 // rather than at the probe's next turn.
                 if answered_again {
                     self.device_ui.probe.returned(Instant::now());
+                    self.device_transcripts_returned();
                 }
                 // A project that lost its connection waits on the outage the
                 // banner now names, rather than offering Try again.
@@ -3287,9 +3307,14 @@ impl Cagents {
                 // while it is away, they wait for it and look again now and
                 // then.
                 let rejoin = self.terminal_daemon_health_changed(answered_again);
-                // And the closed panes' terminals it still owes a release.
+                // And the closed panes' terminals it still owes a release, and
+                // the saved ones it couldn't be asked about.
                 let rejoin = if answered_again {
-                    Task::batch([rejoin, self.release_owed_terminals()])
+                    Task::batch([
+                        rejoin,
+                        self.release_owed_terminals(),
+                        self.recheck_unavailable_saved_terminals(),
+                    ])
                 } else {
                     rejoin
                 };
@@ -3309,7 +3334,8 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([inspection, confirmation, reattach, rejoin, panes])
+                let release = self.check_device_release();
+                Task::batch([inspection, confirmation, reattach, rejoin, panes, release])
             }
             Message::AcknowledgeSessionRecovery => {
                 if let Some(health) = &mut self.save_health {

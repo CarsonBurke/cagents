@@ -328,6 +328,22 @@ pub fn recreate_outdated(device: Option<&str>) -> String {
             .to_owned(),
     }
 }
+
+/// What a window says when the daemon it works with predates what was asked
+/// of it. `cannot` follows "runs an older cagents that". Without a device,
+/// the daemon is this computer's, older than this window.
+pub fn device_outdated(device: Option<&str>, cannot: &str) -> String {
+    match device {
+        Some(device) => format!(
+            "{device} runs an older cagents that {cannot}. Run `cagents device update {device}`."
+        ),
+        None => format!(
+            "This computer's cagents service is older than this window and {cannot}. Restart \
+             cagents."
+        ),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub name: String,
@@ -950,11 +966,12 @@ fn read(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<String,
 /// The text the device's editor reads `bytes` as, or why it can't edit them.
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn decode_editor_text(bytes: Vec<u8>) -> Result<String, String> {
-    if bytes.len() as u64 > MAX_TEXT_BYTES {
-        return Err(ReadRefusal::TooLarge.message().into());
-    }
+    // First, since no size would make it text.
     if bytes.contains(&0) {
         return Err(ReadRefusal::Binary.message().into());
+    }
+    if bytes.len() as u64 > MAX_TEXT_BYTES {
+        return Err(ReadRefusal::TooLarge.message().into());
     }
     String::from_utf8(bytes).map_err(|_| ReadRefusal::NotUtf8.message().into())
 }
@@ -2680,6 +2697,57 @@ pub enum Unanswered {
     Unreached(String),
 }
 
+#[cfg(feature = "ui")]
+impl From<Unanswered> for String {
+    fn from(error: Unanswered) -> Self {
+        let (Unanswered::Outdated(message)
+        | Unanswered::Refused(message)
+        | Unanswered::Unreached(message)) = error;
+        message
+    }
+}
+
+#[cfg(feature = "ui")]
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Outdated(message) | Self::Refused(message) | Self::Unreached(message)) = self;
+        formatter.write_str(message)
+    }
+}
+
+/// Asks the selected daemon for a named operation on a connection of its own,
+/// which `cancel` closes. `cannot` is what a daemon without the operation
+/// can't do, as [`device_outdated`] says it.
+#[cfg(feature = "ui")]
+pub(crate) fn request_named<R: crate::terminal_ipc::named::Operation>(
+    request: R,
+    within: std::time::Duration,
+    cancel: &crate::process::CancellationToken,
+    cannot: &str,
+) -> Result<R::Reply, Unanswered> {
+    let mut client = connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        read_failure,
+    )
+    .map_err(|error| Unanswered::Unreached(error.to_string()))?;
+    match client.request_named_unless(request, std::time::Instant::now() + within, cancel) {
+        Ok(Some(reply)) => Ok(reply),
+        Ok(None) => Err(Unanswered::Outdated(device_outdated(
+            crate::device::selected().map(|device| device.name.as_str()),
+            cannot,
+        ))),
+        Err(crate::control::ControlError::Remote {
+            code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+            message,
+            ..
+        }) => Err(Unanswered::Refused(message)),
+        Err(error) => Err(Unanswered::Unreached(read_failure(error).to_string())),
+    }
+}
+
 /// [`request_for_reader`] for an operation appended at protocol `since`. An
 /// older daemon could not decode it, so it is not sent, and the error is
 /// what `outdated` says for the device's name, or for none when the daemon
@@ -2736,6 +2804,15 @@ pub fn request_unless_busy(operation: Operation) -> Result<Reply, crate::control
 /// whose handshake proved it ready.
 fn ready_client() -> Result<crate::control::ControlClient, ReadyError> {
     crate::terminal::connect_ready_daemon()
+        .map(|ready| ready.client)
+        .map_err(|error| ready_error(error, crate::device::is_remote()))
+}
+
+/// [`ready_client`] for an action a person asked for, on the selected
+/// device's explicit-action transport.
+#[cfg(feature = "ui")]
+fn ready_client_for_explicit_action() -> Result<crate::control::ControlClient, ReadyError> {
+    crate::terminal::connect_ready_daemon_for_explicit_action()
         .map(|ready| ready.client)
         .map_err(|error| ready_error(error, crate::device::is_remote()))
 }

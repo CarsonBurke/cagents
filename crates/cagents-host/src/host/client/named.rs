@@ -3,23 +3,24 @@
 use super::*;
 use crate::terminal_ipc::named::{
     AccountModels, AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow,
-    AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane,
-    AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
-    AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
-    CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
-    ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply, ChatLatest,
-    ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
+    AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide, AttendedSideReply,
+    AutomationJson, AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply,
+    AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems,
+    CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
+    ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
+    ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
     ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
     CheckoutChannel, HostedChat, InterruptAgent, LimitWaits, MergePullRequest,
     MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
     Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
-    Recorded, RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
-    ResolveExistingChat, RoutingUsage, SessionListing, SessionListingV2, StartAgent,
-    StartAgentReply, StartAttached, StartAttachedReply, StewardQueue, StewardQueueReply,
-    TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
+    SearchFiles, SessionListing, SessionListingV2, ShowDeviceNotices, ShowDeviceNoticesReply,
+    StartAgent, StartAgentReply, StartAttached, StartAttachedReply, StewardQueue,
+    StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
+    UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
+    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -267,6 +268,21 @@ fn dispatch(
         Some(crate::worktree_deletion::Request::CAPABILITY) => {
             worktrees::delete(host, client_id, frame, proof)
         }
+        Some(WorktreeCreation::CAPABILITY) => {
+            let WorktreeCreation(request) = payload::<WorktreeCreation>(frame)?;
+            let answer = worktree_creation::answer(host, client_id, stream, &request)?;
+            reply::<WorktreeCreation>(frame, proof, answer, Vec::new())
+        }
+        Some(WatchFiles::CAPABILITY) => {
+            let WatchFiles(request) = payload::<WatchFiles>(frame)?;
+            let answer = device_files::watch(host, client_id, stream, &request)?;
+            reply::<WatchFiles>(frame, proof, answer, Vec::new())
+        }
+        Some(SearchFiles::CAPABILITY) => {
+            let SearchFiles(request) = payload::<SearchFiles>(frame)?;
+            let answer = device_files::search(host, client_id, stream, &request)?;
+            reply::<SearchFiles>(frame, proof, answer, Vec::new())
+        }
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
         }
@@ -294,6 +310,32 @@ fn dispatch(
             device::phone_access(host, client_id, frame, proof)
         }
         Some(PhoneWatching::CAPABILITY) => device::phone_watching(host, client_id, frame, proof),
+        Some(PresentNotices::CAPABILITY) => {
+            let offer = payload::<PresentNotices>(frame)?;
+            let notices = present_notices(host, client_id, offer)?;
+            reply::<PresentNotices>(frame, proof, PresentNoticesReply { notices }, Vec::new())
+        }
+        Some(AttendedSide::CAPABILITY) => {
+            let AttendedSide { used } = payload::<AttendedSide>(frame)?;
+            super::super::agent_execution::terminals::admit_person_only(
+                host,
+                client_id,
+                super::super::agent_execution::terminals::Guardrail::Attention,
+            )?;
+            let side = host.services().notifications().and_then(|notifications| {
+                if let Some(used) = used {
+                    let ago = std::time::Duration::from_millis(used.ms_ago);
+                    notifications.window_used(&used.window, ago);
+                }
+                notifications.attended()
+            });
+            reply::<AttendedSide>(frame, proof, AttendedSideReply { side }, Vec::new())
+        }
+        Some(ShowDeviceNotices::CAPABILITY) => {
+            let request = payload::<ShowDeviceNotices>(frame)?;
+            let shown = show_device_notices(host, client_id, request)?;
+            reply::<ShowDeviceNotices>(frame, proof, shown, Vec::new())
+        }
         _ => Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
             "this connection did not negotiate the requested named operation",
@@ -627,6 +669,131 @@ fn report_phone_watching(
     host.phone_watch()
         .report(client_id, report.phone, report.watching);
     Ok(())
+}
+
+/// Admitted as a window's notification watch is: the person's alone, since
+/// where a notice goes decides whether they see an agent's request.
+fn present_notices(
+    host: &SharedHost,
+    client_id: ClientId,
+    offer: PresentNotices,
+) -> Result<Vec<crate::terminal_ipc::named::CarriedNotice>, ProtocolError> {
+    super::super::agent_execution::terminals::admit_person_only(
+        host,
+        client_id,
+        super::super::agent_execution::terminals::Guardrail::Attention,
+    )?;
+    let preferences = offer
+        .preferences
+        .as_deref()
+        .map(serde_json::from_str::<crate::notifications::Preferences>)
+        .transpose()
+        .map_err(|error| {
+            ProtocolError::new(
+                ProtocolErrorCode::InvalidRequest,
+                format!("Invalid notification preferences: {error}"),
+                false,
+            )
+        })?;
+    let notifications = host.services().notifications().ok_or_else(|| {
+        ProtocolError::new(
+            ProtocolErrorCode::NotAdmitted,
+            "this daemon has no notification service",
+            true,
+        )
+    })?;
+    let offered = super::super::notifications::presenters::Offered {
+        window: offer.window,
+        idle: std::time::Duration::from_millis(offer.idle_ms),
+        preferences,
+        posted: offer.posted,
+        declined: offer.declined,
+    };
+    let notices = notifications.present(client_id, offered).ok_or_else(|| {
+        ProtocolError::new(
+            ProtocolErrorCode::NotAdmitted,
+            "this daemon is still reading its notifications",
+            true,
+        )
+    })?;
+    Ok(notices
+        .iter()
+        .filter_map(crate::terminal_ipc::named::CarriedNotice::new)
+        .collect())
+}
+
+/// Puts a device's notices on this desktop, or says why it can't. The
+/// person's alone, as every notice that isn't an agent's own work is.
+fn show_device_notices(
+    host: &SharedHost,
+    client_id: ClientId,
+    request: ShowDeviceNotices,
+) -> Result<ShowDeviceNoticesReply, ProtocolError> {
+    super::super::agent_execution::terminals::admit_person_only(
+        host,
+        client_id,
+        super::super::agent_execution::terminals::Guardrail::Attention,
+    )?;
+    let invalid =
+        |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+    crate::device::validate_name(&request.device).map_err(|error| invalid(error.to_string()))?;
+    crate::instance::validate_window_slot(&request.window)
+        .map_err(|error| invalid(error.to_string()))?;
+    let limit = crate::terminal_ipc::named::MAX_CARRIED_NOTICES;
+    if request.notices.len() > limit || request.posted.len() > limit {
+        return Err(invalid(format!(
+            "a device may show at most {limit} notices at once"
+        )));
+    }
+    let unavailable = |problem: String| ShowDeviceNoticesReply {
+        problem: Some(problem),
+        declined: Vec::new(),
+    };
+    let Some(notifications) = host.services().notifications() else {
+        return Ok(unavailable(
+            "The background service here can't show notifications".into(),
+        ));
+    };
+    let mut unreadable = Vec::new();
+    let notices = request
+        .notices
+        .into_iter()
+        .filter_map(|notice| {
+            let event = notice.event();
+            if event.is_none() {
+                unreadable.push(notice.id);
+            }
+            Some((notice.id, event?))
+        })
+        .collect();
+    let answer = notifications.show_device_notices(
+        client_id,
+        super::super::notifications::device_notices::Claim {
+            device: request.device,
+            window: request.window,
+            notices,
+        },
+        &request.posted,
+    );
+    // Only this connection waits for the desktop.
+    Ok(
+        match answer.recv_timeout(crate::notifications::TEST_TIMEOUT) {
+            Ok(Ok(mut declined)) => {
+                declined.append(&mut unreadable);
+                ShowDeviceNoticesReply {
+                    problem: None,
+                    declined,
+                }
+            }
+            Ok(Err(problem)) => unavailable(problem),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                unavailable("This computer's desktop did not answer in time".into())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                unavailable("This computer's notification service stopped".into())
+            }
+        },
+    )
 }
 
 /// Admitted as a baseline request that acts on one conversation and stays

@@ -30,8 +30,8 @@ impl RepositoryRuntime {
     }
 
     /// Whether this pane's files are on another computer, a device window's
-    /// device, so that what only this computer has (a language server, an
-    /// external editor, crash-recovery custody) does not apply to them.
+    /// device, so that what only this computer has (a language server,
+    /// crash-recovery custody) does not apply to them.
     pub fn files_on_device(&self) -> bool {
         !self.host.is_local()
     }
@@ -4596,7 +4596,7 @@ impl RepositoryRuntime {
     }
 
     pub fn can_open_external(&self) -> bool {
-        !self.standalone && self.selected.is_some() && !self.is_saving() && self.host.is_local()
+        !self.standalone && self.selected.is_some() && !self.is_saving()
     }
 
     /// Whether the open buffer reads as Markdown, by its name, its content or

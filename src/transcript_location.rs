@@ -17,6 +17,8 @@ use crate::model::{TerminalId, TranscriptLocationReceipt, TranscriptMetadata};
 pub enum Unavailable {
     #[error("Current transcript evidence is unavailable")]
     MetadataMissing,
+    #[error("The device can't be reached, so its transcript folder can't open")]
+    DeviceUnreachable,
     #[error("The transcript is not in safe private storage")]
     UnsafeStorage,
     #[error("The transcript location has changed")]
