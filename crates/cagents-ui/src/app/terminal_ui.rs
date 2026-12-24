@@ -452,6 +452,31 @@ mod tests {
     }
 
     #[test]
+    fn a_search_starts_at_the_newest_match_in_view_or_above_it() {
+        let found = |row| crate::terminal::SearchMatch {
+            start_row: row,
+            start_column: 0,
+            end_row: row,
+            end_column: 6,
+        };
+        let matches = [found(110), found(150), found(150), found(190)];
+        // Rows are named from the terminal's start, 100 of which are gone.
+        let view = |offset| crate::terminal::ScrollSnapshot {
+            total: 100,
+            offset,
+            len: 20,
+            pruned: 100,
+            ..Default::default()
+        };
+        assert_eq!(nearest_match(&matches, view(80)), 3);
+        assert_eq!(nearest_match(&matches, view(60)), 2);
+        assert_eq!(nearest_match(&matches, view(30)), 0);
+        assert_eq!(nearest_match(&matches, view(31)), 2);
+        assert_eq!(nearest_match(&matches[3..], view(0)), 0);
+        assert_eq!(nearest_match(&[], view(0)), 0);
+    }
+
+    #[test]
     fn live_find_refresh_consumes_its_timer_while_the_terminal_is_reconnecting() {
         let mut app = super::super::tests::context_inspector_test_app(false);
         let card = CardId::new();
@@ -841,6 +866,18 @@ mod tests {
         assert!(state.context.is_none());
         assert!(state.paste.is_none());
     }
+}
+
+/// The match a search starts at: the newest one in view or above it, as a
+/// terminal is read from its end, or else the first one below.
+fn nearest_match(
+    matches: &[crate::terminal::SearchMatch],
+    scroll: crate::terminal::ScrollSnapshot,
+) -> usize {
+    let below = scroll.top().saturating_add(scroll.len);
+    matches
+        .partition_point(|found| found.start_row < below)
+        .saturating_sub(1)
 }
 
 /// Shows the row a match starts on, which may have moved since it was found.
@@ -1561,6 +1598,10 @@ impl Cagents {
         if !find.open || find.request != request || find.query != query {
             return;
         }
+        let handle = match self.cards.get(&card) {
+            Some(CardRuntime::Terminal(handle)) => Some(handle),
+            _ => None,
+        };
         let previous = find.matches.get(find.selected).copied();
         let background = std::mem::take(&mut find.background_results);
         let selected = background
@@ -1572,17 +1613,19 @@ impl Cagents {
                 if background {
                     find.selected.min(matches.len().saturating_sub(1))
                 } else {
-                    0
+                    handle.map_or(0, |handle| {
+                        nearest_match(&matches, handle.snapshot().scroll)
+                    })
                 }
             });
         find.matches = matches.into();
         find.selected = selected;
         find.truncated = truncated;
         if !background
-            && let Some(first) = find.matches.first()
-            && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card)
+            && let Some(found) = find.matches.get(selected)
+            && let Some(handle) = handle
         {
-            scroll_to_match(handle, *first);
+            scroll_to_match(handle, *found);
         }
     }
 
