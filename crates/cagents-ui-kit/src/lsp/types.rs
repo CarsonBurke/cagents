@@ -553,6 +553,13 @@ pub enum LspEvent {
         kind: LocationKind,
         items: Vec<LspLocation>,
     },
+    /// Edits that lay the document out, each addressed against the text the
+    /// request was made for. None overlap.
+    Formatting {
+        request: LspRequestId,
+        doc: LspDocumentId,
+        edits: Vec<LspTextEdit>,
+    },
     Status {
         doc: LspDocumentId,
         status: LspStatus,
@@ -561,6 +568,13 @@ pub enum LspEvent {
     Progress {
         doc: LspDocumentId,
         progress: LspProgress,
+        delivery: LspDelivery,
+    },
+    /// The server had an error to show the person, such as a workspace it
+    /// couldn't load.
+    ServerMessage {
+        doc: LspDocumentId,
+        text: String,
         delivery: LspDelivery,
     },
     /// A request produced no usable answer. Superseded requests report
@@ -590,8 +604,10 @@ impl LspEvent {
             | Self::Completion { doc, .. }
             | Self::Hover { doc, .. }
             | Self::Locations { doc, .. }
+            | Self::Formatting { doc, .. }
             | Self::Status { doc, .. }
             | Self::Progress { doc, .. }
+            | Self::ServerMessage { doc, .. }
             | Self::RequestFailed { doc, .. }
             | Self::DocumentDesynced { doc, .. } => *doc,
         }
@@ -627,6 +643,8 @@ pub enum LspError {
     UnrepresentablePath(String),
     #[error("the server replied with an error: {0}")]
     Protocol(String),
+    #[error("the language server doesn't offer this")]
+    Unsupported,
     #[error("superseded by a newer request")]
     Cancelled,
     /// The server dropped the request because the document changed while it

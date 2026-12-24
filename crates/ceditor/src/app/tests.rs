@@ -3925,22 +3925,22 @@ fn control_space_is_the_completion_chord() {
 
     // A modifier-held space carries no text, so the physical code is the
     // only reliable signal; the character form is the fallback.
-    assert!(is_completion_chord(
+    assert!(cagents_ui_kit::interaction::completion_chord(
         &Key::Character("x".into()),
         Physical::Code(Code::Space),
         Modifiers::CTRL
     ));
-    assert!(is_completion_chord(
+    assert!(cagents_ui_kit::interaction::completion_chord(
         &Key::Character(" ".into()),
         Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
         Modifiers::CTRL
     ));
-    assert!(!is_completion_chord(
+    assert!(!cagents_ui_kit::interaction::completion_chord(
         &Key::Character(" ".into()),
         Physical::Code(Code::Space),
         Modifiers::empty()
     ));
-    assert!(!is_completion_chord(
+    assert!(!cagents_ui_kit::interaction::completion_chord(
         &Key::Named(Named::Enter),
         Physical::Code(Code::Enter),
         Modifiers::CTRL
