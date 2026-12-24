@@ -1469,8 +1469,8 @@ pub(super) fn learn_saved_chat_pane_identity(
 /// Whether `shown` is `saved` without the conversation ID it can safely take
 /// from it. A running Claude conversation can be cleared under the same
 /// process, so its saved ID may name one the person left. An automation's run
-/// whose process has ended is only read again, from the transcript of the
-/// conversation its agent holds.
+/// that nobody prompted, whose process has ended, is only read again, from the
+/// transcript of the conversation its agent holds.
 fn restores_identity(
     db: &Connection,
     shown: &crate::chat::Session,
@@ -1492,7 +1492,8 @@ fn restores_identity(
     ) && matches!(
         &agent.session,
         Some(crate::agent_execution::HostedSession::Chat(bound)) if bound == saved
-    ) && super::execution::process_ended(db, agent.id)?)
+    ) && super::execution::process_ended(db, agent.id)?
+        && !super::execution::agent_is_interactive_in(db, agent.id)?)
 }
 
 /// Keeps the conversation ID a window's write would take from a chat pane.
