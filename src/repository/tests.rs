@@ -2767,6 +2767,7 @@ fn a_successful_push_reports_the_pushed_commit() {
         success(b""),
         success(b"/origin\n"),
         success(b"To /origin\n*\trefs/heads/feature:refs/heads/feature\t[new branch]\nDone\n"),
+        success(b""),
         success(format!("{}\n", oid(4)).as_bytes()),
         success(format!("{}\n", oid(4)).as_bytes()),
         success(b"origin\0"),
@@ -3210,6 +3211,8 @@ fn failed_push_destination_capture_preserves_definitive_results_and_refuses_reco
                 success(b""),
                 success(format!("{}\n", oid(4)).as_bytes()),
                 success(format!("{}\n", oid(4)).as_bytes()),
+                success(b"origin\0"),
+                success(b"refs/heads/feature\0"),
             ]);
         }
         let service = fake_service(responses);
@@ -3222,7 +3225,7 @@ fn failed_push_destination_capture_preserves_definitive_results_and_refuses_reco
             matches!(outcome, PushOutcome::OutcomeUnknown { .. })
         });
         let commands = service.executor.commands.lock().unwrap();
-        assert_eq!(commands.len(), if definite_success { 9 } else { 6 });
+        assert_eq!(commands.len(), if definite_success { 11 } else { 6 });
         assert!(
             commands[5]
                 .arguments
