@@ -56,11 +56,11 @@ are listed there too, if there are any.
   disturbing existing sessions. Selecting a worktree restores its panes;
   selecting it again does not create another terminal.
 - **Open folder** also accepts folders without Git. Click a project's row to
-  open it. Once it has a channel or an open pane, the row folds and unfolds
-  instead. To open the project itself then, use the Worktrees pane: the row with
-  the house for a repository, or **Project folder** for a folder without Git.
-  The Files panel
-  lists children as you expand directories; Git actions appear only for Git
+  open it. Once something is listed under it, the row folds and unfolds instead:
+  a channel or an open pane for a repository, a channel for a folder without Git.
+  To open the project itself then, use the Worktrees pane: the row with the house
+  for a repository, or **Project folder** for a folder without Git. The Files
+  panel lists children as you expand directories; Git actions appear only for Git
   projects. Folder projects survive restarts. If you later run `git init`,
   remove and reopen the project to enable Git features; existing open folder
   projects keep their identity and channels. `cagents project open PATH` and

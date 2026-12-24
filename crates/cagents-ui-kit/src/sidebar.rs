@@ -3823,6 +3823,19 @@ impl NavigationListState {
         self.worktree_display(project).shows_checkouts()
     }
 
+    /// What the list draws under `project`'s heading besides its channels,
+    /// and so whether pressing the heading has anything to fold. A
+    /// repository's open pane always has a row there, its own or its
+    /// checkout's. A folder's has one only where the Attention list names it.
+    fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
+        navigation::Listed {
+            checkouts: self.shows_checkouts(project.id),
+            panes: project.kind == ProjectKind::Git
+                || (self.filter == SidebarFilter::Attention
+                    && project.panes.iter().any(|card| self.lists_card(card))),
+        }
+    }
+
     /// Whether any project's pane rows may be drawn, and so which of them
     /// is current matters to the list.
     fn draws_pane_rows(&self) -> bool {
