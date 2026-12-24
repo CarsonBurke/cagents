@@ -3817,6 +3817,55 @@ fn frozen_viewport_keeps_the_row_of_an_unresolved_absolute_anchor() {
 }
 
 #[test]
+fn a_view_goes_from_prompt_to_prompt() {
+    use super::super::ipc::TerminalScroll;
+
+    let (mut worker, _) = capture_worker();
+    let rows = worker.current_size.rows;
+    let mut output = String::new();
+    for command in 0..3 {
+        output += &format!("\x1b]133;A\x07$ \x1b]133;B\x07run {command}\r\n\x1b]133;C\x07");
+        output += &format!("output of {command}\r\n").repeat(usize::from(rows) * 2);
+        output += "\x1b]133;D;0\x07";
+    }
+    worker.process_output(output.into_bytes());
+    let block = u64::from(rows) * 2 + 1;
+    let bottom = read_worker_viewport(&mut worker, None, rows, false);
+    let maximum = bottom.scroll.max_offset();
+
+    let mut view = None;
+    let mut go = |worker: &mut _, presses: &[i64]| {
+        for prompts in presses {
+            view = ViewportAnchor::for_scroll(
+                view.as_deref(),
+                TerminalScroll::Prompts(*prompts),
+                maximum,
+                None,
+            )
+            .map(Arc::new);
+        }
+        let anchor = view.as_ref().unwrap();
+        read_anchored_viewport(worker, anchor, rows).scroll.offset
+    };
+    assert_eq!(go(&mut worker, &[-1]), block * 2);
+    // Presses between two frames each count.
+    assert_eq!(go(&mut worker, &[-1, -1]), 0);
+    assert_eq!(go(&mut worker, &[-1]), 0, "there is no earlier one");
+    assert_eq!(go(&mut worker, &[1]), block);
+    assert_eq!(go(&mut worker, &[1]), block * 2);
+    assert_eq!(
+        go(&mut worker, &[1]),
+        maximum,
+        "past the last is the bottom"
+    );
+    assert!(view.unwrap().follows());
+    // The grid's own view was only lent.
+    let after = read_worker_viewport(&mut worker, None, rows, false);
+    assert_eq!(after.scroll.offset, maximum);
+    worker.run();
+}
+
+#[test]
 fn frozen_viewport_clamps_a_pending_relative_target_in_omitted_history() {
     let (mut worker, events) = capture_worker();
     let rows = 1;

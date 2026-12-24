@@ -1562,7 +1562,7 @@ impl Worker {
                         }
                         let rows = rows.unwrap_or(base.rows);
                         self.viewport_anchors
-                            .resolve(&self.terminal, &position, rows)
+                            .resolve(&mut self.terminal, &position, rows)
                             .and_then(|offset| {
                                 visual::capture_viewport(
                                     &self.terminal,
@@ -2363,7 +2363,7 @@ impl Worker {
             let rows = request.rows.unwrap_or(base.rows);
             let result = self
                 .viewport_anchors
-                .resolve(&self.terminal, &request.position, rows)
+                .resolve(&mut self.terminal, &request.position, rows)
                 .and_then(|offset| {
                     self.viewport_cache.capture(
                         &self.terminal,

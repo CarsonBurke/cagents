@@ -2702,6 +2702,10 @@ it, and provider session storage remains the source for resumed history.
 - **Ctrl+Shift+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
   navigate matches; the search controls can match case. The current match has
   a stronger highlight than the other matches.
+- **Shift+PageUp** and **Shift+PageDown** scroll by a page, **Shift+Home** and
+  **Shift+End** to either end. **Ctrl+Shift+PageUp** and **Ctrl+Shift+PageDown**
+  go to the previous and next command, in a shell that marks its prompts: fish
+  does so by itself, other shells with their OSC 133 integration.
 - Right-click for copy, paste, select all, clear scrollback and link actions.
   **Shift+Insert** pastes. A multiline paste asks before sending commands to a
   shell unless bracketed paste is active; the confirmation can be disabled in
