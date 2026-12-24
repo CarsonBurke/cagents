@@ -1921,3 +1921,99 @@ fn stopped_notification_journal_keeps_no_run_receipt_and_scheduler_control_progr
     );
 }
 include!("history_tests.rs");
+
+/// A run that waited before this daemon adopted it sends no observation that
+/// it does, and one that failed to show it isn't repeated.
+#[test]
+fn a_tick_shows_a_background_run_already_waiting() {
+    use crate::{
+        agent_execution::{HostedSession, Update},
+        automations::Visibility,
+        model::{BootId, CardId, HostIncarnation, HostSessionId, HostSessionProof, TerminalId},
+    };
+    let (_directory, host, handle, automation) = manual_precheck_fixture();
+    let registry = &handle.0.registry;
+    let (card, run) = {
+        let mut registry = registry.lock().unwrap();
+        let mut definition = automation.definition.clone();
+        definition.visibility = Some(Visibility::Headless);
+        definition.precheck = None;
+        let automation = registry
+            .edit_automation(
+                automation.id,
+                automation.revision,
+                definition,
+                110,
+                crate::automations::DirectoryIdentity {
+                    device: 1,
+                    inode: 1,
+                },
+            )
+            .unwrap();
+        let accepted = registry
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                200,
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        let mut session = crate::chat::fresh_session(
+            crate::agent::Provider::Claude,
+            TerminalId::new(),
+            accepted.agent.spec.target.directory.clone(),
+            &crate::account::Account::system(crate::agent::Provider::Claude),
+        )
+        .unwrap();
+        session.proof = Some(HostSessionProof {
+            host_session_id: HostSessionId::new("waiting-fixture"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("host"),
+        });
+        registry
+            .bind_agent(accepted.agent.id, None, HostedSession::Chat(session))
+            .unwrap();
+        let started = registry
+            .update_agent_run(
+                accepted.run.id,
+                accepted.run.revision,
+                Update::Started {
+                    provider_key: "fixture-turn".into(),
+                },
+                210,
+            )
+            .unwrap();
+        registry
+            .update_agent_run(started.id, started.revision, Update::Waiting, 220)
+            .unwrap();
+        (CardId::from_uuid(accepted.agent.id.as_uuid()), started.id)
+    };
+    let panes = || {
+        registry
+            .lock()
+            .unwrap()
+            .pane_view(card)
+            .unwrap()
+            .map_or(0, |view| view.panes.len())
+    };
+    assert_eq!(panes(), 0);
+    handle.tick(&host).unwrap();
+    assert_eq!(panes(), 1);
+    handle.tick(&host).unwrap();
+    assert_eq!(panes(), 1);
+    assert!(
+        !registry
+            .lock()
+            .unwrap()
+            .show_waiting_automation_run(run)
+            .unwrap()
+    );
+}
