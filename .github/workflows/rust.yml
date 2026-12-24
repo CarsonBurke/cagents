@@ -121,14 +121,6 @@ jobs:
           sudo tar -xJf "$RUNNER_TEMP/fish.tar.xz" --no-same-owner -C /usr/bin fish
           sudo usermod --shell /usr/bin/fish "$USER"
 
-      - name: Install the pinned Zig
-        if: steps.plan.outputs.needed == 'true' && matrix.lane == 'host'
-        run: |
-          curl --proto '=https' -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
-          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
-          printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
-
       # The UI's tests lay out text in the fonts its machines have, and measure it.
       - name: Install the fonts the UI's tests lay text out in
         if: steps.plan.outputs.needed == 'true' && matrix.lane == 'ui'
@@ -190,6 +182,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I -B scripts/rust-ci warm ${{ matrix.lane }}
+
+      # ziglang.org can take two minutes to send it, so it stays with the build
+      # output, and the checksum decides whether that is the one to use.
+      - name: Install the pinned Zig
+        if: steps.plan.outputs.needed == 'true' && matrix.lane == 'host'
+        run: |
+          archive=target/zig.tar.xz
+          verified() { echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $archive" | sha256sum --check --strict; }
+          if ! [ -f "$archive" ] || ! verified; then
+            mkdir -p target
+            curl --proto '=https' -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$archive"
+            verified
+          fi
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
 
       # A job that reaches its own limit ends cancelled, which reads as a run
       # nobody needed. A step that does fails the job, and main's issue says so.

@@ -2,6 +2,7 @@
 """Contracts for scripts/rust-ci and the workflow that runs it; nothing here compiles Rust."""
 import contextlib
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 import os
@@ -715,7 +716,29 @@ class Workflow(unittest.TestCase):
         pinned = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]["zig"]
         script = step_script("Install the pinned Zig")
         self.assertEqual(set(re.findall(r"\d+\.\d+\.\d+", script)), {pinned})
-        self.assertRegex(script, r'"[0-9a-f]{64}  \$RUNNER_TEMP/zig\.tar\.xz" \| sha256sum --check --strict\n')
+        self.assertRegex(script, r'"[0-9a-f]{64}  \$archive" \| sha256sum --check --strict;')
+
+    def test_zig_is_downloaded_only_without_the_one_the_output_kept(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
+            root = Path(scratch)
+            (root / "bin").mkdir()
+            for name, body in (("curl", 'for path; do :; done; echo "$SENT" > "$path"; echo >> "$RUNNER_TEMP/downloads"'),
+                               ("tar", "exit 0")):
+                (root / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+                (root / "bin" / name).chmod(0o755)
+            good = hashlib.sha256(b"zig\n").hexdigest()
+            script = re.sub(r"[0-9a-f]{64}", good, step_script("Install the pinned Zig"))
+
+            def install(sent):
+                (root / "downloads").unlink(missing_ok=True)
+                result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", script], cwd=root, capture_output=True, text=True,
+                                        env={"PATH": f"{root}/bin:{os.environ['PATH']}", "RUNNER_TEMP": scratch, "SENT": sent,
+                                             "GITHUB_PATH": str(root / "path")})
+                return result.returncode == 0, (root / "downloads").exists()
+
+            self.assertEqual(install("another"), (False, True), "one with another checksum was taken")
+            self.assertEqual(install("zig"), (True, True), "the wrong one it kept was not replaced")
+            self.assertEqual(install("another"), (True, False), "it was downloaded again")
 
     def test_a_download_the_server_refuses_for_a_moment_is_tried_again(self):
         downloads = [line for line in WORKFLOW.splitlines() if line.strip().startswith("curl ")]
