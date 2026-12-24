@@ -214,7 +214,10 @@ impl Cagents {
             *offscreen_keyboard = None;
             self.handoff_pane_keyboard(card, widget::Id::new(TOOLBAR_FOCUS_ID))
         } else {
-            iced::widget::operation::focus(self.card_keyboard_focus(card)).map(cosmic::Action::App)
+            let control = self
+                .candidates_row_for_keys(card)
+                .unwrap_or_else(|| self.card_keyboard_focus(card));
+            iced::widget::operation::focus(control).map(cosmic::Action::App)
         };
         Task::batch([claim, focus])
     }
@@ -251,7 +254,7 @@ impl Cagents {
         before_focus: Option<Message>,
     ) -> Task<Message> {
         workspace_widget::focus_unless_held_outside(
-            [self.workspace_scroll_id.clone(), chrome_ui::tabs_id()],
+            [self.workspace_scroll_id.clone(), chrome_ui::tab_strip_id()],
             target,
             held_outside,
             before_focus,
@@ -264,7 +267,8 @@ impl Cagents {
     /// selected, a terminal - keeps it; a press anywhere else in a chat,
     /// terminal or editor puts the keyboard in that pane's own control,
     /// with the draft and caret as they were. So does one in a browser whose
-    /// page waits on a dialog, which only its own controls answer.
+    /// page waits on a dialog, which only its own controls answer, or that
+    /// shows a PDF, whose own buttons take no focus.
     pub(super) fn focus_pane_keyboard_after_press(&mut self, card: CardId) -> Task<Message> {
         self.end_sign_in_return();
         let has_control = match self.cards.get(&card) {
@@ -272,7 +276,9 @@ impl Cagents {
                 true
             }
             #[cfg(target_os = "linux")]
-            Some(CardRuntime::Browser(browser)) => browser.dialog.is_some(),
+            Some(CardRuntime::Browser(browser)) => {
+                browser.dialog.is_some() || self.browser_pdf(card).is_some()
+            }
             _ => false,
         };
         if !has_control || !self.card_holds_keyboard(card) {
@@ -677,6 +683,7 @@ impl Cagents {
                 key,
                 physical_key,
                 modifiers,
+                repeat,
                 ..
             } = &event
             && settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo())
@@ -686,6 +693,16 @@ impl Cagents {
             && !self.pane_content_inputs_blocked(card)
             && let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card)
         {
+            // A diff's header offers the file's staging, and the chord does
+            // what that button does.
+            // Held down it would go on through files nobody has read, and
+            // where the header offers nothing there is nothing to do.
+            if runtime.shows_diff() {
+                if *repeat || !self.finishes_file(card) {
+                    return (Task::none(), Projection::Unchanged);
+                }
+                return (self.finish_review_file(card), Projection::Full);
+            }
             let stage = runtime.selected_staging_selection(true).is_some();
             if stage || runtime.selected_staging_selection(false).is_some() {
                 return (
@@ -1028,7 +1045,10 @@ impl Cagents {
                 )
             }
             None => match (!captured)
-                .then(|| self.type_into_chat_input(&event))
+                .then(|| {
+                    self.type_into_chat_input(&event)
+                        .or_else(|| self.type_into_answer(&event))
+                })
                 .flatten()
             {
                 Some(typed) => (typed, Projection::Full),
@@ -1052,22 +1072,7 @@ impl Cagents {
         &mut self,
         event: &keyboard::Event,
     ) -> Option<Task<Message>> {
-        let keyboard::Event::KeyPressed {
-            text: Some(text),
-            modifiers,
-            ..
-        } = event
-        else {
-            return None;
-        };
-        if modifiers.control()
-            || modifiers.alt()
-            || modifiers.logo()
-            || text.is_empty()
-            || text.chars().any(char::is_control)
-        {
-            return None;
-        }
+        let text = typed(event)?;
         let card = self.composing_card()?;
         if !self.chat_input_drawn(card) || !self.card_holds_keyboard(card) {
             return None;
@@ -1096,6 +1101,43 @@ impl Cagents {
             iced::widget::operation::focus(card_control_id(card, "chat-composer"))
                 .map(cosmic::Action::App),
         );
+        Some(Task::batch(tasks))
+    }
+
+    /// The same for a pull request pane on a description: what is typed there
+    /// goes into the box beneath, which answers it. A space alone begins
+    /// nothing.
+    pub(super) fn type_into_answer(&mut self, event: &keyboard::Event) -> Option<Task<Message>> {
+        let text = typed(event)?;
+        let card = self.workspace.focused()?;
+        if !self.card_holds_keyboard(card) {
+            return None;
+        }
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+            return None;
+        };
+        let answer = pane.review.answer_id()?.clone();
+        // One typed right after a word, before the box has the keyboard, is
+        // part of it.
+        if text.trim().is_empty() && pane.review.answer_is_empty() {
+            return None;
+        }
+        let mut tasks: Vec<Task<Message>> = text
+            .chars()
+            .map(|character| {
+                self.apply_pull_request_review(
+                    card,
+                    pull_request_review::Action::Discussion(
+                        pull_request_review::discussion_ui::Action::CommentBox(
+                            iced::widget::text_editor::Action::Edit(
+                                iced::widget::text_editor::Edit::Insert(character),
+                            ),
+                        ),
+                    ),
+                )
+            })
+            .collect();
+        tasks.push(iced::widget::operation::focus(answer).map(cosmic::Action::App));
         Some(Task::batch(tasks))
     }
 
@@ -1147,13 +1189,21 @@ impl Cagents {
                     .diff_focus_target(card)
                     .unwrap_or_else(|| self.card_header_widget_id(card)),
             },
+            Some(CardRuntime::PullRequests(pane))
+                if pane.review.selected().is_some() && pane.runtime.find_is_shown() =>
+            {
+                repository_widget::find_focus_id(card)
+            }
             // A page that waits on a dialog takes no typing, and its dialog
-            // the keys that answer it.
+            // the keys that answer it. A PDF shown in its place scrolls.
             #[cfg(target_os = "linux")]
-            Some(CardRuntime::Browser(browser)) => browser.dialog.as_ref().map_or_else(
-                || self.card_header_widget_id(card),
-                |asked| browser_dialog::focus_id(card, asked),
-            ),
+            Some(CardRuntime::Browser(browser)) => match &browser.dialog {
+                Some(asked) => browser_dialog::focus_id(card, asked),
+                None => self.browser_pdf(card).map_or_else(
+                    || self.card_header_widget_id(card),
+                    |(_, pages)| pages.focus_id(),
+                ),
+            },
             // Arriving at settings means looking for one, so the keyboard
             // lands in its search field.
             Some(CardRuntime::Settings) => crate::settings_widgets::search_id(),
@@ -1169,6 +1219,20 @@ impl Cagents {
             _ => self.card_header_widget_id(card),
         }
     }
+}
+
+/// What a key press types, unless it is part of a chord.
+fn typed(event: &keyboard::Event) -> Option<&str> {
+    let keyboard::Event::KeyPressed {
+        text: Some(text),
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let chord = modifiers.control() || modifiers.alt() || modifiers.logo();
+    (!chord && !text.is_empty() && !text.chars().any(char::is_control)).then_some(text.as_str())
 }
 
 #[cfg(test)]

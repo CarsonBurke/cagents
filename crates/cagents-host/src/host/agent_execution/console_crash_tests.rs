@@ -4,8 +4,8 @@ use super::{EXECUTION_CLIENT, SharedRegistry, consoles, mailbox::Courier, proces
 use crate::{
     agent::Provider,
     agent_execution::{
-        Agent, Authority, Destination, Operation, Run, Spec, State, Submit, Surface, Target,
-        same_terminal_process,
+        Agent, Authority, Destination, HostedSession, Operation, Run, Spec, State, Submit, Surface,
+        Target, same_terminal_process,
     },
     chat::{Session, runtime::Handle},
     daemon::HostLease,
@@ -531,6 +531,106 @@ fn an_agent_that_moved_to_another_account_keeps_a_console_through_a_killed_daemo
         daemon = Daemon::start(&fixture.root, next);
     }
     assert!(daemon.settled(fixture.agent).is_some());
+    fixture.close(daemon);
+}
+
+/// The process it left ended after a turn that failed, as at a usage limit. The
+/// next daemon finds that one's helper too, which holds nothing any more.
+#[test]
+fn an_agent_that_moved_after_a_failed_turn_goes_on_through_a_killed_daemon() {
+    let Some((mut fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    fs::write(fixture.root.join("fail-turn"), "").unwrap();
+    let last = fixture.last.take().unwrap();
+    let run = submit_after(&daemon.host, fixture.agent, "Fails", &last);
+    let ended = run_ended(&daemon.registry, &fixture.root, run);
+    assert_eq!(ended.state, State::Failed, "{ended:?}");
+    fixture.last = Some(ended);
+    fixture.prompts += 1;
+    let (original, handle) = daemon.chat(fixture.agent);
+    let left = handle.actor_identity().unwrap().record;
+    drop(handle);
+    fixture.moves(&daemon);
+    // Whichever helper the next daemon happens to find first, this one claims
+    // nothing.
+    let proof = daemon.host.lock().unwrap().proof().clone();
+    let left = Handle::inspect_remote(&left, proof).unwrap().state;
+    assert!(left.close.exited);
+    assert!(!left.owns_work);
+    let (successor, handle) = daemon.chat(fixture.agent);
+    let actor = handle.actor_identity().unwrap();
+    drop(handle);
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "two");
+    let (session, handle) = daemon.chat(fixture.agent);
+    assert_eq!(session.id, successor.id);
+    assert_eq!(handle.actor_identity().unwrap(), actor);
+    drop(handle);
+    let state = daemon.host.lock().unwrap();
+    assert!(!state.chats.contains_key(&original.id));
+    drop(state);
+    fixture.goes_on(&daemon, 2);
+    fixture.close(daemon);
+}
+
+/// A start can fail once it dropped the console of an agent that was killed,
+/// as when a process it has to rule out can't be read for a moment.
+#[test]
+fn an_agent_whose_console_was_dropped_by_a_failed_start_goes_on() {
+    let Some((mut fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    for holder in &daemon.holders(fixture.agent) {
+        for process in [&holder.holder, &holder.root] {
+            stop_fixture_process(process);
+            wait(|| process.exited(), "a killed process stayed alive");
+        }
+    }
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "two");
+    let agent = daemon.agent(fixture.agent);
+    let Some(HostedSession::Chat(session)) = &agent.session else {
+        panic!("the agent has no conversation: {agent:?}");
+    };
+    assert!(session.terminal.is_some());
+    let console = agent.console.as_ref().unwrap();
+    daemon
+        .registry
+        .lock()
+        .unwrap()
+        .unbind_agent_console(agent.id, session, console)
+        .unwrap();
+    fixture.goes_on(&daemon, 2);
+    fixture.close(daemon);
+}
+
+/// Its console was put away for a move that didn't happen, no other could be
+/// opened, and then its provider ended while its helper stayed.
+#[test]
+fn an_agent_whose_provider_ended_after_its_console_was_put_away_goes_on() {
+    let Some((mut fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "two");
+    fixture.put_away(&daemon).unwrap();
+    let agent = daemon.agent(fixture.agent);
+    assert!(agent.console.is_none());
+    let Some(HostedSession::Chat(session)) = &agent.session else {
+        panic!("the agent has no conversation: {agent:?}");
+    };
+    assert!(session.terminal.is_some(), "its record names the console");
+    let (_, handle) = daemon.chat(fixture.agent);
+    let helper = handle.actor_identity().unwrap().record;
+    stop_fixture_process(&helper.root);
+    wait(|| handle.is_completed(), "the provider never ended");
+    assert!(helper.holder.is_current(), "its helper stays");
+    drop(handle);
+    fixture.goes_on(&daemon, 2);
     fixture.close(daemon);
 }
 

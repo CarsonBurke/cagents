@@ -164,6 +164,9 @@ fn process_user(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .resolve_automation_proposal(&proposal, approval, now()?)?;
+            if let crate::agent_execution::Origin::Child { parent } = resolved.owner {
+                crate::host::notifications::settle_saved_request(host, parent, resolved.id);
+            }
             proposals_changed(host, &resolved.definition.agent.target.repository);
             Response::Proposal(Box::new(resolved))
         }
@@ -368,6 +371,7 @@ fn process_hosted(
             }).transpose()?;
             let proposal = registry.lock().unwrap_or_else(|p| p.into_inner())
                 .propose_automation(request, owner, requested, definition, identity.raw().clone(), channel_title, now()?)?;
+            crate::host::notifications::saved_request_waits(host, source);
             proposals_changed(host, &proposal.definition.agent.target.repository);
             Ok(Response::Proposal(Box::new(proposal)))
         }

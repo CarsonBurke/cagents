@@ -717,10 +717,13 @@ pub(super) fn row<'a>(
         lines.push(beneath(if retry_offered || refreshing {
             caption
         } else {
-            widget::row::with_children(vec![caption, super::retry_failed_check(account, now)])
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into()
+            widget::row::with_children(vec![
+                caption,
+                super::retry_failed_check(account, now).into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into()
         }));
     }
     if let Some(resets) = app.usage_reset_controls(account) {
@@ -1057,7 +1060,11 @@ pub(super) fn pool_summary<'a>(
             .into(),
     ];
     let mut words: Vec<String> = Vec::new();
-    if let Some(pace) = outlook.as_ref().and_then(|outlook| outlook.pace.clone()) {
+    // Where there is no chart, its place says that the history has yet to
+    // fill in, so the pace isn't said to wait for it as well.
+    if let Some(pace) = outlook.as_ref().and_then(|outlook| outlook.pace.clone())
+        && (forecast.chart.is_some() || forecast.pace.is_some())
+    {
         words.push(pace);
     }
     if pool.unmeasured > 0 {
@@ -1228,7 +1235,7 @@ pub(super) fn in_use_warning<'a>(cards: usize, linked: bool) -> Element<'a, Mess
         0 => iced::widget::Space::new().into(),
         count => design::caption(if linked {
             format!(
-                "{count} open {} this home. The background service refuses to forget it while a hosted process uses it.",
+                "{count} open {} this home. It can't be removed while in use.",
                 if count == 1 { "card uses" } else { "cards use" }
             )
         } else {
@@ -1374,7 +1381,7 @@ pub(super) fn menu<'a>(
             crate::ui_controls::popover_item(
                 Icon::Terminal,
                 "Sign in again",
-                "Run the provider's login in a terminal",
+                "Opens a terminal to sign in from",
                 action(Action::SignIn(id.clone())),
             )
             .into(),

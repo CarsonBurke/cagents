@@ -38,6 +38,12 @@ fn proof(name: &str) -> HostSessionProof {
     }
 }
 
+/// The automation being opened arrives.
+pub(super) fn show_automation(app: &mut Cagents, id: uuid::Uuid) {
+    let shown = crate::automation_ui::test_support::shown(&app.automation_ui, id);
+    drop(app.update_automation_ui(shown));
+}
+
 fn no_ack(app: &Cagents, id: uuid::Uuid) {
     assert!(!app.notification_ui.acknowledged.contains(&id));
     assert!(
@@ -163,7 +169,8 @@ fn locally_read_session_stays_read_after_stale_snapshot_without_acknowledging_au
         "attention-local-ack",
     )))));
     drop(app.update(Message::NotificationUi(Action::Snapshot(stale.clone()))));
-    let (unread, _) = app.notification_attention_updates(&app.notification_ui.snapshot);
+    let AttentionUpdates { unread, .. } =
+        app.notification_attention_updates(&app.notification_ui.snapshot);
     assert!(unread.contains(&card), "the notice is the pane's news");
 
     drop(app.mark_cards_read(vec![card]));
@@ -172,7 +179,8 @@ fn locally_read_session_stays_read_after_stale_snapshot_without_acknowledging_au
 
     drop(app.update(Message::NotificationUi(Action::Snapshot(stale))));
     assert!(app.notification_ui.acknowledged_for_test(local.id));
-    let (unread, _) = app.notification_attention_updates(&app.notification_ui.snapshot);
+    let AttentionUpdates { unread, .. } =
+        app.notification_attention_updates(&app.notification_ui.snapshot);
     assert!(
         !unread.contains(&card),
         "a stale snapshot never revives read news"
@@ -206,8 +214,55 @@ fn automations_counts_unread_automation_notices() {
     assert_eq!(app.sidebar_state.automation_attention(), 0);
 }
 
+/// A failed run no pane shows counts on Automations until it is read. One a
+/// pane shows is marked there, and one that worked needs no look.
+#[test]
+fn automations_counts_failed_runs_that_no_pane_shows() {
+    use crate::notifications::{Evidence, Kind};
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let shown = card_session(&app.durable.cards[0]).unwrap();
+    drop(app.update_notifications(Action::HostBound(proof("failed-runs"))));
+    let run = |id: u128, kind, source_session| {
+        let run = RunId::from_uuid(uuid::Uuid::from_u128(id));
+        let mut notice = notice(id);
+        notice.event.target = Target::AgentRun(run);
+        notice.event.source_session = source_session;
+        notice.event.evidence = Evidence {
+            key: run.to_string(),
+            kind,
+        };
+        notice
+    };
+    let failed = run(10, Kind::Failed, None);
+    let snapshot = Snapshot {
+        notices: vec![
+            notice(0),
+            failed.clone(),
+            run(11, Kind::Interrupted, Some(TerminalId::new())),
+            run(12, Kind::Succeeded, None),
+            run(13, Kind::Cancelled, None),
+            run(14, Kind::Failed, Some(shown)),
+        ],
+        diagnostic: None,
+    };
+    drop(app.update_notifications(Action::Snapshot(snapshot.clone())));
+    assert_eq!(app.sidebar_state.automation_attention(), 3);
+
+    // Read here, it stays read while the daemon's snapshot catches up.
+    app.notification_ui.acknowledge(failed.id);
+    drop(app.update_notifications(Action::Snapshot(snapshot)));
+    assert_eq!(app.sidebar_state.automation_attention(), 2);
+
+    // Seen among its automation's runs, one is read as well. A pane's own
+    // news stays with the pane.
+    let listed = [11, 14].map(|id| RunId::from_uuid(uuid::Uuid::from_u128(id)));
+    app.acknowledge_listed_failures(&listed);
+    assert_eq!(app.sidebar_state.automation_attention(), 1);
+    no_ack(&app, notice(14).id);
+}
+
 /// Opening a paused automation in the Automations list is the user seeing
-/// its pause: every notice of it stops counting at once, and stays
+/// its pause: every notice of it stops counting once it is shown, and stays
 /// acknowledged while the daemon's snapshot catches up. Others still count.
 #[test]
 fn opening_a_paused_automation_acknowledges_its_pauses() {
@@ -230,6 +285,9 @@ fn opening_a_paused_automation_acknowledges_its_pauses() {
     assert_eq!(app.sidebar_state.automation_attention(), 2);
 
     drop(app.update_automation_ui(crate::automation_ui::Action::Select(automation(0))));
+    // It may yet fail to open.
+    assert_eq!(app.sidebar_state.automation_attention(), 2);
+    show_automation(&mut app, automation(0));
     for id in [notice(0).id, again.id] {
         assert!(app.notification_ui.acknowledged_for_test(id));
     }
@@ -245,6 +303,7 @@ fn opening_a_paused_automation_acknowledges_its_pauses() {
 
     // Opening one with nothing unseen acknowledges nothing else.
     drop(app.update_automation_ui(crate::automation_ui::Action::Select(automation(2))));
+    show_automation(&mut app, automation(2));
     no_ack(&app, notice(1).id);
 }
 

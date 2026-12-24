@@ -427,3 +427,44 @@ fn a_channel_without_a_title_is_headed_by_its_folder() {
     let (_, text) = page(&app);
     assert!(text.contains(&"storefront".to_owned()), "{text:?}");
 }
+
+/// Someone whose saved layout can't be read isn't new here, and isn't
+/// greeted as if they were.
+#[test]
+fn a_window_that_could_not_read_its_layout_says_so() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    let welcomes = |app: &Cagents| {
+        page(app)
+            .1
+            .iter()
+            .any(|text| text.contains("Put coding agents to work"))
+    };
+    assert!(welcomes(&app));
+    app.save_health = Some(SaveHealthState::writer_unavailable(None));
+    assert!(!welcomes(&app));
+    let (buttons, texts) = page(&app);
+    assert!(
+        texts.iter().any(|text| text.contains("Restart cagents")),
+        "{texts:?}"
+    );
+    assert!(buttons.iter().any(|name| name == "Open folder…"));
+}
+
+/// An agent whose home was never created is signed out to a new chat as it
+/// is to this page, so the chat goes to one that is ready.
+#[test]
+fn an_agent_never_set_up_is_not_offered_a_new_chat() {
+    use crate::new_agents::Standing;
+
+    let mut app = app_with(&[
+        (Provider::Codex, UsageStatus::Ok),
+        (Provider::Claude, UsageStatus::Ok),
+    ]);
+    assert_eq!(app.account_ui.standing(Provider::Claude), Standing::Proven);
+    app.account_ui.never_set_up_for_test(Provider::Claude);
+    assert!(!app.account_ui.readiness(Provider::Claude).is_ready());
+    assert!(matches!(
+        app.account_ui.standing(Provider::Claude),
+        Standing::Unavailable(_)
+    ));
+}

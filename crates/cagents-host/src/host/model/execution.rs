@@ -502,6 +502,8 @@ pub(crate) const CARRIED_THROUGH_UPDATE: &str = "Its turn went on through a cage
 /// it up again, followed by why.
 pub(crate) const NOT_CONTINUED_AFTER_UPDATE: &str =
     "Stopped by a cagents update, which could not continue it";
+/// What a run says that was cut off because the daemon stopped.
+const STOPPED_WITH_DAEMON: &str = "The background service was stopped before this finished";
 /// The rest of [`NOT_CONTINUED_AFTER_UPDATE`], after the reason.
 const QUEUE_GOES_ON: &str = "Prompts queued behind it are sent after the update, in order";
 
@@ -1518,10 +1520,7 @@ impl Registry {
         &mut self,
         saved: &crate::chat::Session,
     ) -> Result<bool, String> {
-        if !matches!(
-            saved.launch.provider,
-            Provider::Codex | Provider::Antigravity | Provider::Muse
-        ) || saved.launch.session_id.is_none()
+        if saved.launch.session_id.is_none()
             || !super::views::store::chat_pane_lacks_identity(&self.db, saved.id)?
         {
             return Ok(false);
@@ -2961,15 +2960,7 @@ impl Registry {
         // It is a repair, so a pane that cannot be read or written leaves the
         // binding to stand without it; the sequence advances below.
         if let HostedSession::Chat(bound) = &session {
-            let pane = tx.savepoint().map_err(|error| error.to_string())?;
-            match super::views::learn_saved_chat_pane_identity(&pane, bound) {
-                Ok(_) => pane.commit().map_err(|error| error.to_string())?,
-                Err(error) => tracing::warn!(
-                    %error,
-                    chat = %bound.id,
-                    "cannot save the agent's conversation ID to its pane"
-                ),
-            }
+            save_pane_identity_aside(&mut tx, bound)?;
         }
         agent.session = Some(session);
         tx.execute(
@@ -3186,9 +3177,14 @@ impl Registry {
         Ok(true)
     }
 
+    /// Saves `agent` with the stop recorded of it, which only the stored
+    /// record holds: see [`process_ended`].
     fn save_agent_console(tx: &Transaction<'_>, agent: &Agent) -> Result<(), String> {
         tx.execute(
-            "UPDATE agents SET record = ?2 WHERE id = ?1",
+            "UPDATE agents SET record = CASE
+                 WHEN json_extract(record, '$.process_end') IS NULL THEN ?2
+                 ELSE json_set(?2, '$.process_end', json_extract(record, '$.process_end')) END
+             WHERE id = ?1",
             params![agent.id.to_string(), encode(agent)?],
         )
         .map_err(|e| e.to_string())?;
@@ -3474,7 +3470,7 @@ impl Registry {
         end: ProcessEnd,
         completed: Option<(&Agent, &Run)>,
     ) -> Result<bool, String> {
-        let tx = self
+        let mut tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
@@ -3664,6 +3660,12 @@ impl Registry {
                         )
                         .map_err(|e| e.to_string())?
                         > 0;
+                    // A finished run's pane that a window wrote without its
+                    // conversation takes it now, or the next daemon would
+                    // find no transcript to open there and resume the run.
+                    if let Some(HostedSession::Chat(bound)) = &agent.session {
+                        changed |= save_pane_identity_aside(&mut tx, bound)?;
+                    }
                 }
                 // Repeating a stop (startup reconciles every same-boot receipt)
                 // changes nothing public and announces nothing.
@@ -4152,62 +4154,111 @@ impl Registry {
             {
                 continue;
             }
-            // A run a confirmed update stopped ended because of the update,
-            // even when the daemon went before the provider said so: it
-            // carries on its turn where it can, or else ends as stopped, and
-            // its agent goes on to its queued prompts either way.
-            // So does one sent to carry on such a turn before it started:
-            // it is sent again, unless its owner interrupted it meanwhile.
-            // Any other that its provider had was cut off, and goes on once
-            // its conversation is open again, where the daemon decides that.
-            // One the update stopped before its provider started it goes
-            // back to the queue, to be sent after the update, unless a
-            // retained helper this daemon did not adopt may already have it.
-            let suspension = update_suspension(&self.db, run.id)?;
-            if suspension == Some(UpdateSuspension::Stopped)
-                || run.state == State::Accepted
-                    && resumes_after_update(&self.db, run.id)?
-                    && limits::stopped(&self.db, run.id)?.is_none()
-            {
-                self.advance_agent_run(
-                    run.id,
-                    run.revision,
-                    Update::Finished {
-                        state: State::Interrupted,
-                        result: ResultSummary::default(),
-                    },
-                    now_ms,
-                    Settler::Lost {
-                        requeue: retained_actor
-                            .is_none_or(|source| retained.actors.contains(source)),
-                    },
-                )?;
-                continue;
-            }
-            if suspension.is_none() && self.cut_off_agent_run(&run, now_ms)? {
-                continue;
-            }
-            let (state, diagnostic) = if let Some(suspension) = suspension {
-                (State::Cancelled, suspension.unconfirmed())
-            } else {
-                (
-                    State::Interrupted,
-                    "The daemon restarted without proof of this prompt's final outcome. Its effects may have occurred; inspect the conversation before sending more work.",
-                )
-            };
-            self.update_agent_run(
-                run.id,
-                run.revision,
-                Update::Finished {
-                    state,
-                    result: ResultSummary {
-                        diagnostic: Some(diagnostic.into()),
-                        ..Default::default()
-                    },
-                },
+            self.settle_lost_run(
+                &run,
+                retained_actor.is_none_or(|source| retained.actors.contains(source)),
+                "The daemon restarted without proof of this prompt's final outcome. Its effects may have occurred; inspect the conversation before sending more work.",
                 now_ms,
             )?;
         }
+        Ok(())
+    }
+
+    /// Settles what the agent in `source` had been sent, whose process is gone
+    /// with no word of how any of it ended. Its unsent prompts stay queued.
+    pub(in crate::host) fn settle_lost_agent_runs(
+        &mut self,
+        source: &HostedSession,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let Some(agent) = self.agent_for_session(source.id())?.filter(|agent| {
+            agent
+                .session
+                .as_ref()
+                .is_some_and(|bound| bound.same_process(source))
+        }) else {
+            return Ok(());
+        };
+        let records = self
+            .db
+            .prepare(&format!(
+                "SELECT r.record FROM agent_runs r WHERE r.agent = ?1
+                 AND r.state IN ('accepted', 'running', 'waiting') AND NOT ({UNSENT})"
+            ))
+            .map_err(|error| error.to_string())?
+            .query_map([agent.id.to_string()], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        for record in records {
+            self.settle_lost_run(
+                &decode(&record)?,
+                false,
+                "The agent's process was lost without proof of this prompt's final outcome. Its effects may have occurred; inspect the conversation before sending more work.",
+                now_ms,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Settles `run`, which was sent to a process that is gone, as it goes on
+    /// or, where it can't, as ended with `unproven` for its outcome.
+    /// `requeue` as for [`Settler::Lost`].
+    fn settle_lost_run(
+        &mut self,
+        run: &Run,
+        requeue: bool,
+        unproven: &str,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        // A run a confirmed update stopped ended because of the update,
+        // even when the daemon went before the provider said so: it
+        // carries on its turn where it can, or else ends as stopped, and
+        // its agent goes on to its queued prompts either way.
+        // So does one sent to carry on such a turn before it started:
+        // it is sent again, unless its owner interrupted it meanwhile.
+        // Any other that its provider had was cut off, and goes on once
+        // its conversation is open again, where the daemon decides that.
+        // One the update stopped before its provider started it goes
+        // back to the queue, to be sent after the update, unless a
+        // retained helper this daemon did not adopt may already have it.
+        let suspension = update_suspension(&self.db, run.id)?;
+        if suspension == Some(UpdateSuspension::Stopped)
+            || run.state == State::Accepted
+                && resumes_after_update(&self.db, run.id)?
+                && limits::stopped(&self.db, run.id)?.is_none()
+        {
+            self.advance_agent_run(
+                run.id,
+                run.revision,
+                Update::Finished {
+                    state: State::Interrupted,
+                    result: ResultSummary::default(),
+                },
+                now_ms,
+                Settler::Lost { requeue },
+            )?;
+            return Ok(());
+        }
+        if suspension.is_none() && self.cut_off_agent_run(run, now_ms)? {
+            return Ok(());
+        }
+        let (state, diagnostic) = if let Some(suspension) = suspension {
+            (State::Cancelled, suspension.unconfirmed())
+        } else {
+            (State::Interrupted, unproven)
+        };
+        self.update_agent_run(
+            run.id,
+            run.revision,
+            Update::Finished {
+                state,
+                result: ResultSummary {
+                    diagnostic: Some(diagnostic.into()),
+                    ..Default::default()
+                },
+            },
+            now_ms,
+        )?;
         Ok(())
     }
 
@@ -4253,7 +4304,16 @@ impl Registry {
         update: Update,
         now_ms: u64,
     ) -> Result<Run, String> {
-        self.advance_agent_run(id, revision, update, now_ms, Settler::Provider)
+        let settler = Settler::Provider {
+            stopping: self.stopping,
+        };
+        self.advance_agent_run(id, revision, update, now_ms, settler)
+    }
+
+    /// The daemon closes its providers to exit from now on; see
+    /// [`STOPPED_WITH_DAEMON`].
+    pub(in crate::host) fn set_stopping(&mut self) {
+        self.stopping = true;
     }
 
     /// Record a daemon-local observation under the same writer transaction
@@ -4266,6 +4326,7 @@ impl Registry {
         update: &Update,
         now_ms: u64,
     ) -> Result<bool, ExecutionError> {
+        let stopping = self.stopping;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -4288,7 +4349,8 @@ impl Registry {
             tracing::warn!(%id, reason, "provider observation does not match the run");
             return Ok(false);
         }
-        apply_run_update(&tx, run, update.clone(), now_ms, Settler::Provider)?;
+        let settler = Settler::Provider { stopping };
+        apply_run_update(&tx, run, update.clone(), now_ms, settler)?;
         tx.commit()?;
         Ok(true)
     }
@@ -4340,8 +4402,9 @@ enum Settler {
     Daemon,
     /// The turn's outcome as its provider reported it, which also says the
     /// provider never had a prompt it refused before starting, or as the
-    /// daemon found it, lost with its provider.
-    Provider,
+    /// daemon found it, lost with its provider. `stopping` is whether the
+    /// daemon was closing its providers to exit.
+    Provider { stopping: bool },
     /// Its agent's close. A claimed prompt may already be with the provider,
     /// awaiting its acknowledgement; only a queued one is proved unsent.
     Close,
@@ -4353,6 +4416,9 @@ enum Settler {
     /// its provider never reported starting, so the prompt is not sent
     /// again.
     Lost { requeue: bool },
+    /// The person closed the agent or what it was in while the run waited to
+    /// go on, as its diagnostic says. That ended it, whatever it waited for.
+    PutAway,
 }
 
 /// What the retained helpers a starting daemon adopted hold, as their
@@ -4375,8 +4441,10 @@ pub(super) fn update_agent_run_in(
     revision: u64,
     update: Update,
     now_ms: u64,
+    stopping: bool,
 ) -> Result<Run, String> {
-    advance_agent_run_in(tx, id, revision, update, now_ms, Settler::Provider)
+    let settler = Settler::Provider { stopping };
+    advance_agent_run_in(tx, id, revision, update, now_ms, settler)
 }
 
 /// Ends `run` as cancelled, for the reason `why`, if it still waits in its
@@ -4418,7 +4486,7 @@ fn advance_agent_run_in(
     // provider reports of it is about the stopped turn, which already ended,
     // so it changes nothing. Once sent, a report may be the continuation's,
     // even before it started.
-    if settler == Settler::Provider && waits_to_go_on(tx, id)? {
+    if matches!(settler, Settler::Provider { .. }) && waits_to_go_on(tx, id)? {
         return Ok(run);
     }
     validate_run_update(&run, &update)?;
@@ -4476,7 +4544,7 @@ fn apply_run_update(
         Update::Resumed => run.state = State::Running,
         Update::Finished { state, mut result } => {
             // The turn a usage limit stopped may go on under another account.
-            if settler == Settler::Provider
+            if matches!(settler, Settler::Provider { .. })
                 && state == State::Failed
                 && let Some(held) = limits::hold(tx, &run, &result, now_ms)?
             {
@@ -4491,7 +4559,7 @@ fn apply_run_update(
             let carrying_on =
                 run.state == State::Accepted && !limited && resumes_after_update(tx, id)?;
             let forgone = continuation_forgone(tx, id)?;
-            let reported = matches!(settler, Settler::Provider | Settler::Lost { .. });
+            let reported = matches!(settler, Settler::Provider { .. } | Settler::Lost { .. });
             // The turn a confirmed update stopped goes on after the update,
             // where it can, as this same run, as does one sent to carry on
             // such a turn whose provider was lost before it started.
@@ -4548,6 +4616,12 @@ fn apply_run_update(
             };
             let (state, mut result) = match state {
                 State::Failed | State::Cancelled if limited => match left.take() {
+                    Some(left) if settler == Settler::PutAway => {
+                        let reason = result.diagnostic.take();
+                        let (state, mut ended) = left.end(state, result);
+                        ended.diagnostic = reason.or(ended.diagnostic);
+                        (state, ended)
+                    }
                     Some(left) => left.end(state, result),
                     None => (state, result),
                 },
@@ -4565,6 +4639,9 @@ fn apply_run_update(
                     (State::Cancelled, result)
                 }
                 State::Cancelled if suspension == Some(UpdateSuspension::Stopped) => {
+                    result
+                        .diagnostic
+                        .take_if(|reason| reason == crate::agent_execution::CLOSED_UNREPORTED);
                     result.diagnostic.get_or_insert_with(|| stopped.into());
                     (State::Cancelled, result)
                 }
@@ -4585,6 +4662,17 @@ fn apply_run_update(
                     } else {
                         format!("{NOT_CONTINUED_AFTER_UPDATE}: {reason}. {QUEUE_GOES_ON}")
                     });
+                    (State::Cancelled, result)
+                }
+                // Nothing else says why, unless someone had asked it to stop.
+                State::Cancelled
+                    if settler == (Settler::Provider { stopping: true })
+                        && result.diagnostic.as_deref().is_none_or(|reason| {
+                            reason == crate::agent_execution::CLOSED_UNREPORTED
+                        })
+                        && !limits::stop_asked(tx, id)? =>
+                {
+                    result.diagnostic = Some(STOPPED_WITH_DAEMON.into());
                     (State::Cancelled, result)
                 }
                 _ => (state, result),
@@ -4824,6 +4912,30 @@ fn learn_saved_pane_identity_in(
         .map_err(|error| error.to_string())?;
     }
     Ok(changed)
+}
+
+/// Saves `bound`'s conversation ID to its pane within the caller's
+/// transaction, which stands without it where the pane cannot be read or
+/// written. Returns whether the pane changed.
+fn save_pane_identity_aside(
+    tx: &mut rusqlite::Transaction<'_>,
+    bound: &crate::chat::Session,
+) -> Result<bool, String> {
+    let pane = tx.savepoint().map_err(|error| error.to_string())?;
+    match super::views::learn_saved_chat_pane_identity(&pane, bound) {
+        Ok(changed) => {
+            pane.commit().map_err(|error| error.to_string())?;
+            Ok(changed)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                chat = %bound.id,
+                "cannot save the agent's conversation ID to its pane"
+            );
+            Ok(false)
+        }
+    }
 }
 
 /// The live agent bound to session `id`.

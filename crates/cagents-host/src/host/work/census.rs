@@ -13,8 +13,8 @@ use super::own::{Commit, Log};
 use crate::{
     repository::{
         CancellationToken, GitParseError, Oid, ProcessExecutor, ProcessFailureKind,
-        RepositoryError, RepositoryService, StatusSnapshot, nul_terminated_lines, parse_numstat,
-        parse_status,
+        RepositoryError, RepositoryService, StatusSnapshot, git_read, nul_terminated_lines,
+        parse_numstat, parse_status,
     },
     work::{Size, first_sentence},
 };
@@ -349,7 +349,7 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
                 [
                     "log",
                     "--ignore-missing",
-                    "--no-show-signature",
+                    git_read::NO_SIGNATURES,
                     "--encoding=UTF-8",
                     &format!("--format={COMMIT_FORMAT}"),
                     &format!("^{base}"),
@@ -510,6 +510,7 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
                     "--no-renames",
                     "--no-color",
                     "--no-ext-diff",
+                    "--no-textconv",
                     "--ignore-submodules=dirty",
                 ],
             )
@@ -538,11 +539,16 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
             .git
             .query(
                 repository,
-                ["log", "--no-walk=unsorted", "--format=%H%x00%ct"]
-                    .into_iter()
-                    .map(OsString::from)
-                    .chain(oids.iter().map(OsString::from))
-                    .chain(["--".into()]),
+                [
+                    "log",
+                    git_read::NO_SIGNATURES,
+                    "--no-walk=unsorted",
+                    "--format=%H%x00%ct",
+                ]
+                .into_iter()
+                .map(OsString::from)
+                .chain(oids.iter().map(OsString::from))
+                .chain(["--".into()]),
             )
             .local_objects()
             .run(cancellation)?;

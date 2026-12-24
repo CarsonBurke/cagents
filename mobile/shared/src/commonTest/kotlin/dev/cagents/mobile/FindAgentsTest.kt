@@ -1,20 +1,13 @@
 package dev.cagents.mobile
 
-import dev.cagents.mobile.client.AgentState
-import dev.cagents.mobile.client.AgentStates
 import dev.cagents.mobile.client.AgentsTree
-import dev.cagents.mobile.client.Ask
-import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.FoundAgents
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Agent
 import dev.cagents.mobile.protocol.AgentOwner
-import dev.cagents.mobile.protocol.Notice
-import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.ProjectChannel
 import dev.cagents.mobile.protocol.Session
-import dev.cagents.mobile.protocol.SessionLimit
 import dev.cagents.mobile.protocol.Surface
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -29,8 +22,6 @@ class FindAgentsTest {
         channel: String? = null,
         provider: String? = "claude",
         surface: Surface = Surface.Chat,
-        exited: Boolean = false,
-        failure: String? = null,
         directory: String? = null,
         owner: String? = null,
     ) = Session(
@@ -45,8 +36,6 @@ class FindAgentsTest {
         channel = channel,
         directory = directory,
         activity = activity,
-        exited = exited,
-        failure = failure,
         agent = owner?.let { Agent(id = "agent-$id", owner = AgentOwner.Session, ownerLineage = "L$it") },
     )
 
@@ -88,7 +77,7 @@ class FindAgentsTest {
         elsewhere.forEach { add("~${it.session.id}") }
     }
 
-    private fun find(query: String, state: AgentState? = null) = FoundAgents.of(tree, query, state, AgentStates.of(tree, emptyList()))
+    private fun find(query: String) = FoundAgents.of(tree, query)
 
     @Test
     fun withNothingToLookForTheListIsTheWholeTree() {
@@ -115,55 +104,5 @@ class FindAgentsTest {
         assertEquals(listOf("shop", "#export=exporter"), find("export").rows())
         assertEquals(listOf("atlas"), find("atlas").rows())
         assertEquals(setOf("exporter"), find("export").listed)
-    }
-
-    @Test
-    fun aStateNarrowsTheWordsAndEachCountsWhatTheWordsMatch() {
-        val waiting = find("", AgentState.NeedsYou)
-        assertEquals(listOf("shop", "#totals", "  review", "loose", "  helper"), waiting.rows())
-        // The helper needs the person, so it counts beside its owner, which it holds up.
-        assertEquals(mapOf(AgentState.NeedsYou to 2, AgentState.Working to 2, AgentState.Done to 1), waiting.counts)
-        assertEquals(listOf("shop", "#totals", "  lead"), find("totals", AgentState.Working).rows())
-        assertEquals(mapOf(AgentState.NeedsYou to 1, AgentState.Working to 1), find("totals", AgentState.Done).counts)
-        assertTrue(find("totals", AgentState.Done).isEmpty)
-    }
-
-    @Test
-    fun tellsAgentsApartByWhatTheyNeed() {
-        val failed = session("failed", failure = "Out of memory")
-        val cleared = session("cleared", failure = "Usage limit reached")
-        val tree = AgentsTree.of(
-            listOf(
-                failed,
-                session("limited", failure = "Usage limit reached").copy(limit = SessionLimit()),
-                cleared,
-                session("cut", exited = true),
-                session("ended", exited = true),
-                session("quiet", Activity.Unknown, surface = Surface.Terminal),
-                session("plain", Activity.Working, provider = null, surface = Surface.Terminal),
-                session("owner"),
-                session("busy", Activity.Working, owner = "owner"),
-            ),
-            projects,
-        )
-        val states = AgentStates.of(
-            tree,
-            listOf(Notice(id = "n1", kind = NoticeKind.Interrupted, session = "cut"), Notice(id = "n2", kind = NoticeKind.Succeeded, session = "ended")),
-            dismissed = setOf(AttentionInbox.quietKey("cleared")),
-        )
-        assertEquals(
-            mapOf(
-                "failed" to AgentState.NotFinished,
-                "limited" to AgentState.NotFinished,
-                "cleared" to AgentState.Done,
-                "cut" to AgentState.NotFinished,
-                "ended" to AgentState.Done,
-                "quiet" to AgentState.Working,
-                // Its helper is still at it, and is part of its work.
-                "owner" to AgentState.Working,
-            ),
-            states.bySession,
-        )
-        assertEquals(mapOf("cut" to Ask.Interrupted), states.stopped)
     }
 }

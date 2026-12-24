@@ -28,7 +28,8 @@ pub use crate::host::PASTE_MESSAGE;
 /// Both ways: a read's token, then, back to the renderer, the text the
 /// person let the page have, or null.
 pub use crate::host::READ_MESSAGE;
-/// Renderer to browser: a paste finished, so the keys typed since may run.
+/// Renderer to browser: a paste finished, or a middle click began none, so the
+/// input held back since may run.
 pub const PASTED_MESSAGE: &str = "cagents.pasted";
 /// Renderer to browser: the frame's script, which carries its clipboard,
 /// started, or went with its document. A frame that runs no scripts never
@@ -160,13 +161,16 @@ wrap_v8_handler! {
                         token
                     });
                     let name = if kind == "paste" { PASTE_MESSAGE } else { READ_MESSAGE };
+                    let primary = argument(1).as_deref() == Some("primary");
                     send(&frame, name, |list| {
                         list.set_int(0, token);
+                        list.set_bool(1, primary.into());
                     });
                     if let Some(retval) = retval {
                         *retval = v8_value_create_int(token);
                     }
                 }
+                Some("unpasted") => send(&frame, PASTED_MESSAGE, |_| {}),
                 _ => {}
             }
             1
@@ -532,15 +536,20 @@ fn copy_selection(frame: &Frame, cut: bool) {
 /// in the same script context, may run no listeners.
 fn report_guard(frame: &Frame) {
     let id = identifier(frame);
-    let Some((mut context, finisher)) = FRAMES.with(|frames| frames.borrow().get(&id).cloned())
-    else {
+    let Some((context, finisher)) = FRAMES.with(|frames| frames.borrow().get(&id).cloned()) else {
         return;
     };
+    // A property reads as nothing outside a context, and a focus change comes
+    // from outside one.
+    if context.enter() == 0 {
+        return;
+    }
     let live = finisher
         .value_bykey(Some(&CefString::from("live")))
         .filter(|live| live.is_function() == 1)
-        .and_then(|live| live.execute_function_with_context(Some(&mut context), None, None))
+        .and_then(|live| live.execute_function(None, None))
         .is_some_and(|ran| ran.is_bool() == 1 && ran.bool_value() == 1);
+    context.exit();
     if GUARDED.with(|frames| frames.borrow_mut().insert(id, live)) != Some(live) {
         send(frame, GUARDED_MESSAGE, |list| {
             list.set_bool(0, live.into());

@@ -140,7 +140,11 @@ impl Cagents {
         composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
         // What was written about a plan that waits still is.
         let plan = (!written.trim().is_empty()).then_some(runtime.draft_plan);
-        runtime.replace_edited_draft(composer);
+        runtime.insert_in_draft(
+            composer,
+            written.trim_end().len(),
+            attachment_draft::Side::Before,
+        );
         if let Some(plan) = plan {
             runtime.draft_plan = plan;
         }
@@ -176,11 +180,12 @@ fn workers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
 mod tests {
     use super::super::tests::{chat_runtime, live_chat_in, write};
     use super::*;
-    use crate::app::tests::pull_request_test_app;
+    use crate::app::tests::{pull_request_test_app, task_focuses};
     use crate::pull_request_review::test_support as review;
     use crate::work::{
         ConversationPullRequest, ConversationPullRequests, Relation, TranscriptCoverage,
     };
+    use cosmic::iced::keyboard;
 
     const ABOUT: &str = "https://github.com/o/r/pull/7";
 
@@ -218,6 +223,58 @@ mod tests {
 
     fn press(app: &mut Cagents, card: CardId, action: discussion_ui::Action) {
         drop(app.apply_pull_request_review(card, ReviewAction::Discussion(action)));
+    }
+
+    /// Reading a description and answering it takes no press in between.
+    #[test]
+    fn what_is_typed_on_a_description_goes_into_its_comment() {
+        let (mut app, card, _) = asking("Why");
+        drop(app.workspace.focus(card));
+        press(
+            &mut app,
+            card,
+            discussion_ui::Action::HandedOver(Some("Why".to_owned())),
+        );
+        let key = |text: &str, modifiers| keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(text.into()),
+            modified_key: keyboard::Key::Character(text.into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyX),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: Some(text.into()),
+            repeat: false,
+        };
+        let review = |app: &Cagents| match app.cards.get(&card) {
+            Some(CardRuntime::PullRequests(pane)) => {
+                let answer = pane.review.answer_id().cloned();
+                (pane.review.answer_text(), answer)
+            }
+            _ => panic!("a pull request pane"),
+        };
+        let answer = review(&app).1.expect("the box takes text");
+        assert!(
+            app.type_into_answer(&key(" ", keyboard::Modifiers::empty()))
+                .is_none(),
+            "a space alone begins nothing"
+        );
+        let typed = app.type_into_answer(&key("N", keyboard::Modifiers::SHIFT));
+        assert!(task_focuses(typed.expect("it is typed"), &answer).0);
+        assert_eq!(review(&app).0.trim_end(), "N");
+        for text in [" ", "o"] {
+            drop(app.type_into_answer(&key(text, keyboard::Modifiers::empty())));
+        }
+        assert_eq!(review(&app).0.trim_end(), "N o", "a space in it stays");
+        assert!(
+            app.type_into_answer(&key("c", keyboard::Modifiers::CTRL))
+                .is_none(),
+            "a chord types nothing"
+        );
+        press(&mut app, card, discussion_ui::Action::ToggleReview);
+        assert!(
+            app.type_into_answer(&key("t", keyboard::Modifiers::empty()))
+                .is_none(),
+            "the popover has the keyboard"
+        );
     }
 
     fn session(app: &Cagents, chat: CardId) -> TerminalId {

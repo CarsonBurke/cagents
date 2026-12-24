@@ -20,6 +20,22 @@ use crate::model::{AgentId, RunId, TerminalId};
 
 use super::super::agent_execution::Undelivered;
 
+/// How long, in milliseconds, a run the daemon goes on with waits after each
+/// attempt to open its conversation again that failed. One more failure ends
+/// the run.
+#[cfg(not(test))]
+const REOPENING_WAITS: [u64; 4] = [15_000, 30_000, 60_000, 120_000];
+#[cfg(test)]
+const REOPENING_WAITS: [u64; 4] = [20; 4];
+
+/// A run whose conversation could not be opened again yet.
+struct Reopening {
+    run: RunId,
+    failures: usize,
+    /// When it is tried again, in milliseconds since the epoch.
+    due: u64,
+}
+
 #[derive(Clone, Default)]
 pub(in crate::host) struct ExecutionCoordination(Arc<Mutex<Inner>>);
 
@@ -38,6 +54,10 @@ struct Inner {
     /// reopened for them, so a retry or a racing delivery still reports the
     /// reopening. Bounded, and lost with the daemon.
     reopened_runs: VecDeque<RunId>,
+    /// The run at the head of an agent's queue that waits to have its
+    /// conversation opened again. Lost with the daemon: the next one starts
+    /// over.
+    reopenings: BTreeMap<AgentId, Reopening>,
     /// Last run output acknowledged by each live automation console.
     console_run_reads: BTreeMap<TerminalId, (RunId, u64)>,
 }
@@ -70,6 +90,63 @@ impl ExecutionCoordination {
             inner.reopened_runs.pop_front();
         }
         inner.reopened_runs.push_back(id);
+    }
+
+    /// Whether opening the conversation of `agent` for `run` failed so
+    /// recently that it is not tried again yet.
+    pub(in crate::host) fn reopening_waits(&self, agent: AgentId, run: RunId, now: u64) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reopenings
+            .get(&agent)
+            .is_some_and(|reopening| reopening.run == run && reopening.due > now)
+    }
+
+    /// Records that opening the conversation of `agent` for `run` failed.
+    /// Whether it is to be tried again.
+    pub(in crate::host) fn reopening_failed(&self, agent: AgentId, run: RunId, now: u64) -> bool {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let failures = inner
+            .reopenings
+            .remove(&agent)
+            .filter(|reopening| reopening.run == run)
+            .map_or(0, |reopening| reopening.failures);
+        let Some(wait) = REOPENING_WAITS.get(failures) else {
+            return false;
+        };
+        inner.reopenings.insert(
+            agent,
+            Reopening {
+                run,
+                failures: failures + 1,
+                due: now.saturating_add(*wait),
+            },
+        );
+        true
+    }
+
+    /// The conversation of `agent` is open again, or need not be.
+    pub(in crate::host) fn reopening_ended(&self, agent: AgentId) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reopenings
+            .remove(&agent);
+    }
+
+    /// When the first conversation that could not be opened is tried again,
+    /// leaving out what was already due at `since`: that was tried then, or
+    /// its run is gone.
+    pub(in crate::host) fn next_reopening(&self, since: u64) -> Option<u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reopenings
+            .values()
+            .map(|reopening| reopening.due)
+            .filter(|due| *due > since)
+            .min()
     }
 
     pub(in crate::host) fn console_run_read(
@@ -200,6 +277,28 @@ mod tests {
         })
         .join()
         .expect("subsystems must not block while HostMutex<HostState> is held");
+    }
+
+    #[test]
+    fn a_reopening_is_tried_a_few_times_for_one_run() {
+        let coordination = super::ExecutionCoordination::default();
+        let (agent, run) = (AgentId::new(), RunId::new());
+        assert!(!coordination.reopening_waits(agent, run, 0));
+        let mut now = 0;
+        for wait in super::REOPENING_WAITS {
+            assert!(coordination.reopening_failed(agent, run, now));
+            assert!(coordination.reopening_waits(agent, run, now));
+            assert!(!coordination.reopening_waits(agent, RunId::new(), now));
+            assert_eq!(coordination.next_reopening(now), Some(now + wait));
+            now += wait;
+            assert!(!coordination.reopening_waits(agent, run, now));
+            assert_eq!(coordination.next_reopening(now), None);
+        }
+        assert!(!coordination.reopening_failed(agent, run, now));
+        assert!(coordination.reopening_failed(agent, run, now), "forgotten");
+        assert!(coordination.reopening_failed(agent, RunId::new(), now));
+        coordination.reopening_ended(agent);
+        assert_eq!(coordination.next_reopening(0), None);
     }
 
     #[test]

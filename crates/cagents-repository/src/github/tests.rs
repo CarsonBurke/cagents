@@ -700,6 +700,75 @@ fn review_request_reads_preserve_current_authority_and_page_history_without_revi
     assert!(!args.iter().any(|arg| arg.contains("viewerLatestReview{")));
 }
 
+/// GitHub keeps a cancelled run's checks beside those of the run that
+/// replaced it, which are what the commit comes to.
+#[test]
+fn a_cancelled_check_counts_until_a_later_run_replaces_it() {
+    let read = |checks: &[(&str, &str, &str, &str)]| {
+        let rollup: Vec<_> = checks
+            .iter()
+            .map(|(workflow, name, state, started)| {
+                let queued = *state == "QUEUED";
+                serde_json::json!({
+                    "__typename": "CheckRun", "name": name,
+                    "status": if queued { "QUEUED" } else { "COMPLETED" },
+                    "conclusion": if queued { "" } else { state },
+                    "detailsUrl": "https://github.com/check",
+                    "startedAt": (!started.is_empty()).then_some(started),
+                    "workflowName": workflow,
+                })
+            })
+            .collect();
+        let output = serde_json::json!([{
+            "number": 7, "title": "Title", "state": "OPEN", "headRefName": "feature",
+            "baseRefName": "main", "updatedAt": "now",
+            "url": "https://github.com/owner/repo/pull/7", "statusCheckRollup": rollup,
+        }]);
+        let listed: Vec<PullRequest> = serde_json::from_value(output).unwrap();
+        listed[0]
+            .check_summaries()
+            .into_iter()
+            .map(|check| check.state.0)
+            .collect::<Vec<_>>()
+    };
+    let (early, late) = ("2026-12-01T10:00:00Z", "2026-12-01T10:05:00Z");
+    let cancelled = ("CI", "test", "CANCELLED", early);
+    assert_eq!(
+        read(&[cancelled, ("CI", "test", "SUCCESS", late)]),
+        ["SUCCESS"]
+    );
+    assert_eq!(
+        read(&[("CI", "test", "FAILURE", late), cancelled]),
+        ["FAILURE"]
+    );
+    // The run that replaces it has no start until GitHub finds it a runner.
+    assert_eq!(read(&[cancelled, ("CI", "test", "QUEUED", "")]), ["QUEUED"]);
+    for kept in [
+        ("CI", "lint", "SUCCESS", late),
+        ("Release", "test", "SUCCESS", late),
+        ("CI", "test", "CANCELLED", late),
+        ("CI", "test", "SKIPPED", late),
+    ] {
+        assert_eq!(read(&[cancelled, kept]), ["CANCELLED", kept.2]);
+    }
+    // A run cancelled after the one that passed is the last word.
+    assert_eq!(
+        read(&[
+            ("CI", "test", "SUCCESS", early),
+            ("CI", "test", "CANCELLED", late)
+        ]),
+        ["SUCCESS", "CANCELLED"]
+    );
+    // One that failed counts, whatever ran after it.
+    assert_eq!(
+        read(&[
+            ("CI", "test", "FAILURE", early),
+            ("CI", "test", "SUCCESS", late)
+        ]),
+        ["FAILURE", "SUCCESS"]
+    );
+}
+
 #[test]
 fn rollup_preserves_running_completed_failures_and_legacy_statuses() {
     let output = br#"[{"number":7,"title":"Title","state":"OPEN","headRefName":"feature","baseRefName":"main","updatedAt":"now","url":"https://github.com/owner/repo/pull/7","statusCheckRollup":[

@@ -609,7 +609,7 @@ impl Claude {
                     str::to_owned,
                 )
         });
-        self.finish_without_result(id, outcome, reason, format!("Claude command {state}"), step);
+        self.finish_without_result(id, outcome, reason, "Claude turn complete".into(), step);
     }
 
     pub(super) fn finish_without_result(
@@ -1164,7 +1164,9 @@ impl Claude {
         if self.spares_background && by != (StopBy::Owner { subagents: true }) {
             request["spare_background_tasks"] = json!(true);
         }
-        let mut step = self.control(request)?;
+        // Claude may have stopped answering, which is when a Stop matters
+        // most. Each turn has at most two.
+        let mut step = self.write_control(request)?;
         let stop = string(&step.writes[0], "request_id").to_owned();
         if by.holds_queue() {
             let withdrawn = self.hold_queue()?;

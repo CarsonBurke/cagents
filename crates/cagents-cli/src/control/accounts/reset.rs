@@ -1,6 +1,6 @@
 use super::super::*;
 use cagents::account::{
-    AccountId,
+    AccountId, UsageWindow,
     info::Query,
     resets::{ConsumeOutcome, ConsumeRequest, ResetScope, UsageReset},
 };
@@ -105,7 +105,14 @@ pub(super) fn execute(
             error.message,
         ))
     })?;
-    let output = output(&request, &shown, &outcome);
+    // The windows this reset clears, as they stood before it.
+    let cleared: Vec<UsageWindow> = selection
+        .reset
+        .iter()
+        .flat_map(|reset| usage.windows.iter().filter(|window| reset.clears(window)))
+        .cloned()
+        .collect();
+    let output = output(&request, &shown, &outcome, &cleared);
     if matches!(
         outcome.status,
         cagents::account::resets::ConsumeStatus::Reset
@@ -489,8 +496,14 @@ fn submit(client: &mut ControlClient, request: ConsumeRequest) -> Result<Consume
         .map_err(|_| AppError::new("account_reset", "The reset response could not be read"))
 }
 
-/// The reset's result, naming its account as `shown`.
-fn output(request: &ConsumeRequest, shown: &str, outcome: &ConsumeOutcome) -> CommandOutput {
+/// The reset's result, naming its account as `shown`. `cleared` holds the
+/// windows it clears as they were read before it.
+fn output(
+    request: &ConsumeRequest,
+    shown: &str,
+    outcome: &ConsumeOutcome,
+    cleared: &[UsageWindow],
+) -> CommandOutput {
     let status = match outcome.status {
         cagents::account::resets::ConsumeStatus::Reset => "Reset",
         cagents::account::resets::ConsumeStatus::NoCredit => "No reset left",
@@ -503,10 +516,31 @@ fn output(request: &ConsumeRequest, shown: &str, outcome: &ConsumeOutcome) -> Co
         lines.push(message.clone());
     }
     if let Some(snapshot) = &outcome.snapshot {
-        lines.push(format!(
-            "Refreshed usage (observed {}):",
-            snapshot.observed_at
-        ));
+        // A provider can take minutes to show a refill it has confirmed.
+        let behind: Vec<&str> = snapshot
+            .windows
+            .iter()
+            .filter(|_| outcome.status == cagents::account::resets::ConsumeStatus::Reset)
+            .filter(|window| {
+                cleared.iter().any(|before| {
+                    before.label == window.label
+                        && before.left() < 1.0
+                        && window.left() <= before.left()
+                })
+            })
+            .map(|window| window.label.as_str())
+            .collect();
+        if behind.is_empty() {
+            lines.push("Usage now:".into());
+        } else {
+            lines.push(format!(
+                "{} doesn't show the refill of {} yet, which can take a few minutes. Don't spend another reset; read it again with `cagents account info {} --refresh`. Usage as last read:",
+                super::provider_of(&request.account)
+                    .map_or("The provider", |provider| provider.label()),
+                behind.join(" and "),
+                request.account
+            ));
+        }
         for window in &snapshot.windows {
             lines.push(format!(
                 "  {}: {:.0}% remaining",
@@ -916,7 +950,7 @@ mod tests {
                 Some(status) => {
                     let outcome = result.unwrap();
                     assert_eq!(outcome.status, status);
-                    let output = output(&request, request.account.as_str(), &outcome);
+                    let output = output(&request, request.account.as_str(), &outcome, &[]);
                     assert_eq!(output.data["request"]["idempotency_key"], "original-key");
                     assert_eq!(output.data["result"]["snapshot"]["observed_at"], 123);
                 }
@@ -1172,6 +1206,58 @@ mod tests {
         assert!(!refusal(None).contains("checked"));
     }
 
+    /// A confirmed reset whose refill the provider doesn't show yet says so,
+    /// rather than print "Reset" beside what was left before it.
+    #[test]
+    fn a_reset_says_when_the_reading_has_not_caught_up() {
+        use cagents::account::{UsageSnapshot, UsageStatus, resets::ConsumeStatus};
+        let window = |label: &str, used| UsageWindow {
+            key: label.to_lowercase(),
+            kind: cagents::account::WindowKind::Weekly,
+            label: label.into(),
+            used,
+            resets_at: None,
+            span_secs: None,
+            binding: false,
+        };
+        let request = ConsumeRequest {
+            account: "claude/system".parse().unwrap(),
+            reset_id: "weekly".into(),
+            idempotency_key: "key".into(),
+            expected_identity: None,
+        };
+        let shown = |used, status| {
+            let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "fixture", 100_000);
+            snapshot.windows = vec![window("Session", 0.5), window("Weekly", used)];
+            let outcome = ConsumeOutcome {
+                status,
+                message: None,
+                snapshot: Some(snapshot),
+            };
+            output(
+                &request,
+                "claude plan1",
+                &outcome,
+                &[window("Weekly", 0.92)],
+            )
+            .human
+        };
+        let late = shown(0.92, ConsumeStatus::Reset);
+        assert!(
+            late.starts_with(
+                "claude plan1: Reset\nClaude Code doesn't show the refill of Weekly yet, which can take a few minutes."
+            ),
+            "{late}"
+        );
+        assert!(late.contains("`cagents account info claude/system --refresh`"));
+        assert!(late.contains("  Weekly: 8% remaining"), "{late}");
+        let refilled = shown(0.0, ConsumeStatus::Reset);
+        assert!(
+            refilled.starts_with("claude plan1: Reset\nUsage now:\n"),
+            "{refilled}"
+        );
+        assert!(!shown(0.92, ConsumeStatus::NotLimited).contains("refill"));
+    }
     #[test]
     fn info_and_reset_result_share_grouped_scope_first_inventory() {
         use cagents::account::{
@@ -1232,7 +1318,7 @@ mod tests {
             message: None,
             snapshot: Some(snapshot.clone()),
         };
-        let result = output(&request, "claude me@example.invalid", &outcome);
+        let result = output(&request, "claude me@example.invalid", &outcome, &[]);
         assert!(
             result.human.starts_with("claude me@example.invalid: Reset"),
             "{}",
@@ -1295,7 +1381,7 @@ mod tests {
         assert!(
             info.contains(
                 "  Resets couldn't be checked: Claude did not answer in time. Check again with \
-                 `cagents account info --account "
+                 `cagents account info "
             ),
             "{info}"
         );

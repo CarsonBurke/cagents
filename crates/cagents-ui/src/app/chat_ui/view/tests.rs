@@ -6502,7 +6502,7 @@ fn rendered_exact_tool_targets_keep_verb_prefixed_names() {
             at: None,
         };
         let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-        assert_eq!(runtime.cache[&item.id].preview.text, target);
+        assert_eq!(turn::step_label(&item.content), target);
         assert_eq!(runtime.turns[0].summary, name);
         for open in [false, true] {
             if open {
@@ -7725,6 +7725,12 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
         // What a narrow pane hides from sight stays in what a screen
         // reader is told.
         let names = laid.footer_names.join(" | ");
+        for choice in [
+            "Choose a model, now Claude Sonnet 4.5",
+            "Choose permissions, now Auto-accept edits",
+        ] {
+            assert!(names.contains(choice), "{choice:?} at {width}: {names}");
+        }
         assert_eq!(
             names.contains("Account: Synthetic account with a long name"),
             fit != FooterFit::Wide,
@@ -8034,9 +8040,8 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
             let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
             let names = laid.footer_names.join(" | ");
             let expected = match (fit == FooterFit::Wide, choosable) {
-                (true, true) => format!("Choose an account, {}", gauge.label),
+                (_, true) => format!("Choose an account, now {name}, {}", gauge.label),
                 (true, false) => gauge.label.clone(),
-                (false, true) => format!("Choose an account, now {name}, {}", gauge.label),
                 (false, false) => format!("Account: {name}, {}", gauge.label),
             };
             let (bounds, _) = laid

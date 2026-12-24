@@ -114,6 +114,7 @@ fn a_silenced_page_asks_no_more_until_it_loads_again() {
     host.send(Request::Reload {
         pane: PANE,
         fresh: false,
+        past_cache: false,
     });
     assert!(!dialog(&host).again);
 }

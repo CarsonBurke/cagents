@@ -474,7 +474,13 @@ pub fn editor_options<'a, Message: Clone + 'static>(
             on_save,
         )
         .keywords("Auto-save auto_save"),
-        toggle("Wrap long lines", "", wrap.lines, on_wrap).keywords("Word wrap word_wrap"),
+        toggle(
+            "Wrap long lines",
+            "In editors and diffs.",
+            wrap.lines,
+            on_wrap,
+        )
+        .keywords("Word wrap word_wrap"),
         toggle(
             "Wrap Markdown and text",
             "Even when long lines aren’t wrapped in other files.",

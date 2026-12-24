@@ -3048,6 +3048,28 @@ fn a_decision_left_past_its_turn_frees_claude_once_answered() {
 }
 
 #[test]
+fn a_stop_reaches_claude_when_it_answers_nothing() {
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
+    adapter
+        .send_prompt("first".into(), vec![], PromptMode::Send)
+        .unwrap();
+    while adapter
+        .control(json!({"subtype":"get_context_usage"}))
+        .is_ok()
+    {}
+    assert!(adapter.controls.len() >= MAX_PENDING);
+    let step = adapter.interrupt(StopBy::Reader).unwrap();
+    assert!(
+        step.writes
+            .iter()
+            .any(|frame| frame["request"]["subtype"] == "interrupt")
+    );
+}
+
+#[test]
 fn a_between_turn_interrupt_ack_cannot_settle_the_next_runs_interrupt() {
     between_turn_interrupt_ack_with_request_order(false);
 }
@@ -3920,7 +3942,7 @@ fn a_stop_between_turns_does_not_stop_the_held_courier_turn() {
             adapter.receive(previous_answer).unwrap();
         }
         let next = adapter.receive(lifecycle("started")).unwrap();
-        assert_eq!(last_status(&next), Some((true, "Claude command started")));
+        assert_eq!(last_status(&next), Some((true, WORKING)));
         assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
 
         let second = adapter

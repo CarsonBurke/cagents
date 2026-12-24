@@ -94,7 +94,11 @@ impl Cagents {
                 state.focus = 0;
                 match target {
                     Ok(target) => state.target = Some(target),
-                    Err(error) => state.error = Some(error),
+                    Err(error) => {
+                        state.error = Some(format!(
+                            "Couldn't check the background service, so nothing was stopped.\n{error}"
+                        ));
+                    }
                 }
                 self.focus_daemon_health_if_exposed()
             }
@@ -149,7 +153,15 @@ impl Cagents {
                             self.core.set_keyboard_nav(restore);
                         }
                     }
-                    Err(error) => self.daemon_health_ui.error = Some(error),
+                    Err(error) => {
+                        let act = if self.daemon_health_ui.starting_only {
+                            "start"
+                        } else {
+                            "restart"
+                        };
+                        self.daemon_health_ui.error =
+                            Some(format!("Couldn't {act} the background service.\n{error}"));
+                    }
                 }
                 if self.daemon_health_ui.confirmation {
                     // An Enter held on Restart does not cancel what failed.
@@ -361,37 +373,42 @@ impl Cagents {
             vec![
                 design::title("Start the background service?").into(),
                 notice_body(
-                    "No background service is currently running. Starting it lets this window reconnect and show live agents, candidates, and hosted terminals.",
+                    "The background service isn't running. Starting it lets this window reconnect to your chats and terminals.",
                 ),
             ]
         } else {
             vec![
-                design::title(
-                    if matches!(state.health, daemon_health::State::Incompatible { .. }) {
-                        "Restart the incompatible background service?"
-                    } else {
-                        "Restart the unresponsive background service?"
-                    },
-                )
-                .into(),
+                design::title("Restart the background service?").into(),
                 notice_body(
-                    "Active native turns and their background subagents and commands will stop. Hosted terminals can close; chats without durable provider state cannot be resumed. Saved files and drafts remain on disk.",
+                    "Its chats and terminals close, and what their agents are doing stops, with any subagents and commands. You can resume a chat afterwards if its agent saved it. Files and drafts are kept.",
                 ),
                 notice_detail(
-                    "The exact background service shown by this confirmation will receive a stop request. If it cannot exit within five seconds, that same process will be forcibly stopped. No restart happens automatically.",
+                    if matches!(state.health, daemon_health::State::Stopping { .. }) {
+                        "If it still can't stop within five seconds, it is ended anyway. A program it couldn't close may keep running."
+                    } else {
+                        "If it can't stop within five seconds, it is ended anyway."
+                    },
                 ),
             ]
         };
-        if state.preparing {
+        if !start_only
+            && matches!(
+                state.health,
+                daemon_health::State::Unresponsive { disk: true, .. }
+            )
+        {
             rows.push(notice_detail(
-                "Verifying background service process ownership…",
+                "It seems to be waiting for a disk or network drive. If that stays stuck, the new one may wait for it too.",
             ));
+        }
+        if state.preparing {
+            rows.push(notice_detail("Checking the background service…"));
         }
         if state.restarting {
             rows.push(notice_detail(if state.starting_only {
                 "Starting the background service…"
             } else {
-                "Restarting the confirmed background service…"
+                "Restarting the background service…"
             }));
         }
         if let Some(error) = &state.error {
@@ -399,11 +416,6 @@ impl Cagents {
         }
         let available_action = state.available_action();
         let confirm = if matches!(available_action, Some(Action::CheckAgain { .. })) {
-            rows.push(notice_detail(if start_only {
-                "Check again to verify the background service state. Starting or restarting still requires a separate confirmation."
-            } else {
-                "Check again to verify the current background service. Restarting still requires a separate confirmation."
-            }));
             crate::ui_controls::button::secondary("Check again")
                 .keep_room_for(["Restart background service", "Start background service"])
         } else if start_only {
@@ -483,10 +495,19 @@ fn outage_alike(health: &daemon_health::State) -> Vec<daemon_health::State> {
             daemon_health::State::Unresponsive {
                 since,
                 timeout: WIDEST_WAIT,
+                disk: false,
+            },
+            daemon_health::State::Unresponsive {
+                since,
+                timeout: WIDEST_WAIT,
+                disk: true,
             },
             daemon_health::State::Unreachable { since },
         ],
-        daemon_health::State::Responsive | daemon_health::State::Incompatible { .. } => Vec::new(),
+        // A stop ends, or gets stuck and says what to do about it.
+        daemon_health::State::Responsive
+        | daemon_health::State::Incompatible { .. }
+        | daemon_health::State::Stopping { .. } => Vec::new(),
     }
 }
 
@@ -538,15 +559,42 @@ fn health_detail_in(
             "{device} has been unreachable since {}. Reconnecting…",
             moment(*since),
         ),
-        (daemon_health::State::Unresponsive { since, timeout }, None) => format!(
+        // A restart may wait for the same disk, and ends the chats for it.
+        (
+            daemon_health::State::Unresponsive {
+                since, disk: true, ..
+            },
+            None,
+        ) => format!(
+            "The background service has not answered since {}. It seems to be waiting for storage, so restarting it may not help yet.",
+            moment(*since),
+        ),
+        (daemon_health::State::Unresponsive { since, timeout, .. }, None) => format!(
             "The background service has not answered since {}. A reply timed out after {}.",
             moment(*since),
             reply_wait(*timeout),
         ),
-        (daemon_health::State::Incompatible { actual, .. }, _) => format!(
-            "This window requires protocol {} of the background service, but its last reply used protocol {actual}, so the two cannot communicate.",
-            crate::terminal_ipc::PROTOCOL_VERSION,
-        ),
+        (daemon_health::State::Incompatible { .. }, _) => {
+            "This window and the background service are different versions of Cagents, so they can't connect. Close every Cagents window and open it again, or restart the background service.".into()
+        }
+        (daemon_health::State::Stopping { since, blocked }, device) => {
+            let what = match device {
+                Some(device) => format!("The background service on {device}"),
+                None => "The background service".into(),
+            };
+            let since = moment(*since);
+            match (blocked, device) {
+                (false, _) => format!(
+                    "{what} has been stopping since {since}. It's waiting for its chats and terminals to close."
+                ),
+                (true, Some(_)) => format!(
+                    "{what} has been stopping since {since}, but some of its chats or terminals may still be running. It keeps trying to close them."
+                ),
+                (true, None) => format!(
+                    "{what} has been stopping since {since}, but some of its chats or terminals may still be running. It keeps trying to close them. Close any terminal still open here, or restart the background service."
+                ),
+            }
+        }
         (daemon_health::State::Unreachable { since }, None) => format!(
             "The background service has been unreachable since {}. Reconnecting…",
             moment(*since),
@@ -686,6 +734,7 @@ mod tests {
         let unresponsive = |timeout| daemon_health::State::Unresponsive {
             since: std::time::SystemTime::UNIX_EPOCH,
             timeout,
+            disk: false,
         };
         let detail = health_details(&unresponsive(std::time::Duration::from_nanos(
             29_999_936_852,
@@ -724,6 +773,7 @@ mod tests {
             &daemon_health::State::Unresponsive {
                 since,
                 timeout: std::time::Duration::from_secs(30),
+                disk: false,
             },
             None,
             at("2026-11-17T18:20:00Z"),
@@ -735,6 +785,21 @@ mod tests {
             "The background service has not answered since 13:15. A reply timed out after 30 s."
         );
         let detail = health_detail_in(
+            &daemon_health::State::Unresponsive {
+                since,
+                timeout: std::time::Duration::from_secs(30),
+                disk: true,
+            },
+            None,
+            at("2026-11-17T18:20:00Z"),
+            &zone,
+        )
+        .unwrap();
+        assert_eq!(
+            detail,
+            "The background service has not answered since 13:15. It seems to be waiting for storage, so restarting it may not help yet."
+        );
+        let detail = health_detail_in(
             &daemon_health::State::Unreachable { since },
             None,
             at("2026-11-18T09:00:00Z"),
@@ -744,6 +809,35 @@ mod tests {
         assert_eq!(
             detail,
             "The background service has been unreachable since Tue Nov 17, 13:15. Reconnecting…"
+        );
+    }
+
+    /// A stop reads as one, and one that is stuck says what to do next where
+    /// this window can do it.
+    #[test]
+    fn a_stop_and_a_stuck_stop_read_differently() {
+        let since = std::time::SystemTime::UNIX_EPOCH;
+        let read = |blocked, device| {
+            health_detail_in(
+                &daemon_health::State::Stopping { since, blocked },
+                device,
+                since,
+                &jiff::tz::TimeZone::UTC,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            read(false, None),
+            "The background service has been stopping since 00:00. It's waiting for its chats and terminals to close."
+        );
+        assert!(
+            read(true, None).ends_with(
+                "Close any terminal still open here, or restart the background service."
+            )
+        );
+        assert_eq!(
+            read(true, Some("Desk")),
+            "The background service on Desk has been stopping since 00:00, but some of its chats or terminals may still be running. It keeps trying to close them."
         );
     }
 
@@ -770,6 +864,7 @@ mod tests {
                 &daemon_health::State::Unresponsive {
                     since,
                     timeout: std::time::Duration::from_secs(30),
+                    disk: false
                 },
                 Some("nvidia-desktop"),
                 now,
@@ -809,15 +904,23 @@ mod tests {
             daemon_health::State::Unresponsive {
                 since,
                 timeout: std::time::Duration::from_secs(5),
+                disk: true,
+            },
+            daemon_health::State::Unresponsive {
+                since,
+                timeout: std::time::Duration::from_secs(5),
+                disk: false,
             },
             daemon_health::State::Unreachable { since },
             daemon_health::State::Unresponsive {
                 since,
                 timeout: std::time::Duration::from_millis(250),
+                disk: false,
             },
             daemon_health::State::Unresponsive {
                 since,
                 timeout: std::time::Duration::from_secs(300),
+                disk: false,
             },
         ];
         let restart =
@@ -933,6 +1036,7 @@ mod tests {
         app.daemon_health_ui.health = daemon_health::State::Unresponsive {
             since: std::time::SystemTime::UNIX_EPOCH,
             timeout: Duration::from_secs(5),
+            disk: false,
         };
         drop(app.update_daemon_health_ui(Action::Open));
         let generation = app.daemon_health_ui.generation;
@@ -1089,7 +1193,7 @@ mod tests {
         }));
         assert_eq!(
             app.daemon_health_ui.error.as_deref(),
-            Some("current failure")
+            Some("Couldn't check the background service, so nothing was stopped.\ncurrent failure")
         );
         drop(app.daemon_health_key_event(&key(keyboard::key::Named::Escape), false));
         assert!(!app.daemon_health_ui.confirmation);
@@ -1102,6 +1206,7 @@ mod tests {
         app.daemon_health_ui.health = daemon_health::State::Unresponsive {
             since: std::time::SystemTime::UNIX_EPOCH,
             timeout: Duration::from_secs(5),
+            disk: false,
         };
         drop(app.update_daemon_health_ui(Action::Open));
         app.daemon_health_ui.preparing = false;

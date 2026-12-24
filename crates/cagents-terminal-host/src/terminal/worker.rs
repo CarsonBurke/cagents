@@ -1442,7 +1442,7 @@ impl PublishedState {
 }
 
 struct HandleInner {
-    commands: Sender<Command>,
+    commands: CommandSender,
     events: Receiver<TerminalEvent>,
     published: Arc<PublishedState>,
     worker: Arc<joins::JoinOwner>,
@@ -1753,8 +1753,29 @@ fn is_cancelable_input_before(command: &Command, boundary: u64) -> bool {
     }
 }
 
-fn command_channel(capacity: usize) -> (Sender<Command>, Receiver<Command>) {
-    crossbeam_channel::bounded(capacity.max(1))
+/// The handles' end of a worker's command queue. The worker's end drops every
+/// command still queued as it goes, with the reply its caller waits on. A
+/// bounded crossbeam channel would keep them for as long as a handle lives, and
+/// a caller waiting on one would never return. So the queue has no bound of its
+/// own: [`TerminalHandle::command_budget`] admits `capacity` commands.
+struct CommandSender {
+    queue: Sender<Command>,
+    capacity: usize,
+}
+
+impl CommandSender {
+    /// Queues an admitted command, unless the worker is gone.
+    fn send(&self, command: Command) -> Result<(), TerminalSendError> {
+        self.queue
+            .send(command)
+            .map_err(|_| TerminalSendError::Closed)
+    }
+}
+
+fn command_channel(capacity: usize) -> (CommandSender, Receiver<Command>) {
+    let (queue, commands) = crossbeam_channel::unbounded();
+    let capacity = capacity.max(1);
+    (CommandSender { queue, capacity }, commands)
 }
 
 struct WorkerCompletion {
@@ -1792,8 +1813,9 @@ struct Worker {
     terminal_id: crate::model::TerminalId,
     launch: LaunchRecipe,
     resume_hint: Option<String>,
-    /// The agent `resume_hint` was observed for.
-    resume_hint_process: Option<crate::model::agent_recovery::AgentProcessIdentity>,
+    /// The last hint a look found and the agent it was for, kept through a look
+    /// that found none.
+    last_named: Option<(String, crate::model::agent_recovery::AgentProcessIdentity)>,
     conversation_reports: Option<conversation_reports::Reports>,
     reported_session: Option<reports::ReportedSession>,
     resume_foreground: Option<libc::pid_t>,
@@ -1814,6 +1836,8 @@ struct Worker {
     /// The directory retains the last report while foreground discovery
     /// temporarily loses the process. Only a confirmed observation clears it.
     published_conversation_title: Option<String>,
+    /// The agent that report came from: another one here withdraws it.
+    published_conversation_agent: Option<crate::model::agent_recovery::AgentProcessIdentity>,
     /// The activity the last title showed, so that only a change of it, not
     /// each frame of a spinner, observes the foreground again.
     title_activity: Option<crate::agent::Activity>,
@@ -1981,6 +2005,32 @@ fn apply_subagent_cache(command: &mut CommandBuilder, execution: &LaunchRecipe) 
     });
     for (name, value) in variables.into_iter().flatten() {
         command.env(name, value);
+    }
+}
+
+/// Creates `~/.codex` before Codex first runs on this computer. Codex creates
+/// it itself when `CODEX_HOME` is unset, but refuses to start, even to sign
+/// in, when the variable names a folder that doesn't exist, and cagents always
+/// exports it. Any other home was chosen by somebody and may be on a disk
+/// that isn't mounted, so Codex's own refusal stands for those.
+fn create_default_codex_home(command: &CommandBuilder, execution: &LaunchRecipe) {
+    use crate::agent::Provider;
+    use std::os::unix::fs::DirBuilderExt;
+    if !matches!(Provider::launched(execution), Some((Provider::Codex, _))) {
+        return;
+    }
+    let (Some(home), Some(user)) = (command.get_env("CODEX_HOME"), command.get_env("HOME")) else {
+        return;
+    };
+    let home = std::path::Path::new(home);
+    if !home.is_absolute() || home != std::path::Path::new(user).join(".codex") {
+        return;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(home) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            tracing::warn!(%error, "could not create the Codex home");
+        }
+        _ => {}
     }
 }
 

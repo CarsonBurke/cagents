@@ -58,6 +58,14 @@ impl Worker {
                 move |_terminal| effects.borrow_mut().push(Effect::Bell)
             })
             .map_err(|error| format!("register bell effect: {error}"))?;
+        // A program that asks for a notification wants the person's eye, as
+        // one that rings the bell does.
+        terminal
+            .on_desktop_notification({
+                let effects = Rc::clone(&effects);
+                move |_terminal| effects.borrow_mut().push(Effect::Bell)
+            })
+            .map_err(|error| format!("register notification effect: {error}"))?;
         terminal
             .on_title_changed({
                 let effects = Rc::clone(&effects);
@@ -141,6 +149,7 @@ impl Worker {
         if config.adoption.is_none() {
             apply_commit_credit(&mut command, &execution, crate::agent::coauthor::enabled);
             apply_subagent_cache(&mut command, &execution);
+            create_default_codex_home(&command, &execution);
         }
         for name in [
             reports::REPORTER_ENV,
@@ -583,7 +592,7 @@ impl Worker {
             } else {
                 None
             },
-            resume_hint_process: None,
+            last_named: None,
             conversation_reports,
             reported_session: None,
             resume_foreground: None,
@@ -595,6 +604,7 @@ impl Worker {
             reported_title: String::new(),
             agent_conversation_title: None,
             published_conversation_title: None,
+            published_conversation_agent: None,
             title_activity: None,
             agent_left_title: None,
             agent_exited: false,
@@ -1562,7 +1572,7 @@ impl Worker {
                         }
                         let rows = rows.unwrap_or(base.rows);
                         self.viewport_anchors
-                            .resolve(&self.terminal, &position, rows)
+                            .resolve(&mut self.terminal, &position, rows)
                             .and_then(|offset| {
                                 visual::capture_viewport(
                                     &self.terminal,
@@ -2363,7 +2373,7 @@ impl Worker {
             let rows = request.rows.unwrap_or(base.rows);
             let result = self
                 .viewport_anchors
-                .resolve(&self.terminal, &request.position, rows)
+                .resolve(&mut self.terminal, &request.position, rows)
                 .and_then(|offset| {
                     self.viewport_cache.capture(
                         &self.terminal,
@@ -2607,8 +2617,14 @@ impl Worker {
         };
         let provider = process.provider;
         let directory = &process.launch.working_directory;
-        let own = reported.map(|title| agent_own_title(provider, title));
-        if reported.is_some_and(|title| provider.terminal_title(title, directory).is_some()) {
+        let own = reported
+            .map(|title| agent_own_title(provider, title))
+            .filter(|own| {
+                !own.is_empty() && !title_locates_only(own, directory, HOME_DIRECTORY.as_deref())
+            });
+        if own.is_some()
+            && reported.is_some_and(|title| provider.terminal_title(title, directory).is_some())
+        {
             return own;
         }
         if let Some(name) = &self.agent_conversation_title {
@@ -2616,15 +2632,10 @@ impl Worker {
         }
         // Named for the agent rather than the foreground group's leader,
         // which can be a wrapper such as `node`.
-        Some(
-            own.filter(|own| {
-                !own.is_empty() && !title_locates_only(own, directory, HOME_DIRECTORY.as_deref())
-            })
-            .unwrap_or_else(|| {
-                let command = provider.programs().next().unwrap_or(provider.label());
-                crate::names::process_title(command, directory)
-            }),
-        )
+        Some(own.unwrap_or_else(|| {
+            let command = provider.programs().next().unwrap_or(provider.label());
+            crate::names::process_title(command, directory)
+        }))
     }
 
     /// "command · directory" for the foreground group, unless `reported`,
@@ -3367,6 +3378,13 @@ impl Worker {
             self.agent_conversation_title = None;
         }
         self.agent_process = process.clone();
+        if changed
+            && process.as_ref().is_some_and(|process| {
+                self.published_conversation_agent != Some(process.identity())
+            })
+        {
+            self.set_conversation_title(None);
+        }
         let waiting_ended = self.prove_waiting_agent_exit();
         if changed {
             *self
@@ -3501,20 +3519,35 @@ impl Worker {
         // this terminal ran. Read after the walk: a root that wasn't exiting
         // here was still whole when the walk read it.
         let ended = self.agent_exited || self.root_exiting();
+        self.adopt_resume_hint(hint, source, ended);
+    }
+
+    /// Takes what a look found of the agent's conversation. One the agent is
+    /// known to have left means it is still in the one last named, also after a
+    /// look that found none: without a hint, recovery would run the command
+    /// that opened the first.
+    pub(super) fn adopt_resume_hint(
+        &mut self,
+        hint: Option<String>,
+        source: Option<crate::model::agent_recovery::HintSource>,
+        ended: bool,
+    ) {
         let left = source.is_some_and(|source| {
             super::last_agent::names_a_conversation_it_left(
-                self.resume_hint
-                    .as_deref()
-                    .zip(self.resume_hint_process.as_ref()),
+                self.last_named
+                    .as_ref()
+                    .map(|(hint, process)| (hint.as_str(), process)),
                 hint.as_deref(),
                 source,
             )
         });
-        if left {
-            return;
-        }
-        if let Some(source) = source {
-            self.resume_hint_process = Some(source.process);
+        let hint = if left {
+            self.last_named.as_ref().map(|(hint, _)| hint.clone())
+        } else {
+            hint
+        };
+        if let Some((hint, source)) = hint.as_ref().zip(source) {
+            self.last_named = Some((hint.clone(), source.process));
         }
         if hint != self.resume_hint && !(ended && hint.is_none()) {
             self.resume_hint = hint.clone();
@@ -3565,6 +3598,8 @@ impl Worker {
         let title = title.map(|title| title.chars().take(256).collect::<String>());
         if self.published_conversation_title != title {
             self.published_conversation_title.clone_from(&title);
+            self.published_conversation_agent =
+                self.agent_process.as_ref().map(AgentProcess::identity);
             // An empty title withdraws the previous name without suggesting
             // a replacement channel title to attached windows.
             self.emit(TerminalEvent::ConversationTitleChanged(

@@ -77,11 +77,8 @@ fn draft_runtime(app: &Cagents, card: CardId) -> &Runtime {
     }
 }
 
-/// A window showing a draft that another window published.
-fn peer() -> Peer {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    app.workspace.resize_viewport(1280.0);
-    let directory = tempfile::tempdir().unwrap();
+/// Opens a shared channel, with no panes yet.
+fn shared_channel(app: &mut Cagents) -> crate::model::ChannelId {
     let channel = crate::model::ChannelId::new();
     Arc::make_mut(&mut app.durable)
         .channels
@@ -126,6 +123,15 @@ fn peer() -> Peer {
         ..View::empty(channel)
     });
     app.acknowledge_view_edit(Scope::Channel(channel), None);
+    channel
+}
+
+/// A window showing a draft that another window published.
+fn peer() -> Peer {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1280.0);
+    let directory = tempfile::tempdir().unwrap();
+    let channel = shared_channel(&mut app);
     let card = CardId::new();
     let draft = draft_session(directory.path());
     drop(project(
@@ -304,7 +310,9 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
         views::ChatPaneSuccession,
     };
 
-    for proven in [false, true] {
+    // The last case: this window asked for another account as well, and the
+    // other window's change came first.
+    for (proven, moving) in [(false, false), (true, false), (true, true)] {
         let mut peer = peer();
         let mut stopped = started(&peer.draft);
         stopped.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
@@ -339,6 +347,29 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
             unreachable!("the stopped chat attached");
         };
         runtime.replace_attachments(vec![Attachment::file(FILE)]);
+        let refused = moving.then(|| {
+            let target = peer.app.chat_ui.next_target(peer.card);
+            peer.app.chat_ui.phases.insert(
+                peer.card,
+                Phase::Starting(Box::new(Attempt {
+                    target,
+                    intent: chat::Intent::Restore,
+                    session: stopped.account_successor(),
+                    disconnect: None,
+                    upgrade_committed: false,
+                    upgrade_unsaved: false,
+                    resume_committed: false,
+                    shared_attachment: None,
+                    reopening_admission: None,
+                    recovery: Some(AccountRecovery {
+                        source: stopped.clone(),
+                        committed: false,
+                        submit: None,
+                    }),
+                })),
+            );
+            target
+        });
 
         let mut resumed = stopped.clone();
         resumed.id = TerminalId::new();
@@ -398,6 +429,16 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
             proven
         );
         let attached = attempt_target(&peer);
+        if let Some(refused) = refused {
+            assert_ne!(attached, refused, "the chat that goes on is attached");
+            drop(peer.app.handle_chat_ui(Action::Ready(
+                refused,
+                Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
+                    "The conversation changed",
+                )))))),
+            )));
+            assert_eq!(attempt_target(&peer), attached);
+        }
         let handle = ClientHandle::fixture(
             resumed.clone(),
             Snapshot {
@@ -424,6 +465,230 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
                 vec![]
             }
         );
+    }
+}
+
+/// The daemon saves an agent's pane with its new process before it answers the
+/// account change that a send asked for. The message still goes, and one whose
+/// answer was lost stays with the conversation.
+#[test]
+fn a_send_that_changes_account_survives_its_pane_changing_before_the_answer() {
+    use super::tests::{
+        account_commit_reply, chat_runtime, chat_runtime_attempt, fixture_handle, flush_session,
+        limited_automatic_chat, open_session_at,
+    };
+    const THREAD: &str = super::tests::KNOWN_THREAD;
+    for answered in [true, false] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.workspace.resize_viewport(1280.0);
+        let directory = tempfile::tempdir().unwrap();
+        open_session_at(
+            &mut app,
+            directory.path().join("state.sqlite3"),
+            "account-change",
+        );
+        let channel = shared_channel(&mut app);
+        let (card, target) = limited_automatic_chat(&mut app, "Carry this over");
+        let source = app.card_state(card).unwrap().kind.clone();
+        drop(project(&mut app, channel, card, source.clone()));
+        assert_eq!(chat_runtime(&app, card).target, target);
+        app.persist();
+        flush_session(&app);
+        // The registry answered this window's edits long before the send.
+        app.shared_views.pending.clear();
+
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert!(app.chat_account_move_pending(card));
+        let switch = chat_runtime_attempt(&app, card);
+        let handle = fixture_handle(&app, card, Some(THREAD));
+        let moved = handle.session();
+        let CardKind::Chat(original) = &source else {
+            unreachable!("the pane shows the chat");
+        };
+        app.workspace_model.views[0].chat_pane_successions.push(
+            crate::workspace_model::views::ChatPaneSuccession {
+                pane: card,
+                previous: original.id,
+                current: moved.id,
+            },
+        );
+        drop(project(
+            &mut app,
+            channel,
+            card,
+            CardKind::Chat(moved.clone()),
+        ));
+        assert_eq!(chat_runtime_attempt(&app, card), switch, "it still waits");
+        assert_eq!(app.card_state(card).unwrap().kind, source);
+
+        if answered {
+            let saved = app.update(Message::ChatUi(Action::Ready(
+                switch,
+                Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+            )));
+            drop(app.update(account_commit_reply(saved)));
+            assert_eq!(
+                chat_runtime(&app, card)
+                    .commands
+                    .in_flight()
+                    .and_then(|pending| pending.sent.as_deref())
+                    .map(str::trim),
+                Some("Carry this over")
+            );
+        } else {
+            super::tests::answer_start(
+                &mut app,
+                switch,
+                Err(chat::StartFailure {
+                    recovery: chat::Recovery::Unresponsive,
+                    message: "The connection ended".into(),
+                }),
+            );
+            let attach = chat_runtime_attempt(&app, card);
+            assert_ne!(attach, switch);
+            super::tests::answer_start(&mut app, attach, Ok(handle));
+            assert_eq!(
+                chat_runtime(&app, card).composer.text().trim(),
+                "Carry this over"
+            );
+        }
+        assert!(!app.chat_start_pending(card));
+        assert_eq!(chat_runtime(&app, card).session.id, moved.id);
+        assert_eq!(
+            app.card_state(card).unwrap().kind,
+            CardKind::Chat(moved.clone())
+        );
+    }
+}
+
+/// Another window switches the chat to its terminal and back. What is typed
+/// here returns with its conversation, and never opens in another one that the
+/// terminal went on to.
+#[test]
+fn a_peers_switch_to_the_terminal_and_back_keeps_this_windows_unsent_draft() {
+    const FILE: &str = "/tmp/notes.txt";
+    enum Here {
+        Connected,
+        /// The chat isn't connected yet, so its text waits for the pane.
+        Connecting,
+        /// This window still shows the draft the chat was started from.
+        Draft,
+    }
+    for (here, same) in [
+        (Here::Connected, true),
+        (Here::Connected, false),
+        (Here::Connecting, true),
+        (Here::Connecting, false),
+        (Here::Draft, true),
+        (Here::Draft, false),
+    ] {
+        let mut peer = peer();
+        let mut open = started(&peer.draft);
+        open.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        let handle = ClientHandle::fixture(
+            open.clone(),
+            Snapshot {
+                session_id: open.launch.session_id.clone(),
+                ready: true,
+                ..Snapshot::default()
+            },
+        );
+        open.proof = handle.proof();
+        if !matches!(here, Here::Draft) {
+            drop(project(
+                &mut peer.app,
+                peer.channel,
+                peer.card,
+                CardKind::Chat(open.clone()),
+            ));
+        }
+        if matches!(here, Here::Connected) {
+            let attach = attempt_target(&peer);
+            drop(peer.app.handle_chat_ui(Action::Ready(
+                attach,
+                Ready(Arc::new(Mutex::new(Some(Ok(Arc::new(handle)))))),
+            )));
+        }
+        if matches!(here, Here::Connecting) {
+            let waiting = &mut peer.app.chat_ui;
+            waiting
+                .drafts
+                .insert(peer.card, "Keep this unsent note".into());
+            waiting
+                .draft_attachments
+                .insert(peer.card, vec![Attachment::file(FILE)]);
+        } else {
+            write(&mut peer.app, peer.card, "Keep this unsent note");
+            let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
+                unreachable!()
+            };
+            runtime.replace_attachments(vec![Attachment::file(FILE)]);
+        }
+
+        let CardKind::Terminal(mut terminal) = crate::app::tests::terminal_card_state().kind else {
+            unreachable!()
+        };
+        terminal.launch = open
+            .launch
+            .terminal_recipe()
+            .expect("the chat has a terminal");
+        let source = terminal.id;
+        drop(project(
+            &mut peer.app,
+            peer.channel,
+            peer.card,
+            CardKind::Terminal(terminal),
+        ));
+        assert!(!matches!(
+            peer.app.cards.get(&peer.card),
+            Some(CardRuntime::Chat(_))
+        ));
+        let origin = peer
+            .app
+            .terminal_return_draft(source, Some(&open))
+            .expect("the note is kept with its conversation");
+        assert!(!peer.app.shared_chat_has_local_work(peer.card));
+
+        let mut back = open.clone();
+        back.id = TerminalId::new();
+        back.proof = None;
+        if !same {
+            back.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        }
+        drop(project(
+            &mut peer.app,
+            peer.channel,
+            peer.card,
+            CardKind::Chat(back.clone()),
+        ));
+        let attach = attempt_target(&peer);
+        let handle = ClientHandle::fixture(
+            back.clone(),
+            Snapshot {
+                session_id: back.launch.session_id.clone(),
+                ready: true,
+                ..Snapshot::default()
+            },
+        );
+        drop(peer.app.handle_chat_ui(Action::Ready(
+            attach,
+            Ready(Arc::new(Mutex::new(Some(Ok(Arc::new(handle)))))),
+        )));
+        let runtime = super::tests::chat_runtime(&peer.app, peer.card);
+        assert_eq!(runtime.session.id, back.id);
+        if same {
+            assert_eq!(runtime.composer.text(), "Keep this unsent note");
+            assert_eq!(runtime.attachments, vec![Attachment::file(FILE)]);
+            assert!(!peer.app.durable.kept_chat_drafts.contains_key(&origin));
+        } else {
+            assert_eq!(runtime.composer.text(), "");
+            assert!(runtime.attachments.is_empty());
+            assert_eq!(
+                peer.app.durable.kept_chat_drafts[&origin].text,
+                "Keep this unsent note"
+            );
+            assert!(peer.app.kept_chat_entry(origin).is_some());
+        }
     }
 }
 
@@ -1465,6 +1730,77 @@ fn escape_on_the_question_lets_the_next_close_ask() {
         assert!(app.chat_close_asked(next), "captured={captured}");
         assert!(!app.chat_close_owned(asked), "captured={captured}");
     }
+}
+
+/// A chat that would ask before closing, closed behind another pane's close,
+/// says what it waits for, and asks once that close has settled.
+#[test]
+fn a_working_chat_closed_behind_another_pane_says_what_it_waits_for() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let closing = app.workspace.focused().unwrap();
+    let title = app.card_state(closing).unwrap().title.clone();
+    let chat = super::tests::live_chat_for_provider(&mut app, Provider::Claude, Some("working"));
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&chat) else {
+        panic!("expected a chat runtime");
+    };
+    let handle = runtime.handle().unwrap();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.busy = true;
+    handle.publish_snapshot_for_test(snapshot);
+    let waiting = |app: &Cagents| {
+        app.status
+            .iter()
+            .chain(app.notices.recent().map(|entry| &entry.notice))
+            .find(|notice| notice.key == Some(NoticeKey::CloseWaiting(chat)))
+            .map(|notice| notice.message.clone())
+    };
+
+    app.terminal_close_state.completed_release = Some(closing);
+    drop(app.update(Message::EndCard(chat)));
+    assert!(!app.chat_close_asked(chat));
+    let said = waiting(&app).expect("the wait is reported");
+    assert!(said.contains(&title), "{said}");
+
+    app.terminal_close_state.completed_release = None;
+    drop(app.next_queued_card_close());
+    assert!(app.chat_close_asked(chat));
+    assert_eq!(waiting(&app), None);
+}
+
+/// A chat waiting behind a removal nothing will finish can be closed again, as
+/// its notice says, and then asks its question.
+#[test]
+fn a_working_chat_closed_again_stops_waiting_for_a_stranded_removal() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let stranded = app.workspace.focused().unwrap();
+    let chat = super::tests::live_chat_for_provider(&mut app, Provider::Claude, Some("working"));
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&chat) else {
+        panic!("expected a chat runtime");
+    };
+    let handle = runtime.handle().unwrap();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.busy = true;
+    handle.publish_snapshot_for_test(snapshot);
+
+    app.workspace.request_close(stranded).unwrap();
+    drop(app.update(Message::EndCard(chat)));
+    assert!(!app.chat_close_asked(chat));
+    assert!(app.close_control_enabled(chat));
+    let said = |app: &Cagents| {
+        app.status
+            .iter()
+            .chain(app.notices.recent().map(|entry| &entry.notice))
+            .find(|notice| notice.key == Some(NoticeKey::CloseWaiting(chat)))
+            .map(|notice| notice.message.clone())
+    };
+    let notice = said(&app).expect("the wait is reported");
+    assert!(notice.contains("again to close it now"), "{notice}");
+
+    drop(app.update(Message::EndCard(chat)));
+    assert!(app.chat_close_asked(chat));
+    assert!(app.terminal_close_state.queued.is_empty());
+    assert_eq!(said(&app), None);
+    assert!(app.card_state(stranded).unwrap().existence.is_open());
 }
 
 /// Gives `peer` a store of its own holding the draft it shows, as each

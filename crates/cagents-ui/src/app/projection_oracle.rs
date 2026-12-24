@@ -463,6 +463,8 @@ impl Cagents {
                             | RepositoryAction::ContextMenuAt { .. }
                             | RepositoryAction::ClipboardPasteRead { .. }
                             | RepositoryAction::DiffViewport { .. }
+                            | RepositoryAction::MeasureDiffWrap { .. }
+                            | RepositoryAction::DiffWrapMeasured { .. }
                             | RepositoryAction::DiskComparisonViewport { .. }
                             | RepositoryAction::Language {
                                 action: repository_widget::EditorLspAction::Hover(_)

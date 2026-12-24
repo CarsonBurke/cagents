@@ -112,9 +112,14 @@ struct Pane {
     /// When each paste key not yet followed by a paste was pressed. A
     /// renderer pastes only after one.
     paste_keys: VecDeque<Instant>,
+    /// When the person's middle click ended, until a paste follows.
+    middle_click: Option<Instant>,
     /// When the person last pressed a button or key in the pane. A click
     /// reaches the page before the UI says the pane has focus.
     last_press: Option<Instant>,
+    /// When the person last pressed a key, or pressed or let go of the left
+    /// button, which select text.
+    last_select: Option<Instant>,
     /// When the person last pressed a button, or a key other than a
     /// modifier or clipboard key, which may have moved the page's focus.
     last_focus_input: Option<Instant>,
@@ -128,6 +133,13 @@ struct Pane {
     /// somewhere, a download answers it, or they go elsewhere or stop: a
     /// download at it is theirs, not a page's.
     asked_address: Option<String>,
+    /// Files from outside the pane are being dragged over the page.
+    files_over: bool,
+    /// Files let go of over the page, which it is hearing of first: where,
+    /// and how many more moves it hears there.
+    dropping: Option<(MouseEvent, u8)>,
+    /// The person dropped files on the page and hasn't pressed anything since.
+    files_dropped: bool,
     /// Download retries requested before CEF created `browser`, drained in
     /// [`created`] (or refused on close/retire/failure).
     pending_downloads: Vec<(u64, String)>,
@@ -174,6 +186,9 @@ struct Pane {
     /// The text selected where it has focus, as Chromium reports it: for
     /// Chromium's PDF viewer, whose selection no frame's script can read.
     selection: Option<String>,
+    /// The person made that selection, and it isn't the desktop's primary
+    /// selection yet.
+    selection_new: bool,
     /// A drag was let go of by Escape while the button that began it is
     /// still down: until that button is released,
     /// the page hears no more of the pointer than it would at a drag's end.
@@ -198,9 +213,44 @@ struct Opening {
     popup: i32,
     url: Option<String>,
     window: bool,
+    background: bool,
 }
 
 impl Pane {
+    /// Whether what is held down may still change the selection: a drag, or
+    /// Shift, with which keys and clicks grow it.
+    fn selecting(&self) -> bool {
+        self.input.buttons.contains(&MouseButton::Left) || self.input.modifiers.shift
+    }
+
+    /// What an agent selects isn't the person's selection, nor is what a page
+    /// selects unless they had just used what selects text: Chromium doesn't
+    /// say who made it.
+    fn selected(&mut self, text: Option<String>) {
+        let recent = self
+            .last_select
+            .is_some_and(|input| input.elapsed() < PRESS_FOCUSES);
+        self.selection_new =
+            text.is_some() && !self.driven && !self.in_password() && (self.selecting() || recent);
+        self.selection = text;
+    }
+
+    fn in_password(&self) -> bool {
+        self.input.field.as_ref().is_some_and(|field| field.secure)
+    }
+
+    /// The selection the person made and has finished making, once.
+    fn finished_selection(&mut self) -> Option<String> {
+        if self.selecting() || !std::mem::take(&mut self.selection_new) {
+            return None;
+        }
+        // The field is reported apart from its selection, perhaps after it.
+        if self.driven || self.in_password() {
+            return None;
+        }
+        self.selection.clone()
+    }
+
     /// The person's pane, shown and drawn on the GPU, whose browser CEF has
     /// yet to create.
     fn new(size: wire::Size, scale: f32) -> Self {
@@ -233,11 +283,16 @@ impl Pane {
             read: None,
             held: None,
             paste_keys: VecDeque::new(),
+            middle_click: None,
             last_press: None,
+            last_select: None,
             last_focus_input: None,
             last_download: None,
             download_asked: None,
             asked_address: None,
+            files_over: false,
+            dropping: None,
+            files_dropped: false,
             pending_asked_downloads: VecDeque::new(),
             pending_downloads: Vec::new(),
             fields: HashMap::new(),
@@ -256,6 +311,7 @@ impl Pane {
             workers: None,
             drag: None,
             selection: None,
+            selection_new: false,
             let_go: false,
             menu: None,
             opening: None,
@@ -644,6 +700,8 @@ pub fn handle(request: Option<Request>) {
         | Request::SetFocus { pane, .. }
         | Request::Pointer { pane, .. }
         | Request::Touch { pane, .. }
+        | Request::DragFiles { pane, .. }
+        | Request::DropFiles { pane, .. }
         | Request::Wheel { pane, .. }
         | Request::Key { pane, .. }
         | Request::Ime { pane, .. }
@@ -672,6 +730,8 @@ pub fn handle(request: Option<Request>) {
         action: Touch::Press,
         ..
     }
+    | Request::DragFiles { pane, at: Some(_) }
+    | Request::DropFiles { pane, .. }
     | Request::Wheel { pane, .. }
     | Request::Key {
         pane,
@@ -694,6 +754,7 @@ pub fn handle(request: Option<Request>) {
         action: Touch::Press,
         ..
     }
+    | Request::DropFiles { pane, .. }
     | Request::Key {
         pane,
         pressed: true,
@@ -703,6 +764,7 @@ pub fn handle(request: Option<Request>) {
         with_host(|host| {
             if let Some(state) = host.panes.get_mut(pane) {
                 state.leaving = None;
+                state.files_dropped = false;
             }
         });
     }
@@ -860,12 +922,22 @@ pub fn handle(request: Option<Request>) {
                 browser.go_forward();
             }
         }
-        Request::Reload { pane, fresh: false } => {
+        Request::Reload {
+            pane,
+            fresh: false,
+            past_cache,
+        } => {
             if let Some(browser) = browser(pane) {
-                browser.reload();
+                if past_cache {
+                    browser.reload_ignore_cache();
+                } else {
+                    browser.reload();
+                }
             }
         }
-        Request::Reload { pane, fresh: true } => {
+        Request::Reload {
+            pane, fresh: true, ..
+        } => {
             let origin = browser(pane)
                 .and_then(|browser| browser.main_frame())
                 .and_then(|frame| page_origin(&CefString::from(&frame.url()).to_string()));
@@ -934,6 +1006,8 @@ pub fn handle(request: Option<Request>) {
         Request::SetHidden { pane, hidden } => {
             if hidden {
                 cancel_drag(pane, false);
+                drag_files(pane, None);
+                stop_dropping(pane);
                 cancel_touches(pane);
             }
             set_hidden(pane, hidden);
@@ -953,6 +1027,7 @@ pub fn handle(request: Option<Request>) {
                     }
                 }
             });
+            publish_selection(pane);
             if let Some(browser) = browser_host(pane) {
                 browser.set_focus(focused.into());
             }
@@ -980,6 +1055,8 @@ pub fn handle(request: Option<Request>) {
             y,
             action,
         } => touch(pane, id, x, y, action),
+        Request::DragFiles { pane, at } => drag_files(pane, at),
+        Request::DropFiles { pane, x, y, paths } => drop_files(pane, x, y, &paths),
         Request::Wheel { pane, x, y, dx, dy } => wheel(pane, x, y, dx, dy),
         Request::Key {
             pane,
@@ -1000,6 +1077,7 @@ pub fn handle(request: Option<Request>) {
                 if pressed {
                     let now = Instant::now();
                     state.last_press = Some(now);
+                    state.last_select = Some(now);
                     state.download_asked = Some(now);
                 }
                 let input = &mut state.input;
@@ -1027,6 +1105,7 @@ pub fn handle(request: Option<Request>) {
             if let Some(step) = asked_again {
                 play_drag(pane, &[step]);
             }
+            publish_selection(pane);
             let Some(browser) = browser_host(pane) else {
                 return;
             };
@@ -1690,7 +1769,14 @@ fn unguarded_clipboard(pane: PaneId, frame: &Frame, key: ClipboardKey) {
             });
             if let Some(id) = id {
                 hold(pane, PASTE_FINISH_WAIT_MS, false);
-                send(Event::ClipboardRead { pane, id }, Vec::new());
+                send(
+                    Event::ClipboardRead {
+                        pane,
+                        id,
+                        primary: false,
+                    },
+                    Vec::new(),
+                );
             }
         }
     }
@@ -1712,9 +1798,19 @@ fn in_pdf_viewer(frame: &Frame) -> bool {
 pub fn selection_changed(pane: PaneId, text: Option<String>) {
     with_host(|host| {
         if let Some(state) = host.panes.get_mut(&pane) {
-            state.selection = text;
+            state.selected(text);
         }
     });
+    publish_selection(pane);
+}
+
+/// Makes what the person selected in `pane` the desktop's primary selection,
+/// which a middle click pastes, once they have finished selecting it.
+fn publish_selection(pane: PaneId) {
+    let text = with_host(|host| host.panes.get_mut(&pane)?.finished_selection());
+    if let Some(text) = text {
+        write_clipboard(pane, text, true);
+    }
 }
 
 /// Whether a frame of `pane` runs the clipboard script, as its renderer
@@ -1747,6 +1843,8 @@ fn hold_during_paste(request: Request) -> Option<Request> {
     | Request::Ime { pane, .. }
     | Request::Pointer { pane, .. }
     | Request::Touch { pane, .. }
+    | Request::DragFiles { pane, .. }
+    | Request::DropFiles { pane, .. }
     | Request::Wheel { pane, .. }) = &request
     else {
         return Some(request);
@@ -1811,9 +1909,20 @@ pub fn release_held(pane: PaneId, generation: Option<u64>) {
         }
     });
     // A held key may begin another paste, which holds the rest again.
-    for request in held.map(|held| held.keys).unwrap_or_default() {
+    let Some(held) = held else {
+        return;
+    };
+    for request in held.keys {
         handle(Some(request));
     }
+    // A held key pressed before the pane lost focus is let go of elsewhere.
+    with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        if !state.focused {
+            state.input.modifiers = wire::Modifiers::default();
+        }
+        Some(())
+    });
 }
 
 /// A frame finished a paste. Input waits on while another paste is pending.
@@ -1933,10 +2042,18 @@ fn pointer(pane: PaneId, x: f32, y: f32, action: Pointer) {
                     input.buttons.push(button);
                 }
                 input.pressed_at = Some((x, y));
+                if button == MouseButton::Left {
+                    state.last_select = Some(now);
+                }
                 (MouseInputEventType::DOWN, mouse_button(button), count)
             }
             Pointer::Release { button } => {
                 input.buttons.retain(|held| *held != button);
+                match button {
+                    MouseButton::Left => state.last_select = Some(Instant::now()),
+                    MouseButton::Middle => state.middle_click = Some(Instant::now()),
+                    _ => {}
+                }
                 let count = input
                     .click
                     .filter(|last| last.button == button)
@@ -1965,6 +2082,25 @@ fn pointer(pane: PaneId, x: f32, y: f32, action: Pointer) {
     };
     if let Some(browser) = browser_host(pane) {
         browser.send_mouse_event(Some(&event));
+    }
+    if matches!(
+        action,
+        Pointer::Release {
+            button: MouseButton::Left
+        }
+    ) {
+        publish_selection(pane);
+    }
+    // As after a paste key, what follows waits for the page to paste, or for
+    // its script to say it didn't. A frame without the script pastes nothing.
+    if matches!(
+        action,
+        Pointer::Release {
+            button: MouseButton::Middle
+        }
+    ) && unguarded_focus(pane).is_none()
+    {
+        hold(pane, PASTE_START_WAIT_MS, false);
     }
 }
 
@@ -2296,7 +2432,7 @@ pub fn popup_opening(
     opener: PaneId,
     popup: i32,
     url: Option<String>,
-    is_window: bool,
+    (is_window, background): (bool, bool),
     window: &mut WindowInfo,
     settings: &mut BrowserSettings,
 ) -> Option<Client> {
@@ -2318,6 +2454,7 @@ pub fn popup_opening(
                     popup,
                     url,
                     window: is_window,
+                    background,
                 }),
                 ..Pane::new(size, scale)
             },
@@ -2391,6 +2528,7 @@ fn close_browser(browser: Browser) {
 
 pub fn close(pane: PaneId) {
     cancel_drag(pane, false);
+    stop_dropping(pane);
     let (browser, pending_downloads) = with_host(|host| match host.panes.get_mut(&pane) {
         Some(state) => {
             state.closing = true;
@@ -2425,6 +2563,7 @@ fn retire(pane: PaneId) {
         return;
     }
     cancel_drag(pane, false);
+    stop_dropping(pane);
     crate::pdf_fetch::pane_closing(pane);
     let retired = with_host(|host| {
         let mut state = host.panes.remove(&pane)?;
@@ -3034,14 +3173,6 @@ pub fn frame_detached(pane: PaneId, frame: &Frame) {
 /// writes: a page can't bypass its own script's checks to write from the
 /// background.
 pub fn copied(pane: PaneId, frame: &Frame, text: String) {
-    if text.len() > wire::MAX_CLIPBOARD_TEXT {
-        eprintln!(
-            "cagents-browser: did not copy {} bytes, over the {} MB the clipboard takes",
-            text.len(),
-            wire::MAX_CLIPBOARD_TEXT / (1024 * 1024)
-        );
-        return;
-    }
     let focused = with_host(|host| {
         host.panes.get(&pane).is_some_and(|state| {
             state.focused
@@ -3060,8 +3191,28 @@ pub fn copied(pane: PaneId, frame: &Frame, text: String) {
         eprintln!("cagents-browser: ignored a copy in a pane an agent drives");
         return;
     }
+    write_clipboard(pane, text, false);
+}
+
+/// Puts `text` on the system clipboard, or makes it the primary selection.
+fn write_clipboard(pane: PaneId, text: String, primary: bool) {
+    if text.len() > wire::MAX_CLIPBOARD_TEXT {
+        eprintln!(
+            "cagents-browser: did not copy {} bytes, over the {} MB the clipboard takes",
+            text.len(),
+            wire::MAX_CLIPBOARD_TEXT / (1024 * 1024)
+        );
+        return;
+    }
     if text.len() <= wire::MAX_INLINE_TEXT {
-        send(Event::ClipboardWrite { pane, text }, Vec::new());
+        send(
+            Event::ClipboardWrite {
+                pane,
+                text,
+                primary,
+            },
+            Vec::new(),
+        );
         return;
     }
     match transport::sealed_text(&text) {
@@ -3069,6 +3220,7 @@ pub fn copied(pane: PaneId, frame: &Frame, text: String) {
             Event::ClipboardWrite {
                 pane,
                 text: String::new(),
+                primary,
             },
             vec![fd],
         ),
@@ -3076,16 +3228,25 @@ pub fn copied(pane: PaneId, frame: &Frame, text: String) {
     }
 }
 
-/// A frame is pasting: the UI is asked for the system clipboard's text,
-/// which goes back to the frame's renderer as `token`.
-pub fn paste_requested(pane: PaneId, frame: String, token: i32) {
+/// A frame is pasting: the UI is asked for the system clipboard's text, or
+/// with `primary` the primary selection's, which goes back to the frame's
+/// renderer as `token`.
+pub fn paste_requested(pane: PaneId, frame: String, token: i32, primary: bool) {
     let id = with_host(|host| {
         let id = next_request(host);
         let state = host.panes.get_mut(&pane)?;
         // Only a paste the person asked for reads the clipboard.
-        forget_old_paste_keys(&mut state.paste_keys);
-        if state.paste_keys.pop_front().is_none() {
-            eprintln!("cagents-browser: ignored a paste without a paste key");
+        let asked = if primary {
+            state
+                .middle_click
+                .take()
+                .is_some_and(|clicked| clicked.elapsed() <= PASTE_KEY_VALID)
+        } else {
+            forget_old_paste_keys(&mut state.paste_keys);
+            state.paste_keys.pop_front().is_some()
+        };
+        if !asked {
+            eprintln!("cagents-browser: ignored a paste the person didn't ask for");
             return None;
         }
         state.pastes.insert(
@@ -3099,7 +3260,7 @@ pub fn paste_requested(pane: PaneId, frame: String, token: i32) {
     });
     if let Some(id) = id {
         hold(pane, PASTE_FINISH_WAIT_MS, true);
-        send(Event::ClipboardRead { pane, id }, Vec::new());
+        send(Event::ClipboardRead { pane, id, primary }, Vec::new());
     }
 }
 
@@ -3389,6 +3550,7 @@ fn context_menu_command(pane: PaneId, id: u64, command: MenuCommand) {
         }
         let now = Instant::now();
         state.last_press = Some(now);
+        state.last_select = Some(now);
         state.download_asked = Some(now);
         Some(())
     });
@@ -3489,6 +3651,7 @@ pub fn created(pane: PaneId, created: Browser) {
         opener,
         url,
         window,
+        background,
         ..
     }) = opening
     {
@@ -3496,6 +3659,7 @@ pub fn created(pane: PaneId, created: Browser) {
             Event::Popup {
                 pane: opener,
                 url,
+                background,
                 opened: Some(wire::Opened { pane, window }),
             },
             Vec::new(),
@@ -4598,6 +4762,7 @@ pub fn committed(pane: PaneId) {
     // Chromium would carry the last page's search on in this one, whose
     // matches it hasn't counted.
     stop_finding(pane);
+    stop_dropping(pane);
     // The document that asked is gone.
     dialog_gone(pane);
     report_zoom();
@@ -4891,6 +5056,9 @@ pub fn start_drag(
         if state.hidden || state.closing {
             return Some(Err("a drag in a pane that is hidden or closing"));
         }
+        if state.dropping.is_some() {
+            return Some(Err("a drag while files are dropped on the page"));
+        }
         if !state.input.buttons.contains(&MouseButton::Left) {
             return Some(Err("a drag that no press of the person's began"));
         }
@@ -5087,6 +5255,167 @@ fn play_drag(pane: PaneId, steps: &[drag::Step]) {
     apply_drag(pane, &dragging, steps);
 }
 
+/// Where files dragged from outside the pane are, in the page's own units, or
+/// `None` if its page gets none: an agent's page doesn't, even one the person
+/// took over, as the agent goes on reading it.
+fn files_at(state: &mut Pane, x: f32, y: f32) -> Option<MouseEvent> {
+    if state.profile.is_some()
+        || state.hidden
+        || state.closing
+        || state.dialog.is_some()
+        || state.drag.is_some()
+        || state.dropping.is_some()
+    {
+        return None;
+    }
+    let (x, y) = view_point(state, x, y);
+    Some(MouseEvent {
+        x: x.round() as i32,
+        y: y.round() as i32,
+        modifiers: 0,
+    })
+}
+
+/// What a drop of files may do: the page gets a copy, and the originals stay.
+fn copies() -> DragOperationsMask {
+    DragOperationsMask::from(sys::cef_drag_operations_mask_t::DRAG_OPERATION_COPY)
+}
+
+/// Shows the page that files are dragged over it, so that it can show where it
+/// takes them. The window reads which they are once they are dropped, so the
+/// page hears of a file that stands for them until then.
+fn drag_files(pane: PaneId, at: Option<(f32, f32)>) {
+    let Some((event, entered)) = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let event = at.and_then(|(x, y)| files_at(state, x, y));
+        let before = std::mem::replace(&mut state.files_over, event.is_some());
+        (before || event.is_some()).then_some((event, !before))
+    }) else {
+        return;
+    };
+    let Some(browser) = browser_host(pane) else {
+        return;
+    };
+    let Some(event) = event else {
+        browser.drag_target_drag_leave();
+        return;
+    };
+    if entered && let Some(mut data) = drag_data_create() {
+        data.add_file(Some(&CefString::from("/dev/null")), None);
+        browser.drag_target_drag_enter(Some(&mut data), Some(&event), copies());
+    }
+    browser.drag_target_drag_over(Some(&event), copies());
+}
+
+/// How long the page has between the moves it hears of before a drop: a few
+/// frames, for a page that draws where it takes files once it hears of them.
+/// Chromium's answer to a move doesn't tell whether the page takes files
+/// there: where none does, it answers that it would open them.
+const DROP_MOVE_MS: i64 = 40;
+
+/// Drops files of the person's on their page at `x`, `y` physical pixels,
+/// which gets them as from any drag: with their contents, once it takes the
+/// drop. The drag enters anew with the files, whose kinds the page can now
+/// tell, and stays a moment as a hand would.
+fn drop_files(pane: PaneId, x: f32, y: f32, paths: &str) {
+    let Some(event) = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let event = files_at(state, x, y)?;
+        state.files_over = false;
+        Some(event)
+    }) else {
+        return;
+    };
+    let Some(mut data) = drag_data_create() else {
+        return;
+    };
+    for path in paths.split('\0').filter(|path| path.starts_with('/')) {
+        let name = path.trim_end_matches('/').rsplit('/').next();
+        data.add_file(
+            Some(&CefString::from(path)),
+            name.map(CefString::from).as_ref(),
+        );
+    }
+    let Some(browser) = browser_host(pane) else {
+        return;
+    };
+    browser.drag_target_drag_enter(Some(&mut data), Some(&event), copies());
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.dropping = Some((event, 3));
+        }
+    });
+    go_on_dropping(pane);
+}
+
+/// Moves the files being dropped on the page once more, or drops them. A page
+/// that shows where it takes files only once it hears of some hears the next
+/// move there.
+pub fn go_on_dropping(pane: PaneId) {
+    // A page that waits for an answer hears nothing until it has one.
+    if with_host(|host| Some(host.panes.get(&pane)?.dialog.is_some())) == Some(true) {
+        stop_dropping(pane);
+        return;
+    }
+    let Some((at, last)) = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let (at, moves) = state.dropping.as_mut()?;
+        let at = at.clone();
+        let last = *moves == 0;
+        if last {
+            state.dropping = None;
+            state.files_dropped = true;
+        } else {
+            *moves -= 1;
+        }
+        Some((at, last))
+    }) else {
+        return;
+    };
+    let Some(browser) = browser_host(pane) else {
+        return;
+    };
+    if last {
+        browser.drag_target_drop(Some(&at));
+    } else {
+        browser.drag_target_drag_over(Some(&at), copies());
+        let mut task = client::drop_task(pane);
+        post_delayed_task(ThreadId::UI, Some(&mut task), DROP_MOVE_MS);
+    }
+}
+
+/// The page's process is gone, and with it the files it was hearing of.
+pub fn drop_gone(pane: PaneId) {
+    with_host(|host| host.panes.get_mut(&pane)?.dropping.take());
+}
+
+/// Takes back files the page hasn't got yet: it is hidden, closing or behind
+/// a dialog, or another document is in its place, which they weren't dropped
+/// on.
+fn stop_dropping(pane: PaneId) {
+    let dropping = with_host(|host| host.panes.get_mut(&pane)?.dropping.take());
+    if dropping.is_some()
+        && let Some(browser) = browser_host(pane)
+    {
+        browser.drag_target_drag_leave();
+    }
+}
+
+/// Whether `pane`, showing `page`, would open `url` because a file was dropped
+/// where the page takes none. Chromium opens such a file in a new tab, which
+/// here is the pane itself, so a near miss would lose what the person was
+/// doing there. No web page can open a file, so there it is always a drop's;
+/// a file's own page can, but only from a press after it.
+pub fn opened_by_drop(pane: PaneId, url: &str, page: &str) -> bool {
+    url.starts_with("file:")
+        && (!page.starts_with("file:")
+            || with_host(|host| {
+                host.panes
+                    .get(&pane)
+                    .is_some_and(|state| state.files_dropped)
+            }))
+}
+
 /// Tells the pane's own browser, and only it, what its drag did.
 fn apply_drag(pane: PaneId, dragging: &Dragging, steps: &[drag::Step]) {
     let Some(browser) = browser_host(pane) else {
@@ -5188,6 +5517,50 @@ mod tests {
                 (pane, 4, false),
             ]
         );
+    }
+
+    #[test]
+    fn only_a_selection_the_person_made_is_published_and_once_it_is_done() {
+        let mut pane = Pane::new(wire::Size::new(400, 300), 1.0);
+        let text = |text: &str| Some(text.to_owned());
+        // The page's own, which a click elsewhere in it doesn't publish.
+        pane.selected(text("the page's"));
+        pane.last_select = Some(Instant::now());
+        assert_eq!(pane.finished_selection(), None);
+
+        // A drag grows it until the button is let go.
+        pane.input.buttons.push(MouseButton::Left);
+        pane.selected(text("a"));
+        assert_eq!(pane.finished_selection(), None);
+        pane.selected(text("a word"));
+        pane.input.buttons.clear();
+        assert_eq!(pane.finished_selection(), text("a word"));
+        assert_eq!(pane.finished_selection(), None, "once");
+
+        // Shift and the arrows grow it until Shift is.
+        pane.input.modifiers.shift = true;
+        pane.selected(text("a line"));
+        assert_eq!(pane.finished_selection(), None);
+        pane.input.modifiers.shift = false;
+        assert_eq!(pane.finished_selection(), text("a line"));
+
+        // A password, and what an agent selects.
+        pane.input.field = Some(Field {
+            secure: true,
+            bounds: None,
+        });
+        pane.selected(text("a password"));
+        assert_eq!(pane.finished_selection(), None);
+        // The page may say it is a password's field only after.
+        let field = pane.input.field.take();
+        pane.selected(text("a password"));
+        pane.input.field = field;
+        assert_eq!(pane.finished_selection(), None);
+        pane.input.field = None;
+        pane.driven = true;
+        pane.selected(text("the agent's"));
+        pane.driven = false;
+        assert_eq!(pane.finished_selection(), None);
     }
 
     #[test]

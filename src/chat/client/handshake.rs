@@ -371,7 +371,8 @@ pub(super) fn connect_handshake(
         .flatten();
     let mut capabilities = Capabilities::only(ResolveExistingChat::CAPABILITY)
         .with(ChatFind::CAPABILITY)
-        .with(ChatStop::CAPABILITY);
+        .with(ChatStop::CAPABILITY)
+        .with(Capability::ChatClaudeSettings);
     if remote.is_some() || local.is_some() {
         capabilities = capabilities.with(Capability::DeviceIdentity);
     }
@@ -614,9 +615,20 @@ pub(super) fn receive_handshake_decoding(
 pub(super) fn native_environment(
     session: &Session,
     standalone: bool,
+    capabilities: Capabilities,
 ) -> ipc::ChatExecutionEnvironment {
     let mut environment = if standalone && session.terminal.is_none() {
-        crate::model::agent_recovery::fresh_native_environment(session.launch.provider, false)
+        let provider = session.launch.provider;
+        let mut environment =
+            crate::model::agent_recovery::fresh_native_environment(provider, false);
+        // A daemon from before these were known refuses the chat over them. A
+        // new chat's recipe still has those that can be saved.
+        if !capabilities.contains(ipc::capabilities::Capability::ChatClaudeSettings) {
+            environment.retain(|name, _| {
+                !crate::model::agent_recovery::documented_claude_setting(provider, name)
+            });
+        }
+        environment
     } else {
         BTreeMap::new()
     };
@@ -655,10 +667,11 @@ pub(super) fn restore(
     upgrade_recovery: &mut Option<(Session, Session)>,
     resumed_from: &mut Option<Session>,
     intent: Intent,
-    can_resolve_existing: bool,
+    capabilities: Capabilities,
     resume_origin: Option<&ipc::PaneResumeOrigin>,
     wake: &dyn Fn(Wake),
 ) -> Result<ClientRequest, StartFailure> {
+    let can_resolve_existing = capabilities.contains(ipc::named::ResolveExistingChat::CAPABILITY);
     let retry_explicit_start = intent == Intent::RetryStart;
     let existing_only = intent == Intent::RestoreExisting;
     if session.proof.as_ref() == Some(proof) && !retry_explicit_start {
@@ -774,6 +787,16 @@ pub(super) fn restore(
             {
                 return Err("The hosted chat does not match the exact saved conversation".into());
             }
+            // Another window can have opened a finished run's transcript since
+            // this one was refused it.
+            if retry_explicit_start
+                && hosted.is_saved_claude_history()
+                && hosted != session
+                && hosted.is_saved_history_projection_of(&session)
+            {
+                *upgrade_recovery = Some((session, hosted.clone()));
+                return Ok(ClientRequest::ChatAttach { session: hosted });
+            }
             if retry_explicit_start && session.launch.provider == crate::agent::Provider::Claude {
                 // A lost successful reply attaches the existing owner. A
                 // genuinely failed named initialization may instead retain an
@@ -808,7 +831,7 @@ pub(super) fn restore(
                                     .into(),
                             );
                         }
-                        let execution_environment = native_environment(&hosted, true);
+                        let execution_environment = native_environment(&hosted, true, capabilities);
                         return Ok(ClientRequest::ChatStart {
                             session: hosted,
                             source: None,
@@ -819,7 +842,7 @@ pub(super) fn restore(
                     return Ok(ClientRequest::ChatAttach { session: hosted });
                 }
                 if prepared == session {
-                    let execution_environment = native_environment(&prepared, true);
+                    let execution_environment = native_environment(&prepared, true, capabilities);
                     return Ok(ClientRequest::ChatStart {
                         session: prepared,
                         source: None,
@@ -854,13 +877,18 @@ pub(super) fn restore(
                     && restored.proof.as_ref() == Some(proof)
                     && restored.launch.provider == session.launch.provider =>
             {
-                if retry_explicit_start && restored.is_saved_claude_history() {
+                // A finished run that could not be read before opens as its
+                // transcript now. Only a retry from that starts a provider.
+                if retry_explicit_start
+                    && restored.is_saved_claude_history()
+                    && !(restored != session && restored.is_saved_history_projection_of(&session))
+                {
                     if restored != session {
                         return Err(
                             "The saved-history reader changed the explicit retry request".into(),
                         );
                     }
-                    let execution_environment = native_environment(&restored, true);
+                    let execution_environment = native_environment(&restored, true, capabilities);
                     return Ok(ClientRequest::ChatStart {
                         session: restored,
                         source: None,
@@ -919,6 +947,7 @@ pub(super) fn restore(
             refusal.map(|failure| failure.message),
             resume_origin,
             wake,
+            capabilities,
         );
     }
     if session.native_continuity.retains_provider() {
@@ -954,7 +983,7 @@ pub(super) fn restore(
     // restart; the daemon validates it whenever it still holds a closed record
     // under this chat's id.
     session.proof = Some(proof.clone());
-    let execution_environment = native_environment(&session, true);
+    let execution_environment = native_environment(&session, true, capabilities);
     Ok(ClientRequest::ChatStart {
         session,
         source: None,
@@ -1077,6 +1106,7 @@ pub(super) fn resume_direct(
     proof: &HostSessionProof,
     source: &Session,
     wake: &dyn Fn(Wake),
+    capabilities: Capabilities,
 ) -> Result<ClientRequest, StartFailure> {
     if source.proof.as_ref() != Some(proof) {
         return Err(StartFailure::retry(
@@ -1086,7 +1116,7 @@ pub(super) fn resume_direct(
     read_queue_before_direct_restart(stream, codec, next, proof, source, wake)?;
     Ok(ClientRequest::ChatResumeDirect {
         source: source.clone(),
-        execution_environment: native_environment(source, true),
+        execution_environment: native_environment(source, true, capabilities),
     })
 }
 
@@ -1141,6 +1171,7 @@ pub(super) fn resume_retained_claude(
     refusal: Option<String>,
     origin: Option<&ipc::PaneResumeOrigin>,
     wake: &dyn Fn(Wake),
+    capabilities: Capabilities,
 ) -> Result<ClientRequest, StartFailure> {
     // An unnamed card also goes to the daemon: only its retirement evidence
     // proves which conversation, if any, the ended actor confirmed. Claude can
@@ -1194,7 +1225,7 @@ pub(super) fn resume_retained_claude(
         return Err("The daemon's resume changed the saved conversation".into());
     }
     *resumed_from = Some(session);
-    let execution_environment = native_environment(&prepared, true);
+    let execution_environment = native_environment(&prepared, true, capabilities);
     Ok(ClientRequest::ChatStart {
         session: prepared,
         source: None,

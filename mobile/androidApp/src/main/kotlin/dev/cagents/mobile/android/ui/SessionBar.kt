@@ -19,7 +19,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.outlined.ChecklistRtl
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ButtonDefaults
@@ -47,6 +46,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.PlanStep
@@ -83,7 +83,7 @@ internal data class SessionHeading(
          * than the list. [limit] is what stopped it when a usage limit did, as
          * [limitHeadline][dev.cagents.mobile.client.limitHeadline] says it.
          */
-        fun of(view: ConversationView, state: ConversationState, worktree: String?, failed: Boolean = false, limit: String? = null): SessionHeading {
+        fun of(view: ConversationView, state: ConversationState, worktree: String?, failed: Boolean = false, limit: String? = null, catalog: Catalog = Catalog()): SessionHeading {
             val provider = view.provider
             val stopped = state.activity == Activity.Idle && !state.exited
             val said = stoppedStatus(failed, limit).takeIf { stopped }
@@ -97,7 +97,8 @@ internal data class SessionHeading(
                 status = headingStatus(
                     said ?: conversationStatus(state.activity, state.exited, state.requests),
                     state.subagents,
-                    state.model,
+                    // The message box says it wherever a message can go.
+                    chatModelLabel(catalog, state).takeIf { state.model != null && (state.exited || state.readOnly != null) },
                     view.providerBeside(state.title).takeUnless { hasProviderMark(provider) },
                 ),
                 worktree = worktree,
@@ -169,7 +170,7 @@ internal data class TabsBadge(val count: Int, val othersNeedYou: Boolean)
 
 /**
  * A session's bar: back, its name, which opens the channel's tabs where
- * there are any, the status line beneath it, its plan, and its settings.
+ * there are any, the status line beneath it, and its plan.
  * While the keyboard is up or the window is short, the bar keeps to one
  * line: the status's mark leads the name, and the line's words go.
  */
@@ -183,7 +184,6 @@ internal fun SessionBar(
     /** Whether what it says is current, which the working mark shows. */
     live: Boolean,
     plan: List<PlanStep> = emptyList(),
-    onSettings: (() -> Unit)? = null,
     /** Opens what the session changed, when it has a branch or a pull request in progress. */
     onChanges: (() -> Unit)? = null,
     tabs: TabsBadge? = null,
@@ -201,7 +201,6 @@ internal fun SessionBar(
         actions = {
             if (plan.isNotEmpty()) PlanButton(plan)
             onChanges?.let { IconButton(onClick = it) { Icon(DesktopMark.Diff, "Changes", Modifier.size(22.dp)) } }
-            onSettings?.let { IconButton(onClick = it) { Icon(Icons.Outlined.Tune, "Chat settings") } }
         },
         title = {
             CompositionLocalProvider(LocalLive provides live) {

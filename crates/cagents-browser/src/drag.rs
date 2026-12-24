@@ -7,8 +7,9 @@
 //! enter, move and drop there, and its source hears where it ended. Off the
 //! pane, it is over nothing, and a release there drops nothing. So what a
 //! page lets be dragged can reach only that page's own frames, never
-//! another pane's, an agent's included, and nothing dragged from outside
-//! the pane reaches it.
+//! another pane's, an agent's included. Files the person drops on their page
+//! from outside the pane are no drag of a page's: the UI hands them over
+//! with [`crate::protocol::Request::DropFiles`].
 //!
 //! [`Drag`] decides, for each pointer event, what the browser is told; the
 //! host makes the calls.

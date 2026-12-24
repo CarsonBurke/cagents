@@ -335,7 +335,7 @@ pub(super) fn view(
         .flatten();
     let verification = runtime.auth_verification_detail();
     let open_accounts = || {
-        crate::ui_controls::button::secondary("Open accounts")
+        crate::ui_controls::button::secondary("Open Accounts")
             .on_press(Message::AccountUi(account_ui::Action::OpenPane))
             .into()
     };
@@ -433,7 +433,7 @@ pub(super) fn view(
             accounts = elsewhere.list(target);
         }
         if let Some(detail) = recovery.login_change {
-            captions.push(format!("{detail} Open accounts to explicitly accept that login, or sign in to the expected account before resuming."));
+            captions.push(format!("{detail} Open Accounts to accept that login, or sign in to the expected account before resuming."));
             controls.push(open_accounts());
         }
         captions.extend(verification.map(|detail| format!("{}.", detail.trim_end_matches('.'))));
@@ -480,9 +480,9 @@ pub(super) fn view(
         format!("{state} · {}", recovery.label)
     } else {
         captions.extend(verification.map(str::to_owned));
-        captions.push("Open accounts to add or link this session’s account, then return here to sign in and resume. Your draft is retained.".to_owned());
+        captions.push("Open Accounts to add or link this chat’s account, then return here to sign in and resume. Your draft is kept.".to_owned());
         controls.push(open_accounts());
-        "Sign-in required · Unregistered session account".into()
+        "Sign-in required · This chat’s account isn’t in Accounts".into()
     };
     let incident = runtime
         .failure_ui
