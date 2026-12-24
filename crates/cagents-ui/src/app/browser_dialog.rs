@@ -636,6 +636,45 @@ mod tests {
         );
     }
 
+    /// What was typed goes with the dialog, however that goes.
+    #[test]
+    fn a_page_that_goes_takes_what_was_typed_with_it() {
+        let (mut app, card) = super::super::tests::app_showing_a_page();
+        let asks = dialog(
+            7,
+            DialogKind::SignIn {
+                encrypted: true,
+                refused: false,
+            },
+        );
+        ask(&mut app, card, asks.clone());
+        act(
+            &mut app,
+            card,
+            Action::Password(String::from("engine").into()),
+        );
+        drop(app.browser_dialog_changed(card, None));
+        assert!(page(&mut app, card).dialog.is_none());
+        ask(&mut app, card, asks);
+        assert_eq!(asked(&mut app, card).password, Secret::default());
+        act(
+            &mut app,
+            card,
+            Action::Password(String::from("engine").into()),
+        );
+        drop(app.handle_browser_event(
+            card,
+            crate::browser::BrowserEvent::Crashed {
+                reason: "the browser ended".into(),
+                backtrace: None,
+            },
+        ));
+        assert!(!matches!(
+            app.cards.get(&card),
+            Some(CardRuntime::Browser(_))
+        ));
+    }
+
     #[test]
     fn a_certificate_question_names_the_server_and_where_it_is() {
         let asks = |changed| Dialog {

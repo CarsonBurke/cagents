@@ -211,6 +211,12 @@ impl Host {
 }
 
 impl Host {
+    /// Ends the host with no warning, as a crash does.
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     fn end(&mut self) {
         let _ = self.channel.shutdown();
         let deadline = Instant::now() + Duration::from_secs(5);

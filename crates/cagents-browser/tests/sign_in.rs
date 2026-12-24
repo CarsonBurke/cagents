@@ -57,6 +57,10 @@ fn serve() -> String {
                     ),
                     "/plain" => ("200 OK", "<title>plain</title>"),
                     "/favicon.ico" => ("404 Not Found", ""),
+                    "/other" => (
+                        "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"other\"",
+                        "<title>other</title>",
+                    ),
                     "/private/bare" if !known => (
                         "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"cagents says hello\"",
                         "",
@@ -191,6 +195,59 @@ fn signing_in_to_one_server_forgets_another() {
     assert_eq!(asked(&host).kind, asks(false));
 }
 
+/// Signed in at `/private`, and asked at `/other`, which takes no answer.
+fn asked_at_other(host: &Host, base: &str) -> Dialog {
+    host.open(format!("{base}/private/"), None);
+    sign_in(host, &asked(host), "engine");
+    opened(host, "inside 200");
+    go(host, format!("{base}/other"));
+    let dialog = asked(host);
+    assert_eq!(dialog.kind, asks(false));
+    dialog
+}
+
+#[test]
+fn cancelling_forgets_what_was_given() {
+    let base = serve();
+    let host = Host::start("sign-in-cancelled");
+    let dialog = asked_at_other(&host, &base);
+    host.send(Request::AnswerDialog {
+        pane: PANE,
+        id: dialog.id,
+        accept: false,
+        text: None,
+        silence: false,
+    });
+    go(&host, format!("{base}/private/"));
+    assert_eq!(asked(&host).kind, asks(false));
+}
+
+#[test]
+fn an_answer_that_is_refused_is_forgotten() {
+    let base = serve();
+    let host = Host::start("sign-in-refused");
+    let dialog = asked_at_other(&host, &base);
+    sign_in(&host, &dialog, "engine");
+    assert_eq!(asked(&host).kind, asks(true));
+    // Neither signed in nor cancelled: going on alone forgets nothing.
+    go(&host, format!("{base}/private/"));
+    assert_eq!(asked(&host).kind, asks(false));
+}
+
+/// Killed, as in a crash, the browser has no chance to forget it.
+#[test]
+fn a_sign_in_ends_with_the_browsers_process() {
+    let base = serve();
+    let mut host = Host::start("sign-in-killed");
+    host.open(format!("{base}/private/"), None);
+    sign_in(&host, &asked(&host), "engine");
+    opened(&host, "inside 200");
+    host.kill();
+    host.restart();
+    host.open(format!("{base}/private/"), None);
+    assert_eq!(asked(&host).kind, asks(false));
+}
+
 /// Chromium shows a page of its own for a refusal that has none.
 #[test]
 fn a_server_that_refuses_with_an_empty_page_asks() {
@@ -201,9 +258,9 @@ fn a_server_that_refuses_with_an_empty_page_asks() {
     opened(&host, "inside 200");
 }
 
-/// A download opens no page, so the refusal goes on showing.
+/// It opens no page that could go on using what was given for it.
 #[test]
-fn a_sign_in_for_a_download_lasts_until_another_site_shows() {
+fn a_sign_in_for_a_download_is_forgotten() {
     let (plain, files) = (serve(), serve());
     let host = Host::start("sign-in-download");
     host.open(format!("{plain}/plain"), None);
@@ -223,8 +280,6 @@ fn a_sign_in_for_a_download_lasts_until_another_site_shows() {
         id,
         decision: DownloadDecision::Cancel,
     });
-    go(&host, format!("{plain}/plain"));
-    opened(&host, "plain");
     go(&host, format!("{files}/private/"));
     assert_eq!(asked(&host).kind, asks(false));
 }

@@ -343,7 +343,9 @@ Chromium's subprocesses.
   stays. So images, frames, a page's requests, proxies and agents' panes never
   ask, and neither does a page that a form was sent to, which would be sent
   again. What they typed is in no log or saved state. Chromium keeps it in
-  memory until the pane shows another origin or closes, and gives it to
+  memory until the pane shows another origin or closes, its page's process
+  ends, loading the page fails or becomes a download, or a question is
+  cancelled or its answer refused, and gives it to
   whatever loads from that origin meanwhile, in another pane too, as any
   browser does. It can forget only everything at once, so another pane signed
   in the same way is then asked again when it next opens a page.

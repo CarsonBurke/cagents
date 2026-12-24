@@ -1604,6 +1604,9 @@ fn answer_dialog(pane: PaneId, id: u64, accept: bool, text: Option<String>, sile
         Some(dialog)
     });
     if let Some(dialog) = dialog {
+        if !accept && matches!(dialog.question.reply, Reply::SignIn(_)) {
+            forget_sign_in(pane);
+        }
         let Question { reply, kind, .. } = dialog.question;
         // Accepted untouched, a prompt gives back all it offered.
         let text = text.or(match kind {
@@ -1913,6 +1916,9 @@ pub fn answered(pane: PaneId, browser: &Browser, url: &str, refused: bool) {
     let (Some(refused), Some(origin)) = (ask_again, page_origin(url)) else {
         return;
     };
+    if refused {
+        forget_sign_in(pane);
+    }
     let posted = browser
         .host()
         .and_then(|host| host.visible_navigation_entry())
@@ -1938,7 +1944,7 @@ pub fn answered(pane: PaneId, browser: &Browser, url: &str, refused: bool) {
 
 /// The person signs in as the dialog `id` asked: the page loads again, and
 /// its server gets the answer when it asks. Chromium keeps that in memory
-/// from then on, for the origin; [`settle_sign_in`] has it forget.
+/// from then on, for the origin; [`forget_sign_in`] has it forget.
 fn sign_in(pane: PaneId, id: u64, name: wire::Secret, password: wire::Secret) {
     let answered = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
@@ -1991,29 +1997,49 @@ pub fn sign_in_goes(pane: PaneId, url: Option<&str>) {
     });
 }
 
-/// A navigation of `pane`'s main frame opened its page, or failed or was
-/// stopped: no server is left to answer.
-pub fn sign_in_over(pane: PaneId) {
-    with_host(|host| {
-        if let Some(state) = host.panes.get_mut(&pane) {
-            state.signing_in = None;
-        }
-    });
-    settle_sign_in(pane);
-}
-
-/// What the person signed in with is forgotten unless its origin shows.
+/// `pane`'s main frame opened a page, or failed to. An answer its server didn't ask for is
+/// dropped, and what the person signed in with is forgotten once another
+/// origin shows.
 fn settle_sign_in(pane: PaneId) {
     let shown = browser(pane)
         .and_then(|browser| browser.main_frame())
         .and_then(|main| page_origin(&CefString::from(&main.url()).to_string()));
-    let gone = with_host(|host| {
+    let left = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
-        state
-            .signed_in
-            .take_if(|origin| Some(&*origin) != shown.as_ref())
+        state.signing_in = None;
+        Some(state.signed_in.is_some() && state.signed_in != shown)
     });
-    if gone.is_some() {
+    if left == Some(true) {
+        forget_sign_in(pane);
+    }
+}
+
+/// `pane`'s main frame opened no page at `url`: that failed, was stopped or
+/// became a download. Signed in for just that, the person is so no more.
+pub fn load_failed(pane: PaneId, url: &str) {
+    let url = without_fragment(url);
+    let given = with_host(|host| {
+        let state = host.panes.get(&pane)?;
+        let waiting = state.signing_in.as_ref().map(|answer| answer.url.as_str());
+        Some(waiting == Some(url) || state.tried.as_deref() == Some(url))
+    });
+    if given == Some(true) {
+        forget_sign_in(pane);
+    } else {
+        settle_sign_in(pane);
+    }
+}
+
+/// Forgets what the person signed in with in `pane`: they left, cancelled or
+/// closed it, its server refused that, or loading its page failed.
+pub fn forget_sign_in(pane: PaneId) {
+    let signed_in = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        state.signing_in = None;
+        state.tried = None;
+        state.signed_in.take()
+    });
+    if signed_in.is_some() {
         forget_sign_ins();
     }
 }
@@ -4340,9 +4366,7 @@ pub fn closed(pane: PaneId) {
         closed(pane);
     }
     dialog_gone(pane);
-    if with_host(|host| host.panes.get_mut(&pane)?.signed_in.take()).is_some() {
-        forget_sign_ins();
-    }
+    forget_sign_in(pane);
     let (last, retired, pending_downloads) = with_host(|host| {
         let (retired, pending_downloads) = match host.panes.remove(&pane) {
             Some(mut state) => {
@@ -5291,7 +5315,7 @@ pub fn committed(pane: PaneId) {
     });
     // As is the document that asked.
     dialog_gone(pane);
-    sign_in_over(pane);
+    settle_sign_in(pane);
     report_zoom();
     let first = with_host(|host| {
         host.panes.get_mut(&pane).is_some_and(|state| {

@@ -670,10 +670,9 @@ wrap_load_handler! {
         ) {
             let (Some(browser), Some(frame)) = (browser, frame) else { return };
             if !self.pane.1 && frame.is_main() == 1 {
-                host::sign_in_over(self.pane.0);
-                if let Some(url) = text(failed_url)
-                    && error_code == Errorcode::HTTP_RESPONSE_CODE_FAILURE
-                {
+                let url = text(failed_url).unwrap_or_default();
+                host::load_failed(self.pane.0, &url);
+                if error_code == Errorcode::HTTP_RESPONSE_CODE_FAILURE {
                     host::answered(self.pane.0, browser, &url, true);
                 }
             }
@@ -1042,6 +1041,7 @@ wrap_request_handler! {
         ) {
             host::dialog_gone(self.pane.0);
             host::drop_gone(self.pane.0);
+            host::forget_sign_in(self.pane.0);
             let detail = text(error_string).unwrap_or_default();
             let reason = format!("the page's process ended ({:?}, code {error_code}) {detail}", status.as_ref());
             host::send(Event::Terminated { pane: self.pane.0, reason: reason.trim_end().to_owned() }, Vec::new());
