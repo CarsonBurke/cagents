@@ -1108,7 +1108,7 @@ impl Page {
                         crate::ui_controls::provider_icon(provider),
                         format!("A new {} session", provider.label()),
                         if unusable {
-                            "Not ready to use. Set it up in Settings"
+                            "Not ready to use; set it up in Settings"
                         } else {
                             "In its worktree and channel"
                         },

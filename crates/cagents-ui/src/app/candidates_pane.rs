@@ -986,6 +986,21 @@ const GIT_FAILED: &str = "Git stopped unexpectedly";
 mod tests {
     use super::*;
 
+    /// Feedback's menu leaves out an agent that isn't installed, and keeps
+    /// every one the accounts have yet to answer for.
+    #[test]
+    fn only_an_agent_known_to_be_missing_is_unusable_for_feedback() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.account_ui.set_cli_for_test(Provider::Claude, true);
+        app.account_ui.set_cli_for_test(Provider::Codex, false);
+        let unusable = app.unusable_providers();
+        assert!(unusable.contains(&Provider::Codex));
+        assert!(!unusable.contains(&Provider::Claude));
+
+        app.account_ui.set_provisional_for_test();
+        assert!(!app.unusable_providers().contains(&Provider::Codex));
+    }
+
     /// Work filed for review has a page to read, which its row opens and
     /// leaving gives the keyboard back to.
     #[test]
