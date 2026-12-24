@@ -1495,6 +1495,9 @@ pub(crate) struct TerminalRecord {
     agent_provider: Option<crate::agent::Provider>,
     /// The agent last seen here, which may have only left the foreground.
     pub(super) last_agent: Option<crate::model::agent_recovery::AgentProcessIdentity>,
+    /// Whether the terminal's title was set while that agent ran. One from
+    /// before is the shell's, or that of a program that left.
+    agent_titled: bool,
     /// The terminal's settings-derived permission ceiling captured at launch,
     /// so later edits to provider settings files cannot raise it (#7875).
     pub(super) launched_ceiling: Option<crate::agent_execution::permission::Ceiling>,
@@ -1533,6 +1536,7 @@ impl TerminalRecord {
         let (title, source) = match self.conversation_title() {
             Some(title) => (title, Provider),
             None if provider == crate::agent::Provider::Muse => return None,
+            None if !self.agent_titled => return None,
             None => (self.agent_terminal_title()?, Prompt),
         };
         crate::workspace_model::channel_title(title).map(|title| (title, source))
@@ -3730,6 +3734,7 @@ impl HostState {
                 working_directory: None,
                 agent_provider: None,
                 last_agent: None,
+                agent_titled: false,
                 launched_ceiling,
             },
         );

@@ -709,6 +709,7 @@ pub(super) fn record_event_from(
             host.presentation()
                 .set_display_title(terminal_id, &record.handle, Some(clamped));
             agent_renamed = record.agent_terminal_title() != before.as_deref();
+            record.agent_titled = record.agent_provider.is_some();
         }
         if let WireTerminalEvent::ConversationTitleChanged { title } = &wire_event {
             if title.is_empty() {
@@ -744,14 +745,21 @@ pub(super) fn record_event_from(
         if matches!(
             wire_event,
             WireTerminalEvent::AgentActivityChanged { activity: Some(_) }
-        ) && let Some(process) = record.handle.cached_agent_process()
-        {
-            record.last_agent = Some(process.identity());
+        ) {
+            let process = record
+                .handle
+                .cached_agent_process()
+                .map(|process| process.identity());
+            // The same agent may be back from the background or a missed look.
+            if process.map_or(provider_changed, |_| process != record.last_agent) {
+                record.agent_titled = false;
+            }
+            record.last_agent = process.or(record.last_agent);
         }
         let agent_left = provider_changed && record.agent_provider.is_none();
         // Not an agent's arrival, nor a name withdrawn, as its arrival does
-        // to the last one's: the title still there may be the shell's. Nor a
-        // title under a name that stands, which could be read once it is gone.
+        // to the last one's: neither names anything. Nor a title under a name
+        // that stands, which could be read once it is gone.
         let named = match &wire_event {
             WireTerminalEvent::ConversationTitleChanged { title } => !title.is_empty(),
             _ => agent_renamed && record.conversation_title.is_none(),

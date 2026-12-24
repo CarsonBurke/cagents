@@ -2948,7 +2948,7 @@ impl Cagents {
                 Some("Remove agent's name"),
             ),
             (Blank, false, Some(_), None) => (
-                "The channel stays unnamed until its conversation has a name. An agent can name it again.",
+                "The channel takes its conversation's name once it has one. An agent can name it again.",
                 Some("Remove agent's name"),
             ),
             // Nothing to clear where nobody named the channel.
@@ -2957,7 +2957,7 @@ impl Cagents {
                 given.then_some("Use automatic name"),
             ),
             (Blank, given, None, None) => (
-                "The channel stays unnamed until its conversation has a name.",
+                "The channel takes its conversation's name once it has one.",
                 given.then_some("Use automatic name"),
             ),
         };

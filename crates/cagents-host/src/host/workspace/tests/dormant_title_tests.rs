@@ -707,6 +707,11 @@ fn a_terminals_own_title_names_its_channel() {
     reports(&workspace, terminal, titled("bash · elsewhere"));
     agent_runs(&workspace, terminal, true);
     agent_runs(&workspace, second, true);
+    let offers = || {
+        let titles = workspace.host.services().channel_titles().unwrap();
+        titles.offer(titles::Target::Channel(id));
+    };
+    offers();
     assert_eq!(settled_name(&workspace, id), "", "the shell's own title");
     reports(&workspace, terminal, titled("✳ Fix the parser"));
     assert_eq!(settled_name(&workspace, id), "Fix the parser");
@@ -733,6 +738,7 @@ fn a_terminals_own_title_names_its_channel() {
     assert_eq!(settled_name(&workspace, id), "Write the notes");
     agent_runs(&workspace, terminal, true);
     calls_its_work(&workspace, terminal, "");
+    offers();
     assert_eq!(settled_name(&workspace, id), "Write the notes");
 }
 
@@ -1014,4 +1020,74 @@ fn a_chat_does_not_take_the_title_a_terminals_agent_gave_its_channel() {
         workspace.channel("Fix the parser", Prompt, vec![left, chat.clone()]);
         assert_eq!(listed_name(&workspace, &chat, None).as_deref(), listed);
     }
+}
+
+/// A title that stood in a terminal before its agent arrived is the shell's,
+/// or that of a program that left. It takes no name from a chat, nor from
+/// another terminal's agent, whatever makes the daemon look again.
+#[test]
+fn an_agent_does_not_name_its_channel_after_an_earlier_title() {
+    let workspace = Workspace::new();
+    let provider = crate::model::ChannelTitleSource::Provider;
+    let titled = |title: &str| crate::terminal::TerminalEvent::TitleChanged(title.to_owned());
+    let (beside_chat, _first) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (beside_agent, _second) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (other, _other) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (chat, handle) = resident_chat(&workspace, ASKED);
+    let with_chat = workspace.channel(
+        "Plan the release",
+        provider,
+        vec![terminal_pane(&workspace, "Terminal", &beside_chat), chat],
+    );
+    let with_agent = workspace.channel(
+        "",
+        Manual,
+        [&beside_agent, &other]
+            .map(|session| terminal_pane(&workspace, "Terminal", session))
+            .to_vec(),
+    );
+    workspace.start_titler();
+    agent_runs(&workspace, other.id, true);
+    calls_its_work(&workspace, other.id, "Write the notes");
+    assert_eq!(settled_name(&workspace, with_agent), "Write the notes");
+
+    for (channel, session, name) in [
+        (with_chat, &beside_chat, "Plan the release"),
+        (with_agent, &beside_agent, "Write the notes"),
+    ] {
+        reports(&workspace, session.id, titled("Release checklist"));
+        agent_runs(&workspace, session.id, true);
+        let titles = workspace.host.services().channel_titles().unwrap();
+        titles.offer(titles::Target::Channel(channel));
+        assert_eq!(settled_name(&workspace, channel), name);
+
+        // What the agent itself sets does name it.
+        reports(&workspace, session.id, titled("✳ Fix the parser"));
+        assert_eq!(settled_name(&workspace, channel), "Fix the parser");
+    }
+    handle.close().unwrap();
+}
+
+/// Another agent started in the same terminal does not hold the name the last
+/// one gave: the chat's shows until the new one has its own.
+#[test]
+fn a_new_agent_does_not_keep_the_last_ones_name() {
+    let workspace = Workspace::new();
+    let (agent, _agent) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (chat, handle) = resident_chat(&workspace, ASKED);
+    let left = terminal_pane(&workspace, "Terminal", &agent);
+    let id = workspace.channel("", Manual, vec![left, chat]);
+    workspace.start_titler();
+    last_agent(&workspace, agent.id, true);
+    agent_runs(&workspace, agent.id, true);
+    calls_its_work(&workspace, agent.id, "Fix the parser");
+    assert_eq!(settled_name(&workspace, id), "Fix the parser");
+
+    // The titler looks only once the next agent is there.
+    last_agent(&workspace, agent.id, false);
+    calls_its_work(&workspace, agent.id, "");
+    let titles = workspace.host.services().channel_titles().unwrap();
+    titles.offer(titles::Target::Channel(id));
+    assert_eq!(settled_name(&workspace, id), ASKED);
+    handle.close().unwrap();
 }

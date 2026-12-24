@@ -6,7 +6,10 @@ use crate::{
         service,
         state::{SharedHost, TerminalAgent},
     },
-    model::{CardId, CardKind, ChannelId, ChannelTitleSource, TerminalId},
+    model::{
+        CardId, CardKind, ChannelId, ChannelTitleSource, TerminalId,
+        agent_recovery::AgentProcessIdentity,
+    },
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
     workspace_model::{ModelEdit, views::Scope},
 };
@@ -166,10 +169,16 @@ pub(in crate::host) fn install(host: &SharedHost) {
     }));
 }
 
-/// The terminal pane whose agent this run last named each channel after, and
-/// the name. Says whose a name is once that agent left, was moved or began a
-/// conversation that has none.
-pub(super) type Named = HashMap<ChannelId, (CardId, String)>;
+/// The agent in a terminal this run last named each channel after. Says whose
+/// a name is once that agent left, was moved or began a conversation that has
+/// none.
+pub(super) type Named = HashMap<ChannelId, Giver>;
+
+pub(super) struct Giver {
+    card: CardId,
+    process: Option<AgentProcessIdentity>,
+    name: String,
+}
 
 /// Which of the agents in the terminals that lead a channel names it.
 enum Lead {
@@ -231,7 +240,7 @@ pub(super) fn refresh(
     let Some(view) = view else {
         return Ok(None);
     };
-    let (agents, still_said) = {
+    let (agents, processes, still_said) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.is_shutting_down() {
             return Ok(None);
@@ -240,18 +249,32 @@ pub(super) fn refresh(
             .leading_terminals()
             .map(|(card, session)| (card, state.terminal_agent(session)))
             .collect();
+        let processes: HashMap<_, _> = view
+            .leading_terminals()
+            .filter_map(|(card, session)| {
+                let process = state.terminals.get(&session.id)?.last_agent?;
+                Some((card, process))
+            })
+            .collect();
         let still_said = view.terminals().any(|(_, session)| {
             matches!(state.terminal_agent(session),
                 TerminalAgent::Named(title, _) if title == channel.title)
         });
-        (agents, still_said)
+        (agents, processes, still_said)
     };
-    let last = named.get(&id).filter(|(_, name)| *name == channel.title);
+    let last = named.get(&id).filter(|giver| giver.name == channel.title);
     // Where no terminal agent leads now, whether one gave the name shown. The
     // chat's then takes its place, whatever its source.
     let replaces = !channel.title.is_empty() && (last.is_some() || still_said);
     let gave = |card: CardId| match last {
-        Some((giver, _)) => *giver == card,
+        // Another agent since in that pane gave it nothing.
+        Some(giver) => {
+            giver.card == card
+                && giver
+                    .process
+                    .zip(processes.get(&card).copied())
+                    .is_none_or(|(then, now)| then == now)
+        }
         // Not named by a terminal since the daemon started: a pane keeps what
         // its agent was last called.
         None => view.panes.iter().any(|pane| {
@@ -260,7 +283,7 @@ pub(super) fn refresh(
                     .is_some_and(|title| title == channel.title)
         }),
     };
-    match lead(agents, !channel.title.is_empty(), &gave) {
+    match lead(agents, !channel.title.is_empty(), gave) {
         Lead::Names(card, title, source) => {
             // A name the provider withdrew stays until the agent titles its
             // terminal anew: the title there now may be from before.
@@ -276,7 +299,15 @@ pub(super) fn refresh(
                 view.revision,
                 (card, &title, source),
             )?;
-            named.insert(id, (card, title));
+            let process = processes.get(&card).copied();
+            named.insert(
+                id,
+                Giver {
+                    card,
+                    process,
+                    name: title,
+                },
+            );
             return Ok(None);
         }
         Lead::Keeps => return Ok(None),
