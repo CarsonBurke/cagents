@@ -4058,6 +4058,15 @@ pub(super) fn answers_grant(
         .any(|request| request.id == request_id && answer_grants(provider, request.kind))
 }
 
+/// Whether answering `request` with `action` is kept past the conversation
+/// that asks, so it holds for the person's other ones too.
+fn answer_outlasts_chat(request: &chat::Request, action: &str) -> bool {
+    request
+        .actions
+        .iter()
+        .any(|choice| choice.id == action && crate::automations::prompts::outlasts_chat(choice))
+}
+
 /// A retained provider reports its run Waiting through the durable outbox,
 /// which can overtake the proxy's cached metadata, so a caller reading a
 /// Waiting run's requests refreshes that metadata first. A failed refresh
@@ -4397,11 +4406,7 @@ fn control(
             let caller = caller_ceiling(host, authority)?;
             // What is kept past the child's conversation also holds for the
             // person's own, so no agent decides it, whatever it may do itself.
-            if caller.is_some()
-                && request.actions.iter().any(|choice| {
-                    choice.id == action && crate::automations::prompts::outlasts_chat(choice)
-                })
-            {
+            if caller.is_some() && answer_outlasts_chat(request, &action) {
                 return Err(format!(
                     "Only a person can give the answer {action}, which is kept for later chats too. Choose one that ends with this chat, or ask the person to answer it in the child's pane in cagents; the child stays yours."
                 ));
@@ -4771,6 +4776,22 @@ fn console(
             }
             let gate = agent_gate(host, id);
             let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+            // An agent with full access may type into its child's console, and
+            // nothing here tells that from a person typing.
+            if let Command::Answer {
+                request_id, action, ..
+            } = &command
+            {
+                refresh_retained_requests(&handle);
+                if handle.requests().iter().any(|request| {
+                    request.id == *request_id && answer_outlasts_chat(request, action)
+                }) {
+                    return Err(format!(
+                        "The answer {action} is kept for later chats too, so give it in the agent's pane in cagents. Here, choose one that ends with this chat."
+                    )
+                    .into());
+                }
+            }
             let mode = match &command {
                 Command::SetPermissionMode { mode } => Some(mode.clone()),
                 _ => None,

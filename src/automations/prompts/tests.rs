@@ -577,6 +577,7 @@ fn an_answer_kept_for_later_chats_is_told_from_one_that_ends_with_its_own() {
             "Allows",
         ),
         described("decision-3", "Accept with file policy", "{}"),
+        choice("acceptAlways", "Accept always"),
         described("7", "Yes, in this chat", chat::ACP_LASTING_DESCRIPTION),
     ] {
         assert!(outlasts_chat(&kept), "{kept:?}");

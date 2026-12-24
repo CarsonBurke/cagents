@@ -743,8 +743,8 @@ pub fn may_choose(request: &chat::Request, action: &chat::Choice) -> bool {
 }
 
 /// Whether `action` is kept past the conversation that asked, as a rule its
-/// provider saves is. Only a person gives such an answer. One this version
-/// can't read counts as kept.
+/// provider saves is. Only a person gives such an answer. One with terms this
+/// version can't read counts as kept, as does any that says "always".
 pub fn outlasts_chat(action: &chat::Choice) -> bool {
     if action
         .description
@@ -762,6 +762,9 @@ pub fn outlasts_chat(action: &chat::Choice) -> bool {
         );
     !ends_with_it
         && (LASTING_ACTIONS.contains(&action.id.as_str())
+            || [&action.id, &action.label]
+                .iter()
+                .any(|words| words.to_ascii_lowercase().contains("always"))
             || LASTING_WORDS
                 .iter()
                 .any(|words| action.label.starts_with(words))
