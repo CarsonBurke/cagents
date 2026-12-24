@@ -355,12 +355,14 @@ fn run_outcome(firing: &Firing) -> Option<String> {
         return Some(skip.why().into());
     }
     // One that finished may carry a note on how it started, which says nothing
-    // of what came of it. What was cut short as its chat closed does.
+    // of what came of it. What was cut short as its chat closed does, and that
+    // its subagents are still at work says why nothing is known yet.
     let why = firing
         .diagnostic
         .as_deref()
         .filter(|why| {
             firing.state != FiringState::Succeeded
+                || firing.awaits_subagents()
                 || why.starts_with(crate::automations::STOPPED_WITH_IT)
         })
         .map(|why| crate::notifications::presentation::line(why, 240))

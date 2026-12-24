@@ -7777,9 +7777,13 @@ fn a_finished_run_says_what_came_of_it() {
     let mut cut_short = finished.clone();
     cut_short.id = Uuid::new_v4();
     cut_short.diagnostic = Some(format!("{}npm test", crate::automations::STOPPED_WITH_IT));
+    let mut at_work = finished.clone();
+    at_work.id = Uuid::new_v4();
+    at_work.release_pending = true;
+    at_work.diagnostic = Some(crate::automations::SUBAGENTS_AT_WORK.into());
     let mut state = State {
         section: Section::RunHistory,
-        history: vec![finished, failed, running, cut_short].into(),
+        history: vec![finished, failed, running, cut_short, at_work].into(),
         history_status: HistoryStatus::Loaded,
         ..Default::default()
     };
@@ -7798,6 +7802,7 @@ fn a_finished_run_says_what_came_of_it() {
                 "What its agent had left running in the background stopped with it: npm test"
                     .to_owned()
             ),
+            Some(crate::automations::SUBAGENTS_AT_WORK.to_owned()),
         ]
     );
     let named = buttons(&state, 900.0);

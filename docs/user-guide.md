@@ -1586,7 +1586,9 @@ can still read and pass on what they found. One that only waits for something it
 started, such as a server, is stopped once it has waited for an hour. Those of a
 run you stopped, or that failed, are stopped at once, where the
 provider can. If one is still there five minutes later, the automation pauses
-and names it. Time the computer sleeps doesn't count.
+and names it. Time the computer sleeps doesn't count. Until the chat closes, the
+run says that its subagents are still at work, and its notification waits. It then
+shows what its agent said last, followed by what it said before.
 
 History shows
 “Session still closing” during cleanup. Explicitly pausing the schedule stays effective

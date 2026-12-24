@@ -381,7 +381,8 @@ fn detail_human(
     lines.extend(firing.skip.as_ref().map(|skip| skip.why().to_owned()));
     lines.extend(firing.diagnostic.clone());
     if let Some(result) = result {
-        if !result.text.is_empty() {
+        // Until its subagents are done, its diagnostic says so instead.
+        if !result.text.is_empty() && !firing.awaits_subagents() {
             lines.push(result.text.clone());
         }
         if let Some(diagnostic) = &result.diagnostic

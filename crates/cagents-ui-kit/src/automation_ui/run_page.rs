@@ -174,8 +174,12 @@ impl State {
         Some(part.into())
     }
 
-    /// What the run's agent said last.
+    /// What the run's agent said last, once it is the last: until then the
+    /// reasons say what it waits for.
     fn run_answer<'a>(&'a self, run: &'a RunDetail) -> Vec<Element<'a, Action>> {
+        if run.firing.awaits_subagents() {
+            return Vec::new();
+        }
         let Some(result) = run.run.as_ref().map(|run| &run.result) else {
             return Vec::new();
         };
