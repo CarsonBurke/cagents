@@ -8,7 +8,7 @@ use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
     automations::{Firing, Trigger},
     model::RunId,
-    notifications::{Event, Evidence, Kind, Target},
+    notifications::{Content, Event, Evidence, Kind, Target, presentation},
 };
 
 const MAX_PAGE: usize = 100;
@@ -328,7 +328,9 @@ impl Registry {
 fn read_pending(db: &Connection, limit: usize) -> Result<Vec<PendingAutomationAttention>, String> {
     let mut query = db
         .prepare(
-            "SELECT run,revision,event FROM automation_run_attention ORDER BY ordinal LIMIT ?1",
+            "SELECT a.run, a.revision, a.event, f.record FROM automation_run_attention a
+                 LEFT JOIN automation_firings f ON f.run_id=a.run
+                 ORDER BY a.ordinal LIMIT ?1",
         )
         .map_err(|error| error.to_string())?;
     let rows = query
@@ -337,18 +339,19 @@ fn read_pending(db: &Connection, limit: usize) -> Result<Vec<PendingAutomationAt
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         })
         .map_err(|error| error.to_string())?;
     rows.map(|row| {
-        let (run, revision, event) = row.map_err(|error| error.to_string())?;
+        let (run, revision, event, firing) = row.map_err(|error| error.to_string())?;
         let run = run
             .parse::<RunId>()
             .map_err(|_| "Stored automation attention identity is invalid")?;
         let revision = revision
             .parse::<u64>()
             .map_err(|_| "Stored automation attention revision is invalid")?;
-        let event: Event = decode(&event)?;
+        let mut event: Event = decode(&event)?;
         event.validate()?;
         let key = if event.evidence.kind == Kind::Waiting {
             format!("{run}:waiting:{revision}")
@@ -370,12 +373,32 @@ fn read_pending(db: &Connection, limit: usize) -> Result<Vec<PendingAutomationAt
         {
             return Err("Stored automation attention is not an exact run edge".into());
         }
+        // Only the journal knows whether it may keep this, so it is never
+        // stored here. An alert without a name still opens its run.
+        event.content = firing
+            .and_then(|firing| decode::<Firing>(&firing).ok())
+            .and_then(|firing| name_run(&firing));
         Ok(PendingAutomationAttention {
             receipt: AutomationAttentionReceipt { run, revision },
             event,
         })
     })
     .collect()
+}
+
+/// Which automation a run is of, and what it was started for where one
+/// automation has a run for each of many items, that item first: a long title is
+/// cut at its end.
+fn name_run(firing: &Firing) -> Option<Content> {
+    let name = match &firing.trigger {
+        Trigger::StewardQueue { work, .. } => format!("{work} · {}", firing.name),
+        _ => firing.name.clone(),
+    };
+    let conversation = presentation::title(&name);
+    (!conversation.is_empty()).then(|| Content {
+        conversation,
+        ..Content::default()
+    })
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, String> {
@@ -505,7 +528,14 @@ mod tests {
         assert_eq!(pending[0].receipt.revision, finished.revision);
         assert_eq!(pending[0].event.target, Target::AgentRun(finished.id));
         assert_eq!(pending[0].event.evidence.kind, Kind::Succeeded);
-        assert!(pending[0].event.content.is_none());
+        assert_eq!(
+            pending[0].event.content,
+            Some(Content {
+                conversation: "PRIVATE_NAME_NOT_NOTIFICATION_CONTENT".into(),
+                ..Content::default()
+            }),
+            "named for the journal, which keeps it only with previews on"
+        );
         let record: String = registry
             .db
             .query_row("SELECT event FROM automation_run_attention", [], |row| {
@@ -516,6 +546,43 @@ mod tests {
             !record.contains("PRIVATE_"),
             "prompt, names, provider key and result stay outside attention"
         );
+        let stored: String = registry
+            .db
+            .query_row("SELECT record FROM automation_firings", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let named = |record: &str| {
+            registry
+                .db
+                .execute("UPDATE automation_firings SET record=?1", [record])
+                .unwrap();
+            let pending = registry.pending_automation_attention(100).unwrap();
+            assert_eq!(pending[0].event.target, Target::AgentRun(finished.id));
+            pending[0]
+                .event
+                .content
+                .as_ref()
+                .map(|content| content.conversation.clone())
+        };
+        let mut queued: Firing = decode(&stored).unwrap();
+        queued.trigger = Trigger::StewardQueue {
+            attempt: uuid::Uuid::new_v4(),
+            work: "fix/sidebar".into(),
+            pull_request: None,
+            mode: Default::default(),
+        };
+        assert_eq!(
+            named(&serde_json::to_string(&queued).unwrap()).as_deref(),
+            Some("fix/sidebar · PRIVATE_NAME_NOT_NOTIFICATION_CONTENT"),
+            "one automation runs for many items, so the item leads"
+        );
+        assert_eq!(
+            named("{}"),
+            None,
+            "an alert that can't be named still comes"
+        );
+        named(&stored);
         assert!(
             registry
                 .ack_automation_attention(pending[0].receipt)
