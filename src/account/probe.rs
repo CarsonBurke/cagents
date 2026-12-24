@@ -898,8 +898,8 @@ pub fn shell_search_path() -> Option<OsString> {
         .or_else(|| SHELL_PATH.get().cloned().flatten())
 }
 
-/// The `PATH` for what Git runs in the person's name, such as a hook: the
-/// shell's, if it has been read, and what only this process's own names.
+/// The `PATH` for what Git runs in the person's name, such as a hook: what
+/// only this process's own names, then the shell's, if it has been read.
 pub fn shell_tool_path() -> Option<OsString> {
     login_path::added_to_own(std::env::var_os("PATH").as_deref(), &shell_search_path()?)
 }

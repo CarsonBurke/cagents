@@ -229,9 +229,11 @@ fn merged(current: Option<&OsStr>, login: &OsStr) -> Option<OsString> {
     )
 }
 
-/// `shell`, after the directories only `own` names, so that whatever is found
-/// on `own` still is. The relative entries of `own` go last: ahead, they would
-/// let a repository's file stand in for a program of the system's.
+/// `shell`, after the directories only `own` names, so that every program found
+/// on `own` still is, though where both have one the shell's order decides, as
+/// in a terminal. Relative and empty entries name the repository itself, whose
+/// files must not stand in for the person's programs: the shell's are left out,
+/// and `own`'s go last.
 pub(super) fn added_to_own(own: Option<&OsStr>, shell: &OsStr) -> Option<OsString> {
     let (absolute, relative): (Vec<_>, Vec<_>) = own
         .into_iter()
@@ -239,8 +241,11 @@ pub(super) fn added_to_own(own: Option<&OsStr>, shell: &OsStr) -> Option<OsStrin
         .partition(|directory| directory.is_absolute());
     merge_paths(
         absolute.into_iter(),
-        std::env::split_paths(shell).chain(relative),
+        std::env::split_paths(shell)
+            .filter(|directory| directory.is_absolute())
+            .chain(relative),
     )
+    .filter(|path| !path.is_empty())
 }
 
 /// A recorded selection keeps its order and gains any missing absolute
@@ -597,6 +602,19 @@ mod tests {
             "/fixture/bin:/home/dev/node/bin:/usr/bin:/bin:node_modules/.bin"
         );
         assert_eq!(added(None, "/opt/bin:/bin"), "/opt/bin:/bin");
+        assert_eq!(added_to_own(None, OsStr::new("node_modules/.bin:")), None);
+        // The shell's own relative and empty entries.
+        assert_eq!(
+            added(Some("/usr/bin"), "./node_modules/.bin::/opt/bin:/usr/bin:"),
+            "/opt/bin:/usr/bin"
+        );
+        assert_eq!(
+            added(
+                Some("node_modules/.bin:/usr/bin"),
+                "node_modules/.bin:/usr/bin"
+            ),
+            "/usr/bin:node_modules/.bin"
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -196,6 +196,10 @@ impl Application for Editor {
             app.lsp_next(),
             app.load_checkout_journal(),
         ];
+        if !cagents::device::is_remote() {
+            // So that the first commit needn't wait for it.
+            std::thread::spawn(cagents::account::probe::ask_shell);
+        }
         tasks.push(app.sync_window_title());
         tasks.push(app.next_launch_request());
         // What the command line named opens after the saved tabs, beside
