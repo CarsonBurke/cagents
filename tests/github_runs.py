@@ -344,11 +344,43 @@ Post job cleanup."""))
         self.assertIn(" change made elsewhere", self.read()[0][RUST]["detail"])
         self.assertFalse((here / ".git/FETCH_HEAD").exists())
 
+    def test_a_run_still_testing_says_whether_its_commit_compiled(self):
+        def compiled(*steps):
+            jobs = [{"id": index, "name": f"Rust {index}", "conclusion": conclusion,
+                     "steps": [{"name": github_runs.BUILD_STEP, "conclusion": step}]}
+                    for index, (conclusion, step) in enumerate(steps)]
+            self.answers = [["runs/102/jobs", 200, {}, json.dumps({"jobs": jobs})]]
+            _, asked = self.read()
+            kept = github_runs.load(self.state / "github-runs.json")
+            return kept["rust"][self.commits[2]].get("built"), kept["compiled"], len(asked)
+
+        self.run_at(1, "success")
+        self.run_at(2, None, status="in_progress")
+        # One lane compiles still; another had nothing to run.
+        self.assertEqual(compiled((None, "success"), (None, None), ("success", "skipped")), (None, self.commits[1], 2))
+        self.assertEqual(compiled((None, "success"), ("success", "skipped")), ("success", self.commits[2], 2))
+        # Nothing more is asked of it while its tests go on.
+        self.assertEqual(compiled(), ("success", self.commits[2], 1))
+        self.run_at(2, "failure")
+        self.job(2)
+        self.read()
+        self.assertEqual(github_runs.load(self.state / "github-runs.json")["compiled"], self.commits[2])
+
+    def test_one_lane_that_does_not_compile_is_enough(self):
+        self.run_at(1, None, status="in_progress")
+        self.answers = [["runs/101/jobs", 200, {}, json.dumps({"jobs": [
+            {"id": 1, "name": "Rust ui", "conclusion": None, "steps": []},
+            {"id": 2, "name": "Rust cli", "conclusion": "failure",
+             "steps": [{"name": github_runs.BUILD_STEP, "conclusion": "failure"}]}]})]]
+        self.read()
+        kept = github_runs.load(self.state / "github-runs.json")
+        self.assertEqual((kept["rust"][self.commits[1]]["built"], kept["compiled"]), ("failure", None))
+
     def test_a_run_that_leaves_the_list_before_it_ends_is_still_judged(self):
         self.run_at(1, None, status="in_progress")
         self.read()
         going, self.runs = self.runs[0], []
-        self.answers = [["actions/runs/101", 200, {}, json.dumps(going)]]
+        self.answers = [["runs/101/jobs", 200, {}, '{"jobs": []}'], ["actions/runs/101", 200, {}, json.dumps(going)]]
         self.run_at(2, "success", path=SCRIPTS)
         self.assertNotIn(RUST, self.read()[0])
         self.answers = [["actions/runs/101", 200, {}, json.dumps(going | {"status": "completed", "conclusion": "failure"})]]
@@ -365,7 +397,7 @@ Post job cleanup."""))
         self.read()
         going, self.runs = self.runs[0], []
         self.run_at(2, "success", path=SCRIPTS)
-        self.answers = [["actions/runs/101", 200, {}, json.dumps(going)]]
+        self.answers = [["runs/101/jobs", 200, {}, '{"jobs": []}'], ["actions/runs/101", 200, {}, json.dumps(going)]]
         self.read()
         self.answers = [["actions/runs/101", 200, {}, json.dumps(going | {"status": "completed", "conclusion": "success"})]]
         self.assertEqual(self.read()[0][RUST]["passed"], self.commits[1])

@@ -125,7 +125,8 @@ lane = next(name for name, value in json.loads(os.environ['SENTINEL_LANES']).ite
 sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 with open(os.environ['SENTINEL_CALLS'], 'a') as out:
     out.write(json.dumps([sha, lane, sys.argv[1:], os.environ.get('CAGENTS_BUILD_REMOTE')]) + '\\n')
-if os.environ.get('CAGENTS_BUILD_YIELD') == '1' and os.environ.get('SENTINEL_YIELD_CHECK') == lane:
+if os.environ.get('SENTINEL_DEFER_CHECK') == lane or (
+        os.environ.get('CAGENTS_BUILD_YIELD') == '1' and os.environ.get('SENTINEL_YIELD_CHECK') == lane):
     sys.exit(124)
 def diagnostic(package_id, level, text):
     print(json.dumps({'reason': 'compiler-message', 'package_id': package_id,
@@ -677,8 +678,20 @@ if Path('warning-' + lane).exists():
         self.assertEqual(checks, [[tip, lane] for lane in sentinel.LANES])
         self.assertFalse(any(entry[:2] == ["issue", "comment"] for entry in self.recorded()))
 
-    def test_a_yielded_check_resumes_the_same_tip_without_checking_completed_lanes(self):
-        with patch.dict(os.environ, SENTINEL_YIELD_CHECK="ui"):
+    def test_a_check_never_gives_way_to_other_builds(self):
+        with patch.dict(os.environ, SENTINEL_YIELD_CHECK=next(iter(sentinel.LANES))):
+            self.tick()
+        self.assertEqual(self.saved()["last_good"], self.first)
+
+    def test_a_report_that_cannot_be_made_beside_a_lane_costs_no_result(self):
+        with (patch.object(sentinel, "during_lanes", side_effect=sentinel.GitHubNotificationError("offline")) as reported,
+              contextlib.redirect_stderr(io.StringIO())):
+            self.tick()
+        self.assertTrue(reported.called)
+        self.assertEqual(self.saved()["last_good"], self.first)
+
+    def test_a_deferred_check_resumes_the_same_tip_without_checking_completed_lanes(self):
+        with patch.dict(os.environ, SENTINEL_DEFER_CHECK="ui"):
             self.tick()
             self.now += 120
             self.tick()
@@ -689,9 +702,8 @@ if Path('warning-' + lane).exists():
         self.assertFalse((self.state / "issue.md").exists())
 
         self.commit("another merge")
-        self.now = state["background_checks"]["since"] + sentinel.CHECK_YIELD_LIMIT
-        with patch.dict(os.environ, SENTINEL_YIELD_CHECK="ui"):
-            self.tick()
+        self.now += 120
+        self.tick()
         state = json.loads(path.read_text())
         self.assertEqual(state["last_good"], self.first)
         self.assertNotIn("background_checks", state)
@@ -782,13 +794,13 @@ if Path('warning-' + lane).exists():
         checked = []
         real = sentinel.check_commit
 
-        def interrupted(repository, directory, sha, lanes):
+        def interrupted(repository, directory, sha, lanes, **options):
             # The tip, one bisection step, then an interruption in the second.
             if len(checked) == 2:
                 checked.append("interrupted")
                 raise KeyboardInterrupt
             checked.append(sha)
-            return real(repository, directory, sha, lanes)
+            return real(repository, directory, sha, lanes, **options)
         self.now += 120
         with patch.object(sentinel, "check_commit", interrupted), self.assertRaises(KeyboardInterrupt):
             self.tick()
@@ -2545,12 +2557,12 @@ for name in BINS:
         self.tick()
         self.assertEqual(self.saved()["checked"], waiting)
 
-    def test_a_check_that_got_no_slot_moves_to_the_newest_commit_and_keeps_its_age(self):
+    def test_a_check_that_got_no_slot_moves_to_the_newest_commit(self):
         first_lane = next(iter(sentinel.LANES))
         self.tick()
         path = self.state / "state.json"
         self.now += sentinel.MAIN_FETCH_INTERVAL
-        with patch.dict(os.environ, SENTINEL_YIELD_CHECK=first_lane):
+        with patch.dict(os.environ, SENTINEL_DEFER_CHECK=first_lane):
             tips = []
             for number in range(3):
                 tips.append(self.commit(f"merge {number}"))
@@ -2558,12 +2570,8 @@ for name in BINS:
                 progress = json.loads(path.read_text())["background_checks"]
                 self.assertEqual((progress["sha"], progress["lanes"]), (tips[-1], {}))
                 self.now += sentinel.MAIN_FETCH_INTERVAL
-            since = progress["since"]
-            self.assertEqual(since, self.now - 3 * sentinel.MAIN_FETCH_INTERVAL)
-            self.now = since + sentinel.CHECK_YIELD_LIMIT
-            tip = self.commit("the last one")
-            # It has waited long enough, and takes its place in the queue.
-            self.tick()
+        tip = self.commit("the last one")
+        self.tick()
         state = json.loads(path.read_text())
         self.assertEqual((state["checked"], state["last_good"]), (tip, tip))
         self.assertNotIn("background_checks", state)
