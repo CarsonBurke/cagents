@@ -868,7 +868,7 @@ fn a_moved_project_says_so_on_its_row_and_is_read_no_more() {
 
     let row = app.sidebar_model.project(project.id).unwrap();
     let reason = row.unreachable.as_deref().unwrap();
-    assert!(reason.starts_with("No folder found at "), "{reason}");
+    assert!(reason.contains(" isn't there. "), "{reason}");
     assert_eq!(row.worktrees.len(), 1, "its checkouts are not forgotten");
     assert!(app.status.is_none(), "a notice repeats the row");
     assert!(app.refresh_ui.gone.contains_key(&project.id));
