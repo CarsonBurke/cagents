@@ -22,6 +22,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     thread,
+    time::{Duration, SystemTime},
 };
 
 use cagents_mobile_api::IntroducedComputer;
@@ -50,6 +51,10 @@ const MAX_USER: usize = 64;
 /// How much of a device's own words about a failure is shown.
 const MAX_REASON: usize = 200;
 
+/// How long a device whose answer was lost may still be letting the phone in:
+/// longer than it is waited for.
+const LATE: Duration = Duration::from_secs(120);
+
 const INTRODUCE: &str = "--json mobile introduce";
 const WITHDRAW: &str = "--json mobile withdraw";
 
@@ -61,6 +66,8 @@ const WITHDRAW: &str = "--json mobile withdraw";
 #[derive(Serialize, Deserialize)]
 struct IntroduceRequest {
     version: u32,
+    /// The device meant, which another computer now reached as it isn't.
+    device: DeviceId,
     key: String,
     name: String,
     allowed: Allowed,
@@ -70,6 +77,7 @@ struct IntroduceRequest {
 #[derive(Serialize, Deserialize)]
 struct WithdrawRequest {
     version: u32,
+    device: DeviceId,
     key: String,
 }
 
@@ -218,6 +226,10 @@ struct Introduction {
     /// The device as it was asked, to undo this once it is no longer saved.
     device: Device,
     state: State,
+    /// When it was asked to let the phone in, in milliseconds since the Unix
+    /// epoch, until it answers that it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,12 +295,8 @@ impl Introductions {
             .collect()
     }
 
-    fn state(&mut self, phone: &str, device: DeviceId) -> Option<&mut State> {
-        self.given
-            .get_mut(phone)?
-            .devices
-            .get_mut(&device)
-            .map(|introduction| &mut introduction.state)
+    fn introduction(&mut self, phone: &str, device: DeviceId) -> Option<&mut Introduction> {
+        self.given.get_mut(phone)?.devices.get_mut(&device)
     }
 
     fn forget(&mut self, phone: &str, device: DeviceId) {
@@ -299,8 +307,8 @@ impl Introductions {
 
     fn forget_withdrawing(&mut self, left: &Left) {
         if self
-            .state(&left.phone, left.id)
-            .is_some_and(|state| *state == State::Withdrawing)
+            .introduction(&left.phone, left.id)
+            .is_some_and(|to| to.state == State::Withdrawing)
         {
             self.forget(&left.phone, left.id);
         }
@@ -403,19 +411,24 @@ fn asking(path: &Path, device: DeviceId) -> Result<crate::instance::OwnedLock, S
 // On the device
 // ---------------------------------------------------------------------------
 
-/// Reads a request, after checking that its phone's key is one Ed25519 key.
+/// Reads a request, after checking that it is for this computer, which is
+/// `own`, and that its phone's key is one Ed25519 key.
 fn request<T: DeserializeOwned>(
+    own: Option<DeviceId>,
     input: &[u8],
-    version: impl FnOnce(&T) -> (u32, &str),
+    parts: impl FnOnce(&T) -> (u32, DeviceId, &str),
 ) -> Result<(T, PublicKey), String> {
     const UNREADABLE: &str = "It couldn't read the request.";
     if input.len() > MAX_REQUEST {
         return Err(UNREADABLE.into());
     }
     let request: T = serde_json::from_slice(input).map_err(|_| UNREADABLE)?;
-    let (version, text) = version(&request);
+    let (version, device, text) = parts(&request);
     if version != VERSION {
         return Err("Its cagents is older than the request. Update it.".into());
+    }
+    if own != Some(device) {
+        return Err("This isn't the computer that was saved. Connect to it again first.".into());
     }
     let key = PublicKey::parse(text)
         .filter(|key| key.is_ed25519() && key.openssh() == text)
@@ -426,30 +439,33 @@ fn request<T: DeserializeOwned>(
 /// Lets in a phone that another of the person's computers introduces, as
 /// `input` asks. It can be asked again after being cut off anywhere.
 ///
-/// A phone paired here on its own keeps exactly what it has, and
+/// A phone paired or allowed here on its own keeps exactly what it has, and
 /// [`give_up`] leaves it.
 pub fn receive(
     path: &Path,
     mut daemon: impl AccessRecord,
+    own: Option<DeviceId>,
     keys: &AuthorizedKeys,
     cli: &Path,
     input: &[u8],
     network: impl FnOnce() -> Network,
 ) -> Result<Received, String> {
-    let (request, key) = request(input, |request: &IntroduceRequest| {
-        (request.version, request.key.as_str())
+    let (request, key) = request(own, input, |request: &IntroduceRequest| {
+        (request.version, request.device, request.key.as_str())
     })?;
     if !request.allowed.is_well_formed() {
         return Err("It couldn't read the request.".into());
     }
     // The daemon refuses an agent here, before anything is written.
     phones::recorded(&mut daemon)?;
+    // Before looking at the network, which takes a while: being asked to give
+    // the phone up meanwhile waits for this.
+    let _changing = changing_phones(path)?;
     let reach = Reach::of(network())?;
     let command = pairing::bridge_command(cli, &key)?;
     let name = pairing::device_name(&request.name);
     let phone = key.fingerprint();
 
-    let _changing = changing_phones(path)?;
     let introduced = Introductions::load(path)?.received.contains(&phone);
     let recorded = phones::recorded(&mut daemon)?
         .into_iter()
@@ -467,22 +483,21 @@ pub fn receive(
         });
     }
     let asked = request.allowed.both(&Allowed::asked());
-    let allowed = match recorded {
-        // Allowed here by hand, and no more than that, nor than was asked.
-        Some(recorded) if !introduced => recorded.both(&asked),
-        _ => asked,
+    let (allowed, known) = match recorded {
+        // The person allowed it here, and only its line is missing.
+        Some(recorded) if !introduced => (recorded, true),
+        _ => (asked, false),
     };
-    Introductions::update(path, |introductions| {
-        introductions.received.insert(phone.clone());
-        Ok(())
-    })?;
+    if !known {
+        Introductions::update(path, |introductions| {
+            introductions.received.insert(phone.clone());
+            Ok(())
+        })?;
+    }
     phones::pair(&mut daemon, &phone, &allowed, || {
         keys.add_phone(&key, &name, &command)
     })?;
-    Ok(Received {
-        reach,
-        known: false,
-    })
+    Ok(Received { reach, known })
 }
 
 /// Removes the phone `input` names, if it was introduced here. Also returns
@@ -490,11 +505,12 @@ pub fn receive(
 pub fn give_up(
     path: &Path,
     mut daemon: impl AccessRecord,
+    own: Option<DeviceId>,
     keys: &AuthorizedKeys,
     input: &[u8],
 ) -> Result<(PublicKey, Withdrawn), String> {
-    let (_, key) = request(input, |request: &WithdrawRequest| {
-        (request.version, request.key.as_str())
+    let (_, key) = request(own, input, |request: &WithdrawRequest| {
+        (request.version, request.device, request.key.as_str())
     })?;
     phones::recorded(&mut daemon)?;
     let phone = key.fingerprint();
@@ -748,6 +764,7 @@ fn introduce(
             Introduction {
                 device: offer.device.clone(),
                 state: State::Asked,
+                asked: Some(now_ms()),
             },
         );
         Ok(before.is_none())
@@ -764,6 +781,7 @@ fn introduce(
     };
     let request = IntroduceRequest {
         version: VERSION,
+        device: offer.id,
         key: known_as.key.openssh(),
         name: known_as.name.clone(),
         allowed,
@@ -795,9 +813,10 @@ fn introduce(
         if let Some(twin) = twin {
             return Err(format!("{name} has the same SSH host key as {twin}."));
         }
-        match introductions.state(phone, offer.id) {
-            Some(state) if *state == State::Asked => {
-                *state = State::Introduced(reach);
+        match introductions.introduction(phone, offer.id) {
+            Some(to) if to.state == State::Asked => {
+                to.state = State::Introduced(reach);
+                to.asked = None;
                 Ok(())
             }
             _ => Err(format!("The phone was removed before {name} answered.")),
@@ -845,18 +864,21 @@ pub fn remove<D: AccessRecord>(
     phone: &str,
     work: impl FnOnce(Result<D, String>) -> Result<(), String>,
 ) -> Result<(), String> {
-    // An agent changes nothing here. Without a daemon to ask, the phone's
-    // line goes all the same, and so does what followed from it.
+    // An agent changes nothing here. Without a daemon that answers, the
+    // phone's line goes all the same, and so does what followed from it.
     let refused = daemon
         .as_mut()
-        .is_ok_and(|daemon| phones::recorded(daemon).is_err());
+        .is_ok_and(|daemon| daemon.refusal().is_some());
     let Some(path) = path.filter(|_| !refused) else {
         return work(daemon);
     };
     let _changing = changing_phones(path).ok();
-    let withdrawn = || {
+    let withdrawn = |removed: bool| {
         Introductions::update(path, |introductions| {
-            introductions.received.remove(phone);
+            // Until it is removed here, it is still one introduced here.
+            if removed {
+                introductions.received.remove(phone);
+            }
             if let Some(given) = introductions.given.get_mut(phone) {
                 for to in given.devices.values_mut() {
                     to.state = State::Withdrawing;
@@ -867,9 +889,9 @@ pub fn remove<D: AccessRecord>(
     };
     // Before, so that being cut off here loses none; and after, for one asked
     // meanwhile, which stops once the phone isn't allowed here.
-    let _ = withdrawn();
+    let _ = withdrawn(false);
     work(daemon)?;
-    withdrawn().map_err(|error| {
+    withdrawn(true).map_err(|error| {
         format!(
             "The phone can no longer connect here, but it may still be allowed elsewhere. {error}"
         )
@@ -945,11 +967,30 @@ fn withdraw(
         .map_or(&to.device, |(_, device)| device);
     let request = WithdrawRequest {
         version: VERSION,
+        device: left.id,
         key: given.key.clone(),
     };
     let answer: Withdrawn = ask(device, WITHDRAW, &request, run).map_err(Refusal::message)?;
+    // Cut off as it was asked, it may let the phone in only after this.
+    if !answer.removed
+        && !answer.allowed
+        && to
+            .asked
+            .is_some_and(|asked| u128::from(now_ms().abs_diff(asked)) < LATE.as_millis())
+    {
+        return Err(format!(
+            "{} may still be letting the phone in. It is asked again in a moment.",
+            device.name
+        ));
+    }
     forget(path, left)?;
     Ok(!answer.removed && answer.allowed)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |now| now.as_millis().try_into().unwrap_or(u64::MAX))
 }
 
 /// What tells one version of a file from another without reading it.

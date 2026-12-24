@@ -12,6 +12,7 @@ use serde_json::json;
 use super::{AppError, CommandOutput, control_daemon_client};
 use cagents::{
     control::{ControlClient, grammar::mobile_notify::MobileCommand},
+    device::{DeviceId, resolve_local_device_id},
     mobile::{
         access::{self, Ability, Allowed, AllowedPhone},
         introductions::{self, Introductions, Withdrawal},
@@ -55,6 +56,7 @@ pub(super) fn execute(command: MobileCommand) -> Result<CommandOutput, AppError>
             let received = introductions::receive(
                 &introduced,
                 &mut control_daemon_client()?,
+                own_id(),
                 &keys,
                 &pairing::installed_cli().map_err(error)?,
                 &request()?,
@@ -72,6 +74,7 @@ pub(super) fn execute(command: MobileCommand) -> Result<CommandOutput, AppError>
             let (key, withdrawn) = introductions::give_up(
                 &introduced,
                 &mut control_daemon_client()?,
+                own_id(),
                 &keys,
                 &request()?,
             )
@@ -94,6 +97,11 @@ pub(super) fn execute(command: MobileCommand) -> Result<CommandOutput, AppError>
         }
         MobileCommand::Notify { .. } => unreachable!("handled by mobile_notify"),
     }
+}
+
+/// This computer's ID, as the other one saved it.
+fn own_id() -> Option<DeviceId> {
+    resolve_local_device_id().ok().flatten()
 }
 
 /// The other computer's request, of which no more is read than one can hold.

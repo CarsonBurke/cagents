@@ -7372,7 +7372,8 @@ fn an_agents_session_lets_in_no_phone_another_computer_introduces() {
         mobile::{
             access::Allowed,
             introductions,
-            pairing::{AuthorizedKeys, PublicKey},
+            pairing::{self, AuthorizedKeys, PublicKey},
+            phones,
         },
     };
 
@@ -7394,21 +7395,38 @@ fn an_agents_session_lets_in_no_phone_another_computer_introduces() {
 
     let introduced = home.path().join("introduced").join("phones.json");
     let key = PublicKey::ed25519(&[1; 32]);
+    let own: crate::device::DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
     let request = serde_json::json!({
-        "version": 1, "key": key.openssh(), "name": "Pixel 9", "allowed": Allowed::asked(),
+        "version": 1, "device": own, "key": key.openssh(), "name": "Pixel 9",
+        "allowed": Allowed::asked(),
     })
     .to_string();
     introductions::receive(
         &introduced,
         &mut agent,
+        Some(own),
         &keys,
         std::path::Path::new("/x/cagents"),
         request.as_bytes(),
         || unreachable!("it is refused before anything is read"),
     )
     .unwrap_err();
-    let request = serde_json::json!({ "version": 1, "key": key.openssh() }).to_string();
-    introductions::give_up(&introduced, &mut agent, &keys, request.as_bytes()).unwrap_err();
+    let request =
+        serde_json::json!({ "version": 1, "device": own, "key": key.openssh() }).to_string();
+    introductions::give_up(
+        &introduced,
+        &mut agent,
+        Some(own),
+        &keys,
+        request.as_bytes(),
+    )
+    .unwrap_err();
+    // Neither can it take a phone out of `authorized_keys`.
+    let line = pairing::bridge_command(std::path::Path::new("/x/cagents"), &key).unwrap();
+    keys.add_phone(&key, "Pixel 9", &line).unwrap();
+    phones::unpair(Ok(&mut agent), &keys, &key).unwrap_err();
+    assert_eq!(keys.phones().unwrap().len(), 1);
+    std::fs::remove_file(keys.path()).unwrap();
     assert!(!introduced.parent().unwrap().exists());
     assert!(!keys.path().exists());
     drop(agent);

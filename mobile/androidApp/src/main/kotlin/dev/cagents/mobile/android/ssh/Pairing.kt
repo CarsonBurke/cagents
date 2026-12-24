@@ -113,6 +113,9 @@ internal fun Computers.pairedWith(code: PairingCode): Computers {
     return saving(paired, known)
 }
 
+/** The most computers the phone keeps that others told it of. */
+private const val MAX_INTRODUCED = 32
+
 /**
  * These and the computers [told] of by the one called [key], if it was paired
  * by its own code. One the phone knows stays as it is, and one the person
@@ -122,6 +125,8 @@ internal fun Computers.introducedBy(key: String, told: List<IntroducedComputer>)
     if (byKey(key)?.byCode != true) return this
     return told.fold(this) { computers, one ->
         if (one.hostKey in computers.removed || computers.all.any(one::mayBe)) return@fold computers
+        // However many different ones it tells of over time.
+        if (computers.all.count { it.paired && !it.byCode } >= MAX_INTRODUCED) return@fold computers
         val new = ConnectionSettings(
             hosts = one.hosts,
             port = one.port,

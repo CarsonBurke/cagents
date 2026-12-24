@@ -108,6 +108,14 @@ class IntroducedByTest {
     }
 
     @Test
+    fun aComputerThatNamesEverNewOnesFillsNoMoreThanItsShare() {
+        val told = (1..100).fold(desk) { computers, n -> computers.told(server.copy(hostKey = "SHA256:$n", hosts = listOf("box-$n.example"))) }
+        assertEquals(33, told.all.size)
+        // Pairing by code still works.
+        assertEquals(34, told.pairedWith(code("own", "SHA256:own")).all.size)
+    }
+
+    @Test
     fun oneStoredBeforeItConnectedConnectsAtTheNextStart() {
         val stored = desk.told(laptop).stored()
         val saved = object : SavedComputers {

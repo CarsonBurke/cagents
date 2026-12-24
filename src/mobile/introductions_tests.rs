@@ -53,6 +53,10 @@ impl AccessRecord for Daemon {
             Request::Connect { .. } => unreachable!("only a bridge connects"),
         }))
     }
+
+    fn refusal(&mut self) -> Option<String> {
+        self.agent.then(|| "Agents can't change phones.".into())
+    }
 }
 
 /// One computer: its file, its `authorized_keys` and its daemon.
@@ -99,6 +103,7 @@ impl Computer {
         receive(
             &path,
             &mut self.daemon,
+            Some(saved(1, "laptop").0),
             &keys,
             Path::new(CLI),
             input,
@@ -108,7 +113,9 @@ impl Computer {
 
     fn give_up(&mut self, key: &PublicKey) -> Result<Withdrawn, String> {
         let (path, keys) = (self.path(), self.keys());
-        give_up(&path, &mut self.daemon, &keys, &withdrawal(key)).map(|(_, withdrawn)| withdrawn)
+        let own = Some(saved(1, "laptop").0);
+        give_up(&path, &mut self.daemon, own, &keys, &withdrawal(key))
+            .map(|(_, withdrawn)| withdrawn)
     }
 
     /// Introduces the phone to `laptop`, which answers as `run` does.
@@ -193,13 +200,24 @@ fn network() -> Network {
 
 fn introduction(key: &PublicKey, allowed: &Allowed) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
-        "version": 1, "key": key.openssh(), "name": "Pixel 9", "allowed": allowed,
+        "version": 1, "device": saved(1, "laptop").0, "key": key.openssh(), "name": "Pixel 9",
+        "allowed": allowed,
     }))
     .unwrap()
 }
 
 fn withdrawal(key: &PublicKey) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({ "version": 1, "key": key.openssh() })).unwrap()
+    withdrawal_from(1, key)
+}
+
+fn withdrawal_from(device: u128, key: &PublicKey) -> Vec<u8> {
+    let device = saved(device, "").0;
+    serde_json::to_vec(&WithdrawRequest {
+        version: 1,
+        device,
+        key: key.openssh(),
+    })
+    .unwrap()
 }
 
 fn exited(code: i32, stdout: String, stderr: &str) -> io::Result<ProcessOutput> {
@@ -321,7 +339,7 @@ fn a_device_gives_no_more_than_it_was_asked_nor_than_pairing_does() {
 
     let other = phone(2);
     let input = serde_json::json!({
-        "version": 1, "key": other.openssh(), "name": "Pixel 9",
+        "version": 1, "device": saved(1, "laptop").0, "key": other.openssh(), "name": "Pixel 9",
         "allowed": ["merge", "rule_the_world"],
     });
     laptop.receive(input.to_string().as_bytes()).unwrap();
@@ -330,15 +348,21 @@ fn a_device_gives_no_more_than_it_was_asked_nor_than_pairing_does() {
         [Ability::Merge].into_iter().collect()
     );
 
-    // One recorded here with no line, whose record says more, or less.
+    // The person allowed it here and only its line is missing: it keeps
+    // what they gave it, and nobody else takes that away.
     for (recorded, asked) in [
         (Allowed::asked(), Allowed::follow()),
         (Allowed::follow(), Allowed::asked()),
     ] {
         let mut laptop = Computer::new();
-        laptop.daemon.allowed.insert(key.fingerprint(), recorded);
-        laptop.receive(&introduction(&key, &asked)).unwrap();
-        assert_eq!(laptop.daemon.allowed[&key.fingerprint()], Allowed::follow());
+        laptop
+            .daemon
+            .allowed
+            .insert(key.fingerprint(), recorded.clone());
+        assert!(laptop.receive(&introduction(&key, &asked)).unwrap().known);
+        assert_eq!(laptop.lines(), 1);
+        assert!(!laptop.give_up(&key).unwrap().removed);
+        assert_eq!(laptop.daemon.allowed[&key.fingerprint()], recorded);
     }
 }
 
@@ -361,6 +385,8 @@ fn a_device_changes_nothing_for_an_agent_or_a_request_it_cannot_trust() {
     let rsa = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ";
     for input in [
         with("version", 2.into()),
+        // Another computer, reached by the name of the one that was saved.
+        with("device", saved(2, "").0.to_string().into()),
         with("key", rsa.into()),
         with(
             "key",
@@ -649,7 +675,8 @@ fn removing_a_phone_withdraws_it_wherever_it_was_asked_for() {
         None,
         &known,
         &|device: &Device, arguments: &'static str, input: Vec<u8>| {
-            assert_eq!((arguments, &input), (WITHDRAW, &withdrawal(&key)));
+            let id = if device.name == "server" { 2 } else { 1 };
+            assert_eq!((arguments, input), (WITHDRAW, withdrawal_from(id, &key)));
             if device.name == "server" {
                 return Err(io::Error::other("unreachable"));
             }
@@ -720,6 +747,86 @@ fn a_phone_removed_while_a_device_is_asked_is_withdrawn_from_it() {
     // The person can stop asking about it.
     forget(&path, &left[0]).unwrap();
     assert!(Introductions::load(&path).unwrap().left().is_empty());
+}
+
+/// The device was cut off as it was asked, so it may not have got to it yet
+/// when it is asked to undo it.
+#[test]
+fn a_device_that_may_still_be_letting_the_phone_in_is_asked_again() {
+    let mut desktop = Computer::new();
+    let key = phone(1);
+    desktop.pair(&key, &Allowed::asked());
+    let cut_off = |_: &Device, _: &'static str, _: Vec<u8>| Err(io::Error::other("timed out"));
+    desktop.introduce(&key, &cut_off).unwrap_err();
+    let (path, keys) = (desktop.path(), desktop.keys());
+    remove(
+        Some(&path),
+        Ok(&mut desktop.daemon),
+        &key.fingerprint(),
+        |daemon| phones::unpair(daemon, &keys, &key),
+    )
+    .unwrap();
+
+    let nothing = |_: &Device, _: &'static str, _: Vec<u8>| {
+        answered(serde_json::json!({ "removed": false, "allowed": false }))
+    };
+    let known = [saved(1, "laptop")];
+    let left = withdraw_left(&path, None, &known, &nothing).unwrap().left;
+    assert_eq!(left.len(), 1);
+
+    // By now it would have.
+    Introductions::update(&path, |introductions| {
+        let to = introductions.introduction(&key.fingerprint(), known[0].0);
+        let asked = to.unwrap().asked.as_mut().unwrap();
+        *asked -= u64::try_from(LATE.as_millis()).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let withdrawn = withdraw_left(&path, None, &known, &nothing).unwrap();
+    assert_eq!(withdrawn, Withdrawal::default());
+    assert!(Introductions::load(&path).unwrap().left().is_empty());
+}
+
+/// Only an agent is refused. A daemon that fails otherwise still leaves the
+/// person's removal to be carried out on the devices.
+#[test]
+fn a_phone_removed_while_the_daemon_fails_is_still_withdrawn_from_its_devices() {
+    let mut desktop = Computer::new();
+    let key = phone(1);
+    desktop.pair(&key, &Allowed::asked());
+    let run = |_: &Device, _: &'static str, _: Vec<u8>| answered(reach_of(host_key(8)));
+    desktop.introduce(&key, &run).unwrap();
+    desktop.daemon.lasts = 0;
+    let (path, keys) = (desktop.path(), desktop.keys());
+    remove(
+        Some(&path),
+        Ok(&mut desktop.daemon),
+        &key.fingerprint(),
+        |daemon| phones::unpair(daemon, &keys, &key),
+    )
+    .unwrap_err();
+    assert_eq!(desktop.lines(), 0);
+    assert_eq!(Introductions::load(&path).unwrap().left().len(), 1);
+}
+
+/// Cut off while the person removes it there, it is still an introduced one.
+#[test]
+fn a_removal_that_fails_on_the_device_leaves_the_phone_introduced() {
+    let mut laptop = Computer::new();
+    let key = phone(1);
+    laptop
+        .receive(&introduction(&key, &Allowed::asked()))
+        .unwrap();
+    let path = laptop.path();
+    remove(
+        Some(&path),
+        Ok(&mut laptop.daemon),
+        &key.fingerprint(),
+        |_| Err("cut off".into()),
+    )
+    .unwrap_err();
+    assert_eq!(laptop.offers(&key), 0);
+    assert!(laptop.give_up(&key).unwrap().removed);
 }
 
 /// A record whose phone is removed right after it was first read, as while
@@ -860,7 +967,7 @@ fn an_agent_introduces_and_removes_nothing() {
     )
     .unwrap_err();
     assert_eq!(desktop.contents(), before);
-    assert_eq!(desktop.daemon.allowed.len(), 1);
+    assert_eq!((desktop.daemon.allowed.len(), desktop.lines()), (1, 1));
 }
 
 #[test]

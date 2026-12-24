@@ -14,24 +14,53 @@ use super::{
     access::{Allowed, AllowedPhone, Reply, Request, standing},
     pairing::{AuthorizedKeys, Phone, PublicKey},
 };
-use crate::control::ControlClient;
+use crate::{
+    control::{ControlClient, ControlError},
+    terminal_ipc::ProtocolErrorCode,
+};
 
 /// The daemon's record of the phones the person allowed, as a connection to
 /// it reads and changes it.
 pub trait AccessRecord {
     /// `None` from a daemon older than the record.
     fn phone_access(&mut self, request: Request) -> Result<Option<Reply>, String>;
+
+    /// What it says if it takes no change from here, as from an agent. Any
+    /// other failure is not a refusal.
+    fn refusal(&mut self) -> Option<String> {
+        None
+    }
 }
 
 impl AccessRecord for ControlClient {
     fn phone_access(&mut self, request: Request) -> Result<Option<Reply>, String> {
         ControlClient::phone_access(self, request).map_err(|error| error.to_string())
     }
+
+    fn refusal(&mut self) -> Option<String> {
+        match ControlClient::phone_access(self, Request::List) {
+            Err(
+                error @ (ControlError::Remote {
+                    code: ProtocolErrorCode::PermissionDenied,
+                    ..
+                }
+                | ControlError::ConnectionRejected {
+                    code: ProtocolErrorCode::PermissionDenied,
+                    ..
+                }),
+            ) => Some(error.to_string()),
+            _ => None,
+        }
+    }
 }
 
 impl<T: AccessRecord> AccessRecord for &mut T {
     fn phone_access(&mut self, request: Request) -> Result<Option<Reply>, String> {
         (**self).phone_access(request)
+    }
+
+    fn refusal(&mut self) -> Option<String> {
+        (**self).refusal()
     }
 }
 
@@ -155,12 +184,15 @@ pub fn forget_pushes(key: &PublicKey) {
 }
 
 /// Has the daemon allow a phone nothing and takes out its line, each whether
-/// or not the other could be done.
+/// or not the other could be done. An agent does neither.
 pub fn unpair(
-    daemon: Result<impl AccessRecord, String>,
+    mut daemon: Result<impl AccessRecord, String>,
     keys: &AuthorizedKeys,
     key: &PublicKey,
 ) -> Result<(), String> {
+    if let Some(refusal) = daemon.as_mut().ok().and_then(AccessRecord::refusal) {
+        return Err(refusal);
+    }
     let phone = key.fingerprint();
     let disallowed = disallow(daemon, &phone);
     let line = keys.remove_phone(key);

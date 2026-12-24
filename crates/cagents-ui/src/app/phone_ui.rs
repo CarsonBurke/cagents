@@ -790,7 +790,7 @@ impl Cagents {
                     state.notice = Some(Err(failures.join("\n")));
                 } else if state.showing && !matches!(state.notice, Some(Err(_))) {
                     state.notice = Some(Ok(format!(
-                        "{} can also reach {}.",
+                        "{} is also allowed on {}.",
                         reaching.name,
                         reaching.names()
                     )));

@@ -316,7 +316,8 @@ struct TailscaleSelf {
 
 fn tailscale() -> Tailscale {
     let Ok(mut child) = Command::new("tailscale")
-        .args(["status", "--json"])
+        // The list of a large network's other computers could fill the pipe.
+        .args(["status", "--json", "--peers=false"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
