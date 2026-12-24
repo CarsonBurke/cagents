@@ -2716,7 +2716,7 @@ impl Cagents {
     /// Says `note` in `card`'s chat pane, at its composer, where the person
     /// pressed what it answers. A card with no chat pane here says it in
     /// the status bar.
-    pub(super) fn say_in_chat(&mut self, card: CardId, note: impl Into<String>) {
+    pub(in crate::app) fn say_in_chat(&mut self, card: CardId, note: impl Into<String>) {
         let note = note.into();
         match self.cards.get_mut(&card) {
             Some(CardRuntime::Chat(runtime)) => runtime.note_attempt(note),
