@@ -583,6 +583,7 @@ pub(super) fn prepare_resume(
     if let Some(session) = capacity::prepare_saved_history(host, &source)? {
         return Ok(session);
     }
+    retained_actor::release_ended_startups(host, &source, false).map_err(retryable_unavailable)?;
     if hosted_retry {
         // The alias authorizes attachment or exact failed-start cleanup.
         // It never creates a successor from an unacknowledged launch.

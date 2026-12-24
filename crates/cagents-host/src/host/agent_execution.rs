@@ -2184,6 +2184,13 @@ fn dispatch(
                 // helper teardown receipt. A timed-out caller is not proof.
                 let cleanup = cleanup.expect("a start without shutdown cancellation checks custody");
                 if matches!(cleanup, Ok(chat::protocol::LaunchOutcome::NoProvider | chat::protocol::LaunchOutcome::TeardownProved)) {
+                    if let HostedSession::Chat(session) = &intent
+                        && let Err(error) =
+                            super::chat::retained_actor::release_ended_startups(host, session, false)
+                    {
+                        // Resuming or closing it tries again.
+                        tracing::warn!(agent = %accepted.agent.id, %error, "The failed start was not released");
+                    }
                     let cleared = registry.lock().unwrap_or_else(|p| p.into_inner())
                         .clear_quiescent_agent_launch(accepted.agent.id, &intent);
                     match cleared {
@@ -3796,6 +3803,9 @@ pub(super) fn close_owned(
                         )? {
                             chat::protocol::LaunchOutcome::NoProvider
                             | chat::protocol::LaunchOutcome::TeardownProved => {
+                                super::chat::retained_actor::release_ended_startups(
+                                    host, session, false,
+                                )?;
                                 registry
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
