@@ -116,6 +116,13 @@ impl Cagents {
             action,
             Action::ImageSaved(..) | Action::AttachmentsPrepared(..) | Action::DropPrepared(..)
         );
+        let answers = matches!(
+            action,
+            Action::Field(..)
+                | Action::Choice(..)
+                | Action::DenialNote(..)
+                | Action::CloseDenialNote(..)
+        );
         let recovery_target = match &action {
             Action::CommandFinished(target, ..)
             | Action::StopCameLate(target, _)
@@ -218,6 +225,11 @@ impl Cagents {
                 Task::batch([task, save])
             }
             _ => task,
+        };
+        let task = if answers {
+            Task::batch([task, self.save_unsent_text_soon()])
+        } else {
+            task
         };
         let task = match reattach_answer {
             Some((target, refused, current)) => Task::batch([
