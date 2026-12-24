@@ -61,7 +61,7 @@ impl Adapter for Omp {
         command: Command,
     ) -> Result<Step, String> {
         if self.unresolved_legacy_slash.is_some() {
-            return Err("Oh My Pi hasn't reported the previous slash command's result. Wait for the result or start a new Oh My Pi agent before sending another managed prompt.".into());
+            return Err("Oh My Pi hasn't reported the previous slash command's result. It takes more work from other agents once the result shows in its chat. To go on meanwhile, start a new Oh My Pi agent.".into());
         }
         if self.activity.is_busy()
             || self.execution.is_some()
