@@ -421,12 +421,12 @@ fn path_patterns_choose_the_files_and_unsaved_text_is_what_is_searched() {
         root,
         "needle",
         &Options {
-            only: "src/[".into(),
+            only: "src/{a".into(),
             ..Options::default()
         },
         &Buffers::new(),
         &CancellationToken::new(),
         |_| panic!("a broken pattern published a match"),
     );
-    assert!(broken.unwrap_err().contains("src/["));
+    assert!(broken.unwrap_err().contains("src/{a"));
 }
