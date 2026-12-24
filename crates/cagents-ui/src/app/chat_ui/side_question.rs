@@ -426,7 +426,9 @@ impl Runtime {
         let was_unanswered = thread.is_unanswered();
         settle(thread);
         let unanswered = thread.is_unanswered();
-        if unanswered == was_unanswered {
+        // An answer also withdraws an earlier copy given back, since the same
+        // question may have been typed again.
+        if unanswered == was_unanswered && thread.answer_text().is_none() {
             return;
         }
         let draft = thread.current.draft();
