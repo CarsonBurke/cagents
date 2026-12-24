@@ -307,6 +307,9 @@ impl RepositoryRuntime {
             }
             DiffBasis::CommitToParent { oid, .. } => format!("commit {}", oid.short()),
             DiffBasis::PullRequest { number, .. } => format!("pull request #{number}"),
+            DiffBasis::PullRequestSince { number, viewed, .. } => {
+                format!("pull request #{number} since commit {}", viewed.short())
+            }
         };
         if self
             .diff_model()

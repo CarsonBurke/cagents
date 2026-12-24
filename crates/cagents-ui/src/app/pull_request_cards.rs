@@ -788,7 +788,8 @@ fn attends(action: &pull_request_review::Action) -> bool {
             | Action::PreviousChange
             | Action::ToggleViewed(_)
             | Action::SetDirectoryViewed { .. }
-            | Action::ToggleViewedAndAdvance
+            | Action::MarkViewedAndAdvance
+            | Action::ShowWhole { .. }
     )
 }
 

@@ -143,6 +143,7 @@ impl State {
         self.restore_selection = None;
         self.pages.wanted = None;
         self.pages.seek_unviewed = false;
+        self.opening_waits = false;
         if self.selected.take().is_some() {
             self.effects.push(Effect::CloseFile);
             self.cache_dirty = true;
@@ -164,7 +165,7 @@ impl State {
                 if self.selected.is_none()
                     && let Some(path) = self.restore_selection.take()
                 {
-                    self.select_file(path);
+                    self.go_on_to_file(path);
                 }
             }
             Some(Landing::Changes) => {
@@ -175,10 +176,10 @@ impl State {
                     .is_some_and(|index| !self.files[index].viewed);
                 if reading {
                     self.landing = None;
-                } else if !self.select_unviewed(0)
+                } else if !self.select_unviewed(0, Self::go_on_to_file)
                     && let Some(first) = self.rows.iter().find_map(|row| row.file)
                 {
-                    self.select_file(self.files[first].entry.path.clone());
+                    self.go_on_to_file(self.files[first].entry.path.clone());
                 }
             }
         }

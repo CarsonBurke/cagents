@@ -513,7 +513,7 @@ impl Cagents {
                 }
                 _ => return None,
             },
-            DiffBasis::PullRequest { .. } => return None,
+            DiffBasis::PullRequest { .. } | DiffBasis::PullRequestSince { .. } => return None,
         };
         let position = source.review_position(&scope, &path)?;
         Some((source.key.clone(), scope, position))

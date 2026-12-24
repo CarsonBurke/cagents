@@ -1661,9 +1661,25 @@ pub enum DiffBasis {
         head: Oid,
         merge_base: Oid,
     },
+    /// What a pull request changed in a file between the head it was viewed
+    /// at and the current one. It names the pull request for the chrome only;
+    /// Git is asked for it as [`Self::CommitToParent`], see [`Self::to_read`].
+    PullRequestSince { number: u64, head: Oid, viewed: Oid },
 }
 
 impl DiffBasis {
+    /// The comparison to ask Git, or a device's older cagents, for.
+    #[must_use]
+    pub fn to_read(&self) -> Self {
+        match self {
+            Self::PullRequestSince { head, viewed, .. } => Self::CommitToParent {
+                oid: head.clone(),
+                parent: Some(viewed.clone()),
+            },
+            basis => basis.clone(),
+        }
+    }
+
     /// Whether the comparison names immutable objects, so a working-tree
     /// mutation or a background refresh can neither change nor invalidate it.
     pub fn is_immutable(&self) -> bool {
@@ -1671,7 +1687,8 @@ impl DiffBasis {
             Self::IndexToWorktree | Self::HeadToIndex => false,
             Self::MergeBaseToHead { .. }
             | Self::CommitToParent { .. }
-            | Self::PullRequest { .. } => true,
+            | Self::PullRequest { .. }
+            | Self::PullRequestSince { .. } => true,
         }
     }
 }
