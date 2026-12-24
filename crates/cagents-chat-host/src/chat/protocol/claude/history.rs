@@ -328,6 +328,40 @@ impl History {
         through: Option<u64>,
         ending: bool,
     ) -> Result<Self, Unindexed> {
+        #[cfg(test)]
+        if history_scan::READS.get() == history_scan::Reads::Both {
+            use history_scan::{READS, Reads, assert_same};
+            let version = |file: &File| {
+                file.metadata()
+                    .and_then(|now| Ok((now.len(), now.modified()?)))
+            };
+            let index = |reads| {
+                READS.set(reads);
+                let index = Self::index_from(
+                    file.try_clone().expect("a file open in a test"),
+                    id,
+                    tool_bytes_limit,
+                    tool_count_limit,
+                    stops.clone(),
+                    stopped_by_updates,
+                    from,
+                    through,
+                    ending,
+                );
+                READS.set(Reads::Both);
+                index
+            };
+            let before = version(&file).ok();
+            let (kept, whole) = (index(Reads::Kept), index(Reads::Whole));
+            // Another thread of the test may write to it meanwhile.
+            if before.is_some() && before == version(&file).ok() {
+                assert_eq!(kept.is_ok(), whole.is_ok(), "one way of reading fails");
+                if let (Ok(kept), Ok(whole)) = (&kept, &whole) {
+                    assert_same(kept, whole);
+                }
+            }
+            return kept;
+        }
         use std::io::BufRead as _;
         let read_started = SystemTime::now();
         let metadata = file

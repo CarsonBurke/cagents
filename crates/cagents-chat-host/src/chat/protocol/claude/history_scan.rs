@@ -17,7 +17,7 @@ use std::fmt;
 /// names a record that can't be read once it is shown.
 pub(super) fn record(line: &[u8]) -> serde_json::Result<Value> {
     #[cfg(test)]
-    if tests::READS_WHOLE.get() {
+    if READS.get() == Reads::Whole {
         return serde_json::from_slice(line);
     }
     let mut json = serde_json::Deserializer::from_slice(line);
@@ -203,18 +203,77 @@ impl Visitor<'_> for Field {
     }
 }
 
+/// How [`record`] reads in this thread's tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reads {
+    /// An index is made both ways and compared, so every transcript a test
+    /// indexes checks the names in [`Keep::field`].
+    Both,
+    Kept,
+    Whole,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static READS: std::cell::Cell<Reads> =
+        const { std::cell::Cell::new(Reads::Both) };
+}
+
+/// Fails where the index of `kept` fields is not the one `whole` records make.
+#[cfg(test)]
+pub(super) fn assert_same(kept: &History, whole: &History) {
+    macro_rules! same {
+        ($($field:ident),*) => {
+            $(assert_eq!(kept.$field, whole.$field, stringify!($field));)*
+        };
+    }
+    same!(
+        chain,
+        offset,
+        blocked_calls,
+        agent_tools,
+        agent_raw_tools,
+        agent_ids,
+        agent_addresses,
+        agent_labels,
+        agent_status,
+        latest_prompt,
+        latest_turn,
+        opening_title,
+        plan_call_sites,
+        plan_result_records,
+        background_agent_tools,
+        call_outcomes,
+        result_calls,
+        steers,
+        stop_markers,
+        update_stops,
+        stopped_tools,
+        unavailable_results,
+        tool_identities,
+        damaged,
+        oversized,
+        marked
+    );
+    let tail = |history: &History| {
+        let tail = history.tail.as_ref()?;
+        let message = tail.message.clone();
+        Some((tail.at, tail.end, tail.after.clone(), message, tail.visible))
+    };
+    assert_eq!(tail(kept), tail(whole));
+    let ending = |history: &History| {
+        let ending = history.ending.as_ref()?;
+        Some((ending.calls.clone(), ending.first_message.clone()))
+    };
+    assert_eq!(ending(kept), ending(whole));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
 
     const SESSION: &str = "00000000-0000-4000-8000-000000000001";
-
-    thread_local! {
-        /// Has [`record`] read whole records, to compare an index of those.
-        pub(super) static READS_WHOLE: Cell<bool> =
-            const { Cell::new(false) };
-    }
 
     /// What `keep` keeps of a value read whole.
     fn kept(value: Value, keep: Keep) -> Value {
@@ -317,6 +376,8 @@ mod tests {
                 "source_uuid":format!("source-{mode}-{kind}"),"prompt":prompt,"isMeta":false,
             }})
         };
+        let mut hidden = queued("prompt", "human", json!("Not the reader's"));
+        hidden["attachment"]["isMeta"] = json!(true);
         let notice = "<task-notification>\n<task-id>t1</task-id>\n<tool-use-id>bash</tool-use-id>\n<status>completed</status>\n<summary>Done</summary>\n</task-notification>";
         vec![
             user(json!("First prompt")),
@@ -414,6 +475,7 @@ mod tests {
             assistant("m6", json!([{"type":"text","text":"Withdrawn"}])),
             json!({"type":"system","subtype":"model_refusal_fallback","retracted_message_uuids":["r-29"]}),
             assistant("m7", json!([{"type":"text","text":"Final"}])),
+            hidden,
             json!({"type":"custom-title","customTitle":"A name"}),
         ]
     }
@@ -444,58 +506,14 @@ mod tests {
         again["parentUuid"] = json!("r-1");
         serde_json::to_writer(&mut bytes, &again).unwrap();
         bytes.extend_from_slice(b"\n{\"type\":\"user\",\"uuid\":\"tail\"");
-        let index = |whole: bool| {
-            use std::io::Write as _;
-            let mut file = tempfile::tempfile().unwrap();
-            file.write_all(&bytes).unwrap();
-            READS_WHOLE.set(whole);
-            let index = History::index(file, SESSION);
-            READS_WHOLE.set(false);
-            index.unwrap()
-        };
-        let (read, whole) = (index(false), index(true));
-        macro_rules! same {
-            ($($field:ident),*) => {
-                $(assert_eq!(read.$field, whole.$field, stringify!($field));)*
-            };
-        }
-        same!(
-            chain,
-            offset,
-            blocked_calls,
-            agent_tools,
-            agent_raw_tools,
-            agent_ids,
-            agent_addresses,
-            agent_labels,
-            agent_status,
-            latest_prompt,
-            latest_turn,
-            opening_title,
-            plan_call_sites,
-            plan_result_records,
-            background_agent_tools,
-            call_outcomes,
-            result_calls,
-            steers,
-            stop_markers,
-            update_stops,
-            stopped_tools,
-            unavailable_results,
-            tool_identities,
-            damaged,
-            oversized,
-            marked
-        );
-        let tail = |history: &History| {
-            let tail = history.tail.as_ref()?;
-            Some((tail.at, tail.end, tail.after.clone(), tail.message.clone()))
-        };
-        assert_eq!(tail(&read), tail(&whole));
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        // It is compared as it is made.
+        let index = History::index(file, SESSION).unwrap();
         // The records reached what the index is made of.
-        assert!(whole.chain.len() > 8 && whole.tail.is_some());
-        assert!(!whole.agent_labels.is_empty() && !whole.call_outcomes.is_empty());
-        assert!(!whole.plan_call_sites.is_empty() && whole.damaged > 0);
+        assert!(index.chain.len() > 8 && index.tail.is_some());
+        assert!(!index.agent_labels.is_empty() && !index.call_outcomes.is_empty());
+        assert!(!index.plan_call_sites.is_empty() && index.damaged > 0);
     }
 
     /// Three quarters of a long transcript is what tools returned.
@@ -541,14 +559,14 @@ mod tests {
         drop(writer);
         let megabytes = file.metadata().unwrap().len() / 1_000_000;
         for round in 0..3 {
-            for whole in [true, false] {
-                READS_WHOLE.set(whole);
+            for reads in [Reads::Whole, Reads::Kept] {
+                READS.set(reads);
                 let started = std::time::Instant::now();
                 let index = History::index(file.try_clone().unwrap(), SESSION).unwrap();
                 let took = started.elapsed();
-                READS_WHOLE.set(false);
+                READS.set(Reads::Both);
                 assert_eq!(index.chain.len(), 18_000);
-                eprintln!("{megabytes} MB, round {round}, whole reads {whole}: {took:?}");
+                eprintln!("{megabytes} MB, round {round}, {reads:?}: {took:?}");
             }
         }
     }
