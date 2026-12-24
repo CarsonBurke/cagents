@@ -430,7 +430,8 @@ fn search_label(label: &str, moving: bool) -> &str {
     }
     [
         "Focus pane: ",
-        "Open workspace: ",
+        "Open project: ",
+        "Open worktree: ",
         "Open channel: ",
         "Settings: ",
     ]
@@ -2402,7 +2403,7 @@ impl Cagents {
         for project in &self.sidebar_model.projects {
             if project.kind == ProjectKind::Folder {
                 entries.push((
-                    format!("Open workspace: {}", project.name),
+                    format!("Open project: {}", project.name),
                     String::new().into(),
                     open(Current::Project(project)),
                 ));
@@ -2416,7 +2417,7 @@ impl Cagents {
             }
             for worktree in &project.worktrees {
                 entries.push((
-                    format!("Open workspace: {} · {}", worktree.label(), project.name),
+                    format!("Open worktree: {} · {}", worktree.label(), project.name),
                     String::new().into(),
                     open(Current::Worktree(project, worktree)),
                 ));
@@ -2745,7 +2746,7 @@ impl Cagents {
                 "Move pane to another project's channel…".into()
             }
             None if self.palette.move_pane.is_some() => "Move pane to channel…".into(),
-            None => "Search everything: / commands, > actions, @ panes, # workspaces".into(),
+            None => "Search everything: / commands, > actions, @ panes, # channels".into(),
         };
         let input = crate::ui_controls::field::search(placeholder, query)
             .id(widget::Id::new("palette.query"))

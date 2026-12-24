@@ -2874,7 +2874,7 @@ impl Cagents {
             {
                 self.status = Some(TransientNotice::warning(
                     Raised::Asked,
-                    "The shared workspace changed. Review the chat before trying again.",
+                    "Your projects changed meanwhile. Review the chat before trying again.",
                 ));
             }
         }

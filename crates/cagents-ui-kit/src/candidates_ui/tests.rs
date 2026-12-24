@@ -416,6 +416,17 @@ fn a_list_of_pull_requests_waits_for_github_before_it_says_there_are_none() {
     assert!(says(&state, "Couldn’t read the pull requests"));
     assert!(says(&state, "Show all"));
 
+    // With no branch to offer in their place either.
+    let mut board = two_projects();
+    board.items.clear();
+    board.projects[0].forge = work::Forge::Unavailable {
+        reason: "gh is not signed in".into(),
+    };
+    let mut state = viewing(board, Vec::new());
+    state.update(Action::PullRequests(PullRequestFilter::With));
+    assert!(says(&state, "Couldn’t read the pull requests"));
+    assert!(!says(&state, "No candidates"));
+
     let synced = work::Forge::Synced {
         at_unix_ms: NOW,
         error: None,
@@ -460,12 +471,37 @@ fn an_empty_list_says_what_hides_the_work_and_offers_it_again() {
         assert_eq!(shown(&state).len(), 6, "{words}");
     }
 
-    // The keyboard goes on in the list, and the choice let go of is
-    // remembered.
+    // The keyboard goes on in the list.
     let mut state = viewing(two_projects(), Vec::new());
     state.update(with());
     state.update(Action::Query("third".into()));
     assert!(says(&state, "Nothing matches “third”"));
+    assert!(says(
+        &state,
+        "Branches without a pull request are left out."
+    ));
+    let effects = state.update(Action::ShowAll);
+    assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
+    assert_eq!(shown(&state), ["Third"]);
+    assert_eq!(current(&state).as_deref(), Some("Third"));
+
+    // Only that search was widened. The settings, taken again as the list is
+    // read, leave it so, and the list goes back to them once it is cleared.
+    state.set_pull_request_filter(PullRequestFilter::With);
+    assert_eq!(shown(&state), ["Third"]);
+    state.update(Action::ClearFilter);
+    assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
+
+    // Its project comes back with it.
+    state.update(project("comet"));
+    state.update(Action::Query("third".into()));
+    state.update(Action::ShowAll);
+    assert_eq!(state.filter.project, None);
+    state.update(Action::ClearFilter);
+    assert_eq!(state.filter.project, Some("/comet/.git".into()));
+    state.update(Action::Project(None));
+
+    // Pressed with nothing typed, it is a choice about the list, and kept.
     let effects = state.update(Action::ShowAll);
     assert!(
         matches!(
@@ -477,8 +513,6 @@ fn an_empty_list_says_what_hides_the_work_and_offers_it_again() {
         ),
         "{effects:?}"
     );
-    assert_eq!(shown(&state), ["Third"]);
-    assert_eq!(current(&state).as_deref(), Some("Third"));
 }
 
 /// While someone goes through the list, work that changes stays where it is
@@ -2656,6 +2690,30 @@ fn a_row_says_where_its_work_is_in_the_steward_queue() {
     assert!(row_name(&state).contains(said), "{}", row_name(&state));
     state.set_steward(None);
     assert!(!row_name(&state).contains("steward"));
+}
+
+#[test]
+fn a_menu_opened_on_one_of_several_selected_rows_marks_them_all() {
+    let items = [
+        branch("atlas", "a", "First", 1),
+        branch("atlas", "b", "Second", 2),
+    ];
+    let mut state = viewing(board(&["atlas"], items.to_vec()), Vec::new());
+    let queue = steward::Queue::default();
+    let marked = |state: &State, selected| {
+        let choices = state.steward_choices(&queue, &items[0], selected);
+        let Some(steward_ui::Command::Ask(steward::Request::Mark { items, .. })) =
+            choices[0].command.clone()
+        else {
+            panic!("the first marks");
+        };
+        items
+    };
+    let all: Vec<_> = items.iter().map(ItemRef::of).collect();
+    assert_eq!(marked(&state, false), all[..1]);
+    state.update(Action::SelectAll);
+    assert_eq!(marked(&state, true), all);
+    assert_eq!(marked(&state, false), all[..1], "one outside the selection");
 }
 
 /// The selected rows are marked together, in the list's order, and stay

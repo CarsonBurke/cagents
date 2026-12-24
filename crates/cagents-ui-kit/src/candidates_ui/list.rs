@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     agent::Provider,
-    candidates::{Candidate, items::ItemRef, steward::Mode},
+    candidates::{Candidate, steward::Mode},
     design::{self, space},
     interaction::{RichTip, context_menu_lazy, tooltip},
     model::TerminalId,
@@ -441,6 +441,18 @@ impl<'a> View<'a> {
             } else {
                 placeholder(format!("Nothing matches “{query}”")).icon(Icon::Search.handle())
             };
+            if !query.is_empty() && hidden {
+                nothing = nothing.detail(match state.filter.pull_requests {
+                    PullRequestFilter::With if !state.filter.narrows_otherwise() => {
+                        if state.misses_pull_requests() {
+                            "The pull requests couldn’t be read. Some branches match."
+                        } else {
+                            "Branches without a pull request are left out."
+                        }
+                    }
+                    _ => "Your filters hide work that matches.",
+                });
+            }
             if hidden {
                 nothing = nothing.action(
                     ui_controls::button::secondary("Show all")
@@ -463,6 +475,9 @@ impl<'a> View<'a> {
                     self.gated(Action::Work(Box::new(work_ui::Action::OpenFolder))),
                 ))
                 .into();
+        }
+        if state.misses_pull_requests() {
+            return placeholder(self.hiding()).icon(Icon::Inbox.handle()).into();
         }
         placeholder("No candidates")
             .icon(Icon::DraftPullRequest.handle())
@@ -691,7 +706,7 @@ impl<'a> View<'a> {
         let mut button = owned(row.card.clone(), hover_reveal::region(button, &hover));
         if let Some((queue, item)) = steward.zip(entry.item) {
             button = context_menu_lazy(button, move || {
-                let choices = steward_ui::choices(queue, &ItemRef::of(item));
+                let choices = state.steward_choices(queue, item, selected);
                 steward_ui::menu_choices(&choices, Action::Steward)
             });
         }

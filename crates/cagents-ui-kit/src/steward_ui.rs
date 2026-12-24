@@ -159,6 +159,26 @@ pub fn choices(queue: &Queue, item: &ItemRef) -> Vec<Choice> {
     choices
 }
 
+/// What can be done with `items` together: only what suits them all, as each
+/// may be anywhere in the queue.
+pub fn choices_for_all(items: &[ItemRef]) -> Vec<Choice> {
+    [
+        (Mode::Soft, "Steward selected"),
+        (Mode::Merge, "Steward and merge selected"),
+    ]
+    .map(|(mode, label)| Choice {
+        label,
+        detail: mode_detail(mode),
+        icon: mode_icon(mode),
+        command: Some(Command::Ask(Request::Mark {
+            items: items.to_vec(),
+            mode,
+        })),
+        divided: false,
+    })
+    .into()
+}
+
 /// An entry's state in a word or two, with its place while it waits.
 pub fn words(queue: &Queue, entry: &Entry) -> Cow<'static, str> {
     let label = entry.state.label();

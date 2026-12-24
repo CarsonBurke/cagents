@@ -460,6 +460,9 @@ pub struct State {
     /// All the work there is to go through, listed or not.
     rows: Vec<Row>,
     filter: Filter,
+    /// What the list goes back to once the search that "Show all" widened is
+    /// cleared.
+    widened: Option<Filter>,
     /// The rows the filter lets through, in order.
     listing: Listing,
     /// What is drawn from top to bottom, and each line's identity among the
@@ -514,10 +517,11 @@ impl State {
         // Answers to a read from before stay outdated.
         let mut list = std::mem::take(&mut self.list);
         list.forget();
+        let filter = self.widened.take().unwrap_or_else(|| self.filter.clone());
         *self = Self {
             filter: Filter {
-                project: self.filter.project.take(),
-                pull_requests: self.filter.pull_requests,
+                project: filter.project,
+                pull_requests: filter.pull_requests,
                 ..Filter::default()
             },
             local: self.local,
@@ -569,7 +573,16 @@ impl State {
             .filter(|candidate| rows::is_open(&candidate.state))
     }
 
+    /// Takes which work the settings list by its pull request, for once a
+    /// search that "Show all" widened is over.
     pub fn set_pull_request_filter(&mut self, filter: PullRequestFilter) {
+        match &mut self.widened {
+            Some(kept) => kept.pull_requests = filter,
+            None => self.keep_pull_requests(filter),
+        }
+    }
+
+    fn keep_pull_requests(&mut self, filter: PullRequestFilter) {
         if self.filter.pull_requests != filter {
             self.filter.pull_requests = filter;
             self.relist();
@@ -679,6 +692,23 @@ impl State {
                     .flatten()
                     .any(|project| project.repository == item.project && item.is_candidate(project))
             })
+    }
+
+    /// What the menu of `item`'s row offers for the steward queue: opened on
+    /// one of several selected, it is about them all.
+    fn steward_choices(
+        &self,
+        queue: &steward::Queue,
+        item: &crate::work::Item,
+        selected: bool,
+    ) -> Vec<steward_ui::Choice> {
+        if selected {
+            let all: Vec<_> = self.stewardable().map(ItemRef::of).collect();
+            if all.len() > 1 {
+                return steward_ui::choices_for_all(&all);
+            }
+        }
+        steward_ui::choices(queue, &ItemRef::of(item))
     }
 
     /// What keeps the agents on `row` from finishing, by their chats: those in
@@ -983,6 +1013,11 @@ impl State {
                     self.cursor = None;
                 }
                 self.filter.query = query;
+                if self.filter.query.trim().is_empty()
+                    && let Some(kept) = self.widened.take()
+                {
+                    self.filter = kept;
+                }
                 self.relist();
                 Vec::new()
             }
@@ -999,27 +1034,40 @@ impl State {
             Action::ProjectMenu(open) => self.toggle(PROJECT_CONTROL_ID, open),
             Action::Project(project) => {
                 self.menu = None;
+                if let Some(kept) = &mut self.widened {
+                    kept.project.clone_from(&project);
+                }
                 self.filter.project = project;
                 self.relist();
                 Vec::new()
             }
             Action::PullRequests(filter) => {
                 self.set_pull_request_filter(filter);
+                self.keep_pull_requests(filter);
                 vec![Effect::SavePullRequestFilter(filter)]
             }
             Action::WorkedOn(only) => {
+                if let Some(kept) = &mut self.widened {
+                    kept.worked_on = only;
+                }
                 self.filter.worked_on = only;
                 self.relist();
                 Vec::new()
             }
             Action::ShowAll => {
-                let saved = (self.filter.pull_requests != PullRequestFilter::Any)
-                    .then_some(Effect::SavePullRequestFilter(PullRequestFilter::Any));
-                self.filter = self.filter.typed();
+                let typed = self.filter.typed();
+                let was = std::mem::replace(&mut self.filter, typed);
                 self.relist();
                 // The button that had the keyboard went with the choices.
                 let mut effects = self.resume();
-                effects.extend(saved);
+                if !self.filter.query.trim().is_empty() {
+                    self.widened.get_or_insert(Filter {
+                        query: String::new(),
+                        ..was
+                    });
+                } else if was.pull_requests != PullRequestFilter::Any {
+                    effects.push(Effect::SavePullRequestFilter(PullRequestFilter::Any));
+                }
                 effects
             }
             Action::Old(open) => {

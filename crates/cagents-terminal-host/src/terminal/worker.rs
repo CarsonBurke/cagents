@@ -98,6 +98,10 @@ const PTY_READ_SIZE: usize = 16 * 1024;
 /// more, since cutting a copy short would lose the rest unseen.
 const PROGRAM_CLIPBOARD_BYTES: usize = 1024 * 1024;
 const PROGRAM_CLIPBOARD_INTERVAL: Duration = Duration::from_millis(250);
+/// How soon, and then at most how often, a terminal looks whether what its
+/// ended program left running has ended too.
+const LEFT_RUNNING_CHECK: Duration = Duration::from_secs(1);
+const LEFT_RUNNING_CHECK_MAX: Duration = Duration::from_secs(8);
 const PTY_BATCH_LIMIT: usize = 256 * 1024;
 /// Encoded ordinary input plus pre-reserved physical-release capacity.
 const PTY_WRITE_CAPACITY: usize = admission::ORDINARY_BYTES + admission::CLEANUP_LIMIT * 512 + 128;

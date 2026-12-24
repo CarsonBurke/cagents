@@ -134,7 +134,11 @@ mod steward {
 
         fn enabled(&mut self, enabled: bool) {
             self.now += 1;
-            let revision = self.registry.automation(self.automation.id).unwrap().revision;
+            let revision = self
+                .registry
+                .automation(self.automation.id)
+                .unwrap()
+                .revision;
             self.registry
                 .set_event_automation_enabled(
                     self.automation.id,
@@ -212,8 +216,7 @@ mod steward {
             let claim = queue.claim(&next).unwrap();
             let accepted = claim.accepted.clone().expect("the run starts");
             assert_eq!(
-                accepted.agent.spec.target.directory,
-                queue.checkout.linked,
+                accepted.agent.spec.target.directory, queue.checkout.linked,
                 "in the item's worktree"
             );
             let prompt: String = queue
@@ -262,7 +265,11 @@ mod steward {
         assert!(queue.waiting().is_empty());
         for (turn, name) in names.iter().enumerate() {
             let entry = queue.entry(name);
-            let state = if turn == 5 { State::NeedsMe } else { State::Done };
+            let state = if turn == 5 {
+                State::NeedsMe
+            } else {
+                State::Done
+            };
             assert_eq!(entry.state, state, "{name}");
             assert!(!entry.is_held() && entry.finished_at_unix_ms.is_some());
             assert_eq!(entry.automation.unwrap().name, "Steward");
@@ -523,7 +530,9 @@ mod steward {
         );
         let db = super::super::super::schema::open_readonly(&path).unwrap();
         let json = |sql: &str, id: Uuid| -> serde_json::Value {
-            let record: String = db.query_row(sql, [id.to_string()], |row| row.get(0)).unwrap();
+            let record: String = db
+                .query_row(sql, [id.to_string()], |row| row.get(0))
+                .unwrap();
             serde_json::from_str(&record).unwrap()
         };
         let removed = json("SELECT record FROM automations WHERE id=?1", id);

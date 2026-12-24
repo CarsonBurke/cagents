@@ -110,19 +110,14 @@ pub(super) fn terminal_save_notice_view(
             Message::TerminalSave(Action::Retry(card, terminal)),
         )
     });
-    let copy = crate::interaction::tooltip(
-        widget::button::icon(Icon::Copy)
-            .id(card_control_id(
-                card,
-                &format!("terminal-save.copy.{suffix}"),
-            ))
-            .name("Copy terminal save details")
-            .width(ICON_CONTROL_SIZE)
-            .height(ICON_CONTROL_SIZE)
-            .class(notice_surface_button())
-            .on_press(Message::TerminalSave(Action::CopyDetails(card, terminal))),
-        "Copy details",
-    );
+    let copy: Element<'_, Message> = crate::ui_controls::icon_button(Icon::Copy, "Copy details")
+        .id(card_control_id(
+            card,
+            &format!("terminal-save.copy.{suffix}"),
+        ))
+        .name("Copy terminal save details")
+        .on_press(Message::TerminalSave(Action::CopyDetails(card, terminal)))
+        .into();
     let mut details = vec![
         notice_body(match popup_title {
             Some(title) => format!("{title}: {TITLE}"),

@@ -558,7 +558,9 @@ impl Cagents {
                 let mut client = crate::control::ControlClient::connect(&socket)
                     .map_err(|error| chat::StartFailure::retry(error.to_string()))?;
                 if client.proof() != &proof {
-                    return Err("The workspace observer's background service changed".into());
+                    return Err(
+                        "The background service changed while your projects were loading".into(),
+                    );
                 }
                 if !matches!(
                     client.workspace_registry_identity(),
@@ -568,7 +570,7 @@ impl Cagents {
                         ..
                     })
                 ) {
-                    return Err("The workspace is no longer reopening".into());
+                    return Err("Your projects are no longer loading".into());
                 }
                 let resolved = client
                     .resolve_existing_chat(source.clone())

@@ -311,6 +311,11 @@ fn an_escape_repeat_neither_drops_a_selection_nor_reaches_the_program() {
     let selection = Selection::new(
         SelectionCell { row: 0, column: 0 },
         SelectionMode::Character,
+        SelectionGrid {
+            rows: &[],
+            offset: 0,
+            columns: 0,
+        },
     );
     terminal.state().selection = Some(selection);
 

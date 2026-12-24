@@ -1,5 +1,37 @@
 use super::*;
 
+/// Completes a terminal whose program ended while something it started still
+/// ran, once that has ended too. Nothing else reports it: the program's own
+/// exit is known and its output drained. The checks only read, and stop with
+/// the terminal, or once a close has settled it.
+fn watch_left_running(terminal: std::sync::Weak<HandleInner>) {
+    let awaiting = |terminal: &std::sync::Weak<HandleInner>| {
+        terminal
+            .upgrade()
+            .map(|inner| TerminalHandle { inner })
+            .filter(TerminalHandle::awaiting_natural_cleanup)
+    };
+    if awaiting(&terminal).is_none() {
+        return;
+    }
+    let started = thread::Builder::new()
+        .name("terminal-left-running".into())
+        .spawn(move || {
+            let mut wait = LEFT_RUNNING_CHECK;
+            loop {
+                thread::sleep(wait);
+                let Some(handle) = awaiting(&terminal) else {
+                    return;
+                };
+                let _ = handle.confirm_retained_cleanup(Instant::now() + LEFT_RUNNING_CHECK);
+                wait = (wait * 2).min(LEFT_RUNNING_CHECK_MAX);
+            }
+        });
+    if let Err(error) = started {
+        tracing::warn!(%error, "could not watch what an ended terminal left running");
+    }
+}
+
 impl TerminalHandle {
     /// The product's [`Self::shutdown_join_budget`], which the fixtures built
     /// to run out a budget keep.
@@ -212,6 +244,7 @@ impl TerminalHandle {
             return Err(TerminalStartError::Worker(error));
         }
 
+        let watched = Arc::downgrade(&handle.inner);
         let worker = thread::Builder::new()
             .name(format!("terminal-{:?}", session.id))
             .spawn(move || {
@@ -288,6 +321,7 @@ impl TerminalHandle {
                                 let _ = startup_tx.send(Ok(None));
                             }
                             worker.run();
+                            watch_left_running(watched);
                         }
                     }
                     Err(error) => {

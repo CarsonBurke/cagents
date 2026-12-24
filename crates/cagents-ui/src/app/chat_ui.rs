@@ -46,7 +46,7 @@ pub(super) fn terminal_switch_progress_view() -> Element<'static, Message> {
     .into()
 }
 
-pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for the shared workspace";
+pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for your projects to load";
 /// Why a Codex CLI running on its own in a terminal can't switch to chat, and
 /// what the person can do instead. The daemon gives the same reason when
 /// such a switch reaches it.
@@ -54,16 +54,17 @@ pub(super) const CODEX_TERMINAL_KEEPS_CONVERSATION: &str = "Chat can't take over
 /// What a conversation's controls say while the shared workspace holds
 /// what they start or change back.
 const WORKSPACE_HOLDS_START: &str =
-    "This chat can start once the shared workspace is ready. Try again then.";
+    "This chat can start once your projects have loaded. Try again then.";
 /// Why an automatic account switch refused at admission left the message
 /// unsent, in place of the daemon's internal reason.
 const SWITCH_WAITED_FOR_WORKSPACE: &str =
-    "The shared workspace was still reopening after an update. Send again once it's ready.";
+    "Your projects were still loading after an update. Send again once they have loaded.";
 const WORKSPACE_HOLDS_CHANGE: &str =
-    "This draft can change once the shared workspace is ready. Try again then.";
+    "This draft can change once your projects have loaded. Try again then.";
 /// What Enter and Send say while the shared workspace holds a first
 /// message back.
-const WORKSPACE_REFUSAL: &str = "The chat can start once the shared workspace is ready. Try sending then; your message is kept.";
+const WORKSPACE_REFUSAL: &str =
+    "The chat can start once your projects have loaded. Try sending then; your message is kept.";
 const STALE_COMPOSER: &str =
     "This draft changed before it could be sent. Check it and send it again.";
 pub(super) const DIALOG_OPEN_REFUSAL: &str =
@@ -886,8 +887,7 @@ const REPLACED_DRAFT: &str = "This draft changed in another window. Nothing was 
 const PANE_MOVING: &str = "This pane is still moving to another channel. Nothing was started; your draft is retained, so send it again once the pane has moved.";
 
 const ALREADY_STARTED: &str = "This chat has already started, so it can't start again here. Copy your draft into a new chat and send it there.";
-const FIRST_SEND_WORKSPACE_UNAVAILABLE: &str =
-    "The workspace was unavailable. Your draft is still here. Send it again after reconnecting.";
+const FIRST_SEND_WORKSPACE_UNAVAILABLE: &str = "cagents couldn't reach its background service. Your draft is still here. Send it again after reconnecting.";
 
 /// The save intent is private until this exact writer accepts it. Neither
 /// shared views nor a provider may borrow a candidate from a pending save.
@@ -4462,6 +4462,9 @@ pub(super) struct Runtime {
     /// The launches [`Self::turns`] folds a report into, by their IDs, each
     /// with its own index and its report's.
     reports: HashMap<String, (usize, usize)>,
+    /// Steps in the reader's view whose results wait for them to move on, by
+    /// their items' IDs: see [`Self::hold_results_in_view`].
+    held_results: Revised<HashMap<String, Vec<Option<usize>>>>,
     selected_subagent: Option<String>,
     scroll_aliases: std::cell::RefCell<Option<view::ScrollAliases>>,
     transcript_memo: std::cell::RefCell<view::TranscriptMemo>,

@@ -1003,18 +1003,13 @@ pub(super) fn notice_warning<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<
 pub(super) fn notice_command<'a>(command: &'a str, copy_id: widget::Id) -> Element<'a, Message> {
     command_text::command_row(
         command,
-        crate::interaction::tooltip(
-            widget::button::icon(Icon::Copy)
-                .id(copy_id)
-                .name(format!("Copy the command {command}"))
-                .width(ICON_CONTROL_SIZE)
-                .height(ICON_CONTROL_SIZE)
-                .class(notice_surface_button())
-                .on_press(Message::ChromeUi(chrome_ui::Action::CopyCommand(
-                    command.to_owned(),
-                ))),
-            "Copy command",
-        ),
+        crate::ui_controls::icon_button(Icon::Copy, "Copy command")
+            .id(copy_id)
+            .name(format!("Copy the command {command}"))
+            .on_press(Message::ChromeUi(chrome_ui::Action::CopyCommand(
+                command.to_owned(),
+            )))
+            .into(),
         design::raised,
     )
 }
@@ -1331,16 +1326,13 @@ pub(super) fn save_lane_view(
                 unix_time_label(*recovered_at_unix_ms),
             ),
             "Changes are being saved again.",
-            Some(crate::interaction::tooltip(
-                widget::button::icon(Icon::Close)
+            Some(
+                crate::ui_controls::icon_button(Icon::Close, "Dismiss")
                     .id(widget::Id::new("session-save.acknowledge-recovery"))
-                    .name("Acknowledge session save recovery")
-                    .width(ICON_CONTROL_SIZE)
-                    .height(ICON_CONTROL_SIZE)
-                    .class(notice_surface_button())
-                    .on_press(Message::AcknowledgeSessionRecovery),
-                "Acknowledge recovery",
-            )),
+                    .name("Dismiss session saving recovered")
+                    .on_press(Message::AcknowledgeSessionRecovery)
+                    .into(),
+            ),
         ),
         SessionSaveHealth::WriterUnavailable => (
             NoticeSeverity::Error,

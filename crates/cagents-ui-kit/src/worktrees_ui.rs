@@ -1101,21 +1101,30 @@ impl<'a> View<'a> {
         }
     }
 
+    /// Whether the list has a row for the folder `project` is known by.
+    fn lists_folder(&self, project: &SidebarProject) -> bool {
+        let folder = project.folder();
+        project
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.path == folder)
+            .is_some_and(|row| {
+                self.state.entries.iter().any(|entry| {
+                    matches!(entry, Entry::Worktree { id, worktree_id, .. }
+                        if *id == project.id && *worktree_id == row.id)
+                })
+            })
+    }
+
     /// The project's name and path, how many worktrees it has and how many
     /// agents work in its checkouts, and its own actions.
     fn project_heading(&self, project: &'a SidebarProject, first: bool) -> Element<'a, Action> {
         // An avatar at the icon column's size, like the folder in its
         // place, so the name after it starts where the checkouts' names do.
-        let icon = crate::ui_controls::icon_slot::<Action>(match &project.avatar {
-            Some(handle) => Element::from(
-                iced::widget::image(handle.clone())
-                    .width(design::list::ICON)
-                    .height(design::list::ICON),
-            ),
-            None => widget::icon(Icon::Folder.handle())
-                .size(design::ROW_ICON_SIZE)
-                .into(),
-        });
+        let icon = crate::ui_controls::icon_slot::<Action>(crate::ui_controls::project_icon(
+            project.avatar.as_ref(),
+            design::ROW_ICON_SIZE,
+        ));
         let (mut working, mut waiting) = (0, 0);
         for worktree in &project.worktrees {
             for agent in self
@@ -1137,11 +1146,17 @@ impl<'a> View<'a> {
             design::heading(project.name.as_str())
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
-            crate::ui_controls::fade_text(crate::ui_controls::display_path(project.folder()))
-                .edge(crate::ui_controls::FadeEdge::Start)
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .width(Length::Fill)
-                .into(),
+            // The folder's own row, nearly always the first below, says it,
+            // unless a search or filter leaves it out.
+            if self.lists_folder(project) {
+                widget::Space::new().width(Length::Fill).into()
+            } else {
+                crate::ui_controls::fade_text(crate::ui_controls::display_path(project.folder()))
+                    .edge(crate::ui_controls::FadeEdge::Start)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .width(Length::Fill)
+                    .into()
+            },
         ];
         if project.kind == ProjectKind::Git {
             identity.push(

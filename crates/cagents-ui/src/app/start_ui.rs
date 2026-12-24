@@ -482,8 +482,8 @@ impl Cagents {
                 .width(Length::Fill);
                 widget::button::custom(
                     widget::row::with_children(vec![
-                        crate::ui_controls::icon_slot(crate::ui_controls::passive_icon(
-                            Icon::Folder,
+                        crate::ui_controls::icon_slot(crate::ui_controls::project_icon(
+                            project.avatar.as_ref(),
                             design::ROW_ICON_SIZE,
                         )),
                         text.into(),

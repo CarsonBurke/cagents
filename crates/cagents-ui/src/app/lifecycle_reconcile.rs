@@ -847,6 +847,18 @@ impl Cagents {
                     }
                 }
                 TerminalEvent::ClipboardText { request, result } => {
+                    if let Some(latest) = self.terminal_ui.take_primary(request) {
+                        if latest
+                            && let Ok(text) = result
+                            && !text.trim().is_empty()
+                        {
+                            clipboard_task = clipboard_task.chain(
+                                iced::runtime::clipboard::write_primary(text)
+                                    .map(cosmic::Action::App),
+                            );
+                        }
+                        continue;
+                    }
                     let pending = self.terminal_ui.find.get_mut(&card).and_then(|find| {
                         find.pending_copy.take_if(|pending| pending.request == request)
                     });
@@ -925,6 +937,7 @@ impl Cagents {
                     signal,
                     intentional,
                 } => {
+                    self.terminal_ui.left_running.remove(&card);
                     self.retire_ended_terminal(card, exit_code, signal.as_deref(), intentional);
                     self.refresh_completed_terminal_find(card);
                     durable_changed = true;
@@ -957,6 +970,14 @@ impl Cagents {
                             card, &pane, operation, message,
                         ));
                     }
+                }
+                // The pane keeps its output and says so under it.
+                TerminalEvent::Error {
+                    operation: "wait for processes left running",
+                    ..
+                } => {
+                    metadata_changed = true;
+                    self.terminal_ui.left_running.insert(card, worker);
                 }
                 TerminalEvent::Error { operation, message } => {
                     metadata_changed = true;

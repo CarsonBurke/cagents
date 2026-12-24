@@ -81,7 +81,8 @@ Beside the control, the status bar shows the window's device's processor,
 memory and disk use, each as a ring and a percentage, read on that device by
 its daemon. A figure is grey until it is high: amber at 80% and red at 90%,
 where the disk reads **Disk 92% full**. In a window narrower than 1200 pixels
-the bar shows only the high ones; the device menu always shows all three.
+the bar shows only the high ones; the device menu then shows
+all three.
 Processor use is
 smoothed over a few seconds, and disk use is the file system holding the
 device user's home directory. Hover for cores and load average, memory and swap
@@ -217,8 +218,8 @@ banner says why instead of offering to.
 
 ## Starting a chat on another device
 
-The device above a new chat's message is the one its window works on. Choose
-another there and the chat opens in that device's window, which opens if it
+Once you have saved another device, the one named above a new chat's message is
+the one its window works on. Choose another there and the chat opens in that device's window, which opens if it
 isn't open yet. The message, agent, model and permission mode go with it, and
 the original closes once the other window has saved it. You can keep the chat
 where it is instead while it opens there; if that window already has it, it is in
@@ -234,7 +235,8 @@ Attached files stay on the device they were attached on, so remove them before
 changing device.
 
 **Connect to a device…** in the same list saves a device, then opens the chat
-on it.
+on it. The first one is saved from the device menu in the status bar, or from
+this list while the status bar is hidden.
 
 ## Updating a device
 
