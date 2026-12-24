@@ -22,6 +22,7 @@ use cagents_ui_kit::{
     pull_request_review::{self, ReviewSource},
     repository_widget::{
         self, CompletionTarget, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime,
+        UnsavedText,
     },
     sidebar::{
         self, ActiveWorktreeKey, FileCommand, FileSearch, FolderListing, MutationKind,
@@ -445,7 +446,7 @@ struct Tab {
     deleted: bool,
     /// Unsaved edits of a file renamed from the sidebar, to put over it once
     /// it opens under its new name, which is the first field.
-    carried_text: Option<(PathBuf, String)>,
+    carried_text: Option<(PathBuf, UnsavedText)>,
     /// Sidebar row to return keyboard focus to once an async tree refresh
     /// reflects a completed file operation.
     pending_sidebar_focus: Option<file_operations::PendingSidebarFocus>,
