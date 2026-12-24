@@ -674,13 +674,23 @@ Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choo
 ### Names and locations for new worktrees
 
 Enter a branch name, a Linear issue ID such as
-`APP-42`, or an `https://linear.app/.../issue/APP-42/title-slug` URL. URLs use
-the issue ID and title slug without fetching Linear metadata.
+`APP-42`, or an `https://linear.app/.../issue/APP-42/title-slug` URL. With a
+[Linear key saved](#linear-tickets-from-the-cli), the dialog shows the issue's
+title, uses the branch name Linear suggests and links the new worktree to the
+issue, so `cagents linear issue --current` works there. **Name it APP-42** keeps
+what you typed as the branch instead. Without a key, or when Linear can't be
+reached, the dialog says so and the branch is the ID, with the title from a URL.
 
 The dialog says what it will create: a new branch and what that starts from, or
 a branch that exists already, here or on a remote. A base such as `main` means
 your local branch. If it is behind its remote copy, as last fetched, the dialog
 says by how many commits and offers the remote one.
+
+What the new branch started from is also what its changes are compared with
+afterwards. Once another branch shares a later commit with it, such as `main`
+after the branch beneath a stacked one was merged there, that one is used, so
+that only the branch's own changes show. The name is kept as
+`branch.<name>.cagents-base` in the repository's Git configuration.
 
 New worktrees go under `.worktrees/` in the repository by default; Settings
 accepts an absolute or repository-relative parent, and the creation dialog accepts an explicit
@@ -1276,7 +1286,12 @@ cagents work rm fix/login --discard --yes    # delete unsaved changes
 cagents work rm fix/login --delete-branch --yes  # landed work only
 cagents work rm fix/login --fetch --dry-run  # fetch remotes before judging
 cagents work snapshots                       # what earlier removals kept
+cagents work restore 1767225600000-0123456789ab  # bring one back
 ```
+
+The plan is bound to the content it judged. `--dry-run --json` returns its
+token, and `--token` makes the removal refuse if anything changed since that
+plan.
 
 ### Remove every landed worktree
 
@@ -1308,11 +1323,18 @@ left behind, go with a worktree, as they do when Git removes one.
 
 ### Restore what a removal kept
 
-A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. Restore
-one with `git stash apply --index REF` in any worktree of the project, on the
-device it was taken on. The plan is bound to the content it judged.
-`--dry-run --json` returns its token, and `--token` makes the removal refuse if
-anything changed since that plan.
+`cagents work restore SNAPSHOT` makes the removed worktree again at the same
+path, with its staged, changed and new files; `cagents work snapshots` lists the
+names. It is on its branch again, which is made anew if it went too. If the branch
+has moved on or is checked out elsewhere, the worktree is on the commit it was on
+and on no branch. Nothing happens if something is at the path now. Ignored files,
+such as `.env`, aren't in a snapshot, and the snapshot stays. The repository's
+`post-checkout` hook doesn't run, since it could get in the way of your files.
+Only you can restore a worktree, not an agent.
+
+A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
+work into another worktree of the project, run `git stash apply --index REF` there,
+on the device it was taken on.
 
 While a removal runs, no session can start inside the worktree. It is refused
 when a terminal, chat or agent works there, an automation run is in progress
@@ -1963,6 +1985,10 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   durability warnings stop autosave and stay visible; autosave never silently
   overwrites external changes. Turn off **Save files automatically** in Settings
   to save manually.
+- Unsaved edits are kept in a private file on this computer while you type. If
+  the app or the computer goes down, opening the file again brings them back as
+  unsaved edits, and you choose between them and the file.
+- A read-only file is never written over by autosave. Saving it asks first.
 - **Wrap long lines** is off by default. Editor and terminal text default to 14
   logical pixels; a terminal font size you already saved is kept.
 - Editor settings can override the terminal font family and size. **Ctrl+=**,
@@ -1998,7 +2024,7 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   removed lines until the server publishes a new set. **F8** / **Shift+F8**
   move to the next or previous diagnostic and show its message; the command
   palette offers the same actions. **Ctrl+Space** requests completion, on a Mac too
-  unless macOS uses it to switch input sources; arrow keys choose a
+  unless macOS uses it to switch input sources, where **Option+Escape** does; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
 - **Alt+Left**, or the mouse's back button, returns to where you were before a
@@ -2690,10 +2716,10 @@ and path so the producer can supply a concrete supported image.
   below the text says when part of the chat isn't searched.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
-  and `Ctrl+End` move the chat.
+  and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
 - While an agent is working, messages you send wait in the queue above the
   composer. `Up` in an empty composer (or `Alt+Up` with a draft) takes the
-  newest one back to edit. Escape in the composer interrupts active
+  newest one back to edit, and `Ctrl+Up` (`Cmd+Up` on macOS) takes them all. Escape in the composer interrupts active
   work when no picker is open. With Claude Code 2.1.323 or later, background
   subagents keep running and can each be stopped on their own; an older one
   ends them with the turn, so Escape asks for a second press first. `Ctrl+End` returns to the latest messages;

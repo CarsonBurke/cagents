@@ -69,6 +69,24 @@ pub fn section<'a, Message: 'a>(
         .into()
 }
 
+/// One choice of a form: its name, and the control at the end of the line, or
+/// beneath the name where the line can't hold both.
+pub fn row<'a, Message: 'a>(
+    label: &'static str,
+    control: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    crate::ui_controls::labeled_controls(crate::design::body(label), [control.into()])
+        .min_label(ROW_LABEL_MIN)
+        .label_gap(space::M)
+        .into()
+}
+
+/// The narrowest a [`row`]'s name may become beside its control.
+const ROW_LABEL_MIN: f32 = 96.0;
+
+/// The width of a field typed into at the end of a [`row`].
+pub const ROW_FIELD_WIDTH: f32 = 240.0;
+
 /// The model and reasoning effort chosen for one provider. The model is the
 /// provider's default while empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -171,15 +189,15 @@ impl ModelSelection {
         typed: impl Fn(String) -> Message + 'static,
     ) -> Element<'a, Message> {
         if models.is_empty() {
-            return widget::column::with_children(vec![
-                crate::design::caption("Model").into(),
-                crate::ui_controls::field::text("The agent's default", &self.model)
-                    .name("Model")
-                    .on_input(typed)
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .into();
+            return row(
+                "Model",
+                widget::container(
+                    crate::ui_controls::field::text("The agent's default", &self.model)
+                        .name("Model")
+                        .on_input(typed),
+                )
+                .width(ROW_FIELD_WIDTH),
+            );
         }
         let custom = self.is_custom(models);
         let labels = std::iter::once("The agent's default".to_owned())
@@ -197,8 +215,8 @@ impl ModelSelection {
             .iter()
             .map(|model| model.id.clone())
             .collect::<Vec<_>>();
-        let mut column = widget::column::with_children(vec![
-            crate::design::body("Model").into(),
+        let mut column = widget::column::with_children(vec![row(
+            "Model",
             crate::ui_controls::field::select(labels, Some(selected), move |index| {
                 choose(match index {
                     0 => ModelChoice::Default,
@@ -208,9 +226,8 @@ impl ModelSelection {
                         .map_or(ModelChoice::Custom, ModelChoice::Listed),
                 })
             })
-            .name("Model")
-            .into(),
-        ])
+            .name("Model"),
+        )])
         .spacing(space::XS);
         if custom {
             column = column.push(
@@ -229,17 +246,14 @@ impl ModelSelection {
     ) -> Element<'a, Message> {
         let efforts = self.efforts(models);
         if efforts.is_empty() {
-            return widget::column::with_children(vec![
-                crate::design::body("Reasoning effort").into(),
+            return row(
+                "Reasoning effort",
                 crate::design::caption(if self.listed(models).is_some() {
                     "This model has no choice of effort."
                 } else {
                     "Choose a model from the list to pick its effort."
-                })
-                .into(),
-            ])
-            .spacing(space::XS)
-            .into();
+                }),
+            );
         }
         let selected = self
             .effort
@@ -249,8 +263,8 @@ impl ModelSelection {
         let labels = std::iter::once("The agent's default".to_owned())
             .chain(efforts.iter().cloned())
             .collect::<Vec<_>>();
-        widget::column::with_children(vec![
-            crate::design::body("Reasoning effort").into(),
+        row(
+            "Reasoning effort",
             crate::ui_controls::field::select(labels, Some(selected), move |index| {
                 choose(
                     index
@@ -258,10 +272,7 @@ impl ModelSelection {
                         .and_then(|index| efforts.get(index).cloned()),
                 )
             })
-            .name("Reasoning effort")
-            .into(),
-        ])
-        .spacing(space::XS)
-        .into()
+            .name("Reasoning effort"),
+        )
     }
 }

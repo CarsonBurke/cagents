@@ -30,7 +30,8 @@ use serde_json::Value;
 use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits, is_short_cursor};
 use crate::chat::turn_work::TurnWork;
 use crate::chat::{
-    ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role, ToolStatus,
+    ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role,
+    ToolStatus, Usage,
 };
 
 /// About how much of a rollout is read at a time for a page of a saved
@@ -158,9 +159,9 @@ impl Rollout {
         (items, finished)
     }
 
-    /// What came after the message its sender gave the ID `message`
-    /// (`clientUserMessageId`), oldest first, or `None` if it isn't there.
-    pub fn after_message(&self, message: &str) -> std::io::Result<Option<Vec<Item>>> {
+    /// What the turn did after the message its sender gave the ID `message`
+    /// (`clientUserMessageId`), or `None` if it isn't there.
+    pub fn after_message(&self, message: &str) -> std::io::Result<Option<After>> {
         let length = self.metadata.len();
         let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, length));
         let mut record = Vec::new();
@@ -180,8 +181,12 @@ impl Rollout {
                         && item["client_id"] == message
                 })
             {
-                let rest = self.span(end, length.saturating_sub(end));
-                return Ok(Some(parse_from(rest, line, &self.stopped_by_updates)));
+                let turn = rest_of_turn(&mut reader)?;
+                return Ok(Some(After {
+                    items: parse_from(self.span(end, turn.bytes), line, &self.stopped_by_updates),
+                    usage: turn.usage,
+                    answered: turn.answered,
+                }));
             }
         }
         Ok(None)
@@ -706,6 +711,83 @@ struct IdentityPayload<'a> {
 #[derive(Deserialize)]
 struct IdentityItem {
     id: Option<String>,
+}
+
+/// What a rollout has of a turn after the message that began it.
+pub struct After {
+    /// Oldest first.
+    pub items: Vec<Item>,
+    /// The conversation's counts as of the turn's last response, as a live
+    /// one reports them.
+    pub usage: Usage,
+    /// Whether Codex completed the turn with an answer. One that failed, was
+    /// stopped or never ended did not.
+    pub answered: bool,
+}
+
+#[derive(Default)]
+struct RestOfTurn {
+    bytes: u64,
+    usage: Usage,
+    answered: bool,
+}
+
+/// Reads on in `reader` to the end of the turn under way there: what ended
+/// it, the start of another, or the last whole record.
+fn rest_of_turn(reader: &mut impl BufRead) -> std::io::Result<RestOfTurn> {
+    let mut turn = RestOfTurn::default();
+    let mut failed = false;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let bytes = reader.read_until(b'\n', &mut line)?;
+        if bytes == 0 || !line.ends_with(b"\n") {
+            return Ok(turn);
+        }
+        let before = turn.bytes;
+        turn.bytes += bytes as u64;
+        // Most records are long and none of these.
+        if !std::str::from_utf8(&line).is_ok_and(|line| line.contains("\"event_msg\"")) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let payload = &record["payload"];
+        if payload["type"] == "token_count" {
+            if payload["info"].is_object() {
+                turn.usage = usage(&payload["info"]);
+            }
+            continue;
+        }
+        match RecordKind::of(record["type"].as_str(), payload["type"].as_str()) {
+            RecordKind::TurnEnd => {
+                let answer = payload["last_agent_message"].as_str().unwrap_or_default();
+                turn.answered = !failed && !answer.trim().is_empty();
+                return Ok(turn);
+            }
+            RecordKind::Aborted => return Ok(turn),
+            RecordKind::TurnStart => {
+                turn.bytes = before;
+                return Ok(turn);
+            }
+            RecordKind::Error => failed = true,
+            _ => {}
+        }
+    }
+}
+
+/// The counts of a `token_count` record.
+fn usage(info: &Value) -> Usage {
+    let (total, last) = (&info["total_token_usage"], &info["last_token_usage"]);
+    let count = |value: &Value| value.as_u64().unwrap_or(0);
+    Usage {
+        input_tokens: count(&total["input_tokens"]),
+        output_tokens: count(&total["output_tokens"]),
+        context_tokens: count(&last["total_tokens"]),
+        context_limit: count(&info["model_context_window"]),
+        ..Usage::default()
+    }
 }
 
 fn starts_turn(line: &[u8]) -> bool {

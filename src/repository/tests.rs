@@ -522,6 +522,17 @@ fn parses_status_headers_changes_conflict_and_rename_source() {
     ));
 }
 
+/// Git lists every untracked file by name, and another repository as its
+/// folder. The two are told apart, since staging a folder records a pointer.
+#[test]
+fn an_untracked_repository_is_not_an_untracked_file() {
+    let status =
+        parse_status(b"# branch.oid (initial)\0# branch.head main\0? notes.md\0? vendored/\0")
+            .unwrap();
+    let nested: Vec<_> = status.entries.iter().map(|entry| entry.submodule).collect();
+    assert_eq!(nested, [false, true]);
+}
+
 #[test]
 fn a_tracked_change_names_what_the_index_holds() {
     let staged = "1111111111111111111111111111111111111111";
@@ -806,6 +817,98 @@ mod git_contracts {
             panic!("a read without a digest always reads in full");
         };
         assert!(digest.is_some());
+    }
+
+    /// Every listing with untracked files in it is over the limit.
+    struct TooManyUntracked;
+
+    impl ProcessExecutor for TooManyUntracked {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            let lists_them = command
+                .arguments
+                .iter()
+                .any(|argument| argument == "--untracked-files=all" || argument == "-tco");
+            if lists_them {
+                return Err(ProcessFailure {
+                    kind: ProcessFailureKind::OutputLimit,
+                    program: command.program.clone(),
+                    exit_code: None,
+                    signal: None,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    message: "too much".into(),
+                    started: true,
+                });
+            }
+            IsolatedExecutor.execute(command, cancellation)
+        }
+    }
+
+    #[test]
+    fn too_many_untracked_files_leave_the_tracked_changes_readable() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "main"]);
+        fs::write(root.join("tracked.txt"), "one\n").unwrap();
+        git(root, &["add", "tracked.txt"]);
+        git(root, &["commit", "-m", "first"]);
+        fs::write(root.join("tracked.txt"), "two\n").unwrap();
+        let read = |service: RepositoryService<_>, options, previous: Option<&SnapshotDigest>| {
+            service
+                .snapshot_settled_before(
+                    root,
+                    options,
+                    previous,
+                    std::time::SystemTime::now() + Duration::from_secs(1),
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+        };
+        let limited = || RepositoryService::new("git", Arc::new(TooManyUntracked));
+        let SnapshotRead::Changed { snapshot, digest } =
+            read(limited(), SnapshotOptions::default(), None)
+        else {
+            panic!("a read without a digest always reads in full");
+        };
+        assert!(snapshot.status.untracked_overflow && snapshot.status.untracked_omitted);
+        assert_eq!(snapshot.status.dirty.unstaged, 1);
+        assert_eq!(snapshot.files.paths, vec![path("tracked.txt")]);
+
+        // Nobody asked for them here, so nothing is said about them.
+        let collapsed = SnapshotOptions {
+            untracked_changes: false,
+            untracked_files: false,
+        };
+        let SnapshotRead::Changed { snapshot, .. } = read(limited(), collapsed, None) else {
+            panic!("a read without a digest always reads in full");
+        };
+        assert!(!snapshot.status.untracked_overflow);
+
+        // The Files view asks for them while their changes are folded away.
+        let browsing = SnapshotOptions {
+            untracked_changes: false,
+            untracked_files: true,
+        };
+        let SnapshotRead::Changed { snapshot, .. } = read(limited(), browsing, None) else {
+            panic!("a read without a digest always reads in full");
+        };
+        assert_eq!(snapshot.files.paths, vec![path("tracked.txt")]);
+
+        // Once they are gone the status reads the same, but isn't.
+        let listed = service()
+            .snapshot_settled_before(
+                root,
+                SnapshotOptions::default(),
+                digest.as_ref(),
+                std::time::SystemTime::now() + Duration::from_secs(1),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert!(matches!(listed, SnapshotRead::Changed { .. }));
     }
 
     #[test]
@@ -2170,6 +2273,7 @@ fn both_halves_of_a_ref_listing_name_a_remote_the_same_way() {
         remote_heads: refs.remote_heads.clone(),
         operation: None,
         upstream_replaced: 0,
+        created_base: None,
     };
     assert_eq!(
         snapshot

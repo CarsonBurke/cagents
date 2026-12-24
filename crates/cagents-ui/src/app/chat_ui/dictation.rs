@@ -1832,6 +1832,7 @@ impl Cagents {
                 DictationTarget::Chat(chat) => {
                     if let Some(runtime) = self.chat_runtime_mut(chat) {
                         runtime.dictation_insert(id, &text);
+                        return self.save_snapshot_soon();
                     }
                 }
                 DictationTarget::PullRequestBody => self.pull_request_dictation_insert(id, &text),
@@ -2422,9 +2423,16 @@ mod tests {
     #[test]
     fn discard_takes_back_exactly_what_was_dictated() {
         let (mut app, card, target) = dictating("Hello world", 5);
+        app.navigation_save = None;
         hear(&mut app, final_text("there"));
+        assert!(
+            app.navigation_save.take().is_some(),
+            "heard words are saved"
+        );
         hear(&mut app, final_text("again"));
+        app.navigation_save = None;
         drop(app.handle_chat_ui(Action::DictationDiscard(target)));
+        assert!(app.navigation_save.is_some(), "so is taking them back");
         assert_eq!(draft(&app, card), "Hello world");
         assert!(
             super::super::tests::chat_runtime(&app, card)

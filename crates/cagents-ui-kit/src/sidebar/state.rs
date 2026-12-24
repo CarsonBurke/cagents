@@ -2355,6 +2355,25 @@ impl SidebarState {
         };
     }
 
+    /// Moves off a Branch view this picked itself once it has nothing to show
+    /// and there are uncommitted changes: an agent's first edits in a new
+    /// worktree. A view with rows, or one the user chose, stays. Call it
+    /// once the branch comparison is known: a model just read has none yet.
+    pub fn leave_empty_branch(&mut self, source: &SourceControlModel) {
+        if !self.changes_tab_chosen
+            && self.changes_tab == ChangesTab::Branch
+            && self.active_worktree.as_ref() == Some(&source.key)
+            && source.has_uncommitted_changes()
+            && match &source.branch_changes {
+                BranchChanges::Ready(branch) => branch.listed().next().is_none(),
+                BranchChanges::Unavailable(_) | BranchChanges::OnBase => true,
+                BranchChanges::Loading(_) | BranchChanges::Error { .. } => false,
+            }
+        {
+            self.changes_tab = ChangesTab::Changes;
+        }
+    }
+
     /// Whether one change group is disclosed.
     ///
     /// Public because `Untracked` gates what the snapshot reads: a collapsed
@@ -2767,6 +2786,7 @@ impl SidebarState {
             | SidebarAction::ChangeGroup { .. }
             | SidebarAction::Unstage { .. }
             | SidebarAction::Commit { .. }
+            | SidebarAction::CommitAll { .. }
             | SidebarAction::OpenCommit { .. }
             | SidebarAction::CloseCommit { .. }
             | SidebarAction::ShowMoreCommitFiles { .. }

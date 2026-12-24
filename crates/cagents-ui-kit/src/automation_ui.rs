@@ -55,7 +55,10 @@ const PAUSE_CAUSE_EVENTS: usize = 20;
 const COMPACT_HEADER_WIDTH: f32 = 440.0;
 /// From this width the automation list sits beside the selection.
 const SIDE_BY_SIDE_WIDTH: f32 = 700.0;
-const LIST_WIDTH: f32 = 240.0;
+const LIST_WIDTH: f32 = 280.0;
+/// The narrowest an automation's name may become beside its controls before
+/// they move beneath it.
+const TITLE_MIN_WIDTH: f32 = 180.0;
 /// The most of a narrow pane's height the stacked list takes from the
 /// selection below it, including short split panes.
 const STACKED_LIST_SHARE: f32 = 0.4;
@@ -3974,13 +3977,20 @@ impl State {
                                 .perform(text_editor::Action::Edit(text_editor::Edit::Insert(' ')));
                         }
                     }
-                    draft.cursor_placed = true;
                     // What is selected stays, and the placeholder follows it.
                     if draft.prompt.selection().is_some() {
                         draft
                             .prompt
                             .perform(text_editor::Action::Move(text_editor::Motion::Right));
                     }
+                    // Pressed at the end of a word or a sentence, it is a word
+                    // of its own; after "#" or a slash it belongs to that.
+                    if draft.cursor_placed && ends_a_word(&draft.prompt) {
+                        draft
+                            .prompt
+                            .perform(text_editor::Action::Edit(text_editor::Edit::Insert(' ')));
+                    }
+                    draft.cursor_placed = true;
                     draft
                         .prompt
                         .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
@@ -4405,9 +4415,20 @@ impl State {
                 .width(Length::Fill)
                 .into();
         };
-        row = row.push(trail);
+        row = row.push(widget::container(trail).width(Length::Fill));
         if let Some(progress) = progress {
             row = row.push(progress_indicator(progress));
+        }
+        // However long the form, saving it is always in reach. The trail
+        // leads back without saving, so a narrow pane needs no Cancel.
+        if self.draft.is_some() {
+            if !compact {
+                row = row.push(button("Cancel", Action::CancelEdit, !busy));
+            }
+            row = row.push(
+                crate::ui_controls::button::primary("Save")
+                    .on_press_maybe((!busy).then_some(Action::Save)),
+            );
         }
         widget::container(row)
             .padding([space::S, space::L])
@@ -4642,14 +4663,7 @@ impl State {
             if let Some(limit) = self.edit_limit() {
                 content = content.push(crate::design::caption(limit));
             }
-            content = content.push(draft.view(
-                busy,
-                &self.models,
-                &self.turned_off,
-                self.steward_queue,
-                self.error.as_deref(),
-                width,
-            ));
+            content = content.push(draft.view(&self.models, &self.turned_off, self.steward_queue));
         } else {
             if self.run.is_none() {
                 if !self.is_all_history() {
@@ -4855,10 +4869,13 @@ impl State {
                                 )
                         };
                         let evented = selected.definition.when.is_event();
-                        content =
-                            content.push(crate::design::title(selected.definition.name.as_str()));
+                        let name = crate::design::title(selected.definition.name.as_str());
+                        // What it is doing, beneath its name and controls.
+                        let mut about = widget::column::with_capacity(4)
+                            .spacing(space::XS)
+                            .width(Length::Fill);
                         if let Some(reference) = &selected.definition.builtin {
-                            content = content.push(
+                            about = about.push(
                                 crate::design::caption(if builtin::unedited(&selected.definition) {
                                     "Built-in · Follows cagents' updates to it until you edit it"
                                 } else if builtin::latest(&reference.key)
@@ -4871,10 +4888,10 @@ impl State {
                                 .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
                             );
                             if let Some(description) = builtin::description(&reference.key) {
-                                content = content.push(crate::design::body(description));
+                                about = about.push(crate::design::body(description));
                             }
                         }
-                        content = content.push(crate::design::body(
+                        about = about.push(crate::design::body(
                             match selected.definition.when.event_summary() {
                                 Some(event) => format!("{state} · {event}"),
                                 None => match &selected.next {
@@ -4889,14 +4906,13 @@ impl State {
                         let cause = self.pause_cause();
                         let held = held_reason(selected, cause);
                         if let Some(blocked) = &selected.blocked {
-                            content = content.push(crate::design::body(blocked));
+                            about = about.push(crate::design::body(blocked));
                             // It may be far down the history.
                             if let Some(run) = blocking_run(selected).filter(|_| {
                                 cause
                                     != Some(crate::automations::LifecycleCause::PrecheckInterrupted)
                             }) {
-                                content =
-                                    content.push(button("See the run", Action::Run(run), !busy));
+                                about = about.push(button("See the run", Action::Run(run), !busy));
                             }
                         } else if held.is_none()
                             && matches!(
@@ -4908,7 +4924,7 @@ impl State {
                                 )
                             )
                         {
-                            content = content.push(crate::design::body(
+                            about = about.push(crate::design::body(
                                 "Nothing holds this automation up any more. Enable it to carry on.",
                             ));
                         }
@@ -4961,10 +4977,8 @@ impl State {
                         {
                             actions.push(button("Restore default…", Action::RestoreDefault, !busy));
                         }
-                        content = content
-                            .push(widget::row::with_children(actions).spacing(space::S).wrap());
                         let open = self.launch_settings_open == Some(selected.id);
-                        content = content
+                        about = about
                             .push(crate::design::caption({
                                 let directory = crate::ui_controls::display_path(
                                     &selected.definition.agent.target.directory,
@@ -5001,7 +5015,15 @@ impl State {
                                         }
                                     ),
                                 }
-                            }))
+                            }));
+                        content = content
+                            .push(
+                                crate::ui_controls::labeled_controls(name, actions)
+                                    .min_label(TITLE_MIN_WIDTH)
+                                    .spacing(space::S)
+                                    .label_gap(space::M),
+                            )
+                            .push(about)
                             .push(
                                 crate::ui_controls::button::disclosure(
                                     "Show instructions and launch settings",
@@ -5029,7 +5051,7 @@ impl State {
                 }
                 if self.selected.is_some() || self.is_all_history() {
                     if self.selected.is_some() {
-                        content = content.push(crate::design::title("Run history"));
+                        content = content.push(crate::design::section_heading("Run history"));
                     }
                     let empty = match &self.history_status {
                         HistoryStatus::Loading if self.history.is_empty() => {
@@ -5050,35 +5072,41 @@ impl State {
                             ));
                             None
                         }
-                        HistoryStatus::Loaded if self.history.is_empty() => Some(
-                            crate::ui_controls::placeholder(if self.is_all_history() {
-                                "No run history available"
-                            } else {
-                                "No runs yet"
-                            })
-                            .icon(crate::ui_controls::Icon::History.handle())
-                            .detail(if self.is_all_history() {
-                                "Runs of every automation appear here, newest first."
-                            } else if self
-                                .selected
-                                .as_ref()
-                                .is_some_and(|selected| selected.definition.when.answers_prompts())
-                            {
-                                "Runs appear here when an agent asks for permission while it's enabled."
-                            } else if self.selected.as_ref().is_some_and(|selected| {
-                                matches!(selected.definition.when, When::PullRequestMerged { .. })
-                            }) {
-                                "Runs, and their answers, appear here when a worktree's pull request merges while it's enabled."
-                            } else if self
-                                .selected
-                                .as_ref()
-                                .is_some_and(|selected| selected.definition.when.stewards())
-                            {
-                                "Runs appear here when it takes items from the steward queue while it's enabled."
-                            } else {
-                                "Runs appear here when the schedule fires or you choose Run now."
-                            }),
-                        ),
+                        HistoryStatus::Loaded
+                            if self.history.is_empty() && self.is_all_history() =>
+                        {
+                            Some(
+                                crate::ui_controls::placeholder("No run history available")
+                                    .icon(crate::ui_controls::Icon::History.handle())
+                                    .detail("Runs of every automation appear here, newest first."),
+                            )
+                        }
+                        // Under an automation, a line says how to get one.
+                        HistoryStatus::Loaded if self.history.is_empty() => {
+                            let when = self.selected.as_ref().map(|open| &open.definition.when);
+                            content = content.push(
+                                widget::column::with_children(vec![
+                                    crate::design::body("No runs yet").into(),
+                                    crate::design::caption(match when {
+                                        Some(When::PermissionPrompt { .. }) => {
+                                            "While it's enabled, it runs when an agent asks for permission."
+                                        }
+                                        Some(When::PullRequestMerged { .. }) => {
+                                            "While it's enabled, it runs when a worktree's pull request merges."
+                                        }
+                                        Some(When::StewardQueue { .. }) => {
+                                            "While it's enabled, it takes the work you mark with Steward in Candidates."
+                                        }
+                                        Some(When::Schedule(_)) | None => {
+                                            "It runs on its schedule while it's enabled, or when you choose Run now."
+                                        }
+                                    })
+                                    .into(),
+                                ])
+                                .spacing(space::XXS),
+                            );
+                            None
+                        }
                         HistoryStatus::Unrequested
                         | HistoryStatus::Loading
                         | HistoryStatus::Loaded => None,
@@ -5099,7 +5127,7 @@ impl State {
                     if self.history_next.is_some() {
                         content = content.push(button("Older runs", Action::MoreHistory, !busy));
                     }
-                    if !self.history.is_empty() {
+                    if !self.history.is_empty() && self.is_all_history() {
                         content = content.push(crate::design::caption(format!(
                             "Keeps up to {} finished entries per automation, and a removed automation's finished entries for {} days. Runs still in progress or needing your attention stay.",
                             crate::automations::HISTORY_RETAINED_ROWS,
@@ -5109,7 +5137,7 @@ impl State {
                 }
                 if let Some(selected) = &self.selected {
                     let open = self.lifecycle_open == Some(selected.id);
-                    content = content.push(crate::design::title("Changes")).push(
+                    content = content.push(
                         crate::ui_controls::button::disclosure(
                             "Show changes",
                             "Hide changes",
@@ -5237,9 +5265,34 @@ impl State {
                 .into()
             }
         };
+        // Its place is kept while there is none: a field typed into beneath it
+        // stays the same field as the reason comes and goes.
+        let refusal = widget::container(
+            self.draft
+                .as_ref()
+                .filter(|_| self.confirmation.is_none())
+                .and_then(|draft| draft.refusal(self.error.as_deref()))
+                .map_or_else(
+                    || widget::Space::new().into(),
+                    |refusal| {
+                        Element::from(
+                            widget::scrollable(
+                                widget::container(refusal)
+                                    .padding([space::S, space::L])
+                                    .width(Length::Fill),
+                            )
+                            .direction(vertical())
+                            .width(Length::Fill),
+                        )
+                    },
+                ),
+        )
+        .max_height(size.height * STACKED_LIST_SHARE)
+        .width(Length::Fill);
         widget::column::with_children(vec![
             self.header(busy, width),
             crate::design::horizontal_rule(),
+            refusal.into(),
             body,
         ])
         .width(Length::Fill)

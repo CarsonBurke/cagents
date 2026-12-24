@@ -1805,6 +1805,8 @@ pub(super) fn folded_contents(channels: usize, others: usize, noun: &str) -> Str
 #[derive(Default)]
 pub(super) struct ProjectIdentityDetails<'a> {
     contents: Option<&'a str>,
+    /// Whether the list draws the project's checkouts under this row.
+    checkouts_shown: bool,
     scheduled: Option<&'a str>,
     /// What the header's trailing indicator shows, which its name says in
     /// the words the indicator's tooltip does, as a channel or pane row's
@@ -1874,7 +1876,8 @@ pub(super) fn project_identity_row(
         .id(chrome.open_id.clone())
         .name(name)
         .on_press_maybe(
-            project_heading_action(project).and_then(|action| gated(action, modal_open)),
+            project_heading_action(project, details.checkouts_shown)
+                .and_then(|action| gated(action, modal_open)),
         );
     let mut tip = if compact {
         chrome.heading_name.to_string()
@@ -1897,8 +1900,12 @@ pub(super) fn row_open(current: navigation::Current<'_>) -> SidebarAction {
     SidebarAction::ActivateRow(navigation::Activation::open(current))
 }
 
-pub(super) fn project_heading_action(project: &SidebarProject) -> Option<SidebarAction> {
-    navigation::Activation::project_heading(project).map(SidebarAction::ActivateRow)
+pub(super) fn project_heading_action(
+    project: &SidebarProject,
+    checkouts_shown: bool,
+) -> Option<SidebarAction> {
+    navigation::Activation::project_heading(project, checkouts_shown)
+        .map(SidebarAction::ActivateRow)
 }
 
 /// The project's name, on one line, fading rather than wrapping so a long
@@ -2224,7 +2231,7 @@ fn unreachable_project<'a>(
             },
             stand_in,
             reloading: project.reloading,
-            retry: project_heading_action(project),
+            retry: project_heading_action(project, nav.shows_checkouts(project.id)),
             remove: (!waiting).then_some(SidebarAction::ProjectCommand {
                 project_id: project.id,
                 worktree_id: None,
@@ -2803,6 +2810,7 @@ pub(super) fn project_view<'a>(
         &nav.query,
         ProjectIdentityDetails {
             contents: contents.as_deref(),
+            checkouts_shown: nav.shows_checkouts(project_id),
             scheduled,
             attention: header_attention,
             unfinished,
@@ -3125,7 +3133,8 @@ pub(super) fn compact_project_identity(
         .id(project.chrome.open_id.clone())
         .name(description)
         .on_press_maybe(
-            project_heading_action(project).and_then(|action| gated(action, modal_open)),
+            project_heading_action(project, nav.shows_checkouts(project.id))
+                .and_then(|action| gated(action, modal_open)),
         );
     grid.mount(crate::interaction::tooltip(control, tip))
 }
