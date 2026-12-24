@@ -59,6 +59,8 @@ pub enum WorkspaceView {
     #[default]
     SourceControl,
     Files,
+    /// A search of the text of the files.
+    Search,
 }
 
 impl WorkspaceView {
@@ -66,6 +68,7 @@ impl WorkspaceView {
         match self {
             Self::SourceControl => "Source control",
             Self::Files => "Files",
+            Self::Search => "Search",
         }
     }
 
@@ -73,6 +76,28 @@ impl WorkspaceView {
         match self {
             Self::SourceControl => Icon::Changes,
             Self::Files => Icon::Folder,
+            Self::Search => Icon::Search,
+        }
+    }
+
+    /// The views an inspector on a Git worktree, or on a plain folder, has.
+    fn offered(git: bool) -> Vec<Self> {
+        [Self::SourceControl, Self::Files, Self::Search]
+            .into_iter()
+            .filter(|view| match view {
+                Self::SourceControl => git,
+                Self::Files => true,
+                Self::Search => Cagents::offers_file_search(),
+            })
+            .collect()
+    }
+
+    /// This view, or Files where it isn't offered.
+    fn within(self, git: bool) -> Self {
+        if Self::offered(git).contains(&self) {
+            self
+        } else {
+            Self::Files
         }
     }
 }
@@ -499,13 +524,10 @@ impl Cagents {
         let folder_scope = self
             .pane_worktree_key(card, &scope)
             .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(&key));
-        if folder_scope {
-            WorkspaceView::Files
-        } else {
-            self.pane_inspectors
-                .workspace_view(card)
-                .unwrap_or(self.context_sections.workspace_view)
-        }
+        self.pane_inspectors
+            .workspace_view(card)
+            .unwrap_or(self.context_sections.workspace_view)
+            .within(!folder_scope)
     }
 
     /// Whether any visible inspector currently has its Workspace section open
@@ -571,11 +593,9 @@ impl Cagents {
         {
             return self.workspace_view_for(card);
         }
-        if self.active_folder_scope() {
-            WorkspaceView::Files
-        } else {
-            self.context_sections.workspace_view
-        }
+        self.context_sections
+            .workspace_view
+            .within(!self.active_folder_scope())
     }
 
     pub(super) fn handle_context_section(&mut self, action: Action) -> Task<Message> {
@@ -887,14 +907,18 @@ impl Cagents {
             .is_some();
         // A header short of room does without its grip: the section moves
         // again once the inspector is wider. The workspace's switch is one
-        // control that takes the place of two.
+        // control that takes the place of three.
         let slots = header_slots(self.pane_inspector_width(card));
         let grips: Vec<Section> = panes
             .iter()
             .filter(|pane| {
                 let controls = pane.controls.len()
                     + if pane.revealed.is_some() { 2 } else { 0 }
-                    + usize::from(pane.section == Section::Workspace);
+                    + if pane.section == Section::Workspace {
+                        2
+                    } else {
+                        0
+                    };
                 movable && pane.section != Section::Environment && controls + 2 <= slots
             })
             .map(|pane| pane.section)
@@ -1604,13 +1628,12 @@ impl Cagents {
             .as_ref()
             .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(key));
         let git = !folder_scope;
-        let view = if folder_scope {
-            WorkspaceView::Files
-        } else {
-            self.pane_inspectors
-                .workspace_view(card)
-                .unwrap_or(self.context_sections.workspace_view)
-        };
+        let view = self
+            .pane_inspectors
+            .workspace_view(card)
+            .unwrap_or(self.context_sections.workspace_view)
+            .within(git);
+        let views = WorkspaceView::offered(git);
         // A worktree out of reach has no changes to count.
         let readable = !matches!(scope, pull_request_ui::WorkScope::Removed(_));
         let indicators = (git && readable).then(|| {
@@ -1645,22 +1668,24 @@ impl Cagents {
                 Action::ShowIn { card, view: choice },
             )))
         };
-        // One view is not a choice: a plain folder draws no switch.
+        // One view is not a choice, and draws no switch.
+        let choice = views.len() > 1;
         let switch = |whole: bool| -> Option<Element<'_, Message>> {
-            let views = [WorkspaceView::SourceControl, WorkspaceView::Files];
-            git.then(|| {
+            choice.then(|| {
                 if whole {
                     crate::ui_controls::segmented_controls(
                         views
-                            .into_iter()
-                            .map(|choice| switch_to(choice).selected(open && view == choice).into())
+                            .iter()
+                            .map(|&choice| {
+                                switch_to(choice).selected(open && view == choice).into()
+                            })
                             .collect(),
                     )
                 } else {
                     // Short of room, the title says which view this is and
-                    // the switch offers the other.
-                    let [changes, files] = views;
-                    switch_to(if view == changes { files } else { changes }).into()
+                    // the switch offers the next.
+                    let next = views.iter().skip_while(|&&shown| shown != view).nth(1);
+                    switch_to(*next.unwrap_or(&views[0])).into()
                 }
             })
         };
@@ -1672,7 +1697,9 @@ impl Cagents {
         let mut tip = None;
         let mut spoken = None;
         let mut controls: Vec<Element<'_, Message>> = Vec::new();
-        let mut whole_switch = true;
+        let slots = header_slots(self.pane_inspector_width(card));
+        // Beside the chevron, with a control's width of the title's room.
+        let mut whole_switch = views.len() <= slots;
         let mut body = None;
         let (mut count, mut description) = (count, description);
         // A chat's changes lead with a summary; an editor pane, where the
@@ -1684,7 +1711,16 @@ impl Cagents {
         // The header's other controls arrange the list and wait for it to
         // be shown; until then its rows aren't built.
         let listed = digest.is_none() || self.context_sections.changes_shown;
-        let panel = shows_panel.then(|| self.workspace_panel_for(card, view, source, listed));
+        if shows_panel && view == WorkspaceView::Search {
+            body = Some(
+                widget::container(self.file_search_view(card))
+                    .padding([0.0, design::list::GUTTER])
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        let panel = (shows_panel && view != WorkspaceView::Search)
+            .then(|| self.workspace_panel_for(card, view, source, listed));
         if let Some(panel) = panel {
             if let Some((branch, about)) = panel.title {
                 // Work names a pull request by its title and number, so the
@@ -1726,25 +1762,23 @@ impl Cagents {
             let mut copy_branch = panel.copy_branch;
             let mut arrange = if listed { panel.controls } else { Vec::new() };
             // Beside the chevron. A header short of room gives up copying the
-            // branch, then half its switch, then how the list is arranged;
-            // what acts on the branch stays.
+            // branch, some of its title, then how the list is arranged, and
+            // the switch only when what acts on the branch leaves no room.
             let mut wanted = 1
                 + leading.len()
                 + usize::from(copy_branch.is_some())
                 + usize::from(panel.upload.is_some())
                 + arrange.len()
-                + if git { 2 } else { 0 };
-            let slots = header_slots(self.pane_inspector_width(card));
+                + if choice { views.len() } else { 0 };
             if wanted > slots && copy_branch.take().is_some() {
                 wanted -= 1;
             }
-            if wanted > slots && git {
-                whole_switch = false;
-                wanted -= 1;
-            }
-            if wanted > slots {
+            let squeezed = slots + 1;
+            if wanted > squeezed {
+                wanted -= arrange.len();
                 arrange.clear();
             }
+            whole_switch = wanted <= squeezed;
             leading.extend(
                 copy_branch
                     .into_iter()
@@ -1980,7 +2014,8 @@ impl Cagents {
         let scope = sidebar::PanelScope::Pane(card);
         let modal = self.modal_is_open();
         match view {
-            WorkspaceView::Files => sidebar::files_inspector_panel_for(
+            // The search is a view of its own, not one of the list's.
+            WorkspaceView::Files | WorkspaceView::Search => sidebar::files_inspector_panel_for(
                 &self.sidebar_model,
                 &self.sidebar_state,
                 source,

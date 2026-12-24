@@ -774,6 +774,7 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
         Command::GoBack => Icon::ChevronLeft,
         Command::GoForward => Icon::ChevronRight,
         Command::GoToLine => Icon::Jump,
+        Command::SearchFiles => Icon::Search,
         command if command.assigned_slot().is_some() => Icon::Grid,
         Command::ToggleWorkspace => Icon::Grid,
         _ => Icon::Jump,
@@ -2610,6 +2611,7 @@ impl Cagents {
             Command::GoBack => self.can_travel(repository_widget::Travel::Back),
             Command::GoForward => self.can_travel(repository_widget::Travel::Forward),
             Command::GoToLine => self.line_count_in_front().is_some(),
+            Command::SearchFiles => self.file_search_pane().is_some(),
             _ => true,
         }
     }
@@ -3495,6 +3497,7 @@ impl Cagents {
             Command::GoBack => self.travel(repository_widget::Travel::Back),
             Command::GoForward => self.travel(repository_widget::Travel::Forward),
             Command::GoToLine => self.update_palette(Action::OpenGoToLine),
+            Command::SearchFiles => self.search_files(),
             Command::AssignSlot1
             | Command::AssignSlot2
             | Command::AssignSlot3
@@ -3549,7 +3552,9 @@ impl Cagents {
             | Command::ReviewPreviousFile
             | Command::ReviewNextUnviewed
             | Command::ReviewNextChange
-            | Command::ReviewPreviousChange => {
+            | Command::ReviewPreviousChange
+            | Command::ReviewNextPullRequest
+            | Command::ReviewPreviousPullRequest => {
                 let Some(card) = self.workspace.focused() else {
                     return Task::none();
                 };
@@ -3560,6 +3565,10 @@ impl Cagents {
                     return Task::none();
                 }
                 let action = match command {
+                    Command::ReviewNextPullRequest => return self.step_pull_request(card, true),
+                    Command::ReviewPreviousPullRequest => {
+                        return self.step_pull_request(card, false);
+                    }
                     Command::ReviewToggleViewed => {
                         pull_request_review::Action::ToggleViewedAndAdvance
                     }

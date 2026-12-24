@@ -2946,11 +2946,13 @@ fn skipped_reasons(damaged: usize, oversized: usize) -> Vec<String> {
 }
 
 /// What a transcript's skipped messages were, or `None` when none were
-/// skipped. `marked` says each is marked where it was in the conversation.
+/// skipped. `marked` says each is marked where it was in the conversation, and
+/// `whole` that the conversation is shown from its start.
 fn skipped_records(
     damaged: usize,
     oversized: usize,
     marked: bool,
+    whole: bool,
     resumes: bool,
 ) -> Option<String> {
     let mut lines = skipped_reasons(damaged, oversized);
@@ -2967,14 +2969,17 @@ fn skipped_records(
             .into(),
         );
     }
-    lines.push(
-        if resumes {
+    let rest = match (whole, resumes) {
+        (true, true) => {
             "Everything else in the conversation is shown, and Claude Code continues it as usual."
-        } else {
-            "Everything else in the conversation is shown."
         }
-        .into(),
-    );
+        (true, false) => "Everything else in the conversation is shown.",
+        (false, true) => "Claude Code continues the conversation as usual.",
+        (false, false) => "",
+    };
+    if !rest.is_empty() {
+        lines.push(rest.into());
+    }
     Some(lines.join(" "))
 }
 
@@ -2984,7 +2989,14 @@ fn gap_item(gap: Gap) -> Item {
         at,
         damaged,
         oversized,
+        earlier,
     } = gap;
+    if earlier {
+        return history_notice(
+            "Earlier messages are not shown",
+            "This conversation is too long to show from its start. Its transcript still holds everything before this point.".into(),
+        );
+    }
     let total = damaged + oversized;
     let summary = match (damaged, oversized) {
         (1, 0) => "A message here could not be read".to_owned(),
