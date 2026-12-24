@@ -15107,6 +15107,62 @@ fn word_deletions_in_the_composer_take_the_selection_or_one_word() {
     }
 }
 
+/// The first Ctrl+Shift+arrow after a double or triple click moves the edge
+/// that click showed, not the caret hidden inside it. An empty line's double
+/// click selects nothing, so a word deletion there still deletes.
+#[test]
+fn a_double_clicked_word_extends_from_its_edge_in_the_composer() {
+    use keyboard::key::Named;
+    const DRAFT: &str = "one two three\n";
+    let word = if cfg!(target_os = "macos") {
+        keyboard::Modifiers::ALT
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    let pressed = |click, line, column, key, modifiers| {
+        let (mut app, card, target) = live_app(Some("double-click"));
+        write(&mut app, card, DRAFT);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.composer.move_to(text_editor::Cursor {
+            position: text_editor::Position { line, column },
+            selection: None,
+        });
+        runtime.composer_action(click);
+        for message in
+            composer_key_messages(&app, card, 420.0, permission_key(key, modifiers), &renderer)
+        {
+            drop(app.update(message));
+        }
+        let composer = &chat_runtime(&app, card).composer;
+        (composer.text(), composer.selection())
+    };
+    for (click, key, expected) in [
+        (
+            text_editor::Action::SelectWord,
+            Named::ArrowRight,
+            "two three",
+        ),
+        (text_editor::Action::SelectWord, Named::ArrowLeft, "one two"),
+        (
+            text_editor::Action::SelectLine,
+            Named::ArrowRight,
+            "one two three\n",
+        ),
+    ] {
+        let (_, selection) = pressed(click, 0, 5, key, word | keyboard::Modifiers::SHIFT);
+        assert_eq!(selection.as_deref(), Some(expected), "{key:?}");
+    }
+    let (text, _) = pressed(
+        text_editor::Action::SelectWord,
+        1,
+        0,
+        Named::Backspace,
+        word,
+    );
+    assert_eq!(text, "one two three");
+}
+
 #[test]
 fn native_composer_up_keeps_whitespace_drafts_out_of_queue_take_back() {
     let renderer = crate::app::tests::headless_renderer();

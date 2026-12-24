@@ -268,3 +268,7 @@ bound. Where two words meet with nothing between, as Chinese characters do, the
 selection still takes both. Covered by `a_double_click_takes_only_the_word_under_it`
 in cagents-ui-kit, for each of its two editors. Remove this patch when upstream
 keeps to the word.
+
+A caret that reaches the word's edge therefore no longer takes the next word, so
+extending the selection has to start from that edge: `Action::Select` in
+vendor/iced-graphics does (see its README.cagents.md). Keep the two together.

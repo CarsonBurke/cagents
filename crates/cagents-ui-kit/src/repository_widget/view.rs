@@ -2823,7 +2823,7 @@ pub(super) fn editable_document_view<'a>(
                             })
                     })
                     .or_else(|| {
-                        let selected = document.content.cursor().selection.is_some();
+                        let selected = document.content.selected_cursor().selection.is_some();
                         text_editor::default_bindings(press, selected)
                     })
                     // The edit half of a Cut is refused during a Reload's
