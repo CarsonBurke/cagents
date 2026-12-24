@@ -824,7 +824,9 @@ pub(super) fn start_publishing(
             .map(|(_, opened)| opened.directory.as_ref()),
     )?;
     let mut initial = adapter.initialize_for_start().map_err(setup_error)?;
-    initial.events.extend(untrusted.map(chat::Event::Item));
+    initial
+        .events
+        .extend(untrusted.clone().map(chat::Event::Item));
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     if terminate_source && source.is_none() {
         return Err(error("Source termination requires an exact host proof"));
@@ -1319,13 +1321,15 @@ pub(super) fn start_publishing(
                 &session.launch.recipe,
             );
         let handle = if remote {
-            // The helper creates and owns the sole live reducer and Store.
+            // The helper creates and owns the sole live reducer and Store, so
+            // it is told of the row that only `initial` here has.
             drop((adapter, initial, store));
             Handle::start_remote_owned(
                 spec,
                 session.clone(),
                 prepared_identity,
                 recovery_environment,
+                untrusted,
                 notify,
             )
         } else {
