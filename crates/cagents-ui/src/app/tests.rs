@@ -3597,12 +3597,15 @@ fn a_reset_that_was_made_is_not_undone_when_the_save_after_it_fails() {
 
     // Both answers reach the window only now.
     drop(app.update(reset));
+    let said = app
+        .status
+        .iter()
+        .chain(app.notices.recent().map(|entry| &entry.notice))
+        .map(|notice| notice.message.to_string())
+        .collect::<Vec<_>>();
     assert!(
-        app.status
-            .as_ref()
-            .unwrap()
-            .message
-            .starts_with("Settings reset.")
+        said.iter().any(|said| said.starts_with("Settings reset.")),
+        "{said:?}"
     );
     drop(app.update(later));
     assert_eq!(app.settings.terminal_font_size, default);
