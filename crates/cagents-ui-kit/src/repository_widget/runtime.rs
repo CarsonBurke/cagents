@@ -5268,4 +5268,54 @@ impl RepositoryRuntime {
                 _ => true,
             }
     }
+
+    /// What saving would do for a reader who is closing the file.
+    pub fn closing_save(&self) -> ClosingSave {
+        if self.save_replaces_disk() {
+            ClosingSave::Overwrite
+        } else if self.has_durability_warning() {
+            ClosingSave::Retry
+        } else {
+            ClosingSave::Save
+        }
+    }
+
+    /// That the file on disk is newer than the text [`Self::closing_save`]
+    /// writes over it, unless [`Self::save_error`] says so already.
+    pub fn newer_on_disk(&self) -> Option<&'static str> {
+        match &self.document {
+            DocumentState::Editable(document)
+                if document.conflict
+                    && document.disk_version.is_some()
+                    && !matches!(
+                        document.error.as_deref(),
+                        Some(SAVE_CONFLICT | DEVICE_SAVE_CONFLICT)
+                    ) =>
+            {
+                Some(NEWER_ON_DISK)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The save offered to a reader who closes a file with unsaved text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosingSave {
+    Save,
+    /// The file holds something the text was not read from, which only this
+    /// replaces: an ordinary save would be refused each time.
+    Overwrite,
+    /// The last save is in the file, but the disk didn't confirm it.
+    Retry,
+}
+
+impl ClosingSave {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Save => "Save and close",
+            Self::Overwrite => "Overwrite and close",
+            Self::Retry => "Retry save and close",
+        }
+    }
 }

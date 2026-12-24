@@ -8086,6 +8086,45 @@ fn save_and_close_closes_the_note_it_saves() {
     assert!(!scratch.exists());
 }
 
+/// An ordinary save over a file an agent wrote meanwhile is refused each
+/// time, so the prompt has to offer the one that isn't.
+#[test]
+fn closing_over_a_newer_file_asks_before_replacing_it() {
+    let (_directory, root) = plain_folder();
+    let configuration = tempfile::tempdir().unwrap();
+    let mut app = configured(&configuration);
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    let on_disk = || std::fs::read_to_string(root.join("a.txt")).unwrap();
+    paste(&mut app, id, "unsaved ");
+    drop(app.update(Message::CloseTab(id)));
+    assert_eq!(app.closing, Some(id));
+    assert_eq!(app.close_prompt_focus(id), Some("ceditor.close.save"));
+    assert!(!app.closing_overwrites(app.tab(id).unwrap()));
+
+    // It changes while the prompt offers an ordinary save.
+    std::fs::write(root.join("a.txt"), "agent\n").unwrap();
+    let save = app.update(Message::SaveClose);
+    run_tasks(&mut app, save);
+    assert_eq!(on_disk(), "agent\n");
+    assert_eq!(app.closing, Some(id), "the prompt is still asking");
+    assert!(!app.close_confirmed);
+    let tab = app.tab(id).unwrap();
+    assert!(app.closing_overwrites(tab));
+    assert!(
+        tab.runtime
+            .newer_on_disk()
+            .or(tab.runtime.save_error())
+            .is_some()
+    );
+    assert_eq!(app.close_prompt_focus(id), Some("ceditor.close.cancel"));
+
+    let overwrite = app.update(Message::OverwriteClose);
+    run_tasks(&mut app, overwrite);
+    assert_eq!(on_disk(), "unsaved saved\n");
+    assert!(app.tab(id).is_none());
+    assert_eq!(app.closing, None);
+}
+
 #[test]
 fn cancelling_save_and_close_keeps_the_note_and_its_prompt() {
     let directory = tempfile::tempdir().unwrap();

@@ -299,7 +299,9 @@ use crate::{
         RepositoryService, RepositorySnapshot, SnapshotRead, StageRequest, StatusSnapshot,
         UnstageRequest, WorktreeRecord,
     },
-    repository_widget::{self, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime},
+    repository_widget::{
+        self, ClosingSave, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime,
+    },
     session::{
         QuarantinedWrite, ReplacedIdentity, SessionRuntime, SessionSaveHealth,
         SessionSaveHealthEvent, WriteSubject, quarantine_guidance,

@@ -1504,13 +1504,22 @@ impl Editor {
         if !blocked && !(untitled_note && !self.close_confirmed) {
             return None;
         }
-        Some(if untitled_note || tab.runtime.can_save() {
+        // Replacing a newer file takes more than the Enter that closes.
+        Some(if self.closing_overwrites(tab) {
+            "ceditor.close.cancel"
+        } else if untitled_note || tab.runtime.can_save() {
             "ceditor.close.save"
         } else if tab.runtime.can_abandon_unsaved_changes() && tab.mutation.is_none() {
             "ceditor.close.discard"
         } else {
             "ceditor.close.cancel"
         })
+    }
+
+    /// Whether saving `tab` before closing replaces something newer on disk.
+    /// Text saved as a new file asks where, and replaces nothing here.
+    pub(super) fn closing_overwrites(&self, tab: &Tab) -> bool {
+        !self.saves_as(tab) && tab.runtime.closing_save() == ClosingSave::Overwrite
     }
 
     pub(super) fn review_panel_visible(&self, tab: &Tab) -> bool {

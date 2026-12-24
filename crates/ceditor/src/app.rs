@@ -21,8 +21,8 @@ use cagents_ui_kit::{
     lsp::{LspDocumentId, LspEvent, LspManager, LspPosition},
     pull_request_review::{self, ReviewSource},
     repository_widget::{
-        self, CompletionTarget, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime,
-        UnsavedText,
+        self, ClosingSave, CompletionTarget, HunkStaging, LspIntent, RepositoryAction,
+        RepositoryRuntime, UnsavedText,
     },
     sidebar::{
         self, ActiveWorktreeKey, FileCommand, FileSearch, FolderListing, MutationKind,
@@ -583,6 +583,8 @@ pub enum Message {
     CloseTab(CardId),
     CloseWindow,
     SaveClose,
+    /// As `SaveClose`, over a file its prompt showed to be newer.
+    OverwriteClose,
     DiscardClose,
     ConfirmClose,
     CancelClose,
