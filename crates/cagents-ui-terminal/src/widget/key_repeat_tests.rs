@@ -357,6 +357,29 @@ fn an_escape_repeat_neither_drops_a_selection_nor_reaches_the_program() {
     assert_eq!(keys(&terminal.peer), []);
 }
 
+/// A terminal left while it had the focus comes back in a new widget, perhaps
+/// beside the pane that has it now. Its program must not go on thinking it does.
+#[test]
+fn a_remounted_terminal_reports_that_it_lost_the_focus() {
+    let mut terminal = Mounted::new();
+    let redraw = || Event::Window(window::Event::RedrawRequested(Instant::now()));
+    let reports = |terminal: &Mounted| -> Vec<bool> {
+        let requests = terminal.peer.fence().into_iter();
+        requests
+            .filter_map(|request| match request {
+                ClientRequest::Focus { focused, .. } => Some(focused),
+                _ => None,
+            })
+            .collect()
+    };
+    terminal.widget.model_focused = false;
+    terminal.tree = Tree::new(&terminal.widget as &dyn Widget<(), Theme, Renderer>);
+    terminal.send(redraw());
+    assert_eq!(reports(&terminal), [false]);
+    terminal.send(redraw());
+    assert!(reports(&terminal).is_empty(), "said once");
+}
+
 /// Text goes to the program whether or not its cursor shows, so an input
 /// method must stay open: closed, the first letters of a word go in raw.
 #[test]
@@ -625,7 +648,7 @@ fn command_errors_name_the_gesture_and_suppress_self_retrying_backpressure() {
         .model_focused(false)
         .on_command_error(|command, error| (command, error));
     let mut blur_state = WidgetState {
-        focused: true,
+        focused: Some(true),
         ..WidgetState::default()
     };
     let mut messages = Vec::new();

@@ -1239,7 +1239,9 @@ struct WidgetState {
     selection_reset: u64,
     pty_size: PtySize,
     input_focused: bool,
-    focused: bool,
+    /// The focus last reported, `None` before the first report: the terminal
+    /// may still hold what an earlier view of it said.
+    focused: Option<bool>,
     focus_requested: bool,
     pending_paste: Option<PendingPaste>,
     /// The buttons whose presses went to the program, oldest first.
@@ -2255,8 +2257,8 @@ impl<Message> TerminalWidget<Message> {
         }
         match self.handle.focus(self.model_focused) {
             Ok(()) => {
-                state.focused = self.model_focused;
-                if !state.focused {
+                state.focused = Some(self.model_focused);
+                if !self.model_focused {
                     state.held_buttons.clear();
                     state.scrollbar_drag = None;
                     // A composition belongs to whoever holds the keyboard, and
@@ -2919,7 +2921,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         // A release may not come here once the pointer is another window's or
         // pane's, and the program would take each move after it for a drag.
         if matches!(event, Event::Window(window::Event::Unfocused))
-            || (state.focused && !self.model_focused)
+            || (state.focused == Some(true) && !self.model_focused)
         {
             self.release_held_buttons(state, geometry, shell);
         }
