@@ -1159,6 +1159,13 @@ mark at the row's agent, or `C` on the row, to open its chat and carry on. If
 there is nothing left to do, select the row and press **Mark as done**, and it
 stops saying so. Usage limits show only for chats this window has loaded.
 
+A **bold title** is work you haven't opened since it last changed: since its
+last commit was pushed, or without a pull request, since anything in its branch
+changed. Work an agent filed without a pull request is bold until you open its
+page, and again when the agent updates it. Opening work from this list, or a
+pull request anywhere in cagents, makes its title regular. To do that without
+opening it, select it and press **Mark as read**.
+
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
 its worktree when it has none. `Space` selects the row, holding `Shift` selects
 as you move, and `Ctrl+A` selects every row listed. With the mouse, press the
