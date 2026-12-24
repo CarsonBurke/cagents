@@ -25,6 +25,7 @@ mod document;
 mod document_watch;
 mod file_history;
 mod file_host;
+mod match_target;
 mod runtime;
 mod save_and_reload;
 mod trail;
@@ -33,6 +34,7 @@ mod update;
 mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use file_host::{DeviceFiles, FileHost};
+pub use match_target::{MatchMiss, MatchTarget};
 pub use trail::Travel;
 pub use typing::LineEdit;
 #[cfg(test)]
@@ -1189,6 +1191,21 @@ pub enum RepositoryAction {
         card: CardId,
         travel: Travel,
     },
+    /// Opens `path` at a match a search of the worktree's files found, with
+    /// the match selected. Without `focus` it is only shown, for a reader
+    /// moving through the matches elsewhere.
+    OpenMatch {
+        card: CardId,
+        path: PathBuf,
+        target: Box<MatchTarget>,
+        focus: bool,
+    },
+    /// Why a match that was asked for isn't what is on screen, for the shell
+    /// to say.
+    MatchMissed {
+        card: CardId,
+        miss: MatchMiss,
+    },
 }
 
 /// What the comparison's menu does with the lines selected in it.
@@ -1310,6 +1327,8 @@ impl RepositoryAction {
             | Self::EditorFocus { card, .. }
             | Self::ToggleTabFocus { card }
             | Self::Travel { card, .. }
+            | Self::OpenMatch { card, .. }
+            | Self::MatchMissed { card, .. }
             | Self::PdfPage { card, .. }
             | Self::PdfTone { card, .. }
             | Self::PdfZoom { card, .. }
@@ -3393,6 +3412,9 @@ pub struct RepositoryRuntime {
     /// A line, and column on it, asked of a file still loading, as
     /// "path:line" in quick open names one. See [`Self::go_to_line_on_open`].
     pending_line: Option<(PathBuf, usize, Option<usize>)>,
+    /// A match to show in the file still loading, and whether the reader goes
+    /// to it.
+    pending_match: Option<(PathBuf, Box<MatchTarget>, bool)>,
     /// The places jumps have left, for going back and forward.
     trail: trail::Trail,
     pending_editor_focus: Option<AsyncIdentity>,

@@ -694,7 +694,7 @@ async fn a_pane_opened_for_one_linked_file_edits_what_the_link_leads_to() {
             .is_symlink()
     );
 
-    let mut browsing = RepositoryRuntime::new(RepositoryView {
+    let mut browsing = RepositoryRuntime::new_directory(RepositoryView {
         selected_file: None,
         worktree: home.clone(),
         repository: home,

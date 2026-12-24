@@ -8,6 +8,8 @@ pub(super) struct Checkpoint {
     registry: uuid::Uuid,
     source: chat::Session,
     previous: SavedHistoryChat,
+    /// What the person sent to resume it, for once its provider is up.
+    pub(super) pending: Option<IdleResumeAction>,
 }
 
 pub(super) fn attach(
@@ -137,6 +139,7 @@ impl Cagents {
             registry: self.workspace_model.identity,
             previous,
             source: source.clone(),
+            pending: None,
         };
         Arc::make_mut(&mut self.durable)
             .history_chat_readers
@@ -192,7 +195,11 @@ impl Cagents {
         else {
             unreachable!("the matching History resume checkpoint")
         };
+        let pending = checkpoint.pending;
         if !self.saved_history_resume_matches(target.card, &checkpoint.source) {
+            if let Some(pending) = &pending {
+                self.say_wake_refused(target, pending);
+            }
             return Task::none();
         }
         let still_current = self
@@ -227,7 +234,7 @@ impl Cagents {
                 format!("Could not save Resume in this pane: {error}"),
             );
         } else if still_current {
-            return self.start_chat_with_admission(
+            let start = self.start_chat_with_admission(
                 target.card,
                 checkpoint.source,
                 chat::Intent::Start,
@@ -238,6 +245,13 @@ impl Cagents {
                 None,
                 false,
             );
+            if let Some(pending) = pending {
+                self.run_once_started(target, pending, true);
+            }
+            return start;
+        }
+        if let Some(pending) = &pending {
+            self.say_wake_refused(target, pending);
         }
         Arc::make_mut(&mut self.durable)
             .history_chat_readers

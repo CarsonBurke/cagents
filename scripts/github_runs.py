@@ -364,10 +364,17 @@ def newest_judged(repository, runs, path):
                key=lambda run: run["run_number"], default=None)
 
 
+def later(run, said):
+    """Whether RUN came after the one that what is SAID of its workflow is from.
+    A run that goes again has not ended until it does, which makes an older one
+    the newest that has."""
+    return (run["run_number"], run["run_attempt"]) > (said.get("number", 0), said.get("attempt", 0))
+
+
 def unread(repository, runs, known):
     """The IDs of RUNS that KNOWN should come from and doesn't, as GitHub did not answer for them."""
-    newest = [(newest_judged(repository, runs, path), known.get(path, {}).get("number", 0)) for path in WORKFLOWS]
-    return {run["id"] for run, number in newest if run and run["run_number"] > number}
+    newest = [(newest_judged(repository, runs, path), known.get(path, {})) for path in WORKFLOWS]
+    return {run["id"] for run, said in newest if run and later(run, said)}
 
 
 def update(checkout, repository, runs, known, keep):
@@ -378,9 +385,7 @@ def update(checkout, repository, runs, known, keep):
         if not (newest := newest_judged(repository, runs, path)):
             continue
         before = known.get(path) or {}
-        # A run that goes again leaves the list until it ends, which makes an
-        # older one its newest.
-        if (newest["run_number"], newest["run_attempt"]) <= (before.get("number", 0), before.get("attempt", 0)):
+        if not later(newest, before):
             continue
         passes = [run for run in on_main(repository, runs, path) if run["conclusion"] == "success"
                   and before.get("number", 0) < run["run_number"] < newest["run_number"]]

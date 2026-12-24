@@ -429,6 +429,7 @@ impl RepositoryRuntime {
         self.trail.opening_preview = None;
         self.pending_editor_navigation = place;
         self.pending_line = None;
+        self.pending_match = None;
         self.pending_editor_focus = None;
         if self.descriptor.selected_file.is_some() {
             // A line asked of the file before belongs to that file.
@@ -576,6 +577,7 @@ impl RepositoryRuntime {
         self.pending_fragment = None;
         self.pending_editor_navigation = None;
         self.pending_line = None;
+        self.pending_match = None;
         self.pending_editor_focus = None;
         self.restored_navigation = None;
         self.committed_selection = None;

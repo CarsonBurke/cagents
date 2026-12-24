@@ -288,6 +288,7 @@ impl Adapter for Claude {
                 history.damaged,
                 history.oversized,
                 history.marked,
+                !matches!(history.chain.first(), Some(Link::Gap(gap)) if gap.earlier),
                 !self.history_only,
             ) {
                 step.events.push(Event::Item(history_notice(
@@ -507,7 +508,7 @@ impl Adapter for Claude {
         if self.history_only {
             self.observe_title(&mut step);
             let reason = if self.forced_history {
-                "Saved conversation history is read-only; no provider was started.".into()
+                chat::ReadOnlyReason::NOT_STARTED.into()
             } else {
                 chat::ReadOnlyReason::FolderMissing(self.cwd.clone())
             };
