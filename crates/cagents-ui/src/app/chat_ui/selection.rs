@@ -1601,7 +1601,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                         (self.click_clock)(),
                     );
                     state.click = Some(click);
-                    if state.modifiers.shift() && (state.anchor.is_some() || from_start) {
+                    // With Command or Ctrl held too, it opens the link it is on.
+                    let opens_link = state.modifiers.command() && block.link.is_some();
+                    if state.modifiers.shift()
+                        && (state.anchor.is_some() || from_start)
+                        && !opens_link
+                    {
                         if from_start {
                             state.pending = Some(PendingSelection::FromStart);
                         }
