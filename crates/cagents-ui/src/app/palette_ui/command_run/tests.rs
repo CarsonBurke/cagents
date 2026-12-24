@@ -241,6 +241,17 @@ fn a_kept_link_gives_way_to_the_pull_request_open_here() {
     assert_eq!(beside.take_up(unsent.clone()), Some(unsent.clone()));
     assert_eq!(beside.subject, "48");
     assert!(!beside.typed());
+    let mut sent = unsent.clone();
+    sent.unconfirmed = Some(Flow::new(review.clone(), on(link)).request().unwrap());
+    let mut beside = Flow::new(review.clone(), on("48"));
+    assert_eq!(beside.take_up(sent.clone()), Some(sent));
+    assert_eq!(beside.unconfirmed, None, "the request stays with its link");
+    let number = UnsentRun {
+        subject: Some((SubjectKind::PullRequest, "51".into())),
+        held: false,
+        ..unsent.clone()
+    };
+    assert_eq!(with_left(unsent.clone(), Some(&number)), number);
     let mut same = Flow::new(review.clone(), on(link));
     assert_eq!(same.take_up(unsent), None, "it runs on it now");
 

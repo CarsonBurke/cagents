@@ -272,7 +272,10 @@ impl Flow {
             self.held_link = unsent.held && subject != self.subject;
             self.subject = subject;
         }
-        self.unconfirmed = unsent.unconfirmed.take();
+        // A request goes with the subject it was for.
+        if unsent.subject.is_none() {
+            self.unconfirmed = unsent.unconfirmed.take();
+        }
         (unsent.subject.is_some() || !unsent.input.is_empty()).then_some(unsent)
     }
 
@@ -625,8 +628,11 @@ fn refusal(
 /// take up.
 fn with_left(mut typed: UnsentRun, left: Option<&UnsentRun>) -> UnsentRun {
     if let Some(left) = left {
-        if typed.subject.is_none() && left.subject.is_some() {
+        // A link nobody typed doesn't cost what they did type.
+        let lacks = typed.subject.is_none() || typed.held && !left.held;
+        if lacks && left.subject.is_some() {
             typed.subject.clone_from(&left.subject);
+            typed.unconfirmed = typed.unconfirmed.or_else(|| left.unconfirmed.clone());
             typed.project.clone_from(&left.project);
             typed.held = left.held;
         }
