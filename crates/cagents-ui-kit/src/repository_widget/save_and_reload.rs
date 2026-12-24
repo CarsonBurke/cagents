@@ -758,28 +758,51 @@ impl RepositoryRuntime {
         })
     }
 
-    /// Notes that a read of the open file begins, and answers how long it is
-    /// to wait first: a large file that keeps changing leaves its device's
-    /// link to others for twice as long as it last took.
-    pub(super) fn document_read_starts(&mut self) -> Duration {
-        let now = Instant::now();
-        let rest = self
-            .document_rests_until
-            .take()
-            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
+    pub(super) fn document_read_starts(&mut self) {
         self.document_reading = true;
         self.document_read_outrun = false;
-        self.document_read_began = (!self.host.is_local()).then_some(now + rest);
-        rest
+        self.document_read_began = (!self.host.is_local()).then(Instant::now);
     }
 
-    pub(super) fn document_read_ends(&mut self) {
+    /// Notes that a read of the open file is over. After one that `arrived`,
+    /// a large file that keeps changing leaves its device's link to others
+    /// for twice as long as that took. A lost device has a wait of its own.
+    pub(super) fn document_read_ends(&mut self, arrived: bool) {
         self.document_reading = false;
         let now = Instant::now();
         self.document_rests_until = self
             .document_read_began
             .take()
+            .filter(|_| arrived)
             .map(|began| now + now.saturating_duration_since(began) * 2);
+    }
+
+    /// Someone asked for the file, so it is read without waiting further.
+    pub(super) fn end_document_rest(&mut self) {
+        self.document_rests_until = None;
+        self.document_rest = None;
+    }
+
+    /// Waits until the open file may be read again, once: what the wait ends
+    /// with is the watch's word that the file changed.
+    fn rest_document(&mut self, card: CardId, watch: uuid::Uuid) -> Option<Task<RepositoryAction>> {
+        let left = self
+            .document_rests_until?
+            .saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.end_document_rest();
+            return None;
+        }
+        if self.document_rest.is_some() {
+            return Some(Task::none());
+        }
+        let (rest, handle) = cosmic::task::future(async move {
+            tokio::time::sleep(left).await;
+            RepositoryAction::DocumentChanged { card, watch }
+        })
+        .abortable();
+        self.document_rest = Some(handle.abort_on_drop());
+        Some(rest)
     }
 
     pub(super) fn reload_changed_document(&mut self, card: CardId) -> Task<RepositoryAction> {
@@ -790,16 +813,22 @@ impl RepositoryRuntime {
         {
             return Task::none();
         }
-        let Some(selected) = &self.selected else {
-            return Task::none();
-        };
         let watch = self.document_watch.clone();
         if watch.is_none() && self.host.is_local() {
             return Task::none();
         }
+        if let Some(watch) = watch.as_ref().map(FileWatch::id)
+            && let Some(rest) = self.rest_document(card, watch)
+        {
+            return rest;
+        }
+        let Some(selected) = &self.selected else {
+            return Task::none();
+        };
+        let path = selected.path.clone();
         self.document_reload_pending = false;
-        let rest = self.document_read_starts();
-        let identity = self.current_identity(card, selected.path.clone());
+        self.document_read_starts();
+        let identity = self.current_identity(card, path);
         let retained_source = match &self.document {
             DocumentState::Editable(document)
             | DocumentState::Loading {
@@ -815,7 +844,6 @@ impl RepositoryRuntime {
             retained_source,
             watch,
             true,
-            rest,
         )
     }
 }

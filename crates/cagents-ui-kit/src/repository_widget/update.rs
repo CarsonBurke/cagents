@@ -303,7 +303,7 @@ impl RepositoryRuntime {
                 self.update_inner(RepositoryAction::FileLoadedAt { identity, result })
             }
             RepositoryAction::RetryDocumentWatch { .. } => {
-                self.document_rests_until = None;
+                self.end_document_rest();
                 self.document_reload_pending = self.document_watch.is_some();
                 Task::none()
             }
@@ -325,7 +325,7 @@ impl RepositoryRuntime {
                 if !self.accepts_selected(&identity) {
                     return Task::none();
                 }
-                self.document_read_ends();
+                self.document_read_ends(result.is_ok());
                 if self.document_read_outrun {
                     self.document_reload_pending = true;
                     return Task::none();
@@ -1533,7 +1533,7 @@ impl RepositoryRuntime {
                             );
                             // Read the newer file, so the reader can compare
                             // it or keep their edits over it.
-                            self.document_rests_until = None;
+                            self.end_document_rest();
                             self.document_reload_pending =
                                 self.document_watch.is_some() || !self.host.is_local();
                         }
@@ -1754,7 +1754,7 @@ impl RepositoryRuntime {
                 }
                 // In the background, so that failing again takes nothing
                 // from the buffer: not its keyboard, nor its right to save.
-                self.document_rests_until = None;
+                self.end_document_rest();
                 self.document_reload_pending = true;
                 Task::none()
             }

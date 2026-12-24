@@ -475,8 +475,10 @@ impl State {
                 .targets
                 .iter()
                 .all(|target| self.known.contains_key(target));
-            let changed =
-                !entry.targets.is_disjoint(&moved) || (answered && std::mem::take(&mut entry.owed));
+            // Settled whether or not the answer moved, or the next request
+            // would have to be answered at once again.
+            let owed = answered && std::mem::take(&mut entry.owed);
+            let changed = owed || !entry.targets.is_disjoint(&moved);
             let unwatched = entry
                 .targets
                 .iter()

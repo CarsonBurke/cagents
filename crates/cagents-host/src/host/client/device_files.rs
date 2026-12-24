@@ -23,11 +23,6 @@ const TOGETHER: Duration = Duration::from_millis(60);
 /// agent works in, is told of. Each telling has the window read it again.
 const PACE: Duration = Duration::from_secs(1);
 
-/// How often a checkout is told of while only files Git doesn't track change,
-/// such as an ignored log beside tracked ones. Reading a checkout again takes
-/// Git a while and mostly finds nothing new then.
-const UNTRACKED_PACE: Duration = Duration::from_secs(5);
-
 /// Searches under way at once. Each walks a folder, and a window that types
 /// on ends the one before.
 const MAX_SEARCHES: usize = 8;
@@ -176,8 +171,7 @@ fn wait(
 
 /// When to answer a request made at `asked` with `observed`, unless more
 /// happens. At once for a target the window knows nothing of, no more often
-/// than every [`PACE`] or [`UNTRACKED_PACE`] for one that changed, and
-/// `until` for no news.
+/// than every [`PACE`] for one that changed, and `until` for no news.
 fn answer_at(
     targets: &[Watched],
     observed: &[Observed],
@@ -188,14 +182,8 @@ fn answer_at(
         .iter()
         .zip(observed)
         .filter(|(watched, observed)| watched.seen.as_ref() != Some(observed))
-        .map(|(watched, observed)| match &watched.seen {
+        .map(|(watched, _)| match watched.seen {
             None => asked,
-            Some(seen)
-                if matches!(watched.target, Target::Checkout(_))
-                    && crate::host::checkout_watch::only_untracked_moved(seen, observed) =>
-            {
-                until.min(asked + UNTRACKED_PACE)
-            }
             Some(_) => until.min(asked + PACE),
         })
         .min()
@@ -206,24 +194,6 @@ fn answer_at(
 mod tests {
     use super::*;
     use crate::file_watch::HOLD;
-
-    /// A log Git ignores has a window read its checkout seldom, and an edit
-    /// that comes with it isn't held up by that.
-    #[test]
-    fn a_checkout_is_told_of_seldom_while_only_untracked_files_change() {
-        let asked = Instant::now();
-        let answered = |seen: &str, observed: &str| {
-            let targets = [Watched {
-                target: Target::Checkout("/project".into()),
-                seen: Some(Observed::At(seen.into())),
-            }];
-            let observed = [Observed::At(observed.into())];
-            answer_at(&targets, &observed, asked, asked + HOLD) - asked
-        };
-        assert_eq!(answered("a:1:1", "a:1:9"), UNTRACKED_PACE);
-        assert_eq!(answered("a:1:1", "a:2:9"), PACE);
-        assert_eq!(answered("a:1:1", "b:1:1"), PACE);
-    }
 
     #[test]
     fn news_is_told_at_once_the_first_time_and_then_at_a_pace() {

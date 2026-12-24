@@ -27,6 +27,11 @@ const KEPT: Duration = Duration::from_secs(3 * 60);
 const RETRY_LAST: Duration = Duration::from_secs(5 * 60);
 const RETRY_FIRST: Duration = Duration::from_secs(5);
 
+/// How often a checkout is told of while only files Git doesn't track change,
+/// such as an ignored log beside tracked ones. Reading a checkout again takes
+/// Git a while and mostly finds nothing new then.
+const UNTRACKED_PACE: Duration = Duration::from_secs(5);
+
 #[derive(Default)]
 pub(in crate::host) struct CheckoutWatches(Arc<Mutex<State>>);
 
@@ -49,8 +54,10 @@ struct Checkout {
     /// count says nothing about this one's.
     epoch: uuid::Uuid,
     changes: u64,
-    /// Changes to files alone that Git doesn't track.
-    untracked: u64,
+    /// When a change was last counted, and when to count what happened since
+    /// to files Git doesn't track.
+    counted_at: Option<Instant>,
+    untracked_due: Option<Instant>,
     /// `None` until its folders are watched, also again after a loss.
     watched: Option<Result<(), String>>,
     /// When to find its folders and tell the monitor.
@@ -67,7 +74,8 @@ impl Checkout {
             plan: None,
             epoch: uuid::Uuid::new_v4(),
             changes: 0,
-            untracked: 0,
+            counted_at: None,
+            untracked_due: None,
             watched: None,
             due: Some(now),
             losses: 0,
@@ -80,10 +88,7 @@ impl Checkout {
     fn observed(&self) -> Observed {
         match &self.watched {
             None => Observed::Waiting,
-            Some(Ok(())) => Observed::At(format!(
-                "{}:{}:{}",
-                self.epoch, self.changes, self.untracked
-            )),
+            Some(Ok(())) => Observed::At(format!("{}:{}", self.epoch, self.changes)),
             Some(Err(reason)) => Observed::Unwatched(reason.clone()),
         }
     }
@@ -118,18 +123,6 @@ impl Checkout {
             // A full channel already holds a wake.
             let _ = waiting.try_send(());
         }
-    }
-}
-
-/// Whether nothing but files Git doesn't track changed in a checkout between
-/// two answers of [`Checkout::observed`].
-pub(in crate::host) fn only_untracked_moved(before: &Observed, after: &Observed) -> bool {
-    let (Observed::At(before), Observed::At(after)) = (before, after) else {
-        return false;
-    };
-    match (before.rsplit_once(':'), after.rsplit_once(':')) {
-        (Some((before, then)), Some((after, now))) => before == after && then != now,
-        _ => false,
     }
 }
 
@@ -317,7 +310,7 @@ impl State {
                     .waiting
                     .is_empty()
                     .then_some(checkout.asked_at + KEPT);
-                [checkout.due, expires]
+                [checkout.due, checkout.untracked_due, expires]
             })
             .flatten()
             .min()
@@ -353,15 +346,15 @@ impl State {
         let mut changes = running.monitor.drain();
         let now = Instant::now();
         for checkout in self.checkouts.values_mut() {
-            let Some(change) = checkout
+            let known = checkout.observed();
+            if let Some(change) = checkout
                 .plan
                 .as_ref()
                 .and_then(|plan| changes.remove(&plan.id))
-            else {
-                continue;
-            };
-            let known = checkout.observed();
-            checkout.saw(change, now);
+            {
+                checkout.saw(change, now);
+            }
+            checkout.count_untracked(now);
             if checkout.observed() != known {
                 checkout.notify();
             }
@@ -370,12 +363,28 @@ impl State {
 }
 
 impl Checkout {
+    /// Has whoever shows the checkout read it again, all of it.
+    fn count(&mut self, now: Instant) {
+        self.changes += 1;
+        self.counted_at = Some(now);
+        self.untracked_due = None;
+    }
+
+    fn count_untracked(&mut self, now: Instant) {
+        if self.untracked_due.is_some_and(|due| due <= now) {
+            self.count(now);
+        }
+    }
+
     fn saw(&mut self, change: git_watch::Change, now: Instant) {
         let moved = change.topology || change.membership || change.rescan;
         if moved || change.references || change.configuration || !change.worktrees.is_empty() {
-            self.changes += 1;
+            self.count(now);
         } else if !change.untracked.is_empty() {
-            self.untracked += 1;
+            let due = self
+                .counted_at
+                .map_or(now, |at| now.max(at + UNTRACKED_PACE));
+            self.untracked_due.get_or_insert(due);
         }
         // The one checkout of its plan is all that can be left out.
         let files_unwatched = change
@@ -406,7 +415,42 @@ mod tests {
 
     fn seen(checkout: &mut Checkout, now: Instant, change: git_watch::Change) -> Observed {
         checkout.saw(change, now);
+        checkout.count_untracked(now);
         checkout.observed()
+    }
+
+    /// A log Git ignores has windows read its checkout seldom, whatever else
+    /// they are told of meanwhile, and an edit isn't held up by that.
+    #[test]
+    fn a_checkout_is_told_of_seldom_while_only_untracked_files_change() {
+        let now = Instant::now();
+        let mut checkout = Checkout::new(now);
+        let logged = || git_watch::Change {
+            untracked: BTreeSet::from([crate::model::WorktreeId::new()]),
+            ..Default::default()
+        };
+        let edited = || git_watch::Change {
+            references: true,
+            ..Default::default()
+        };
+        let second = Duration::from_secs(1);
+        let quiet = seen(&mut checkout, now, covered());
+        let first = seen(&mut checkout, now, logged());
+        assert_ne!(first, quiet);
+        for later in 1..5 {
+            assert_eq!(seen(&mut checkout, now + second * later, logged()), first);
+        }
+        // Counted when it is due, though nothing more happens.
+        assert_eq!(checkout.untracked_due, Some(now + UNTRACKED_PACE));
+        checkout.count_untracked(now + UNTRACKED_PACE);
+        let next = checkout.observed();
+        assert_ne!(next, first);
+        assert_eq!(checkout.untracked_due, None);
+
+        let edit = now + UNTRACKED_PACE + second;
+        assert_eq!(seen(&mut checkout, edit, logged()), next);
+        assert_ne!(seen(&mut checkout, edit, edited()), next);
+        assert_eq!(checkout.untracked_due, None);
     }
 
     fn lost(recoverable: bool) -> git_watch::Change {

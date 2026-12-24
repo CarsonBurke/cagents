@@ -115,6 +115,7 @@ impl RepositoryRuntime {
             document_read_began: None,
             document_read_outrun: false,
             document_rests_until: None,
+            document_rest: None,
             document_reload_pending: false,
             diffs: Vec::new(),
             working_diff: WorkingDiffRefresh::default(),
@@ -1250,6 +1251,7 @@ impl RepositoryRuntime {
         // taken as an edit like any other change on disk.
         if self.descriptor.selected_file.is_some() {
             if matches!(self.document, DocumentState::Editable(_)) {
+                self.end_document_rest();
                 self.document_reload_pending = true;
                 // A comparison it shows against the index or `HEAD` may have
                 // moved with the mutation; the one on screen stays until

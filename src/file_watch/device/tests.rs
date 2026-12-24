@@ -259,6 +259,33 @@ fn a_read_that_lost_the_device_holds_no_other_file_up() {
     assert_eq!((film.revision(), notes.revision()), (1, 1));
 }
 
+/// The answer a watch is owed is given at once, and once: a log that moved on
+/// by then is asked about like any other after it.
+#[test]
+fn a_file_that_changed_while_it_was_left_out_is_asked_for_at_once_only_once() {
+    let device = Arc::new(Device::default());
+    let watches = device.watches();
+    let (log, log_changed) = watch(&watches);
+    log.arm(vec![file("build.log")]);
+    let before = device.files().requests.len();
+    log.missed();
+    device.edit(&file("build.log"));
+    log_changed.recv_timeout(SOON).unwrap();
+    device.until(|files| {
+        files.holding == 1
+            && files
+                .requests
+                .last()
+                .is_some_and(|request| request.targets[0].seen == Some(Observed::At("1".into())))
+    });
+    let at_once = device.files().requests[before..]
+        .iter()
+        .filter(|request| request.targets[0].seen.is_none())
+        .count();
+    assert_eq!(at_once, 1);
+    assert!(log.live());
+}
+
 #[test]
 fn a_read_that_keeps_losing_the_device_is_tried_less_and_less_often() {
     let now = Instant::now();
