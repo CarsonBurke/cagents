@@ -1765,7 +1765,7 @@ fn show_in_pane(
 ///
 /// The scope's rows go with the channel through the foreign key's cascade; the
 /// recorder names the scope as deleted. A still-bound reusable automation
-/// was not closed with its channel, nor was one whose run waits to go on; it
+/// was not closed with its channel, nor was one whose run isn't over; it
 /// can present the same agent elsewhere.
 pub(super) fn record_channel_removal(
     db: &Connection,
