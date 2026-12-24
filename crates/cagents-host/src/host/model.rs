@@ -3208,7 +3208,10 @@ mod tests {
 
     #[test]
     fn a_folder_that_becomes_a_git_project_keeps_all_that_is_in_it() {
-        use crate::workspace_model::NavigationItem;
+        use crate::workspace_model::{
+            NavigationItem,
+            views::{Change, Scope},
+        };
 
         let (mut registry, _directory) = registry();
         let folder = PathBuf::from("/work/notes");
@@ -3233,8 +3236,8 @@ mod tests {
                 .unwrap();
         }
         for scope in [
-            views::Scope::Channel(channels[0]),
-            views::Scope::Worktree {
+            Scope::Channel(channels[0]),
+            Scope::Worktree {
                 repository: folder.clone(),
                 path: folder.clone(),
             },
@@ -3244,7 +3247,7 @@ mod tests {
                     expected_revision: registry.view_revision(&scope).unwrap(),
                     scope,
                     operation: Uuid::new_v4(),
-                    change: views::Change::Insert {
+                    change: Change::Insert {
                         pane: views::browser_pane("Reference"),
                         before: None,
                     },

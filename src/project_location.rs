@@ -1104,7 +1104,7 @@ mod tests {
         fs::remove_dir_all(root.join("notes/.git")).unwrap();
         let mut upgraded = open(&["notes"]);
         upgraded.projects[0].kind = ProjectKind::Git;
-        assert_eq!(resolved("notes", &upgraded), repository("notes"));
+        assert_eq!(resolved("notes", &upgraded), folder("notes"));
     }
 
     #[test]

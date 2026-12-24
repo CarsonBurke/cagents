@@ -400,7 +400,10 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         for (repository, name) in [(&around, "around"), (&folder, "notes")] {
             let url = format!("https://github.com/owner/{name}");
-            for arguments in [&["init", "--quiet"][..], &["remote", "add", "origin", &url]] {
+            for arguments in [
+                &["init", "--quiet"][..],
+                &["remote", "add", "origin", url.as_str()],
+            ] {
                 let status = std::process::Command::new("git")
                     .args(arguments)
                     .current_dir(repository)

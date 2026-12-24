@@ -1257,6 +1257,7 @@ impl Cagents {
         // are read again.
         let mut shown = std::mem::take(&mut project.worktrees)
             .into_iter()
+            .filter(|_| !becomes_folder)
             .map(|row| (row.id, row))
             .collect::<HashMap<_, _>>();
         // One that appeared or changed branch is read without a rest.

@@ -2,6 +2,7 @@
 //! removed again. The project keeps its key, and so its channels, panes and
 //! place; reading it again is what makes it a Git project or a folder.
 use super::*;
+use notify::Watcher as _;
 
 /// How long after a `.git` appears or goes the folder is read. Git creates the directory
 /// before what makes it a repository, and a slow disk or a clone can take
@@ -176,7 +177,7 @@ fn watch(
 #[cfg(test)]
 mod tests {
     use super::{workspace_model_sync::tests::first_matching_message, *};
-    use crate::workspace_model::ModelEdit;
+    use crate::{model::ChannelId, workspace_model::ModelEdit};
 
     /// Three open folders, the middle one holding the channel and pane shown.
     fn window(root: &Path) -> (Cagents, ProjectId, ChannelId) {
