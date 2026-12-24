@@ -553,6 +553,11 @@ mod tests {
         use crate::agent::standing::Standing;
         let (mut app, card, target) = live_app_for(Provider::Codex, Some("stopping"));
         let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        // Only a chat on show keeps up with what its provider does.
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .set_visible(true)
+            .unwrap();
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.ready = true;
             snapshot.busy = true;
