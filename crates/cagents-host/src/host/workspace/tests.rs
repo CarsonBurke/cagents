@@ -7,8 +7,8 @@ use crate::{
         state::{HostLock, HostState, Retirement},
     },
     model::{
-        BootId, CardId, CardKind, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe,
-        TerminalContinuity, TerminalId, TerminalSession,
+        BootId, CardId, CardKind, ChannelId, HostIncarnation, HostSessionId, HostSessionProof,
+        LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession,
     },
     terminal::TerminalHandle,
     terminal_ipc::{ClientRequest, ServerMessage, ServerResponse},

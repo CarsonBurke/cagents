@@ -4,6 +4,7 @@ use super::*;
 
 /// The name a person gave a pane of this window's own, for the shared pane
 /// that takes its place.
+#[derive(Clone)]
 pub(super) struct CarriedName {
     scope: Scope,
     card: CardId,
@@ -530,9 +531,8 @@ impl Cagents {
                 .collect::<HashSet<_>>()
         };
         if let Some(topology) = topology {
-            let (adoptions, names) =
-                self.prepare_shared_aliases_in(&views, &owned, selected, topology);
-            self.publish_carried_names(&mut views, names);
+            let adoptions = self.prepare_shared_aliases_in(&views, &owned, selected, topology);
+            self.publish_carried_names(&mut views);
             self.publish_adopted_seed_layouts(&mut views, &mut owned, selected, &adoptions);
         }
         if !presentation {
@@ -730,7 +730,7 @@ impl Cagents {
         owned: &HashSet<CardId>,
         selected: Option<&HashSet<Scope>>,
         topology: &ViewScopeTopology<'_>,
-    ) -> (HashMap<Scope, HashMap<CardId, CardId>>, Vec<CarriedName>) {
+    ) -> HashMap<Scope, HashMap<CardId, CardId>> {
         self.shared_views.reset_blocked_scopes();
         let display_index = views::ManagedDisplayIndex::new(&self.workspace_model);
         let fenced_before = std::mem::replace(
@@ -858,7 +858,6 @@ impl Cagents {
             }
         }
         let mut adopted_for_layout = HashMap::<Scope, HashMap<CardId, CardId>>::new();
-        let mut names = Vec::new();
         for (scope, alias, shared, move_draft) in adoptions {
             if self.shared_views.blocked.contains(&scope) {
                 continue;
@@ -876,7 +875,7 @@ impl Cagents {
                 if shared.user_title.is_none()
                     && let Some(name) = self.chrome_ui.user_titles.get(&alias)
                 {
-                    names.push(CarriedName {
+                    self.shared_views.carried_names.push(CarriedName {
                         scope: scope.clone(),
                         card: shared.id,
                         name: name.clone(),
@@ -907,6 +906,7 @@ impl Cagents {
                 self.carry_draft_model(alias, shared.id);
                 self.forget_adopted_chat_alias(alias);
             }
+            self.replace_slot_pane(alias, shared.id);
             self.detach_shared_pane(alias);
             self.remove_shared_channel_member(alias);
             if self.shared_views.seeded_alias_layouts.contains_key(&scope) {
@@ -916,24 +916,38 @@ impl Cagents {
                     .insert(alias, shared.id);
             }
         }
-        (adopted_for_layout, names)
+        adopted_for_layout
     }
 
     /// Gives shared panes the names a person gave this window's own panes for
     /// the same terminals, which they took the place of.
-    fn publish_carried_names(&mut self, views: &mut [View], names: Vec<CarriedName>) {
-        if names.is_empty() {
+    fn publish_carried_names(&mut self, views: &mut [View]) {
+        if self.shared_views.carried_names.is_empty() {
             return;
         }
         let Some(admission) = self.workspace_write_admission() else {
             return;
         };
-        for CarriedName { scope, card, name } in names {
-            let Some(view) = views.iter_mut().find(|view| view.scope == scope) else {
+        for carried in std::mem::take(&mut self.shared_views.carried_names) {
+            let Some(view) = views.iter_mut().find(|view| view.scope == carried.scope) else {
+                // This pass may leave its view out.
+                if self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .any(|view| view.scope == carried.scope)
+                {
+                    self.shared_views.carried_names.push(carried);
+                }
                 continue;
             };
+            let CarriedName { scope, card, name } = carried;
             let revision = view.revision;
-            let Some(pane) = view.panes.iter_mut().find(|pane| pane.id == card) else {
+            let Some(pane) = view
+                .panes
+                .iter_mut()
+                .find(|pane| pane.id == card && pane.user_title.is_none())
+            else {
                 continue;
             };
             let before = pane.clone();

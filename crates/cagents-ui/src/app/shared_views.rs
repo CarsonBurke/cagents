@@ -861,6 +861,9 @@ pub(super) struct State {
     /// Worktree closes that can be published again using their original source.
     worktree_close_retries: HashMap<CardId, PendingPaneClose>,
     pub adoptions: Vec<crate::persistence::TerminalPaneAdoption>,
+    /// Names this window's own panes had, for the shared panes that took their
+    /// place, until they can be published.
+    carried_names: Vec<reconcile::CarriedName>,
     /// Chat cards whose shared view re-pointed them since this window last
     /// saved, which its own store must be told explicitly.
     pub chat_adoptions: HashMap<CardId, crate::session::ChatIdentityAdoption>,
@@ -1229,6 +1232,7 @@ impl State {
             detached_closes,
             worktree_close_retries,
             adoptions,
+            carried_names,
             chat_adoptions,
             restorations,
             restoration_requests,
@@ -1301,6 +1305,7 @@ impl State {
             detached_closes: detached_closes.clone(),
             worktree_close_retries: worktree_close_retries.clone(),
             adoptions: adoptions.clone(),
+            carried_names: carried_names.clone(),
             chat_adoptions: chat_adoptions.clone(),
             restorations: restorations.clone(),
             restoration_requests: restoration_requests.clone(),

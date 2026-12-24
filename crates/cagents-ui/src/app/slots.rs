@@ -39,6 +39,9 @@ pub(super) struct State {
     /// Whether the window's saved view, which holds the workspace, has been
     /// restored, so the strip may follow it.
     pub(super) ready: bool,
+    /// Whether a slot's pane gave way to another that shows the same session,
+    /// which the strip has yet to show; see [`Cagents::replace_slot_pane`].
+    replaced: bool,
 }
 
 #[cfg(test)]
@@ -1072,6 +1075,25 @@ impl Cagents {
         self.install_slots_strip(strip, DurableChange::Navigation)
     }
 
+    /// Gives the slot showing `replaced` to `card`, which shows the same
+    /// session in its place, as a shared pane does this window's own.
+    pub(super) fn replace_slot_pane(&mut self, replaced: CardId, card: CardId) {
+        let slots = &mut self.slots_ui.slots;
+        let Some(slot) = slots.cards.iter().position(|id| *id == replaced) else {
+            return;
+        };
+        if slots.contains(card) {
+            return;
+        }
+        slots.replace(slot, card);
+        if self.slots_shown() {
+            self.slots_ui.replaced = true;
+            if self.workspace.focused() == Some(replaced) {
+                self.slots_ui.arrival = Some(Arrival::Card(card));
+            }
+        }
+    }
+
     /// Brings the strip in line with the mode: shows the workspace while it
     /// is on, shows the place the window returns to once it is off (the
     /// person left it, or turned the experiment off), and otherwise follows
@@ -1082,6 +1104,13 @@ impl Cagents {
             return None;
         }
         let on = self.slots_on();
+        let replaced = std::mem::take(&mut self.slots_ui.replaced);
+        if on && self.slots_ui.installed && replaced {
+            return Some(Task::batch([
+                self.install_slots(),
+                self.save_window_view_soon(),
+            ]));
+        }
         if on != self.slots_ui.installed {
             return Some(if on {
                 // The scope keeps its camera, focus and order as the
