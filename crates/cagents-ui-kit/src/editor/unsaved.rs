@@ -10,7 +10,6 @@
 //! decides about.
 
 use std::{
-    ffi::OsString,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::{
@@ -240,12 +239,11 @@ pub(crate) struct UnsavedCopy(Arc<Mutex<Copy>>);
 
 #[derive(Default)]
 struct Copy {
-    /// The buffer revision last asked for, and the version of the file it is
-    /// an edit of.
-    asked: Option<(u64, blake3::Hash)>,
-    /// The text to write next, and the version it is an edit of, while a
-    /// write is due or running.
-    next: Option<(blake3::Hash, TextSnapshot)>,
+    /// The text last asked for.
+    asked: Option<Asked>,
+    /// The text to write next, and what it is a copy of, while a write is
+    /// due or running.
+    next: Option<(Asked, TextSnapshot)>,
     writing: bool,
     /// Counts the times the copy was given up, so a write that was running
     /// meanwhile puts nothing back.
@@ -254,6 +252,16 @@ struct Copy {
     /// The copy this text was recovered from, kept until this buffer has its
     /// own.
     recovered: Option<PathBuf>,
+}
+
+/// One state of a buffer's text, and the file it belongs to, which can move
+/// while the buffer holds it.
+#[derive(Clone, PartialEq, Eq)]
+struct Asked {
+    file: PathBuf,
+    /// The version of the file the text is an edit of.
+    base: blake3::Hash,
+    revision: u64,
 }
 
 impl UnsavedCopy {
@@ -287,23 +295,29 @@ impl UnsavedCopy {
         text: impl FnOnce() -> TextSnapshot,
     ) -> Option<impl Future<Output = ()> + Send + 'static> {
         let mut copy = lock(&self.0);
-        if copy.asked == Some((revision, base)) {
+        if copy.asked.as_ref().is_some_and(|asked| {
+            asked.revision == revision && asked.base == base && asked.file == file
+        }) {
             return None;
         }
-        copy.asked = Some((revision, base));
-        copy.next = Some((base, text().without_cached_text()));
+        let asked = Asked {
+            file: file.to_owned(),
+            base,
+            revision,
+        };
+        copy.asked = Some(asked.clone());
+        copy.next = Some((asked, text().without_cached_text()));
         if std::mem::replace(&mut copy.writing, true) {
             return None;
         }
         drop(copy);
-        let (shared, prefix) = (self.0.clone(), copy_prefix(file));
+        let shared = self.0.clone();
         Some(async move {
             let mut wait = COPY_INTERVAL;
             loop {
                 tokio::time::sleep(wait).await;
-                let (writes, prefix) = (shared.clone(), prefix.clone());
-                let written =
-                    tokio::task::spawn_blocking(move || write_next(store, &writes, &prefix)).await;
+                let writes = shared.clone();
+                let written = tokio::task::spawn_blocking(move || write_next(store, &writes)).await;
                 wait = match written {
                     Ok(Turn::Done) => COPY_INTERVAL,
                     Ok(Turn::Failed) => (wait * 2).min(LONGEST_RETRY),
@@ -363,20 +377,23 @@ enum Turn {
 }
 
 /// Writes the newest text asked for.
-fn write_next(store: &Store, shared: &Mutex<Copy>, prefix: &str) -> Turn {
-    let (base, text, cleared) = {
+fn write_next(store: &Store, shared: &Mutex<Copy>) -> Turn {
+    let (asked, text, cleared) = {
         let mut copy = lock(shared);
-        let Some((base, text)) = copy.next.take() else {
+        let Some((asked, text)) = copy.next.take() else {
             copy.writing = false;
             return Turn::NothingLeft;
         };
-        (base, text, copy.cleared)
+        (asked, text, copy.cleared)
     };
     // Written beside the last copy, which stays whole until this one is.
     let written = store.session().and_then(|directory| {
-        let mut name = OsString::from(prefix);
-        name.push(format!("{}-{}", base.to_hex(), uuid::Uuid::new_v4()));
-        let path = directory.join(name);
+        let path = directory.join(format!(
+            "{}{}-{}",
+            copy_prefix(&asked.file),
+            asked.base.to_hex(),
+            uuid::Uuid::new_v4()
+        ));
         let mut file = private_file(&path)?;
         file.write_all(text.text().as_bytes())
             .and_then(|()| file.sync_all())
@@ -389,7 +406,7 @@ fn write_next(store: &Store, shared: &Mutex<Copy>, prefix: &str) -> Turn {
             tracing::warn!(%error, "could not keep a copy of unsaved text");
             let mut copy = lock(shared);
             if copy.cleared == cleared && copy.next.is_none() {
-                copy.next = Some((base, text));
+                copy.next = Some((asked, text));
             }
             return Turn::Failed;
         }
@@ -428,7 +445,7 @@ mod tests {
     /// Asks for `text` to be kept and writes it, as the timer would.
     fn keep(copy: &UnsavedCopy, store: &'static Store, file: &Path, revision: u64, text: &str) {
         let _work = copy.keep_with(store, file, version("base"), revision, || snapshot(text));
-        assert_eq!(write_next(store, &copy.0, &copy_prefix(file)), Turn::Done);
+        assert_eq!(write_next(store, &copy.0), Turn::Done);
     }
 
     /// Ends the process `store` stands for, which lets its lock go.
@@ -493,10 +510,7 @@ mod tests {
             .is_none()
         );
         copy.clear();
-        assert_eq!(
-            write_next(before, &copy.0, &copy_prefix(file)),
-            Turn::NothingLeft
-        );
+        assert_eq!(write_next(before, &copy.0), Turn::NothingLeft);
         end(before);
         assert_eq!(after.find(file), None);
     }
@@ -510,12 +524,25 @@ mod tests {
         fs::write(&before.directory, "").unwrap();
         let copy = UnsavedCopy::default();
         let _work = copy.keep_with(before, file, version("base"), 1, || snapshot("typed"));
-        let prefix = copy_prefix(file);
-        assert_eq!(write_next(before, &copy.0, &prefix), Turn::Failed);
+        assert_eq!(write_next(before, &copy.0), Turn::Failed);
         fs::remove_file(&before.directory).unwrap();
-        assert_eq!(write_next(before, &copy.0, &prefix), Turn::Done);
+        assert_eq!(write_next(before, &copy.0), Turn::Done);
         end(before);
         assert_eq!(after.find(file).unwrap().text, "typed");
+    }
+
+    #[test]
+    fn a_copy_follows_its_file_when_it_moves() {
+        let root = tempfile::tempdir().unwrap();
+        let (before, after) = (store(root.path()), store(root.path()));
+        let (old, new) = (Path::new("/project/old"), Path::new("/project/new"));
+        let copy = UnsavedCopy::default();
+        keep(&copy, before, old, 1, "typed");
+        // Nothing was typed since, and a write may be under way.
+        keep(&copy, before, new, 1, "typed");
+        end(before);
+        assert_eq!(after.find(old), None);
+        assert_eq!(after.find(new).unwrap().text, "typed");
     }
 
     #[test]

@@ -726,6 +726,7 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
         // An agent wrote the file since.
         ("kept over newer", Some("newer")),
         ("newer reloaded", Some("newer")),
+        ("newer undone", Some("newer")),
     ] {
         let root = retained_save_tests::Checkout::new();
         let path = root.path().join("live.txt");
@@ -783,7 +784,10 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
             let task = runtime.request_save(card, false);
             settle(&mut runtime, task).await;
         }
-        let expected = if matches!(case, "reloaded" | "undone" | "newer reloaded") {
+        let expected = if matches!(
+            case,
+            "reloaded" | "undone" | "newer reloaded" | "newer undone"
+        ) {
             on_disk.unwrap()
         } else {
             "my text"
@@ -792,6 +796,27 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
         assert_eq!(runtime.editor_text().as_deref(), Some(expected), "{case}");
         assert!(!runtime.is_dirty(), "{case}");
         assert_eq!(left(), None, "{case}");
+        if case == "newer undone" {
+            // They are edits of an older file again, so a choice again.
+            let task = runtime.update(RepositoryAction::Redo { card });
+            settle(&mut runtime, task).await;
+            assert_eq!(runtime.editor_text().as_deref(), Some("my text"));
+            assert!(runtime.is_dirty() && runtime.has_save_conflict());
+            assert!(runtime.auto_save_revision().is_none());
+            let task = runtime.request_save(card, false);
+            settle(&mut runtime, task).await;
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer");
+            // Once chosen, stepping back and forth asks nothing.
+            for action in [
+                RepositoryAction::KeepBufferVersion { card },
+                RepositoryAction::Undo { card },
+                RepositoryAction::Redo { card },
+            ] {
+                let task = runtime.update(action);
+                settle(&mut runtime, task).await;
+            }
+            assert!(runtime.is_dirty() && !runtime.has_save_conflict());
+        }
     }
 }
 

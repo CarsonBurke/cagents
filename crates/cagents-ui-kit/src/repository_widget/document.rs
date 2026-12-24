@@ -71,6 +71,7 @@ impl EditorDocument {
             disk_version: None,
             disk_problem: None,
             superseded: None,
+            recovered_edits: None,
             unsaved_copy: Default::default(),
             left_link: false,
             write_protection: WriteProtection::default(),
@@ -697,7 +698,15 @@ impl EditorDocument {
         self.unsaved_copy = crate::editor::unsaved::UnsavedCopy::recovered(recovered);
         self.settle_unsaved_copy();
         if self.dirty {
+            // Typing that goes on is a step of its own, so undoing and
+            // redoing passes through the edits as they were recovered.
+            self.history.seal();
             self.superseded = superseded;
+            self.recovered_edits = superseded.map(|base| RecoveredEdits {
+                revision: self.history.revision(),
+                base,
+                over: self.disk_hash,
+            });
             self.ask_about_recovered();
         }
         edits
@@ -762,6 +771,16 @@ impl EditorDocument {
                 device_revision: self.device_revision,
                 origin: DiskVersionOrigin::Undone,
             });
+        } else if redo
+            && self.dirty
+            && !self.conflict
+            && let Some(recovered) = self.recovered_edits
+            && (recovered.revision, recovered.over) == (self.history.revision(), self.disk_hash)
+        {
+            // Undoing them took the file's text, so they are again edits of
+            // an older version than the one they would be saved over.
+            self.superseded = Some(recovered.base);
+            self.ask_about_recovered();
         } else if !self.dirty
             && self
                 .disk_version
@@ -905,6 +924,7 @@ impl EditorDocument {
         self.disk_hash = disk_hash;
         self.device_revision = device_revision;
         self.settle_unconfirmed(device_revision);
+        self.recovered_edits = None;
         // No state in the history holds the disk's bytes, so none may claim
         // to be saved until it is shown to match.
         self.saved_history_revision = self.history.reserve_revision();
