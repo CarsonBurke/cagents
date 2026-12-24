@@ -822,6 +822,9 @@ pub struct SourceControlModel {
     /// the next read stop before its expensive part when nothing changed.
     /// Dropped with the snapshot.
     pub(super) source_digest: Option<SnapshotDigest>,
+    /// Why the last read failed, over rows an earlier one left; see
+    /// [`Self::read_failed`].
+    pub(super) read_error: Option<String>,
 }
 
 /// Whether [`SourceControlModel::build`] builds the Files tree.

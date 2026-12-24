@@ -10,7 +10,7 @@ use std::ops::ControlFlow;
 const DEVICE_SOURCE_READ_FOCUSED: Duration = Duration::from_secs(3);
 const DEVICE_SOURCE_READ_UNFOCUSED: Duration = Duration::from_secs(15);
 const DEVICE_SOURCE_READ_IDLE: Duration = Duration::from_secs(30);
-/// How often it tries again after a read failed.
+/// How often it tries again once reads keep failing.
 const DEVICE_SOURCE_READ_FAILED: Duration = Duration::from_secs(30);
 
 /// Additional worktree source-control models kept live for open inspectors
@@ -121,6 +121,8 @@ const PARKED_COMMITS: usize = 16;
 #[derive(Default)]
 pub(super) struct DeviceSourcePoll {
     unchanged: u32,
+    /// Reads that failed since one last answered.
+    failed: u32,
     observing: bool,
 }
 
@@ -129,16 +131,27 @@ impl DeviceSourcePoll {
         self.observing = true;
     }
 
-    pub(super) fn finished(&mut self, changed: bool) {
-        if changed {
-            self.unchanged = 0;
-        } else if self.observing {
-            self.unchanged = (self.unchanged + 1).min(5);
+    /// A read ended; `changed` is `None` for one that failed.
+    pub(super) fn finished(&mut self, changed: Option<bool>) {
+        match changed {
+            Some(false) if self.observing => self.unchanged = (self.unchanged + 1).min(5),
+            Some(false) => {}
+            Some(true) | None => self.unchanged = 0,
         }
+        self.failed = if changed.is_none() {
+            self.failed.saturating_add(1)
+        } else {
+            0
+        };
         self.observing = false;
     }
 
     pub(super) fn delay(&self, focused: bool) -> Duration {
+        // A device often answers again at once, so only the second failure
+        // in a row slows the reads down.
+        if self.failed > 1 {
+            return DEVICE_SOURCE_READ_FAILED;
+        }
         let base = if focused {
             DEVICE_SOURCE_READ_FOCUSED
         } else {
@@ -186,7 +199,7 @@ impl Cagents {
         let moved = checkout_moved(self.sidebar_model.source_control.as_ref(), &result);
         self.refresh_ui
             .device_source_poll
-            .finished(changed || moved);
+            .finished(result.is_ok().then_some(changed || moved));
         let panes = self.device_checkout_read(&key, moved);
         let model = match result {
             Ok(SourceControlRead::Changed(model)) => *model,
@@ -194,8 +207,7 @@ impl Cagents {
                 let Some(source) = self.sidebar_model.source_control.as_mut() else {
                     return ControlFlow::Break(Task::none());
                 };
-                source.set_reloading(false);
-                source.set_source_digest(digest);
+                source.read_unchanged(digest);
                 // The worker compared against the snapshot this model was
                 // built from when the read began. A model that no longer
                 // holds one was replaced or edited since, and the request
@@ -217,8 +229,9 @@ impl Cagents {
                 ]));
             }
             Err(error) => {
-                self.replace_source_control(SourceControlModel::failed(key, error));
-                self.cancel_branch_changes();
+                if let Some(source) = self.sidebar_model.source_control.as_mut() {
+                    source.read_failed(error);
+                }
                 // A device's Changes are only read on a timer, so a device
                 // that could not be read once is tried again later.
                 if crate::device::is_remote() {
@@ -299,13 +312,14 @@ impl Cagents {
     /// Settles a read of a folder project. A device's folder has no watcher,
     /// so it is listed again on the timer that keeps a device's Changes
     /// current, slowing down while it stays as it was.
-    pub(super) fn device_folder_read(&mut self, changed: bool) -> Task<Message> {
+    /// `changed` is `None` for a read that failed.
+    pub(super) fn device_folder_read(&mut self, changed: Option<bool>) -> Task<Message> {
         if !crate::device::is_remote() {
             return Task::none();
         }
         self.refresh_ui
             .source_reload
-            .read_finished(Instant::now(), changed);
+            .read_finished(Instant::now(), changed != Some(false));
         self.refresh_ui.device_source_poll.finished(changed);
         self.schedule_device_source_read();
         Task::none()
@@ -342,13 +356,10 @@ impl Cagents {
         {
             return;
         }
-        let wait = if matches!(source.data_state, sidebar::SidebarDataState::Error(_)) {
-            DEVICE_SOURCE_READ_FAILED
-        } else {
-            self.refresh_ui
-                .device_source_poll
-                .delay(self.refresh_ui.watching())
-        };
+        let wait = self
+            .refresh_ui
+            .device_source_poll
+            .delay(self.refresh_ui.watching());
         self.refresh_ui.source_reload.poll(Instant::now() + wait);
     }
 
@@ -837,14 +848,11 @@ impl Cagents {
                 status
             }
             Ok(SourceControlRead::Unchanged { digest }) => {
-                entry.model.set_reloading(false);
-                entry.model.set_source_digest(digest);
+                entry.model.read_unchanged(digest);
                 entry.model.source_snapshot().map(|s| s.status.clone())
             }
             Err(error) => {
-                let mut next = SourceControlModel::failed(key.clone(), error);
-                entry.model.carry_mutation_into(&mut next);
-                entry.model = next;
+                entry.model.read_failed(error);
                 None
             }
         };
@@ -879,9 +887,9 @@ impl Cagents {
         entry.cancel = None;
         let dirty_during_read = entry.dirty;
         match result {
-            Ok(None) => entry.model.set_reloading(false),
+            Ok(None) => entry.model.read_unchanged(None),
             Ok(Some(source)) => entry.model = *source,
-            Err(error) => entry.model = SourceControlModel::failed_folder(key.clone(), error),
+            Err(error) => entry.model.read_failed(error),
         }
         if dirty_during_read {
             self.secondary_source_snapshot_task(key)
@@ -1618,6 +1626,22 @@ mod tests {
                 .source_snapshot()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_rows_until_the_next_one() {
+        let (mut app, key) = bound();
+        reload(&mut app, &key, snapshot());
+        let shown = source(&app).source_snapshot().unwrap().clone();
+        drop(app.reload_source_control(&key));
+        let request = app.refresh_ui.source_generation;
+        drop(app.source_control_loaded(key.clone(), request, Err("index.lock exists".into())));
+        assert_eq!(source(&app).failure(), Some("index.lock exists"));
+        assert!(!source(&app).is_reloading());
+        assert!(Arc::ptr_eq(source(&app).source_snapshot().unwrap(), &shown));
+        // The same rows again: they are kept, and no longer in doubt.
+        reload(&mut app, &key, snapshot());
+        assert_eq!(source(&app).failure(), None);
     }
 
     /// Retrying an unreadable ignored folder clears its error before the

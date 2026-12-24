@@ -995,33 +995,34 @@ fn panel_parts<'a>(
         || (state.asks_how_to_pull(key) && source.can_ask_how_to_pull())
         || state.discard_undo(key).is_some()
         || (source.busy() && source.mutation_wait != MutationWait::Brief)
-        || matches!(source.data_state, SidebarDataState::Error(_));
+        || source.failure().is_some();
+    if let Some(message) = source.failure() {
+        let what = if source.folder { "folder" } else { "worktree" };
+        let stale = matches!(source.data_state, SidebarDataState::Ready);
+        notices = notices
+            .push(
+                design::caption(if stale {
+                    format!("Couldn’t refresh this {what}, so it may have changed. {message}")
+                } else {
+                    format!("Couldn’t read this {what}. {message}")
+                })
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word),
+            )
+            .push(
+                crate::ui_controls::button::secondary("Try again")
+                    .id(scope.id(&chrome.retry_id, "panel.retry", key.worktree_id))
+                    .on_press_maybe(gated(
+                        SidebarAction::RefreshWorktree { key: key.clone() },
+                        modal_open,
+                    )),
+            );
+    }
     let content = match (&source.data_state, view) {
         // A read usually finishes within a frame or two, and a caption that
         // says "loading" for that long is a flash of text where the files
         // are about to be. The panel stays blank under its header; the
         // header's own busy spinner is what says a read is running.
-        (SidebarDataState::Loading, _) => PanelContent::None,
-        (SidebarDataState::Error(message), _) => {
-            notices = notices
-                .push(
-                    design::caption(if source.folder {
-                        format!("Couldn’t read this folder. {message}")
-                    } else {
-                        format!("Couldn’t read this worktree. {message}")
-                    })
-                    .wrapping(cosmic::iced::widget::text::Wrapping::Word),
-                )
-                .push(
-                    crate::ui_controls::button::secondary("Try again")
-                        .id(scope.id(&chrome.retry_id, "panel.retry", key.worktree_id))
-                        .on_press_maybe(gated(
-                            SidebarAction::RefreshWorktree { key: key.clone() },
-                            modal_open,
-                        )),
-                );
-            PanelContent::None
-        }
+        (SidebarDataState::Loading | SidebarDataState::Error(_), _) => PanelContent::None,
         // Rows that won't be shown aren't built.
         (SidebarDataState::Ready, PanelView::PullRequests) => PanelContent::None,
         (SidebarDataState::Ready, _) if !rows => PanelContent::None,

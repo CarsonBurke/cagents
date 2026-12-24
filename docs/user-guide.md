@@ -404,7 +404,8 @@ the first one there is to review. These work in any diff in view, even while
 **Source control** shows another worktree.
 
 An open file or diff follows its checkout as agents change it. On a device, it
-follows while **Source control** or **Files** is open.
+follows while **Source control** or **Files** is open. If a refresh fails, the
+last list stays, with the reason and **Try again** above it.
 
 **Source control** and **Files** keep how you left each worktree while the window
 is open: the tab you chose, what you folded and opened, the filter, and the commit

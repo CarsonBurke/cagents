@@ -18684,7 +18684,8 @@ fn a_folder_has_no_git_chrome() {
     assert_eq!(header(&loading).2, Some("Loading folder…"));
 
     let renderer = headless_renderer();
-    let failed = SourceControlModel::failed_folder(main_key(), "Permission denied");
+    let mut failed = SourceControlModel::loading_folder(main_key());
+    failed.read_failed("Permission denied");
     let model = panel_model().with_source_control(Some(failed));
     let state = panel_state(&model);
     let names = accessible_names(
@@ -18703,6 +18704,41 @@ fn a_folder_has_no_git_chrome() {
             .any(|name| name.starts_with("Couldn’t read this worktree")),
         "{names:?}"
     );
+}
+
+/// One read that fails, as when a device drops for a moment, says so above the
+/// rows an earlier one left.
+#[test]
+fn a_failed_refresh_keeps_the_rows_and_says_so() {
+    let renderer = headless_renderer();
+    let names = |source: &SourceControlModel| {
+        let model = panel_model().with_source_control(Some(source.clone()));
+        let state = panel_state(&model);
+        accessible_names(
+            &renderer,
+            worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Changes, false),
+        )
+    };
+    let mut source = source_control();
+    let read = names(&source);
+    source.set_reloading(true);
+    source.read_failed("The device is unreachable");
+    assert!(!source.is_reloading());
+    assert_eq!(source.failure(), Some("The device is unreachable"));
+
+    let failed = names(&source);
+    let at = failed
+        .iter()
+        .position(|name| name.starts_with("Couldn’t refresh this worktree"))
+        .unwrap_or_else(|| panic!("{failed:?}"));
+    assert_eq!(failed[at + 1], "Try again");
+    let mut rest = failed;
+    rest.drain(at..at + 2);
+    assert_eq!(rest, read, "the rows stay");
+
+    source.read_unchanged(None);
+    assert_eq!(source.failure(), None);
+    assert_eq!(names(&source), read);
 }
 
 /// A folder project's filter is answered by reading the folder again, so

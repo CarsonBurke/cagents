@@ -190,13 +190,21 @@ fn a_device_change_opens_in_a_pane_and_an_unread_device_is_read_again() {
 
     app.cancel_source_read();
     app.refresh_ui.source_reload = Default::default();
-    let started = Instant::now();
-    let request = app.refresh_ui.source_generation;
-    drop(app.source_control_loaded(key.clone(), request, Err("unreachable".into())));
-    let due = app
-        .refresh_ui
-        .source_reload
-        .due()
-        .expect("a failed device read is tried again");
-    assert!(due >= started + Duration::from_secs(20), "after a while");
+    let mut failed = || {
+        app.refresh_ui.source_reload = Default::default();
+        let started = Instant::now();
+        let request = app.refresh_ui.source_generation;
+        drop(app.source_control_loaded(key.clone(), request, Err("unreachable".into())));
+        let due = app.refresh_ui.source_reload.due();
+        due.expect("a failed device read is tried again") - started
+    };
+    assert!(failed() < Duration::from_secs(20), "soon at first");
+    assert!(failed() >= Duration::from_secs(20), "then after a while");
+    let source = app.sidebar_model.source_control.as_ref().unwrap();
+    assert_eq!(source.failure(), Some("unreachable"));
+    assert_eq!(
+        source.data_state,
+        sidebar::SidebarDataState::Ready,
+        "over the rows it had"
+    );
 }

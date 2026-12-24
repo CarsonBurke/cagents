@@ -1850,14 +1850,22 @@ mod tests {
         assert_eq!(poll.delay(false), Duration::from_secs(15));
         for seconds in [3, 6, 12, 24, 30, 30] {
             poll.started();
-            poll.finished(false);
+            poll.finished(Some(false));
             assert_eq!(poll.delay(true), Duration::from_secs(seconds));
         }
         assert_eq!(poll.delay(false), Duration::from_secs(30));
         poll.started();
-        poll.finished(true);
+        poll.finished(Some(true));
         assert_eq!(poll.delay(true), Duration::from_secs(3));
         assert_eq!(poll.delay(false), Duration::from_secs(15));
+        // One failure is tried again as soon; the next ones wait longer.
+        for seconds in [3, 30, 30] {
+            poll.started();
+            poll.finished(None);
+            assert_eq!(poll.delay(true), Duration::from_secs(seconds));
+        }
+        poll.finished(Some(false));
+        assert_eq!(poll.delay(true), Duration::from_secs(3));
     }
 
     #[test]
