@@ -216,7 +216,7 @@ fn next(item: &Item, holders: &Holders, now_unix_ms: u64) -> Option<api::NextSte
         .pull_request
         .as_ref()
         .and_then(|pull_request| holders.sent_back(&item.project, pull_request.number));
-    let holder = holders.of(&item.project, &item.key);
+    let holder = holders.still_on(&item.project, &item.key, now_unix_ms);
     let step = next_step(item, holder, sent_back, now_unix_ms)?;
     Some(api::NextStep {
         group: match step {
