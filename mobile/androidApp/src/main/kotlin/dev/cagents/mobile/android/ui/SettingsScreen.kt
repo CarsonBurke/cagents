@@ -225,7 +225,7 @@ fun ComputerScreen(
             ListItem(
                 headlineContent = { Text(if (saved.paired) "Pair again" else "Pair by scanning a code") },
                 supportingContent = if (saved.paired) {
-                    { Text("If $name was reinstalled") }
+                    { Text("Scan a new code from $name") }
                 } else {
                     null
                 },
@@ -667,10 +667,7 @@ private fun AppLockSection(lock: AppLock, snackbar: SnackbarHostState) {
         when (outcome) {
             PromptOutcome.Confirmed -> lock.setEnabled(false)
             PromptOutcome.Dismissed -> Unit
-            PromptOutcome.NoCredential -> {
-                secure = false
-                lock.setEnabled(false)
-            }
+            PromptOutcome.NoCredential -> secure = false
             is PromptOutcome.Failed -> scope.launch { snackbar.showSnackbar(outcome.message) }
         }
     }
@@ -696,7 +693,7 @@ private fun AppLockSection(lock: AppLock, snackbar: SnackbarHostState) {
             Text("App lock", style = MaterialTheme.typography.titleMedium)
             Text(
                 when {
-                    !secure -> "Needs a screen lock. Until this phone has one, anyone using it can open cagents and steer your agents."
+                    !secure -> "Needs a screen lock, which this phone doesn't have. Anyone using it can open cagents and steer your agents."
                     !enabled -> "Off. Anyone using this phone while it's unlocked can open cagents and steer your agents."
                     else -> "Asks for your fingerprint, face or screen lock when cagents opens, and after a minute away."
                 },
@@ -769,7 +766,7 @@ private fun NotificationsSection(push: PushRegistrar) {
         Switch(checked = enabled, onCheckedChange = null)
     }
     Text(
-        "Your computer wakes this phone through its push service. What it sends is encrypted and says nothing about your agents.",
+        "Your computer wakes this phone through this phone's push service. What it sends is encrypted and says nothing about your agents.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
