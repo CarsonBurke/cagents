@@ -1486,14 +1486,13 @@ struct EditorDocument {
     disk_version: Option<DiskVersion>,
     /// Why the file can't be read, while the buffer keeps its text.
     disk_problem: Option<DiskProblem>,
-    /// The earlier version of the file recovered edits were made to, until
-    /// the reader has chosen between them and the file. It outlasts
-    /// `disk_version`, which follows the file as it changes, goes and returns.
-    superseded: Option<blake3::Hash>,
-    /// Where the history holds edits recovered over a newer file, and that
-    /// file's version. Undoing them settles the choice, and redoing them asks
-    /// for it again.
-    recovered_edits: Option<RecoveredEdits>,
+    /// What the buffer's text is older than the file by, until the reader has
+    /// chosen between the two. It outlasts `disk_version`, which follows the
+    /// file as it changes, goes and returns.
+    superseded: Option<Superseded>,
+    /// The states in the history that hold such text, by revision, so that
+    /// stepping back to one asks again, whatever took the buffer from it.
+    superseded_states: BTreeMap<u64, Superseded>,
     /// The copy kept of the unsaved text, while no file is about to hold it.
     unsaved_copy: crate::editor::unsaved::UnsavedCopy,
     /// The reader saved this text to the file it came from although the link
@@ -1505,11 +1504,6 @@ struct EditorDocument {
     /// The bits of the file's mode that let it run, which it gets again when
     /// it is created again.
     executable: u32,
-    /// The history revision a reload from disk replaced, and the disk
-    /// version it took, while that is still the file's version. Undoing back
-    /// to it reverts a change made outside the editor, which autosave must
-    /// not write without the reader choosing to.
-    reload_undo: Option<(u64, blake3::Hash)>,
     error: Option<String>,
     error_from_document_watch: bool,
     /// Why the disk didn't confirm the last save, as it reported it; see
@@ -1675,15 +1669,15 @@ struct DiskVersion {
     origin: DiskVersionOrigin,
 }
 
-/// Edits of an earlier version of a file, put over a newer one.
+/// Text that was made from an earlier version of its file than the one it
+/// would be saved over, which autosave must not do without the reader
+/// choosing to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RecoveredEdits {
-    /// The history revision that holds them.
-    revision: u64,
-    /// The version they were made to.
+struct Superseded {
+    /// The version it was made from.
     base: blake3::Hash,
-    /// The version they were put over.
-    over: blake3::Hash,
+    /// How it came to be over a newer one.
+    origin: DiskVersionOrigin,
 }
 
 /// How the buffer and the file on disk came to differ, with the reader asked

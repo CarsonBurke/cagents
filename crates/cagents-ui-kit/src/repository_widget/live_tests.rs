@@ -901,6 +901,135 @@ async fn recovered_edits_of_an_older_file_stay_a_choice_when_it_comes_back() {
     }
 }
 
+/// Text older than the file is asked about whichever way the buffer comes
+/// back to it, until the reader chooses it.
+#[tokio::test]
+async fn older_text_stays_a_choice_however_the_buffer_comes_back_to_it() {
+    if test_support::isolated_test(
+        "repository_widget::live_tests::older_text_stays_a_choice_however_the_buffer_comes_back_to_it",
+    ) {
+        return;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    crate::editor::unsaved::keep_in(copies.path().join("unsaved"));
+    for case in [
+        "reloaded",
+        "typed on and reloaded",
+        "reloaded without a crash",
+        "saved after a reload",
+        "discarded by hand",
+        "undone and created again",
+    ] {
+        let root = retained_save_tests::Checkout::new();
+        let path = root.path().join("live.txt");
+        let crashed = case != "reloaded without a crash";
+        if crashed {
+            crate::editor::unsaved::leave_for_test(
+                &copies.path().join("unsaved"),
+                &path,
+                "first",
+                "mine",
+            );
+            std::fs::write(&path, "second").unwrap();
+        } else {
+            std::fs::write(&path, "first").unwrap();
+        }
+        let (card, mut runtime) = opened(root.path(), "live.txt").await;
+        assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
+        runtime.set_auto_save(true);
+        let act = async |runtime: &mut RepositoryRuntime, action| {
+            let task = runtime.update(action);
+            settle(runtime, task).await;
+        };
+        let mut mine = "mine";
+        match case {
+            "discarded by hand" => {
+                type_text(card, &mut runtime, "second").await;
+                assert!(!runtime.is_dirty(), "{case}");
+                act(&mut runtime, RepositoryAction::Undo { card }).await;
+            }
+            "undone and created again" => {
+                act(&mut runtime, RepositoryAction::Undo { card }).await;
+                assert!(!runtime.is_dirty(), "{case}");
+                std::fs::remove_file(&path).unwrap();
+                until_missing(card, &mut runtime).await;
+                let overwrite = true;
+                act(&mut runtime, RepositoryAction::Save { card, overwrite }).await;
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+                act(&mut runtime, RepositoryAction::Redo { card }).await;
+            }
+            _ => {
+                if !crashed {
+                    type_text(card, &mut runtime, "mine").await;
+                    write_atomically(&path, "second");
+                    changed_underneath(card, &mut runtime).await;
+                }
+                if case == "typed on and reloaded" {
+                    mine = "mine, and more";
+                    type_text(card, &mut runtime, mine).await;
+                }
+                act(&mut runtime, RepositoryAction::Reload { card }).await;
+                assert_eq!(runtime.editor_text().as_deref(), Some("second"), "{case}");
+                if case == "saved after a reload" {
+                    type_text(card, &mut runtime, "second, and more").await;
+                    let overwrite = false;
+                    act(&mut runtime, RepositoryAction::Save { card, overwrite }).await;
+                    assert!(!runtime.is_dirty(), "{case}");
+                    act(&mut runtime, RepositoryAction::Undo { card }).await;
+                    assert!(!runtime.has_save_conflict(), "their own edit");
+                }
+                act(&mut runtime, RepositoryAction::Undo { card }).await;
+            }
+        }
+        let asks = |runtime: &RepositoryRuntime, after: &str| {
+            assert_eq!(runtime.editor_text().as_deref(), Some(mine), "{case}");
+            assert!(
+                runtime.is_dirty() && runtime.has_save_conflict(),
+                "{case}, {after}"
+            );
+            assert!(runtime.auto_save_revision().is_none(), "{case}, {after}");
+            let DocumentState::Editable(document) = &runtime.document else {
+                panic!("text document lost");
+            };
+            assert_eq!(document.edited_version(), blake3::hash(b"first"), "{case}");
+        };
+        asks(&runtime, "coming back");
+        act(&mut runtime, RepositoryAction::Undo { card }).await;
+        act(&mut runtime, RepositoryAction::Redo { card }).await;
+        asks(&runtime, "stepping away and back");
+
+        // The file changes and comes back to what it was.
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        for text in ["third", &on_disk] {
+            write_atomically(&path, text);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !matches!(&runtime.document, DocumentState::Editable(document)
+                    if document.disk_version.as_ref().is_some_and(|version| version.text == text))
+                {
+                    change(card, &mut runtime).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: {text} was never offered"));
+            asks(&runtime, text);
+        }
+        if crashed {
+            let overwrite = false;
+            act(&mut runtime, RepositoryAction::Save { card, overwrite }).await;
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), on_disk, "{case}");
+        }
+
+        // Chosen, it is the file's text, and no longer asked about.
+        act(&mut runtime, RepositoryAction::KeepBufferVersion { card }).await;
+        act(&mut runtime, RepositoryAction::Undo { card }).await;
+        act(&mut runtime, RepositoryAction::Redo { card }).await;
+        assert!(!runtime.has_save_conflict(), "{case}");
+        let overwrite = false;
+        act(&mut runtime, RepositoryAction::Save { card, overwrite }).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mine, "{case}");
+    }
+}
+
 /// A file that stopped being text can be written over with the text, or
 /// opened in its place, and trying to read it again takes neither away.
 #[tokio::test]

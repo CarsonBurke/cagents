@@ -292,7 +292,9 @@ impl RepositoryRuntime {
         }
         if !overwrite
             && let DocumentState::Editable(document) = &mut self.document
-            && document.superseded.is_some()
+            && document
+                .superseded
+                .is_some_and(|text| text.origin == DiskVersionOrigin::Recovered)
             && document.disk_problem != Some(DiskProblem::Deleted)
         {
             // The edits were made to an older file, so writing them takes a

@@ -1137,7 +1137,7 @@ impl RepositoryRuntime {
         {
             document.history.clear();
             document.saved_history_revision = document.history.revision();
-            document.reload_undo = None;
+            document.superseded_states.clear();
         }
     }
 
