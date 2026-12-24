@@ -107,17 +107,19 @@ impl ControlClient {
 
     /// Whose windows are in use; see
     /// [`crate::terminal_ipc::named::AttendedSide`]. `None` also from a daemon
-    /// that predates it, whose notices no other computer shows. `used` is when
-    /// someone last pressed something in the asking window, if that is news.
+    /// that predates it, whose notices no other computer shows. `used` names
+    /// the window someone came back to, and when they pressed something there.
     pub fn attended_side(
         &mut self,
-        used: Option<Instant>,
+        used: Option<(&str, Instant)>,
     ) -> Result<Option<crate::notifications::Side>, ControlError> {
         Ok(self
             .request_named_until(
                 crate::terminal_ipc::named::AttendedSide {
-                    used_ms_ago: used
-                        .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)),
+                    used: used.map(|(window, at)| crate::terminal_ipc::named::WindowUsed {
+                        window: window.into(),
+                        ms_ago: u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    }),
                 },
                 Instant::now() + super::IO_TIMEOUT,
             )?

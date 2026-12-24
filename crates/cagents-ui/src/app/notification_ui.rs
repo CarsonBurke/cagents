@@ -746,8 +746,8 @@ fn deliver(client: &mut ControlClient, requests: &Pending) -> Result<(), Undeliv
             .notification_presence(presence)
             .map_err(|error| Undelivered::of(&error, presence_refusal_notice(&error)))?;
     }
-    if requests.used.is_some() {
-        match client.attended_side(requests.used) {
+    if let Some(at) = requests.used {
+        match client.attended_side(Some((instance::window_slot(), at))) {
             Ok(_) => {}
             Err(error @ crate::control::ControlError::Remote { .. }) => {
                 tracing::debug!(%error, "the background service did not note that the window is in use");

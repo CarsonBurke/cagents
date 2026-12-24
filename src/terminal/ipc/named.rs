@@ -1517,10 +1517,18 @@ impl Operation for ShowDeviceNotices {
 /// itself, until someone presses something there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttendedSide {
-    /// How long ago someone pressed something in the asking window, one of
-    /// this computer's own. It may have had the keyboard all along, so its
-    /// presence doesn't say.
-    pub used_ms_ago: Option<u64>,
+    /// Someone came back to a window that had the keyboard all along, which
+    /// its presence can't say.
+    pub used: Option<WindowUsed>,
+}
+
+/// A key or pointer press in one of this computer's own windows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowUsed {
+    /// The window's name in its [`crate::notifications::Presence`], which
+    /// another of its connections publishes.
+    pub window: String,
+    pub ms_ago: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5017,7 +5025,10 @@ mod tests {
                 "../../../tests/fixtures/wire-formats/capabilities/notifications.attended.v1.json"
             ),
             &AttendedSide {
-                used_ms_ago: Some(300),
+                used: Some(WindowUsed {
+                    window: "main".into(),
+                    ms_ago: 300,
+                }),
             },
             &AttendedSideReply {
                 side: Some(crate::notifications::Side::Away),

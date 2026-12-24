@@ -337,13 +337,25 @@ impl Presenters {
         }
     }
 
-    /// Someone pressed something in `client`'s window here at `at`, which may
-    /// have had the keyboard all along. Whether that changes whose windows are
-    /// in use.
-    pub(super) fn use_here(&mut self, client: ClientId, at: Instant, now: Instant) -> bool {
+    /// Someone pressed something in `window` here at `at`, which may have had
+    /// the keyboard all along. `presence` says which connection it is known by.
+    /// Whether that changes whose windows are in use.
+    pub(super) fn use_here(
+        &mut self,
+        presence: &BTreeMap<ClientId, Presence>,
+        window: &str,
+        at: Instant,
+        now: Instant,
+    ) -> bool {
         let before = self.attended(now);
-        let (_, used) = self.here.entry(client).or_default();
-        *used = (*used).max(Some(at));
+        for (client, _) in presence
+            .iter()
+            .filter(|(_, presence)| presence.window == window)
+        {
+            if let Some((_, used)) = self.here.get_mut(client) {
+                *used = (*used).max(Some(at));
+            }
+        }
         self.attended(now) != before
     }
 
@@ -644,9 +656,10 @@ mod tests {
         offer(&mut presenters, LAPTOP, at(10));
         assert_eq!(presenters.attended(at(11)), Some(Side::Away));
 
+        assert!(!presenters.use_here(&windows, "other", at(20), at(20)));
         // A press from before the laptop was used says nothing new.
-        assert!(!presenters.use_here(OWN, at(5), at(12)));
-        assert!(presenters.use_here(OWN, at(20), at(20)));
+        assert!(!presenters.use_here(&windows, "main", at(5), at(12)));
+        assert!(presenters.use_here(&windows, "main", at(20), at(20)));
         assert_eq!(presenters.attended(at(20)), Some(Side::Here));
         assert_eq!(elected(&presenters), None);
         presenters.attend(&windows, at(21), false);
