@@ -4199,6 +4199,14 @@ impl Cagents {
                 }
             }
             Action::Quote(target, quote) => self.quote_in_draft(target, &quote),
+            Action::TakeSelection(target, purpose) => {
+                return self
+                    .chat_runtime(target)
+                    .map_or_else(Task::none, |runtime| runtime.take_selection(purpose));
+            }
+            Action::QuoteWords(target, words) => {
+                return self.quote_words_in_draft(target, &words);
+            }
             Action::RemoveQuote(target, index, removal) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();

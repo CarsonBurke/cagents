@@ -39,6 +39,8 @@ mod raised;
 pub(crate) use raised::Raised;
 pub(crate) use raised::closed_beneath_front;
 pub use raised::dismissing_backdrop;
+mod menu_beneath;
+pub use menu_beneath::context_menu_beneath;
 mod more_below;
 pub use more_below::{more_below, more_below_until_read};
 mod list_navigation;
@@ -413,10 +415,10 @@ impl Operation for ChildFocus {
 /// What a control says of the menu a key is about to open on it. A control
 /// offers one from its `operate`, and answers where it was wanted.
 #[derive(Default)]
-pub(crate) struct MenuPlace {
-    pub(crate) wanted: bool,
+pub struct MenuPlace {
+    pub wanted: bool,
     /// Where the menu opens: at the caret of a text, say.
-    pub(crate) at: Option<Point>,
+    pub at: Option<Point>,
 }
 
 /// Finds whether a control beneath has keyboard focus, and where it wants a

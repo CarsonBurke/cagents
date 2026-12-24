@@ -223,6 +223,38 @@ impl Cagents {
         }
     }
 
+    /// [`Action::QuoteWords`]: after what is written so far, as Markdown has
+    /// it, with the cursor under it for what they say about it.
+    pub(super) fn quote_words_in_draft(&mut self, target: Target, words: &str) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        let Some(quoted) = quoted_words(words) else {
+            return Task::none();
+        };
+        // A sent message shown again isn't what they were writing.
+        runtime.restore_unsent_after_recall();
+        let written = runtime.composer.words();
+        let written = written.trim_end_matches([' ', '\t']);
+        let apart = if written.trim().is_empty() || written.ends_with("\n\n") {
+            ""
+        } else if written.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        runtime.composer_action(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        let pasted = text_editor::Edit::Paste(Arc::new(format!("{apart}{quoted}\n\n")));
+        let pasted =
+            self.handle_chat_ui(Action::Composer(target, text_editor::Action::Edit(pasted)));
+        self.persist();
+        Task::batch([
+            pasted,
+            iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
+                .map(cosmic::Action::App),
+        ])
+    }
+
     /// The chat used last among the panes beside `card` that works in
     /// `directory` and can take a message.
     pub(super) fn chat_beside(&self, card: CardId, directory: &Path) -> Option<CardId> {
@@ -276,6 +308,25 @@ impl Cagents {
     }
 }
 
+/// `words` as a Markdown quotation, unless there are none.
+fn quoted_words(words: &str) -> Option<String> {
+    let words = words.trim_matches('\n').trim_end();
+    if words.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = words
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                ">".to_owned()
+            } else {
+                format!("> {line}")
+            }
+        })
+        .collect();
+    Some(lines.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{chat_runtime, chat_runtime_mut, live_chat_in, write};
@@ -308,6 +359,29 @@ mod tests {
         assert_eq!(draft(&app, chat).trim_end(), format!("{QUOTE}First this."));
         let written = chat_runtime(&app, chat).composer.words();
         assert_eq!(written.trim_end(), "First this.", "the lines are folded");
+        assert!(
+            chat_runtime(&app, chat).commands.is_idle(),
+            "nothing is sent"
+        );
+    }
+
+    /// Words quoted from the conversation go after what is written, which is
+    /// written on from under them.
+    #[test]
+    fn quoted_words_follow_what_is_written() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let chat = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("open"));
+        let target = chat_runtime(&app, chat).target;
+        drop(app.handle_chat_ui(Action::QuoteWords(target, "One.\n\nTwo.\n".into())));
+        assert_eq!(draft(&app, chat).trim_end(), "> One.\n>\n> Two.");
+        // What they write next is under it, and so is the next quotation.
+        write(&mut app, chat, "First this.");
+        let both = "> One.\n>\n> Two.\n\nFirst this.\n\n> One.";
+        drop(app.handle_chat_ui(Action::QuoteWords(target, "One.".into())));
+        assert_eq!(draft(&app, chat).trim_end(), both);
+        drop(app.handle_chat_ui(Action::QuoteWords(target, "\n".into())));
+        assert_eq!(draft(&app, chat).trim_end(), both);
         assert!(
             chat_runtime(&app, chat).commands.is_idle(),
             "nothing is sent"

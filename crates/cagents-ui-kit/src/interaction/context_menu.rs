@@ -37,7 +37,13 @@ pub(super) fn surface<'a, Message: Clone + 'static>(
 pub(super) fn lazy_surface<'a, Message: Clone + 'static>(
     builder: impl Fn() -> Vec<widget::menu::Tree<Message>> + 'a,
 ) -> Element<'a, Message> {
-    Element::new(MenuSurface {
+    Element::new(built_on_opening(builder))
+}
+
+pub(super) fn built_on_opening<'a, Message: Clone + 'static>(
+    builder: impl Fn() -> Vec<widget::menu::Tree<Message>> + 'a,
+) -> MenuSurface<'a, Message> {
+    MenuSurface {
         native: widget::context_menu(
             cosmic::iced::widget::Space::new()
                 .width(Length::Fill)
@@ -47,7 +53,7 @@ pub(super) fn lazy_surface<'a, Message: Clone + 'static>(
         shape: MenuShape::of::<Message>(&[]),
         builder: Some(Box::new(builder)),
         footprint: layout::Node::new(Size::ZERO),
-    })
+    }
 }
 
 /// What the geometry of a menu depends on.
@@ -93,7 +99,7 @@ struct MenuItems {
     translation: Vector,
 }
 
-struct MenuSurface<'a, Message> {
+pub(super) struct MenuSurface<'a, Message> {
     native: widget::ContextMenu<'a, Message>,
     shape: MenuShape,
     builder: Option<Box<dyn Fn() -> Vec<widget::menu::Tree<Message>> + 'a>>,
@@ -113,11 +119,22 @@ impl<Message: Clone + 'static> MenuSurface<'_, Message> {
             );
         }
     }
+    /// Whether the menu would have anything in it now.
+    pub(super) fn offers(&self) -> bool {
+        self.builder
+            .as_ref()
+            .is_none_or(|builder| !builder().is_empty())
+    }
     /// Whether the native menu is open, from the native state itself.
     ///
     /// `LocalState` is private to libcosmic, but its `overlay` returns a menu
     /// exactly when that state is open, and building one has no side effects.
-    fn menu_open(&mut self, tree: &mut Tree, renderer: &Renderer, viewport: &Rectangle) -> bool {
+    pub(super) fn menu_open(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+    ) -> bool {
         if self.builder.is_some() && self.shape.items == 0 {
             return false;
         }

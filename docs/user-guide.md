@@ -2948,6 +2948,9 @@ and path so the producer can supply a concrete supported image.
   Escape closes find. The match you are at opens if it is folded, and folds
   again when you move on. A line below the text says when part of the chat isn't
   searched.
+- Right-click the text of a chat to **Copy** it or to **Quote in your message**,
+  which puts it there as a quotation to write under. The menu is for what is
+  selected, or for the paragraph you clicked where nothing is.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
   and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.

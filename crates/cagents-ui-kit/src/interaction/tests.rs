@@ -3480,6 +3480,45 @@ mod context_menus {
         assert!(frames.menu_is_open(row()));
     }
 
+    /// A menu beneath opens where nothing in front of it has one, and only
+    /// with something in it.
+    #[test]
+    fn a_menu_beneath_leaves_the_click_to_the_menu_of_what_is_there() {
+        let inner = std::rc::Rc::new(std::cell::Cell::new(0));
+        let outer = std::rc::Rc::new(std::cell::Cell::new(0));
+        let view = |own_menu: bool, items: usize| -> Element<'static, Act> {
+            let (inner, outer) = (inner.clone(), outer.clone());
+            let content = if own_menu {
+                context_menu_lazy(bare_row(), move || {
+                    inner.set(inner.get() + 1);
+                    menu(3)
+                })
+            } else {
+                bare_row()
+            };
+            context_menu_beneath(content, move || {
+                outer.set(outer.get() + 1);
+                menu(items)
+            })
+        };
+        let mut frames = Frames::new();
+        frames.frame(view(true, 3), &[], ANCHOR);
+        frames.frame(view(true, 3), &right_click(), ANCHOR);
+        frames.frame(view(true, 3), &[redraw()], ANCHOR);
+        assert!(frames.menu_is_open(view(true, 3)));
+        assert!(inner.get() > 0);
+        assert_eq!(outer.get(), 0, "the row's own menu took the click");
+
+        let mut frames = Frames::new();
+        frames.frame(view(false, 0), &[], ANCHOR);
+        frames.frame(view(false, 0), &right_click(), ANCHOR);
+        frames.frame(view(false, 0), &[redraw()], ANCHOR);
+        assert!(!frames.menu_is_open(view(false, 0)), "it has nothing in it");
+        frames.frame(view(false, 3), &right_click(), ANCHOR);
+        frames.frame(view(false, 3), &[redraw()], ANCHOR);
+        assert!(frames.menu_is_open(view(false, 3)));
+    }
+
     /// A menu open beneath a front such as the command palette closes as
     /// the front takes the keyboard, though it has no message of its own
     /// to close with: it isn't there once the front closes.

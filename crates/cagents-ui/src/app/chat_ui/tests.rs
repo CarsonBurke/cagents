@@ -34254,7 +34254,7 @@ fn hidden_selected_child_resumes_actual_appended_body_after_scratch_release() {
         end: Some(end),
         anchor_prefix: catalog.fingerprint(anchor),
         end_prefix: catalog.fingerprint(end),
-        document: None,
+        ..Default::default()
     };
     drop(catalog);
     runtime.set_visible(false).unwrap();
@@ -39567,7 +39567,7 @@ fn hidden_chat_releases_all_transcript_owners_and_rehydrates_reader_state() {
         end: Some(end),
         anchor_prefix: document.fingerprint(anchor),
         end_prefix: document.fingerprint(end),
-        document: None,
+        ..Default::default()
     }));
     let key = runtime.selection_key();
     runtime.selection_document.get_mut().install(key, document);

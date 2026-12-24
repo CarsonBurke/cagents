@@ -59,6 +59,15 @@ pub struct CopyRequest {
     pub(super) document: find_navigation::DocumentEpoch,
     pub(super) intent: text_copy::Intent,
     range: CopyRange,
+    purpose: Purpose,
+}
+
+/// What selected text is wanted for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    Copy,
+    /// To write about, in the chat's own message.
+    Quote,
 }
 
 #[derive(Clone)]
@@ -69,10 +78,26 @@ enum CopyRange {
 }
 
 impl CopyRequest {
+    /// The text `bookmark` has selected in `document`, for `purpose`.
+    pub(super) fn of(
+        bookmark: Bookmark,
+        document: find_navigation::DocumentEpoch,
+        purpose: Purpose,
+    ) -> Option<Self> {
+        Some(Self {
+            document,
+            intent: text_copy::Intent::begin(),
+            range: bookmark.range()?,
+            purpose,
+        })
+    }
+
     pub(super) fn copy(
         self,
+        target: Target,
         catalog: impl FnOnce() -> Arc<Catalog> + Send + 'static,
     ) -> Task<Message> {
+        let purpose = self.purpose;
         iced::Task::future(async move {
             let intent = self.intent;
             if !intent.is_current() {
@@ -101,8 +126,52 @@ impl CopyRequest {
             .flatten()?;
             Some((intent, text))
         })
-        .then(|ready| ready.map_or_else(Task::none, |(intent, text)| intent.write_literal(text)))
+        .then(move |ready| match (ready, purpose) {
+            (Some((intent, text)), Purpose::Copy) => intent.write_literal(text),
+            (Some((_, text)), Purpose::Quote) => {
+                cosmic::task::message(action(Action::QuoteWords(target, text)))
+            }
+            (None, _) => Task::none(),
+        })
     }
+}
+
+/// An entry of the menu over a conversation's text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MenuEntry(Target, Purpose);
+
+impl widget::menu::Action for MenuEntry {
+    type Message = Message;
+
+    fn message(&self) -> Message {
+        action(Action::TakeSelection(self.0, self.1))
+    }
+}
+
+/// `transcript`, with a menu for what is selected in it, or for the paragraph
+/// it is opened on.
+pub(super) fn with_menu<'a>(
+    transcript: Element<'a, Message>,
+    target: Target,
+    bookmark: Rc<RefCell<Bookmark>>,
+) -> Element<'a, Message> {
+    crate::interaction::context_menu_beneath(transcript, move || {
+        use widget::menu::Item;
+        if bookmark.borrow().range().is_none() {
+            return Vec::new();
+        }
+        widget::menu::items(
+            &HashMap::new(),
+            vec![
+                Item::Button("Copy", None, MenuEntry(target, Purpose::Copy)),
+                Item::Button(
+                    "Quote in your message",
+                    None,
+                    MenuEntry(target, Purpose::Quote),
+                ),
+            ],
+        )
+    })
 }
 
 /// Use the current logical catalog when available. A cold widget reads
@@ -177,6 +246,7 @@ impl Selection<'_> {
             anchor_prefix: fingerprint(state.anchor, bookmark.anchor, bookmark.anchor_prefix),
             end_prefix: fingerprint(state.end, bookmark.end, bookmark.end_prefix),
             document: self.request.map(|request| request.document),
+            pending: state.pending,
         };
     }
 
@@ -187,6 +257,90 @@ impl Selection<'_> {
             && !self.requested.replace(true)
         {
             shell.publish(action(Action::SelectionRequested(*target, None)));
+        }
+    }
+
+    /// Where the last of what is selected is on screen.
+    fn selected_on_screen(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+    ) -> Option<Point> {
+        let mut read = self.read(None, true);
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut read);
+        let ranges = tree.state.downcast_ref::<State>().ranges(&read)?;
+        read.blocks
+            .iter()
+            .zip(ranges.iter())
+            .rev()
+            .filter(|(block, range)| {
+                range.start < range.end.min(block.start + block.plain.len())
+                    && block.start < range.end
+            })
+            .find_map(|(block, _)| block.visible)
+            .map(|visible| visible.center())
+    }
+
+    /// Selects what a menu opened at `cursor` is about: what is selected, if
+    /// it was opened on that, or else the paragraph there. Opened beside the
+    /// text it is for what is selected.
+    fn select_for_menu(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        shell: &mut Shell<'_, Message>,
+        visible: Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<State>();
+        if std::mem::take(&mut state.menu_by_key) || state.dragging || state.pending.is_some() {
+            return;
+        }
+        let mut read = self.read(cursor.position(), true);
+        read.host_clip = Some(visible);
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut read);
+        let Some(block) = read.endpoint(true) else {
+            return;
+        };
+        let hit = block.start + block.hit;
+        let identity = block.identity;
+        let inside = state.ranges(&read).is_some_and(|ranges| {
+            read.blocks.iter().zip(ranges.iter()).any(|(other, range)| {
+                std::ptr::eq(other, block) && !range.is_empty() && range.contains(&hit)
+            })
+        });
+        if inside {
+            return;
+        }
+        let range = block.hit_range(Unit::Paragraph);
+        let at = |byte| Endpoint { identity, byte };
+        let (start, end) = (at(range.start), at(range.end));
+        state.anchor = Some(start);
+        state.end = Some(end);
+        state.initial = Some((start, end));
+        state.unit = Unit::Paragraph;
+        state.link = None;
+        state.focused = true;
+        keyboard_owner::claim(state.identity);
+        self.request_catalog(shell);
+        let ranges = state.ranges(&read);
+        self.save_bookmark(state, &read);
+        let mut apply = Apply {
+            ranges: ranges.as_deref().unwrap_or(&[]),
+            index: 0,
+            changed: 0,
+        };
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut apply);
+        if apply.changed > 0 {
+            shell.request_redraw();
         }
     }
 
@@ -228,10 +382,12 @@ struct State {
     unit: Unit,
     initial: Option<(Endpoint, Endpoint)>,
     next_scroll: Option<iced::time::Instant>,
+    /// The menu is opening by a key, for what is selected.
+    menu_by_key: bool,
 }
 
 #[derive(Clone, Copy)]
-enum PendingSelection {
+pub(super) enum PendingSelection {
     All,
     FromStart,
 }
@@ -361,6 +517,7 @@ impl Default for State {
             unit: Unit::Character,
             initial: None,
             next_scroll: None,
+            menu_by_key: false,
         }
     }
 }
@@ -1291,6 +1448,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
         tree::State::new(State {
             anchor: bookmark.anchor,
             end: bookmark.end,
+            pending: bookmark.pending,
             context: self
                 .context
                 .as_ref()
@@ -1312,20 +1470,20 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 .as_ref()
                 .map(|(target, subagent)| (*target, subagent.as_deref()))
         {
+            let bookmark = self
+                .bookmark
+                .as_ref()
+                .map(|bookmark| *bookmark.borrow())
+                .unwrap_or_default();
             *state = State {
                 context: self
                     .context
                     .as_ref()
                     .map(|(target, subagent)| (*target, subagent.as_deref().map(str::to_owned))),
                 reset: true,
-                anchor: self
-                    .bookmark
-                    .as_ref()
-                    .and_then(|bookmark| bookmark.borrow().anchor),
-                end: self
-                    .bookmark
-                    .as_ref()
-                    .and_then(|bookmark| bookmark.borrow().end),
+                anchor: bookmark.anchor,
+                end: bookmark.end,
+                pending: bookmark.pending,
                 ..State::default()
             };
         }
@@ -1458,7 +1616,17 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
         renderer: &cosmic::Renderer,
         operation: &mut dyn Operation,
     ) {
-        operation.focusable(None, layout.bounds(), tree.state.downcast_mut::<State>());
+        let state = tree.state.downcast_mut::<State>();
+        operation.focusable(None, layout.bounds(), state);
+        if state.focused && (state.pending.is_some() || state.anchor != state.end) {
+            let mut menu = crate::interaction::MenuPlace::default();
+            operation.custom(None, layout.bounds(), &mut menu);
+            if menu.wanted {
+                menu.at = self.selected_on_screen(tree, layout, renderer);
+                tree.state.downcast_mut::<State>().menu_by_key = menu.at.is_some();
+                operation.custom(None, layout.bounds(), &mut menu);
+            }
+        }
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
@@ -1715,14 +1883,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             self.save_bookmark(state, &read);
             if command == Some('c') {
                 if let Some(request) = self.request {
-                    let saved = self.bookmark.as_ref().map(|bookmark| *bookmark.borrow());
-                    let range = match state.pending {
-                        Some(PendingSelection::All) => Some(CopyRange::All),
-                        Some(PendingSelection::FromStart) => saved.map(CopyRange::FromStart),
-                        None => saved
-                            .filter(|saved| saved.anchor != saved.end)
-                            .map(CopyRange::Between),
-                    };
+                    let range = self
+                        .bookmark
+                        .as_ref()
+                        .and_then(|bookmark| bookmark.borrow().range());
                     if let Some(range) = range
                         && let Some((target, _)) = &self.context
                     {
@@ -1732,6 +1896,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                                 document: request.document,
                                 intent: text_copy::Intent::begin(),
                                 range,
+                                purpose: Purpose::Copy,
                             }),
                         )));
                         captured = true;
@@ -1804,6 +1969,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             shell,
             viewport,
         );
+        // A menu of what is there itself has taken the release.
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right))
+        ) && takes_press
+            && !shell.is_event_captured()
+        {
+            self.select_for_menu(tree, layout, cursor, renderer, shell, visible);
+        }
         if (autoscrolled
             || wheel_animating
             || matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. })))

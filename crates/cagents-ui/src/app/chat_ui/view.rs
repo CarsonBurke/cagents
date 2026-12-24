@@ -1141,25 +1141,29 @@ impl MainTranscriptShell {
         .center_x(Length::Fill);
         crate::ui_memory::gate(crate::context_tree::keep(
             (self.target, None::<String>),
-            selection::transcript_virtualized(
-                scroll::transcript_observed_with_aliases(
-                    transcript,
+            selection::with_menu(
+                selection::transcript_virtualized(
+                    scroll::transcript_observed_with_aliases(
+                        transcript,
+                        self.target,
+                        None,
+                        Vec::new(),
+                        self.follow_end,
+                        self.aliases.clone(),
+                        self.observed_scroll.clone(),
+                        self.scroll_memory.clone(),
+                        self.restoration_pending,
+                        self.preparing.clone(),
+                        self.find_intent.clone(),
+                        self.history.clone(),
+                    ),
                     self.target,
                     None,
-                    Vec::new(),
-                    self.follow_end,
-                    self.aliases.clone(),
-                    self.observed_scroll.clone(),
-                    self.scroll_memory.clone(),
-                    self.restoration_pending,
-                    self.preparing.clone(),
-                    self.find_intent.clone(),
-                    self.history.clone(),
+                    self.catalog.clone(),
+                    self.request_context,
+                    self.bookmark.clone(),
                 ),
                 self.target,
-                None,
-                self.catalog.clone(),
-                self.request_context,
                 self.bookmark.clone(),
             ),
         ))
