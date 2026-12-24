@@ -2714,19 +2714,19 @@ impl Cagents {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.base = value;
                 }
-                Task::none()
+                self.pull_request_edited()
             }
             Message::PullRequestHeadChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.head = value;
                 }
-                Task::none()
+                self.pull_request_edited()
             }
             Message::PullRequestTitleChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.title = value;
                 }
-                Task::none()
+                self.pull_request_edited()
             }
             Message::PullRequestBodyCursor(cursor) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
@@ -2735,20 +2735,22 @@ impl Cagents {
                 Task::none()
             }
             Message::PullRequestBodyChanged(action) => {
+                let is_edit = action.is_edit();
                 if let Some(dialog) = &mut self.dialogs.pull_request {
-                    let is_edit = action.is_edit();
                     dialog.body.0.perform(action);
-                    if is_edit {
-                        self.pull_request_dictation_edited();
-                    }
                 }
-                Task::none()
+                if is_edit {
+                    self.pull_request_dictation_edited();
+                    self.pull_request_edited()
+                } else {
+                    Task::none()
+                }
             }
             Message::PullRequestDraftChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.draft = value;
                 }
-                Task::none()
+                self.pull_request_edited()
             }
             Message::PullRequestRetryConfirmed(confirmed) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request
@@ -2771,7 +2773,9 @@ impl Cagents {
                 mut dialog,
                 generation,
                 result,
-            } => match result {
+            } => {
+                let saved = self.pull_request_answered(&dialog, &result);
+                let answered = match result {
                 Ok(PullRequestCreationOutcome::Created { url, .. }) => {
                     self.status = Some(TransientNotice::success(Raised::Asked, format!(
                         "Created pull request {url}"
@@ -2808,7 +2812,9 @@ impl Cagents {
                     self.status = Some(not_sent.notice());
                     self.restore_pull_request_dialog(*dialog, generation)
                 }
-            },
+                };
+                Task::batch([saved, answered])
+            }
             Message::RestorePullRequestDialog { dialog, generation } => {
                 self.restore_pull_request_dialog(dialog, generation)
             }

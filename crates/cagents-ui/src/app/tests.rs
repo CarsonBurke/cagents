@@ -5779,11 +5779,13 @@ fn pull_request_test_dialog() -> PullRequestDialog {
         worktree: None,
         base: "release".into(),
         head: "topic/authored-change".into(),
+        branch: "topic/authored-change".into(),
         title: "Keep the authored title".into(),
         body: "A carefully authored description.\n\nWith details for reviewers.".into(),
         draft: true,
         retry_confirmation: None,
         candidate: None,
+        edited: false,
     }
 }
 
@@ -5918,6 +5920,85 @@ fn pull_request_local_rejection_preserves_authored_draft() {
     let _ = app.update(Message::SubmitPullRequest);
 
     assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+}
+
+/// What a person wrote for a pull request is saved as they write it, comes
+/// back when they create one from the same branch, and goes once it exists.
+#[test]
+fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
+    fn open(app: &mut Cagents, dialog: &PullRequestDialog) -> PullRequestDialog {
+        drop(app.open_pull_request_dialog(PullRequestDialog {
+            title: String::new(),
+            body: String::new().into(),
+            draft: false,
+            ..dialog.clone()
+        }));
+        app.dialogs.pull_request.clone().unwrap()
+    }
+    let blank = PullRequestDialog {
+        body: "Why.\n\nHow.".into(),
+        ..pull_request_test_dialog()
+    };
+    let mut app = context_inspector_test_app(false);
+    authorize_pull_request_test(&mut app, &blank);
+    open(&mut app, &blank);
+    assert!(app.unsent_text().is_empty(), "nothing is written yet");
+    app.navigation_save = None;
+    drop(app.update(Message::PullRequestTitleChanged("Fix startup".into())));
+    assert!(app.navigation_save.is_some(), "typing alone saves it");
+    drop(app.update(Message::PullRequestBodyChanged(
+        iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+            std::sync::Arc::new(blank.body.0.text()),
+        )),
+    )));
+    let saved = app.persistent_workspace().unsent_text.clone();
+    assert_eq!(saved.pull_requests.len(), 1);
+
+    // After a crash, or a dismissed dialog, for that branch only.
+    drop(app.update(Message::CancelDialog));
+    let mut restarted = context_inspector_test_app(false);
+    authorize_pull_request_test(&mut restarted, &blank);
+    restarted.restore_unsent_text(saved.clone());
+    assert_eq!(restarted.unsent_text(), saved);
+    for app in [&mut app, &mut restarted] {
+        let other = PullRequestDialog {
+            branch: "other".into(),
+            ..blank.clone()
+        };
+        assert_eq!(open(app, &other).title, "");
+        let back = open(app, &blank);
+        assert_eq!(back.title, "Fix startup");
+        assert_eq!(back.body, blank.body);
+        assert_eq!(back.retry_confirmation, None);
+    }
+
+    // Cut off while GitHub is asked, it may exist: it asks before a second.
+    let dialog = app.dialogs.pull_request.clone().unwrap();
+    drop(app.update(Message::SubmitPullRequest));
+    let sent = app.durable.unsent_text.clone();
+    assert!(sent.pull_requests[0].sent, "saved before gh runs");
+    restarted.restore_unsent_text(sent);
+    assert_eq!(open(&mut restarted, &blank).retry_confirmation, Some(false));
+
+    // Refused, it is only text again; created, it is gone.
+    let refused = Err(PullRequestNotSent::Refused("rate limited".into()));
+    drop(app.update(pull_request_completion(&app, &dialog, refused)));
+    assert!(!app.unsent_text().pull_requests[0].sent);
+    drop(app.update(Message::SubmitPullRequest));
+    let created = Ok(PullRequestCreationOutcome::Created {
+        key: crate::github::PullRequestKey::new(blank.repository.clone(), 1).unwrap(),
+        url: Url::parse("https://github.com/owner/repo/pull/1").unwrap(),
+        pull_request: None,
+        normalization_warning: None,
+    });
+    drop(app.update(pull_request_completion(&app, &dialog, created)));
+    assert!(app.persistent_workspace().unsent_text.is_empty());
+
+    // Cleared by hand, nothing is kept either.
+    open(&mut app, &blank);
+    drop(app.update(Message::PullRequestTitleChanged("Again".into())));
+    drop(app.update(Message::PullRequestTitleChanged(String::new())));
+    assert!(app.unsent_text().is_empty());
 }
 
 #[test]
@@ -7863,11 +7944,13 @@ fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
         worktree: None,
         base: "main".into(),
         head: "topic".into(),
+        branch: "topic".into(),
         title: String::new(),
         body: String::new().into(),
         draft: false,
         retry_confirmation: None,
         candidate: None,
+        edited: false,
     });
     assert_eq!(
         app.nested_modal_focus_target().unwrap().to_string(),

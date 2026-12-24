@@ -16,6 +16,8 @@ pub(super) struct Dialogs {
     /// tick is kept in settings only once the action goes ahead.
     pub(super) dont_ask_again: BTreeSet<settings::Confirmation>,
     pub(super) pull_request: Option<PullRequestDialog>,
+    /// Pull requests written and not created, the open one included.
+    pub(super) unsent_pull_requests: Vec<crate::model::UnsentPullRequest>,
     /// Opening or dismissing a newer draft supersedes in-flight draft recovery.
     pub(super) pull_request_generation: u64,
     pub(super) dirty_repository_close: Option<DirtyRepositoryClose>,
@@ -1239,11 +1241,13 @@ mod tests {
             worktree: None,
             base: "main".into(),
             head: "topic".into(),
+            branch: "topic".into(),
             title: "Title".into(),
             body: PullRequestDescription(cosmic::widget::text_editor::Content::new()),
             draft: false,
             retry_confirmation: None,
             candidate: None,
+            edited: false,
         }
     }
 
