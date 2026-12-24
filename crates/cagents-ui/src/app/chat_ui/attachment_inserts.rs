@@ -1541,11 +1541,10 @@ impl Cagents {
                     return settled;
                 };
                 let latest = runtime.latest_snapshot();
-                if latest.exited && latest.provider_parked && !runtime.snapshot.exited {
+                if latest.exited && !runtime.snapshot.exited {
                     runtime.refresh();
                 }
-                let stopped =
-                    latest.exited && !(latest.provider_parked && runtime.silently_parked());
+                let stopped = latest.exited && !runtime.can_send_after_idle_resume();
                 if !runtime.composer_submit_available()
                     || (!runtime.is_draft() && (stopped || latest.read_only_reason.is_some()))
                 {
