@@ -384,6 +384,13 @@ discard back, choose **Undo** in the panel before you close the window. A file t
 has changed since is left alone. Unstage a staged file with its **−** before you
 discard it.
 
+To read each change before staging it, click a file. Above its diff are where it
+is in the list, arrows to the files before and after it, and **Stage file**, or
+`Ctrl+Shift+S`, which stages it and opens the next one. If you edited the file
+there, the button is **Save and stage**. New files come after the changed ones,
+and after the last file the diff stays open. For a file with conflicts the button
+is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file**.
+
 The Source control and Files views:
 
 - **Files** browses the selected worktree and can list untracked, nonignored

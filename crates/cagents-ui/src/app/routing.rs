@@ -196,6 +196,8 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::TogglePaneInspector(_)
         | Message::ClosePaneInspector(_)
         | Message::ReviewFilePanelToggle { .. }
+        | Message::ReviewStepFile { .. }
+        | Message::ReviewFinishFile { .. }
         | Message::ReviewFilePanelResize { .. }
         | Message::ReviewFilePanelResizeFinished
         | Message::ContextSection(_)

@@ -3050,7 +3050,7 @@ use source_control_model::*;
 #[allow(unused_imports)]
 pub use source_control_model::{
     BranchChangeRow, BranchChanges, BranchChangesModel, ChangeGroup, ChangeRow, CommitChanges,
-    CommitRow, FileRow, FileSearch, FileTree, FolderListing, PublishDraft, ReviewFile,
+    CommitRow, FileRow, FileSearch, FileTree, FolderListing, PublishDraft, ReviewEntry, ReviewFile,
     ReviewPosition, ReviewScope, SourceControlModel, TreeGitStatus,
 };
 

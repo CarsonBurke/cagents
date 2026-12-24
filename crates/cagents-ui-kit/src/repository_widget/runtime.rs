@@ -42,6 +42,7 @@ impl RepositoryRuntime {
             directory_only: descriptor.selected_file.is_some(),
             descriptor,
             review_origin: None,
+            kept_comparison: None,
             host: FileHost::for_this_window(),
             original_editor_root: None,
             original_read_attested: false,
@@ -123,6 +124,9 @@ impl RepositoryRuntime {
             basis_resolution: None,
             auto_save: true,
             wrap: crate::settings::EditorWrap::default(),
+            wrap_diff: None,
+            opened_diff_offset: None,
+            measuring_wrap: None,
             line_height: 1.5,
             syntax_theme: crate::settings::SyntaxTheme::Auto,
             listed_directories: BTreeSet::new(),
@@ -285,8 +289,10 @@ impl RepositoryRuntime {
     }
 
     /// Changes presentation without replacing the open buffer or its edit history.
-    pub fn set_wrap(&mut self, wrap: crate::settings::EditorWrap) {
+    /// A diff that no longer wraps scrolls to where the reader was.
+    pub fn set_wrap(&mut self, wrap: crate::settings::EditorWrap) -> Task<RepositoryAction> {
         self.wrap = wrap;
+        self.unwrap_diffs()
     }
 
     /// Changes the editor's relative line height without replacing the buffer.
@@ -1266,7 +1272,12 @@ impl RepositoryRuntime {
         let Some(subject) = self.subject_file() else {
             return Task::none();
         };
-        if !self.file_has_basis(&subject, &self.diff_basis) && self.basis_resolution.is_none() {
+        let emptied =
+            !self.file_has_basis(&subject, &self.diff_basis) && self.basis_resolution.is_none();
+        if emptied && self.keeps_comparison() {
+            // The rows it had aren't changes any more.
+            self.stale_diff = None;
+        } else if emptied {
             self.diff_basis = if subject.unstaged {
                 DiffBasis::IndexToWorktree
             } else {
@@ -3478,14 +3489,90 @@ impl RepositoryRuntime {
         &self,
         stage: bool,
     ) -> Option<crate::repository::PathSelection> {
-        use crate::repository::{PathSelection, RepoPath};
-        let file = self.subject_file()?;
         if self.mutation_refresh_pending
             || self.blocks_navigation()
-            || !(if stage { file.unstaged } else { file.staged })
+            || !self.subject_has_changes(!stage)
         {
             return None;
         }
+        self.subject_selection(stage)
+    }
+
+    /// Whether the open file's comparison is on screen as the file is now, or
+    /// why there is none: not one on its way, one kept on screen until its
+    /// successor is read, or one that has yet to be chosen. Behind what is
+    /// being typed it lags for a moment, which the person wrote themselves.
+    pub fn shows_comparison(&self) -> bool {
+        // The file has changed on disk, and is being read.
+        let behind = self.document_reading
+            || self.document_reload_pending
+                && (self.document_watch.is_some() || !self.host.is_local());
+        self.shows_diff()
+            && !behind
+            && self.basis_resolution.is_none()
+            && (self.working_diff_failure().is_some()
+                || matches!(
+                    self.diff_state(&self.diff_basis),
+                    Some(DiffState::Ready(..))
+                ) && (!self.editable_working_diff()
+                    || self.is_dirty()
+                    || self.working_model_current()))
+    }
+
+    /// Whether the person has yet to choose what to compare with, or that
+    /// comparison is not to be had.
+    pub fn resolves_comparison(&self) -> bool {
+        self.basis_resolution.is_some()
+    }
+
+    /// Keeps the open file on the comparison it shows once staging leaves
+    /// nothing in it. Going over to the other one would put the opposite
+    /// action where the person has just pressed.
+    pub fn keep_comparison(&mut self) {
+        self.kept_comparison = self
+            .selected
+            .as_ref()
+            .map(|file| (file.path.clone(), self.diff_basis.clone()));
+    }
+
+    /// Whether the comparison on screen is the one kept for this file, which
+    /// still has changes on the other side of the index.
+    fn keeps_comparison(&self) -> bool {
+        self.subject_file().is_some_and(|file| file.changed())
+            && self
+                .kept_comparison
+                .as_ref()
+                .zip(self.selected.as_ref())
+                .is_some_and(|((path, basis), file)| {
+                    *path == file.path && *basis == self.diff_basis
+                })
+    }
+
+    /// How many other files have changes that aren't staged.
+    pub(super) fn others_unstaged(&self) -> usize {
+        let FileListState::Ready(files) = &self.files else {
+            return 0;
+        };
+        let open = self.selected.as_ref().map(|file| &file.path);
+        files
+            .iter()
+            .filter(|file| file.unstaged && Some(&file.path) != open)
+            .count()
+    }
+
+    /// Whether the file the buffer is has staged (`staged`) or unstaged
+    /// changes, whatever is keeping them from being staged just now.
+    pub fn subject_has_changes(&self, staged: bool) -> bool {
+        self.subject_file()
+            .is_some_and(|file| if staged { file.staged } else { file.unstaged })
+    }
+
+    /// What staging (`stage`) or unstaging the file the buffer is names,
+    /// whether or not it can be staged just now: for a save that is about to
+    /// give the file the changes it stages.
+    pub fn subject_selection(&self, stage: bool) -> Option<crate::repository::PathSelection> {
+        use crate::repository::{PathSelection, RepoPath};
+        let file = self.subject_file()?;
         let old_path = if stage {
             &file.unstaged_old_path
         } else {
@@ -4340,7 +4427,9 @@ impl RepositoryRuntime {
         !self.is_saving()
             && !self.directory_only
             && self.subject_file().is_some_and(|file| {
-                self.file_has_basis(&file, &self.diff_basis) || self.basis_resolution.is_some()
+                self.file_has_basis(&file, &self.diff_basis)
+                    || self.basis_resolution.is_some()
+                    || self.keeps_comparison()
             })
     }
 

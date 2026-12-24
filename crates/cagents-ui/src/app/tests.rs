@@ -10677,10 +10677,8 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_eq!(app.workspace.focused(), Some(card), "the same pane steps");
         assert_shows(&app, card, "other.txt", &unstaged);
-        for _ in 0..2 {
-            let task = step(&mut app, true);
-            settle(&mut app, task).await;
-        }
+        let task = step(&mut app, true);
+        settle(&mut app, task).await;
         assert_shows(&app, card, "z.txt", &unstaged);
         let position = app.review_position(card).unwrap().2;
         assert_eq!(
@@ -10689,6 +10687,12 @@ mod repository_clone_navigation {
             "the last unstaged file, untracked apart"
         );
         assert!(position.neighbor(true).is_none());
+        // New files come after the changed ones.
+        for (forward, shows) in [(true, "new.txt"), (true, "new.txt"), (false, "z.txt")] {
+            let task = step(&mut app, forward);
+            settle(&mut app, task).await;
+            assert_shows(&app, card, shows, &unstaged);
+        }
 
         // m.txt is staged from elsewhere while the pane still shows it.
         for _ in 0..2 {
@@ -10980,6 +10984,231 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
         assert!(app.return_to_review_row().is_none(), "opened from a chat");
+    }
+
+    /// A diff's header says where its file is among its group's, and its
+    /// primary action stages the file and goes on to the next one. After the
+    /// last one the pane stays. A file with unsaved edits is saved first,
+    /// then staged.
+    #[tokio::test]
+    async fn the_diff_header_stages_a_file_and_goes_on_to_the_next() {
+        let fixture = Fixture::new().await;
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(&fixture.root)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        for name in ["a.txt", "z.txt"] {
+            std::fs::write(fixture.root.join(name), "committed\n").unwrap();
+        }
+        git(&["add", "a.txt", "z.txt"]);
+        git(&["commit", "-qm", "more"]);
+        let (mut app, first) = fixture.app(false, false).await;
+        for name in ["a.txt", "current.txt", "other.txt", "z.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let key = bind_sidebar(&mut app, &fixture, first);
+        let read = |app: &mut Cagents| {
+            let snapshot = RepositoryService::system("git")
+                .snapshot_with_options(
+                    &fixture.root,
+                    crate::repository::SnapshotOptions::default(),
+                    &CancellationToken::default(),
+                )
+                .unwrap();
+            app.sidebar_model.source_control =
+                Some(SourceControlModel::ready(key.clone(), &snapshot));
+        };
+        read(&mut app);
+        // `settle`, also finishing the Git mutations the header starts.
+        async fn finish(app: &mut Cagents, task: Task<Message>) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut pending = VecDeque::from([task]);
+                while let Some(task) = pending.pop_front() {
+                    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                        continue;
+                    };
+                    while let Some(action) = stream.next().await {
+                        if let iced::runtime::Action::Output(cosmic::Action::App(
+                            message @ (Message::Repository(_)
+                            | Message::SourceControlMutated { .. }),
+                        )) = action
+                        {
+                            pending.push_back(app.update(message));
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the stage and the loads it starts finish");
+        }
+        let staged = || git(&["diff", "--cached", "--name-only"]);
+        let unstaged = DiffBasis::IndexToWorktree;
+
+        let task = open_change(&mut app, &key, "current.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        let chords = crate::shortcut_hints::EditorChords::default();
+        let review = app.diff_review(card, &chords);
+        let stepper = review.stepper.unwrap();
+        assert_eq!(stepper.position, "2 of 4 unstaged");
+        assert!(stepper.previous.is_some() && stepper.next.is_some());
+        let action = review.action.unwrap();
+        assert_eq!(action.label, "Stage file");
+        assert!(action.message.is_some(), "{:?}", action.disabled_reason);
+
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert_eq!(staged(), "current.txt\n");
+        assert_eq!(app.workspace.focused(), Some(card), "the same pane goes on");
+        assert_shows(&app, card, "other.txt", &unstaged);
+        read(&mut app);
+        assert_eq!(
+            app.diff_review(card, &chords).stepper.unwrap().position,
+            "2 of 3 unstaged"
+        );
+        // The second press of a double click is not one for the next file.
+        app.review_advanced = Some(Instant::now());
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert_eq!(staged(), "current.txt\n");
+
+        // After the last file the pane stays on it, with nothing to unstage
+        // where the person has just pressed, and the skipped ones behind it.
+        let task = app.update(Message::ReviewStepFile {
+            card,
+            forward: true,
+        });
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "z.txt", &unstaged);
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert_eq!(staged(), "current.txt\nz.txt\n");
+        read(&mut app);
+        assert_shows(&app, card, "z.txt", &unstaged);
+        let review = app.diff_review(card, &chords);
+        let stepper = review.stepper.unwrap();
+        assert_eq!(stepper.position, "2 unstaged");
+        assert!(stepper.next.is_none() && stepper.previous.is_some());
+        let action = review.action.unwrap();
+        assert_eq!(action.label, "Stage file");
+        assert!(action.message.is_none());
+        let task = app.update(Message::ReviewStepFile {
+            card,
+            forward: false,
+        });
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &unstaged);
+
+        // Unsaved edits are saved, then staged.
+        edit_in_editor(&mut app, card).await;
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card,
+            diff: true,
+        }));
+        settle(&mut app, task).await;
+        let review = app.diff_review(card, &chords);
+        assert!(
+            review.stepper.unwrap().next.is_none(),
+            "unsaved edits keep the pane on its file"
+        );
+        let action = review.action.unwrap();
+        assert_eq!(action.label, "Save and stage");
+        assert!(action.message.is_some(), "{:?}", action.disabled_reason);
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert!(!runtime(&app, card).is_dirty());
+        assert_eq!(staged(), "current.txt\nother.txt\nz.txt\n");
+        assert_eq!(
+            git(&["show", ":other.txt"]),
+            std::fs::read_to_string(fixture.root.join("other.txt")).unwrap(),
+            "the saved edits are what is staged"
+        );
+        assert_shows(&app, card, "other.txt", &unstaged);
+
+        // Nothing is staged before its comparison is on screen.
+        read(&mut app);
+        let load = app.update(Message::ReviewStepFile {
+            card,
+            forward: false,
+        });
+        assert!(
+            app.diff_review(card, &chords)
+                .action
+                .unwrap()
+                .message
+                .is_none()
+        );
+        drop(app.update(Message::ReviewFinishFile { card }));
+        settle(&mut app, load).await;
+        assert_shows(&app, card, "a.txt", &unstaged);
+        assert!(!staged().contains("a.txt"));
+        assert!(
+            app.diff_review(card, &chords)
+                .action
+                .unwrap()
+                .message
+                .is_some()
+        );
+
+        // After the last changed file come the new ones. Held down, the
+        // chord goes through none of them.
+        std::fs::write(fixture.root.join("new.txt"), "new\n").unwrap();
+        read(&mut app);
+        let mut chord = KeyPress::character("S")
+            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT);
+        chord.repeat = true;
+        let task = app.update(chord.message(false));
+        finish(&mut app, task).await;
+        assert!(!staged().contains("a.txt"));
+        app.review_advanced = None;
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert!(staged().contains("a.txt"));
+        assert_shows(&app, card, "new.txt", &unstaged);
+        read(&mut app);
+        let stepper = app.diff_review(card, &chords).stepper.unwrap();
+        assert_eq!(stepper.position, "1 of 1 untracked");
+
+        // A save refused because an agent has rewritten the file doesn't
+        // stage what the agent wrote.
+        edit_in_editor(&mut app, card).await;
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card,
+            diff: true,
+        }));
+        settle(&mut app, task).await;
+        std::fs::write(fixture.root.join("new.txt"), "an agent's\n").unwrap();
+        app.review_advanced = None;
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert!(runtime(&app, card).has_save_conflict());
+        assert!(runtime(&app, card).is_dirty());
+        assert!(!staged().contains("new.txt"));
+        let action = app.diff_review(card, &chords).action.unwrap();
+        assert_eq!(action.label, "Save and stage");
+        assert!(action.message.is_none());
     }
 
     /// Four panes, none of them a repository browser, with the first focused
@@ -16168,6 +16397,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         preparing_pr_checkouts: HashMap::new(),
         tab_moves_focus: false,
         pending_panel_open: None,
+        stage_after_save: HashMap::new(),
+        review_advanced: None,
         deferred_navigation: VecDeque::new(),
         owed_projection: None,
         attention_scope_changed: false,

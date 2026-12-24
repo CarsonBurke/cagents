@@ -19,6 +19,7 @@ pub mod diff_menu;
 pub mod diff_quote;
 mod diff_selection;
 mod diff_viewport;
+mod diff_wrap;
 mod document;
 mod document_watch;
 mod file_history;
@@ -33,20 +34,21 @@ pub use file_host::{DeviceFiles, FileHost};
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
     DiffReviewContext, DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy,
-    DiffViewportReport, completion_row, diff_fold_row, diff_model_view, diff_surface,
-    editable_document_view, editor_surface, find_strip, inline_diff_row,
+    DiffViewportReport, DrawnCode, completion_row, diff_fold_row, diff_header, diff_model_view,
+    diff_surface, editable_document_view, editor_surface, find_strip, inline_diff_row,
     inline_diff_row_with_review, pdf_document_view, replace_field_key, split_diff_row,
     split_diff_row_with_review, staging_choices,
+};
+pub use view::{
+    DiffReview, FileStepper, ReviewAction, diff_focus_id, editor_focus_id, find_focus_id,
+    focus_restore_id, no_text_summary, preview_focus_id, replace_focus_id,
+    selected_file_chrome_mapped_with, selected_file_toolbar, selected_file_toolbar_mapped_with,
+    selected_file_toolbar_with, toolbar_overflow_content_id, toolbar_overflow_id, view,
+    view_with_review,
 };
 use view::{
     DiffTypography, corresponding_row, diff_row_lines, local_file_error_detail, read_only_detail,
     review_begin_anchor,
-};
-pub use view::{
-    diff_focus_id, editor_focus_id, find_focus_id, focus_restore_id, no_text_summary,
-    preview_focus_id, replace_focus_id, selected_file_toolbar, selected_file_toolbar_mapped_with,
-    selected_file_toolbar_with, toolbar_overflow_content_id, toolbar_overflow_id, view,
-    view_with_review,
 };
 #[cfg(test)]
 mod live_tests;
@@ -992,6 +994,20 @@ pub enum RepositoryAction {
         card: CardId,
         split: bool,
     },
+    /// Wraps the comparison's long lines in this pane, or stops.
+    ToggleDiffWrap {
+        card: CardId,
+    },
+    /// The comparison is shown with `available` pixels for its code, which
+    /// its lines aren't broken for yet.
+    MeasureDiffWrap {
+        card: CardId,
+        available: f32,
+    },
+    DiffWrapMeasured {
+        card: CardId,
+        measured: Box<diff_wrap::DiffWrapMeasured>,
+    },
     SelectCommittedBasis {
         card: CardId,
         choice: CommittedChoice,
@@ -1238,6 +1254,9 @@ impl RepositoryAction {
             | Self::ApplySourceSurface { card, .. }
             | Self::ApplyMarkdownMode { card, .. }
             | Self::ApplyDiffMode { card, .. }
+            | Self::ToggleDiffWrap { card }
+            | Self::MeasureDiffWrap { card, .. }
+            | Self::DiffWrapMeasured { card, .. }
             | Self::SelectCommittedBasis { card, .. }
             | Self::ApplyDiffBasis { card, .. }
             | Self::RetryDiff { card }
@@ -3005,6 +3024,9 @@ pub struct RepositoryRuntime {
     /// here from. Once the file leaves that group, as staging it does, its
     /// review still steps through the group it was in.
     pub review_origin: Option<(PathBuf, crate::repository::ChangeArea)>,
+    /// The file whose comparison stays as chosen once staging has emptied it;
+    /// see [`RepositoryRuntime::keep_comparison`].
+    kept_comparison: Option<(PathBuf, DiffBasis)>,
     /// Whose disk and Git answer this pane's reads, listings and
     /// comparisons.
     host: FileHost,
@@ -3165,6 +3187,11 @@ pub struct RepositoryRuntime {
     basis_resolution: Option<BasisResolution>,
     auto_save: bool,
     wrap: crate::settings::EditorWrap,
+    /// Whether comparisons wrap in this pane, once the reader chose.
+    wrap_diff: Option<bool>,
+    measuring_wrap: Option<diff_wrap::Measuring>,
+    /// Where a first visit put the comparison: at its first change.
+    opened_diff_offset: Option<f32>,
     line_height: f32,
     syntax_theme: crate::settings::SyntaxTheme,
     listed_directories: BTreeSet<PathBuf>,
