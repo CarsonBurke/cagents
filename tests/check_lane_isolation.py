@@ -315,7 +315,7 @@ class LaneIsolationTests(unittest.TestCase):
         self.use_marker_feature_in_the_daemon()
         result = self.run_check()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("test:host and test:lib terminal-host each compile the shared library", result.stderr)
+        self.assertIn("test:host and test:lib terminal-host each compile cagents,", result.stderr)
         self.assertIn("test:host has rusqlite#0.1.0 (lib) with features: hooks", result.stderr)
         self.assertIn("test:lib terminal-host has rusqlite#0.1.0 (lib) with features: none", result.stderr)
         self.assertNotIn("test:lib chat-host", result.stderr)

@@ -1437,6 +1437,7 @@ dependencies = [
  "notify",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
+ "phf",
  "png 0.18.1",
  "pulldown-cmark",
  "qrcode",
@@ -1460,6 +1461,7 @@ dependencies = [
  "unicode-width",
  "url",
  "uuid",
+ "wayland-client",
  "yaml-rust",
 ]
 

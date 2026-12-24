@@ -94,6 +94,8 @@ SHARED_LIBRARY = {
                          "conversation-history", "storage-host")),
     "ui": (("ui", "editor"), ("ui", "ui-composer", "ui-kit", "ui-settings", "ui-transcript")),
 }
+# The libraries each group's commands share, by crate name.
+SHARED_CRATES = {"cli": ("cagents",), "host": ("cagents",), "ui": ("cagents", "cagents_ui_kit")}
 # The library's own tests under each graph.
 OWN_TESTS = {"cli": "shared-cli", "host": "shared-host", "ui": "shared-ui"}
 
@@ -142,56 +144,63 @@ def library_tests(root):
             for name, (package, _, features) in module.LANES.items()}
 
 
-def shared_library(cargo, root, arguments):
-    """The library `cargo test` with these arguments links: each package beneath
-    it with its features. Only Cargo's unit graph separates that from what the
-    command's own harnesses use, and stable Cargo prints it when asked this way."""
+def linked_libraries(cargo, root, arguments, crates):
+    """The compiles of these crates that `cargo test` with these arguments
+    links: for each, every package in it and beneath it with its features. Only
+    Cargo's unit graph separates that from what the command's own harnesses
+    use, and stable Cargo prints it when asked this way."""
     result = subprocess.run([cargo, "test", "--no-run", "--offline", "--unit-graph", "-Zunstable-options", *arguments],
                             cwd=root, stdout=subprocess.PIPE, text=True, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
     if result.returncode:
         raise RuntimeError("cargo could not resolve it, above")
     units = json.loads(result.stdout)["units"]
-    pending = [index for index, unit in enumerate(units)
-               if unit["mode"] == "build" and unit["target"]["name"] == "cagents" and unit["target"]["kind"] == ["lib"]]
-    if len(pending) > 1:
-        raise RuntimeError(f"it compiles the shared library {len(pending)} times")
-    # Empty for the library's own tests: the harness is its only compile.
-    reached = set()
-    while pending:
-        index = pending.pop()
-        if index not in reached:
-            reached.add(index)
-            pending += [dependency["index"] for dependency in units[index]["dependencies"]]
-    # Without the checkout's path: `.../crates/cagents-os#0.0.0`, `registry...#url@2.5.8`.
-    # A build script's dependencies are resolved apart, so a package can appear twice.
-    return {(units[index]["pkg_id"].rsplit("/", 1)[-1], units[index]["target"]["kind"][0], units[index]["mode"],
-             tuple(sorted(units[index]["features"]))) for index in reached}
+    libraries = {}
+    for crate in crates:
+        pending = [index for index, unit in enumerate(units)
+                   if unit["mode"] == "build" and unit["target"]["name"] == crate and unit["target"]["kind"] == ["lib"]]
+        if len(pending) > 1:
+            raise RuntimeError(f"it compiles {crate} {len(pending)} times")
+        if not pending:
+            continue  # Its own tests, whose harness is its only compile.
+        reached = set()
+        while pending:
+            index = pending.pop()
+            if index not in reached:
+                reached.add(index)
+                pending += [dependency["index"] for dependency in units[index]["dependencies"]]
+        # Without the checkout's path: `cagents-os#0.0.0`, `...index#url@2.5.8`.
+        # A build script's dependencies are resolved apart, so a package can appear twice.
+        libraries[crate] = {(units[index]["pkg_id"].rsplit("/", 1)[-1], units[index]["target"]["kind"][0],
+                             units[index]["mode"], tuple(sorted(units[index]["features"]))) for index in reached}
+    return libraries
 
 
 def differing_libraries(cargo, root, variables, group):
-    """Describes each command of the group whose library isn't the first one's."""
+    """Describes each command of the group whose libraries aren't those of the
+    first command to link them."""
     selections = library_tests(root)
     lane_names, library_names = SHARED_LIBRARY[group]
     commands = {f"test:{name}": [*variables[name], "--all-targets"] for name in lane_names}
     commands.update({f"test:lib {name}": selections[name] for name in library_names})
-    problems, first, expected = [], None, None
+    problems, expected = [], {}
     for name, arguments in commands.items():
         try:
-            library = shared_library(cargo, root, arguments)
+            libraries = linked_libraries(cargo, root, arguments, SHARED_CRATES[group])
         except RuntimeError as error:
             problems.append(f"{name}: {error}")
             continue
-        if expected is None:
-            first, expected = name, library
-        elif library != expected:
+        for crate, library in libraries.items():
+            first, wanted = expected.setdefault(crate, (name, library))
+            if library == wanted:
+                continue
             lines = [f"  {command} has {package} ({kind}) with features: {', '.join(features) or 'none'}"
-                     for command, only in ((first, expected - library), (name, library - expected))
+                     for command, only in ((first, wanted - library), (name, library - wanted))
                      for package, kind, _, features in sorted(only)]
-            problems.append(f"{first} and {name} each compile the shared library, because their features differ. "
-                            "Name the missing ones in the root package's Cargo.toml:\n" + "\n".join(lines))
+            problems.append(f"{first} and {name} each compile {crate}, because its dependencies' features differ. "
+                            "Name the missing ones in that package's Cargo.toml:\n" + "\n".join(lines))
     own = f"test:lib {OWN_TESTS[group]}"
     try:
-        if shared_library(cargo, root, selections[OWN_TESTS[group]]):
+        if linked_libraries(cargo, root, selections[OWN_TESTS[group]], ("cagents",)):
             problems.append(f"{own} compiles the shared library beside its test harness, "
                             "because a dev-dependency of the root package depends on it")
     except RuntimeError as error:
