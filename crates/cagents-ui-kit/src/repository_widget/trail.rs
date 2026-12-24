@@ -289,6 +289,7 @@ impl RepositoryRuntime {
             let basis = if matches!(self.files, FileListState::Loading) {
                 // What has changed is being read, as it is just after
                 // staging. The list puts the comparison right once it's in.
+                self.mutation_refresh_pending = true;
                 file.staged = *basis == DiffBasis::HeadToIndex;
                 file.unstaged = !file.staged;
                 Some(basis.clone())
@@ -544,14 +545,34 @@ mod tests {
         travel(&mut runtime, card, Travel::Back);
         assert_eq!(shown(&runtime), shown_now);
         assert!(!runtime.can_travel(Travel::Back));
+        assert!(!runtime.can_travel(Travel::Forward), "it went nowhere");
 
-        // Its status still being read, it opens as it was left.
+        // Its status still being read, it opens as it was left, and follows
+        // the status when that comes.
         open(&mut runtime, card, "b.rs");
-        let files = std::mem::replace(&mut runtime.files, FileListState::Loading);
+        set(&mut runtime, false, true);
+        let FileListState::Ready(files) =
+            std::mem::replace(&mut runtime.files, FileListState::Loading)
+        else {
+            panic!("the list is ready");
+        };
         travel(&mut runtime, card, Travel::Back);
         load(&mut runtime, card, "a.rs");
         assert_eq!(shown(&runtime), shown_now);
-        runtime.files = files;
+        runtime.file_list_loading = true;
+        let identity = AsyncIdentity {
+            path: ".".into(),
+            generation: runtime.file_list_generation,
+            ..runtime.current_identity(card, PathBuf::new())
+        };
+        drop(runtime.update(RepositoryAction::FilesLoaded {
+            identity,
+            result: Ok(files),
+        }));
+        assert_eq!(
+            shown(&runtime),
+            ("a.rs".into(), View::Changes(DiffBasis::IndexToWorktree))
+        );
 
         // Committed meanwhile, it has no changes left to show.
         open(&mut runtime, card, "b.rs");
