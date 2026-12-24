@@ -71,6 +71,9 @@ pub const LIST_POLL: Duration = Duration::from_secs(10);
 /// here. Work that changes meanwhile changes where it stands; only when they
 /// have been away a while is it sorted again.
 const SETTLED: Duration = Duration::from_secs(10 * 60);
+/// How long they do so while a pull request opened from here is read, whose
+/// place the next one goes on from.
+const READING: Duration = Duration::from_secs(60 * 60);
 
 /// A live agent session as the daemon's directory reports it, for naming a
 /// candidate's author and saying whether anyone works on it now.
@@ -564,6 +567,8 @@ pub struct State {
     unfolded: Option<bool>,
     /// When the person last did something here, which holds the rows still.
     touched: Option<Instant>,
+    /// When the pull request being read was opened from here.
+    reading: Option<Instant>,
     /// Whether they scrolled the list since this was last looked at, and
     /// how far down it is, which the list notes as it moves.
     scrolled: Cell<bool>,
@@ -1161,11 +1166,11 @@ impl State {
     /// What the view needs read when it is shown: what was filed, and when
     /// `include_page` is true, the open page's candidate. Someone who comes
     /// back to it finds the latest work first, unless they left a selection
-    /// among the rows.
+    /// among the rows or are reading what they opened from one.
     pub fn shown_again(&mut self, include_page: bool) -> Vec<Effect> {
         self.now_ms = now_ms();
         self.touched = Some(Instant::now());
-        if self.selection.is_empty() {
+        if self.selection.is_empty() && !self.reads_on(Instant::now()) {
             self.arrange(None);
         }
         self.read_again(include_page)
@@ -1780,7 +1785,7 @@ impl State {
     /// Whether there is everything a first look at the list needs: the
     /// board, and what was filed or that it can't be read. Drawn sooner, its
     /// rows would move as the rest arrived.
-    fn ready(&self) -> bool {
+    pub fn ready(&self) -> bool {
         self.board.is_some() && (self.list.loaded() || self.list.error().is_some())
     }
 
@@ -1798,7 +1803,14 @@ impl State {
             && (!self.selection.is_empty()
                 || self
                     .touched
-                    .is_some_and(|at| now.saturating_duration_since(at) < SETTLED))
+                    .is_some_and(|at| now.saturating_duration_since(at) < SETTLED)
+                || self.reads_on(now))
+    }
+
+    /// Whether a pull request opened from here is still being read.
+    fn reads_on(&self, now: Instant) -> bool {
+        self.reading
+            .is_some_and(|at| now.saturating_duration_since(at) < READING)
     }
 
     /// Works the rows out again from the board and what was filed. With
@@ -1818,10 +1830,15 @@ impl State {
         self.arrange(standing);
         self.find_stewarded();
         self.find_unread();
-        // The keyboard stays where it was when its row leaves the board.
+        // The keyboard stays where it was when its row leaves the board: on
+        // what took its place, or on the last row.
         if self.cursor.is_some() && self.cursor_line().is_none() {
             self.cursor = was_at
-                .and_then(|line| self.stops().take_while(|stop| *stop <= line).last())
+                .and_then(|line| {
+                    self.stops()
+                        .find(|stop| *stop >= line)
+                        .or_else(|| self.stops().last())
+                })
                 .and_then(|line| self.cursor_at(line));
         }
     }
@@ -2043,6 +2060,63 @@ impl State {
             effects.push(Effect::Opened(read));
         }
         effects
+    }
+
+    /// The open pull requests after `project`'s `number` in the list as it is
+    /// filtered now, or before it, nearest first. Where that one has left the
+    /// list, as by merging, they are those around where the keyboard was left.
+    pub fn pull_requests_beside(
+        &self,
+        project: &Path,
+        number: u64,
+        forward: bool,
+    ) -> Vec<(CardRef, u64)> {
+        let pull_request = |line: &Line| {
+            let Line::Row(row) = line else { return None };
+            let row = &self.rows[*row];
+            let open = self.item(row)?.pull_request.as_ref()?;
+            row.pull_request.then(|| (row.card.clone(), open.number))
+        };
+        // A branch checked out twice has a row for each checkout.
+        let is_shown = |(card, listed): &(CardRef, u64)| {
+            *listed == number && card.project.as_path() == project
+        };
+        let shows = |line: &Line| pull_request(line).is_some_and(|row| is_shown(&row));
+        let shown = (self.cursor_line())
+            .filter(|line| shows(&self.lines[*line]))
+            .or_else(|| self.lines.iter().position(shows));
+        let (before, after) = match shown {
+            Some(line) => (line, line + 1),
+            None => {
+                let line = self.cursor_line().unwrap_or(0);
+                (line, line)
+            }
+        };
+        let others = |line: &Line| pull_request(line).filter(|row| !is_shown(row));
+        if forward {
+            self.lines[after..].iter().filter_map(others).collect()
+        } else {
+            let before = self.lines[..before].iter().rev();
+            before.filter_map(others).collect()
+        }
+    }
+
+    /// Whether the old rows are folded away with pull requests among them.
+    pub fn folds_pull_requests(&self) -> bool {
+        !self.unfolds() && (self.listing.old.iter()).any(|row| self.rows[*row].pull_request)
+    }
+
+    /// Has the keyboard go on from a row whose pull request is now read,
+    /// while the rows hold their places.
+    pub fn go_on_from(&mut self, card: CardRef) {
+        self.reading = Some(Instant::now());
+        self.selection.anchor_at(&card);
+        self.cursor = Some(Cursor::Card(card));
+    }
+
+    /// No pull request opened from here is read any more.
+    pub fn done_reading(&mut self) {
+        self.reading = None;
     }
 
     /// Leaves the keyboard on the row a press just acted on, so that no key

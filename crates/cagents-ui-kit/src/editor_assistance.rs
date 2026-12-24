@@ -187,10 +187,15 @@ pub enum RuntimeEventOutcome {
         kind: LocationKind,
         definition_jump: Option<Vec<LspLocation>>,
     },
+    /// The server's layout was applied to `runtime`: the shell sends the
+    /// edits on, as after any other.
+    Formatted,
     /// Server status changed for this document.
     Status(LspStatus),
     /// Server progress changed (`Some(label)` while active, `None` when done).
     Progress(Option<String>),
+    /// The server had an error to show the person.
+    ServerMessage(String),
     /// A request this buffer is still waiting on failed for a reason the
     /// user should see. Failures of superseded requests, and the routine
     /// failures [`LspError::is_superseded`] names, are [`Self::Ignored`].
@@ -232,6 +237,7 @@ pub struct AttachmentState {
     hover_request: Option<HoverRequest>,
     navigation_request: Option<LspRequestId>,
     references_request: Option<LspRequestId>,
+    formatting_request: Option<LspRequestId>,
 }
 
 /// The one hover this buffer is waiting on, and what it was asked about.
@@ -400,6 +406,7 @@ impl AttachmentState {
         self.hover_request = None;
         self.navigation_request = None;
         self.references_request = None;
+        self.formatting_request = None;
     }
 
     /// Dismisses transient editor popups (hover and completion) and cancels
@@ -622,6 +629,19 @@ impl AttachmentState {
         request
     }
 
+    /// Asks for `runtime`'s buffer laid out by its language server.
+    pub fn request_formatting_for(
+        &mut self,
+        manager: &mut LspManager,
+        runtime: &mut RepositoryRuntime,
+    ) {
+        if let Some(doc) = self.document
+            && let Some(indentation) = runtime.editor_indentation()
+        {
+            self.formatting_request = Some(manager.request_formatting(doc, indentation));
+        }
+    }
+
     /// The completion request a typed `character` asks for, deferred by
     /// [`COMPLETION_TRIGGER_DELAY`] and re-checked by
     /// [`Self::wants_completion_at`] when it is due. `None` when the
@@ -682,6 +702,8 @@ impl AttachmentState {
             self.navigation_request = None;
         } else if self.references_request == Some(request) {
             self.references_request = None;
+        } else if self.formatting_request == Some(request) {
+            self.formatting_request = None;
         } else {
             return false;
         }
@@ -926,6 +948,17 @@ impl AttachmentState {
                         definition_jump,
                     }
                 }
+                LspEvent::Formatting { request, edits, .. } => {
+                    if self.formatting_request != Some(request) {
+                        return RuntimeEventOutcome::Ignored;
+                    }
+                    self.formatting_request = None;
+                    if runtime.is_some_and(|runtime| runtime.apply_formatting(&edits)) {
+                        RuntimeEventOutcome::Formatted
+                    } else {
+                        RuntimeEventOutcome::Ignored
+                    }
+                }
                 LspEvent::Status { status, .. } => RuntimeEventOutcome::Status(status),
                 LspEvent::Progress { progress, .. } => {
                     let label = (!progress.done).then(|| {
@@ -940,6 +973,7 @@ impl AttachmentState {
                     });
                     RuntimeEventOutcome::Progress(label)
                 }
+                LspEvent::ServerMessage { text, .. } => RuntimeEventOutcome::ServerMessage(text),
                 LspEvent::RequestFailed { request, error, .. } => {
                     // Correlated by request identity first: a failure of a
                     // request this buffer has moved past says nothing about

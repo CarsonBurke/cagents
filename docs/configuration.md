@@ -127,6 +127,7 @@ pull_request_open_target = "review"
 managed_worktree_directory = ".worktrees/"
 worktree_sort = "newest"
 editor_auto_save = true
+editor_auto_close = true
 editor_wrap_lines = false
 editor_wrap_prose = true
 editor_syntax_theme = "auto"
@@ -182,6 +183,9 @@ quick_chat = ["Ctrl+Shift+A"]
 go_back = ["Alt+Left"]
 go_forward = ["Alt+Right"]
 go_to_line = ["Ctrl+G"]
+search_files = ["Ctrl+Alt+F"]
+review_next_pull_request = ["Alt+PageDown"]
+review_previous_pull_request = ["Alt+PageUp"]
 
 [notifications]
 enabled = true
@@ -247,6 +251,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `default_worktree_pane` | string | `"native_chat"` | What an empty worktree opens with: `"native_chat"` or `"terminal"` |
 | `default_channel_pane` | string | `"native_chat"` | What an empty channel opens with: `"native_chat"` or `"terminal"` |
 | `editor_auto_save` | boolean | `true` | Saves edited files after a pause. Auto-save stops when there is a conflict or a save error |
+| `editor_auto_close` | boolean | `true` | Typing an opening bracket or quote in the editor adds the closing one after it |
 | `editor_wrap_lines` | boolean | `false` | Wraps long lines in the native editor and its diffs. When it is off, you scroll sideways. A diff's own **Wrap long lines** button changes it for that pane |
 | `editor_wrap_prose` | boolean | `true` | Wraps Markdown and plain-text (`.txt`, `.text`) files and their diffs even when `editor_wrap_lines` is off. Code files follow `editor_wrap_lines` only |
 | `diff_hide_unchanged` | boolean | `true` | Folds the unchanged lines between changes in diffs |
@@ -607,9 +612,11 @@ them back as version 3 the next time it saves.
   `fit_panes` (Alt+Shift+W), `toggle_tab_focus` (Ctrl+Shift+M),
   `next_decision` (Alt+Shift+A), `previous_decision` (Alt+Shift+Z),
   `quick_chat` (Ctrl+Shift+A), `go_back` (Alt+Left), `go_forward` (Alt+Right),
-  and `go_to_line` (Ctrl+G). If another action already uses that chord, the
-  existing binding is kept and the new action stays unbound (`[]`) until you
-  give it a free chord.
+  `go_to_line` (Ctrl+G), `search_files` (Ctrl+Alt+F),
+  `review_next_pull_request` (Alt+PageDown), and
+  `review_previous_pull_request` (Alt+PageUp). If another action already uses
+  that chord, the existing binding is kept and the new action stays unbound
+  (`[]`) until you give it a free chord.
 - **Your bindings:** any binding you set yourself is kept, including an empty
   list. A conflicting binding that you set yourself is still an error.
 
@@ -682,12 +689,19 @@ The notice's ignored-file inventory skips the default disposable-directory names
 name matches at any depth, including its nested contents, but only where Git
 ignores the directory as a whole. With only `.env` in `.gitignore`, `build/.env`
 is reported. A regular file with a listed name is reported too, and so is other
-ignored content, such as `.env`. The notice leaves out `.pyc` files in
-`__pycache__`. `cagents work rm --landed` also reads this list: it leaves a
-worktree that holds any other ignored content, and one with an ignored file in
-a listed directory that Git doesn't ignore as a whole. This repository's
-`mise run prune:worktrees` reads it too. The list never deletes
-anything by itself.
+ignored content, such as `.env`. `.pyc` files in `__pycache__` are left out.
+
+`cagents work rm --landed` reads this list too, and is stricter. It leaves a
+worktree with any ignored file or folder except:
+
+- a listed directory that Git ignores as a whole
+- a listed directory that ignores itself, with a `.gitignore` of only `*`, as
+  virtual environments do
+- `.pyc` files directly in a `__pycache__`
+
+An ignored folder by any other name keeps the worktree, whatever is in it. This
+repository's `mise run prune:worktrees` reads the list as well. The list never
+deletes anything by itself.
 
 There is no settings control for this list. To change it for one clone, set its
 clone-local Git configuration, which its linked worktrees share:

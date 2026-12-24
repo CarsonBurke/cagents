@@ -986,6 +986,67 @@ fn a_compaction_that_fails_or_is_stopped_ends_its_status() {
     );
 }
 
+/// With no network Claude Code tries again for minutes, which is no more than
+/// "working" to a person who isn't told.
+#[test]
+fn a_request_claude_code_makes_again_says_why_until_it_is_answered() {
+    let retry = |attempt: u64, status: Option<u64>| {
+        json!({"type":"system","subtype":"api_retry","attempt":attempt,"max_retries":10,
+            "retry_delay_ms":2000,"error_status":status,"error":"unknown"})
+    };
+    let mut adapter = working();
+    assert!(adapter.receive(retry(1, None)).unwrap().events.is_empty());
+    // Unless the wait is long.
+    let mut long = retry(1, Some(429));
+    long["retry_delay_ms"] = json!(3_600_000);
+    assert_eq!(
+        shown(&adapter.receive(long).unwrap()),
+        Some((true, "Claude is limiting requests. Trying again (1 of 10)"))
+    );
+    let lost = "Can't reach Claude. Trying again (3 of 10)";
+    let step = adapter.receive(retry(3, None)).unwrap();
+    assert_eq!(shown(&step), Some((true, lost)));
+    assert!(chat::is_trying_again(lost));
+    // Each attempt starts a request, which is no answer yet.
+    let request = adapter
+        .receive(json!({"type":"system","subtype":"status","status":"requesting"}))
+        .unwrap();
+    assert_eq!(shown(&request), Some((true, lost)));
+    let busy = adapter.receive(retry(4, Some(529))).unwrap();
+    assert_eq!(
+        shown(&busy),
+        Some((true, "Claude is overloaded. Trying again (4 of 10)"))
+    );
+    let answer = adapter
+        .receive(
+            json!({"type":"stream_event","event":{"type":"message_start",
+            "message":{"id":"answer","role":"assistant","content":[]}}}),
+        )
+        .unwrap();
+    assert_eq!(shown(&answer), Some((true, WORKING)));
+
+    // A compaction makes requests too.
+    adapter.receive(compacting(10)).unwrap();
+    let held = adapter.receive(retry(3, None)).unwrap();
+    assert_eq!(shown(&held), Some((true, lost)));
+    // It says that it runs whether or not it is answered.
+    assert!(adapter.receive(compacting(10)).unwrap().events.is_empty());
+    let more = adapter.receive(compacting(20)).unwrap();
+    assert_eq!(shown(&more), Some((true, COMPACTING)));
+    adapter.receive(retry(3, None)).unwrap();
+    let over = adapter.receive(compacted("success")).unwrap();
+    assert_eq!(shown(&over), Some((true, WORKING)));
+
+    // One that gives up ends the turn.
+    adapter.receive(retry(2, None)).unwrap();
+    adapter
+        .receive(json!({"type":"result","uuid":"gave-up","subtype":"success",
+            "is_error":true,"result":"API Error: Unable to connect to API"}))
+        .unwrap();
+    assert!(adapter.trying_again.is_none());
+    assert!(adapter.receive(retry(3, None)).unwrap().events.is_empty());
+}
+
 /// As in the reported case: a Send now answered `stopped` hands the queue to
 /// a turn that compacts before anything else. That compaction is the new
 /// turn at work, so a Stop pressed during it stops that turn and says so.

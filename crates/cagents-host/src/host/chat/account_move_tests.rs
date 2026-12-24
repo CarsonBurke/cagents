@@ -380,7 +380,12 @@ done
     }
 }
 
-const STEPS: [Reached; 3] = [Reached::Staging, Reached::Closed, Reached::Confirming];
+const STEPS: [Reached; 4] = [
+    Reached::Staging,
+    Reached::Closing,
+    Reached::Closed,
+    Reached::Confirming,
+];
 
 /// Copying the history and opening it again take seconds. Whoever types, opens
 /// a chat or stops the daemon then finds nobody at the control gate.
@@ -389,7 +394,7 @@ fn the_slow_parts_of_a_move_hold_nobody_up() {
     let chat = AccountMove::new(false);
     let host = Arc::clone(&chat.host);
     let (response, steps) = chat.run(move |step| {
-        if step != Reached::Closed {
+        if matches!(step, Reached::Staging | Reached::Confirming) {
             assert!(control_gate(&host).try_exclusive().is_some(), "{step:?}");
         }
     });
@@ -544,7 +549,7 @@ fn an_update_waits_for_a_move() {
     let chat = AccountMove::new(false);
     let host = Arc::clone(&chat.host);
     let (response, steps) = chat.run(move |step| {
-        if step == Reached::Closed {
+        if matches!(step, Reached::Closing | Reached::Closed) {
             return;
         }
         let capability = host
@@ -596,7 +601,7 @@ fn input_for_a_conversation_changing_accounts_is_refused_at_once() {
         );
         assert_eq!(
             refused.message.contains("is changing accounts"),
-            step == Reached::Staging,
+            matches!(step, Reached::Staging | Reached::Closing),
             "{step:?}: {refused:?}"
         );
     });
@@ -669,8 +674,26 @@ fn a_move_leaves_a_conversation_whose_turn_is_running() {
     chat.generation = chat.handle.snapshot(None).unwrap().generation;
     let (response, steps) = chat.run(|_| {});
     let refused = response.unwrap_err();
-    assert_eq!(steps, STEPS[..1], "{refused:?}");
+    assert_eq!(steps, STEPS[..2], "{refused:?}");
+    assert_eq!(refused.code, ProtocolErrorCode::NotAdmitted, "{refused:?}");
     assert!(refused.message.contains("busy"), "{refused:?}");
+    chat.assert_working();
+}
+
+/// A turn can start by itself after the last look, such as when a background
+/// task ends. The original goes on with it, and is not reported as lost.
+#[test]
+fn a_move_leaves_a_conversation_whose_turn_starts_just_before_the_close() {
+    let chat = AccountMove::new(false);
+    let handle = chat.handle.clone();
+    let (response, steps) = chat.run(move |step| {
+        if step == Reached::Closing {
+            work(&handle);
+        }
+    });
+    let refused = response.unwrap_err();
+    assert_eq!(steps, STEPS[..2], "{refused:?}");
+    assert_eq!(refused.code, ProtocolErrorCode::NotAdmitted, "{refused:?}");
     chat.assert_working();
 }
 
@@ -726,6 +749,50 @@ fn a_model_chosen_while_the_history_is_copied_keeps_the_original() {
     assert_eq!(steps, STEPS[..1]);
     assert_eq!(response.unwrap_err().code, ProtocolErrorCode::NotAdmitted);
     chat.assert_untouched();
+}
+
+/// What follows a turn's end can come as late as the close itself. The
+/// original declines it whole, so the refusal says nothing changed and the
+/// move can be asked for again from what the conversation shows now.
+#[test]
+fn a_change_just_before_the_close_leaves_the_original_to_be_asked_again() {
+    let mut chat = AccountMove::new(false);
+    let host = Arc::clone(&chat.host);
+    let id = chat.source.id;
+    let (response, steps) = chat.run(move |step| {
+        if step == Reached::Closing {
+            process(
+                &host,
+                1,
+                ClientRequest::ChatCommand {
+                    chat_id: id,
+                    command: Command::SetModel {
+                        model: "another".into(),
+                        reasoning: None,
+                    },
+                },
+            )
+            .unwrap();
+        }
+    });
+    assert_eq!(steps, STEPS[..2]);
+    let refused = response.unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::NotAdmitted, "{refused:?}");
+    assert_eq!(refused.message, chat::failure::ACCOUNT_SWITCH_OUTDATED);
+    chat.assert_untouched();
+
+    // Asked from the same state it is out of date before anything is copied.
+    let (response, steps) = chat.run(|_| {});
+    assert_eq!(steps, []);
+    let refused = response.unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::NotAdmitted, "{refused:?}");
+    assert_eq!(refused.message, chat::failure::ACCOUNT_SWITCH_OUTDATED);
+    chat.assert_untouched();
+
+    chat.generation = chat.handle.snapshot(None).unwrap().generation;
+    let (response, steps) = chat.run(|_| {});
+    assert_eq!(steps, STEPS);
+    chat.assert_moved(response);
 }
 
 /// Two windows can ask for the same move.

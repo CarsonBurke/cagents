@@ -16,7 +16,7 @@
 //! one. The item itself is untouched, so the raw command and its output stay
 //! one click away.
 
-use super::{Item, ItemContent, ToolStatus, shell};
+use super::{Item, ItemContent, ToolStatus, antigravity_tool, shell};
 use crate::agent::Provider;
 use serde_json::Value;
 
@@ -407,8 +407,11 @@ pub fn may_recognize(item: &Item, provider: Provider) -> bool {
                     | "interruptAgent"
                     | "listAgents"
             ),
-            Provider::Omp => name == "task",
-            Provider::Antigravity => name == ANTIGRAVITY_SUBAGENT,
+            Provider::Omp => matches!(name.as_str(), "task" | "hub"),
+            Provider::Antigravity => matches!(
+                antigravity_tool(name),
+                ANTIGRAVITY_SUBAGENT | ANTIGRAVITY_MESSAGE | ANTIGRAVITY_MANAGE
+            ),
             // Its coordination tools aren't read yet.
             Provider::Muse => false,
         },
@@ -1328,15 +1331,15 @@ fn native(
     match provider {
         Provider::Claude => claude(id, name, input, output),
         Provider::Codex => codex(name, input, output),
-        Provider::Omp => omp(name, input),
+        Provider::Omp => omp(name, input, output),
         Provider::Antigravity => antigravity(id, name, input),
         Provider::Muse => None,
     }
 }
 
-/// The title Antigravity gives its `invoke_subagent` call, which the ACP
-/// adapter shows as the step's name.
-const ANTIGRAVITY_SUBAGENT: &str = "Run invoke_subagent";
+const ANTIGRAVITY_SUBAGENT: &str = "invoke_subagent";
+const ANTIGRAVITY_MESSAGE: &str = "send_message";
+const ANTIGRAVITY_MANAGE: &str = "manage_subagents";
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
@@ -1666,9 +1669,11 @@ fn codex(name: &str, input: &str, output: &str) -> Option<Coordination> {
 
 /// OMP's `task` starts one agent per entry of `tasks`, each under its own
 /// name, beside a `context` they all share.
-fn omp(name: &str, input: &str) -> Option<Coordination> {
-    if name != "task" {
-        return None;
+fn omp(name: &str, input: &str, output: &str) -> Option<Coordination> {
+    match name {
+        "task" => {}
+        "hub" => return omp_hub(input, output),
+        _ => return None,
     }
     let input: Value = serde_json::from_str(input).ok()?;
     let delegate = |task: &Value| Delegate {
@@ -1711,15 +1716,185 @@ fn omp(name: &str, input: &str) -> Option<Coordination> {
     })
 }
 
+/// OMP's `hub` is how its agents reach each other, and also how one runs and
+/// watches processes. Only what it does with agents is read here.
+fn omp_hub(input: &str, output: &str) -> Option<Coordination> {
+    let input: Value = serde_json::from_str(input).ok()?;
+    let mut outcome = Outcome::default();
+    let (kind, subagents) = match field(&input, "op") {
+        // Addressed by `name`, it types into a running process.
+        "send" if !field(&input, "to").is_empty() => {
+            let to = field(&input, "to");
+            outcome.delivery = omp_receipts(output, &mut outcome.error);
+            let waits = input["await"] == true;
+            if waits && let Some((from, body)) = omp_reply(output) {
+                outcome.messages.push(Received {
+                    id: String::new(),
+                    from: from.into(),
+                    body: super::omp_task_result::relayed(body),
+                });
+            }
+            let everyone = to == "all";
+            let kind = Kind::Message(Outbound {
+                kind: if waits {
+                    OutboundKind::Ask
+                } else {
+                    OutboundKind::Send
+                },
+                to: match to {
+                    "Main" => "parent",
+                    "all" => "*",
+                    agent => agent,
+                }
+                .into(),
+                body: Text::Inline(field(&input, "message").into()),
+                summary: String::new(),
+                waits,
+            });
+            let agents = if everyone || to == "Main" {
+                Vec::new()
+            } else {
+                vec![to.to_owned()]
+            };
+            (kind, agents)
+        }
+        "wait" if field(&input, "name").is_empty() => {
+            let ended = super::omp_task_result::completed(output).unwrap_or_default();
+            let mut agents: Vec<String> = match input["ids"].as_array() {
+                Some(ids) => ids
+                    .iter()
+                    .filter_map(Value::as_str)
+                    // A shell command's job, which is no agent.
+                    .filter(|id| !id.starts_with("bg_"))
+                    .map(str::to_owned)
+                    .collect(),
+                None => Some(field(&input, "from"))
+                    .filter(|from| !from.is_empty())
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect(),
+            };
+            if agents.is_empty() {
+                agents = ended
+                    .iter()
+                    .filter(|job| job.agent)
+                    .map(|job| job.id.into())
+                    .collect();
+            }
+            let silent = ended.iter().any(|job| job.body.is_empty());
+            outcome.messages = ended
+                .into_iter()
+                .filter(|job| !job.body.is_empty())
+                .map(|job| Received {
+                    id: job.id.into(),
+                    // A command goes by its first line.
+                    from: job.label.lines().next().unwrap_or(job.id).into(),
+                    body: job.body,
+                })
+                .collect();
+            if let Some(message) = omp_message(output) {
+                if agents.is_empty() {
+                    agents.push(message.from.clone());
+                }
+                outcome.messages.push(message);
+            }
+            // It may have waited for commands alone.
+            if agents.is_empty() {
+                return None;
+            }
+            // What came back is said by the messages read out of it, and the
+            // agents' own rows say which still run. No row says so of any
+            // other job, or that one ended without a word.
+            let others_run = output.lines().any(|line| {
+                line.starts_with("- `") && line.contains("] — ") && !line.contains("` [task] — ")
+            });
+            outcome.agent_states = !outcome.messages.is_empty() && !others_run && !silent;
+            (
+                Kind::Act(Act::Wait {
+                    agents: agents.clone(),
+                }),
+                agents,
+            )
+        }
+        "list" => (Kind::Act(Act::Agents), Vec::new()),
+        "inbox" => (Kind::Act(Act::Inbox { waits: false }), Vec::new()),
+        _ => return None,
+    };
+    Some(Coordination {
+        kind,
+        outcome,
+        subagents,
+        cli: false,
+        sequence: None,
+    })
+}
+
+/// What `hub` said became of a message, a line for each agent it was for:
+/// `- Parser: injected`, or `- Parser: failed — why`, which goes to `error`
+/// where it reached none of them.
+fn omp_receipts(output: &str, error: &mut Option<String>) -> Option<Delivery> {
+    let mut failure = None;
+    // What follows an empty line is an answer.
+    for line in output.lines().take_while(|line| !line.is_empty()) {
+        let Some((_, receipt)) = line
+            .strip_prefix("- ")
+            .and_then(|line| line.split_once(": "))
+        else {
+            continue;
+        };
+        match receipt.strip_prefix("failed") {
+            Some(reason) => {
+                failure.get_or_insert(reason.trim_start_matches([' ', '—']));
+            }
+            None => {
+                return Some(match receipt {
+                    "queued" => Delivery::Queued,
+                    "revived" => Delivery::Resumed,
+                    _ => Delivery::Sent,
+                });
+            }
+        }
+    }
+    *error = failure.map(|reason| match reason {
+        "" => "It wasn't delivered.".into(),
+        reason => reason.into(),
+    });
+    None
+}
+
+/// The answer an awaited message got, and who gave it.
+fn omp_reply(output: &str) -> Option<(&str, &str)> {
+    let (_, answer) = output.split_once("\nReply from ")?;
+    let (from, body) = answer.split_once(":\n")?;
+    (!from.contains('\n')).then_some((from, body.trim()))
+}
+
+/// The message a wait ended on, as `[a1b2] Parser (reply to c3d4): Done.`
+fn omp_message(output: &str) -> Option<Received> {
+    let (id, rest) = output.strip_prefix('[')?.split_once("] ")?;
+    let (from, body) = rest.split_once(": ")?;
+    let from = from
+        .split_once(" (reply to ")
+        .map_or(from, |(from, _)| from);
+    (!id.contains(char::is_whitespace) && !from.contains(char::is_whitespace)).then(|| Received {
+        id: id.into(),
+        from: from.into(),
+        body: super::omp_task_result::relayed(body),
+    })
+}
+
 /// Antigravity's `invoke_subagent` starts one subagent in the `Role` it
 /// names, and its call ends once the subagent has started: the subagent's
 /// own state is how the step stands. The ACP adapter lists the subagent
 /// under the step's ID.
 fn antigravity(id: &str, name: &str, input: &str) -> Option<Coordination> {
-    if name != ANTIGRAVITY_SUBAGENT {
-        return None;
-    }
     let input: Value = serde_json::from_str(input).ok()?;
+    match antigravity_tool(name) {
+        ANTIGRAVITY_SUBAGENT => {}
+        ANTIGRAVITY_MESSAGE => return antigravity_message(&input),
+        ANTIGRAVITY_MANAGE => return antigravity_managed(&input),
+        _ => return None,
+    }
     let model = field(&input, "Model");
     Some(Coordination {
         kind: Kind::Spawn(Spawn {
@@ -1734,6 +1909,63 @@ fn antigravity(id: &str, name: &str, input: &str) -> Option<Coordination> {
         }),
         outcome: Outcome::default(),
         subagents: vec![id.to_owned()],
+        cli: false,
+        sequence: None,
+    })
+}
+
+/// A message one of Antigravity's agents sends another. The chat names those
+/// it lists by its own ID for them; any other keeps its conversation's.
+fn antigravity_message(input: &Value) -> Option<Coordination> {
+    let to = field(input, "Recipient").trim();
+    let body = field(input, "Message").trim();
+    if body.is_empty() {
+        return None;
+    }
+    let agent = to.contains(':') || uuid::Uuid::try_parse(to).is_ok();
+    Some(Coordination {
+        kind: Kind::Message(Outbound {
+            kind: OutboundKind::Send,
+            to: to.into(),
+            body: Text::Inline(body.into()),
+            summary: String::new(),
+            waits: false,
+        }),
+        outcome: Outcome::default(),
+        subagents: agent.then(|| to.to_owned()).into_iter().collect(),
+        cli: false,
+        sequence: None,
+    })
+}
+
+/// What Antigravity's `manage_subagents` did, whose output is its record of
+/// the agents.
+fn antigravity_managed(input: &Value) -> Option<Coordination> {
+    let agents: Vec<String> = input["ConversationIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let (act, subagents) = match field(input, "Action") {
+        "list" | "list_peers" => (Act::Agents, Vec::new()),
+        "kill" => (
+            Act::Close {
+                agents: agents.clone(),
+            },
+            agents,
+        ),
+        "kill_all" => (Act::Close { agents: Vec::new() }, Vec::new()),
+        _ => return None,
+    };
+    Some(Coordination {
+        kind: Kind::Act(act),
+        outcome: Outcome {
+            agent_states: true,
+            ..Outcome::default()
+        },
+        subagents,
         cli: false,
         sequence: None,
     })
@@ -2725,6 +2957,12 @@ mod tests {
             "",
         )
         .unwrap();
+        // The same call as a frame without the tool's name shows it.
+        let titled = "Run invoke_subagent";
+        assert_eq!(
+            native(Provider::Antigravity, "tool:call_1", titled, input, ""),
+            Some(started.clone())
+        );
         assert_eq!(started.subagents, ["tool:call_1"]);
         let Kind::Spawn(spawn) = &started.kind else {
             panic!("an invoke call is a spawn");
@@ -2757,6 +2995,47 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn antigravity_messages_and_managed_agents_are_read() {
+        fn read(name: &str, input: &str) -> Option<Coordination> {
+            native(Provider::Antigravity, "tool:m", name, input, "")
+        }
+        for (to, subagents) in [
+            ("tool:call_1", vec!["tool:call_1"]),
+            (
+                "9f0c1a52-6d0e-4b86-9a53-0f4d5a1c2b3e",
+                vec!["9f0c1a52-6d0e-4b86-9a53-0f4d5a1c2b3e"],
+            ),
+            ("the main conversation", vec![]),
+        ] {
+            let input =
+                serde_json::json!({"Recipient": to, "Message": "How far are you?"}).to_string();
+            let sent = read(ANTIGRAVITY_MESSAGE, &input).unwrap();
+            assert_eq!(sent.subagents, subagents);
+            let Kind::Message(message) = &sent.kind else {
+                panic!("a message");
+            };
+            assert_eq!(message.to, to);
+            assert_eq!(message.body, Text::Inline("How far are you?".into()));
+        }
+        let stopped = read(
+            ANTIGRAVITY_MANAGE,
+            r#"{"Action":"kill","ConversationIds":["tool:call_1"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            stopped.kind,
+            Kind::Act(Act::Close {
+                agents: vec!["tool:call_1".into()]
+            })
+        );
+        assert!(stopped.output_is_agent_states());
+        let listed = read(ANTIGRAVITY_MANAGE, r#"{"Action":"list"}"#).unwrap();
+        assert_eq!(listed.kind, Kind::Act(Act::Agents));
+        // An action a later version adds keeps its plain row.
+        assert!(read(ANTIGRAVITY_MANAGE, r#"{"Action":"pause"}"#).is_none());
     }
 
     #[test]
@@ -2975,6 +3254,107 @@ mod tests {
         };
         assert_eq!(to("/root/live_speed"), "Live speed");
         assert_eq!(to("/root"), "the main conversation");
+    }
+
+    /// OMP's agents reach each other through `hub`, which also runs
+    /// processes; only the first is coordination.
+    #[test]
+    fn omp_hub_calls_read_as_messages_and_waits() {
+        let hub = |input: Value, output: &str| omp("hub", &input.to_string(), output);
+        let sent = hub(
+            serde_json::json!({"i":"Tell it","op":"send","to":"Parser","message":"Use **spans**"}),
+            "Delivered to 1 peer(s):\n- Parser: injected",
+        )
+        .unwrap();
+        assert_eq!(
+            sent.kind,
+            Kind::Message(Outbound {
+                kind: OutboundKind::Send,
+                to: "Parser".into(),
+                body: Text::Inline("Use **spans**".into()),
+                summary: String::new(),
+                waits: false,
+            })
+        );
+        assert_eq!(sent.subagents, ["Parser"]);
+        assert_eq!(sent.outcome.delivery, Some(Delivery::Sent));
+        let send = |output| {
+            let input = serde_json::json!({"op":"send","to":"Main","message":"Hi"});
+            hub(input, output).unwrap()
+        };
+        assert!(matches!(&send("").kind, Kind::Message(to) if to.to == "parent"));
+        assert!(send("").subagents.is_empty());
+        let refused =
+            send("No recipients received the message.\n- Main: failed — It has no live session.");
+        assert_eq!(refused.outcome.delivery, None);
+        assert_eq!(
+            refused.outcome.error.as_deref(),
+            Some("It has no live session.")
+        );
+        let asked = hub(
+            serde_json::json!({"op":"send","to":"Parser","message":"Ready?","await":true}),
+            "Delivered to 1 peer(s):\n- Parser: revived\n\nReply from Parser:\nYes.\n\nAll done.",
+        )
+        .unwrap();
+        assert!(matches!(&asked.kind, Kind::Message(to) if to.waits));
+        assert_eq!(asked.outcome.delivery, Some(Delivery::Resumed));
+        assert_eq!(asked.outcome.messages[0].body, "Yes.\n\nAll done.");
+
+        let waited = hub(
+            serde_json::json!({"op":"wait","ids":["Parser","bg_1"]}),
+            "## Completed (2)\n\n### Parser [task] — failed\nLabel: Parser\n\
+             Error: <task-result id=\"Parser\" agent=\"task\" status=\"failed (exit 1)\" duration=\"1s\">\n\
+             <error>It ran out.</error>\n<output>\nHalf.\n</output>\n</task-result>\n\n\
+             ### bg_1 [bash] — completed\nLabel: make check\n```\nAll pass\n```",
+        )
+        .unwrap();
+        assert_eq!(
+            waited.kind,
+            Kind::Act(Act::Wait {
+                agents: vec!["Parser".into()]
+            })
+        );
+        let came: Vec<_> = waited
+            .outcome
+            .messages
+            .iter()
+            .map(|message| (message.from.as_str(), message.body.as_str()))
+            .collect();
+        assert_eq!(
+            came,
+            [
+                ("Parser", "This agent failed.\n\nIt ran out.\n\nHalf."),
+                ("make check", "All pass"),
+            ]
+        );
+        assert!(waited.output_is_agent_states());
+        // Only the report says that anything but an agent still runs.
+        for (kind, said_elsewhere) in [("bash", false), ("eval", false), ("task", true)] {
+            let report = format!(
+                "## Completed (1)\n\n### bg_1 [bash] — completed\nLabel: ls\n```\na\n```\n\n\
+                 ## Still Running (1)\n\n- `other` [{kind}] — sleep"
+            );
+            let input = serde_json::json!({"op":"wait","ids":["Parser","bg_1","other"]});
+            let waited = hub(input, &report).unwrap();
+            assert_eq!(waited.output_is_agent_states(), said_elsewhere, "{kind}");
+        }
+        let message = hub(
+            serde_json::json!({"op":"wait"}),
+            "[a1b2] Parser (reply to c3d4): Two: done",
+        )
+        .unwrap();
+        assert_eq!(message.outcome.messages[0].from, "Parser");
+        assert_eq!(message.outcome.messages[0].body, "Two: done");
+
+        // Commands and processes are no agents.
+        for input in [
+            serde_json::json!({"op":"wait","ids":["bg_1"]}),
+            serde_json::json!({"op":"wait","name":"server","for":"ready"}),
+            serde_json::json!({"op":"send","name":"server","text":"q"}),
+            serde_json::json!({"op":"logs","name":"server"}),
+        ] {
+            assert_eq!(hub(input, "## Still Running (1)"), None);
+        }
     }
 
     #[test]

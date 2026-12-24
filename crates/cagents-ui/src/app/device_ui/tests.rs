@@ -787,6 +787,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         remote_heads: Vec::new(),
         operation: None,
         upstream_replaced: 0,
+        created_base: None,
     };
     let read = source_control_ui::source_control_read(
         key.clone(),
@@ -2281,6 +2282,9 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         command(sidebar::ProjectCommand::CopyPath),
         command(sidebar::ProjectCommand::CopyBranch),
         command(sidebar::ProjectCommand::ResetSidebarOrder),
+        command(sidebar::ProjectCommand::Steward(
+            crate::candidates::steward::Mode::Soft,
+        )),
     ] {
         assert_eq!(sidebar_route(&action), None, "{action:?}");
     }

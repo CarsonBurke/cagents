@@ -988,19 +988,20 @@ fn a_record_longer_than_several_reads_is_skipped_whole() {
 
 #[test]
 fn the_skipped_records_notice_reads_in_plain_words() {
-    assert_eq!(skipped_records(0, 0, true, true), None);
+    assert_eq!(skipped_records(0, 0, true, true, true), None);
     assert_eq!(
-        skipped_records(1, 0, true, true).unwrap(),
+        skipped_records(1, 0, true, true, true).unwrap(),
         "One saved message could not be read: it was cut short, for example when Claude Code was stopped while saving. It is marked where it was. Everything else in the conversation is shown, and Claude Code continues it as usual."
     );
     assert_eq!(
-        skipped_records(2, 3, false, false).unwrap(),
+        skipped_records(2, 3, false, true, false).unwrap(),
         "2 saved messages could not be read: they were cut short, for example when Claude Code was stopped while saving. 3 saved messages are too large to show, such as a very long tool output. Everything else in the conversation is shown."
     );
     let gap = |damaged, oversized| match gap_item(Gap {
         at: 9,
         damaged,
         oversized,
+        earlier: false,
     })
     .content
     {
@@ -1047,7 +1048,7 @@ fn an_unreadable_transcript_still_resumes_and_a_missing_one_refuses() {
             if message.starts_with(crate::chat::failure::MISSING_CLAUDE_TRANSCRIPT)
                 && message.contains(config.join("projects").to_str().unwrap())
     ));
-    // Too large for cagents to index, though Claude Code reads it.
+    // cagents may not read it, though Claude Code might.
     std::fs::create_dir_all(config.join("projects")).unwrap();
     let project = config.join("projects").join(
         cwd.to_str()
@@ -1057,10 +1058,13 @@ fn an_unreadable_transcript_still_resumes_and_a_missing_one_refuses() {
             .collect::<String>(),
     );
     std::fs::create_dir(&project).unwrap();
-    std::fs::File::create(project.join(format!("{id}.jsonl")))
-        .unwrap()
-        .set_len(257 * 1024 * 1024)
-        .unwrap();
+    let unreadable = project.join(format!("{id}.jsonl"));
+    std::fs::write(&unreadable, "").unwrap();
+    std::fs::set_permissions(
+        &unreadable,
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
     let (spec, mut adapter) = create_for_start(&launch(id)).unwrap();
     assert!(!matches!(spec.transport, TransportSpec::History));
     let step = adapter.initialize_for_start().unwrap();
@@ -1090,7 +1094,7 @@ fn an_unreadable_transcript_still_resumes_and_a_missing_one_refuses() {
     std::fs::remove_dir(&cwd).unwrap();
     assert!(matches!(
         create_for_start(&launch(id)),
-        Err(SetupError::Invalid(_))
+        Err(SetupError::Unavailable(message)) if message.starts_with("Cannot open")
     ));
 }
 
