@@ -32,11 +32,15 @@
         then run the tests. A warning from the workspace's crates fails the
         second step, once the tests have run. The program that takes most of the
         `host` lane's time runs beside the others, which run one after another
+  scripts/rust-ci shipped LANE
+        check the lane's executable as a release builds it. Test targets turn on
+        their dev-dependencies' features for everything in their build, so what
+        `build` compiled can use code the executable lacks. A warning fails it
   scripts/rust-ci program longest|others NAME PROGRAM...
         what Cargo runs in place of each test program, for `test`: PROGRAM, if it
         belongs to that part
   scripts/rust-ci verdict LANE
-        write verdict.json from what the two steps left, and the same as the
+        write verdict.json from what these steps left, and the same as the
         job's summary. Exits 0 whatever the verdict
 
 Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
@@ -49,7 +53,8 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  to fail: run it again, and blame no change unless `stopped`
                  names the same test twice
   step           the step that decided it: null, `setup`, `build`, `tests`,
-                 or `lint` when only warnings failed the lane
+                 `lint` when only warnings failed the lane, or `shipped` when
+                 only the check of the executable as it ships did
   diagnostics    [{level, message, path, line}] from the compiler
   failed_tests   [{target, test}]; `target` is Cargo's selection of the
                  harness, or null when the log does not settle which it was
@@ -91,7 +96,7 @@ import warm_target
 LANES = ("cli", "editor", "ui", "host")
 REQUESTED_LANES = ("ui", "host")
 # The steps that judge a lane.
-RUST_STEPS = {"Build and lint", "Test"}
+RUST_STEPS = {"Build and lint", "Test", "Check the executable as it ships"}
 # What a lane's mise task adds to its selection when it tests every target.
 FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture", "host": "cagents-host/qualification"}
 # Compilers at once, for a lane whose largest crates would not fit in the
@@ -469,8 +474,7 @@ def judge(build, test, build_log, test_log):
     if build is None:
         return "none", "build" if build_log else "setup"
     if build:
-        rejected = build == CARGO_FAILED and not EXHAUSTED.search(build_log)
-        return ("failed" if rejected else "none"), "build"
+        return ("failed" if rejected(build, build_log) else "none"), "build"
     if test == 0:
         return "passed", None
     if test == 1 and WARNED.search(test_log):
@@ -507,6 +511,11 @@ def missed_scripts(hidden, log):
             if re.search(rf"{re.escape(script)}(?![\w-])|No module named '{re.escape(Path(script).stem)}'", log)]
 
 
+def rejected(status, log):
+    """Whether a compile that ended with STATUS and left LOG failed for the code."""
+    return status == CARGO_FAILED and not EXHAUSTED.search(log) or status == 1 and bool(WARNED.search(log))
+
+
 def verdict(sha, lane, out):
     parts = ["test", "test-others"] if lane in LONGEST else ["test"]
     build_log, test_logs = read(out / "build.log"), [read(out / f"{part}.log") for part in parts]
@@ -525,10 +534,16 @@ def verdict(sha, lane, out):
             result = "failed"
         elif ("failed", "lint") in judged:
             result, step = "failed", "lint"
-    return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log),
+    shipped, shipped_log = ended(out, "shipped"), read(out / "shipped.log")
+    if build == 0 and shipped != 0 and result != "failed":
+        if rejected(shipped, shipped_log):
+            result, step = "failed", "shipped"
+        elif result == "passed":
+            result, step = "none", "shipped"
+    return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log + shipped_log),
             "failed_tests": tests, "failed_targets": targets, "skipped_tests": skips(test_log),
             "stopped": [{"part": part, "says": stopped(status, log), "running": interrupted(log)[2]} for part, status, log in unanswered],
-            "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log)
+            "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log + shipped_log)
             if result == "failed" else []}
 
 
