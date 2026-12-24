@@ -267,6 +267,8 @@ pub(super) struct State {
     pending: Arc<Mutex<Pending>>,
     wake: Option<crossbeam_channel::Sender<()>>,
     receiver: async_channel::Receiver<Action>,
+    /// The workspace the last published presence was derived from. Emptied to
+    /// publish again without anyone having moved.
     last_workspace: Weak<WorkspaceState>,
     /// What the last published presence was derived from, past the durable
     /// workspace: the focused card, window focus, whether the card's pane is
@@ -1207,7 +1209,7 @@ impl Cagents {
         let used = self
             .notification_ui
             .last_focus
-            .is_none_or(|(card, focused, _, review)| {
+            .is_some_and(|(card, focused, _, review)| {
                 (card, focused, review) != (focus.0, focus.1, focus.3)
             });
         if used && focus.1 && self.notification_ui.attended.is_some() {
@@ -1296,7 +1298,7 @@ impl Cagents {
     }
 
     pub(super) fn review_alert_focus_changed(&mut self) {
-        self.notification_ui.last_focus = None;
+        self.notification_ui.last_workspace = Weak::new();
         self.sync_notification_presence();
     }
 
@@ -1490,7 +1492,7 @@ impl Cagents {
             Action::Attended(side) => {
                 let left = self.left_in_front();
                 self.notification_ui.attended = side;
-                if left && !self.left_in_front() {
+                if left && side.is_some() && !self.left_in_front() {
                     // The dwell that ended meanwhile read nothing.
                     self.notification_ui.visible_pane = None;
                 }
@@ -1567,7 +1569,7 @@ impl Cagents {
                     .previews
                     .retain(|_, cached| cached.seen == generation);
                 self.refresh_sidebar_channels();
-                self.notification_ui.last_focus = None;
+                self.notification_ui.last_workspace = Weak::new();
                 self.sync_notification_presence();
                 Task::none()
             }

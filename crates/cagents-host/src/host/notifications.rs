@@ -859,7 +859,7 @@ impl Handle {
             .presenters
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .attended()
+            .attended(Instant::now())
     }
 
     /// Shows a device's notices on this desktop in place of any `client`
@@ -889,7 +889,7 @@ impl Handle {
             .presenters
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .forget(client);
+            .forget(client, Instant::now());
         let claimed = self
             .0
             .device_notices
@@ -2671,7 +2671,7 @@ async fn run(
                 Instant::now(),
                 started.elapsed() < presenters::RETURN,
             );
-            handover.attended = presenters.attended();
+            handover.attended = presenters.attended(Instant::now());
             presenters.elected()
         })
         .flatten();
@@ -2985,7 +2985,7 @@ async fn run(
             handover.kept.clone_from(presenters.kept());
             // One that didn't answer in time isn't handed anything now.
             handover.to = presenters.elected();
-            handover.attended = presenters.attended();
+            handover.attended = presenters.attended(Instant::now());
             // A window that reconnects can hold what this desktop took over
             // meanwhile, or was about to.
             for notice in &snapshot.notices {

@@ -37,6 +37,11 @@ const SAME_USE: Duration = Duration::from_secs(1);
 /// before it, whose keyboard says nothing about when it was last used.
 pub(super) const RETURN: Duration = Duration::from_secs(60);
 
+/// How long after a computer drops off the network its person still counts as
+/// working from it. It may only sleep, and what comes meanwhile is for them
+/// to find when it returns.
+const DROPPED: Duration = Duration::from_secs(30 * 60);
+
 /// What a window on another computer says of its desktop.
 pub(in crate::host) struct Offered {
     pub window: Uuid,
@@ -136,6 +141,8 @@ pub(super) struct Presenters {
     /// moved or lost the keyboard, if it has.
     here: BTreeMap<ClientId, (Focus, Option<Instant>)>,
     shown: BTreeMap<Uuid, Shown>,
+    /// When the last computer to drop off was last used, and when it dropped.
+    dropped: Option<(Instant, Instant)>,
     /// Notices another computer gave back, until the next [`Self::settle`].
     back: Vec<Uuid>,
     /// Notices this desktop shows, or another computer couldn't, which stay
@@ -193,8 +200,9 @@ impl Presenters {
                     shown.unconfirmed = (!posted.contains(id)).then_some(now);
                 }
             }
-            return (Vec::new(), self.forget(client) || changed);
+            return (Vec::new(), self.offers.remove(&client).is_some() || changed);
         };
+        self.dropped = None;
         let used = now.checked_sub(offered.idle).unwrap_or(now);
         let old = self.offers.get(&client);
         let used = old
@@ -293,9 +301,14 @@ impl Presenters {
         }
     }
 
-    /// `client` closed or withdrew its offer. Whether it had one.
-    pub(super) fn forget(&mut self, client: ClientId) -> bool {
-        self.offers.remove(&client).is_some()
+    /// `client`'s connection closed. Whether it had an offer it didn't
+    /// withdraw first.
+    pub(super) fn forget(&mut self, client: ClientId, now: Instant) -> bool {
+        let Some(offer) = self.offers.remove(&client) else {
+            return false;
+        };
+        self.dropped = Some((offer.used, now));
+        true
     }
 
     /// Follows the use of this computer's own windows. While windows are
@@ -326,7 +339,7 @@ impl Presenters {
 
     /// The computer notices go to now, if not this one.
     pub(super) fn elected(&self) -> Option<Presenter> {
-        let here = self.here.values().filter_map(|(_, used)| *used).max();
+        let here = self.used_here();
         self.offers
             .iter()
             .max_by_key(|(_, offer)| offer.used)
@@ -337,10 +350,19 @@ impl Presenters {
             })
     }
 
+    fn used_here(&self) -> Option<Instant> {
+        self.here.values().filter_map(|(_, used)| *used).max()
+    }
+
     /// Whose windows are in use, once another computer offers its desktop.
-    /// Without an offer nothing says which are.
-    pub(super) fn attended(&self) -> Option<Side> {
-        (!self.offers.is_empty()).then(|| match self.elected() {
+    /// Without an offer nothing says which are, except for a while after one
+    /// is lost.
+    pub(super) fn attended(&self, now: Instant) -> Option<Side> {
+        if self.offers.is_empty() {
+            let (used, since) = self.dropped?;
+            return (now < since + DROPPED && Some(used) >= self.used_here()).then_some(Side::Away);
+        }
+        Some(match self.elected() {
             Some(_) => Side::Away,
             None => Side::Here,
         })
@@ -407,7 +429,9 @@ impl Presenters {
                 // Until it asks again, nothing more waits on it. A computer
                 // without a desktop has nowhere else to show this one, so it
                 // can still go there then.
-                self.offers.remove(&shown.client);
+                if let Some(offer) = self.offers.remove(&shown.client) {
+                    self.dropped = Some((offer.used, now));
+                }
             }
         }
         for id in self.back.drain(..) {
@@ -541,11 +565,11 @@ mod tests {
         event.target = Target::Session(at_home.focused.unwrap());
         let mut windows = BTreeMap::from([(OWN, at_home.clone())]);
         presenters.attend(&windows, start, false);
-        handover.attended = presenters.attended();
+        handover.attended = presenters.attended(start);
         assert!(handover.read(&windows, &event), "nobody else offered");
 
         offer(&mut presenters, LAPTOP, start + Duration::from_secs(10));
-        handover.attended = presenters.attended();
+        handover.attended = presenters.attended(start);
         assert!(!handover.read(&windows, &event));
         let on_laptop = Presence {
             window: "device-home-primary".into(),
@@ -557,8 +581,36 @@ mod tests {
         // They come home, and the laptop is what was left in front.
         windows.insert(OWN, presence("main", true));
         presenters.attend(&windows, start + Duration::from_secs(20), false);
-        handover.attended = presenters.attended();
+        handover.attended = presenters.attended(start);
         assert!(!handover.read(&windows, &event));
+    }
+
+    #[test]
+    fn a_laptop_that_drops_off_is_still_where_its_person_works() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut presenters = Presenters::default();
+        let mut windows = BTreeMap::from([(OWN, presence("main", true))]);
+        presenters.attend(&windows, start, false);
+        offer(&mut presenters, LAPTOP, at(10));
+        assert!(presenters.forget(LAPTOP, at(20)));
+        assert_eq!(presenters.attended(at(21)), Some(Side::Away));
+        assert_eq!(elected(&presenters), None, "it can't show anything");
+        assert_eq!(presenters.attended(at(20) + DROPPED), None);
+
+        // They use a window at home before it returns.
+        windows.insert(OWN, presence("main", true));
+        presenters.attend(&windows, at(30), false);
+        assert_eq!(presenters.attended(at(31)), None);
+
+        // One that says it is done is no longer where they work.
+        offer(&mut presenters, LAPTOP, at(40));
+        let done = Offered {
+            preferences: None,
+            ..offered(LAPTOP, &[])
+        };
+        presenters.offer(LAPTOP, done, &Snapshot::default(), at(50));
+        assert_eq!(presenters.attended(at(51)), None);
     }
 
     #[test]
@@ -614,7 +666,7 @@ mod tests {
         offer(&mut presenters, LAPTOP, at(70));
         offer(&mut presenters, TABLET, at(80));
         assert_eq!(elected(&presenters), Some(TABLET), "one computer at a time");
-        assert!(presenters.forget(TABLET));
+        assert!(presenters.forget(TABLET, Instant::now()));
         assert_eq!(elected(&presenters), Some(LAPTOP));
         let withdrawn = Offered {
             preferences: None,
@@ -686,7 +738,7 @@ mod tests {
         // The connection closes instead, and this desktop shows it.
         offer(&mut presenters, LAPTOP, now);
         presenters.show(LAPTOP, lost.clone(), now);
-        presenters.forget(LAPTOP);
+        presenters.forget(LAPTOP, Instant::now());
         assert_eq!(
             presenters.settle(&snapshot, |_| true, now).reclaimed,
             std::slice::from_ref(&lost)
@@ -750,7 +802,10 @@ mod tests {
         let (belong, _) = presenters.offer(AGAIN, offered(LAPTOP, &[seen.id]), &snapshot, now);
         assert_eq!(belong.len(), 2);
         assert_eq!(elected(&presenters), Some(AGAIN));
-        assert!(!presenters.forget(LAPTOP), "nothing is left with it");
+        assert!(
+            !presenters.forget(LAPTOP, Instant::now()),
+            "nothing is left with it"
+        );
         let settled = presenters.settle(&snapshot, |_| true, now);
         assert!(settled.reclaimed.is_empty() && !settled.changed);
     }
@@ -797,7 +852,7 @@ mod tests {
         let snapshot = listed(std::slice::from_ref(&seen));
         presenters.show(LAPTOP, seen.clone(), now);
         presenters.offer(LAPTOP, offered(LAPTOP, &[seen.id]), &snapshot, now);
-        presenters.forget(LAPTOP);
+        presenters.forget(LAPTOP, Instant::now());
         let gone = presenters.settle(&snapshot, |_| true, now);
         assert!(gone.reclaimed.is_empty(), "it is still up there");
 
