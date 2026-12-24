@@ -1837,7 +1837,7 @@ fn limits(
     let path = concurrency::path().map_err(|error| refused(error.to_string()))?;
     let unreadable = |error| {
         refused(format!(
-            "{}: {error}. The background service is using the defaults; `--per-caller N --total N` together replace the file",
+            "{}: {error}. The background service keeps the last limits it could use, or its own if it has read none; `--per-caller N --total N` together replace the file",
             path.display()
         ))
     };
