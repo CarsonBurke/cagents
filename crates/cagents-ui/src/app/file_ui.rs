@@ -543,10 +543,7 @@ impl Cagents {
                         dialog,
                         writable.as_ref().map(|_| ()),
                     ));
-                } else if let Err(
-                    reason @ (ReadOnly::Outdated | ReadOnly::Unreadable(_) | ReadOnly::Local(_)),
-                ) = &writable
-                {
+                } else if let Err(reason) = &writable {
                     // A file someone may expect to edit: say why its
                     // copy is read-only.
                     self.status = Some(TransientNotice::warning(
