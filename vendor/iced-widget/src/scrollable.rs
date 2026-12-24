@@ -1715,7 +1715,7 @@ where
             y,
             width,
             height,
-        } = window;
+        } = window - layout.virtual_offset();
 
         let my_state = state.state.downcast_ref::<State>();
         let content = layout.children().next().unwrap();
@@ -1799,7 +1799,7 @@ where
                     y,
                     width,
                     height,
-                } = scrollbar_bounds;
+                } = scrollbar_bounds - layout.virtual_offset();
                 let bounds = Rect::new(
                     x as f64,
                     y as f64,

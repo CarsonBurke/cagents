@@ -1,9 +1,9 @@
 //! Placing a wrapper's accessible descendants where they are painted.
 //!
-//! Native widgets disagree about the virtual offset: buttons and prose
-//! subtract it from their bounds, plain text ignores it. A wrapper that hands
-//! its descendants a zero offset receives every bound in layout coordinates,
-//! and can then clip and translate them all once, at its own boundary.
+//! Every widget takes the virtual offset its layout carries off the bounds it
+//! reports. A wrapper that hands its descendants a zero offset receives every
+//! bound in layout coordinates, and can then clip and translate them all once,
+//! at its own boundary.
 use cosmic::iced::{Rectangle, Vector};
 use iced_accessibility::{A11yNode, A11yTree, accesskit::Rect};
 
@@ -47,4 +47,80 @@ pub fn place(accessible: &mut A11yTree, offset: Vector, clip: Option<Rectangle>)
     };
     accessible.root_mut().iter_mut().for_each(place_node);
     accessible.children_mut().iter_mut().for_each(place_node);
+}
+
+#[cfg(test)]
+mod tests {
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use cosmic::iced::{Length, Size, Vector};
+    use cosmic::{Element, widget};
+    use iced_accessibility::accesskit::{Node, NodeId, Rect, Role};
+
+    use crate::ui_controls::{accessibility_probe::headless_renderer, fade_text, split_line};
+
+    fn nodes(element: &mut Element<'_, ()>, scrolled: f32) -> Vec<(Role, Rect)> {
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+        );
+        let nodes: Vec<(NodeId, Node)> = element
+            .as_widget()
+            .a11y_nodes(
+                Layout::new(&node).with_virtual_offset(Vector::new(0.0, scrolled)),
+                &tree,
+                mouse::Cursor::Unavailable,
+            )
+            .into();
+        nodes
+            .into_iter()
+            .filter_map(|(_, node)| Some((node.role(), node.bounds()?)))
+            .collect()
+    }
+
+    /// In something scrolled by 30, whatever is in it reports itself 30
+    /// higher: text, pictures and what lies in a stack no less than buttons.
+    #[test]
+    fn everything_in_a_scrolled_area_reports_where_it_is_shown() {
+        let mut element: Element<'_, ()> = widget::column::with_children([
+            widget::text("Plain").into(),
+            fade_text("Faded").accessible_name("Its full name").into(),
+            widget::icon::from_name("go-up-symbolic").size(16).into(),
+            widget::checkbox(true).on_toggle(|_| ()).into(),
+            widget::slider(0..=10, 5, |_| ()).into(),
+            cosmic::iced::widget::stack([
+                widget::button::text("Under").on_press(()).into(),
+                widget::text("Over").into(),
+            ])
+            .into(),
+            split_line(widget::text("Start"), widget::text("End")).into(),
+            widget::scrollable(widget::text("Inner").height(Length::Fixed(300.0)))
+                .height(Length::Fixed(60.0))
+                .into(),
+        ])
+        .into();
+        let still = nodes(&mut element, 0.0);
+        let scrolled = nodes(&mut element, 30.0);
+        for role in [
+            Role::Paragraph,
+            Role::Image,
+            Role::Button,
+            Role::CheckBox,
+            Role::Slider,
+            Role::ScrollView,
+            Role::ScrollBar,
+        ] {
+            assert!(
+                still.iter().any(|(found, _)| *found == role),
+                "{role:?} is in {still:?}"
+            );
+        }
+        assert_eq!(still.len(), scrolled.len());
+        for ((role, still), (_, scrolled)) in still.iter().zip(&scrolled) {
+            assert_eq!(scrolled.y0, still.y0 - 30.0, "{role:?}");
+            assert_eq!(scrolled.x0, still.x0, "{role:?}");
+        }
+    }
 }

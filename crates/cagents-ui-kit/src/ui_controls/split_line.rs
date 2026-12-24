@@ -191,8 +191,12 @@ impl<Message> Widget<Message, Theme, Renderer> for SplitLine<'_, Message> {
                 .iter()
                 .zip(&tree.children)
                 .zip(layout.children())
-                .map(|((child, state), layout)| {
-                    child.as_widget().a11y_nodes(layout, state, cursor)
+                .map(|((child, state), child_layout)| {
+                    child.as_widget().a11y_nodes(
+                        child_layout.with_virtual_offset(layout.virtual_offset()),
+                        state,
+                        cursor,
+                    )
                 }),
         )
     }
