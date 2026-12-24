@@ -46,7 +46,12 @@ impl Runtime {
             design::caption(count)
                 .width(Length::Fixed(width))
                 .align_x(Alignment::End),
-            "Messages and steps that contain this text",
+            match self.find_navigation.whole.apart() {
+                (_, 0) => "Messages that contain this text".to_owned(),
+                (said, steps) => {
+                    format!("{said} in messages, {steps} in commands and their output")
+                }
+            },
         );
         let bar = widget::row::with_children(vec![
             field,

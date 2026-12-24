@@ -31,6 +31,14 @@ pub(in crate::app::chat_ui) struct Hit {
     daemon: bool,
 }
 
+impl Hit {
+    /// Whether the person or the agent wrote it. What an older daemon says
+    /// nothing of is taken for theirs, so that it is not passed over.
+    fn said(&self) -> bool {
+        self.row.author.is_none_or(Author::said)
+    }
+}
+
 /// Who wrote what a match holds, when, and the words around the text. A daemon
 /// that predates the list says none of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -142,6 +150,14 @@ pub struct Ask {
 #[derive(Debug, Default)]
 pub(in crate::app::chat_ui) struct Whole {
     hits: BTreeMap<u64, Hit>,
+    /// The places of the matches that are counted and stepped through, from
+    /// the newest.
+    listed: Vec<u64>,
+    /// How many of the matches the person or the agent wrote, rather than a
+    /// command or its output.
+    said: usize,
+    /// Whether only what they wrote is listed.
+    said_only: bool,
     current: Option<u64>,
     want: Option<Want>,
     /// The first and last item on screen when the reader began to type, or
@@ -192,8 +208,41 @@ impl Whole {
             origin: self.origin,
             known: self.known.take(),
             asked: self.asked,
+            said_only: self.said_only,
             ..Self::default()
         };
+    }
+    /// Lists what the person and the agent wrote, or commands and their
+    /// output as well.
+    pub(super) fn list_steps(&mut self, steps: bool) {
+        self.said_only = !steps;
+        self.list();
+    }
+    /// Lists the matches anew.
+    fn list(&mut self) {
+        self.listed.clear();
+        self.said = 0;
+        self.list_from(None);
+    }
+    /// Lists the matches before `end` too, or all of them.
+    fn list_from(&mut self, end: Option<u64>) {
+        for (at, hit) in self.hits.range(..end.unwrap_or(u64::MAX)).rev() {
+            let said = hit.said();
+            self.said += usize::from(said);
+            if said || !self.said_only {
+                self.listed.push(*at);
+            }
+        }
+    }
+    /// The listed match at `at` or the nearest before it, and the nearest
+    /// after it.
+    fn listed_from(&self, at: u64) -> Option<u64> {
+        let next = self.listed.partition_point(|listed| *listed > at);
+        self.listed.get(next).copied()
+    }
+    fn listed_after(&self, at: u64) -> Option<u64> {
+        let next = self.listed.partition_point(|listed| *listed > at);
+        self.listed[..next].last().copied()
     }
     /// Searches for the same query again, keeping the reader's match.
     pub(super) fn restart(&mut self) {
@@ -210,8 +259,10 @@ impl Whole {
             again: self.again.take(),
             last: self.last,
             pause: self.pause,
+            said_only: self.said_only,
             ..Self::default()
         };
+        self.list();
     }
     /// Searches again where items went and nothing known can be placed any
     /// more. A window yet to hear of it would find the same, so one that
@@ -234,6 +285,7 @@ impl Whole {
             again: Some(again),
             last,
             pause,
+            said_only: self.said_only,
             ..Self::default()
         };
     }
@@ -367,6 +419,7 @@ impl Whole {
                 }
             }
         }
+        self.list();
         self.window = window;
         self.places = places;
         self.window_searched = true;
@@ -408,6 +461,9 @@ impl Whole {
             .into_iter()
             .map(|(at, hit)| (move_(at), hit))
             .collect();
+        for at in &mut self.listed {
+            *at = move_(*at);
+        }
         self.current = self.current.map(move_);
         // What was asked for before is not where the match is now.
         self.arriving = self.arriving.map(|(at, _)| (move_(at), 0));
@@ -550,8 +606,13 @@ impl Whole {
             // nothing is now.
             let window = &self.window.items;
             self.hits.retain(|at, _| window.contains(at));
+            self.list();
         }
         let reading = self.current().map(|hit| hit.item.clone());
+        // An answer mostly goes on before everything known, and then only
+        // what it brings is listed.
+        let known = self.hits.first_key_value().map(|(at, _)| *at);
+        let older = known.is_none_or(|known| found.matches.iter().all(|found| found.index < known));
         for found in found.matches {
             // What the window holds without drawing it is nowhere to go to.
             if self.searched_window_holds(found.index) && !self.places.contains_key(&found.item) {
@@ -576,6 +637,11 @@ impl Whole {
                 daemon: true,
             };
             self.hits.insert(found.index, hit);
+        }
+        if older {
+            self.list_from(known);
+        } else {
+            self.list();
         }
         if newer && !found.done {
             // The rest of what was added is searched at once.
@@ -652,37 +718,39 @@ impl Whole {
     pub(super) fn go(&mut self) -> Option<u64> {
         self.found_again();
         let want = self.want?;
-        let key = |found: Option<(&u64, &Hit)>| found.map(|(at, _)| *at);
-        let first = key(self.hits.first_key_value());
-        let last = key(self.hits.last_key_value());
+        let first = self.listed.last().copied();
+        let last = self.listed.first().copied();
         let settled = self.settled();
         let to = match want {
             Want::First => {
                 let end = self.window.items.end.saturating_sub(1);
                 let (top, bottom) = self.origin?.unwrap_or((end, end));
-                key(self.hits.range(..=bottom).next_back())
+                self.listed_from(bottom)
                     .filter(|at| self.covers(*at, bottom))
                     .or_else(|| {
+                        let below = top.checked_sub(1);
                         settled
-                            .then(|| key(self.hits.range(top..).next()))
+                            .then(|| below.map_or(first, |top| self.listed_after(top)))
                             .flatten()
                     })
             }
             Want::Next => {
                 let current = self.current?;
-                key(self.hits.range(current + 1..).next())
+                self.listed_after(current)
                     .filter(|at| self.covers(current, *at))
                     .or_else(|| first.filter(|_| settled))
             }
             Want::Previous => {
                 let current = self.current?;
-                key(self.hits.range(..current).next_back())
+                (current.checked_sub(1))
+                    .and_then(|before| self.listed_from(before))
                     .filter(|at| self.covers(*at, current))
                     .or_else(|| last.filter(|_| settled))
             }
             Want::Nearest => {
                 let current = self.current?;
-                key(self.hits.range(current..).next())
+                (current.checked_sub(1))
+                    .map_or(first, |before| self.listed_after(before))
                     .filter(|at| self.covers(current, *at))
                     .or_else(|| last.filter(|_| settled))
             }
@@ -725,7 +793,9 @@ impl Whole {
         let current = self.current?;
         match self.want? {
             Want::Next => Some(Held::Next),
-            Want::Previous if self.hits.range(..current).next().is_none() => Some(Held::Previous),
+            Want::Previous if self.listed.last().is_none_or(|first| *first >= current) => {
+                Some(Held::Previous)
+            }
             _ => None,
         }
     }
@@ -773,15 +843,20 @@ impl Whole {
     pub(in crate::app::chat_ui) fn current(&self) -> Option<&Hit> {
         self.hits.get(&self.current?)
     }
+    /// How many matches are listed.
     pub(in crate::app::chat_ui) fn len(&self) -> usize {
-        self.hits.len()
+        self.listed.len()
     }
-    /// Which of the matches the current one is, from one.
+    /// How many matches the person or the agent wrote, and how many are in
+    /// commands and their output.
+    pub(in crate::app::chat_ui) fn apart(&self) -> (usize, usize) {
+        (self.said, self.hits.len() - self.said)
+    }
+    /// Which of the listed matches the current one is, from one.
     pub(in crate::app::chat_ui) fn rank(&self) -> Option<usize> {
         let current = self.current?;
-        self.hits
-            .contains_key(&current)
-            .then(|| self.hits.range(..=current).count())
+        let newer = self.listed.partition_point(|listed| *listed > current);
+        (self.listed.get(newer) == Some(&current)).then(|| self.listed.len() - newer)
     }
 
     /// What this search leaves out, if anything.

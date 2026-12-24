@@ -525,3 +525,56 @@ fn what_the_window_holds_but_does_not_draw_is_not_counted() {
     reply(&mut whole, part);
     assert_eq!(whole.len(), 1);
 }
+
+#[test]
+fn what_was_written_is_counted_apart_from_commands_and_their_output() {
+    use crate::chat::find::Author;
+    let by = |at: u64, author| Match {
+        author,
+        ..found(at)
+    };
+    let mut whole = Whole::default();
+    whole.begin();
+    whole.set_origin(Some((95, 99)));
+    whole.list_steps(false);
+    show(&mut whole, 80..100, 100, &[]);
+    let mut part = answer(100, 40, &[], false);
+    part.matches = vec![
+        by(97, Some(Author::Output)),
+        by(90, Some(Author::Agent)),
+        by(70, Some(Author::Step)),
+        by(50, None),
+    ];
+    reply(&mut whole, part);
+    assert_eq!(
+        whole.apart(),
+        (2, 2),
+        "an older daemon's are not passed over"
+    );
+    let mut rest = answer(40, 0, &[], true);
+    rest.matches = vec![by(30, Some(Author::Output)), by(3, Some(Author::Person))];
+    reply(&mut whole, rest);
+    assert_eq!((whole.len(), whole.apart()), (3, (3, 3)));
+    // Only what was written is stepped through.
+    assert_eq!(whole.go(), Some(90));
+    let back = |whole: &mut Whole| {
+        whole.step(false);
+        whole.go()
+    };
+    assert_eq!(back(&mut whole), Some(50));
+    assert_eq!(back(&mut whole), Some(3));
+    assert_eq!(whole.rank(), Some(1));
+    assert_eq!(back(&mut whole), Some(90), "around to the newest");
+
+    whole.list_steps(true);
+    assert_eq!((whole.rank(), whole.len()), (Some(5), 6));
+    assert_eq!(whole.apart(), (3, 3));
+    assert_eq!(back(&mut whole), Some(70));
+    whole.step(true);
+    whole.go();
+    whole.step(true);
+    assert_eq!(whole.go(), Some(97));
+    // Earlier messages move them all alike.
+    whole.shift(10);
+    assert_eq!((whole.current, whole.rank()), (Some(107), Some(6)));
+}
