@@ -661,7 +661,7 @@ fn stale_window_update_terminal_source_cannot_regress_live_hint_and_merges_exit(
     let host_was_free = std::rc::Rc::new(std::cell::Cell::new(false));
     crate::host::model::pause_at(crate::host::model::Pause::BeforeSync, {
         let (host, host_was_free) = (host.clone(), host_was_free.clone());
-        move || host_was_free.set(host.try_lock().is_ok())
+        move || host_was_free.set(host.try_lock().is_some())
     });
     super::super::terminal_metadata::refresh(&host, source.id).unwrap();
     assert!(host_was_free.get());
