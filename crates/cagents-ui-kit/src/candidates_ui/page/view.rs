@@ -839,9 +839,21 @@ impl Page {
                 _ => status,
             },
         )];
+        // The answer to feedback is in the chat it went to.
+        let to_author = matches!(
+            delivery,
+            FeedbackDelivery::Sent { .. } | FeedbackDelivery::AuthorMailbox { state: Some(_), .. }
+        ) && matches!(destination, FeedbackDestination::Author);
+        let session = session.or_else(|| {
+            candidate
+                .author
+                .as_ref()
+                .filter(|_| to_author)
+                .map(|author| author.session)
+        });
         if let Some(session) = session {
             actions.push(link(
-                "Open",
+                "Open chat",
                 self.gated(context, Action::OpenSession(session)),
             ));
         }
