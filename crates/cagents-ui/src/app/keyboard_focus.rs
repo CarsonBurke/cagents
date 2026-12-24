@@ -1148,12 +1148,15 @@ impl Cagents {
                     .unwrap_or_else(|| self.card_header_widget_id(card)),
             },
             // A page that waits on a dialog takes no typing, and its dialog
-            // the keys that answer it.
+            // the keys that answer it. A PDF shown in its place scrolls.
             #[cfg(target_os = "linux")]
-            Some(CardRuntime::Browser(browser)) => browser.dialog.as_ref().map_or_else(
-                || self.card_header_widget_id(card),
-                |asked| browser_dialog::focus_id(card, asked),
-            ),
+            Some(CardRuntime::Browser(browser)) => match &browser.dialog {
+                Some(asked) => browser_dialog::focus_id(card, asked),
+                None => self.browser_pdf(card).map_or_else(
+                    || self.card_header_widget_id(card),
+                    |(_, pages)| pages.focus_id(),
+                ),
+            },
             // Arriving at settings means looking for one, so the keyboard
             // lands in its search field.
             Some(CardRuntime::Settings) => crate::settings_widgets::search_id(),

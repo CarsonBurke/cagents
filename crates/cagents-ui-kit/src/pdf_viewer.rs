@@ -177,6 +177,7 @@ pub struct PdfDocument {
     visible: Option<Visible>,
     next_request: u64,
     scroll: widget::Id,
+    focus: widget::Id,
 }
 
 impl PdfDocument {
@@ -199,10 +200,17 @@ impl PdfDocument {
             visible: None,
             next_request: 0,
             scroll: widget::Id::unique(),
+            focus: widget::Id::unique(),
         };
         let pixels_per_point = document.wanted_pixels_per_point(FIRST_PANE_WIDTH);
         let task = document.start_render(0, pixels_per_point);
         (document, task)
+    }
+
+    /// The control that scrolls the pages with the keyboard, once
+    /// [`Self::view`] shows any.
+    pub fn focus_id(&self) -> widget::Id {
+        self.focus.clone()
     }
 
     pub fn path(&self) -> &Path {
@@ -584,7 +592,7 @@ impl PdfDocument {
             .collect()
     }
 
-    /// The scrolling column of pages.
+    /// The scrolling column of pages, which the keyboard scrolls too.
     pub fn view(&self) -> Element<'_, PdfAction> {
         let paper = match self.tone {
             PdfTone::Original => Color::WHITE,
@@ -598,15 +606,15 @@ impl PdfDocument {
             current: self.current_page(),
             on_visible: Box::new(PdfAction::Visible),
         };
-        widget::scrollable(column)
+        let pages = widget::scrollable(column)
             .id(self.scroll.clone())
             .direction(iced::widget::scrollable::Direction::Both {
                 vertical: design::scrollbar(),
                 horizontal: design::scrollbar(),
             })
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+        crate::ui_controls::keyboard_scroll::keyboard_scroll_unreported(pages, self.focus.clone())
     }
 }
 
