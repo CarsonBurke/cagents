@@ -1523,7 +1523,7 @@ fn intelligent_creation_accepts_linear_and_safe_managed_path_overrides() {
             .service
             .resolve_worktree_request(&input, &CancellationToken::new()),
         Err(RepositoryError::Validation(
-            ValidationError::BranchCheckedOut { branch, path }
+            ValidationError::BranchCheckedOut { branch, path, missing: false }
         )) if branch == "APP-43" && path == fixture.request.destination
     ));
     let mut input = fixture.input("APP-44");

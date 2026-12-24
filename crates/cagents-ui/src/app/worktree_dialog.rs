@@ -123,9 +123,8 @@ impl WorktreeInputError {
                 WorktreeField::Branch,
                 invalid_value(detail, &draft.branch, "branch name"),
             ),
-            // A worktree whose folder is gone has nothing to open.
-            ValidationError::BranchCheckedOut { path, .. } => Self {
-                existing: path.is_dir().then(|| path.clone()),
+            ValidationError::BranchCheckedOut { path, missing, .. } => Self {
+                existing: (!missing).then(|| path.clone()),
                 ..Self::at(WorktreeField::Branch, punctuated(&error.to_string()))
             },
             ValidationError::InvalidBase(detail) => Self::at(
@@ -2261,16 +2260,17 @@ mod tests {
         let checked_out = read(
             ValidationError::BranchCheckedOut {
                 branch: "main".into(),
-                path: "/nonexistent/repo".into(),
+                path: "/repo".into(),
+                missing: true,
             },
             &typed,
         );
         assert_eq!(checked_out.field, Some(WorktreeField::Branch));
         assert_eq!(
             checked_out.message,
-            "main is already checked out at /nonexistent/repo."
+            "main is already checked out at /repo, but that folder is gone."
         );
-        assert_eq!(checked_out.existing, None, "its folder is gone");
+        assert_eq!(checked_out.existing, None);
         let occupied = read(ValidationError::DestinationOccupied, &typed);
         assert_eq!(occupied.field, Some(WorktreeField::Destination));
         assert!(occupied.message.contains("for this branch"));
@@ -2308,19 +2308,20 @@ mod tests {
         let Fixture {
             mut app,
             project,
-            _state,
+            ..
         } = fixture();
         let _ = app.update(Message::WorktreeBranchChanged("topic".into()));
         let _ = app.update(Message::SubmitWorktree);
         let refusal = WorktreeInputError::from_resolution(
             &ValidationError::BranchCheckedOut {
                 branch: "topic".into(),
-                path: _state.path().into(),
+                path: "/repo/topic".into(),
+                missing: false,
             }
             .into(),
             &dialog(&app).draft,
         );
-        assert_eq!(refusal.existing.as_deref(), Some(_state.path()));
+        assert_eq!(refusal.existing.as_deref(), Some(Path::new("/repo/topic")));
         let operation_id = resolution(&app);
         let _ = app.update(Message::WorktreeInputResolved {
             project_id: project,
@@ -2333,7 +2334,7 @@ mod tests {
         renamed.edit(WorktreeField::Branch, "topic-2".into());
         assert_eq!(renamed.error, None);
 
-        let _ = app.update(Message::OpenExistingWorktree(_state.path().into()));
+        let _ = app.update(Message::OpenExistingWorktree("/repo/topic".into()));
         assert!(app.dialogs.worktree.is_none());
         assert!(app.worktree_operations.is_empty());
     }

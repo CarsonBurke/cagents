@@ -16,12 +16,25 @@ pub struct RemoteRecord {
     pub gh_resolved: Option<String>,
 }
 
+fn folder_note(missing: &bool) -> &'static str {
+    if *missing {
+        ", but that folder is gone"
+    } else {
+        ""
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 pub enum ValidationError {
     #[error("branch name is invalid: {0}")]
     InvalidBranch(String),
-    #[error("{branch} is already checked out at {}", path.display())]
-    BranchCheckedOut { branch: String, path: PathBuf },
+    #[error("{branch} is already checked out at {}{}", .path.display(), folder_note(.missing))]
+    BranchCheckedOut {
+        branch: String,
+        path: PathBuf,
+        /// Git still counts the worktree, whose folder is gone.
+        missing: bool,
+    },
     #[error("base revision is invalid: {0}")]
     InvalidBase(String),
     #[error(

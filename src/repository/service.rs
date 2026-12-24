@@ -3451,6 +3451,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             return Err(ValidationError::BranchCheckedOut {
                 branch: branch.as_str().to_owned(),
                 path: worktree.path.clone(),
+                missing: !worktree.path.exists(),
             }
             .into());
         }
