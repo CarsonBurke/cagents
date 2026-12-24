@@ -321,6 +321,12 @@ blocked rather than busy: a thread in `epoll_pwait` is idle, while `futex`,
 `read` or `wait4` on the UI thread is a stall that no amount of view caching
 fixes.
 
+On fw16 the native session's compositor, and so the window, draws on the laptop's
+second graphics card, which powers down after five seconds without work. The
+first frame after such a rest waits about half a second in `ioctl` for it to
+wake. A window on a real screen draws on the card that drives the screen, so
+don't count that wait against the application.
+
 ## Native chat stage attribution
 
 Development UI builds can record bounded, content-free **inclusive wall time**
