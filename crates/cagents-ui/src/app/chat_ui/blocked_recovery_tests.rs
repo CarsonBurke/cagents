@@ -1176,7 +1176,9 @@ fn a_refused_shared_fresh_reports_the_reason_and_keeps_the_composer_text() {
         operation,
         error: error.into(),
     }));
-    assert_eq!(app.status.as_ref().unwrap().message, error);
+    // It is said where Start a new conversation was pressed.
+    assert_eq!(chat_runtime(&app, card).composer_note(), Some(error));
+    assert!(app.status.is_none());
     assert!(!app.chat_ui.fresh_starts.contains_key(&card));
     assert!(app.chat_ui.attempt(card).is_none());
     assert!(app.chat_offers_fresh_conversation(card));
