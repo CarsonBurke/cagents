@@ -372,6 +372,19 @@ impl Cagents {
     }
 }
 
+/// The root of the installation `host` belongs to, which the AppImage and
+/// install.sh lay out as `PREFIX/versions/VERSION/bin/browser/`; `None` for
+/// a package, an unpacked archive or a build.
+#[cfg(target_os = "linux")]
+fn installation_prefix(host: &std::path::Path) -> Option<&std::path::Path> {
+    let versions = host.ancestors().nth(4)?;
+    if versions.ends_with("versions") {
+        versions.parent()
+    } else {
+        None
+    }
+}
+
 /// The one-time notice that browser pages run outside Chromium's sandbox,
 /// for `why`. `host` is the browser host's executable, which an AppArmor
 /// profile names.
@@ -380,15 +393,26 @@ pub(super) fn unsandboxed_notice(
     why: cagents_browser::protocol::Unsandboxed,
     host: Option<&std::path::Path>,
 ) -> TransientNotice {
+    use cagents::pull_request_signals::shell_quote;
     use cagents_browser::protocol::Unsandboxed;
     let fix = match why {
-        Unsandboxed::AppArmor => format!(
-            "This system lets only programs with an AppArmor profile use the user namespaces the sandbox needs. Install cagents from its .deb package, which includes that profile, or add a profile that allows userns for {}, then restart cagents.",
-            host.map_or_else(
-                || "the browser host, cagents-browser".to_owned(),
-                |host| host.display().to_string()
-            )
-        ),
+        Unsandboxed::AppArmor => match host.and_then(installation_prefix) {
+            Some(prefix) => {
+                let prefix = prefix.display().to_string();
+                format!(
+                    "This system lets a browser use the sandbox only with a permission that the cagents .deb package sets up. Your menu would keep opening this copy, so remove it before you install the .deb: finish your chats and terminals, quit cagents, then run {} --prefix {} in your system's own terminal. Your chats and settings stay. The steps are at cagents.carsonburke.com/docs/installation/#switch-to-the-debian-package.",
+                    shell_quote(&format!("{prefix}/current/bin/cagents-uninstall")),
+                    shell_quote(&prefix),
+                )
+            }
+            None => format!(
+                "This system lets only programs with an AppArmor profile use the user namespaces the sandbox needs. Install cagents from its .deb package, which includes that profile, or add a profile that allows userns for {}, then restart cagents.",
+                host.map_or_else(
+                    || "the browser host, cagents-browser".to_owned(),
+                    |host| host.display().to_string()
+                )
+            ),
+        },
         Unsandboxed::UsernsCloneOff => "The kernel setting kernel.unprivileged_userns_clone is 0, which turns off the user namespaces the sandbox needs. Set it to 1, then restart cagents.".to_owned(),
         Unsandboxed::NoUserNamespaces => "The kernel setting user.max_user_namespaces is 0, which turns off the user namespaces the sandbox needs. Raise it, then restart cagents.".to_owned(),
         Unsandboxed::Refused => "The system refused the user namespaces the sandbox needs, as containers and Flatpak do. Run cagents outside them to use the sandbox.".to_owned(),
@@ -971,6 +995,21 @@ mod tests {
             "{details}"
         );
         assert!(details.ends_with("could reach your files."), "{details}");
+        // The package's menu entry gives way to an installed copy's, so that
+        // copy is removed first, by its own uninstaller.
+        let host = std::path::Path::new(
+            "/home/a b/.local/share/cagents-install/versions/1.2.3/bin/browser/cagents-browser",
+        );
+        let details = unsandboxed_notice(Unsandboxed::AppArmor, Some(host))
+            .details
+            .unwrap();
+        assert!(
+            details.contains(
+                "'/home/a b/.local/share/cagents-install/current/bin/cagents-uninstall' --prefix '/home/a b/.local/share/cagents-install'"
+            ),
+            "{details}"
+        );
+        assert!(details.contains(".deb"), "{details}");
         let details = unsandboxed_notice(Unsandboxed::UsernsCloneOff, None)
             .details
             .unwrap();

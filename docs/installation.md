@@ -118,6 +118,19 @@ The programs go under `/usr/libexec/cagents`, with `cagents` and `ceditor` in
 adds `/etc/apparmor.d/cagents-browser` so the built-in browser's sandbox works; put
 your own additions in `/etc/apparmor.d/local/cagents-browser`.
 
+### Switch to the Debian package
+
+If you installed cagents with the AppImage or from a terminal, remove that copy
+first. Otherwise your application menu keeps opening it. Finish or close every chat
+and terminal and quit cagents, then run this in your system's own terminal:
+
+```sh
+"${XDG_DATA_HOME:-$HOME/.local/share}/cagents-install/current/bin/cagents-uninstall"
+```
+
+Then install the Debian package with the command above. Your chats, settings and
+accounts stay. Don't add `--purge`, which deletes them.
+
 [Daemon and upgrades](daemon.md#debian-packages) says what an upgrade does to
 running agents. If you have the retired `cagents-browserless` package, install
 `cagents`, then remove the old one once its background service has stopped.
