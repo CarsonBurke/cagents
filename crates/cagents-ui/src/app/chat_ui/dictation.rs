@@ -191,6 +191,19 @@ impl Runtime {
             session.send = None;
         }
     }
+
+    /// Gives up a Send that waits for the last words, as the message changed
+    /// under it. The words still land in the draft, which stays to be sent
+    /// again.
+    pub(super) fn withdraw_dictated_send(&mut self) {
+        if self.has_deferred_dictation_send() {
+            self.cancel_deferred_dictation_send();
+            self.renew_standing(
+                composer_note::Standing::SendAgain,
+                attachment_inserts::SEND_AGAIN,
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -530,7 +543,7 @@ impl Runtime {
         else {
             return;
         };
-        self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
+        self.follow_draft_change(draft_input::Mutation::Text(&change));
         self.refresh_reference_counts();
         // Each utterance is a step of its own: undo takes it back out and
         // returns the caret to where the reader had it.
@@ -631,7 +644,7 @@ impl Runtime {
         );
         if let Some(change) = attachment_draft::edit(&mut self.composer, text_editor::Edit::Delete)
         {
-            self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
+            self.follow_draft_change(draft_input::Mutation::Text(&change));
             // Discarding is a step too, so undo brings the words back.
             self.composer_undo.record(
                 change,
@@ -1347,7 +1360,10 @@ impl Cagents {
         if let Some(refusal) = self.composer_send_refusal(target) {
             self.chat_runtime_mut(target)?.note_attempt(refusal);
         }
-        let session = match &mut self.chat_runtime_mut(target)?.dictation {
+        let runtime = self.chat_runtime_mut(target)?;
+        // Sent again, so it waits once more.
+        runtime.end_standing(&composer_note::Standing::SendAgain);
+        let session = match &mut runtime.dictation {
             Some(Pane::Session(session)) => session,
             _ => return None,
         };
@@ -2774,6 +2790,107 @@ mod tests {
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
         assert_eq!(draft(&app, card), "Hello");
         hear(&mut app, final_text("world"));
+        hear(&mut app, stopped(SESSION));
+        assert_eq!(draft(&app, card), "");
+    }
+
+    /// Enter while dictating sends the message as it stood with its last
+    /// words. What changes before those arrive, or starts loading, is for
+    /// another Send: the message stays, says so, and goes when sent again.
+    #[test]
+    fn a_change_before_the_last_words_arrive_keeps_the_message_to_send_again() {
+        let _admission = attachment_draft::test_admission();
+        type Change = fn(Target) -> Action;
+        let changes: [(&str, Change, &str); 3] = [
+            (
+                "typed",
+                |target| {
+                    Action::Composer(
+                        target,
+                        text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
+                            " and more".into(),
+                        ))),
+                    )
+                },
+                "Hello there world and more",
+            ),
+            (
+                "undone",
+                |target| Action::ComposerUndo(target, false),
+                "Hello world",
+            ),
+            ("pasted", Action::Paste, "Hello there world"),
+        ];
+        for (change, act, kept) in changes {
+            let (mut app, card, target) = dictating("Hello", 5);
+            hear(&mut app, final_text("there"));
+            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            drop(app.handle_chat_ui(act(target)));
+            hear(&mut app, final_text("world"));
+            hear(&mut app, stopped(SESSION));
+            let runtime = super::super::tests::chat_runtime(&app, card);
+            assert_eq!(draft(&app, card), kept, "{change}");
+            assert!(runtime.commands.is_idle(), "{change}");
+            assert_eq!(
+                runtime.composer_note(),
+                Some(attachment_inserts::SEND_AGAIN),
+                "{change}"
+            );
+        }
+
+        // Enter again, before the last words are in, covers the change.
+        let (mut app, card, target) = dictating("Hello", 5);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        drop(app.handle_chat_ui(Action::Composer(
+            target,
+            text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+        )));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert_eq!(
+            super::super::tests::chat_runtime(&app, card).composer_note(),
+            None
+        );
+        hear(&mut app, stopped(SESSION));
+        assert_eq!(draft(&app, card), "");
+    }
+
+    /// A paste already on its way at Enter belongs to that message, so its
+    /// arrival doesn't stop the Send.
+    #[test]
+    fn a_paste_already_loading_at_enter_goes_with_the_dictated_message() {
+        let _admission = attachment_draft::test_admission();
+        let (mut app, card, target) = dictating("Hello", 5);
+        let paste = app.chat_runtime_mut(target).unwrap().begin_text_paste();
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        drop(app.handle_chat_ui(Action::PastedText(paste, Ok(Some(" pasted".into())))));
+        assert!(
+            app.chat_runtime(target)
+                .unwrap()
+                .has_deferred_dictation_send()
+        );
+        hear(&mut app, final_text("world"));
+        hear(&mut app, stopped(SESSION));
+        assert_eq!(draft(&app, card), "");
+    }
+
+    /// An earlier message can't take the place of the draft whose last words
+    /// are still coming: they would land in it, and it would be sent instead.
+    #[test]
+    fn an_earlier_message_waits_for_the_last_dictated_words() {
+        let (mut app, card, target) = dictating("Hello", 5);
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .history
+            .seed_texts(&["Earlier"]);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        assert_eq!(draft(&app, card), "Hello");
+        assert_eq!(
+            super::super::tests::chat_runtime(&app, card).composer_note(),
+            Some("Finish dictating, or discard it, to recall earlier messages.")
+        );
+        hear(&mut app, final_text("world"));
+        assert_eq!(draft(&app, card), "Hello world");
         hear(&mut app, stopped(SESSION));
         assert_eq!(draft(&app, card), "");
     }

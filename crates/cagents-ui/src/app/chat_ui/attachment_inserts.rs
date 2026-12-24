@@ -469,7 +469,16 @@ impl Runtime {
         }
     }
 
+    /// The person changed the draft, so a Send that waits, for an attachment
+    /// or for the last dictated words, was not for what it holds now.
     pub(super) fn mutate_attachment_draft(&mut self, mutation: Mutation<'_>) {
+        self.withdraw_dictated_send();
+        self.follow_draft_change(mutation);
+    }
+
+    /// Moves what is still loading with a change of the draft: dictation's
+    /// own, which its Send waits for, or [`Self::mutate_attachment_draft`]'s.
+    pub(super) fn follow_draft_change(&mut self, mutation: Mutation<'_>) {
         let measured_edit = matches!(&mutation, Mutation::Text(_) | Mutation::Inserted(..));
         let replaced = matches!(&mutation, Mutation::Replace(_));
         let side = match &mutation {
@@ -494,6 +503,10 @@ impl Runtime {
 
     pub(super) fn cleanup_attachment_input(&mut self, cleanup: Cleanup) {
         self.attachment_inserts.forget(&cleanup);
+        if !cleanup.cancelled.is_empty() {
+            // The message was to go with what no longer loads.
+            self.withdraw_dictated_send();
+        }
         if cleanup.retry.is_some() {
             self.renew_standing(composer_note::Standing::SendAgain, SEND_AGAIN);
         }
@@ -1042,16 +1055,23 @@ impl Runtime {
         worker
     }
 
+    /// What starts loading after Send belongs to another decision, as an edit
+    /// does.
+    fn input_started(&mut self, retry: Option<draft_input::RetryReason>) {
+        self.withdraw_dictated_send();
+        self.cleanup_attachment_input(draft_input::Cleanup {
+            cancelled: Vec::new(),
+            retry,
+        });
+    }
+
     pub(super) fn begin_clipboard_input(&mut self) -> Option<Work<draft_input::Clipboard>> {
         let (worker, lease) = attachment_draft::admit()?;
         let started = self
             .attachment_inserts
             .admission
             .paste(self.composer.selection_span(), lease);
-        self.cleanup_attachment_input(draft_input::Cleanup {
-            cancelled: Vec::new(),
-            retry: started.retry,
-        });
+        self.input_started(started.retry);
         Some(Work {
             worker,
             input: started.ticket,
@@ -1063,10 +1083,7 @@ impl Runtime {
             .attachment_inserts
             .admission
             .paste_text(self.composer.selection_span());
-        self.cleanup_attachment_input(draft_input::Cleanup {
-            cancelled: Vec::new(),
-            retry: started.retry,
-        });
+        self.input_started(started.retry);
         started.ticket
     }
 
@@ -1076,10 +1093,7 @@ impl Runtime {
             .attachment_inserts
             .admission
             .open_chooser(self.composer.selection_span(), lease)?;
-        self.cleanup_attachment_input(draft_input::Cleanup {
-            cancelled: Vec::new(),
-            retry: started.retry,
-        });
+        self.input_started(started.retry);
         Some(Work {
             worker,
             input: started.ticket,
@@ -1095,10 +1109,7 @@ impl Runtime {
             .attachment_inserts
             .admission
             .drop_files(self.composer.selection_span(), lease);
-        self.cleanup_attachment_input(draft_input::Cleanup {
-            cancelled: Vec::new(),
-            retry: started.retry,
-        });
+        self.input_started(started.retry);
         Work {
             worker,
             input: started.ticket,
@@ -1406,11 +1417,12 @@ impl Runtime {
     }
 
     fn keep_draft_after_attachment_failure(&mut self, note: impl Into<String>) -> bool {
-        let admission = &mut self.attachment_inserts.admission;
-        if !admission.has_pending_send() {
+        if !self.attachment_inserts.admission.has_pending_send()
+            && !self.has_deferred_dictation_send()
+        {
             return false;
         }
-        admission.cancel_send();
+        self.cancel_deferred_send();
         self.renew_standing(composer_note::Standing::SendAgain, note);
         true
     }

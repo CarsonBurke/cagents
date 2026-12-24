@@ -532,6 +532,7 @@ impl Runtime {
             return false;
         }
         let changed = draft.changed;
+        self.withdraw_dictated_send();
         if !edited {
             self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         }
@@ -1898,7 +1899,9 @@ impl Runtime {
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
             self.attachment_inserts.keep_reopened();
-            self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
+            // The draft stays as it is, and so does a Send waiting for the
+            // last dictated words, unless something it was to carry goes.
+            self.follow_draft_change(draft_input::Mutation::Replace(target.into()));
             if self.draft_permission.pending.is_some() {
                 // A failed first send can restore this recipe under the new
                 // target. The old target's worker cannot answer it.

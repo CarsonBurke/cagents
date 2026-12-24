@@ -171,15 +171,14 @@ impl Runtime {
 
     /// Moves to the next sent prompt, or restores the unsent draft after the newest.
     ///
-    /// What a device is still being sent, or didn't receive, has no place in
-    /// a sent prompt, and would be lost with the draft it was going into.
+    /// What a device is still being sent, or didn't receive, and words still
+    /// being heard have no place in a sent prompt, and would be lost to the
+    /// draft they were going into.
     pub(super) fn recall(&mut self, older: bool) {
         let (can_go_older, can_go_newer) = self.history_navigation();
-        if self.attachment_inserts.owes_device() && if older { can_go_older } else { can_go_newer }
-        {
-            self.note_attempt(
-                "Finish sending this draft's attachments, or discard them, to recall earlier messages.",
-            );
+        let moves = if older { can_go_older } else { can_go_newer };
+        if moves && let Some(refusal) = self.recall_refusal() {
+            self.note_attempt(refusal);
             return;
         }
         self.keep_recalled_submission();
@@ -199,6 +198,24 @@ impl Runtime {
                 self.replace_draft(composer);
             }
             Step::Restore(draft) => self.restore_history_draft(draft),
+        }
+    }
+
+    /// What is still on its way into the draft, which another message can't
+    /// take the place of until it lands.
+    fn recall_refusal(&self) -> Option<&'static str> {
+        if self.attachment_inserts.owes_device() {
+            Some(
+                "Finish sending this draft's attachments, or discard them, to recall earlier messages.",
+            )
+        } else if self
+            .dictation
+            .as_ref()
+            .is_some_and(dictation::Pane::is_session)
+        {
+            Some("Finish dictating, or discard it, to recall earlier messages.")
+        } else {
+            None
         }
     }
 
