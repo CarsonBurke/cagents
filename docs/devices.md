@@ -138,6 +138,7 @@ ignore files as on this computer, stops when you change the filter, and says
 when it left something out. A device whose cagents predates this says so under
 an open file, has **Changes** and **Files** read again every few seconds
 instead, and has a filter search at most its first 500 folders.
+
 Saves compare the loaded content and serialize with other cagents saves; a changed file requires a
 reload. If the replacement is published but syncing its directory fails, the
 editor reports that the file was saved with unconfirmed durability. The new

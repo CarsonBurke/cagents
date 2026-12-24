@@ -1,5 +1,6 @@
 use super::*;
 
+pub use super::context_menus::ProjectCommand;
 #[cfg(test)]
 pub(super) use super::context_menus::{
     ContextCommand, file_commands, project_channel_command_label, project_menu_commands,
@@ -7,7 +8,6 @@ pub(super) use super::context_menus::{
 pub(super) use super::context_menus::{
     FileMenus, ProjectMenus, context_controls, file_context_controls,
 };
-pub use super::context_menus::{ProjectCommand, device_menu_commands};
 use super::context_menus::{RowOffers, context_controls_with_display};
 /// Whether opening search can reveal a focusable input. Compact navigation
 /// uses a popover so the rail never squeezes a text input into its icon width.

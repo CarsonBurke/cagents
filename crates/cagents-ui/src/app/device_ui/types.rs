@@ -21,8 +21,6 @@ pub(in crate::app) enum SidebarRoute {
     },
     /// The project's repository opens on GitHub.
     GitHub { project_id: ProjectId },
-    /// Not available on a device yet. The reason is shown as it is.
-    Unavailable(&'static str),
 }
 
 /// Routes a sidebar action in a device window, or `None` to run it as

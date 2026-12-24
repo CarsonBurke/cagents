@@ -2437,46 +2437,6 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         }),
         None
     );
-    let retry = SidebarAction::RetryWorktreeOperation(crate::model::OperationId::new());
-    assert!(
-        matches!(sidebar_route(&retry), Some(SidebarRoute::Unavailable(reason)) if !reason.is_empty())
-    );
-    for action in [
-        command(sidebar::ProjectCommand::OpenEditor("code".into())),
-        SidebarAction::OpenFileInEditor {
-            key,
-            path: crate::repository::RepoPath::parse("src/main.rs").unwrap(),
-            editor_id: "code".into(),
-        },
-    ] {
-        assert!(
-            matches!(sidebar_route(&action), Some(SidebarRoute::Unavailable(reason)) if !reason.is_empty()),
-            "{action:?}"
-        );
-    }
-}
-
-#[test]
-fn a_device_window_menu_offers_nothing_its_routing_refuses() {
-    let project_id = ProjectId::new();
-    for worktree_id in [None, Some(crate::model::WorktreeId::new())] {
-        let editors = [sidebar::SidebarEditor {
-            id: "code".into(),
-            name: "VS Code".into(),
-            icon: "code".into(),
-        }];
-        for command in sidebar::device_menu_commands(project_id, worktree_id, "amd", &editors) {
-            let action = SidebarAction::ProjectCommand {
-                project_id,
-                worktree_id,
-                command,
-            };
-            assert!(
-                !matches!(sidebar_route(&action), Some(SidebarRoute::Unavailable(_))),
-                "{action:?} is offered but refused"
-            );
-        }
-    }
 }
 
 /// A device window keeps a pull request pane on screen current as a

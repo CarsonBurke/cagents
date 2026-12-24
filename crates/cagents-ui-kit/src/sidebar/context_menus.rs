@@ -126,35 +126,6 @@ pub(super) struct ProjectMenus<'a> {
     pub(super) primary: bool,
 }
 
-/// The commands a device window's menu offers for a project row
-/// (`worktree_id` `None`) or a checkout row, alone or as one of several
-/// selected rows. The app checks that its device routing runs every one.
-pub fn device_menu_commands(
-    project_id: ProjectId,
-    worktree_id: Option<WorktreeId>,
-    device: &str,
-    editors: &[SidebarEditor],
-) -> Vec<ProjectCommand> {
-    [None, Some(2)]
-        .into_iter()
-        .flat_map(|selection_count| {
-            project_menu_commands(
-                project_id,
-                worktree_id,
-                true,
-                true,
-                ProjectMenus {
-                    editors,
-                    device: Some(device),
-                    primary: false,
-                },
-                selection_count,
-            )
-        })
-        .map(|(_, _, command)| command)
-        .collect()
-}
-
 /// The commands a project or checkout row's menu lists, before grouping.
 /// A device window lists only what runs on the device, and says where: its
 /// files open in cagents' own browser, and its GitHub commands use the

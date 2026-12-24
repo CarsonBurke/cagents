@@ -1866,10 +1866,6 @@ impl Cagents {
                 }
             }
             SidebarRoute::GitHub { project_id } => self.open_device_github(project_id),
-            SidebarRoute::Unavailable(reason) => {
-                self.status = Some(TransientNotice::warning(Raised::Asked, reason));
-                Task::none()
-            }
         }
     }
 
