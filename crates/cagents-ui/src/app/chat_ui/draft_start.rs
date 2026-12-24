@@ -1328,7 +1328,7 @@ impl Cagents {
             // The storage rule and category stay in the log: "saved state is
             // invalid" would suggest the reader's data is damaged.
             PaneSaveRefusal::Identity { .. } => format!(
-                "{LEAD} Move it to a new chat and send it there. Storage won't let this pane start one, so sending here fails again."
+                "{LEAD} Move it to a new chat and send it there. Sending it here will fail again."
             ),
             PaneSaveRefusal::Refused { pane, category, .. } => {
                 let label = category.label();
