@@ -333,6 +333,46 @@ fn goal_commands_work_beside_a_running_turn() {
     }
 }
 
+/// One typed while Codex works waits its turn, and is sent as a prompt when
+/// the work ends first.
+#[test]
+fn a_goal_command_that_waited_out_the_turn_never_reaches_the_model() {
+    let sent = |text: &str, attachments| Command::Prompt {
+        text: text.into(),
+        attachments,
+        mode: PromptMode::Send,
+    };
+    let mut chat = Chat::new();
+    let step = chat
+        .codex
+        .command(sent("/goal Fix the build", Vec::new()))
+        .unwrap();
+    chat.take(step);
+    assert_eq!(chat.answer, Some(Ok(())));
+    assert!(chat.asked("turn/start").is_empty());
+    assert_eq!(
+        chat.rows(),
+        [(Role::User, "/goal Fix the build"), (Role::System, SET)]
+    );
+
+    let mut codex = adapter();
+    let shot = vec![Attachment::file("/tmp/shot.png")];
+    assert!(
+        codex
+            .command(sent("/goal Fix this", shot))
+            .unwrap_err()
+            .contains("attachments")
+    );
+    // A run ends with the turn its prompt starts, so there it is text.
+    let run = codex
+        .command_for_run(
+            crate::model::RunId::new(),
+            sent("/goal Fix the build", Vec::new()),
+        )
+        .unwrap();
+    assert_eq!(methods(&run), ["turn/start"]);
+}
+
 /// `/goal` typed between two of the goal's turns starts none, so its answer
 /// ends the wait for one that the actor shows.
 #[test]
