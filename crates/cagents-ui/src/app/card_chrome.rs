@@ -114,13 +114,25 @@ impl Cagents {
 
     /// Whether something the terminal's program started still runs after it.
     pub(super) fn program_left_something_running(&self, id: CardId) -> bool {
-        let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id) else {
-            return false;
-        };
         self.terminal_ui
             .left_running
             .get(&id)
-            .is_some_and(|worker| handle.execution_instance() == *worker)
+            .is_some_and(|worker| self.terminal_runs_worker(id, *worker))
+    }
+
+    fn terminal_runs_worker(&self, id: CardId, worker: Option<uuid::Uuid>) -> bool {
+        matches!(
+            self.cards.get(&id),
+            Some(CardRuntime::Terminal(handle)) if handle.execution_instance() == worker
+        )
+    }
+
+    /// Records that a terminal's program finished and left the terminal to
+    /// something it started, unless the terminal has ended or been replaced.
+    pub(super) fn terminal_program_exited(&mut self, id: CardId, worker: Option<uuid::Uuid>) {
+        if self.ended_terminal(id).is_none() && self.terminal_runs_worker(id, worker) {
+            self.terminal_ui.program_exited.insert(id, worker);
+        }
     }
 
     /// A terminal whose program finished while something it started still runs.
@@ -128,7 +140,15 @@ impl Cagents {
     /// end of a program that failed is recorded at once.
     pub(super) fn terminal_left_running(&self, id: CardId) -> Option<&TerminalSession> {
         self.settled_terminal(id)
-            .filter(|session| !terminal_ended(session) && self.program_left_something_running(id))
+            .filter(|session| !terminal_ended(session))
+            .filter(|_| {
+                self.program_left_something_running(id)
+                    || self
+                        .terminal_ui
+                        .program_exited
+                        .get(&id)
+                        .is_some_and(|worker| self.terminal_runs_worker(id, *worker))
+            })
     }
 
     /// Whether a program is there to take what is typed or pasted.

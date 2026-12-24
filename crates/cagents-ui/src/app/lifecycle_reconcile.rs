@@ -799,6 +799,7 @@ impl Cagents {
         let mut recovery = None;
         let mut clipboard_task = Task::none();
         let mut rejoin_look = Task::none();
+        let mut exit_look = Task::none();
         if let Some(proof) = proof
             && self.ended_terminal(card).is_none()
         {
@@ -918,12 +919,15 @@ impl Cagents {
                     metadata_changed = true;
                 }
                 // Root exit is not PTY completion: a descendant may still
-                // accept input and produce output. Keep its live surface.
+                // accept input and produce output. Keep its live surface, and
+                // say so if it doesn't end at once.
                 TerminalEvent::Exited {
                     exit_code: 0,
                     signal: None,
                     ..
-                } => {}
+                } => {
+                    exit_look = terminal_end_ui::look_after_exit(card, worker);
+                }
                 TerminalEvent::Exited {
                     exit_code,
                     signal,
@@ -938,6 +942,7 @@ impl Cagents {
                     intentional,
                 } => {
                     self.terminal_ui.left_running.remove(&card);
+                    self.terminal_ui.program_exited.remove(&card);
                     self.retire_ended_terminal(card, exit_code, signal.as_deref(), intentional);
                     self.refresh_completed_terminal_find(card);
                     durable_changed = true;
@@ -1107,6 +1112,7 @@ impl Cagents {
         (
             Task::batch([
                 clipboard_task,
+                exit_look,
                 title_save,
                 rejoin_look,
                 self.refresh_live_terminal_find(card),

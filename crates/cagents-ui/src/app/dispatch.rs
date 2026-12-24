@@ -486,6 +486,10 @@ impl Cagents {
                 terminal,
                 result,
             } => self.retained_terminal_attached(card, terminal, result),
+            Message::TerminalProgramExited { card, worker } => {
+                self.terminal_program_exited(card, worker);
+                Task::none()
+            }
             Message::TerminalRejoined {
                 card,
                 terminal,

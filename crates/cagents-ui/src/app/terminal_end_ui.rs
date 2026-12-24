@@ -26,6 +26,10 @@ const RETAINED_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// must not launch a new one.
 const ENTER_RELAUNCH_GRACE_MS: i64 = 750;
 
+/// How long a program's last output and anything it started get to end after
+/// it, before the pane says that something still runs.
+const EXIT_SETTLES: Duration = Duration::from_secs(1);
+
 /// Where a restored ended card stands in getting its final screen back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RetainedOutput {
@@ -251,6 +255,15 @@ pub(super) fn terminal_end_report(session: &TerminalSession) -> TerminalEndRepor
     }
 }
 
+/// Looks again at a terminal whose program just finished. An ordinary end
+/// completes the terminal meanwhile.
+pub(super) fn look_after_exit(card: CardId, worker: Option<uuid::Uuid>) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(EXIT_SETTLES).await;
+        Message::TerminalProgramExited { card, worker }
+    })
+}
+
 /// Attaches to the final screen the daemon kept for an ended terminal, or
 /// `None` when it kept none. Attaching grants nothing: the daemon refuses
 /// input, resizing and scrolling for a terminal whose process has ended.
@@ -271,17 +284,21 @@ fn attach_retained(
         let terminals = client.list().map_err(|error| error.to_string())?;
         (socket, client.proof().clone(), terminals)
     };
-    let retained = terminals.iter().any(|terminal| {
+    let Some(retained) = terminals.iter().find(|terminal| {
         terminal.session.id == session.id
             && terminal.session.launch == session.launch
             && !terminal.screen_lost_after_crash
-            && matches!(
-                terminal.session.continuity,
-                TerminalContinuity::RelaunchAvailable { .. }
-            )
-    });
-    if !retained {
+    }) else {
         return Ok(None);
+    };
+    match retained.session.continuity {
+        TerminalContinuity::RelaunchAvailable { .. } => {}
+        // Something the program started still runs. The host hands the screen
+        // over once that ends, so the card asks again.
+        TerminalContinuity::Live { .. } | TerminalContinuity::DetachedSameBoot { .. } => {
+            return Err("something the program started still runs".into());
+        }
+        _ => return Ok(None),
     }
     let handle = HostedTerminalHandle::connect_at(socket, session.id, Some(proof), move |wake| {
         let _ = sender.try_send(TerminalWakeup {

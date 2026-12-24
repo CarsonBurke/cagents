@@ -131,6 +131,12 @@ pub enum Message {
         terminal: TerminalId,
         result: Result<Option<TerminalSurface>, String>,
     },
+    /// A terminal's program finished a moment ago, and what still used the
+    /// terminal then has had time to end too.
+    TerminalProgramExited {
+        card: CardId,
+        worker: Option<uuid::Uuid>,
+    },
     /// A background restore either attached a terminal or checked that its
     /// saved recipe is available to relaunch when someone opens the card.
     RestoredAgentAttached {

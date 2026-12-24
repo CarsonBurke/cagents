@@ -2387,6 +2387,53 @@ fn a_program_that_leaves_a_process_running_keeps_its_output_on_screen() {
     ));
 }
 
+/// A shell's background job keeps the terminal: `sleep 600 &`, then `exit`.
+#[test]
+fn a_finished_program_whose_terminal_is_still_used_says_so_and_takes_input() {
+    let (mut app, card, mut peer) = fixture();
+    let (exit_code, signal, intentional) = (0, None, false);
+    apply(
+        &mut app,
+        card,
+        &mut peer,
+        Some(WireTerminalEvent::Exited {
+            exit_code,
+            signal: signal.clone(),
+            intentional,
+        }),
+    );
+    // It may be ending altogether.
+    assert!(app.terminal_left_running(card).is_none());
+    let Some(CardRuntime::Terminal(handle)) = app.cards.get(&card) else {
+        panic!("the terminal stays");
+    };
+    let worker = handle.execution_instance();
+    let look = |worker| Message::TerminalProgramExited { card, worker };
+    drop(app.update(look(Some(uuid::Uuid::new_v4()))));
+    assert!(app.terminal_left_running(card).is_none());
+    drop(app.update(look(worker)));
+    assert!(matches!(
+        app.terminal_footer_props(card, false, false),
+        Some(crate::app::pane_retention::TerminalFooterProps::LeftRunning { .. })
+    ));
+    // What is left may be the program a launcher started.
+    assert!(app.terminal_takes_input(card));
+
+    apply(
+        &mut app,
+        card,
+        &mut peer,
+        Some(WireTerminalEvent::Completed {
+            exit_code,
+            signal,
+            intentional,
+        }),
+    );
+    drop(app.update(look(worker)));
+    assert!(app.ended_terminal(card).is_some());
+    assert!(app.terminal_left_running(card).is_none());
+}
+
 /// The end of a program that failed is recorded before the terminal knows that
 /// something it started still runs.
 #[test]
