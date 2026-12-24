@@ -1828,19 +1828,21 @@ fn withdraw_automation_pane(
         return Ok(false);
     }
     let record: Option<String> = db
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT a.record FROM live_agents a
              JOIN automations d ON d.id=json_extract(a.origin,'$.Automation.id')
              WHERE a.id=?1 AND d.deleted_ms IS NULL
                AND (json_extract(d.record,'$.reuse_agent')=a.id
                  OR EXISTS(SELECT 1 FROM automation_firings f
                      JOIN agent_runs r ON r.id=f.run_id
-                     WHERE f.id=d.active_firing AND r.agent=a.id
+                     WHERE f.id IN (SELECT held.firing FROM {HELD} WHERE held.automation=d.id)
+                       AND r.agent=a.id
                        AND r.state IN ('accepted','running','waiting')
                        AND NOT EXISTS(SELECT 1 FROM automation_detached_agents WHERE agent=a.id)
                        AND NOT EXISTS(SELECT 1 FROM agent_policies
                            WHERE agent=a.id AND interactive=1)))",
-        )
+            HELD = super::automations::HELD
+        ))
         .and_then(|mut query| {
             query
                 .query_row([pane.id.to_string()], |row| row.get(0))

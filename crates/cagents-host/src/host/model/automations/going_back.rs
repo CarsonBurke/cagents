@@ -2,7 +2,7 @@
 
 use rusqlite::Transaction;
 
-use super::{decode, fail_unsent_run, read_automation, write_automation, write_firing};
+use super::{decode, fail_unsent_run, read_automation, write_automation_alone, write_firing};
 use crate::automations::{Firing, FiringState};
 
 /// Fails each automation's run that is accepted and not dispatched: never
@@ -48,7 +48,7 @@ pub(in crate::host::model) fn settle_unsent(tx: &Transaction<'_>) -> Result<(), 
         automation.active_firing = None;
         automation.updated_ms = now_ms;
         write_firing(tx, &firing)?;
-        write_automation(tx, &automation)?;
+        write_automation_alone(tx, &automation)?;
     }
     if !waiting.is_empty() {
         tx.execute(

@@ -2488,6 +2488,13 @@ fn find_automation(db: &Connection, id: Uuid) -> Result<Option<Automation>, Stri
 }
 
 fn write_automation(tx: &Connection, automation: &Automation) -> Result<(), String> {
+    write_automation_alone(tx, automation)?;
+    steward_queue::settle(tx, automation)
+}
+
+/// Without settling its items in the steward queue, which a store going back
+/// to before the queue no longer has.
+fn write_automation_alone(tx: &Connection, automation: &Automation) -> Result<(), String> {
     let last: Option<String> = tx.query_row("SELECT record FROM automation_firings WHERE automation=?1 ORDER BY created_ms DESC,id DESC LIMIT 1", [automation.id.to_string()], |row| row.get(0))
         .optional().map_err(|error| error.to_string())?;
     let last_state = last
@@ -2497,7 +2504,7 @@ fn write_automation(tx: &Connection, automation: &Automation) -> Result<(), Stri
     tx.execute("UPDATE automations SET revision=?2,record=?3,summary=?4,enabled=?5,next_due_ms=?6,updated_ms=?7,active_firing=?8,repository=?9,builtin=?10 WHERE id=?1 AND deleted_ms IS NULL",
         params![automation.id.to_string(), automation.revision, encode(automation)?, encode(&automation.summary(last_state))?, automation.enabled, automation.next.as_ref().map(|next| next.due_ms), automation.updated_ms, automation.active_firing.map(|id| id.to_string()), super::repository_key(&automation.definition.agent.target.repository)?, builtin_key(automation)])
         .map_err(|error| error.to_string())?;
-    steward_queue::settle(tx, automation)
+    Ok(())
 }
 
 fn builtin_key(automation: &Automation) -> Option<&str> {
