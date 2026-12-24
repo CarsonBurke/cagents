@@ -414,7 +414,8 @@ What you are reading stays where it is while agents work. If one stages or
 commits the change, its diff goes on as **Staged** or **Committed**, on the line
 you were on, and the next file is still the one that followed it. A file opened
 from **Branch** goes on to the branch's new commits. If the change is discarded,
-the pane says **No changes left**.
+the pane says **No changes left**. A file you come back to opens on the line you
+left it at, even when lines were added or removed above it meanwhile.
 
 The Source control, Files and Search views:
 

@@ -2927,6 +2927,21 @@ struct FileViewportAnchors {
     editor_moved: bool,
     preview: f32,
     diff: [Option<DiffViewportAnchor>; 2],
+    left_line: Option<LeftLine>,
+}
+
+/// The line at the top of a comparison the reader left, to find it by when
+/// the file has changed by the time they return.
+#[derive(Debug, Clone, Copy)]
+struct LeftLine {
+    /// Digest of the texts compared, whose rows are the same rows.
+    texts: u64,
+    /// One-based new-side source line.
+    line: u32,
+    /// Digests of that line and those after it, zero for a blank one.
+    lines: [u64; 8],
+    /// Whether a fold hid it.
+    folded: bool,
 }
 
 const MAX_RETAINED_FILE_VIEWPORTS: usize = 128;

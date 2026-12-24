@@ -89,6 +89,9 @@ impl RepositoryRuntime {
             self.opened_diff_offset = rests.then_some(self.diff_viewport.offset);
         } else if restores_current && let Some(mut anchor) = self.pending_diff_anchor {
             anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
+            if !anchor.first_change {
+                self.find_left_line(&mut anchor);
+            }
             self.apply_diff_viewport(anchor);
             // Leading threads may not be measured yet; retain their logical
             // anchor until the first annotation projection or actual scroll.
@@ -939,6 +942,58 @@ impl RepositoryRuntime {
         self.apply_diff_viewport(DiffViewportAnchor::FIRST_CHANGE);
     }
 
+    /// Moves `anchor`, kept from when the reader left the file, to the row
+    /// that shows the same line now, if the comparison is no longer the one
+    /// its rows were counted in.
+    fn find_left_line(&mut self, anchor: &mut DiffViewportAnchor) {
+        let mode = self.diff_mode;
+        let (Some(left), Some(diff_layout::Anchor::Row { fraction, .. }), Some(model)) =
+            (self.viewports.left_line, anchor.row, self.diff_model())
+        else {
+            return;
+        };
+        if left.texts == LeftLine::texts(model) {
+            return;
+        }
+        let line = left.find(&model.after);
+        let Some(row) = model.row_at_new_line(mode, line) else {
+            return;
+        };
+        // Deleted rows shown above the line start at their top.
+        let shown = diff_row_lines(model, mode, row).1 == Some(line);
+        anchor.row = Some(diff_layout::Anchor::Row {
+            row,
+            fraction: if shown { fraction } else { 0.0 },
+        });
+        anchor.change = model
+            .change_starts(mode)
+            .partition_point(|start| *start <= row)
+            .saturating_sub(1);
+        self.viewports.left_line = LeftLine::at(model, mode, row, left.folded);
+        // The other layout's place was counted in the old rows too.
+        self.viewports.diff = [None; 2];
+        if !left.folded {
+            self.reveal_diff_row(row);
+        }
+    }
+
+    fn capture_left_line(&mut self) {
+        // Until there are rows, what was kept before still says it.
+        let (Some(model), Some(layout)) = (self.diff_model(), self.diff_layout()) else {
+            return;
+        };
+        let mode = self.diff_mode;
+        let left = match self.current_diff_viewport().row {
+            Some(diff_layout::Anchor::Row { row, .. }) => {
+                let shown = layout.folded(mode);
+                let folded = matches!(shown.row(shown.display(row)), DisplayRow::Fold { .. });
+                LeftLine::at(model, mode, row, folded)
+            }
+            _ => None,
+        };
+        self.viewports.left_line = left;
+    }
+
     /// The editable buffer's scroll position, retained while a surface that
     /// does not mount it is on screen.
     pub(super) fn capture_native_viewport(&mut self) {
@@ -1217,6 +1272,12 @@ impl RepositoryRuntime {
         self.capture_native_viewport();
         self.capture_preview_viewport();
         self.capture_diff_viewport();
+        self.capture_left_line();
+        let mut left = self.viewports;
+        // Never read past its first change, it opens there again.
+        if self.rests_on_first_change() {
+            left.diff = [None; 2];
+        }
         let path = self.selected.as_ref().expect("selected file").path.clone();
         if let Some(index) = self
             .retained_viewports
@@ -1228,7 +1289,7 @@ impl RepositoryRuntime {
         if self.retained_viewports.len() == MAX_RETAINED_FILE_VIEWPORTS {
             self.retained_viewports.pop_front();
         }
-        self.retained_viewports.push_back((path, self.viewports));
+        self.retained_viewports.push_back((path, left));
     }
 
     /// Run after the new surface has been mounted. Restoring virtual diff
@@ -1616,6 +1677,69 @@ pub(super) fn source_line_for_preview_block(
     let span = range.end().saturating_sub(start);
     let offset = (span as f32 * fraction.clamp(0.0, 1.0)).round() as u32;
     Some(start.saturating_add(offset))
+}
+
+impl LeftLine {
+    fn at(model: &DiffModel, mode: DiffMode, row: usize, folded: bool) -> Option<Self> {
+        let line = model.new_line_at_row(mode, row)?;
+        let mut lines = [0; 8];
+        let below = model.after.lines().skip(line.saturating_sub(1) as usize);
+        for (digest, text) in lines.iter_mut().zip(below) {
+            *digest = line_digest(text);
+        }
+        Some(Self {
+            texts: Self::texts(model),
+            line,
+            lines,
+            folded,
+        })
+    }
+
+    fn texts(model: &DiffModel) -> u64 {
+        digest(&(&model.before, &model.after))
+    }
+
+    /// The number the line has in `text`, going by where most of the lines from
+    /// it down are, in order, and by the nearest such place when there are
+    /// several. Its old number when none of them are left.
+    fn find(&self, text: &str) -> u32 {
+        /// How far apart edits may have moved lines that were together.
+        const REACH: usize = 24;
+        let now: Vec<u64> = text.lines().map(line_digest).collect();
+        (1..)
+            .zip(0..now.len())
+            .filter(|(_, start)| now[*start] != 0)
+            .filter_map(|(line, start)| {
+                let first = self.lines.iter().position(|seen| *seen == now[start])?;
+                let mut rest = now[start..].iter().take(REACH);
+                let mut kept = 0;
+                for seen in self.lines[first..].iter().filter(|seen| **seen != 0) {
+                    let mut after = rest.clone();
+                    if after.any(|line| line == seen) {
+                        rest = after;
+                        kept += 1;
+                    }
+                }
+                // Lines above it that are gone leave it where it was on screen.
+                let line = u32::saturating_sub(line, first as u32).max(1);
+                Some((kept, std::cmp::Reverse(self.line.abs_diff(line)), line))
+            })
+            .max()
+            .map_or(self.line, |(.., line)| line)
+    }
+}
+
+/// Zero for a blank line, which looks like any other.
+fn line_digest(line: &str) -> u64 {
+    match line.trim() {
+        "" => 0,
+        text => digest(text).max(1),
+    }
+}
+
+fn digest<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
+    use std::hash::BuildHasher;
+    std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(value)
 }
 
 /// The row of `to`, a newer comparison of the same file, that shows what `row`

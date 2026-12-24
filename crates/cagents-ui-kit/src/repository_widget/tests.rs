@@ -1438,6 +1438,39 @@ fn another_file_of_a_comparison_opens_on_its_own_place() {
     );
 }
 
+/// What was on screen is found again by its text: agents edit a file in several
+/// places while the reader is elsewhere, so no line keeps its number.
+#[test]
+fn a_file_that_changed_meanwhile_opens_on_the_line_it_was_left_at() {
+    let card = CardId::new();
+    let basis = |head| DiffBasis::MergeBaseToHead {
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(head),
+        merge_base: fixture_oid(9),
+    };
+    let new = numbered(1..=200);
+    let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    let edited = format!("added\nadded\n{new}")
+        .replace("line 100\n", "line 100\nadded\n")
+        .replace("line 122\n", "")
+        .replace("line 180\n", "line 180\nadded\n");
+
+    let (mut runtime, _) = diff_runtime(card);
+    read_committed(&mut runtime, card, "one.txt", &basis(1), (&old, &new));
+    super::test_support::read_line(&mut runtime, card, 121);
+    read_committed(&mut runtime, card, "two.txt", &basis(1), (&old, &new));
+    read_committed(&mut runtime, card, "one.txt", &basis(2), (&old, &edited));
+    assert_eq!(top_text(&runtime), "line 121");
+    assert_eq!(runtime.diff_change, 3, "the change it is in");
+
+    // A file never scrolled opens at its first change, wherever that is now.
+    let first = runtime.first_change_offset().unwrap();
+    read_committed(&mut runtime, card, "two.txt", &basis(2), (&old, &edited));
+    assert_eq!(runtime.diff_viewport.offset, first);
+}
+
 /// A comparison starts where it was asked to, whatever place the file was left
 /// at, and a step from there goes to the change after or before it.
 #[test]
