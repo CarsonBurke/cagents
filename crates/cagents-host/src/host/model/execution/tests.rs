@@ -445,6 +445,39 @@ fn execution_delta_rebinds_only_the_changed_scope_and_agent() {
     );
 }
 
+/// A window drops what is typed in a pane that shows another conversation, so
+/// it has to know the next process of the same one, also after it missed one.
+#[test]
+fn an_agents_pane_keeps_its_draft_through_each_new_process() {
+    let (mut registry, _, accepted, source, scope) = delta_pane_fixture();
+    let HostedSession::Chat(first) = source else {
+        unreachable!()
+    };
+    assert!(first.launch.session_id.is_some());
+    let pane = crate::model::CardId::from_uuid(accepted.agent.id.as_uuid());
+    let mut shown = vec![first.clone()];
+    for at in 2..4 {
+        let previous = shown.last().unwrap().clone();
+        let mut next = previous.clone();
+        next.id = crate::model::TerminalId::new();
+        registry
+            .stop_agent_process(&HostedSession::Chat(previous.clone()), at)
+            .unwrap();
+        assert!(registry.adopt_successor(&previous, &next, None).unwrap());
+        let model = registry.model().unwrap();
+        for earlier in &shown {
+            assert!(model.chat_pane_keeps_draft(pane, earlier, &next));
+        }
+        let view = registry.view_snapshot(&scope).unwrap().0.unwrap();
+        assert_eq!(view.chat_pane_successions.len(), shown.len());
+        shown.push(next);
+    }
+    let mut other = first.clone();
+    other.id = crate::model::TerminalId::new();
+    let model = registry.model().unwrap();
+    assert!(!model.chat_pane_keeps_draft(pane, &other, shown.last().unwrap()));
+}
+
 #[test]
 fn a_managed_view_handoff_requires_exact_proof_in_both_directions() {
     use crate::model::{TerminalContinuity, TerminalSession};
