@@ -10253,10 +10253,8 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_eq!(app.workspace.focused(), Some(card), "the same pane steps");
         assert_shows(&app, card, "other.txt", &unstaged);
-        for _ in 0..2 {
-            let task = step(&mut app, true);
-            settle(&mut app, task).await;
-        }
+        let task = step(&mut app, true);
+        settle(&mut app, task).await;
         assert_shows(&app, card, "z.txt", &unstaged);
         let position = app.review_position(card).unwrap().2;
         assert_eq!(
@@ -10265,6 +10263,12 @@ mod repository_clone_navigation {
             "the last unstaged file, untracked apart"
         );
         assert!(position.neighbor(true).is_none());
+        // New files come after the changed ones.
+        for (forward, shows) in [(true, "new.txt"), (true, "new.txt"), (false, "z.txt")] {
+            let task = step(&mut app, forward);
+            settle(&mut app, task).await;
+            assert_shows(&app, card, shows, &unstaged);
+        }
 
         // m.txt is staged from elsewhere while the pane still shows it.
         for _ in 0..2 {
