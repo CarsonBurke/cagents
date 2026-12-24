@@ -3728,23 +3728,11 @@ fn a_loose_match_is_listed_only_when_no_chat_has_the_word() {
         resume_matches(rows, query, &heard::Listening::default(), scope, None)
     };
     let mut rows = vec![row(here, "Port a rewrite")];
-    assert_eq!(
-        matches(&rows, "port", Some(&scope)),
-        (vec![0], [0, 1, 1])
-    );
-    assert_eq!(
-        matches(&rows, "prt", Some(&scope)),
-        (vec![0], [0, 1, 1])
-    );
+    assert_eq!(matches(&rows, "port", Some(&scope)), (vec![0], [0, 1, 1]));
+    assert_eq!(matches(&rows, "prt", Some(&scope)), (vec![0], [0, 1, 1]));
     rows.push(row(there, "Read the prt file"));
-    assert_eq!(
-        matches(&rows, "prt", Some(&scope)),
-        (vec![], [0, 0, 1])
-    );
-    assert_eq!(
-        matches(&rows, "prt", None),
-        (vec![1], [0, 0, 1])
-    );
+    assert_eq!(matches(&rows, "prt", Some(&scope)), (vec![], [0, 0, 1]));
+    assert_eq!(matches(&rows, "prt", None), (vec![1], [0, 0, 1]));
 }
 
 /// The row the reader chose stays the one Enter resumes when a chat that has
