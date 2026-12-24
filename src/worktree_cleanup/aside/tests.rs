@@ -2,7 +2,6 @@ use super::*;
 use crate::worktree_cleanup::{
     FencedTarget, WRITTEN_MEANWHILE, remove_fenced_checkout, tests::fixture_git,
 };
-use std::time::{Duration, Instant};
 
 struct Fixture {
     repository: PathBuf,
@@ -58,7 +57,7 @@ impl Fixture {
         let target =
             FencedTarget::capture(&self.repository, &self.worktree, Some("feature".into()))?;
         let service = crate::repository::RepositoryService::system("git");
-        remove_fenced_checkout(target, || Ok(()), left, true, &service).map(drop)
+        remove_fenced_checkout(target, || survey(&self.worktree), left, true, &service).map(drop)
     }
 
     /// Stops as a killed daemon does, holding Git's locks, `after` some steps.
@@ -175,14 +174,19 @@ fn an_interrupted_removal_is_undone_until_it_was_decided() {
         assert_eq!((aside.exists(), fixture.worktree.exists()), (moved, !moved));
         // Git doesn't take it for a worktree that is gone.
         fixture.git(&["worktree", "prune", "--expire", "now"]);
-        recover(&fixture.repository);
+        // Projects are saved by their common directory.
+        recover(if moved {
+            &fixture.common
+        } else {
+            &fixture.repository
+        });
         fixture.assert_whole();
     }
     fixture.interrupted(|removal| {
         removal.set_aside().unwrap();
         removal.decide().unwrap();
     });
-    recover(&fixture.repository);
+    recover(&fixture.common);
     fixture.assert_gone();
 }
 
@@ -209,18 +213,166 @@ fn a_decided_removal_never_takes_what_came_after_it() {
 }
 
 #[test]
-fn a_running_removal_and_a_half_written_record_are_no_leftovers() {
-    isolated!("a_running_removal_and_a_half_written_record_are_no_leftovers");
+fn a_running_removal_is_no_leftover() {
+    isolated!("a_running_removal_is_no_leftover");
     let fixture = Fixture::new();
     let checkout = Root::open(&fixture.worktree).unwrap();
     let admin = Root::open(&fixture.common.join("worktrees/linked")).unwrap();
     let mut running = Removal::begin(&fixture.common, &checkout, &admin, &[]).unwrap();
     running.set_aside().unwrap();
-    let half = records(&fixture.common).join(uuid::Uuid::new_v4().to_string());
-    fs::write(&half, "{\"version\":1").unwrap();
     recover(&fixture.repository);
-    assert!(!half.exists() && running.aside().exists() && !fixture.worktree.exists());
+    assert!(running.aside().exists() && !fixture.worktree.exists());
     running.decide().unwrap();
+    running.let_go();
     assert_eq!(running.put_back("stopped"), "stopped");
     fixture.assert_whole();
+}
+
+#[test]
+fn a_folder_that_cannot_be_found_or_put_back_is_not_forgotten() {
+    isolated!("a_folder_that_cannot_be_found_or_put_back_is_not_forgotten");
+    let fixture = Fixture::new();
+    let aside = fixture.interrupted(|removal| removal.set_aside().unwrap());
+    let id = fs::read_dir(records(&fixture.common))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .find_map(|name| uuid::Uuid::try_parse(name.to_str()?).ok())
+        .unwrap();
+    let kept = || {
+        resume(&fixture.common, id).unwrap_err();
+        fixture.git(&["worktree", "prune", "--expire", "now"]);
+        assert!(fixture.git(&["worktree", "list"]).contains("linked"));
+    };
+    // As when the disk with the worktree isn't mounted yet.
+    let elsewhere = fixture.common.join("elsewhere");
+    fs::rename(&aside, &elsewhere).unwrap();
+    kept();
+    fs::rename(&elsewhere, &aside).unwrap();
+    // Someone has made another folder in its place.
+    fs::create_dir(&fixture.worktree).unwrap();
+    fs::write(fixture.worktree.join("later.txt"), "later").unwrap();
+    kept();
+    assert!(aside.join("notes.txt").exists());
+    fs::remove_dir_all(&fixture.worktree).unwrap();
+    resume(&fixture.common, id).unwrap();
+    fixture.assert_whole();
+}
+
+#[test]
+fn finishing_a_removal_leaves_a_later_worktree_of_that_name_alone() {
+    isolated!("finishing_a_removal_leaves_a_later_worktree_of_that_name_alone");
+    let fixture = Fixture::new();
+    fixture.interrupted(|removal| {
+        removal.set_aside().unwrap();
+        removal.decide().unwrap();
+        removal.let_go();
+    });
+    fs::remove_file(fixture.common.join("refs/heads/feature.lock")).unwrap();
+    fixture.git(&["worktree", "prune", "--expire", "now"]);
+    fixture.git(&["worktree", "add", "linked", "feature"]);
+    let moved = fixture.common.join("moved");
+    fs::rename(&fixture.worktree, &moved).unwrap();
+    recover(&fixture.repository);
+    assert!(fixture.common.join("worktrees/linked/index").exists());
+}
+
+#[test]
+fn a_link_made_elsewhere_is_no_write_in_the_worktree() {
+    isolated!("a_link_made_elsewhere_is_no_write_in_the_worktree");
+    let fixture = Fixture::new();
+    let file = fixture.worktree.join("notes.txt");
+    let link = |name: &str| fs::hard_link(&file, fixture.repository.join(name)).unwrap();
+    link("first");
+    let before = survey(&fixture.worktree).unwrap();
+    link("second");
+    assert_eq!(survey(&fixture.worktree).unwrap(), before);
+    fs::write(&file, "longer than before").unwrap();
+    assert_ne!(survey(&fixture.worktree).unwrap(), before);
+}
+
+#[test]
+fn a_worktree_that_was_being_made_goes_unless_it_is_whole() {
+    isolated!("a_worktree_that_was_being_made_goes_unless_it_is_whole");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    let record = || Record {
+        version: VERSION,
+        being_made: true,
+        path: made.as_os_str().as_bytes().to_vec(),
+        admin: Vec::new(),
+        made: Made { inode: 0, at: None },
+        locks: Vec::new(),
+    };
+    let stop = |steps: usize| {
+        let mut removal = Removal::write(&fixture.common, &made, record(), DECIDED).unwrap();
+        if steps > 0 {
+            fixture.git(&[
+                "worktree",
+                "add",
+                "--detach",
+                "--no-checkout",
+                "made",
+                "main",
+            ]);
+        }
+        if steps > 1 {
+            removal.adopt(&made).unwrap();
+            removal.set_aside().unwrap();
+        }
+        if steps > 2 {
+            fs::write(removal.aside().join("notes.txt"), "all").unwrap();
+            removal.undecide().unwrap();
+        }
+        if steps > 3 {
+            removal.return_folder().unwrap();
+        }
+        removal.keep = true;
+        drop(removal);
+        recover(&fixture.common);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !fixture.settled() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (
+            made.exists(),
+            fixture.git(&["worktree", "list"]).contains("/made "),
+        )
+    };
+    for steps in 0..3 {
+        assert_eq!(stop(steps), (false, false), "{steps}");
+    }
+    for steps in 3..5 {
+        assert_eq!(stop(steps), (true, true), "{steps}");
+        assert_eq!(fs::read_to_string(made.join("notes.txt")).unwrap(), "all");
+        assert!(!fixture.common.join("worktrees/made/locked").exists());
+        fixture.git(&["worktree", "remove", "--force", "made"]);
+    }
+}
+
+#[test]
+fn a_worktree_someone_already_uses_stays_as_it_is() {
+    isolated!("a_worktree_someone_already_uses_stays_as_it_is");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    let error = make_whole(
+        &fixture.repository,
+        &made,
+        || {
+            fixture.git(&[
+                "worktree",
+                "add",
+                "--detach",
+                "--no-checkout",
+                "made",
+                "main",
+            ]);
+            fs::write(made.join("mine"), "mine").map_err(|error| error.to_string())
+        },
+        |_| panic!("nothing is written in there"),
+    )
+    .unwrap_err();
+    assert!(error.contains("Something wrote"), "{error}");
+    assert_eq!(fs::read_to_string(made.join("mine")).unwrap(), "mine");
+    assert!(fixture.settled());
 }

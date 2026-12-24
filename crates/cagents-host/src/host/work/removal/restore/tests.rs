@@ -170,7 +170,7 @@ fn a_restore_that_fails_halfway_leaves_nothing_and_can_be_tried_again() {
     std::fs::rename(&object, &aside).unwrap();
     for _ in 0..2 {
         let error = fixture.restore(&snapshot).unwrap_err();
-        assert!(error.contains("nothing was restored"), "{error}");
+        assert!(error.contains("Nothing was restored"), "{error}");
         assert!(error.contains(&snapshot), "{error}");
         assert!(!fixture.worktree.exists());
     }
@@ -185,23 +185,33 @@ fn a_restore_that_fails_halfway_leaves_nothing_and_can_be_tried_again() {
 fn a_worktree_is_only_there_once_it_is_whole() {
     let fixture = Fixture::new();
     let path = &fixture.worktree;
-    fixture.remove();
-    let add = || {
-        git(
+    let snapshot = fixture.remove();
+    let make = |fill: &dyn Fn(&Path) -> Result<(), String>| {
+        crate::worktree_cleanup::make_whole(
             &fixture.repository,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--no-checkout",
-                "../feature tree",
-                "feature",
-            ],
-        );
+            path,
+            || {
+                git(
+                    &fixture.repository,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "--no-checkout",
+                        "../feature tree",
+                        "feature",
+                    ],
+                );
+                Ok(())
+            },
+            fill,
+        )
     };
-    add();
-    crate::worktree_cleanup::fill_aside(&fixture.repository, path, |folder| {
+    make(&|folder| {
         assert!(folder.join(".git").exists() && !path.exists());
+        // Asking again meanwhile, or a look at what was left, changes nothing.
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(error.contains("right now"), "{error}");
         std::fs::write(folder.join("whole"), "").map_err(|error| error.to_string())
     })
     .unwrap();
@@ -210,13 +220,18 @@ fn a_worktree_is_only_there_once_it_is_whole() {
         &fixture.repository,
         &["worktree", "remove", "--force", "../feature tree"],
     );
-    add();
-    crate::worktree_cleanup::fill_aside(&fixture.repository, path, |_| {
+    make(&|_| {
         std::fs::create_dir(path).unwrap();
         std::fs::write(path.join("mine"), "").map_err(|error| error.to_string())
     })
     .unwrap_err();
     assert!(path.join("mine").exists() && !path.join(".git").exists());
+    // It isn't taken for the worktree, and nothing holds the branch.
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(error.contains("Move it away"), "{error}");
+    std::fs::remove_dir_all(path).unwrap();
+    fixture.restore(&snapshot).unwrap();
+    assert!(path.join("new/file").exists());
 }
 
 #[test]

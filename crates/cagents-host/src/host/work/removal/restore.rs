@@ -26,11 +26,14 @@ const APPLY_TIME: std::time::Duration = std::time::Duration::from_secs(3 * 60);
 /// would stand in its way. The changes also came from this very repository, so
 /// nothing about them needs correcting. Hooks set in Git's configuration don't
 /// heed the first; see [`populate`].
-const UNCHANGED: [&str; 4] = [
+const UNCHANGED: [&str; 6] = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
     "apply.whitespace=nowarn",
+    // Git can't reset a submodule that isn't there yet, and would stop.
+    "-c",
+    "submodule.recurse=false",
 ];
 
 /// What a snapshot says of the worktree it was taken from.
@@ -171,8 +174,19 @@ fn ensure_free(
         .list_worktrees(repository, cancellation)
         .map_err(|error| error.to_string())?
         .into_iter()
-        .any(|record| record.path == path);
-    match (there, registered) {
+        .find(|record| record.path == path);
+    if let Some(record) = &registered
+        && !there
+        && let Some(reason) = &record.lock.reason
+        && reason.starts_with("cagents is ")
+    {
+        return Err(format!(
+            "The worktree at {shown} is being restored or deleted right now. Try again in a moment"
+        ));
+    }
+    // Git run in a folder without one would take the project around it.
+    let there_itself = crate::project_location::git_directories(path).is_some();
+    match (there, registered.is_some() && (there_itself || !there)) {
         (false, false) => Ok(()),
         (true, true) => Err(format!(
             "{shown} is a worktree already. To put the unsaved work into it, run `git -C {} stash apply --index {snapshot}`. {}",
@@ -314,14 +328,19 @@ pub(in crate::host) fn restore(
             OsStr::new(&origin.head),
         ]),
     };
-    run(add, cancellation)
-        .map_err(|error| format!("The worktree could not be made again: {error}"))?;
-    crate::worktree_cleanup::fill_aside(repository, &origin.path, |folder| {
-        populate(folder, &origin, &request.snapshot, cancellation)
-    })
+    crate::worktree_cleanup::make_whole(
+        repository,
+        &origin.path,
+        || {
+            run(add, cancellation)
+                .map(drop)
+                .map_err(|error| format!("Git could not make the worktree again: {error}"))
+        },
+        |folder| populate(folder, &origin, &request.snapshot, cancellation),
+    )
     .map_err(|error| {
         format!(
-            "The unsaved work could not be put back, so nothing was restored. It is still in {}: {error}",
+            "Nothing was restored. The unsaved work is still in {}: {error}",
             request.snapshot
         )
     })?;
