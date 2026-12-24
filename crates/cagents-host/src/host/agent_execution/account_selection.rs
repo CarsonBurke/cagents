@@ -1146,11 +1146,7 @@ impl AccountSelection {
         reasoning_effort: Option<&str>,
     ) -> Option<u64> {
         let reading = self.reading(account)?;
-        routing::refusal_ends(account, reading, self.now, model, reasoning_effort).or_else(|| {
-            self.refused(account, model, reasoning_effort)
-                .then(|| routing::back_at(reading.snapshot(), reading.snapshot().observed_at))
-                .flatten()
-        })
+        routing::refusal_ends(account, reading, self.now, model, reasoning_effort)
     }
 
     /// Provider reads that could show `account` itself to have room again.
@@ -1334,7 +1330,8 @@ impl AccountSelection {
             let read = snapshot.observed_at;
             !routing::fresh(snapshot, self.now)
                 && routing::refuses(account, reading, read, model, reasoning_effort)
-                && routing::back_at(snapshot, read).is_none_or(|back| back > self.now)
+                && routing::refusal_ends(account, reading, read, model, reasoning_effort)
+                    .is_none_or(|back| back > self.now)
         })
     }
 
@@ -2215,6 +2212,28 @@ pub(in crate::host) mod tests {
         accounts.reported(default, UsageStatus::Limited, 1.0, 0.0, stale);
         accounts.keep(other, UsageStatus::Ok, 0.0);
         assert_eq!(read_first(), Some(BTreeSet::from([default.id(), system])));
+    }
+
+    /// A model's own allowance keeps work off an account until it resets, as
+    /// the account's does, and other models' work not at all.
+    #[test]
+    fn a_model_used_up_at_an_old_reading_counts_until_its_own_reset() {
+        if isolated("a_model_used_up_at_an_old_reading_counts_until_its_own_reset").is_none() {
+            return;
+        }
+        let accounts = Accounts::new();
+        let default = &accounts.default;
+        let refused = |hours: u64, model: &str| {
+            let read = accounts.now - hours * 3_600_000;
+            accounts.reported(default, UsageStatus::Ok, 0.1, 1.0, read);
+            let selection = AccountSelection::installation().unwrap();
+            selection.refused(default, Some(model), None)
+        };
+        let spark = "gpt-5.3-codex-spark";
+        // Its allowance is back a day after each reading.
+        assert!(!refused(25, spark), "back an hour ago");
+        assert!(refused(9, spark), "not back yet");
+        assert!(!refused(8, "gpt-5.5"));
     }
 
     /// With no default, an agent starts only once an old reading was taken
