@@ -1835,8 +1835,10 @@ fn limits(
     let path = concurrency::path().map_err(|error| refused(error.to_string()))?;
     let unreadable = |error| {
         refused(format!(
-            "{}: {error}. The background service is using the defaults; `--per-caller N --total N` together replace the file",
-            path.display()
+            "{}: {error}. The background service keeps the last limits it could read, or, if it started with the file like this, {} for each caller and {} in all; `--per-caller N --total N` together replace the file",
+            path.display(),
+            concurrency::DEFAULT_PER_CALLER,
+            concurrency::DEFAULT_TOTAL,
         ))
     };
     let limits = if changed {
@@ -1975,13 +1977,6 @@ fn limit_message(
             " Use `{program} agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `{program} agent send --acknowledge-interrupted`."
         ));
     }
-    let flag = match refusal.scope {
-        Scope::Caller => "--per-caller",
-        Scope::Global => "--total",
-    };
-    text.push_str(&format!(
-        "\nA person can raise the limit with `{program} agent limits {flag} N`."
-    ));
     text
 }
 

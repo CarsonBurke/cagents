@@ -16,7 +16,9 @@ pub use decorative::decorative;
 mod display;
 mod editable;
 mod fade_text;
-pub use fade_text::{FadeEdge, FadeText, Stretch, fade_text, file_label};
+#[cfg(test)]
+pub(crate) use fade_text::SHAPED as TWO_LINE_TITLES_SHAPED;
+pub use fade_text::{FadeEdge, FadeText, MeasuredWidth, Stretch, fade_text, file_label};
 pub mod field;
 mod find_options;
 mod first_fit;

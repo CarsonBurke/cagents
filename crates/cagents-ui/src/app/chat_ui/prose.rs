@@ -201,6 +201,31 @@ struct Renderer {
     dark: bool,
 }
 
+/// The most pictures a table shows as pictures rather than as cells, each of
+/// which is built whether or not it is in view.
+const TABLE_PICTURES: usize = 24;
+
+/// Whether a table is only a way to put pictures beside each other: a heading
+/// over each, and one picture in every cell that isn't empty. A picture with a
+/// title has text of its own, whose place among the headings is a table's.
+fn holds_pictures(columns: &[markdown::Column], rows: &[markdown::Row]) -> bool {
+    use markdown::Item;
+    let is_picture = |cell: &Vec<Item>| matches!(cell.as_slice(), [Item::Image { title, .. }] if title.is_empty());
+    columns.len() > 1
+        && columns.len().saturating_mul(rows.len()) <= TABLE_PICTURES
+        && !columns
+            .iter()
+            .any(|column| column.header.iter().any(markdown::shows_image))
+        && rows.iter().all(|row| {
+            row.cells.len() == columns.len()
+                && row
+                    .cells
+                    .iter()
+                    .all(|cell| cell.is_empty() || is_picture(cell))
+        })
+        && rows.iter().flat_map(|row| &row.cells).any(is_picture)
+}
+
 impl Renderer {
     fn logical_descendants(&self, _items: &[markdown::Item]) -> virtualized::LogicalRanges {
         self.descendants(false)
@@ -755,6 +780,16 @@ impl Renderer {
         columns: &[markdown::Column],
         rows: &[markdown::Row],
     ) -> Element<'static, Message> {
+        // One whose pictures all stay on the web is links, and stays compact.
+        let shows = |item: &markdown::Item| {
+            matches!(item, markdown::Item::Image { url, .. }
+                if self.figures.look(url) != images::figure::Look::Absent)
+        };
+        if holds_pictures(columns, rows)
+            && rows.iter().flat_map(|row| &row.cells).flatten().any(shows)
+        {
+            return self.picture_table(settings, columns, rows);
+        }
         // Columns are sized from their text, measured with the document, so
         // independently mounted rows agree without shaping every hidden cell,
         // and fitted to the table's width as it is laid out.
@@ -863,6 +898,73 @@ impl Renderer {
             false,
         );
         widths.fitted(table)
+    }
+
+    /// A table [`holds_pictures`] is of: each row's pictures beside each other
+    /// where there is room, else one above the other, each beneath its
+    /// column's heading. It is selected and copied as the table it is.
+    fn picture_table(
+        &self,
+        settings: markdown::Settings,
+        columns: &[markdown::Column],
+        rows: &[markdown::Row],
+    ) -> Element<'static, Message> {
+        let grids = rows.iter().enumerate().map(|(row, cells)| {
+            let mut least = Some(0.0_f32);
+            let pictures = cells
+                .cells
+                .iter()
+                .zip(columns)
+                .enumerate()
+                .map(|(column, (cell, heading))| {
+                    let heading = if row == 0 {
+                        // The one the reader selects and finds.
+                        selection::wrap(
+                            self.child(0).child(column as u32).items_at(settings),
+                            selection::Kind::Cell { row: 0, column },
+                        )
+                    } else {
+                        let name = heading.header.iter().find_map(|item| match item {
+                            markdown::Item::Paragraph(text) => Some(text.plain()),
+                            _ => None,
+                        });
+                        design::caption(name.as_deref().unwrap_or_default().to_owned()).into()
+                    };
+                    let mut place = widget::column::with_capacity(2)
+                        .push(heading)
+                        .spacing(step::GAP_XS);
+                    if let [item @ markdown::Item::Image { url, .. }] = cell.as_slice() {
+                        let picture = self.child(row as u32 + 1).child(column as u32).child(0);
+                        // One not shown has a line that needs the whole width.
+                        least = match self.figures.look(url) {
+                            images::figure::Look::Picture(size) => {
+                                least.map(|least| least.max(picture_grid::least_width(size)))
+                            }
+                            images::figure::Look::Coming => {
+                                least.map(|least| least.max(picture_grid::least_width(None)))
+                            }
+                            images::figure::Look::Absent => None,
+                        };
+                        place = place.push(selection::wrap(
+                            picture.image(item, false, settings),
+                            selection::Kind::Cell {
+                                row: row + 1,
+                                column,
+                            },
+                        ));
+                    }
+                    place.into()
+                })
+                .collect();
+            picture_grid::grid(pictures, least, step::GAP_M)
+        });
+        selection::wrap(
+            widget::column::with_children(grids.collect::<Vec<_>>()).spacing(step::GAP_M),
+            selection::Kind::Table {
+                columns: columns.len(),
+                rows: rows.len() + 1,
+            },
+        )
     }
 
     /// A fenced block on the sunken surface commands and outputs use, drawn
@@ -2598,6 +2700,8 @@ mod tests {
         use cosmic::iced::advanced::{Layout, layout, widget::Tree};
         use cosmic::iced::{Size, mouse};
         let pair = "![Before](/b.png)\n\n![After](/a.png)";
+        let table = "| Before | After |\n| --- | --- |\n| ![Old](/b.png) | ![New](/a.png) |";
+        let web = table.replace("(/", "(https://example.test/");
         let long = "A paragraph before the pictures.\n\n".repeat(6);
         let phone = Some((390, 844));
         for (source, size, width, beside) in [
@@ -2631,6 +2735,13 @@ mod tests {
             (format!("Done.\n\n{pair}"), Some((1440, 900)), 720.0, true),
             (format!("Done.\n\n{pair}"), Some((1440, 900)), 700.0, false),
             (format!("{long}{pair}"), None, 700.0, false),
+            // A table of pictures is there to put them beside each other.
+            (format!("Done.\n\n{table}"), Some((1440, 900)), 900.0, true),
+            (format!("Done.\n\n{table}"), Some((1440, 900)), 700.0, false),
+            (format!("{long}{table}"), None, 700.0, false),
+            (format!("Done.\n\n{table}"), phone, 700.0, true),
+            // Nothing is downloaded, so these are links in a table.
+            (format!("Done.\n\n{web}"), None, 400.0, true),
             (
                 "![Before](/b.png)\n\nThen:\n\n![After](/a.png)".to_owned(),
                 None,
@@ -2681,8 +2792,9 @@ mod tests {
                     .unwrap_or_else(|| panic!("{name} in {source:?}"))
             };
             let (before, after) = (place("Before"), place("After"));
+            let apart = if source.contains(&web) { 50.0 } else { 300.0 };
             assert_eq!(
-                (before.y0 - after.y0).abs() < 1.0 && after.x0 > before.x0 + 300.0,
+                (before.y0 - after.y0).abs() < 1.0 && after.x0 > before.x0 + apart,
                 beside,
                 "{source:?} at {width}: {before:?}, {after:?}"
             );

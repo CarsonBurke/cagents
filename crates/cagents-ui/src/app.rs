@@ -1828,6 +1828,8 @@ impl Application for Cagents {
         app.worktrees_ui.offer_candidates(app.candidates_enabled());
         app.sidebar_state
             .set_show_worktree_changes_icons(app.settings.show_worktree_changes_icons);
+        app.sidebar_state
+            .set_long_titles(app.settings.sidebar_titles);
         app.account_ui.set_turned_off(&app.settings);
         // `view` lays the strip out against the width `Workspace` holds, which
         // starts at zero, and `PanSurface` only publishes its real bounds once
