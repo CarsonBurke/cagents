@@ -1610,7 +1610,7 @@ impl LocalHandle {
         directory: Option<&std::path::Path>,
     ) -> Option<crate::chat::RequestSummary> {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
-        let request = crate::chat::leading_request(&state.requests)?;
+        let request = crate::chat::leading_request(state.open_requests())?;
         request.summary(directory, state.request_readings.get(&request.id))
     }
     /// How the provider read `action` of the pending request `request_id`
@@ -2105,8 +2105,8 @@ impl LocalHandle {
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .requests
-            .clone()
+            .open_requests()
+            .to_vec()
     }
     pub(crate) fn work_hold(&self) -> super::super::WorkHold {
         self.0
