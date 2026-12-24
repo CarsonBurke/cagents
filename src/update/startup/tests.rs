@@ -182,8 +182,26 @@ fn failed_or_terminal_status_does_not_override_real_held_or_unknown_ownership() 
         let locked = projected(phase.clone(), LockState::Free, LockState::Held);
         assert!(!locked.can_open() && !locked.finished());
         assert_eq!(locked.heading(), "Checking on the update");
-        let unknown = projected(phase, LockState::Unknown, LockState::Unknown);
-        assert!(!unknown.can_open() && !unknown.finished());
+        assert!(
+            locked
+                .explanation()
+                .contains("still holds the installation")
+        );
+        for (helper, installation) in [
+            (LockState::Unknown, LockState::Unknown),
+            (LockState::Free, LockState::Unknown),
+        ] {
+            let unknown = projected(phase.clone(), helper, installation);
+            assert!(!unknown.can_open() && !unknown.finished());
+            assert!(
+                unknown
+                    .explanation()
+                    .contains("Couldn't check whether an update is still running")
+            );
+        }
+        // Its helper still runs, so that much is known.
+        let running = projected(phase, LockState::Held, LockState::Unknown);
+        assert!(!running.explanation().contains("Couldn't check"));
     }
     let mut failed = projected(UpdatePhase::Failed, LockState::Free, LockState::Free);
     failed.job.as_mut().unwrap().daemon_timeout = true;

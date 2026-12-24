@@ -167,7 +167,10 @@ impl Snapshot {
         let Some(job) = &self.job else {
             return "Couldn't read how far the update is. This window keeps checking. You can also go to a cagents window that is already open.".into();
         };
-        if self.helper_lock == LockState::Unknown || self.installation_lock == LockState::Unknown {
+        // A held helper lock is an update running, whatever the other says.
+        if self.helper_lock == LockState::Unknown
+            || (self.helper_lock == LockState::Free && self.installation_lock == LockState::Unknown)
+        {
             return "Couldn't check whether an update is still running. This window keeps checking and starts nothing itself.".into();
         }
         if self.helper_lock != LockState::Held {
