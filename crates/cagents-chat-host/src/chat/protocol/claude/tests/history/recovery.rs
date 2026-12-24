@@ -1098,6 +1098,83 @@ fn an_unreadable_transcript_still_resumes_and_a_missing_one_refuses() {
     ));
 }
 
+/// The daemon starts a conversation that a helper serves and shows, so it
+/// must not read a transcript of hundreds of megabytes a second time. It
+/// still refuses one with no transcript, and starts what the helper would.
+#[test]
+fn a_conversation_another_process_serves_is_confirmed_but_not_read() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    std::fs::create_dir(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let config = root.path().join("config");
+    let id = "00000000-0000-4000-8000-000000000001";
+    let launch = Launch {
+        provider: Provider::Claude,
+        session_id: Some(id.into()),
+        recipe: crate::model::LaunchRecipe {
+            program: "claude".into(),
+            arguments: Vec::new(),
+            working_directory: cwd.clone(),
+            environment: std::collections::BTreeMap::from([(
+                "CLAUDE_CONFIG_DIR".into(),
+                config.to_string_lossy().into_owned(),
+            )]),
+            unset_environment: Default::default(),
+        },
+        draft_model: None,
+    };
+    assert!(matches!(
+        create_unread(&launch, None),
+        Err(SetupError::Unavailable(message))
+            if message.starts_with(crate::chat::failure::MISSING_CLAUDE_TRANSCRIPT)
+    ));
+    let project = config.join("projects").join(
+        cwd.to_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>(),
+    );
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join(format!("{id}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"type":"user","uuid":"prompt","parentUuid":null,"sessionId":id,"message":{"content":"Kept prompt"}})
+        ),
+    )
+    .unwrap();
+    let items = |adapter: &mut Box<dyn Adapter>| {
+        adapter
+            .initialize_for_start()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Item(_)))
+            .count()
+    };
+    let (read_spec, mut read) = create_for_start(&launch).unwrap();
+    let (spec, mut unread) = create_unread(&launch, None).unwrap();
+    assert_eq!(items(&mut read), 1);
+    assert_eq!(items(&mut unread), 0);
+    assert_eq!(spec.program, read_spec.program);
+    assert_eq!(spec.arguments, read_spec.arguments);
+    assert_eq!(spec.environment, read_spec.environment);
+    let prepared = unread
+        .provider_metadata()
+        .prepared_claude_identity()
+        .unwrap();
+    assert!(prepared.validate(&launch).is_ok());
+
+    // With its directory gone, no provider resumes it and this is what shows
+    // it.
+    std::fs::remove_dir(&cwd).unwrap();
+    let (spec, mut reader) = create_unread(&launch, None).unwrap();
+    assert!(matches!(spec.transport, TransportSpec::History));
+    assert_eq!(items(&mut reader), 1);
+}
+
 #[test]
 fn resumed_history_title_and_plan_share_the_relative_home() {
     let root = crate::test_fixture::tempdir().unwrap();
