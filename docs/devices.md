@@ -113,8 +113,8 @@ button beside the path does the same for the folder being browsed.
 VS Code, VSCodium, Cursor and Zed on this computer open the device's files and
 folders over SSH, from the same menus and buttons as in a local window. The
 editor makes its own SSH connection to the destination cagents uses, and sets
-up its own server on the device the first time. VS Code and its relatives need
-their Remote - SSH extension.
+up its own server on the device the first time. VS Code and Cursor need
+their Remote - SSH extension, and VSCodium needs Open Remote - SSH.
 
 Saves compare the loaded content and serialize with other cagents saves; a changed file requires a
 reload. If the replacement is published but syncing its directory fails, the

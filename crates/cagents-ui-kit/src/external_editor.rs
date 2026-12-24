@@ -1,6 +1,7 @@
 //! Installed editor choices for native context menus. Discovery never runs in view.
 use crate::sidebar::SidebarEditor;
 use std::{
+    borrow::Cow,
     env,
     ffi::OsString,
     fs,
@@ -281,8 +282,7 @@ impl Item {
 }
 
 /// Whether the editor `id` names opens another computer's files itself, over
-/// SSH: VS Code and its relatives through their Remote - SSH extension, which
-/// they offer to install, and Zed on its own.
+/// SSH: VS Code and its relatives through an extension, and Zed on its own.
 pub fn opens_over_ssh(id: &str) -> bool {
     matches!(id, "code" | "codium" | "cursor" | "zed")
 }
@@ -291,7 +291,8 @@ pub fn opens_over_ssh(id: &str) -> bool {
 /// `ssh://` address, which can also name a port.
 #[derive(Debug, PartialEq, Eq)]
 struct Destination<'a> {
-    user: Option<&'a str>,
+    user: Option<Cow<'a, str>>,
+    /// Without the brackets an address puts around an IPv6 one.
     host: &'a str,
     port: Option<u16>,
 }
@@ -303,10 +304,19 @@ impl<'a> Destination<'a> {
         let (user, host) = rest
             .rsplit_once('@')
             .map_or((None, rest), |(user, host)| (Some(user), host));
+        // SSH decodes an address's user, and takes any other as it is.
+        let user = user.map(|user| match address {
+            Some(_) => unescaped(user),
+            None => user.into(),
+        });
         let (host, port) = address
             .and_then(|_| host.rsplit_once(':'))
             .and_then(|(name, port)| Some((name, Some(port.parse().ok()?))))
             .unwrap_or((host, None));
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
         Self { user, host, port }
     }
 
@@ -318,7 +328,8 @@ impl<'a> Destination<'a> {
             text.bytes()
                 .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_'))
         };
-        let Self { user, host, port } = *self;
+        let Self { host, port, .. } = *self;
+        let user = self.user.as_deref();
         if port.is_none() && plain(host) && user.is_none_or(plain) {
             return user.map_or_else(|| host.to_owned(), |user| format!("{user}@{host}"));
         }
@@ -339,12 +350,35 @@ impl<'a> Destination<'a> {
     fn zed(&self) -> String {
         let user = self
             .user
+            .as_deref()
             .map_or_else(String::new, |user| format!("{}@", escaped(user)));
         let port = self
             .port
             .map_or_else(String::new, |port| format!(":{port}"));
-        format!("{user}{}{port}", self.host)
+        if self.host.contains(':') {
+            format!("{user}[{}]{port}", self.host)
+        } else {
+            format!("{user}{}{port}", self.host)
+        }
     }
+}
+
+/// `text` with each `%XX` as the byte it stands for, or as it is where that
+/// makes no text.
+fn unescaped(text: &str) -> Cow<'_, str> {
+    let digit = |byte: Option<&u8>| char::from(*byte?).to_digit(16);
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let escape = (byte == b'%')
+            .then(|| digit(bytes.get(at + 1)).zip(digit(bytes.get(at + 2))))
+            .flatten()
+            .and_then(|(high, low)| u8::try_from(high * 16 + low).ok());
+        decoded.push(escape.unwrap_or(byte));
+        at += if escape.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8(decoded).map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
 /// `text` as a path in an address, where only slashes keep their meaning.
@@ -400,6 +434,12 @@ pub fn launch_over_ssh(
     path: &Path,
     item: Item,
 ) -> Result<(), String> {
+    if path.to_str().is_none() {
+        return Err(format!(
+            "{} can't be opened on another computer: its name isn't valid text.",
+            path.display()
+        ));
+    }
     let arguments = remote_arguments(&editor.choice.id, destination, path, item)
         .filter(|_| path.is_absolute())
         .ok_or_else(|| {
@@ -596,6 +636,10 @@ mod tests {
                 "vscode-remote://ssh-remote+build-host/work/notes%3A5"
             ]
         );
+        assert_eq!(
+            remote("zed", "me@::1", "/srv/100% #1?", Item::Folder),
+            ["--", "ssh://me@[::1]/srv/100%25%20%231%3F"]
+        );
         for id in ["ceditor", "sublime"] {
             assert_eq!(
                 remote_arguments(id, "build-host", Path::new(PATH), file),
@@ -623,6 +667,14 @@ mod tests {
         assert_eq!(
             encoded("ssh://me@build-host:2222"),
             serde_json::json!({ "hostName": "build-host", "user": "me", "port": 2222 })
+        );
+        assert_eq!(
+            encoded("ssh://me%40work@[::1]"),
+            serde_json::json!({ "hostName": "::1", "user": "me@work" })
+        );
+        assert_eq!(
+            Destination::of("ssh://me%40work@build-host").zed(),
+            "me%40work@build-host"
         );
     }
 

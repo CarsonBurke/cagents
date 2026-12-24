@@ -2403,14 +2403,10 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         }),
         None
     );
-    for action in [SidebarAction::RetryWorktreeOperation(
-        crate::model::OperationId::new(),
-    )] {
-        assert!(
-            matches!(sidebar_route(&action), Some(SidebarRoute::Unavailable(reason)) if !reason.is_empty()),
-            "{action:?}"
-        );
-    }
+    let retry = SidebarAction::RetryWorktreeOperation(crate::model::OperationId::new());
+    assert!(
+        matches!(sidebar_route(&retry), Some(SidebarRoute::Unavailable(reason)) if !reason.is_empty())
+    );
 }
 
 #[test]

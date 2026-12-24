@@ -283,7 +283,7 @@ fn text(runtime: &RepositoryRuntime) -> String {
 
 /// A device pane reads and saves its file on the device, and takes none
 /// of what only this computer's files have: no directory lease, no
-/// filesystem watch, no language server and no external editor.
+/// filesystem watch and no language server.
 #[tokio::test]
 async fn a_device_pane_reads_and_saves_on_the_device() {
     let device = FixtureDevice::with(&[("notes.md", "# Plan\n")]);
