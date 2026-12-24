@@ -1511,7 +1511,7 @@ Each conversation has:
 | `id` | Names it to `history.resume`. Keep it as it is. |
 | `provider`, `provider_label` | As a session's. |
 | `title` | What it was named, or its first message; it can be empty. |
-| `project`, `project_id`, `worktree`, `branch` | Where it ran: the project's name and `id`, its worktree unless it was the main checkout, and the Git branch it was last on. |
+| `project`, `project_id`, `worktree`, `branch` | Where it ran: the project's name and `id`, its worktree unless it was the main checkout (a removed one by its folder), and the Git branch it was last on. |
 | `updated_at`, `messages` | When it last changed, in Unix milliseconds, and how many messages it holds. |
 | `model` | The model it last ran on, as people call it, such as `Opus 5.6`. Computers from before it leave it out. |
 | `last_prompt`, `last_reply` | The start of the person's last message and of the agent's last reply. |
