@@ -5693,6 +5693,12 @@ fn a_deferred_local_open_waits_only_for_a_dialog_or_a_save() {
     };
     let feature = PathBuf::from("/srv/demo-feature");
 
+    // A read of the repository can list the worktree before it is announced.
+    let (mut app, _) = app_with(RepositoryRuntime::dirty_fixture);
+    drop(app.update(created(&feature)));
+    drop(app.update(created(&feature)));
+    assert_eq!(app.sidebar_model.projects[0].worktrees.len(), 1);
+
     // Under a dialog the open waits, and the window stays where it is.
     let (mut app, card) = app_with(RepositoryRuntime::dirty_fixture);
     let workspace_before = app.active_workspace.clone();

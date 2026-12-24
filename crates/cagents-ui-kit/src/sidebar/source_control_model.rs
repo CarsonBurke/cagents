@@ -1161,10 +1161,13 @@ pub(super) fn conflict_label(conflict: ConflictKind) -> String {
 
 /// A widget-identity fragment for a repository path.
 ///
-/// The lossy display alone could collide between two paths that differ only in
-/// undecodable bytes, so the byte length disambiguates them.
+/// Two paths that differ only in undecodable bytes read the same, so such a
+/// path is named by its bytes, after a NUL no path can hold.
 pub(super) fn path_key(path: &RepoPath) -> String {
-    format!("{}#{}", path.display(), path.as_bytes().len())
+    match std::str::from_utf8(path.as_bytes()) {
+        Ok(path) => path.to_owned(),
+        Err(_) => format!("\0{:?}", path.as_bytes()),
+    }
 }
 
 /// A commit's time in full, on the clock the commit itself recorded, so a
