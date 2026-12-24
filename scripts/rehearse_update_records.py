@@ -1156,6 +1156,11 @@ def fewer_chats_hosted(current: object, issued: object) -> bool:
     return current == issued or type(current) is int is type(issued) and 0 <= current < issued
 
 
+def settled(outcome: dict) -> dict:
+    """What an outcome says beyond where it is served and how many chats it hosts."""
+    return {name: value for name, value in outcome.items() if name not in ("serving", "chats")}
+
+
 def verified_recovery(before: dict, after: dict) -> dict | None:
     """Only the shared verifier establishes usable recovery."""
     evidence = after.get("recovery")
@@ -1186,7 +1191,7 @@ def verified_recovery(before: dict, after: dict) -> dict | None:
             or outcome.get("serving") != after.get("serving")
             or outcome["serving"].get("boot_id") != issued_proof["boot_id"]
             or not fewer_chats_hosted(outcome.get("chats"), issued_outcome.get("chats"))
-            or {**issued_outcome,"serving":outcome["serving"],"chats":outcome.get("chats")} != outcome):
+            or settled(issued_outcome) != settled(outcome)):
         return None
     return outcome
 

@@ -417,6 +417,14 @@ class Comparison(unittest.TestCase):
                 candidate['recovery']['current']['outcome']['chats'] = chats
                 self.assertEqual(records.verified_recovery(before, candidate) is not None, verified)
 
+    def test_a_recovery_that_counts_no_chats_stays_verified(self):
+        before, after = self.paused_replacement()
+        for receipt in ('issued', 'current'):
+            after['recovery'][receipt]['outcome'].pop('chats', None)
+        self.assertIsNotNone(records.verified_recovery(before, after))
+        after['recovery']['current']['outcome']['chats'] = 0
+        self.assertIsNone(records.verified_recovery(before, after))
+
     def test_verified_pause_does_not_accept_foreign_history_in_original_pane(self):
         before, after = self.paused_replacement()
         after["stores"]["windows/main/sessions.sqlite3"]["rows"]["cards"][1]["content"]["launch"]["session_id"] = "foreign-thread"
