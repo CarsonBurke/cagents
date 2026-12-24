@@ -79,12 +79,17 @@ impl Job {
                 *output = super::super::terminal_output::display(told);
             }
         }
-        let item = self.item();
-        if reported && let Some(output) = self.output() {
-            // Nothing is to come that would show the row again.
-            *output = String::new();
+        Some(self.item())
+    }
+
+    /// Whether the row shows `result` as what the command printed.
+    fn shows(&self, result: &str) -> bool {
+        match &self.row {
+            ItemContent::Command { output, .. } | ItemContent::Tool { output, .. } => {
+                *output == super::super::terminal_output::display(result.into())
+            }
+            _ => false,
         }
-        Some(item)
     }
 
     /// Settles the row of a job that ended without a word.
@@ -123,6 +128,10 @@ impl Job {
 #[derive(Default)]
 pub(super) struct Jobs {
     known: VecDeque<Job>,
+    /// Those this process started, set aside while the conversation is read
+    /// again until it comes to the call that started each. OMP names jobs
+    /// anew, so an earlier one there can go by the name of one of these.
+    held: Vec<Job>,
     /// Whether a saved conversation is being read.
     pub(super) replaying: bool,
     changed: bool,
@@ -134,20 +143,26 @@ pub(super) struct Jobs {
 impl Jobs {
     /// The rows that change as `call` leaves job `id` running, shown as `row`.
     fn start(&mut self, id: &str, call: &str, row: ItemContent) -> Vec<Item> {
-        // A call's result comes twice, and in a history read again.
+        if let Some(at) = self
+            .held
+            .iter()
+            .position(|job| job.id == id && job.call == call)
+        {
+            let job = self.held.remove(at);
+            self.known.push_back(job);
+        }
+        // A call's result comes twice, and in a history read again. The row
+        // is told of again, as a frame before it may have shown it running.
         if let Some(job) = self
             .known
             .iter()
             .find(|job| job.id == id && job.call == call)
         {
-            return (job.stage == Stage::Running)
-                .then(|| job.item())
-                .into_iter()
-                .collect();
+            return vec![job.item()];
         }
         self.changed = true;
         let mut items = Vec::new();
-        if let Some(job) = self.known.iter_mut().rfind(|job| job.id == id) {
+        if let Some(job) = self.latest(id) {
             items.extend(job.lose());
         }
         let job = Job {
@@ -159,29 +174,42 @@ impl Jobs {
         };
         items.push(job.item());
         self.known.push_back(job);
-        if self.known.len() > MAX_CALLS {
-            let oldest = self
+        // One still running is kept however many there are: OMP bounds those,
+        // and nothing else would tell how it ends.
+        while self.known.len() > MAX_CALLS
+            && let Some(oldest) = self
                 .known
                 .iter()
                 .position(|job| job.stage != Stage::Running)
-                .unwrap_or_default();
-            if let Some(mut job) = self.known.remove(oldest) {
-                items.extend(job.lose());
-            }
+        {
+            self.known.remove(oldest);
         }
         items
     }
 
+    /// The job that goes by `id` now, or did where the conversation being
+    /// read has come to.
+    fn latest(&mut self, id: &str) -> Option<&mut Job> {
+        let held = if self.replaying {
+            None
+        } else {
+            self.held.iter_mut().rfind(|job| job.id == id)
+        };
+        held.or_else(|| self.known.iter_mut().rfind(|job| job.id == id))
+    }
+
     fn settle(&mut self, id: &str, outcome: Outcome) -> Option<Item> {
-        let job = self.known.iter_mut().rfind(|job| job.id == id)?;
-        let item = job.settle(outcome);
+        let item = self.latest(id)?.settle(outcome);
         self.changed |= item.is_some();
         item
     }
 
     /// The rows settled by a message that hands over what jobs came to.
-    pub(super) fn delivered(&mut self, message: &Value) -> Vec<Item> {
-        if self.known.is_empty() || text(message, "customType") != "async-result" {
+    /// `notices` are the message's own. One leaves out what its command
+    /// printed where the command's row shows it, and only names the command,
+    /// as Claude's do.
+    pub(super) fn delivered(&mut self, message: &Value, notices: &mut [Item]) -> Vec<Item> {
+        if text(message, "customType") != "async-result" {
             return Vec::new();
         }
         let Some(jobs) = message["details"]["jobs"].as_array() else {
@@ -190,19 +218,31 @@ impl Jobs {
         let content = content_text(&message["content"]);
         let mut results = deliveries::job_results(&content, jobs).map(Vec::into_iter);
         jobs.iter()
-            .filter_map(|job| {
+            .enumerate()
+            .filter_map(|(index, job)| {
+                let id = text(job, "jobId");
                 let result = results.as_mut().and_then(Iterator::next);
                 let (status, exit_code) =
                     result.map_or((ToolStatus::Ended, None), deliveries::command_outcome);
-                self.settle(
-                    text(job, "jobId"),
+                let settled = self.settle(
+                    id,
                     Outcome {
                         status,
                         exit_code,
                         duration_ms: job["durationMs"].as_u64(),
                         output: result.map(str::to_owned),
                     },
-                )
+                );
+                if let Some(result) = result
+                    && self.latest(id).is_some_and(|job| job.shows(result))
+                    && let Some(Item {
+                        content: ItemContent::Delivery { body, .. },
+                        ..
+                    }) = notices.get_mut(index)
+                {
+                    *body = text(job, "label").into();
+                }
+                settled
             })
             .collect()
     }
@@ -210,7 +250,7 @@ impl Jobs {
     /// The rows settled by a call whose result says where jobs stand. A job
     /// the agent waited for or cancelled this way is told of nowhere else.
     fn reported(&mut self, details: &Value) -> Vec<Item> {
-        if self.known.is_empty() {
+        if self.known.is_empty() && self.held.is_empty() {
             return Vec::new();
         }
         let mut items = Vec::new();
@@ -263,6 +303,8 @@ impl Jobs {
     /// The rows of the jobs an earlier process ended with, once the whole
     /// saved conversation is read.
     pub(super) fn replayed(&mut self) -> Vec<Item> {
+        // The conversation no longer has the calls of any still set aside.
+        self.known.extend(self.held.drain(..));
         self.lose(|job| job.saved)
     }
 
@@ -286,14 +328,15 @@ impl Jobs {
     /// Forgets every job, for a conversation OMP left and ended them with.
     pub(super) fn clear(&mut self) {
         self.known.clear();
+        self.held.clear();
         self.changed = true;
     }
 
-    /// Forgets what the conversation told, which is to be read again. A
-    /// command this process left running still runs.
+    /// Forgets what the conversation told, which is to be read again, but not
+    /// what this process started: a command it left running still runs.
     pub(super) fn reread(&mut self) {
-        self.known
-            .retain(|job| job.stage == Stage::Running && !job.saved);
+        self.held
+            .extend(self.known.drain(..).filter(|job| !job.saved));
         self.changed = true;
     }
 
@@ -304,8 +347,9 @@ impl Jobs {
             return;
         }
         let tasks: Vec<_> = self
-            .known
+            .held
             .iter()
+            .chain(&self.known)
             .filter(|job| job.stage == Stage::Running && !job.saved)
             .map(|job| {
                 let command = match &job.row {
@@ -492,8 +536,8 @@ mod tests {
         );
         assert_eq!(count(&told), Some(0));
         assert!(told.events.iter().any(|event| matches!(event,
-            Event::Item(Item { content: ItemContent::Delivery { summary, .. }, .. })
-                if summary == "Background command failed (exit 2)")));
+            Event::Item(Item { content: ItemContent::Delivery { summary, body, .. }, .. })
+                if summary == "Background command failed (exit 2)" && body == "make check")));
 
         // OMP names a later job the same, whose result is its own.
         end(&mut adapter, called("later", "true"));
@@ -592,6 +636,96 @@ mod tests {
             ))
         );
         assert_eq!(count(&opened), None);
+    }
+
+    /// Every conversation's first job is `bg_1`, and so is each that starts
+    /// once OMP has forgotten the last.
+    #[test]
+    fn a_conversation_read_again_keeps_what_still_runs() {
+        let (mut adapter, _) = leaving("call", "bg_1", "compiling");
+        let told = delivered("bg_1", "true", "Wall time: 0.1 seconds");
+        let page = |adapter: &mut Omp, messages: &[Value], next: Option<&str>| {
+            let request = adapter.history_page(None);
+            adapter
+                .receive(
+                    json!({"type":"response","id":request["id"],"command":"get_messages_page",
+                    "success":true,"data":{"messages":messages,"nextCursor":next,"totalMessages":5}}),
+                )
+                .unwrap()
+        };
+        adapter.jobs.reread();
+        let first = page(
+            &mut adapter,
+            &[called("before", "true"), left("before", "bg_1", ""), told],
+            Some("next"),
+        );
+        assert_eq!(row(&first, "before").unwrap().0, ToolStatus::Succeeded);
+        assert_eq!((row(&first, "call"), count(&first)), (None, None));
+        let last = page(
+            &mut adapter,
+            &[
+                called("call", "make check"),
+                left("call", "bg_1", "compiling"),
+            ],
+            None,
+        );
+        assert_eq!(row(&last, "call").unwrap().0, ToolStatus::Running);
+        assert_eq!(count(&last), None);
+
+        // A look at the jobs told that it ended, and its output is to come.
+        let ended = json!({"op":"jobs","jobs":[{"id":"bg_1","type":"bash","status":"completed"}]});
+        end(&mut adapter, hub(ended));
+        adapter.jobs.reread();
+        let again = page(
+            &mut adapter,
+            &[
+                called("call", "make check"),
+                left("call", "bg_1", "compiling"),
+            ],
+            None,
+        );
+        assert_eq!(
+            row(&again, "call"),
+            Some((ToolStatus::Succeeded, None, "compiling".into()))
+        );
+    }
+
+    #[test]
+    fn however_many_commands_run_each_is_counted_until_it_ends() {
+        let mut jobs = Jobs::default();
+        let running = |index: usize| ItemContent::Command {
+            label: String::new(),
+            command: format!("sleep {index}"),
+            working_directory: String::new(),
+            action: CommandAction::Run,
+            status: ToolStatus::Running,
+            exit_code: None,
+            duration_ms: None,
+            output: String::new(),
+        };
+        let start = |jobs: &mut Jobs, index: usize| {
+            let items = jobs.start(
+                &format!("bg_{index}"),
+                &format!("call_{index}"),
+                running(index),
+            );
+            assert_eq!(items.len(), 1);
+        };
+        for index in 0..=MAX_CALLS {
+            start(&mut jobs, index);
+        }
+        let mut step = Step::default();
+        jobs.publish(&mut step);
+        assert_eq!(count(&step), Some(MAX_CALLS + 1));
+
+        // Room is made of the one that ended, though it isn't the oldest.
+        jobs.reported(&json!({"cancelled":[{"id":"bg_5","status":"cancelled"}]}));
+        start(&mut jobs, MAX_CALLS + 1);
+        let mut step = Step::default();
+        jobs.publish(&mut step);
+        assert_eq!(count(&step), Some(MAX_CALLS + 1));
+        assert_eq!(jobs.known.len(), MAX_CALLS + 1);
+        assert!(jobs.known.iter().all(|job| job.id != "bg_5"));
     }
 
     #[test]

@@ -608,7 +608,12 @@ impl Child {
             }
         }
         if saved_key.is_none() {
-            self.append_message(id, message, &key, step);
+            let items = if kind == "message_update" {
+                self.adapter.partial_items(message, &key)
+            } else {
+                self.adapter.message_items(message, &key)
+            };
+            append_items(id, items, step);
         }
         Ok(())
     }
@@ -637,7 +642,7 @@ impl Child {
                 last_exchange = Some(index);
                 last_error = AssistantError::new(message, &key);
             }
-            self.append_message(id, message, &key, step);
+            append_items(id, self.adapter.message_items(message, &key), step);
             keys.push(key);
         }
         if let Some(index) = last_exchange {
@@ -645,18 +650,6 @@ impl Child {
             self.last_exchange = Some(ExchangeIdentity::new(&messages[index]));
         }
         (last_exchange, keys)
-    }
-
-    fn append_message(&mut self, id: &str, message: &Value, key: &str, step: &mut Step) {
-        step.events.extend(
-            self.adapter
-                .message_items(message, key)
-                .into_iter()
-                .map(|item| Event::SubagentItem {
-                    id: id.into(),
-                    item,
-                }),
-        );
     }
 
     pub(super) fn settle(
@@ -669,12 +662,7 @@ impl Child {
         if status == ToolStatus::Running {
             return;
         }
-        let ended = self.adapter.jobs.end();
-        step.events
-            .extend(ended.into_iter().map(|item| Event::SubagentItem {
-                id: id.into(),
-                item,
-            }));
+        append_items(id, self.adapter.jobs.end(), step);
         self.pending_overlaps.clear();
         // Finished histories already rendered provider failures, including
         // replies saved before a child was stopped.
@@ -713,6 +701,15 @@ impl Child {
             });
         }
     }
+}
+
+/// Adds `items` to the transcript of subagent `id`.
+fn append_items(id: &str, items: Vec<Item>, step: &mut Step) {
+    step.events
+        .extend(items.into_iter().map(|item| Event::SubagentItem {
+            id: id.into(),
+            item,
+        }));
 }
 
 /// What a subagent waiting out `retry` says of itself.

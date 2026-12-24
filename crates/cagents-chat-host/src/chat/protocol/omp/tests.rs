@@ -972,6 +972,106 @@ fn a_subagent_that_fails_without_a_retry_says_the_error_it_ended_on() {
     );
 }
 
+/// OMP repeats a subagent's message as it is written, with as much of a
+/// call's arguments as has come.
+#[test]
+fn a_subagents_call_settles_with_all_of_its_arguments() {
+    fn shown(step: &Step) -> &ItemContent {
+        step.events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::SubagentItem { item, .. } if item.id == "tool:call" => Some(&item.content),
+                _ => None,
+            })
+            .unwrap()
+    }
+    let run = |name: &str, partials: [Value; 2], whole: Value, details: Value| {
+        let mut adapter = Omp::default();
+        let requested = child_progress(&mut adapter, "running");
+        child_history_response(&mut adapter, &requested, &[], true);
+        let message = |arguments: &Value| {
+            json!({"role":"assistant","timestamp":1,"content":[
+                {"type":"toolCall","id":"call","name":name,"arguments":arguments}]})
+        };
+        let mut steps: Vec<_> = partials
+            .iter()
+            .map(|arguments| {
+                json!({"type":"message_update","assistantMessageEvent":{
+                    "type":"toolcall_delta","contentIndex":0,"delta":"","partial":message(arguments)}})
+            })
+            .collect();
+        steps.extend([
+            json!({"type":"message_end","message":message(&whole)}),
+            json!({"type":"tool_execution_start","toolCallId":"call","toolName":name,"args":whole}),
+            json!({"type":"tool_execution_update","toolCallId":"call","toolName":name}),
+            json!({"type":"tool_execution_end","toolCallId":"call","toolName":name,"isError":false,
+                "result":{"content":[{"type":"text","text":"Done"}],"details":details}}),
+        ]);
+        steps
+            .into_iter()
+            .map(|event| shown(&child_frame(&mut adapter, event)).clone())
+            .collect::<Vec<_>>()
+    };
+
+    let commands: Vec<_> = run(
+        "bash",
+        [json!({"command":"car"}), json!({"command":"cargo te"})],
+        json!({"command":"cargo test"}),
+        Value::Null,
+    )
+    .into_iter()
+    .map(|content| match content {
+        ItemContent::Command { command, .. } => command,
+        other => panic!("{other:?}"),
+    })
+    .collect();
+    assert_eq!(
+        commands,
+        [
+            "car",
+            "cargo te",
+            "cargo test",
+            "cargo test",
+            "cargo test",
+            "cargo test"
+        ]
+    );
+
+    let files: Vec<_> = run(
+        "write",
+        [
+            json!({"path":"notes.md","content":"on"}),
+            json!({"path":"notes.md","content":"one\ntw"}),
+        ],
+        json!({"path":"notes.md","content":"one\ntwo\n"}),
+        json!({"resolvedPath":"/repo/notes.md"}),
+    )
+    .into_iter()
+    .map(|content| match content {
+        ItemContent::Changes { changes, status } => {
+            let added = changes[0].diff.lines().filter(|line| line.starts_with('+'));
+            (status, added.map(str::to_owned).collect::<Vec<_>>())
+        }
+        other => panic!("{other:?}"),
+    })
+    .collect();
+    let whole = vec!["+one".to_owned(), "+two".to_owned()];
+    let running = (ToolStatus::Running, whole.clone());
+    assert_eq!(
+        files,
+        [
+            // What has come so far isn't drawn again for every piece.
+            (ToolStatus::Running, Vec::new()),
+            (ToolStatus::Running, Vec::new()),
+            running.clone(),
+            running.clone(),
+            running,
+            (ToolStatus::Succeeded, whole),
+        ]
+    );
+}
+
 #[test]
 fn child_history_keeps_only_the_last_failure_of_each_failed_exchange() {
     let mut adapter = Omp::default();

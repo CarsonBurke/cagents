@@ -1181,6 +1181,7 @@ impl Adapter for Omp {
                         name,
                         &frame["args"],
                         content_text(&frame["partialResult"]["content"]),
+                        false,
                     );
                     step.events.push(Event::Item(Item {
                         id: format!("tool:{id}"),

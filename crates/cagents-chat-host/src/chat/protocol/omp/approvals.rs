@@ -114,8 +114,13 @@ fn subject(tool: &str, asks: &str) -> Subject {
         format!("use {tool}")
     });
     subject.heading = format!("Oh My Pi wants to {does}");
-    if subject.unshown.is_empty() && shortened(rest) {
-        subject.unshown = "Oh My Pi cut this short, so not all of it is shown.".into();
+    if shortened(rest) {
+        if !subject.unshown.is_empty() {
+            subject.unshown.push(' ');
+        }
+        subject
+            .unshown
+            .push_str("Oh My Pi cut this short, so not all of it is shown.");
     }
     subject
 }
@@ -127,18 +132,25 @@ fn known(tool: &str, asks: &str, subject: &mut Subject) -> Option<String> {
     let does = match tool {
         "bash" => {
             subject.literal = asks.strip_prefix("Command: ")?.into();
-            // Its prompt never says, though a call may name another.
             subject.detail("Folder", "Not stated");
-            if subject.literal.trim().is_empty() {
-                subject.unshown =
-                    "Oh My Pi didn\u{2019}t say which command it wants to run.".into();
+            // A call may set any of these, and its prompt reads the same
+            // whether or not it does.
+            subject.unshown = if subject.literal.trim().is_empty() {
+                "Oh My Pi didn\u{2019}t say which command it wants to run."
+            } else {
+                "Oh My Pi doesn\u{2019}t say which folder this runs in, or whether it has a time \
+                 limit, takes over a terminal or keeps running in the background."
             }
+            .into();
             "run a command".into()
         }
         "eval" => {
             let (language, code) = asks.strip_prefix("Language: ")?.split_once("\nCode:\n")?;
             subject.detail("Language", language);
             subject.literal = code.into();
+            subject.unshown = "Oh My Pi doesn\u{2019}t say whether this has a time limit or \
+                               clears what earlier code left."
+                .into();
             "run code".into()
         }
         "write" => {
@@ -225,7 +237,9 @@ mod tests {
             assert_eq!(subject.heading, "Oh My Pi wants to run a command");
             assert_eq!(subject.reason, "Critical pattern detected");
             assert_eq!(subject.literal, "rm -rf target\necho done");
-            assert_eq!(request.main_answer().unwrap().id, "allow");
+            // The folder and more go unsaid, on every surface.
+            assert!(request.main_answer().is_none());
+            assert!(request.description.contains("which folder"));
             assert!(!adapter.approval_line(&request).unwrap().whole);
             let answered = adapter
                 .command(Command::Answer {
@@ -255,6 +269,12 @@ mod tests {
     #[test]
     fn an_approval_says_when_oh_my_pi_shows_only_part_of_the_call() {
         let mut adapter = ready();
+        let whole = asked(
+            &mut adapter,
+            "whole",
+            "Allow tool: write\nPath: notes.md\nContent:\none",
+        );
+        assert_eq!(whole.main_answer().unwrap().id, "allow");
         let mut subject = |title: &str| *asked(&mut adapter, "id", title).subject.unwrap();
 
         let write = subject("Allow tool: write\nPath: notes.md\nContent:\none\ntwo\n");
@@ -270,6 +290,10 @@ mod tests {
             (
                 "Allow tool: edit\nFile: src/a.rs\nFile: src/b.rs",
                 "Oh My Pi wants to edit 2 files",
+            ),
+            (
+                "Allow tool: eval\nLanguage: python\nCode:\nprint(1)",
+                "Oh My Pi wants to run code",
             ),
             (
                 "Allow tool: mcp__mail_send\nOrigin: MCP server tool",

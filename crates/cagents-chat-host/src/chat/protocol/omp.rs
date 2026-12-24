@@ -737,12 +737,24 @@ impl Write {
     }
 
     fn change(&self, path: &str, status: ToolStatus) -> ItemContent {
+        let diff = super::claude_edits::unified("", &self.content, "");
+        Self::showing(path, diff, status)
+    }
+
+    /// The step while the call is still being written out. What it holds so
+    /// far isn't shown: drawing it again for every piece would take ever
+    /// longer, and it could pass for the whole.
+    fn arriving(&self) -> ItemContent {
+        Self::showing(&self.path, String::new(), ToolStatus::Running)
+    }
+
+    fn showing(path: &str, diff: String, status: ToolStatus) -> ItemContent {
         ItemContent::Changes {
             changes: vec![FileChange {
                 path: path.into(),
                 // OMP doesn't say whether it replaced a file.
                 kind: ChangeKind::Added,
-                diff: super::claude_edits::unified("", &self.content, ""),
+                diff,
                 lines: chat::LineOrigin::File,
                 patch_too_large: false,
             }],
@@ -1859,12 +1871,19 @@ impl Omp {
     /// The rows a message changes: its own, and those of the commands whose
     /// results it hands over.
     fn message_items(&mut self, message: &Value, key: &str) -> Vec<Item> {
-        let mut items = self.own_items(message, key);
-        items.extend(self.jobs.delivered(message));
+        let mut items = self.own_items(message, key, false);
+        let settled = self.jobs.delivered(message, &mut items);
+        items.extend(settled);
         items
     }
 
-    fn own_items(&mut self, message: &Value, key: &str) -> Vec<Item> {
+    /// The rows of a message the model is still writing, whose tool calls may
+    /// stop anywhere in their arguments.
+    fn partial_items(&mut self, message: &Value, key: &str) -> Vec<Item> {
+        self.own_items(message, key, true)
+    }
+
+    fn own_items(&mut self, message: &Value, key: &str, partial: bool) -> Vec<Item> {
         if let Some(items) = deliveries::items(message, key) {
             return items;
         }
@@ -1967,6 +1986,7 @@ impl Omp {
                             text(block, "name"),
                             &block["arguments"],
                             String::new(),
+                            partial,
                         );
                         (format!("tool:{id}"), content)
                     }
@@ -2011,13 +2031,41 @@ impl Omp {
     }
     /// The item a tool call produces while it is still running.
     ///
-    /// The first classification recorded for a call is the one kept. An update
-    /// frame repeats the call without repeating its arguments, so classifying
-    /// it again would replace the command the call started with by an empty
-    /// one, which is exactly what the recorded call exists to prevent.
-    fn running(&mut self, id: &str, name: &str, args: &Value, output: String) -> ItemContent {
+    /// A later frame's arguments replace the recorded ones, since a hook can
+    /// change them before the call runs. An update frame may repeat the call
+    /// without them, and then the call shows as it was recorded. `partial`
+    /// arguments are shown but never recorded, so that no result can settle
+    /// on the start of a command or a file.
+    fn running(
+        &mut self,
+        id: &str,
+        name: &str,
+        args: &Value,
+        output: String,
+        partial: bool,
+    ) -> ItemContent {
+        if name == "write"
+            && let Some(write) = Write::read(args)
+        {
+            if partial {
+                return write.arriving();
+            }
+            let content = write.change(&write.path, ToolStatus::Running);
+            self.record(id, Called::Write(Some(write)));
+            return content;
+        }
+        let call = match call(name, args) {
+            Some(call) if !call.command.is_empty() => {
+                // A running command has neither an exit status nor a duration.
+                let content = call.item(ToolStatus::Running, output, &Value::Null);
+                if !partial {
+                    self.record(id, Called::Command(call));
+                }
+                return content;
+            }
+            unnamed => unnamed,
+        };
         match self.calls.get(id) {
-            // A running command has neither an exit status nor a duration.
             Some(Called::Command(call)) => {
                 return call.item(ToolStatus::Running, output, &Value::Null);
             }
@@ -2026,25 +2074,10 @@ impl Omp {
             }
             Some(Called::Write(None)) | None => {}
         }
-        if name == "write"
-            && let Some(write) = Write::read(args)
-        {
-            let content = write.change(&write.path, ToolStatus::Running);
-            self.record(id, Called::Write(Some(write)));
-            return content;
-        }
-        match call(name, args) {
-            Some(call) => {
-                let content = call.item(ToolStatus::Running, output, &Value::Null);
-                // A classification that arrived without the arguments it was
-                // made from is not worth carrying to the call's result, and
-                // leaving it unrecorded lets a later frame that does carry
-                // them record the call instead.
-                if !call.command.is_empty() {
-                    self.record(id, Called::Command(call));
-                }
-                content
-            }
+        match call {
+            // Left unrecorded, so a later frame that carries its arguments
+            // records the call instead.
+            Some(call) => call.item(ToolStatus::Running, output, &Value::Null),
             None => ItemContent::Tool {
                 name: name.into(),
                 input: arguments(args),
