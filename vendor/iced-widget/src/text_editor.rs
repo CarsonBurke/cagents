@@ -1017,7 +1017,22 @@ where
                     shell.publish(on_edit(Action::Drag(position)));
                 }
                 Update::Release => {
-                    state.drag_click = None;
+                    // A finished selection becomes the primary selection.
+                    // Every editor hears the release; only the one the press
+                    // was in may publish.
+                    if state.drag_click.take().is_some()
+                        && let Some(selection) = self.content.selection()
+                    {
+                        clipboard.write(clipboard::Kind::Primary, selection);
+                    }
+                }
+                Update::PastePrimary(position) => {
+                    shell.publish(on_edit(Action::Click(position)));
+                    state
+                        .pending_paste
+                        .request(clipboard, clipboard::Kind::Primary);
+                    state.focus = Some(Focus::now());
+                    shell.capture_event();
                 }
                 Update::Scroll(lines) => {
                     let bounds = self.content.inner.borrow().editor.bounds();
@@ -1547,6 +1562,8 @@ enum Update<Message> {
     Click(mouse::Click),
     Drag(Point),
     Release,
+    /// A middle click: the caret goes there, then the primary selection in.
+    PastePrimary(Point),
     Scroll(f32),
     InputMethod(Ime),
     Binding(Binding<Message>),
@@ -1594,6 +1611,13 @@ impl<Message> Update<Message> {
                 }
                 mouse::Event::ButtonReleased(mouse::Button::Left) => {
                     Some(Update::Release)
+                }
+                mouse::Event::ButtonPressed(mouse::Button::Middle) => {
+                    cursor.position_in(bounds).map(|position| {
+                        Update::PastePrimary(
+                            position - Vector::new(padding.left, padding.top),
+                        )
+                    })
                 }
                 mouse::Event::CursorMoved { .. } => match state.drag_click {
                     Some(mouse::click::Kind::Single) => {
