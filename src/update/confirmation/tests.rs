@@ -213,6 +213,14 @@ fn a_confirmed_idle_wait_goes_on_when_a_reviewed_idle_chat_works_again() {
             session.disposition = impact::Disposition::WaitsForIdle;
             session.reason = impact::SessionCause::PendingDelivery;
         });
+        // The message on its way starts its turn.
+        let mut review = Review::new(
+            impact::Policy::WhenIdle,
+            delivering.clone(),
+            Approval::Granted,
+        );
+        review.observe(working.clone());
+        assert_eq!(review.approval, Approval::Granted);
         for current in [working.clone(), delivering] {
             for approval in [Approval::Granted, Approval::Required] {
                 let mut review = Review::new(impact::Policy::WhenIdle, reviewed.clone(), approval);

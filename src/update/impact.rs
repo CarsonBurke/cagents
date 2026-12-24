@@ -919,6 +919,8 @@ impl DaemonImpact {
                 })
             {
                 session.disposition = Disposition::WaitsForIdle;
+                // Whether a message is still on its way or its turn runs.
+                session.reason.clone_from(&current.reason);
                 session
                     .interrupted_subagents
                     .clone_from(&current.interrupted_subagents);
