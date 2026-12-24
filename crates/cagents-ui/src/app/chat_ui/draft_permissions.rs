@@ -345,7 +345,10 @@ pub(super) fn set_draft_permission_mode(recipe: &mut LaunchRecipe, provider: Pro
     }
     crate::agent::codex::clear_permission_mode(&mut recipe.arguments);
     match mode {
-        "yolo" => recipe.arguments.push("--yolo".into()),
+        // Never by its other name, which no version resumes a thread with.
+        "yolo" => recipe
+            .arguments
+            .push(crate::agent::codex::BYPASS_SWITCH.into()),
         "readOnly" | "workspaceWrite" => recipe.arguments.extend([
             "--ask-for-approval".into(),
             "on-request".into(),

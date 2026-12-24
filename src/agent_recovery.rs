@@ -309,8 +309,6 @@ fn interactive_recipe(launch: &LaunchRecipe, selector: Selector) -> Option<Launc
             arguments.extend([flag.to_owned(), value.to_owned()]);
         } else if provider.is_switch(flag) && inline.is_none() {
             arguments.push(flag.to_owned());
-        } else if provider == Provider::Codex && argument == crate::agent::codex::BYPASS_ALIAS {
-            arguments.push(crate::agent::codex::BYPASS_SWITCH.into());
         } else {
             // Unknown flags or positional prompts may change session identity.
             return None;

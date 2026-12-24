@@ -26269,7 +26269,22 @@ fn draft_permission_choice_sets_the_first_turns_launch_policy() {
         draft_permission_mode(&recipe, Provider::Codex).as_deref(),
         Some("yolo")
     );
-    assert!(recipe.arguments.contains(&"--yolo".into()));
+    assert_eq!(
+        &recipe.arguments[2..],
+        ["--dangerously-bypass-approvals-and-sandbox"]
+    );
+    // An update checkpoints the chat, and its terminal resumes it, only from
+    // a launch that names its exact resume.
+    assert!(
+        chat::Launch {
+            provider: Provider::Codex,
+            recipe: recipe.clone(),
+            session_id: Some("d1714898-6c54-4727-8113-0d5b9db7aeb9".into()),
+            draft_model: None,
+        }
+        .terminal_recipe()
+        .is_some()
+    );
     set_draft_permission_mode(&mut recipe, Provider::Codex, "workspaceWrite");
     assert_eq!(
         draft_permission_mode(&recipe, Provider::Codex).as_deref(),

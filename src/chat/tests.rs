@@ -795,7 +795,6 @@ fn a_codex_terminal_resumes_with_its_threads_own_permissions() {
     let recorded: &[&[&str]] = &[
         &[],
         &[BYPASS],
-        &["--yolo"],
         &["-a", "never", "-s", "danger-full-access"],
         &["--ask-for-approval=on-request", "--sandbox=read-only"],
         &["--add-dir", "../lib"],
@@ -856,7 +855,14 @@ fn a_codex_terminal_resumes_with_its_threads_own_permissions() {
 /// chat's resume.
 #[test]
 fn a_codex_chat_refuses_a_terminal_that_differs_in_more_than_permissions() {
-    let launch = codex_launch(Some(CODEX_THREAD), &["--yolo", "--model", "gpt-5"]);
+    let launch = codex_launch(
+        Some(CODEX_THREAD),
+        &[
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--model",
+            "gpt-5",
+        ],
+    );
     let returned = launch
         .terminal_recipe_with_permission_mode(Some("readOnly"))
         .unwrap();
@@ -887,6 +893,16 @@ fn a_codex_chat_refuses_a_terminal_that_differs_in_more_than_permissions() {
     ] {
         assert!(!launch.resumes_in_terminal(&wrong), "{wrong:?}");
     }
+}
+
+/// Released versions refuse a whole update checkpoint holding a launch they
+/// have no resume for, so this one offers none for Codex's other name for the
+/// switch either.
+#[test]
+fn a_codex_launch_by_the_switchs_other_name_has_no_resume() {
+    let launch = codex_launch(Some(CODEX_THREAD), &["--yolo"]);
+    assert_eq!(launch.terminal_recipe(), None);
+    assert!(launch.terminal_recipe_with_permission_mode(None).is_err());
 }
 
 /// A new thread has no permissions of its own for Codex to restore.
