@@ -2412,6 +2412,7 @@ impl Cagents {
     }
 
     /// [`Self::tab_strip_geometry_in`] the strip as it was last laid out.
+    #[cfg(test)]
     fn tab_strip_geometry(&self) -> (f32, f32) {
         self.tab_strip_geometry_in(self.last_tab_strip_width())
     }
