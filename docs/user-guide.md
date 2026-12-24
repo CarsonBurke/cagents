@@ -1777,7 +1777,7 @@ or run on the account whose usage resets soonest.
 
 **New command…** and **Manage commands** in the palette open the **Commands**
 view of the Automations pane. There you write a command's name, instructions
-and what it runs on, and choose its providers in order of preference, each
+and what it runs on, and choose its agents in order of preference, each
 with its own model, reasoning effort and permissions. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead.
