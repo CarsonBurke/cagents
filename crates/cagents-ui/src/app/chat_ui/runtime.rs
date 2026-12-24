@@ -1220,6 +1220,10 @@ impl Runtime {
                     }
                     self.taken_back.push(recall.message.id);
                 }
+                // The same answer withdrew the offer to remove any.
+                Some(_) if listed && !snapshot.capabilities.queue_remove => {
+                    kept = Some(recall.unsupported(label));
+                }
                 Some(_) => kept = Some(recall.refused(label, listed, None)),
                 None if listed => self.recalling.push(recall),
                 // Gone without an answer: the agent started on it, unless
@@ -1228,9 +1232,8 @@ impl Runtime {
                 None => kept = Some(recall.refused(label, false, None)),
             }
         }
-        // Said of the draft as any message that did come back left it.
         if let Some(kept) = kept {
-            self.note_attempt(kept);
+            self.note_waiting_message(kept);
         }
         // Once every message of a batch has been answered, where the rest
         // would go no longer matters.
@@ -1922,6 +1925,7 @@ impl Runtime {
             mode_to_remember: None,
             branch_picker: false,
             schedule_stops: Vec::new(),
+            stopped_turn: None,
             schedule_shown: None,
             changes: changes::State::default(),
             logical_prose: logical_prose::State::default(),

@@ -3486,6 +3486,29 @@ fn provider_drops(
     });
 }
 
+/// A version of the provider with no way to give a message back says so with
+/// its refusal, which withdraws the offer.
+#[test]
+fn a_take_back_this_version_cannot_do_is_not_called_a_failed_try() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) =
+        provider_queue(&mut app, vec![provider_message("a", "Then the docs.")]);
+    let _ = app.handle_chat_ui(Action::TakeBackQueued(
+        target,
+        Some(QueueEntry::Provider("a".into())),
+    ));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.capabilities.queue_remove = false;
+    });
+    provider_drops(&mut app, target, &handle, "a", Some(false));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some(
+            "This version of Codex can't give queued messages back, so that one will still be sent."
+        )
+    );
+}
+
 /// A message already with the agent, as Antigravity lists one steered into
 /// its turn until it reads it, cannot be taken back, moved, removed or sent
 /// again, and only the rest of the queue goes early.
@@ -41459,7 +41482,7 @@ fn removing_a_message_that_has_left_the_queue_says_so() {
     drop(app.handle_chat_ui(Action::RemoveQueued(target, QueueEntry::Local(7))));
     assert_eq!(
         chat_runtime(&app, card).composer_note(),
-        Some("That message has already been sent, so it can't be removed.")
+        Some("That message has left the queue, so it can't be removed.")
     );
 }
 
@@ -41480,7 +41503,7 @@ fn a_picker_shortcut_the_pane_cannot_answer_says_why() {
         ),
         (
             GlobalShortcut::ChatAccount,
-            "This chat's account can't be changed from here.",
+            "To use another, start a new chat on it.",
         ),
     ] {
         drop(app.open_chat_control(shortcut));

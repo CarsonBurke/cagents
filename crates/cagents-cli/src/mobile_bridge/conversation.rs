@@ -1422,9 +1422,7 @@ pub fn refused(error: &ProtocolError) -> api::Error {
 /// refusal would be asked for twice.
 fn not_done(error: &ProtocolError) -> api::Error {
     let unknown = error.code == ProtocolErrorCode::TerminalUnavailable
-        && (error.message == chat::failure::COMMAND_UNACKNOWLEDGED
-            || chat::failure::DeliveryOutcome::parse(&error.message)
-                .is_some_and(|outcome| outcome.unknown));
+        && chat::failure::unacknowledged(&error.message);
     if unknown {
         outcome_unknown()
     } else {
