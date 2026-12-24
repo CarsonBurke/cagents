@@ -2625,6 +2625,12 @@ impl Cagents {
         {
             return Task::none();
         }
+        if runtime.goes_to_own_message() {
+            return self.go_on_to_own_message(target);
+        }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
         let scroll = runtime.settled_history_scroll();
         let edge = runtime.scroll_memory.edge(None);
         // A hidden pane with follow-ups still receives updates. Otherwise

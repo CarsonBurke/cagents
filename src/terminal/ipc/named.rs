@@ -2256,6 +2256,7 @@ mod tests {
             retry: false,
             known: Some("item".into()),
             words: false,
+            message: None,
         });
         let framed =
             NamedEnvelope::new(319, 46, proof.clone(), ChatFind::CAPABILITY, &newest).unwrap();
