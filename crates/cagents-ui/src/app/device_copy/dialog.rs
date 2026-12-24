@@ -89,14 +89,15 @@ impl Cagents {
         let Some(copy) = self.external_opens.device_copies.get(&id) else {
             return Task::none();
         };
-        // A copy that isn't text says so in the comparison's place.
-        let (State::Conflict(device), Change::Text(local)) = (&copy.state, &copy.local) else {
+        // Versions that aren't both text say so in the comparison's place.
+        let Some((before, after)) = copy
+            .versions()
+            .map(|(device, local)| (device.to_owned(), local.to_owned()))
+        else {
             return Task::none();
         };
         let read = NEXT_READ.fetch_add(1, Ordering::Relaxed);
         comparison.read = read;
-        let before = device.text.clone();
-        let after = local.clone();
         let before_label = format!("{}'s version", copy.record.device);
         let path = copy.record.path.clone();
         let theme = self.settings.syntax_theme();
@@ -330,17 +331,17 @@ impl Cagents {
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
         let width = size.width.min(patch::MAX_WIDTH);
         let body_width = (width - 2.0 * space::L - design::SCROLLBAR_GUTTER).max(1.0);
-        let body: Element<'_, Message> = match (&copy.local, &comparison.prepared) {
-            (Change::Text(_), Some(prepared)) => prepared.view(
+        let body: Element<'_, Message> = match (copy.versions(), &comparison.prepared) {
+            (Some(_), Some(prepared)) => prepared.view(
                 &comparison.view,
                 body_width,
                 self.settings.syntax_theme(),
                 patch_view::Sides::Versions,
                 |event| Message::DeviceCopy(Event::CompareView(event)),
             ),
-            (Change::Text(_), None) => design::body("Comparing the two versions…").into(),
-            (_, _) => design::body(
-                "This computer's copy no longer holds text, so the versions can't be compared.",
+            (Some(_), None) => design::body("Comparing the two versions…").into(),
+            (None, _) => design::body(
+                "The two versions aren't both text any longer, so they can't be compared.",
             )
             .into(),
         };
@@ -442,8 +443,7 @@ impl Cagents {
                     .width(Length::Fill)
                     .into(),
                 ];
-                if matches!(copy.state, State::Conflict(_)) && matches!(copy.local, Change::Text(_))
-                {
+                if copy.versions().is_some() {
                     row.push(
                         crate::ui_controls::button::secondary("Compare")
                             .name(format!(
@@ -608,10 +608,10 @@ mod tests {
         std::fs::write(&test.copy, local).unwrap();
         drop(app.update(Message::DeviceCopy(Event::Changed(
             id,
-            Change::Text(local.into()),
+            Change::Holds(local.into()),
         ))));
         let theirs = Base {
-            text: theirs.into(),
+            content: theirs.into(),
             revision: crate::fs_safety::FileRevision::of(
                 &tempfile::tempfile_in("/var/tmp").unwrap(),
             )
@@ -644,7 +644,10 @@ mod tests {
 
         round(
             &mut app,
-            Message::DeviceCopy(Event::Changed(id, Change::Text("one\nmine\nmore\n".into()))),
+            Message::DeviceCopy(Event::Changed(
+                id,
+                Change::Holds("one\nmine\nmore\n".into()),
+            )),
         )
         .await;
         assert_eq!(counts(&app), Some((2, 1)), "compared again");
@@ -664,7 +667,7 @@ mod tests {
         round(&mut app, Message::DeviceCopy(Event::Compare(id))).await;
         round(
             &mut app,
-            Message::DeviceCopy(Event::Changed(id, Change::Text("one\ntheirs\n".into()))),
+            Message::DeviceCopy(Event::Changed(id, Change::Holds("one\ntheirs\n".into()))),
         )
         .await;
         assert!(!app.device_ui.open);
@@ -705,7 +708,7 @@ mod tests {
         round(&mut app, Message::DeviceCopy(Event::Compare(other))).await;
         round(
             &mut app,
-            Message::DeviceCopy(Event::Changed(other, Change::Text("one\ntheirs\n".into()))),
+            Message::DeviceCopy(Event::Changed(other, Change::Holds("one\ntheirs\n".into()))),
         )
         .await;
         assert!(app.device_ui.comparison.is_none());

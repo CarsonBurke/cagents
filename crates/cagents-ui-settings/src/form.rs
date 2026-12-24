@@ -513,8 +513,8 @@ impl SettingsField {
             Self::ShortcutReviewNextFile => "Next reviewed file",
             Self::ShortcutReviewPreviousFile => "Previous reviewed file",
             Self::ShortcutReviewNextUnviewed => "Next unviewed file",
-            Self::ShortcutReviewNextChange => "Next changed hunk",
-            Self::ShortcutReviewPreviousChange => "Previous changed hunk",
+            Self::ShortcutReviewNextChange => "Next change, then next file",
+            Self::ShortcutReviewPreviousChange => "Previous change, then previous file",
         }
     }
 

@@ -1245,6 +1245,18 @@ impl Cagents {
             Some(workspace_widget::GlobalShortcut::QuickChat) => {
                 (self.open_quick_chat(), self.palette_projection())
             }
+            // Held down it would go on through files nobody has read.
+            Some(
+                command @ (workspace_widget::GlobalShortcut::ReviewNextChange
+                | workspace_widget::GlobalShortcut::ReviewPreviousChange),
+            ) if matches!(event, keyboard::Event::KeyPressed { repeat: true, .. })
+                && self.workspace.focused().is_some_and(|card| {
+                    let forward = command == workspace_widget::GlobalShortcut::ReviewNextChange;
+                    self.file_past_changes(card, forward).is_some()
+                }) =>
+            {
+                (Task::none(), Projection::Unchanged)
+            }
             Some(command) => {
                 let modifiers = match event {
                     keyboard::Event::KeyPressed { modifiers, .. } => modifiers,

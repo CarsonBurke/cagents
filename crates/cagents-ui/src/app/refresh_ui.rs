@@ -1494,9 +1494,7 @@ mod tests {
             CardKind::Terminal(terminal) => terminal,
             _ => unreachable!("test terminal card has a terminal session"),
         };
-        app.terminal_recovery
-            .pending_handoffs
-            .insert(terminal.id, terminal);
+        app.terminal_recovery.owe_handoff(&terminal);
         app.sync_refresh_reconciliation_deadline();
         assert_ne!(app.refresh_subscription().units(), 0);
     }

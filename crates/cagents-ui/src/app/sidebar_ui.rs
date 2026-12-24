@@ -682,7 +682,7 @@ impl Cagents {
                 else {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "This project isn't connected to a GitHub repository you're signed in to.",
+                        self.github_missing(project_id),
                     ));
                     return ControlFlow::Break(Task::none());
                 };
@@ -788,8 +788,9 @@ impl Cagents {
             SidebarAction::CloseCommit { key } => {
                 if self.source_control_is_active(&key) {
                     self.history_ui.cancel();
+                    let reading = self.reads_open_commit(&key);
                     if let Some(source) = self.source_control_model_mut(&key) {
-                        source.commit_changes = None;
+                        source.close_commit(reading);
                     }
                 }
                 Task::none()

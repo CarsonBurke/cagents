@@ -45003,3 +45003,55 @@ fn an_opened_step_is_drawn_again_once_its_colours_are_read() {
     app.chat_runtime_mut(target).unwrap().retarget(moved);
     assert!(colours(&app).is_some());
 }
+
+/// Switching a chat to its terminal ends its turn, so one that is working
+/// asks first. An idle chat, and a Codex thread, which goes on in its
+/// terminal, switch at once.
+#[test]
+fn switching_a_working_chat_to_its_terminal_asks_before_ending_its_turn() {
+    let returning = |app: &Cagents, card: CardId| {
+        matches!(app.chat_ui.phases.get(&card), Some(Phase::Returning { .. }))
+    };
+    let app = || crate::app::tests::context_inspector_test_app(false);
+
+    let mut asked = app();
+    let card = working_chat(&mut asked, KNOWN_THREAD);
+    drop(asked.update(Message::ChatUi(Action::Switch(card))));
+    assert!(asked.chat_close_dialog_visible());
+    assert!(!returning(&asked, card));
+    drop(asked.update(Message::CancelChatClose));
+    assert!(!asked.chat_close_dialog_visible());
+    assert!(!returning(&asked, card), "it stays in chat");
+    drop(asked.update(Message::ChatUi(Action::Switch(card))));
+    drop(asked.update(Message::ConfirmChatClose));
+    assert!(!asked.chat_close_dialog_visible());
+    assert!(returning(&asked, card));
+
+    let mut idle = app();
+    let card = live_chat_for_provider(&mut idle, Provider::Claude, Some(KNOWN_THREAD));
+    drop(idle.update(Message::ChatUi(Action::Switch(card))));
+    assert!(!idle.chat_close_dialog_visible());
+    assert!(returning(&idle, card));
+
+    let mut codex = app();
+    let card = live_chat_for_provider(&mut codex, Provider::Codex, Some(KNOWN_THREAD));
+    let handle = chat_runtime(&codex, card).handle().unwrap();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.busy = true;
+    handle.publish_snapshot_for_test(snapshot);
+    drop(codex.update(Message::ChatUi(Action::Switch(card))));
+    assert!(!codex.chat_close_dialog_visible());
+    assert!(returning(&codex, card));
+
+    // Out of the daemon's reach it can't be handed over, and nobody can say
+    // whether its turn is still running.
+    let mut lost = app();
+    let card = live_chat_for_provider(&mut lost, Provider::Codex, Some(KNOWN_THREAD));
+    let target = chat_runtime(&lost, card).target;
+    lost.chat_runtime_mut(target).unwrap().disconnected = true;
+    drop(lost.chat_connection_lost(card, std::time::Instant::now()));
+    assert!(lost.chat_out_of_reach(card));
+    drop(lost.update(Message::ChatUi(Action::Switch(card))));
+    assert!(lost.chat_close_dialog_visible());
+    assert!(!returning(&lost, card));
+}

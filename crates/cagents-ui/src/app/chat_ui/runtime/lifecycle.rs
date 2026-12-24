@@ -643,6 +643,14 @@ impl Runtime {
     pub(in crate::app) fn connected(&self) -> bool {
         self.handle().is_some() && !self.disconnected
     }
+    /// Whether the daemon can hand this chat to its exact terminal: it is
+    /// connected, and the provider has named its session.
+    pub(in crate::app) fn connected_and_named(&self) -> bool {
+        self.connected()
+            && self
+                .handle()
+                .is_some_and(|handle| handle.snapshot().session_id.is_some())
+    }
     /// Whether a message of this window's is on its way to the provider, so
     /// that ending the conversation now would lose it. One that waits here
     /// for its turn is not: it is kept with the chat.

@@ -67,7 +67,9 @@ internal fun DecisionOverList(vm: MainViewModel, session: String, snackbar: Snac
     val decisions = rememberDecisionSheetState(session, request = view.leadingRequest)
     val requests = conversation?.state?.requests.orEmpty()
     LaunchedEffect(requests.map { it.id }, view.leadingRequest) { decisions.keepInFront(requests, view.leadingRequest) }
-    val blocked = view.conversation?.ended != null || conversation?.state?.let { it.exited || it.readOnly != null } == true
+    // Not on what is stale: it may take answers again since.
+    val blocked = view.conversation?.ended != null ||
+        conversation?.takeUnless { it.stale }?.state?.let { it.exited || it.readOnly != null } == true
     LaunchedEffect(conversation != null, conversation?.stale, requests.isEmpty(), blocked) {
         when {
             // Its conversation says why it can't be answered.
