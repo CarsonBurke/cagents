@@ -14,7 +14,7 @@ use crate::{
     worktree_content::SNAPSHOT_REFS,
 };
 
-use super::branch::git_command;
+use super::branch::{git_command, git_read_command};
 
 /// Checking out a large repository takes minutes on a slow disk. All steps
 /// together end within [`crate::worktree_deletion::DEADLINE`], so the person
@@ -60,7 +60,7 @@ fn read(
     cancellation: &CancellationToken,
 ) -> Result<String, String> {
     run(
-        git_command(repository)
+        git_read_command(repository)
             .args(arguments)
             .output_limits(64 * 1024, 64 * 1024),
         cancellation,
@@ -280,7 +280,7 @@ fn undo(repository: &Path, origin: &Origin) -> Result<(), String> {
     let cancellation = CancellationToken::new();
     const SHOW_NEW: [&str; 2] = ["-c", "status.showUntrackedFiles=all"];
     let status = run(
-        git_command(path)
+        git_read_command(path)
             .args(SHOW_NEW)
             .args(["status", "--porcelain", "--ignored"]),
         &cancellation,
