@@ -26,11 +26,6 @@ const FIRST_MESSAGE_NAME_CHARS: usize = 60;
 pub(super) struct ChatCloseConfirm {
     card: CardId,
     session: TerminalId,
-    /// False when this window cannot tell, as while it is still attaching.
-    certain: bool,
-    /// What its agent has going in the background, where that is all that
-    /// goes on, and whether the agent itself has finished.
-    background: Option<(String, bool)>,
     /// Decided when the question opens, so the answer it starts on doesn't
     /// change under the person reading it.
     question: dialog_ui::Question,
@@ -105,32 +100,25 @@ impl Cagents {
         self.ask_before_chat_close(card)
     }
 
-    /// What a close of this card would ask, about which conversation, and
-    /// whether this window is sure it is working. A close that loses a first
-    /// message is asked about whatever the stop-question setting says: that
-    /// setting governs stopping work, not losing text.
-    fn chat_close_would_ask(
-        &self,
-        card: CardId,
-    ) -> Option<(dialog_ui::Question, TerminalId, bool)> {
+    /// What a close of this card would ask, and about which conversation. A
+    /// close that loses a first message is asked about whatever the
+    /// stop-question setting says: that setting governs stopping work, not
+    /// losing text.
+    fn chat_close_would_ask(&self, card: CardId) -> Option<(dialog_ui::Question, TerminalId)> {
         if let Some(session) = self.blocked_draft_discard(card) {
-            return Some((dialog_ui::Question::DiscardUnsentMessage, session, true));
+            return Some((dialog_ui::Question::DiscardUnsentMessage, session));
         }
-        let (session, certain) = self.chat_working_session(card)?;
+        let (session, _) = self.chat_working_session(card)?;
         if self.chat_first_message_on_its_way(card).is_some() {
-            Some((
-                dialog_ui::Question::StopSendingFirstMessage,
-                session,
-                certain,
-            ))
+            Some((dialog_ui::Question::StopSendingFirstMessage, session))
         } else {
             self.asks(QUESTION)
-                .then_some((dialog_ui::Question::StopWorkingChat, session, certain))
+                .then_some((dialog_ui::Question::StopWorkingChat, session))
         }
     }
 
     pub(super) fn ask_before_chat_close(&mut self, card: CardId) -> Option<Task<Message>> {
-        let (question, session, certain) = self.chat_close_would_ask(card)?;
+        let (question, session) = self.chat_close_would_ask(card)?;
         if !self.prepare_shared_removal(card) {
             return Some(Task::none());
         }
@@ -139,8 +127,6 @@ impl Cagents {
         self.dialogs.chat_close_confirm = Some(ChatCloseConfirm {
             card,
             session,
-            certain,
-            background: self.chat_background_sentence(card),
             question,
             keeps_unsent,
             restore_card: self.workspace.focused(),
@@ -268,11 +254,16 @@ impl Cagents {
             intent.question
         });
         let discard_draft = question == dialog_ui::Question::DiscardUnsentMessage;
-        // A finished agent has nothing to stop but what it left running.
+        // Read as the dialog is drawn, since the turn may end, or stop on a
+        // question, while the person decides.
+        let working = intent.and_then(|intent| self.chat_working_session(intent.card));
+        let asks_person = intent.is_some_and(|intent| self.chat_waits_on_person(intent.card));
         let background = intent
             .filter(|_| question == dialog_ui::Question::StopWorkingChat)
-            .and_then(|intent| intent.background.as_ref());
-        let finished = background.is_some_and(|(_, finished)| *finished);
+            .and_then(|intent| self.chat_background_sentence(intent.card));
+        let settled = question == dialog_ui::Question::StopWorkingChat && working.is_none();
+        // A finished agent has nothing to stop but what it left running.
+        let finished = settled || background.as_ref().is_some_and(|(_, finished)| *finished);
         let verb = if finished { "End" } else { "Stop" };
         let title = if discard_draft {
             "Discard this message?".to_owned()
@@ -289,10 +280,20 @@ impl Cagents {
         } else if let Some((sentence, _)) = background {
             format!("{sentence}. Ending this chat stops that too, and closes it in every window.")
                 .into()
-        } else if intent.is_some_and(|intent| intent.certain) {
-            "It is still working. Closing it stops it and closes it in every window.".into()
         } else {
-            "It may still be working. Closing it stops it and closes it in every window.".into()
+            match working {
+                Some(_) if asks_person => {
+                    "It is waiting for your answer. Closing it stops it and closes it in every window."
+                }
+                Some((_, true)) => {
+                    "It is still working. Closing it stops it and closes it in every window."
+                }
+                Some((_, false)) => {
+                    "It may still be working. Closing it stops it and closes it in every window."
+                }
+                None => "Closing it closes it in every window.",
+            }
+            .into()
         };
         // What isn't lost, the reader should know where to find.
         let kept = intent
@@ -335,6 +336,8 @@ impl Cagents {
                     .on_press(Message::CancelChatClose),
                     crate::ui_controls::button::destructive(if discard_draft {
                         "Discard"
+                    } else if settled {
+                        "Close"
                     } else {
                         "Stop and close"
                     })

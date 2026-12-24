@@ -165,8 +165,7 @@ const PROJECT_UNREAD: &str = "Its project can't be read. See the Candidates list
 const GITHUB_UNREAD: &str = "Its pull request can't be read from GitHub";
 const CHAT_WORKS: &str = "Waits for an agent already working in its worktree";
 const CHAT_ASKS: &str = "Waits for an agent in its worktree that needs you";
-const AUTOMATION_BLOCKED: &str =
-    "Its automation stopped at an interrupted run. See to that run in Automations";
+const AUTOMATION_BLOCKED: &str = "Its automation stopped and needs you. Automations says why";
 /// What may keep an item waiting where an automation would take it.
 const WAITS: [&str; 7] = [
     PROJECT_CLOSED,

@@ -127,7 +127,7 @@ impl State {
 
     /// Whether what follows an open is about the pull request that opened,
     /// rather than one which a write under way kept open instead.
-    fn is_on(&self, number: u64) -> bool {
+    pub fn is_on(&self, number: u64) -> bool {
         self.subject().is_some_and(|(_, open)| open == number)
     }
 

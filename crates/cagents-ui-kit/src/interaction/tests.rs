@@ -677,6 +677,11 @@ enum Step {
     Focus(bool),
     /// A key is pressed and released, after focus has moved.
     Key(cosmic::iced::keyboard::key::Named),
+    /// The same with modifiers held for the press and let go before the key.
+    Chord(
+        cosmic::iced::keyboard::Modifiers,
+        cosmic::iced::keyboard::key::Named,
+    ),
     /// A key that types this text is pressed and released.
     Text(&'static str),
     /// The pointer moves this far, away from the control.
@@ -729,9 +734,13 @@ fn focus_tip_on(mut element: Element<'_, u8>, steps: &[Step]) -> bool {
                 );
                 Vec::new()
             }
-            Step::Key(_) | Step::Text(_) => {
+            Step::Key(_) | Step::Chord(..) | Step::Text(_) => {
+                let modifiers = match step {
+                    Step::Chord(modifiers, _) => *modifiers,
+                    _ => Modifiers::empty(),
+                };
                 let key = match step {
-                    Step::Key(named) => Key::Named(*named),
+                    Step::Key(named) | Step::Chord(_, named) => Key::Named(*named),
                     Step::Text(text) => Key::Character((*text).into()),
                     _ => unreachable!(),
                 };
@@ -743,7 +752,7 @@ fn focus_tip_on(mut element: Element<'_, u8>, steps: &[Step]) -> bool {
                             keyboard::key::NativeCode::Unidentified,
                         ),
                         location: Location::Standard,
-                        modifiers: Modifiers::empty(),
+                        modifiers,
                         text: None,
                         repeat: false,
                     }),
@@ -819,7 +828,7 @@ fn focus_tip_on(mut element: Element<'_, u8>, steps: &[Step]) -> bool {
 #[test]
 fn keyboard_focus_shows_a_controls_tooltip() {
     use Step::{Focus, Frame, Key, Pointer, Window};
-    use cosmic::iced::keyboard::key::Named;
+    use cosmic::iced::keyboard::{Modifiers, key::Named};
     let settled = || Frame(Duration::ZERO);
     let late = || Frame(2 * FOCUS_TIP_DELAY);
     let later = || Frame(4 * FOCUS_TIP_DELAY);
@@ -847,6 +856,26 @@ fn keyboard_focus_shows_a_controls_tooltip() {
     assert!(
         !focus_tip(&[Key(Named::Escape), Focus(true), settled(), late()]),
         "Escape that returns focus here shows nothing"
+    );
+    for modifiers in [Modifiers::ALT, Modifiers::CTRL, Modifiers::LOGO] {
+        assert!(
+            !focus_tip(&[
+                Step::Chord(modifiers, Named::PageDown),
+                Focus(true),
+                settled(),
+                late()
+            ]),
+            "a shortcut that opens a pane shows no tip on the control it focuses"
+        );
+    }
+    assert!(
+        focus_tip(&[
+            Step::Chord(Modifiers::SHIFT, Named::Tab),
+            Focus(true),
+            settled(),
+            late()
+        ]),
+        "Shift+Tab onto a control shows its tip"
     );
     assert!(
         !after_tab(vec![Key(Named::Tab), Focus(false), settled(), late()]),
@@ -4405,4 +4434,23 @@ fn a_key_is_taken_from_a_named_control_that_is_cut_off() {
     assert!(!taken(400.0, 390.0, wide, named.clone()), "scrolled to");
     assert!(taken(0.0, 0.0, narrow, named.clone()), "past the pane");
     assert!(!taken(0.0, 0.0, narrow, Id::new("other")), "not asked for");
+}
+
+/// Option types characters on macOS, such as `@` on a German keyboard; Alt
+/// makes a chord everywhere else.
+#[test]
+fn option_types_on_macos_and_alt_is_a_chord_elsewhere() {
+    use cosmic::iced::keyboard::Modifiers as Held;
+    for (held, macos, linux) in [
+        (Held::empty(), false, false),
+        (Held::SHIFT, false, false),
+        (Held::ALT, false, true),
+        (Held::ALT | Held::SHIFT, false, true),
+        (Held::CTRL, true, true),
+        (Held::LOGO, true, true),
+        (Held::ALT | Held::LOGO, true, true),
+    ] {
+        assert_eq!(super::chord_held(held, true), macos, "{held:?} on macOS");
+        assert_eq!(super::chord_held(held, false), linux, "{held:?} on Linux");
+    }
 }

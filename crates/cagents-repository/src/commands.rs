@@ -127,6 +127,15 @@ fn validate_repository(repository: &GitHubRepoKey) -> Result<(), String> {
     Ok(())
 }
 
+/// What GitHub says about a [`Subject`].
+pub struct SubjectContext {
+    pub text: UntrustedContext,
+    /// Whether the branch is in the pull request's own repository, whose
+    /// checkouts can have it. A fork's author names theirs as they like, so
+    /// one of the same name here is something else.
+    pub own_branch: bool,
+}
+
 #[derive(Serialize)]
 pub struct UntrustedContext {
     #[serde(skip_serializing_if = "Option::is_none")]

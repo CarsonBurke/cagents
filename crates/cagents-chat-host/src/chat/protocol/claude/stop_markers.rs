@@ -39,7 +39,7 @@ impl Carriers {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Receipt {
     pub(super) id: String,
     /// Newest first, with the opening prompt as a fallback when the last

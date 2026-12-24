@@ -31,8 +31,9 @@ cagents account info --provider codex --json
 cagents account info codex/system --refresh --json
 ```
 
-`account list` gives one row per account with its plan, what is left of the
-window that limits it most, and when that window resets. `account info` gives
+`account list` gives one row per active account, and `--archived` adds the
+archived ones, each marked as such. A row has the account's plan, what is left
+of the window that limits it most, and when that window resets. `account info` gives
 every window, reset inventory and extra usage. Both read account registry
 metadata and the usage observations the selected daemon already has. Neither
 signs in, inspects credential files, starts a provider chat, or probes

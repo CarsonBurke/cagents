@@ -17,7 +17,7 @@ use std::{
     collections::HashMap,
     fmt::Write as _,
     future::Future,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
+    net::{Ipv4Addr, Ipv6Addr, TcpListener},
     sync::{
         LazyLock,
         atomic::{AtomicBool, Ordering},
@@ -148,10 +148,10 @@ fn listen(wanted: u16) -> io::Result<(u16, Vec<TcpListener>)> {
     /// A port free on one address and not on the other is rare.
     const TRIES: usize = 8;
     let both = |port| {
-        let four = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
+        let four = cagents_os::loopback::listen((Ipv4Addr::LOCALHOST, port).into())?;
         let port = four.local_addr()?.port();
         let mut listeners = vec![four];
-        match TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))) {
+        match cagents_os::loopback::listen((Ipv6Addr::LOCALHOST, port).into()) {
             Ok(six) => listeners.push(six),
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Err(error),
             // This computer has no IPv6 loopback, so nothing else is there.
@@ -467,6 +467,20 @@ mod tests {
         let named = open(&device, &url(&format!("http://localhost:{there}/"))).unwrap();
         assert_eq!(named.url.as_str(), format!("http://localhost:{here}/"));
         assert!(named.carry.is_none(), "by either name");
+    }
+
+    /// Development servers often listen on every address. Taking the loopback
+    /// one from under them would send their visitors to the device.
+    #[test]
+    fn a_server_on_every_address_here_moves_the_link() {
+        let mut everywhere = vec![TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap()];
+        // Without IPv6 here there is only the first.
+        everywhere.extend(TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)));
+        for server in everywhere {
+            let port = server.local_addr().unwrap().port();
+            let (here, _listeners) = listen(port).unwrap();
+            assert_ne!(here, port, "{server:?}");
+        }
     }
 
     async fn answer(device_says: &[u8], ssh_says: &[u8]) -> String {

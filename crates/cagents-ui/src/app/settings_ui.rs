@@ -747,6 +747,7 @@ impl Cagents {
                     .into_iter()
                     .map(|provider| (provider, self.account_ui.provider_settings_status(provider)))
                     .collect(),
+                project_trust: self.project_trust_answers(),
                 updates: self.update_summary(),
                 browser_frames,
                 testing_notification: self.notification_ui.testing,
@@ -765,6 +766,7 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::SettingsSearchChanged(query) => Message::SettingsSearchChanged(query),
         Action::SelectConflictLayout(layout) => Message::SelectConflictLayout(layout),
         Action::SettingsChanged { field, value } => Message::SettingsChanged { field, value },
+        Action::TrustProject { project, trusted } => Message::TrustProject { project, trusted },
         Action::SettingsDraftChanged { field, value } => {
             Message::SettingsDraftChanged { field, value }
         }

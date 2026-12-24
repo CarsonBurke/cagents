@@ -138,7 +138,18 @@ impl Runtime {
     }
 
     /// Moves to the next sent prompt, or restores the unsent draft after the newest.
+    ///
+    /// What a device is still being sent, or didn't receive, has no place in
+    /// a sent prompt, and would be lost with the draft it was going into.
     pub(super) fn recall(&mut self, older: bool) {
+        let (can_go_older, can_go_newer) = self.history_navigation();
+        if self.attachment_inserts.owes_device() && if older { can_go_older } else { can_go_newer }
+        {
+            self.note_attempt(
+                "Finish sending this draft's attachments, or discard them, to recall earlier messages.",
+            );
+            return;
+        }
         self.keep_recalled_submission();
         match self.history.step(older, || Draft {
             editor: EditorDraft {

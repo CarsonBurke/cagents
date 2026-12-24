@@ -139,12 +139,16 @@ class ReadTests(unittest.TestCase):
             "test-sentinel-search-v1": {"body": {"items": []}},
             "github-rust-sentinel-search-v1": {"body": {"items": [{"number": 9098, "title": reader.GITHUB_TITLE, "author_association": "OWNER"}]}},
             "github-rust-sentinel-v1": {"body": {"number": 9098, "title": reader.GITHUB_TITLE, "state": "open",
-                                                 "body": "- host: failed\n"}}}
+                                                 "body": "- host: failed\n"}},
+            "github-compile-sentinel-search-v1": {"body": {"items": [{"number": 9099, "title": reader.COMPILE_TITLE, "author_association": "OWNER"}]}},
+            "github-compile-sentinel-v1": {"body": {"number": 9099, "title": reader.COMPILE_TITLE, "state": "open",
+                                                    "body": "- ui: failed\n"}}}
         with patch("builtins.print") as printed:
             self.assertEqual(reader.main(["-R", "o/r"]), 0)
         report = json.loads(printed.call_args.args[0])
         self.assertIsNone(report["issue"])
         self.assertEqual((report["github"]["issue"], report["github"]["snapshot"]["red_lanes"]), (9098, ["host"]))
+        self.assertEqual((report["github_compile"]["issue"], report["github_compile"]["snapshot"]["red_lanes"]), (9099, ["ui"]))
 
 
 if __name__ == "__main__":

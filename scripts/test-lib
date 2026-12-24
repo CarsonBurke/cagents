@@ -89,9 +89,9 @@ LANES = {
     "ui-terminal": _lane("cagents-ui-terminal"),
 }
 # The mise lane each is checked in with --clippy: built only under cfg(test),
-# an item only tests use looks used, so once the tests pass the lane's library,
-# binaries and examples are checked as main's build check does. The lane tasks
-# check the same before review, so an iteration need not. mise.toml's [vars] define
+# or with test code's features, an item only tests may use looks usable, so once
+# the tests pass the lane's libraries and executables are checked as they ship.
+# The lane tasks check the same before review, so an iteration need not. mise.toml's [vars] define
 # the lanes. The transcript's leaves are checked alone, as main's `transcript`
 # lane is, so an edit to them is not followed by a check of the application.
 CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "os": "cli", "os-host": "host", "os-ui": "ui", "repository": "cli", "repository-host": "host", "host": "host", "chat-host": "host", "terminal-host": "host", "source-control": "host", "source-control-ui": "ui", "conversation-history": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
@@ -230,8 +230,8 @@ def parser_for(runner):
     else:
         parser.add_argument("--profile", help="Cargo profile (default: Cargo's test profile)")
         parser.add_argument("--clippy", action="store_true",
-                            help="once the tests pass, lint the lane's library, binaries and "
-                                 "examples, as main's build check does")
+                            help="once the tests pass, lint the lane's libraries and "
+                                 "executables as they ship")
     parser.add_argument("--test-threads", type=int, metavar="N")
     return parser
 
@@ -280,7 +280,7 @@ def main():
         sys.exit(status)
     lane = lane_manifest.lane_arguments(ROOT, [CHECKED_AS[args.lane]])[CHECKED_AS[args.lane]]
     sys.stdout.flush()
-    os.execv(ROOT / "scripts/cargo-lane", [str(ROOT / "scripts/cargo-lane"), "clippy", *lane, "--lib", "--bins", "--examples"])
+    os.execv(ROOT / "scripts/cargo-lane", [str(ROOT / "scripts/cargo-lane"), "clippy", *lane, "--lib", "--bins"])
 
 
 def terminal():

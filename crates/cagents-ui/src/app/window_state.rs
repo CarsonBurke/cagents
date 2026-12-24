@@ -226,6 +226,10 @@ pub(super) struct WindowView {
     pub(super) settings_search: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<crate::model::WorktreeId, String>,
+    /// Whether the person saw here that the disk is almost full, since it
+    /// last had room.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) saw_disk_is_full: bool,
     /// Absent from a window saved before it had a workspace.
     #[serde(default, skip_serializing_if = "slots::Slots::is_empty")]
     pub(super) slots: slots::Slots,
@@ -480,6 +484,9 @@ pub(super) struct PendingPanelOpen {
     /// Worktree-relative, exactly as the card's own file list names paths.
     pub(super) path: PathBuf,
     pub(super) ignored: bool,
+    /// The match of a search to show in it, and whether to give the editor
+    /// the keyboard.
+    pub(super) found: Option<(Box<crate::repository_widget::MatchTarget>, bool)>,
 }
 
 pub(super) struct DirtyRepositoryClose {

@@ -369,12 +369,12 @@ mod tests {
         delta(&mut state, "child", "same", " tail");
         assert!(state.text_copy_sources.children["child"][0].is_none());
         // The literal body can also be legitimate provider text: ownership is
-        // determined before trimming, never by matching a placeholder string.
+        // determined before trimming, never by matching the line that marks a gap.
         full(
             &mut state,
             "child",
             "same",
-            "[This large item is available in the provider transcript.]",
+            "a\n\u{22ef} The middle is not shown \u{22ef}\nb",
         );
         assert!(read(&state, &source(&state, "child", 0), 0).is_ok());
         full(&mut state, "child", "same", &"x".repeat(MAX_BYTES));
