@@ -3928,6 +3928,7 @@ fn a_pinned_conversation_goes_on_once_where_the_person_says() {
 
     chat.accounts.keep(work, UsageStatus::Limited, 1.0);
     chat.accounts.keep(personal, UsageStatus::Ok, 0.0);
+    chat.show(successor);
     chat.prompt(successor, "USAGE_LIMIT");
     eventually("the second account running out", || ran_out(&handle));
     chat.settled();
@@ -3965,7 +3966,9 @@ fn the_persons_move_waits_for_a_subagent_that_still_works() {
     chat.assert_refused(&chat.accounts.other, "A subagent is still working here");
     chat.assert_stays(1);
     std::fs::write(chat.root.join("subagent-release"), "").unwrap();
-    eventually("the subagent ending", || handle.is_idle());
+    eventually("the subagent ending", || {
+        handle.background_subagents().is_empty() && handle.is_idle()
+    });
     assert_eq!(
         chat.continue_on(chat.chat.id, &chat.accounts.other),
         Ok(ChatContinueOnReply::Continued)
