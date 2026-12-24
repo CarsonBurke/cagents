@@ -2616,6 +2616,9 @@ fn a_stopped_slash_command_that_fails_after_a_switch_is_an_earlier_chats() {
             )
             .unwrap();
         let id = &send.writes[0]["id"];
+        adapter
+            .receive(json!({"type":"response","command":"prompt","id":id,"success":true}))
+            .unwrap();
         let interrupt = adapter.command(Command::Interrupt).unwrap();
         adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
         assert_eq!(adapter.unresolved_legacy_slash.as_deref(), id.as_str());
