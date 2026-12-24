@@ -3,7 +3,7 @@
 
 use crate::process::{ProcessFailure, ProcessFailureKind};
 
-const NOT_ALLOWED: &str = "The account Git signs in with isn’t allowed to do that on the remote. If the project isn’t yours, fork it and push to your fork. Otherwise ask its owner for access.";
+const NOT_ALLOWED: &str = "The account Git signs in with can’t write to this project. If the project is yours, sign Git in again with an account or token that can write to it. If not, ask its owner for access, or push to a fork.";
 
 /// What to do about `failure`, when Git's own words for it don't say or say
 /// only for a terminal. `None` leaves them to speak.
@@ -19,7 +19,7 @@ pub fn git_remedy(failure: &ProcessFailure) -> Option<String> {
     locked(&lines)
         .or_else(|| verdict().find_map(|line| unidentified(line)))
         .or_else(|| verdict().find_map(|line| unauthorized(line)))
-        .or_else(|| verdict().find_map(|line| refused_access(line)))
+        .or_else(|| verdict().find_map(|line| refused_access(line, &lines)))
         .or_else(|| unreachable(&lines))
         .or_else(|| {
             verdict()
@@ -111,7 +111,7 @@ fn is_github(address: &str) -> bool {
 }
 
 /// What an HTTPS remote, or the way to it, turned down.
-fn refused_access(line: &str) -> Option<String> {
+fn refused_access(line: &str, lines: &[String]) -> Option<String> {
     if let Some(rest) = line.strip_prefix("fatal: Authentication failed for '") {
         let address = rest.strip_suffix('\'')?;
         let how = if is_github(address) {
@@ -127,13 +127,25 @@ fn refused_access(line: &str) -> Option<String> {
         .strip_prefix("fatal: unable to access '")?
         .split_once("': ")?;
     if why == "The requested URL returned error: 403" {
-        return Some(NOT_ALLOWED.to_owned());
+        // An archived project, single sign-on and others end in a 403 too, and
+        // say so in the remote's own words.
+        return lines
+            .iter()
+            .any(|line| line.strip_prefix("remote: ").is_some_and(denies_permission))
+            .then(|| NOT_ALLOWED.to_owned());
     }
     why.strip_prefix("Could not resolve host: ").map(offline)
 }
 
+/// Whether the remote says that the account signed in lacks the right.
+fn denies_permission(said: &str) -> bool {
+    said.starts_with("Permission to ") && said.contains(" denied to ")
+}
+
 fn offline(host: &str) -> String {
-    format!("This computer can’t find {host}. Check your internet connection, then try again.")
+    format!(
+        "Git couldn’t find {host}. Check the internet connection of the computer the project is on, then try again."
+    )
 }
 
 /// What SSH said right before Git gave up on it.
@@ -147,7 +159,7 @@ fn unreachable(lines: &[String]) -> Option<String> {
                 .to_owned(),
         );
     }
-    if said.starts_with("ERROR: Permission to ") && said.contains(" denied to ") {
+    if said.strip_prefix("ERROR: ").is_some_and(denies_permission) {
         return Some(NOT_ALLOWED.to_owned());
     }
     if let Some((host, _)) = said
@@ -302,13 +314,13 @@ mod tests {
             (
                 "remote: Permission to octo/app.git denied to dev.\n\
                  fatal: unable to access 'https://github.com/octo/app.git/': The requested URL returned error: 403",
-                "push to your fork",
+                "push to a fork",
             ),
             (
                 "ERROR: Permission to octo/app.git denied to dev.\n\
                  fatal: Could not read from remote repository.\n\n\
                  Please make sure you have the correct access rights\nand the repository exists.",
-                "push to your fork",
+                "push to a fork",
             ),
             (
                 "remote: Invalid username or token.\n\
@@ -321,16 +333,28 @@ mod tests {
             ),
             (
                 "fatal: unable to access 'https://github.com/octo/app.git/': Could not resolve host: github.com",
-                "can’t find github.com. Check your internet",
+                "couldn’t find github.com. Check the internet",
             ),
             (
                 "ssh: Could not resolve hostname github.com: Name or service not known\n\
                  fatal: Could not read from remote repository.",
-                "can’t find github.com. Check your internet",
+                "couldn’t find github.com. Check the internet",
             ),
         ] {
             let remedy = remedy(said).expect(said);
             assert!(remedy.contains(expected), "{remedy}");
+        }
+    }
+
+    #[test]
+    fn a_403_for_another_reason_keeps_the_remotes_words() {
+        let refused = "fatal: unable to access 'https://github.com/octo/app.git/': The requested URL returned error: 403";
+        assert_eq!(remedy(refused), None);
+        for said in [
+            "This repository was archived so it is read-only.",
+            "Write access to repository not granted.",
+        ] {
+            assert_eq!(remedy(&format!("remote: {said}\n{refused}")), None);
         }
     }
 
@@ -345,7 +369,8 @@ mod tests {
             "fatal: unable to auto-detect email address (got 'ci@host.(none)')",
             "fatal: could not read Username for 'https://git.example.com': terminal prompts disabled",
             "Host key verification failed.",
-            "fatal: unable to access 'https://github.com/octo/app.git/': The requested URL returned error: 403",
+            "remote: Permission to octo/app.git denied to dev.\n\
+             fatal: unable to access 'https://github.com/octo/app.git/': The requested URL returned error: 403",
         ] {
             let said = format!("{quoted}\n2 tests failed");
             assert_eq!(remedy(&said), None, "{said}");
