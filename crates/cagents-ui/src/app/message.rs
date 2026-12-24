@@ -778,6 +778,7 @@ pub enum Message {
     SidebarSelection(sidebar_selection_ui::Action),
     CandidatesSelection(candidates_selection_ui::Action),
     MergePullRequest(merge_pull_request::Action),
+    Steward(steward_ui::Action),
     BranchUi(branch_ui::Action),
     CommitUi(history_ui::Action),
     RefreshUi(refresh_ui::Action),

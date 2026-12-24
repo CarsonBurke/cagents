@@ -283,6 +283,22 @@ impl Drop for Broker {
     }
 }
 
+/// Starts an accepted run: in `directory`, the automation's own as it was just
+/// confirmed to be, unless the run is about work in another one, which is
+/// opened and checked as for any agent.
+fn dispatch_run(
+    host: &SharedHost,
+    definition: &crate::automations::Definition,
+    accepted: crate::agent_execution::Accepted,
+    directory: Arc<std::fs::File>,
+) -> Result<(), String> {
+    if accepted.agent.spec.target.directory == definition.agent.target.directory {
+        agent_execution::dispatch_accepted_in_directory(host, accepted, directory)
+    } else {
+        agent_execution::dispatch_accepted(host, accepted)
+    }
+}
+
 impl Handle {
     pub(super) fn wake(&self) {
         self.0.wake.notify();
@@ -295,7 +311,7 @@ impl Handle {
             let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
             let automation = registry.automation(id)?;
             let detail = registry.automation_run_detail(firing)?;
-            if automation.active_firing != Some(firing) || detail.firing.automation != id {
+            if !automation.holds(firing) || detail.firing.automation != id {
                 return Err("This firing no longer owns the automation".into());
             }
             detail
@@ -358,6 +374,9 @@ impl Handle {
                 }
                 crate::automations::When::PullRequestMerged { .. } => {
                     "This automation runs when a worktree's pull request merges, not by hand"
+                }
+                crate::automations::When::StewardQueue { .. } => {
+                    "This automation runs when something is in the steward queue, not by hand"
                 }
                 crate::automations::When::Schedule(_) => unreachable!(),
             }
@@ -446,6 +465,37 @@ impl Handle {
         execution_revision: u64,
         merge: &crate::automations::merges::Merge,
     ) -> Result<(), String> {
+        let trigger = merge.trigger(Uuid::new_v4());
+        self.fire_on_event(id, execution_revision, trigger, &merge.input())
+    }
+
+    /// Starts a run of `id`, an automation that works through the steward
+    /// queue, about the item waiting there as `attempt`. The caller, the
+    /// thread above, holds shared control admission.
+    pub(super) fn fire_on_steward(
+        &self,
+        id: Uuid,
+        execution_revision: u64,
+        attempt: Uuid,
+        work: &crate::candidates::steward::Work,
+    ) -> Result<(), String> {
+        let trigger = Trigger::StewardQueue {
+            attempt,
+            work: work.label(),
+            pull_request: work.pull_request.clone(),
+            mode: work.mode,
+        };
+        let input = serde_json::to_string(work).map_err(|error| error.to_string())?;
+        self.fire_on_event(id, execution_revision, trigger, &input)
+    }
+
+    fn fire_on_event(
+        &self,
+        id: Uuid,
+        execution_revision: u64,
+        trigger: Trigger,
+        input: &str,
+    ) -> Result<(), String> {
         let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
         if agent_execution::mailbox::defers_for_update(&host) {
             return Err(agent_execution::NEW_WORK_HELD.into());
@@ -461,10 +511,10 @@ impl Handle {
                 id,
                 execution_revision,
                 None,
-                merge.trigger(Uuid::new_v4()),
+                trigger,
                 None,
                 false,
-                Some(&merge.input()),
+                Some(input),
                 &route,
                 service::now()?,
             )?;
@@ -637,7 +687,7 @@ impl Handle {
             }
         };
         if let Some(accepted) = claim.accepted {
-            let result = agent_execution::dispatch_accepted_in_directory(host, accepted, directory);
+            let result = dispatch_run(host, &claim.definition, accepted, directory);
             if result.is_err() {
                 self.settle_dispatch(
                     claim.firing.id,
@@ -1304,7 +1354,7 @@ impl Handle {
         match service::validate_target(host, &automation.definition, &identity) {
             Ok((directory, _)) => self.settle_dispatch(
                 firing.id,
-                agent_execution::dispatch_accepted_in_directory(host, accepted, directory),
+                dispatch_run(host, &automation.definition, accepted, directory),
                 now,
             ),
             Err(error) => {
@@ -1367,13 +1417,16 @@ impl Handle {
         };
         // One answering prompts only reads, so a run of it that lost its
         // provider leaves nothing to look into. Its agent is closed, and the
-        // next prompt starts a new conversation.
-        let replaces = detail.definition.when.answers_prompts()
-            && match run.state {
-                crate::agent_execution::State::Interrupted => true,
-                crate::agent_execution::State::Failed => release == AutomationRelease::Reuse,
-                _ => false,
-            };
+        // next prompt starts a new conversation. One of the steward queue is
+        // closed too: its item says that it needs the person.
+        let when = &detail.definition.when;
+        let replaces = match run.state {
+            crate::agent_execution::State::Interrupted => when.outlives_interruption(),
+            crate::agent_execution::State::Failed => {
+                when.answers_prompts() && release == AutomationRelease::Reuse
+            }
+            _ => false,
+        };
         // Explicit user close is valid cleanup evidence even when the earlier
         // provider outcome was interrupted. It must never authorize a resend.
         let disposition = if agent.closed {

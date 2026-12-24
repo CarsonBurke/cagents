@@ -1277,7 +1277,7 @@ impl Cagents {
             }
             Action::AutomationsChanged => {
                 self.automations_changed(true);
-                Task::none()
+                self.read_steward_queue()
             }
             Action::CandidatesChanged => self.candidates_changed(),
             Action::AutomationsUnwatched => {

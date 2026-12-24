@@ -1,0 +1,444 @@
+// Included in the existing Registry automation tests; no provider or shell runs.
+
+mod steward {
+    use super::*;
+    use crate::{
+        candidates::{
+            items::ItemRef,
+            steward::{Entry, Mode, State, Work},
+        },
+        host::model::steward_queue::Waiting,
+        work::ItemKey,
+    };
+
+    struct Queue {
+        registry: Registry,
+        directory: tempfile::TempDir,
+        checkout: crate::workspace_model::CheckoutFixture,
+        automation: Automation,
+        now: u64,
+    }
+
+    fn definition_of(
+        checkout: &crate::workspace_model::CheckoutFixture,
+        at_once: u32,
+    ) -> Definition {
+        let (_, _, mut definition) = fixture();
+        definition.name = "Steward".into();
+        definition.prompt = "Review {branch} ({pull_request}), {mode}".into();
+        definition.session_mode = SessionMode::Fresh;
+        definition.agent.target = Target {
+            repository: checkout.repository.clone(),
+            directory: checkout.main.clone(),
+            placement: None,
+        };
+        definition.when = crate::automations::When::StewardQueue {
+            scope: crate::automations::PromptScope::Project,
+            at_once,
+        };
+        definition
+    }
+
+    impl Queue {
+        fn new(at_once: u32) -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+            let checkout = crate::workspace_model::CheckoutFixture::new();
+            registry
+                .apply(&ModelEdit::OpenProject {
+                    repository: checkout.repository.clone(),
+                    name: "Fixture".into(),
+                    kind: ProjectKind::Git,
+                })
+                .unwrap();
+            let automation = registry
+                .create_automation(definition_of(&checkout, at_once), 100, test_identity())
+                .unwrap();
+            let automation = registry
+                .set_event_automation_enabled(automation.id, automation.revision, true, true, 110)
+                .unwrap();
+            Self {
+                registry,
+                directory,
+                checkout,
+                automation,
+                now: 200,
+            }
+        }
+
+        fn item(&self, branch: &str) -> ItemRef {
+            ItemRef {
+                project: self.checkout.repository.clone(),
+                key: ItemKey::Branch(branch.into()),
+                pull_request: None,
+            }
+        }
+
+        fn mark(&mut self, branches: &[&str], mode: Mode) {
+            let items: Vec<_> = branches.iter().map(|branch| self.item(branch)).collect();
+            self.registry
+                .mark_for_steward(&items, mode, self.now)
+                .unwrap();
+        }
+
+        fn waiting(&self) -> Vec<String> {
+            let waiting = self.registry.waiting_for_steward().unwrap();
+            waiting.iter().map(branch).collect()
+        }
+
+        fn entry(&self, name: &str) -> Entry {
+            let queue = self.registry.steward_queue().unwrap();
+            queue.of(&self.item(name)).unwrap().clone()
+        }
+
+        fn claim(&mut self, waiting: &Waiting) -> Result<Claimed, String> {
+            self.now += 100;
+            let work = Work {
+                project: self.checkout.repository.clone(),
+                worktree: Some(self.checkout.linked.clone()),
+                branch: Some(branch(waiting)),
+                pull_request: None,
+                mode: waiting.mode,
+            };
+            let current = self.registry.automation(self.automation.id)?;
+            self.registry.claim_automation(
+                self.automation.id,
+                current.execution_revision,
+                None,
+                crate::automations::Trigger::StewardQueue {
+                    attempt: waiting.attempt,
+                    work: work.label(),
+                    pull_request: None,
+                    mode: waiting.mode,
+                },
+                None,
+                false,
+                Some(&serde_json::to_string(&work).unwrap()),
+                self.now,
+            )
+        }
+
+        fn take(&mut self) -> Claimed {
+            let next = self.registry.waiting_for_steward().unwrap().remove(0);
+            self.claim(&next).unwrap()
+        }
+
+        fn enabled(&mut self, enabled: bool) {
+            self.now += 1;
+            let revision = self.registry.automation(self.automation.id).unwrap().revision;
+            self.registry
+                .set_event_automation_enabled(
+                    self.automation.id,
+                    revision,
+                    enabled,
+                    enabled,
+                    self.now,
+                )
+                .unwrap();
+        }
+
+        /// The daemon stops, and the next one serves.
+        fn restart(&mut self) {
+            let path = self.directory.path().join("model.sqlite3");
+            self.registry = Registry::at(&path).unwrap();
+            self.registry
+                .interrupt_unproven_agent_runs(self.now)
+                .unwrap();
+        }
+
+        /// The run cut off by [`Self::restart`] can't go on, and is released
+        /// as the scheduler's next look does.
+        fn settle_cut(&mut self, run: crate::model::RunId, agent: crate::model::AgentId) {
+            self.now += 1;
+            let revision = self.registry.agent_run(run).unwrap().revision;
+            self.registry
+                .update_agent_run(
+                    run,
+                    revision,
+                    crate::agent_execution::Update::Finished {
+                        state: crate::agent_execution::State::Interrupted,
+                        result: Default::default(),
+                    },
+                    self.now,
+                )
+                .unwrap();
+            let firing = self
+                .registry
+                .reconcile_automation_run(run, self.now)
+                .unwrap()
+                .unwrap();
+            assert!(firing.release_pending);
+            let agent = self.registry.agent(agent).unwrap();
+            let closed = self.registry.close_agent(&agent.origin, agent.id).unwrap();
+            self.registry
+                .finish_automation_release(firing.id, &closed, self.now)
+                .unwrap();
+        }
+    }
+
+    fn branch(waiting: &Waiting) -> String {
+        crate::candidates::steward::name(&waiting.item)
+    }
+
+    #[test]
+    fn ten_items_each_get_one_run_and_an_outcome_across_a_restart() {
+        let mut queue = Queue::new(1);
+        let names: Vec<String> = (0..10).map(|n| format!("branch-{n}")).collect();
+        queue.mark(
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+            Mode::Soft,
+        );
+        let mut started = Vec::new();
+        for turn in 0..10 {
+            let next = queue.registry.waiting_for_steward().unwrap().remove(0);
+            started.push(branch(&next));
+            let claim = queue.claim(&next).unwrap();
+            let accepted = claim.accepted.clone().expect("the run starts");
+            assert_eq!(
+                accepted.agent.spec.target.directory,
+                queue.checkout.linked,
+                "in the item's worktree"
+            );
+            let prompt: String = queue
+                .registry
+                .db
+                .query_row(
+                    "SELECT json_extract(request, '$.prompt') FROM agent_runs WHERE id=?1",
+                    [accepted.run.id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(prompt, format!("Review branch-{turn} (none), soft"));
+            // The same item isn't started twice, nor another beside it.
+            assert!(!queue.claim(&next).unwrap().created);
+            assert!(!queue.registry.stewards().unwrap()[0].has_room);
+            let entry = queue.entry(&names[turn]);
+            assert_eq!(entry.state, State::Running);
+            assert!(entry.is_held());
+            assert_eq!(entry.agent, Some(accepted.agent.id));
+            let accepted_firing = claim.firing.id;
+            if turn == 5 {
+                bind_fixture_agent(&mut queue.registry, &accepted.agent);
+                queue
+                    .registry
+                    .update_agent_run(
+                        accepted.run.id,
+                        accepted.run.revision,
+                        crate::agent_execution::Update::Started {
+                            provider_key: "turn".into(),
+                        },
+                        queue.now,
+                    )
+                    .unwrap();
+                queue.restart();
+                let again = queue.claim(&next).unwrap();
+                assert!(!again.created, "a restart starts nothing again");
+                let entry = queue.entry(&names[turn]);
+                assert_eq!(entry.state, State::Running, "its run may go on");
+                assert_eq!(entry.firing, Some(accepted_firing));
+                queue.settle_cut(accepted.run.id, accepted.agent.id);
+            } else {
+                placement_finish(&mut queue.registry, claim, queue.now + 1);
+            }
+        }
+        assert_eq!(started, names, "in the order they were marked");
+        assert!(queue.waiting().is_empty());
+        for (turn, name) in names.iter().enumerate() {
+            let entry = queue.entry(name);
+            let state = if turn == 5 { State::NeedsMe } else { State::Done };
+            assert_eq!(entry.state, state, "{name}");
+            assert!(!entry.is_held() && entry.finished_at_unix_ms.is_some());
+            assert_eq!(entry.automation.unwrap().name, "Steward");
+        }
+        let automation = queue.registry.automation(queue.automation.id).unwrap();
+        assert!(automation.enabled && automation.blocked.is_none());
+        let history = queue
+            .registry
+            .automation_history(Some(automation.id), None, 20)
+            .unwrap();
+        assert_eq!(history.firings.len(), 10);
+        // The items it works on leave the automation no channel of its own.
+        assert_eq!(automation.channel, None);
+    }
+
+    #[test]
+    fn an_automation_takes_as_many_items_at_once_as_it_is_set_to() {
+        let mut queue = Queue::new(2);
+        queue.mark(&["a", "b", "c"], Mode::Merge);
+        let first = queue.take();
+        assert!(queue.registry.stewards().unwrap()[0].has_room);
+        let second = queue.take();
+        assert_ne!(first.firing.id, second.firing.id);
+        assert!(!queue.registry.stewards().unwrap()[0].has_room);
+        let third = queue.registry.waiting_for_steward().unwrap().remove(0);
+        assert!(queue.claim(&third).is_err());
+        let active = |registry: &Registry| -> std::collections::BTreeSet<Uuid> {
+            let firings = registry.active_automation_firings().unwrap();
+            firings.iter().map(|firing| firing.id).collect()
+        };
+        assert_eq!(
+            active(&queue.registry),
+            [first.firing.id, second.firing.id].into()
+        );
+        // The first ending leaves the other its automation's.
+        placement_finish(&mut queue.registry, first, queue.now + 1);
+        queue.now += 100;
+        assert_eq!(active(&queue.registry), [second.firing.id].into());
+        assert_eq!(queue.entry("a").state, State::Done);
+        assert_eq!(queue.entry("b").state, State::Running);
+        let third = queue.take();
+        placement_finish(&mut queue.registry, second, queue.now + 1);
+        placement_finish(&mut queue.registry, third, queue.now + 1);
+        let automation = queue.registry.automation(queue.automation.id).unwrap();
+        assert_eq!(automation.held().count(), 0);
+        assert_eq!(queue.entry("c").state, State::Done);
+    }
+
+    #[test]
+    fn marking_moving_and_removing_change_only_what_waits() {
+        let mut queue = Queue::new(1);
+        queue.mark(&["a", "b", "c"], Mode::Soft);
+        queue.mark(&["b"], Mode::Merge);
+        assert_eq!(queue.waiting(), ["a", "b", "c"], "it keeps its place");
+        assert_eq!(queue.entry("b").mode, Mode::Merge);
+
+        let id = |queue: &Queue, name: &str| queue.entry(name).id;
+        let (a, b, c) = (id(&queue, "a"), id(&queue, "b"), id(&queue, "c"));
+        queue.registry.move_in_steward_queue(c, Some(a)).unwrap();
+        assert_eq!(queue.waiting(), ["c", "a", "b"]);
+        queue.registry.move_in_steward_queue(c, None).unwrap();
+        assert_eq!(queue.waiting(), ["a", "b", "c"]);
+
+        let running = queue.take();
+        let refused = queue.registry.move_in_steward_queue(a, None);
+        assert!(refused.is_err());
+        assert!(queue.registry.move_in_steward_queue(b, Some(a)).is_err());
+        assert!(queue.registry.remove_from_steward_queue(&[b, a]).is_err());
+        assert_eq!(queue.waiting(), ["b", "c"], "all or none");
+        let again = queue
+            .registry
+            .mark_for_steward(&[queue.item("a")], Mode::Merge, queue.now);
+        assert!(again.is_err());
+        assert_eq!(queue.entry("a").mode, Mode::Soft);
+        queue.registry.remove_from_steward_queue(&[b]).unwrap();
+        queue.registry.remove_from_steward_queue(&[b]).unwrap();
+        assert_eq!(queue.waiting(), ["c"]);
+
+        // Done, it can be queued again, after what waits.
+        placement_finish(&mut queue.registry, running, queue.now + 1);
+        queue.mark(&["a"], Mode::Merge);
+        assert_eq!(queue.waiting(), ["c", "a"]);
+        assert_eq!(queue.registry.steward_queue().unwrap().entries.len(), 2);
+        assert_ne!(id(&queue, "a"), a);
+    }
+
+    #[test]
+    fn an_item_whose_run_never_started_waits_again_once_its_automation_is_off() {
+        let mut queue = Queue::new(1);
+        queue
+            .registry
+            .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(
+                crate::agent_execution::concurrency::Limits {
+                    per_caller: 0,
+                    total: 0,
+                },
+            ));
+        queue.mark(&["a", "b"], Mode::Soft);
+        let claim = queue.take();
+        assert!(claim.accepted.is_none() && claim.firing.awaits_start());
+        assert_eq!(queue.entry("a").state, State::Running);
+        queue.enabled(false);
+        let retried = queue
+            .registry
+            .retry_automation_slot(claim.firing.id, queue.now + 1)
+            .unwrap();
+        assert!(matches!(retried, SlotRetry::Settled));
+        let entry = queue.entry("a");
+        assert_eq!((entry.state, entry.automation), (State::Queued, None));
+        assert!(entry.note.is_some());
+        assert_eq!(queue.waiting(), ["a", "b"], "in its place");
+        // It is another attempt, so the run that never was can't have it.
+        queue.enabled(true);
+        assert_eq!(
+            queue.entry("a").automation.map(|taker| taker.id),
+            Some(queue.automation.id)
+        );
+        assert!(queue.take().created);
+    }
+
+    #[test]
+    fn an_item_whose_worktree_is_gone_fails_and_the_queue_goes_on() {
+        let mut queue = Queue::new(1);
+        queue.mark(&["a", "b"], Mode::Soft);
+        let elsewhere = queue.checkout.linked.with_extension("moved");
+        std::fs::rename(&queue.checkout.linked, &elsewhere).unwrap();
+        assert!(queue.take().accepted.is_none());
+        let entry = queue.entry("a");
+        assert_eq!(entry.state, State::Failed);
+        assert!(entry.note.is_some());
+        std::fs::rename(&elsewhere, &queue.checkout.linked).unwrap();
+        assert!(queue.registry.stewards().unwrap()[0].has_room);
+        assert!(queue.take().accepted.is_some());
+    }
+
+    #[test]
+    fn an_older_daemon_reads_the_queues_automation_as_removed_and_its_runs_as_manual() {
+        let mut queue = Queue::new(2);
+        queue.mark(&["a", "b", "c"], Mode::Soft);
+        let (first, _) = (queue.take(), queue.take());
+        let crate::automations::Trigger::StewardQueue { attempt, .. } = first.firing.trigger else {
+            panic!("the queue started it");
+        };
+        let path = queue.directory.path().join("model.sqlite3");
+        let id = queue.automation.id;
+        drop(queue.registry);
+        let older = super::super::super::STEWARD_QUEUE_SCHEMA - 1;
+        assert_eq!(
+            Registry::downgrade_at(&path, older).unwrap(),
+            Some(super::super::super::SCHEMA_VERSION)
+        );
+        let db = super::super::super::schema::open_readonly(&path).unwrap();
+        let json = |sql: &str, id: Uuid| -> serde_json::Value {
+            let record: String = db.query_row(sql, [id.to_string()], |row| row.get(0)).unwrap();
+            serde_json::from_str(&record).unwrap()
+        };
+        let removed = json("SELECT record FROM automations WHERE id=?1", id);
+        assert_eq!(removed["enabled"], false);
+        assert_eq!(removed["active_firing"], serde_json::Value::Null);
+        assert!(removed.get("also_active").is_none());
+        assert!(removed["definition"]["schedule"].is_object());
+        assert!(removed["definition"].get("steward_queue").is_none());
+        let deleted: Option<i64> = db
+            .query_row(
+                "SELECT deleted_ms FROM automations WHERE id=?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(deleted.is_some());
+        let summary = json("SELECT summary FROM automations WHERE id=?1", id);
+        assert!(summary.get("event").is_none());
+        let firing = json(
+            "SELECT record FROM automation_firings WHERE id=?1",
+            first.firing.id,
+        );
+        assert_eq!(firing["trigger"]["manual"]["request"], attempt.to_string());
+        let table: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='automation_steward_queue')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!table);
+        drop(db);
+        assert!(
+            Registry::at(&path)
+                .unwrap()
+                .steward_queue()
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
+}

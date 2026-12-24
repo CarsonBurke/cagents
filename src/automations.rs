@@ -476,20 +476,37 @@ pub enum When {
     PullRequestMerged {
         scope: PromptScope,
     },
+    /// The steward queue having items. Each run works on one, in its worktree,
+    /// and the automation's prompt is all it is told, with the placeholders
+    /// for the item filled in; see [`crate::candidates::steward`].
+    StewardQueue {
+        scope: PromptScope,
+        /// How many of its runs may be under way at once.
+        #[serde(default = "one")]
+        at_once: u32,
+    },
+}
+
+fn one() -> u32 {
+    1
 }
 
 impl When {
     pub fn schedule(&self) -> Option<&Schedule> {
         match self {
             Self::Schedule(schedule) => Some(schedule),
-            Self::PermissionPrompt { .. } | Self::PullRequestMerged { .. } => None,
+            Self::PermissionPrompt { .. }
+            | Self::PullRequestMerged { .. }
+            | Self::StewardQueue { .. } => None,
         }
     }
 
     pub fn schedule_mut(&mut self) -> Option<&mut Schedule> {
         match self {
             Self::Schedule(schedule) => Some(schedule),
-            Self::PermissionPrompt { .. } | Self::PullRequestMerged { .. } => None,
+            Self::PermissionPrompt { .. }
+            | Self::PullRequestMerged { .. }
+            | Self::StewardQueue { .. } => None,
         }
     }
 
@@ -497,13 +514,34 @@ impl When {
     pub fn scope(&self) -> Option<PromptScope> {
         match self {
             Self::Schedule(_) => None,
-            Self::PermissionPrompt { scope } | Self::PullRequestMerged { scope } => Some(*scope),
+            Self::PermissionPrompt { scope }
+            | Self::PullRequestMerged { scope }
+            | Self::StewardQueue { scope, .. } => Some(*scope),
         }
     }
 
     /// Whether it answers agents' permission prompts.
     pub fn answers_prompts(&self) -> bool {
         matches!(self, Self::PermissionPrompt { .. })
+    }
+
+    /// Whether it goes on after a run of it lost its provider, whose agent is
+    /// then closed, rather than waiting for the person to look into that.
+    pub fn outlives_interruption(&self) -> bool {
+        self.answers_prompts() || self.stewards()
+    }
+
+    /// Whether it works through the steward queue.
+    pub fn stewards(&self) -> bool {
+        matches!(self, Self::StewardQueue { .. })
+    }
+
+    /// How many of its runs may be under way at once.
+    pub fn at_once(&self) -> usize {
+        match self {
+            Self::StewardQueue { at_once, .. } => (*at_once).max(1) as usize,
+            _ => 1,
+        }
     }
 
     /// Whether an event starts it, rather than a schedule. One an event
@@ -529,6 +567,14 @@ impl When {
             Self::PullRequestMerged {
                 scope: PromptScope::Project,
             } => Some("When a pull request of a worktree in this project merges"),
+            Self::StewardQueue {
+                scope: PromptScope::Everywhere,
+                ..
+            } => Some("When the steward queue has items"),
+            Self::StewardQueue {
+                scope: PromptScope::Project,
+                ..
+            } => Some("When the steward queue has items of this project"),
         }
     }
 }
@@ -536,7 +582,9 @@ impl When {
 /// Where the event that starts an automation may happen. A prompt goes to
 /// one [`When::PermissionPrompt`] automation: one for its own project before
 /// one for every project, then the oldest. A merge starts every
-/// [`When::PullRequestMerged`] automation that covers its project.
+/// [`When::PullRequestMerged`] automation that covers its project. An item of
+/// the steward queue goes to one [`When::StewardQueue`] automation, chosen as
+/// for a prompt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptScope {
@@ -692,6 +740,29 @@ impl Definition {
                 prompts::check_answerer(&self.agent)?;
             }
             When::PullRequestMerged { .. } => {}
+            When::StewardQueue { at_once, .. } => {
+                // Each run is about other work in another folder.
+                if self.session_mode == SessionMode::Reuse {
+                    return Err(
+                        "An automation that works through the steward queue starts a new agent for each item"
+                            .into(),
+                    );
+                }
+                // A precheck runs in the automation's own folder and would
+                // take the item before it is known whether anything runs.
+                if self.precheck.is_some() {
+                    return Err(
+                        "An automation that works through the steward queue runs without a precheck"
+                            .into(),
+                    );
+                }
+                let most = crate::candidates::steward::MAX_AT_ONCE;
+                if !(1..=most).contains(at_once) {
+                    return Err(format!(
+                        "Between 1 and {most} steward queue items can be worked on at once"
+                    ));
+                }
+            }
         }
         if let Some(precheck) = &self.precheck {
             if precheck.command.trim().is_empty()
@@ -745,12 +816,50 @@ pub struct Automation {
     pub reuse_agent: Option<AgentId>,
     pub channel: Option<ChannelId>,
     pub blocked: Option<String>,
+    /// The runs under way beside [`Self::active_firing`], oldest first, of an
+    /// automation that may have several at once. None without that one.
+    /// Carried as [`Self::requested_by`] is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_active: Vec<Uuid>,
     /// The conversation whose proposal the person approved to create this
     /// automation; `None` for one the person made, or saved before it was
     /// recorded. Saved records carry it; the positional IPC layout does not,
     /// so older peers read the same bytes as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<agent_execution::Lineage>,
+}
+
+impl Automation {
+    /// The runs it holds, which are under way or not let go of yet.
+    pub fn held(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.active_firing
+            .into_iter()
+            .chain(self.also_active.iter().copied())
+    }
+
+    pub fn holds(&self, firing: Uuid) -> bool {
+        self.held().any(|held| held == firing)
+    }
+
+    /// Whether another run may start beside those it holds.
+    pub fn has_room(&self) -> bool {
+        self.held().count() < self.definition.when.at_once()
+    }
+
+    pub fn hold(&mut self, firing: Uuid) {
+        if self.active_firing.is_none() {
+            self.active_firing = Some(firing);
+        } else if !self.holds(firing) {
+            self.also_active.push(firing);
+        }
+    }
+
+    pub fn release(&mut self, firing: Uuid) {
+        self.also_active.retain(|held| *held != firing);
+        if self.active_firing == Some(firing) {
+            self.active_firing = (!self.also_active.is_empty()).then(|| self.also_active.remove(0));
+        }
+    }
 }
 
 /// How an automation relates to the conversation a
@@ -845,25 +954,36 @@ pub enum Trigger {
         number: u64,
     },
     /// A candidate was queued for stewarding, which is retired: nothing starts
-    /// a run this way and the registry restates any that did. It holds the last
-    /// position, so a later trigger gets a tag of its own.
+    /// a run this way and the registry restates any that did. It holds its
+    /// position, so the triggers after it keep their tags.
     #[serde(rename = "candidate_steward")]
     RetiredCandidateSteward {
         attempt: Uuid,
         candidate: crate::candidates::CandidateId,
         mode: crate::candidates::StewardMode,
     },
+    /// An item of the steward queue. The firing's input says all about it.
+    StewardQueue {
+        /// This try at the item; one queued again gets another.
+        attempt: Uuid,
+        /// Its branch, or the name of its worktree's folder.
+        work: String,
+        /// The address of its pull request.
+        pull_request: Option<String>,
+        mode: crate::candidates::steward::Mode,
+    },
 }
 
 /// A client from before [`AUTOMATION_TRIGGERS`] is sent a firing permission
 /// prompts started as one started by hand, the trigger it knows; one from
 /// before [`AUTOMATION_MERGES`] receives a merge firing the same way; and one
-/// from before [`AUTOMATION_STEWARD`] receives a candidate-steward firing the
-/// same way.
+/// from before [`AUTOMATION_STEWARD`] or [`STEWARD_QUEUE`] receives a steward
+/// firing the same way.
 ///
 /// [`AUTOMATION_TRIGGERS`]: crate::terminal_ipc::AUTOMATION_TRIGGERS
 /// [`AUTOMATION_MERGES`]: crate::terminal_ipc::AUTOMATION_MERGES
 /// [`AUTOMATION_STEWARD`]: crate::terminal_ipc::AUTOMATION_STEWARD
+/// [`STEWARD_QUEUE`]: crate::terminal_ipc::STEWARD_QUEUE
 impl Serialize for Trigger {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -883,6 +1003,11 @@ impl Serialize for Trigger {
                 if crate::terminal_ipc::encoding_before(
                     crate::terminal_ipc::AUTOMATION_STEWARD,
                 ) =>
+            {
+                Trigger::serialize(&Self::Manual { request: *attempt }, serializer)
+            }
+            Self::StewardQueue { attempt, .. }
+                if crate::terminal_ipc::encoding_before(crate::terminal_ipc::STEWARD_QUEUE) =>
             {
                 Trigger::serialize(&Self::Manual { request: *attempt }, serializer)
             }
@@ -911,6 +1036,7 @@ impl Trigger {
             Self::PermissionPrompts { .. } => "Permission prompt",
             Self::PullRequestMerged { .. } => "Pull request merged",
             Self::RetiredCandidateSteward { .. } => "Candidate steward",
+            Self::StewardQueue { .. } => "Steward queue",
         }
     }
 }
@@ -1260,6 +1386,7 @@ mod tests {
             channel: None,
             blocked: None,
             requested_by: None,
+            also_active: Vec::new(),
         };
         let requested = Automation {
             requested_by: Some(agent_execution::Lineage(crate::model::TerminalId::new())),

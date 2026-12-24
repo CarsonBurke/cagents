@@ -46,6 +46,7 @@ impl Draft {
         busy: bool,
         models: &'a Models,
         turned_off: &BTreeSet<Provider>,
+        steward_queue: bool,
         error: Option<&'a str>,
         width: f32,
     ) -> Element<'a, Action> {
@@ -55,10 +56,16 @@ impl Draft {
             .on_cursor(Action::PromptCursor)
             .height(120)
             .into();
+        // One saved on it still shows what starts it without the queue.
+        let triggers = if steward_queue || self.stewards() {
+            TRIGGERS.len()
+        } else {
+            STEWARD_QUEUE
+        };
         let mut schedule = widget::column::with_children(vec![
             crate::design::caption("Starts").into(),
             crate::ui_controls::field::select(
-                TRIGGERS.to_vec(),
+                TRIGGERS[..triggers].to_vec(),
                 Some(self.trigger),
                 Action::Trigger,
             )
@@ -81,6 +88,29 @@ impl Draft {
                 .push(crate::design::caption(
                     "Runs once for each merged pull request that came from a worktree, unless its branch has moved since. The agent is told which pull request and worktree. With no window open, a run can start up to ten minutes after the merge.",
                 ));
+        } else if self.stewards() {
+            schedule = schedule
+                .push(crate::design::caption("Which items"))
+                .push(
+                    crate::ui_controls::field::select(
+                        SCOPES.iter().map(|scope| scope.label()).collect::<Vec<_>>(),
+                        SCOPES.iter().position(|scope| *scope == self.scope),
+                        Action::Scope,
+                    )
+                    .name("Which items"),
+                )
+                .push(crate::design::caption("At once"))
+                .push(
+                    crate::ui_controls::field::select(
+                        (1..=MAX_AT_ONCE)
+                            .map(|count| count.to_string())
+                            .collect::<Vec<_>>(),
+                        (1..=MAX_AT_ONCE).position(|count| count == self.at_once),
+                        Action::AtOnce,
+                    )
+                    .name("At once"),
+                )
+                .push(crate::design::caption(steward_hint()));
         } else if self.answers_prompts() {
             schedule = schedule
                 .push(crate::design::caption("Which requests"))
@@ -200,6 +230,8 @@ impl Draft {
             "Requests made during a run wait for the next."
         } else if self.runs_on_merges() {
             "A merge during a run waits for it to finish."
+        } else if self.stewards() {
+            "Items wait in the queue until it has room for them."
         } else {
             "A run is skipped if the one before is still going, or if it's missed by more than 15 minutes."
         };
@@ -225,6 +257,17 @@ impl Draft {
 }
 
 use crate::launch_form::section as form_section;
+
+/// What the prompt of an automation on the steward queue can name, and that
+/// it is all the agent is told.
+fn steward_hint() -> String {
+    let placeholders = crate::candidates::steward::PLACEHOLDERS
+        .map(|(name, stands_for)| format!("{name} for {stands_for}"))
+        .join(", ");
+    format!(
+        "Each run works on one item you marked, in its worktree. What you write above is sent as written, and cagents adds nothing to it. It can hold {placeholders}, which are filled in for each item."
+    )
+}
 
 impl Draft {
     /// Which agent runs it, as whom, and what it may do.
@@ -330,14 +373,16 @@ impl Draft {
                 "Otherwise each run starts a new terminal. Runs don't continue in an agent you have taken over.",
             ),
         };
-        runs = runs
-            .push(
-                crate::ui_controls::field::checkbox(self.reuse)
-                    .label(same)
-                    .on_toggle(Action::Reuse),
-            )
-            .push(crate::design::caption(otherwise));
-        if self.reuse {
+        if !self.stewards() {
+            runs = runs
+                .push(
+                    crate::ui_controls::field::checkbox(self.reuse)
+                        .label(same)
+                        .on_toggle(Action::Reuse),
+                )
+                .push(crate::design::caption(otherwise));
+        }
+        if self.reuses() {
             let times = self.reuse_times();
             let chosen = times.iter().position(|time| *time == self.reuse_minutes);
             runs = runs
@@ -360,8 +405,7 @@ impl Draft {
             .push(crate::design::caption(
                 "When off, you can still open its runs from Run history.",
             ));
-        // A precheck would only keep a permission request waiting.
-        if !self.answers_prompts() {
+        if self.takes_precheck() {
             runs = runs
                 .push(
                     crate::ui_controls::field::checkbox(self.precheck)

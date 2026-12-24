@@ -51,6 +51,38 @@ fn an_automation_a_merge_starts_edits_and_saves_as_one() {
 }
 
 #[test]
+fn an_automation_on_the_steward_queue_edits_and_saves_as_one() {
+    for (index, scope) in SCOPES.into_iter().enumerate() {
+        let (mut state, _) = editing(None, None);
+        // Neither has a place in a run about one item in its own worktree.
+        state.update(Action::Reuse(true));
+        state.update(Action::Precheck(true));
+        state.update(Action::Trigger(STEWARD_QUEUE));
+        state.update(Action::Scope(index));
+        let draft = state.draft.as_ref().unwrap();
+        let first = draft.definition(&state.models).unwrap();
+        assert_eq!(first.when, When::StewardQueue { scope, at_once: 1 });
+        assert_eq!(first.session_mode, SessionMode::Fresh);
+        assert_eq!(first.precheck, None);
+
+        state.update(Action::AtOnce(2));
+        // More than there may be is no choice.
+        state.update(Action::AtOnce(MAX_AT_ONCE as usize));
+        let draft = state.draft.as_ref().unwrap();
+        let saved = draft.definition(&state.models).unwrap();
+        assert_eq!(saved.when, When::StewardQueue { scope, at_once: 3 });
+
+        // Read back from what was saved.
+        state.draft = None;
+        state.selected.as_mut().unwrap().definition = saved.clone();
+        state.update(Action::Edit);
+        let draft = state.draft.as_ref().unwrap();
+        assert!(draft.stewards());
+        assert_eq!(draft.definition(&state.models).unwrap(), saved);
+    }
+}
+
+#[test]
 fn automation_draft_dirty_baseline_tracks_values_and_restored_edits() {
     for existing in [None, Some(automation())] {
         let mut draft = Draft::new(&[], &[], existing.as_ref());

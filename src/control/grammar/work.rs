@@ -77,6 +77,16 @@ pub enum WorkCommand {
         #[command(subcommand)]
         command: Option<WorkCommentsCommand>,
     },
+    /// List or change the steward queue: work you marked for your automations.
+    #[command(
+        after_help = "Alone, `cagents work steward` lists the queue. An automation of yours that starts \
+            on the steward queue takes one item per run, in its worktree and with your own \
+            prompt. Only you can change the queue; agents can read it."
+    )]
+    Steward {
+        #[command(subcommand)]
+        command: Option<WorkStewardCommand>,
+    },
     /// Inspect, initialize, trust, untrust, prepare, or run a repository's `.cagents/worktree.toml` setup.
     Setup {
         #[command(subcommand)]
@@ -109,6 +119,48 @@ pub enum WorkCommentsCommand {
     Remove {
         /// The comment's ID, or the start of it, from `cagents work comments`.
         id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkStewardCommand {
+    /// Put cards at the end of the queue, in this order.
+    #[command(
+        after_help = "A card that already waits keeps its place and takes the mode given here. One that finished is queued again."
+    )]
+    Add {
+        /// Each card's branch, its worktree's path, or its pull request's
+        /// number or address.
+        #[arg(required = true, value_name = "ITEM")]
+        items: Vec<String>,
+        /// Have it merged too. Without this, merging is left to you.
+        #[arg(long)]
+        merge: bool,
+        /// The open project the cards belong to, by name or path. The
+        /// default is the project containing the current directory.
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Move a card that waits.
+    #[command(group(clap::ArgGroup::new("place").required(true).args(["first", "last", "before"])))]
+    Move {
+        /// Its branch, worktree's path, pull request or ID, from `cagents work steward`.
+        item: String,
+        /// Have it taken next.
+        #[arg(long)]
+        first: bool,
+        /// Have it taken after all others.
+        #[arg(long)]
+        last: bool,
+        /// Have it taken right before this one.
+        #[arg(long, value_name = "ITEM")]
+        before: Option<String>,
+    },
+    /// Take cards off the queue. One an agent works on stays until its run ends.
+    Remove {
+        /// Each card's branch, worktree's path, pull request or ID, from `cagents work steward`.
+        #[arg(required = true, value_name = "ITEM")]
+        items: Vec<String>,
     },
 }
 

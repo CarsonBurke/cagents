@@ -1,0 +1,207 @@
+//! Working through the steward queue: an item whose turn has come is looked
+//! up on the Work board and given to the automation that takes it, in its own
+//! worktree. Its run is claimed in the transaction that takes it off the wait,
+//! so whatever stops the daemon in between, an item has one run or waits.
+//!
+//! An item that finished, or whose branch went away, before its turn ends
+//! without a run. One the board can't speak for yet, as before a project's
+//! first scan or while GitHub can't be read, waits.
+
+use std::{collections::BTreeMap, time::Duration};
+
+use uuid::Uuid;
+
+use super::merges::{BUSY_FALLBACK, RETRY};
+use crate::{
+    candidates::{
+        items::ItemRef,
+        steward::{State, Work, same_pull_request},
+    },
+    host::{
+        agent_execution,
+        model::steward_queue::{Waiting, taker},
+        state::SharedHost,
+    },
+    work::{Board, Forge, Item, ItemKey, PullRequestState},
+};
+
+/// Why each item an automation couldn't start on last failed, so a failure
+/// repeated at every look is reported once.
+pub(super) type Failures = BTreeMap<Uuid, String>;
+
+/// Starts whatever can start now. Answers whether anything waits for the
+/// board, and how soon to look again regardless of it.
+pub(super) fn tick(
+    host: &SharedHost,
+    failures: &mut Failures,
+) -> Result<(bool, Option<Duration>), String> {
+    let registry = agent_execution::registry(host)?;
+    let registry = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let mut stewards = registry().stewards()?;
+    if stewards.is_empty() {
+        return Ok((false, None));
+    }
+    let waiting = registry().waiting_for_steward()?;
+    failures.retain(|attempt, _| waiting.iter().any(|item| item.attempt == *attempt));
+    if waiting.is_empty() {
+        return Ok((false, None));
+    }
+    let (Some(work), Some(broker)) = (host.services().work(), host.services().automations()) else {
+        return Ok((true, Some(RETRY)));
+    };
+    // A confirmed update takes no new work; the items still wait.
+    if agent_execution::mailbox::defers_for_update(host) {
+        return Ok((true, Some(RETRY)));
+    }
+    let mut next = None;
+    let mut again = |after: Duration| next = Some(next.map_or(after, |n: Duration| n.min(after)));
+    let mut boards = BTreeMap::new();
+    // An automation that couldn't start on an item isn't given the ones after
+    // it at this look, so they keep their order.
+    let mut held_up = Vec::new();
+    for item in &waiting {
+        let project = &item.item.project;
+        let Some(steward) = taker(&stewards, project) else {
+            continue;
+        };
+        if held_up.contains(&steward.id) {
+            continue;
+        }
+        if !steward.has_room {
+            // A run ending wakes this through the automations changing; the
+            // slow look is only in case that wake is missed.
+            again(BUSY_FALLBACK);
+            continue;
+        }
+        let board = boards
+            .entry(project.clone())
+            .or_insert_with(|| work.last_read(host, project).ok());
+        let work = match look(board.as_ref(), item) {
+            Look::Work(work) => work,
+            Look::Wait => {
+                again(RETRY);
+                continue;
+            }
+            Look::Ended(state, note) => {
+                registry().finish_unstarted_steward_item(
+                    item.attempt,
+                    state,
+                    note,
+                    super::service::now()?,
+                )?;
+                continue;
+            }
+        };
+        let (id, name) = (steward.id, steward.name.clone());
+        match broker.fire_on_steward(id, steward.execution_revision, item.attempt, &work) {
+            Ok(()) => {
+                failures.remove(&item.attempt);
+            }
+            Err(error) => {
+                again(RETRY);
+                held_up.push(id);
+                if failures.get(&item.attempt) != Some(&error) {
+                    tracing::warn!(
+                        %error,
+                        automation = %id,
+                        %name,
+                        "an automation could not start on an item of the steward queue"
+                    );
+                    failures.insert(item.attempt, error);
+                }
+            }
+        }
+        stewards = registry().stewards()?;
+    }
+    Ok((true, next))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Look {
+    Work(Work),
+    /// Nothing says yet how it stands.
+    Wait,
+    Ended(State, &'static str),
+}
+
+/// How a waiting item stands on its project's board; `None` while the project
+/// isn't open.
+fn look(board: Option<&Board>, waiting: &Waiting) -> Look {
+    let Some(board) = board else {
+        return Look::Wait;
+    };
+    let Some(project) = board
+        .projects
+        .iter()
+        .find(|project| project.repository == waiting.item.project)
+        .filter(|project| project.scanned_at_unix_ms.is_some())
+    else {
+        return Look::Wait;
+    };
+    if let Some(item) = find(&board.items, &waiting.item) {
+        return match finished(item, &waiting.item) {
+            Some(PullRequestState::Merged) => {
+                Look::Ended(State::Done, "Its pull request merged before its turn")
+            }
+            Some(_) => Look::Ended(State::Done, "Its pull request was closed before its turn"),
+            None => Look::Work(Work {
+                project: item.project.clone(),
+                worktree: item.worktree.as_ref().map(|worktree| worktree.path.clone()),
+                branch: item.branch.clone(),
+                pull_request: waiting
+                    .item
+                    .pull_request
+                    .clone()
+                    .or_else(|| ItemRef::of(item).pull_request),
+                mode: waiting.mode,
+            }),
+        };
+    }
+    if project.scan_error.is_some() {
+        return Look::Wait;
+    }
+    if waiting.item.pull_request.is_none() {
+        return Look::Ended(State::Failed, "Its branch was gone before its turn");
+    }
+    match &project.forge {
+        Forge::Pending | Forge::Unavailable { .. } | Forge::Synced { error: Some(_), .. } => {
+            Look::Wait
+        }
+        Forge::NotGitHub | Forge::Synced { error: None, .. } => Look::Ended(
+            State::NeedsMe,
+            "Its pull request was no longer listed when its turn came",
+        ),
+    }
+}
+
+/// The card that shows the work `item` names, the one checked out first where
+/// several do.
+pub(in crate::host) fn find<'a>(items: &'a [Item], item: &ItemRef) -> Option<&'a Item> {
+    items
+        .iter()
+        .filter(|card| match &item.pull_request {
+            Some(address) => card
+                .pull_request
+                .as_ref()
+                .is_some_and(|shown| same_pull_request(&shown.url, address)),
+            None => card.project == item.project && card.key == item.key,
+        })
+        .max_by_key(|card| {
+            (
+                card.project == item.project,
+                card.worktree.is_some(),
+                matches!(card.key, ItemKey::Branch(_)),
+            )
+        })
+}
+
+/// How the pull request ended that has all of the work `item` names, if it
+/// did.
+pub(in crate::host) fn finished(card: &Item, item: &ItemRef) -> Option<PullRequestState> {
+    let shown = card.pull_request.as_ref()?;
+    let whole = item.pull_request.is_some() || ItemRef::of(card).pull_request.is_some();
+    (whole && shown.state != PullRequestState::Open).then_some(shown.state)
+}
+
+#[cfg(test)]
+mod tests;

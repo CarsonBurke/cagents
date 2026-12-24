@@ -51,3 +51,27 @@ pub(super) fn items(
     let records = candidates.process_items(host, request.authority, request.request)?;
     reply::<CandidateItems>(frame, proof, CandidateItemsReply(records), Vec::new())
 }
+
+pub(super) fn steward(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::candidates::steward::Request;
+    let mut request = payload::<StewardQueue>(frame)?;
+    if request.authority.presenter().is_none()
+        && let Some(presenter) = host.client_standing().presenter(client_id)
+    {
+        request.authority.presented_by(presenter);
+    }
+    match &request.request {
+        Request::Read => candidate_reader(host, client_id)?,
+        Request::Mark { .. } | Request::Move { .. } | Request::Remove { .. } => {
+            candidate_writer(host, client_id, &request.authority)?
+        }
+    };
+    let queue =
+        crate::host::candidates::steward::process(host, &request.authority, request.request)?;
+    reply::<StewardQueue>(frame, proof, StewardQueueReply(queue), Vec::new())
+}

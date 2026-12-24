@@ -15512,6 +15512,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         sidebar_selection_ui: sidebar_selection_ui::State::default(),
         candidates_selection_ui: super::candidates_selection_ui::State::default(),
         merge_pull_request: super::merge_pull_request::State::default(),
+        steward: super::steward_ui::State::default(),
         chat_ui: chat_ui::State::default(),
         resume_ui: resume_ui::State::default(),
         update_ui: update_ui::State::default(),

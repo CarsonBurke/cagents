@@ -1297,6 +1297,7 @@ impl Cagents {
         review.set_syntax_theme(self.settings.syntax_theme());
         review.set_review_requests_tracked(self.tracks_review_requests(&view.repository));
         review.set_checkout_device(crate::device::selected().map(|device| device.name.clone()));
+        review.set_steward(self.steward.queue.clone());
         review.show_pull_requests(&self.pull_request_observations);
         PullRequestPane {
             repository: view.repository.clone(),

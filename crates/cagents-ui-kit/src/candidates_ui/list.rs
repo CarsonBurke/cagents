@@ -22,12 +22,13 @@ use super::{
 };
 use crate::{
     agent::Provider,
-    candidates::{Candidate, State as CandidateState},
+    candidates::{Candidate, State as CandidateState, items::ItemRef, steward::Mode},
     design::{self, space},
-    interaction::{RichTip, tooltip},
+    interaction::{RichTip, context_menu_lazy, tooltip},
     model::TerminalId,
     settings::PullRequestFilter,
     sidebar::{AttentionState, MARK_DONE_LABEL, WorktreePullRequestState},
+    steward_ui,
     ui_controls::{
         self, Calendar, CheckState as Checked, ChecksSummary, Close, FadeText, Holds, Icon,
         MarkSweep, hover_reveal, icon_button,
@@ -642,6 +643,11 @@ impl<'a> View<'a> {
             None => widget::Space::new().width(Length::Fill).into(),
         });
         about.extend(self.size(row));
+        let steward = state.steward.as_deref();
+        let stewarded = steward.zip(state.stewarded(&row.card));
+        about.extend(stewarded.map(|(queue, stewarded)| {
+            steward_ui::state_text(steward_ui::words(queue, stewarded), stewarded)
+        }));
         about.push(entry.status());
 
         let hover = hover_reveal::Region::new();
@@ -682,10 +688,14 @@ impl<'a> View<'a> {
         .width(Length::Fill)
         .height(ROW_HEIGHT)
         .on_press_maybe(self.gated(Action::Click(row.card.clone())));
-        place.option(
-            owned(row.card.clone(), hover_reveal::region(button, &hover)),
-            selected,
-        )
+        let mut button = owned(row.card.clone(), hover_reveal::region(button, &hover));
+        if let Some((queue, item)) = steward.zip(entry.item) {
+            button = context_menu_lazy(button, move || {
+                let choices = steward_ui::choices(queue, &ItemRef::of(item));
+                steward_ui::menu_choices(&choices, Action::Steward)
+            });
+        }
+        place.option(button, selected)
     }
 
     /// Everything a row says, looked up.
@@ -934,6 +944,12 @@ impl<'a> View<'a> {
         name.extend(entry.said().into_iter().filter(|said| {
             words.is_none_or(|words| words.text != *said && words.also.as_ref() != Some(said))
         }));
+        if let Some((queue, stewarded)) = state.steward.as_deref().zip(state.stewarded(&row.card)) {
+            name.push(format!(
+                "{} in the steward queue",
+                steward_ui::words(queue, stewarded)
+            ));
+        }
         name.extend(size_words(&row.size));
         name.extend(touched.map(|touched| touched.said.clone()));
         name.join(", ")
@@ -1019,6 +1035,23 @@ impl<'a> View<'a> {
                 )
                 .on_press_maybe(self.gated(Action::SettleSelected)),
             );
+        }
+        let stewardable = state.stewardable().count();
+        if state.steward.is_some() && stewardable > 0 {
+            for mode in [Mode::Soft, Mode::Merge] {
+                let label = mode.label();
+                toolbar = toolbar.push(
+                    icon_button(
+                        steward_ui::mode_icon(mode),
+                        if stewardable == listed {
+                            label.to_owned()
+                        } else {
+                            format!("{label} ({stewardable} of the {listed})")
+                        },
+                    )
+                    .on_press_maybe(self.gated(Action::StewardSelected(mode))),
+                );
+            }
         }
         let toolbar = toolbar
             .push(

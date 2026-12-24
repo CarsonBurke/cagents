@@ -2630,3 +2630,73 @@ fn page_stale_notice_offers_try_again_and_defers_during_daemon_outage() {
         "without an active outage banner, Try again remains available: {responsive:?}"
     );
 }
+
+/// A row says where its work is in the steward queue, which stays so as the
+/// board is read again, and nothing of the queue shows without one.
+#[test]
+fn a_row_says_where_its_work_is_in_the_steward_queue() {
+    use crate::steward_ui::test_support::entry;
+    use steward::{Queue, State as Stage};
+    let items = [
+        branch("atlas", "a", "First", 1),
+        branch("atlas", "b", "Second", 2),
+    ];
+    let mut state = viewing(board(&["atlas"], items.to_vec()), Vec::new());
+    assert!(!row_name(&state).contains("steward"));
+    let queue = Queue {
+        entries: vec![
+            entry(ItemRef::of(&items[1]), Stage::Queued),
+            entry(ItemRef::of(&items[0]), Stage::Queued),
+        ],
+    };
+    state.set_steward(Some(Arc::new(queue)));
+    let said = "Queued 2 in the steward queue";
+    assert!(row_name(&state).contains(said), "{}", row_name(&state));
+    state.show_board(Some(&Arc::new(board(&["atlas"], vec![items[0].clone()]))));
+    assert!(row_name(&state).contains(said), "{}", row_name(&state));
+    state.set_steward(None);
+    assert!(!row_name(&state).contains("steward"));
+}
+
+/// The selected rows are marked together, in the list's order, and stay
+/// selected.
+#[test]
+fn the_selected_work_is_marked_for_the_steward_queue() {
+    let items = [
+        branch("atlas", "a", "First", 1),
+        branch("atlas", "b", "Second", 2),
+    ];
+    let mut state = viewing(board(&["atlas"], items.to_vec()), Vec::new());
+    state.update(Action::SelectAll);
+    let mark = Action::StewardSelected(steward::Mode::Merge);
+    assert!(state.update(mark.clone()).is_empty(), "there is no queue");
+    state.set_steward(Some(Arc::default()));
+    let effects = state.update(mark);
+    let [Effect::Steward(steward_ui::Command::Ask(asked))] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(
+        *asked,
+        steward::Request::Mark {
+            items: items.iter().map(ItemRef::of).collect(),
+            mode: steward::Mode::Merge,
+        }
+    );
+    assert_eq!(picked(&state), ["First", "Second"]);
+}
+
+/// Why the queue couldn't be changed is said on the page that asked, or by
+/// the window once that page is gone.
+#[test]
+fn a_failed_change_of_the_queue_is_said_where_it_was_asked() {
+    let mut state = page_on(candidate(1, "Filed", NOW), Vec::new());
+    let visit = state.page_visit().unwrap();
+    let failed = || Action::Answer(visit, page::Action::StewardFailed("It is running.".into()));
+    assert!(failed().is_reply() && failed().answers_change());
+    assert!(state.update(failed()).is_empty());
+    state.update(Action::Back);
+    assert!(matches!(
+        &state.update(failed())[..],
+        [Effect::Notice { warning: true, .. }]
+    ));
+}

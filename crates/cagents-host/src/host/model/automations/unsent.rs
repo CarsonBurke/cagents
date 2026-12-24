@@ -44,7 +44,7 @@ impl Registry {
         let automation = read_automation(&tx, firing.automation)?;
         // A prompt somebody waits on an answer for is not worth a late one;
         // the next prompt starts a run of its own.
-        if automation.active_firing != Some(firing.id)
+        if !automation.holds(firing.id)
             || automation.blocked.is_some()
             || automation.definition.when.answers_prompts()
             || !still_current(&automation, &firing)

@@ -75,7 +75,7 @@ impl Handle {
                 })
             }
             ItemRequest::Give { comments, session } => {
-                let _admitted = admit_person(host, &authority)?;
+                let _admitted = admit_person(host, &authority, NOT_THE_PERSON)?;
                 self.store()
                     .give_comments(&comments, session, now_ms())
                     .map_err(invalid)?;
@@ -128,7 +128,7 @@ impl Handle {
         change: impl FnOnce(&mut super::store::Store, &Subject) -> Result<ItemRecord, String>,
     ) -> Result<Vec<ItemRecord>, ProtocolError> {
         let subject = subject(item).map_err(invalid)?;
-        let _admitted = admit_person(host, authority)?;
+        let _admitted = admit_person(host, authority, NOT_THE_PERSON)?;
         let record = change(&mut self.store(), &subject).map_err(invalid)?;
         Ok(vec![record])
     }
@@ -183,9 +183,10 @@ pub(in crate::host) struct Opened {
 
 /// Admits a change that is only the person's to make, unless the daemon is
 /// about to exit.
-fn admit_person<'a>(
+pub(super) fn admit_person<'a>(
     host: &'a SharedHost,
     authority: &Authority,
+    refusal: &'static str,
 ) -> Result<control_gate::Shared<'a>, ProtocolError> {
     let admitted = host
         .control_gate()
@@ -194,7 +195,7 @@ fn admit_person<'a>(
     client::ensure_control_open(host)?;
     actor(host, authority)?
         .require_user()
-        .map_err(|_| permission_denied(NOT_THE_PERSON))?;
+        .map_err(|_| permission_denied(refusal))?;
     Ok(admitted)
 }
 
@@ -318,7 +319,7 @@ fn check_commit(commit: Option<&str>) -> Result<(), String> {
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     crate::chat::now_ms().unwrap_or_default()
 }
 

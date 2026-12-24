@@ -66,6 +66,8 @@ struct QuestionIds {
     offer_dismiss: widget::Id,
     offer_confirm: widget::Id,
     checkout: widget::Id,
+    /// Steward, which opens its menu.
+    steward: widget::Id,
 }
 
 impl Default for QuestionIds {
@@ -81,6 +83,7 @@ impl Default for QuestionIds {
             offer_dismiss: widget::Id::unique(),
             offer_confirm: widget::Id::unique(),
             checkout: widget::Id::unique(),
+            steward: widget::Id::unique(),
         }
     }
 }
@@ -94,6 +97,7 @@ pub mod discussion_ui;
 pub mod file_pages;
 mod merging;
 pub mod request_ui;
+mod stewarding;
 mod viewed;
 
 /// Indent per tree level, matching the sidebar's file tree.
@@ -344,6 +348,11 @@ pub enum Action {
     Description(crate::github_markdown::Action),
     /// Asks about merging the open pull request.
     Merge(crate::github::merging::Asked),
+    /// Opens or closes what the steward queue offers for it.
+    StewardMenu(bool),
+    /// Escape closed that menu: focus goes back to what opened it.
+    DismissStewardMenu(widget::Id),
+    Steward(crate::steward_ui::Command),
     /// Opens every section of a description, or folds them.
     SetDescriptionsOpen(bool),
     SelectFile(RepoPath),
@@ -428,6 +437,8 @@ pub enum Effect {
     DescriptionsOpen(bool),
     /// Ask the person about merging it.
     Merge(crate::github::merging::Asked),
+    /// Change the steward queue, or open the agent that works on it.
+    Steward(crate::steward_ui::Command),
     /// Put what the person wrote about it in an agent's chat.
     AskAgent(AgentAsk),
 }
@@ -811,6 +822,11 @@ pub struct State {
     checkout_device: Option<String>,
     /// Whether the shell merges pull requests, so the review offers it.
     merges: bool,
+    /// The steward queue, where the shell has one.
+    steward: crate::steward_ui::Shared,
+    /// The review whose steward menu is open, by its generation, so that
+    /// turning to another pull request closes it.
+    steward_menu: Option<u64>,
     parked_discussions: Vec<(ReviewTarget, discussion_ui::DiscussionState)>,
     api: Arc<dyn GitHubReviewApi>,
     cache: Option<Arc<dyn cache::Store>>,
@@ -1116,6 +1132,8 @@ impl State {
             existing_checkout: checkout_ui::Confirmation::default(),
             checkout_device: None,
             merges: false,
+            steward: None,
+            steward_menu: None,
             parked_discussions: Vec::new(),
             api,
             cache: None,
@@ -1496,6 +1514,8 @@ pub struct AppliedRepositoryEffects {
     pub descriptions_open: Option<bool>,
     /// The pull request the person asked to merge, if any (last wins).
     pub merge: Option<crate::github::merging::Asked>,
+    /// What the person asked of the steward queue, if anything (last wins).
+    pub steward: Option<crate::steward_ui::Command>,
     /// What the person wants to ask an agent, if anything (last wins).
     pub ask_agent: Option<AgentAsk>,
 }
@@ -1523,6 +1543,7 @@ impl State {
             selection_changed: None,
             descriptions_open: None,
             merge: None,
+            steward: None,
             ask_agent: None,
         };
         for effect in self.take_effects() {
@@ -1557,6 +1578,7 @@ impl State {
                 Effect::SelectionChanged(number) => applied.selection_changed = Some(number),
                 Effect::DescriptionsOpen(open) => applied.descriptions_open = Some(open),
                 Effect::Merge(asked) => applied.merge = Some(asked),
+                Effect::Steward(command) => applied.steward = Some(command),
                 Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
             }
         }
@@ -1928,6 +1950,20 @@ impl State {
             }
             Action::Merge(asked) => {
                 self.effects.push(Effect::Merge(asked));
+                ActionTask::none()
+            }
+            Action::StewardMenu(open) => {
+                self.show_steward_menu(open);
+                ActionTask::none()
+            }
+            Action::DismissStewardMenu(opener) => {
+                self.show_steward_menu(false);
+                crate::ui_controls::return_focus(opener)
+            }
+            Action::Steward(command) => {
+                self.show_steward_menu(false);
+                self.notice = None;
+                self.effects.push(Effect::Steward(command));
                 ActionTask::none()
             }
             Action::SetDescriptionsOpen(open) => {
@@ -3155,6 +3191,7 @@ impl State {
             ),
         };
         let mut controls: Vec<Element<'_, Action>> = first.into_iter().collect();
+        controls.extend(self.steward_control(modal_open));
         controls.extend([
             checkout.id(self.question_ids.checkout.clone()).into(),
             icon_button(Icon::PopOut, "Open on GitHub")
@@ -3260,6 +3297,7 @@ impl State {
             );
             rows.extend(self.merge_notes());
         }
+        rows.extend(self.steward_note());
         if let Some(confirmation) = self.existing_checkout_view(modal_open) {
             rows.push(confirmation);
         }

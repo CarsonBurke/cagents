@@ -876,6 +876,25 @@ impl Operation for CandidateItems {
     type Reply = CandidateItemsReply;
 }
 
+/// Reads and changes the steward queue; see [`crate::candidates::steward`].
+/// JSON, so a field added later is left out by a peer that doesn't know it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StewardQueue {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub request: crate::candidates::steward::Request,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StewardQueueReply(
+    #[serde(with = "automation_reply_json")] pub crate::candidates::steward::Queue,
+);
+
+impl Operation for StewardQueue {
+    const CAPABILITY: Capability = Capability::StewardQueue;
+    type Reply = StewardQueueReply;
+}
+
 /// Reads what every conversation this computer has records of used over a
 /// period. JSON, so a field added later is left out by a peer that doesn't
 /// know it. A daemon without this capability is sent nothing.
@@ -3020,6 +3039,62 @@ mod tests {
             ],
         }]);
         exchange_matches_its_recording(318, &request, &reply);
+    }
+
+    #[test]
+    fn steward_queue_frames_match_the_recording() {
+        use crate::{
+            candidates::{
+                items::ItemRef,
+                steward::{Entry, Mode, Queue, Request, State, Taker},
+            },
+            work::ItemKey,
+        };
+
+        let item = ItemRef {
+            project: "/repo/.git".into(),
+            key: ItemKey::Branch("fix/quota".into()),
+            pull_request: Some("https://github.com/owner/repo/pull/7".into()),
+        };
+        let request = StewardQueue {
+            authority: crate::agent_execution::Authority::default(),
+            request: Request::Mark {
+                items: vec![item.clone()],
+                mode: Mode::Merge,
+            },
+        };
+        let reply = StewardQueueReply(Queue {
+            entries: vec![
+                Entry {
+                    id: uuid::Uuid::from_u128(1),
+                    item: item.clone(),
+                    mode: Mode::Merge,
+                    state: State::NeedsMe,
+                    queued_at_unix_ms: 1_000,
+                    finished_at_unix_ms: Some(2_000),
+                    automation: Some(Taker {
+                        id: uuid::Uuid::from_u128(2),
+                        name: "Steward".into(),
+                    }),
+                    firing: Some(uuid::Uuid::from_u128(3)),
+                    agent: Some(uuid::Uuid::from_u128(4).into()),
+                    note: Some("Its outcome is uncertain".into()),
+                },
+                Entry {
+                    id: uuid::Uuid::from_u128(5),
+                    item,
+                    mode: Mode::Soft,
+                    state: State::Queued,
+                    queued_at_unix_ms: 3_000,
+                    finished_at_unix_ms: None,
+                    automation: None,
+                    firing: None,
+                    agent: None,
+                    note: None,
+                },
+            ],
+        });
+        exchange_matches_its_recording(329, &request, &reply);
     }
 
     #[test]

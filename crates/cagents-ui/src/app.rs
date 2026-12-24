@@ -184,6 +184,7 @@ mod source_control_ui;
 mod start_ui;
 mod startup_gate;
 mod startup_restore;
+mod steward_ui;
 mod terminal_adoption;
 mod terminal_close;
 mod terminal_end_ui;
@@ -554,6 +555,7 @@ pub struct Cagents {
     sidebar_selection_ui: sidebar_selection_ui::State,
     candidates_selection_ui: candidates_selection_ui::State,
     merge_pull_request: merge_pull_request::State,
+    steward: steward_ui::State,
     chat_ui: chat_ui::State,
     resume_ui: resume_ui::State,
     update_ui: update_ui::State,
@@ -1661,6 +1663,7 @@ impl Application for Cagents {
             sidebar_selection_ui: sidebar_selection_ui::State::default(),
             candidates_selection_ui: candidates_selection_ui::State::default(),
             merge_pull_request: merge_pull_request::State::default(),
+            steward: steward_ui::State::default(),
             chat_ui,
             resume_ui: resume_ui::State::default(),
             update_ui: update_ui::State::new(),

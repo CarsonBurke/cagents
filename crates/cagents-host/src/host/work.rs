@@ -1659,9 +1659,16 @@ impl Handle {
     /// The board of `scope` as last read, for one question about it: it waits
     /// for a project's first scan, but doesn't have GitHub polled as a board
     /// somebody looks at does.
-    fn glance(&self, host: &SharedHost, scope: &Scope) -> Result<Board, String> {
+    pub(super) fn glance(&self, host: &SharedHost, scope: &Scope) -> Result<Board, String> {
         let (selected, shared) = self.trackable_projects(true, || self.resolve(host, scope))?;
         self.wait_for(&selected, false, false, shared);
+        Ok(self.assemble(host, &selected))
+    }
+
+    /// The board of the open project at `repository` as it stands, without
+    /// waiting for anything: one not scanned yet has nothing on it.
+    pub(super) fn last_read(&self, host: &SharedHost, repository: &Path) -> Result<Board, String> {
+        let selected = self.resolve(host, &Scope::Project(repository.to_owned()))?;
         Ok(self.assemble(host, &selected))
     }
 
@@ -2867,6 +2874,8 @@ impl Scanner {
     }
 }
 
+#[cfg(test)]
+mod steward_tests;
 #[cfg(test)]
 mod watch_recovery_tests;
 

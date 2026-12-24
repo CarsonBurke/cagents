@@ -1,0 +1,158 @@
+use super::*;
+use crate::{
+    candidates::steward::Mode,
+    work::{Column, Project, PullRequest, Worktree},
+};
+
+const REPOSITORY: &str = "/repo/.git";
+const ADDRESS: &str = "https://github.com/o/r/pull/7";
+
+fn card(branch: &str, state: Option<PullRequestState>) -> Item {
+    Item {
+        project: REPOSITORY.into(),
+        project_name: "repo".into(),
+        key: ItemKey::Branch(branch.into()),
+        branch: Some(branch.into()),
+        worktree: Some(Worktree {
+            path: format!("/repo/.worktrees/{branch}").into(),
+            primary: false,
+            locked: false,
+            created_at_unix_ms: None,
+        }),
+        head: None,
+        comparison: None,
+        dirty: Some(Default::default()),
+        pull_request: state.map(|state| PullRequest {
+            number: 7,
+            title: "Feature".into(),
+            url: ADDRESS.into(),
+            state,
+            draft: false,
+            head_oid: "abc".into(),
+            contains_local_head: true,
+            checks: None,
+            review: None,
+            updated_at: "2026-10-21T00:00:00Z".into(),
+            read: None,
+            size: None,
+            created_at: None,
+            mergeable: None,
+        }),
+        linear: None,
+        sessions: Vec::new(),
+        last_activity: None,
+        error: None,
+        column: Column::InProgress,
+        derived: Column::InProgress,
+        pinned: false,
+        head_comparison: None,
+        subject: None,
+        summary: None,
+        size: None,
+    }
+}
+
+fn board(items: Vec<Item>) -> Board {
+    Board {
+        generated_at_unix_ms: 1,
+        stale_after_days: 14,
+        projects: vec![Project {
+            repository: REPOSITORY.into(),
+            name: "repo".into(),
+            root: Some("/repo".into()),
+            base: Some("origin/main".into()),
+            scanned_at_unix_ms: Some(1),
+            scan_error: None,
+            forge: Forge::Synced {
+                at_unix_ms: 1,
+                error: None,
+            },
+        }],
+        items,
+        linear_unavailable: None,
+    }
+}
+
+fn waiting(branch: &str, pull_request: Option<&str>) -> Waiting {
+    Waiting {
+        attempt: Uuid::from_u128(1),
+        item: ItemRef {
+            project: REPOSITORY.into(),
+            key: ItemKey::Branch(branch.into()),
+            pull_request: pull_request.map(Into::into),
+        },
+        mode: Mode::Merge,
+    }
+}
+
+fn work(look: Look) -> Work {
+    match look {
+        Look::Work(work) => work,
+        look => panic!("nothing to work on: {look:?}"),
+    }
+}
+
+#[test]
+fn an_item_is_worked_on_in_its_worktree_as_it_stands_now() {
+    // Its pull request was opened after it was marked.
+    let opened = board(vec![card("fix", Some(PullRequestState::Open))]);
+    let found = work(look(Some(&opened), &waiting("fix", None)));
+    assert_eq!(found.worktree, Some("/repo/.worktrees/fix".into()));
+    assert_eq!(found.branch.as_deref(), Some("fix"));
+    assert_eq!(found.pull_request.as_deref(), Some(ADDRESS));
+    assert_eq!(found.mode, Mode::Merge);
+
+    let mut remote = card("fix", Some(PullRequestState::Open));
+    remote.worktree = None;
+    let found = look(Some(&board(vec![remote])), &waiting("fix", Some(ADDRESS)));
+    assert_eq!(work(found).worktree, None);
+
+    // What was committed after a merge is other work.
+    let mut went_on = card("fix", Some(PullRequestState::Merged));
+    went_on.dirty = Some(crate::work::Dirty {
+        paths: 1,
+        ..Default::default()
+    });
+    let found = look(Some(&board(vec![went_on])), &waiting("fix", None));
+    assert_eq!(work(found).pull_request, None);
+}
+
+#[test]
+fn an_item_finished_or_gone_before_its_turn_ends_without_a_run() {
+    let ended = |board: &Board, waiting: &Waiting| match look(Some(board), waiting) {
+        Look::Ended(state, _) => state,
+        look => panic!("it isn't over: {look:?}"),
+    };
+    let merged = board(vec![card("fix", Some(PullRequestState::Merged))]);
+    assert_eq!(ended(&merged, &waiting("fix", None)), State::Done);
+    assert_eq!(ended(&merged, &waiting("fix", Some(ADDRESS))), State::Done);
+    let empty = board(Vec::new());
+    assert_eq!(ended(&empty, &waiting("fix", None)), State::Failed);
+    assert_eq!(
+        ended(&empty, &waiting("fix", Some(ADDRESS))),
+        State::NeedsMe
+    );
+}
+
+#[test]
+fn an_item_waits_while_the_board_cannot_speak_for_it() {
+    let its = waiting("fix", Some(ADDRESS));
+    assert_eq!(look(None, &its), Look::Wait);
+    let mut unread = board(Vec::new());
+    unread.projects[0].scanned_at_unix_ms = None;
+    assert_eq!(look(Some(&unread), &waiting("fix", None)), Look::Wait);
+    for forge in [
+        Forge::Pending,
+        Forge::Unavailable {
+            reason: "Signed out".into(),
+        },
+        Forge::Synced {
+            at_unix_ms: 1,
+            error: Some("Offline".into()),
+        },
+    ] {
+        let mut offline = board(Vec::new());
+        offline.projects[0].forge = forge;
+        assert_eq!(look(Some(&offline), &its), Look::Wait);
+    }
+}

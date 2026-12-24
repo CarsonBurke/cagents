@@ -260,7 +260,8 @@ mod tests {
         let left: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-                     WHERE sql LIKE '%steward%' OR sql LIKE '%target_override%')",
+                     WHERE (sql LIKE '%steward%' AND tbl_name <> 'automation_steward_queue')
+                        OR sql LIKE '%target_override%')",
                 [],
                 |row| row.get(0),
             )
