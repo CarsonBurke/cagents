@@ -18,10 +18,10 @@
 
 use super::{
     Asked, Attempt, Continuations, Kept, Lineage, MODE_NOT_SAVED, Outcome, RECENT, RECHECK, RETRY,
-    Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn,
+    Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn, Who,
     account_selection::{self, AccountSelection},
     after, conversation_of, give_up, lineage_of, mailbox, now, owed_modes, resume, runtime, sooner,
-    with_registry,
+    unfinished, with_registry,
 };
 use crate::{
     account::{Account, AccountId},
@@ -1229,6 +1229,7 @@ fn decide(
     chat: TerminalId,
     change: LimitWaitChange,
 ) -> Result<(), String> {
+    let stops = unfinished::stops(host);
     let lineage = lineage_of(host, chat)?;
     let continuations = courier.continuations();
     let wait = with_registry(host, |registry| registry.limit_wait(lineage))?
@@ -1257,7 +1258,9 @@ fn decide(
     }
     continuations.change(courier, host, lineage, |wait| {
         wait.phase = WaitPhase::Waiting;
-    })
+    })?;
+    unfinished::wrote(host, chat, Who::Person, stops);
+    Ok(())
 }
 
 fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, String> {

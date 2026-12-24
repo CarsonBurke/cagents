@@ -45,6 +45,53 @@ pub(super) fn named_project_publisher(
     publisher_connection_with(Capabilities::only(Capability::ReopenObservedProject), serve)
 }
 
+/// A daemon that answers one question about a checkout's channel with
+/// `reply`, and the read of the model that follows with `model`.
+pub(super) fn checkout_channel_publisher(
+    expected: crate::terminal::ipc::named::CheckoutChannel,
+    reply: crate::terminal::ipc::named::CheckoutChannelReply,
+    model: WorkspaceModel,
+) -> (ControlClient, std::thread::JoinHandle<()>) {
+    publisher_connection_with(
+        Capabilities::only(Capability::CheckoutChannel),
+        move |peer, proof| {
+            let Frame::Named(frame) = FrameCodec::new(MAX_FRAME_BYTES)
+                .read_decoding(peer, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("the question must use negotiated framing");
+            };
+            assert_eq!(frame.capability(), Some(Capability::CheckoutChannel));
+            assert_eq!(
+                frame
+                    .decode_payload::<crate::terminal::ipc::named::CheckoutChannel>()
+                    .unwrap(),
+                expected
+            );
+            let response = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                frame.request_id,
+                proof.clone(),
+                Capability::CheckoutChannel,
+                reply,
+            )
+            .unwrap();
+            write_frame(peer, &response.wire()).unwrap();
+            let read: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(read.request, ClientRequest::ReadWorkspaceModel);
+            publisher_reply(
+                peer,
+                proof,
+                read.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::WorkspaceModel { model },
+                },
+            );
+        },
+    )
+}
+
 fn publisher_connection_with(
     capabilities: Capabilities,
     serve: impl FnOnce(&mut std::os::unix::net::UnixStream, &crate::model::HostSessionProof)

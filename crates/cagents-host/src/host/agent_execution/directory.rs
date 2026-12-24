@@ -281,8 +281,9 @@ pub(super) fn full_listing_count() -> usize {
 /// of one channel or one session's history, also includes chats whose
 /// provider exited, and names each session only by its own title: the
 /// channel's title, a fallback elsewhere, would label every member alike.
-/// With `standing`, each chat member also reports its usage limit and the
-/// account it runs on, which costs a read of the account registry and cache.
+/// With `standing`, each chat member also reports the account it runs on,
+/// which costs a read of the account registry and cache. Every listing reports
+/// the usage limit that stops a chat, and reads those only once one does.
 pub(super) fn list(
     host: &SharedHost,
     authority: &Authority,
@@ -398,7 +399,7 @@ pub(super) fn list(
                 .iter()
                 .map(|entry| Ok((entry.id, registry.saved_names(entry.id)?)))
                 .collect::<Result<HashMap<_, _>, String>>()?;
-            let limited_until = if standing {
+            let limited_until = if live.iter().any(|entry| entry.failure.is_some()) {
                 registry.limited_until()?
             } else {
                 BTreeMap::new()
@@ -495,9 +496,13 @@ pub(super) fn list(
     let caller_channel = caller.and_then(|caller| channel_of(&view_scope(caller)));
     let lineage_channel = lineage_channel(&model, &agents, &scopes, &succession, &channel_history);
     let now = super::now();
-    let accounts = standing
-        .then(|| super::account_info::Accounts::load(now))
-        .flatten();
+    let accounts = std::cell::OnceCell::new();
+    let account_of = |chat: Option<&crate::chat::runtime::Handle>, provider| {
+        accounts
+            .get_or_init(|| super::account_info::Accounts::load(now))
+            .as_ref()?
+            .of(provider?, chat?)
+    };
     let calibration = standing.then(|| host.services().prompt_cache());
     let mut me = None;
     let mut sessions = Vec::new();
@@ -583,24 +588,23 @@ pub(super) fn list(
             relation,
             lineage: lineage(live.id),
         };
-        let mut account = accounts
-            .as_ref()
-            .zip(live.chat.as_ref())
-            .zip(live.provider)
-            .and_then(|((accounts, chat), provider)| accounts.of(provider, chat));
-        let mut limit = live
-            .provider
-            .filter(|_| standing && !live.exited)
-            .and_then(|provider| {
-                stopping_limit(
-                    provider,
-                    live.chat.as_ref().is_some_and(|chat| chat.turn_accepted()),
-                    live.failure.as_deref(),
-                    live.chat.as_ref().and_then(|chat| chat.finished_at()),
-                    || account.clone(),
-                    now,
-                )
-            });
+        let mut account = standing
+            .then(|| account_of(live.chat.as_ref(), live.provider))
+            .flatten();
+        let mut limit = live.provider.filter(|_| !live.exited).and_then(|provider| {
+            stopping_limit(
+                provider,
+                live.chat.as_ref().is_some_and(|chat| chat.turn_accepted()),
+                live.failure.as_deref(),
+                live.chat.as_ref().and_then(|chat| chat.finished_at()),
+                || {
+                    account
+                        .clone()
+                        .or_else(|| account_of(live.chat.as_ref(), live.provider))
+                },
+                now,
+            )
+        });
         if let Some(limit) = &mut limit
             && let Some(until) = limited_until.get(&lineage(live.id))
         {

@@ -403,7 +403,7 @@ fn close_owned(
             // lines with it.
             _ => {
                 super::super::schedules::closed(host, session.id);
-                super::super::unfinished::closed(host, session.id);
+                continuation::closed_for_good(host, session.id);
             }
         }
     }

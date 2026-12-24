@@ -594,7 +594,8 @@ impl Cagents {
         // this window's own. Both reads are of the
         // window's channels, which in a run hold only the edges reconciled so
         // far: a move out of the shown channel first settles what the edges
-        // before it owe, so it meets the window as it would alone.
+        // before it owe, so it meets the window as it would alone. So does a
+        // move out of the strip it shows.
         let mut tasks = Vec::new();
         let mut settled = Projection::Unchanged;
         let (registry, edit) = match &update {
@@ -602,14 +603,17 @@ impl Cagents {
             ModelUpdate::Committed { edit, receipt, .. } => (Some(receipt.identity), Some(edit)),
             _ => (None, None),
         };
-        let departure = edit
-            .filter(|_| registry.is_none_or(|registry| registry == self.workspace_model.identity))
-            .and_then(|edit| {
-                if self.moves_out_of_shown_channel(edit) {
-                    settled = self.settle_observed_run(&mut tasks);
-                }
-                self.pane_departure(edit)
-            });
+        let edit = edit
+            .filter(|_| registry.is_none_or(|registry| registry == self.workspace_model.identity));
+        let leaves_strip = edit.is_some_and(|edit| self.moves_out_of_shown_strip(edit));
+        let departure = edit.and_then(|edit| {
+            if leaves_strip || self.moves_out_of_shown_channel(edit) {
+                settled = self.settle_observed_run(&mut tasks);
+            }
+            self.pane_departure(edit)
+        });
+        // A complete model or the daemon's answer moves a strip's panes too.
+        let strip = self.strip_on_screen();
         let (task, projection) = self.project_workspace_model_update(update);
         let projection = projection.widen(settled);
         // An update that settled nothing keeps its own task as it is.
@@ -619,16 +623,32 @@ impl Cagents {
             tasks.push(task);
             Task::batch(std::mem::take(&mut tasks))
         };
-        let Some(departure) = departure else {
+        if departure.is_none() && strip.is_none() {
             return (task, projection);
-        };
+        }
         tasks.push(task);
-        // The departure reads where the edit put the pane, which only the
+        // Either reads where the edit put the pane, which only the
         // reconciliation the edge owes writes into the window's channels; in
         // a run that reconciliation would otherwise wait for the run's end.
-        let projection = projection.widen(self.settle_observed_run(&mut tasks));
+        let projection = if departure.is_some() || leaves_strip {
+            projection.widen(self.settle_observed_run(&mut tasks))
+        } else {
+            projection
+        };
         let active = self.durable.active_channel;
-        tasks.push(self.pane_departed(departure));
+        if let Some(departure) = departure {
+            tasks.push(self.pane_departed(departure));
+        }
+        let followed = self.follow_strip(strip);
+        if followed.units() > 0 {
+            tasks.push(followed);
+        }
+        // An update that moved nothing keeps its own task as it is.
+        let task = if tasks.len() == 1 {
+            tasks.remove(0)
+        } else {
+            Task::batch(tasks)
+        };
         // Following changes which channel the window shows, which only the
         // full projection carries through to the sidebar and chrome.
         let projection = if self.durable.active_channel == active {
@@ -636,7 +656,7 @@ impl Cagents {
         } else {
             Projection::Full
         };
-        (Task::batch(tasks), projection)
+        (task, projection)
     }
 
     pub(super) fn project_workspace_model_update(
@@ -1275,6 +1295,10 @@ impl Cagents {
             }
             ModelUpdate::ChannelCreationRefused { channel, error } => {
                 self.reject_move_back_channel(channel, error);
+                Task::none()
+            }
+            ModelUpdate::StripChannelAnswered { request, channel } => {
+                self.note_strip_channel_answer(request, channel);
                 Task::none()
             }
             ModelUpdate::SavedCheckoutRefused {
@@ -2037,7 +2061,14 @@ impl Cagents {
             }
         }
         Task::batch([
-            self.retire_registry_removed_channel(id),
+            self.retire_registry_removed_channel(
+                id,
+                match edit {
+                    ModelEdit::RetireEmptyChannel { .. }
+                    | ModelEdit::RetireUnnamedChannel { .. } => Removal::Unused,
+                    _ => Removal::Elsewhere,
+                },
+            ),
             self.finish_channel_reopen(id),
         ])
     }
@@ -2362,7 +2393,8 @@ impl Cagents {
                 // them.
                 let withdrawn = self.withdrawn_channel_automation_panes(id, &model);
                 self.detach_withdrawn_channel_automation_panes(id, &withdrawn);
-                tasks.push(self.retire_peer_channel(id));
+                let outliving = self.panes_outliving_channel(id, &model, Removal::Missing);
+                tasks.push(self.retire_peer_channel(id, outliving, Removal::Missing));
                 changed = true;
             } else {
                 republished.push(id);
@@ -3445,24 +3477,9 @@ impl Cagents {
         id: ChannelId,
         project_id: ProjectId,
     ) {
-        let Some(project) = self.sidebar_model.project(project_id) else {
+        let Some(repository) = self.publish_channel_project(project_id) else {
             return;
         };
-        let repository = project.repository.clone();
-        // Open the project before its first channel, including if the
-        // registry was replaced while these edits waited in the queue.
-        // Use its known name when the window still shows a fallback.
-        let name = self
-            .workspace_model
-            .project(&repository)
-            .and_then(|known| learned_project_name(project, known))
-            .unwrap_or(&project.name)
-            .to_owned();
-        self.publish_model_edit(ModelEdit::OpenProject {
-            kind: project.kind,
-            repository: repository.clone(),
-            name,
-        });
         // A new channel's title is empty; a revived one keeps the name it had.
         let (title, title_source, checkout) = self
             .durable
@@ -3484,6 +3501,60 @@ impl Cagents {
             title_source,
             checkout,
         });
+    }
+
+    /// Asks the daemon which channel takes the panes this window holds in
+    /// `checkout` outside any channel. `request` names the question in its
+    /// answer, and the channel itself if the daemon has to make one. False
+    /// when it could not be asked.
+    pub(in crate::app) fn publish_strip_channel(
+        &mut self,
+        request: ChannelId,
+        project_id: ProjectId,
+        checkout: Option<PathBuf>,
+        title: String,
+    ) -> bool {
+        let Some(repository) = self.publish_channel_project(project_id) else {
+            return false;
+        };
+        let Some(admission) = self.workspace_write_admission() else {
+            return false;
+        };
+        let edit = ModelEdit::CreateChannel {
+            id: request,
+            repository,
+            title,
+            title_source: crate::model::ChannelTitleSource::Manual,
+            checkout,
+        };
+        self.publish_model_request(
+            &admission,
+            ModelRequest {
+                strip_channel: true,
+                ..edit.into()
+            },
+        )
+    }
+
+    /// Opens a project ahead of a channel of its own, and says where it is.
+    fn publish_channel_project(&mut self, project_id: ProjectId) -> Option<PathBuf> {
+        let project = self.sidebar_model.project(project_id)?;
+        let repository = project.repository.clone();
+        // Open the project before its first channel, including if the
+        // registry was replaced while these edits waited in the queue.
+        // Use its known name when the window still shows a fallback.
+        let name = self
+            .workspace_model
+            .project(&repository)
+            .and_then(|known| learned_project_name(project, known))
+            .unwrap_or(&project.name)
+            .to_owned();
+        self.publish_model_edit(ModelEdit::OpenProject {
+            kind: project.kind,
+            repository: repository.clone(),
+            name,
+        });
+        Some(repository)
     }
 
     /// Publishes a channel this window holds and the registry has never heard
