@@ -147,7 +147,7 @@ impl Daemon {
     }
 
     /// A Claude chat in `conversation` whose helper process a script plays. It
-    /// is up and idle.
+    /// is up and idle, and can be told what cagents itself sends.
     pub(in crate::host::work) fn scripted(
         &self,
         conversation: &str,
@@ -165,7 +165,9 @@ impl Daemon {
                 draft_model: None,
             },
         };
-        let (chat, helper) = Chat::fixture_scripted(&source, Err("fixture has no account".into()));
+        let (mut chat, helper) =
+            Chat::fixture_scripted(&source, Err("fixture has no account".into()));
+        chat.fixture_opens_frames();
         {
             let mut script = helper.script.lock().unwrap();
             script.confirmed_session = Some(conversation.to_owned());
