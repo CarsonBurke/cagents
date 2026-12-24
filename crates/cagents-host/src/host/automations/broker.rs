@@ -1567,7 +1567,8 @@ impl Handle {
             _ => false,
         };
         // Read while its chat still runs: closing it ends these with it.
-        let (mut left_running, subagents) = if release == AutomationRelease::Fresh && !agent.closed {
+        let (mut left_running, subagents) = if release == AutomationRelease::Fresh && !agent.closed
+        {
             let handle = agent.session.as_ref().and_then(|session| {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
                 Some(state.chats.get(&session.id())?.handle())

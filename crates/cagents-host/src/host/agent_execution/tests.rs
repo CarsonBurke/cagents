@@ -2293,7 +2293,12 @@ fn a_fresh_run_is_let_go_of_once_its_subagents_end() {
     dispatch_accepted(&host, accepted.clone()).unwrap();
     let agent = accepted.agent.id;
     let run = settled(&host, accepted.run.id);
-    let agent = registry(&host).unwrap().lock().unwrap().agent(agent).unwrap();
+    let agent = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(agent)
+        .unwrap();
     let Some(HostedSession::Chat(session)) = agent.session else {
         panic!("expected the automation's chat");
     };

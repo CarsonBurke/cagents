@@ -1411,7 +1411,11 @@ impl Registry {
         {
             return Ok(());
         }
-        let mut note = format!("{}{}", crate::automations::STOPPED_WITH_IT, commands.join(", "));
+        let mut note = format!(
+            "{}{}",
+            crate::automations::STOPPED_WITH_IT,
+            commands.join(", ")
+        );
         if crate::agent_execution::truncate(&mut note, 400) {
             note.push('…');
         }

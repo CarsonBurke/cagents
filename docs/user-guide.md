@@ -1575,11 +1575,15 @@ chat stays in run history, and in the window while its pane is open.
 **Never** keeps it for as long as it stays open. Changing it keeps the
 automation on. A ready provider still finishing ordinary work retains the run’s
 slot until verified idle. The schedule stays enabled, overlapping occurrences
-are skipped, and the finished prompt is never resent. A fresh chat's subagents may work on for up to six hours after its run ends. One
-that by then only waits for something it started, such as a server, is stopped
-after an hour, and those of a run you stopped, or that failed, are stopped at
-once. If one can't be stopped, the automation pauses and says which. History
-shows
+are skipped, and the finished prompt is never resent.
+
+Subagents that a fresh run leaves at work when it ends may go on for up to six
+hours, and the run's chat closes once they are done. One that only waits for
+something it started, such as a server, is stopped after an hour. Those of a run
+you stopped, or that failed, are stopped at once. If one is still there after
+that, the automation pauses and names it.
+
+History shows
 “Session still closing” during cleanup. Explicitly pausing the schedule stays effective
 after cleanup. Permission requests and uncertain ownership still require attention.
 If you take over the chat, automatic cleanup and reuse

@@ -7762,10 +7762,7 @@ fn a_finished_run_says_what_came_of_it() {
     running.diagnostic = Some("Waited for an agent slot before starting.".into());
     let mut cut_short = finished.clone();
     cut_short.id = Uuid::new_v4();
-    cut_short.diagnostic = Some(format!(
-        "{}npm test",
-        crate::automations::STOPPED_WITH_IT
-    ));
+    cut_short.diagnostic = Some(format!("{}npm test", crate::automations::STOPPED_WITH_IT));
     let mut state = State {
         section: Section::RunHistory,
         history: vec![finished, failed, running, cut_short].into(),
