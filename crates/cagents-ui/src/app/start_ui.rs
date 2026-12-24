@@ -709,10 +709,11 @@ impl Cagents {
             Readiness::Ready
             | Readiness::OutOfUsage
             | Readiness::Checking
-            | Readiness::SelfManaged => return None,
-            Readiness::SignedOut { .. }
-            | Readiness::Unreported
-            | Readiness::Unconfirmed { signed_in_at: None } => {
+            | Readiness::SelfManaged
+            | Readiness::Unreported => return None,
+            // Offered only to someone known to be signed out: as it starts,
+            // Codex's sign-in deletes an API key it has stored.
+            Readiness::SignedOut { .. } => {
                 let account = account()?;
                 let running = self.signing_in(&account);
                 button("Sign in")
@@ -722,9 +723,7 @@ impl Cagents {
                     .on_press_maybe((!running).then(|| Message::Start(Action::SignIn(account))))
                     .into()
             }
-            Readiness::Unconfirmed {
-                signed_in_at: Some(_),
-            } => {
+            Readiness::Unconfirmed { .. } => {
                 let account = account();
                 let ready = account
                     .as_ref()

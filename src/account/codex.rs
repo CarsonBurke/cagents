@@ -35,8 +35,9 @@ pub fn parse_account(result: &Value) -> Result<Identity, UsageStatus> {
             UsageStatus::NeedsLogin
         });
     }
-    if account["type"].as_str() != Some("chatgpt") {
-        return Err(UsageStatus::Unavailable);
+    if !on_a_plan(result) {
+        // Signed in with a key or a cloud account, which names nobody.
+        return Ok(Identity::default());
     }
     let text = |key: &str| {
         account[key]
@@ -51,6 +52,12 @@ pub fn parse_account(result: &Value) -> Result<Identity, UsageStatus> {
         plan: text("planType").filter(|plan| plan != "unknown"),
         disputed_by: None,
     })
+}
+
+/// Whether the login `account/read` reports is a ChatGPT one, whose plan has
+/// limits to read.
+pub fn on_a_plan(result: &Value) -> bool {
+    result["account"]["type"].as_str() == Some("chatgpt")
 }
 
 /// The snapshot an `account/rateLimits/read` result describes.
@@ -612,10 +619,12 @@ mod tests {
             parse_account(&json!({"account": null, "requiresOpenaiAuth": false})),
             Err(UsageStatus::Unavailable)
         );
-        assert_eq!(
-            parse_account(&json!({"account": {"type": "apiKey"}, "requiresOpenaiAuth": true})),
-            Err(UsageStatus::Unavailable)
-        );
+        for kind in ["apiKey", "amazonBedrock"] {
+            assert_eq!(
+                parse_account(&json!({"account": {"type": kind}, "requiresOpenaiAuth": true})),
+                Ok(Identity::default())
+            );
+        }
     }
 
     /// Every bucket is reported, the default one first, each window keyed by

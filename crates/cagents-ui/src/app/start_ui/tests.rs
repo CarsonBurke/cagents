@@ -115,6 +115,22 @@ fn an_agent_is_never_called_ready_before_it_answered() {
     assert!(!app.agent_ready());
 }
 
+/// Codex deletes a stored API key as its sign-in starts, so the page never
+/// offers that to someone whose agent may be working on one.
+#[test]
+fn only_an_agent_known_to_be_signed_out_is_offered_a_sign_in() {
+    let app = app_with(&[(Provider::Codex, UsageStatus::Unavailable)]);
+    let (buttons, texts) = page(&app);
+    assert!(
+        !buttons.contains(&"Sign in to Codex".to_owned()),
+        "{buttons:?}"
+    );
+    assert!(
+        texts.contains(&"Installed, reports no sign-in".to_owned()),
+        "{texts:?}"
+    );
+}
+
 /// Presses Install for `provider` and answers the pane it opened.
 fn press_install(app: &mut Cagents, provider: Provider) -> CardId {
     let _ = app.update(Message::AccountUi(account_ui::Action::Install(provider)));
