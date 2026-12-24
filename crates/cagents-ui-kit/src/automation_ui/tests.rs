@@ -531,6 +531,29 @@ fn a_run_waiting_for_its_account_reads_as_waiting() {
     assert_eq!(rows::last_label(&state.rows[0]), "Queued");
 }
 
+/// The times skipped for a run are newer than it, and would hide that it goes
+/// on, and then how it ended.
+#[test]
+fn a_time_skipped_for_a_run_does_not_hide_how_the_run_stands() {
+    use crate::automations::{FiringState, SkipReason};
+    let automation = test_support::automation();
+    let mut state = State {
+        rows: vec![automation.summary(None)].into(),
+        ..Default::default()
+    };
+    let mut skipped = history_firing(200, FiringState::Skipped);
+    skipped.automation = automation.id;
+    skipped.skip = Some(SkipReason::Overlap);
+    let mut run = history_firing(100, FiringState::Running);
+    run.automation = automation.id;
+    for outcome in [FiringState::Running, FiringState::Failed] {
+        run.state = outcome;
+        state.refresh_last_outcome(&skipped, true);
+        state.refresh_last_outcome(&run, true);
+        assert_eq!(state.rows[0].last_state, Some(outcome));
+    }
+}
+
 #[test]
 fn coalesced_skips_keep_one_history_identity_and_show_the_range_in_detail() {
     use crate::automations::{

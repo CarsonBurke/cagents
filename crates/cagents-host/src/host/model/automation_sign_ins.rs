@@ -5,13 +5,14 @@
 //! only after none waits for it. A refused start is one automation's own, and
 //! makes a notice for each thing that stops it.
 //!
-//! A run its schedule skipped waits for nothing, but the reader is told of it
-//! the same way, at most once a day for each automation.
+//! A run its schedule skipped, or that failed before it had an agent, waits
+//! for nothing, but the reader is told of it the same way, at most once a day
+//! for each automation.
 //!
 //! The tables are named for the sign-ins they first held. Their `account` is
 //! the account to sign in to, or for a refused start, a key of what stops it
-//! that opens with [`START`], or for a skipped run, its automation after
-//! [`SKIPPED`].
+//! that opens with [`START`], or for a missed run, its automation after
+//! [`MISSED`].
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
@@ -24,13 +25,13 @@ use crate::{
 /// What opens the key of a refused start. No account's identity does.
 const START: &str = "start:";
 
-/// What opens the key of an automation's skipped runs. No account's identity
+/// What opens the key of an automation's missed runs. No account's identity
 /// does either.
-const SKIPPED: &str = "skipped:";
+const MISSED: &str = "skipped:";
 
-/// How long after the reader is told of an automation's skipped run they
+/// How long after the reader is told of an automation's missed run they
 /// aren't told of its next.
-const SKIPPED_AGAIN_MS: u64 = 24 * 60 * 60 * 1_000;
+const MISSED_AGAIN_MS: u64 = 24 * 60 * 60 * 1_000;
 
 /// How long a start is refused before the reader is told: what passes by
 /// itself, as a chat finishing other work does, needs nobody.
@@ -80,14 +81,15 @@ pub(super) fn start_refused(
     waits_on(tx, firing.id, &key, now_ms)
 }
 
-/// The schedule of an automation skipped the saved `firing`. An automation
-/// that waits for something else is told of for that, which is why it skips.
-pub(super) fn skipped(tx: &Transaction<'_>, firing: &Firing, now_ms: u64) -> Result<(), String> {
+/// The schedule of an automation skipped the saved `firing`, or it failed with
+/// no agent. An automation that waits for something else is told of for that,
+/// which is why it skips.
+pub(super) fn missed(tx: &Transaction<'_>, firing: &Firing, now_ms: u64) -> Result<(), String> {
     let automation = firing.automation.to_string();
-    let key = format!("{SKIPPED}{automation}");
+    let key = format!("{MISSED}{automation}");
     tx.execute(
         "DELETE FROM automation_sign_in_waits WHERE account = ?1 AND since_ms <= ?2",
-        params![key, now_ms.saturating_sub(SKIPPED_AGAIN_MS)],
+        params![key, now_ms.saturating_sub(MISSED_AGAIN_MS)],
     )
     .map_err(|error| error.to_string())?;
     tx.execute(
@@ -159,7 +161,7 @@ pub(super) fn settle(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String
         .execute(
             "DELETE FROM automation_sign_in_waits
              WHERE firing = ?1 AND substr(account, 1, length(?2)) <> ?2",
-            params![firing.id.to_string(), SKIPPED],
+            params![firing.id.to_string(), MISSED],
         )
         .map_err(|error| error.to_string())?;
     if ended == 0 {
@@ -168,7 +170,15 @@ pub(super) fn settle(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String
     end_notices(tx)
 }
 
-/// A signed-out account, a refused start or a skipped run the reader has yet
+/// Why an automation has no run for a time its schedule set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::host) enum Missed {
+    Skipped(SkipReason),
+    /// It failed before it had an agent.
+    Failed,
+}
+
+/// A signed-out account, a refused start or a missed run the reader has yet
 /// to be told of, and the first automation it is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::host) struct Untold {
@@ -179,8 +189,8 @@ pub(in crate::host) struct Untold {
     /// The automation's newest lifecycle entry. A later edit or removal
     /// settles the notice.
     pub sequence: u64,
-    /// Why its schedule skipped the run, where that is what there is to tell.
-    pub skipped: Option<SkipReason>,
+    /// How it missed the run, where that is what there is to tell.
+    pub missed: Option<Missed>,
 }
 
 impl Untold {
@@ -191,7 +201,7 @@ impl Untold {
 
     /// The same for each try at telling of one wait.
     pub fn evidence_key(&self) -> String {
-        let what = if self.skipped.is_some() {
+        let what = if self.missed.is_some() {
             "skipped"
         } else if self.is_refused_start() {
             "start"
@@ -227,7 +237,7 @@ impl Registry {
             .and_then(|mut query| {
                 query
                     .query_row(
-                        params![START, now_ms.saturating_sub(START_GRACE_MS), SKIPPED],
+                        params![START, now_ms.saturating_sub(START_GRACE_MS), MISSED],
                         |row| {
                             Ok((
                                 row.get(0)?,
@@ -244,6 +254,17 @@ impl Registry {
             .map_err(|error| error.to_string())?
             .map(
                 |(account, firing, since_ms, automation, sequence, skipped)| {
+                    let missed = if account.starts_with(MISSED) {
+                        Some(match skipped {
+                            Some(reason) => Missed::Skipped(
+                                serde_json::from_value(reason.into())
+                                    .map_err(|error| error.to_string())?,
+                            ),
+                            None => Missed::Failed,
+                        })
+                    } else {
+                        None
+                    };
                     Ok(Untold {
                         account,
                         firing,
@@ -252,10 +273,7 @@ impl Registry {
                             .parse()
                             .map_err(|_| "Stored automation identity is invalid".to_owned())?,
                         sequence,
-                        skipped: skipped
-                            .map(|reason| serde_json::from_value(reason.into()))
-                            .transpose()
-                            .map_err(|error| error.to_string())?,
+                        missed,
                     })
                 },
             )
@@ -274,9 +292,9 @@ impl Registry {
             [&told.account],
         )
         .map_err(|error| error.to_string())?;
-        // Nothing ends the notice of a skipped run but the reader, or a change
+        // Nothing ends the notice of a missed run but the reader, or a change
         // to its automation.
-        if told.skipped.is_none() {
+        if told.missed.is_none() {
             tx.execute(
                 "INSERT OR REPLACE INTO automation_sign_in_notices(automation, account, sequence, over)
                  VALUES (?1, ?2, ?3, 0)",

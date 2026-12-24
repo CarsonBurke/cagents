@@ -1380,9 +1380,10 @@ overlapping deadline is skipped rather than queued behind it.
 You get a notification on this computer when a scheduled run is skipped, whether
 cagents could not start it in time or the run before it hadn't finished. It opens
 the automation, whose history says which, and where **Run now** makes up for it.
-There is at most one a day for each automation; its history lists every skipped
-run. A precheck that says no is not a skipped run in this sense, and sends
-nothing.
+A scheduled run that fails before its agent starts, as when its first command
+times out, is told of the same way. There is at most one a day for each
+automation; its history lists every such run. A precheck that says no is not a
+skipped run in this sense, and sends nothing.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory with a bounded timeout.

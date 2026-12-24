@@ -1987,6 +1987,11 @@ impl State {
         })
     }
     fn refresh_last_outcome(&mut self, firing: &Firing, newest_page: bool) {
+        // As the daemon lists it: a time skipped because a run was under way
+        // would hide how that run stands.
+        if firing.skip == Some(crate::automations::SkipReason::Overlap) {
+            return;
+        }
         let key = (firing.created_ms, firing.id);
         let known = self.last_firings.get(&firing.automation).copied();
         if known.is_some_and(|latest| key < latest) || (!newest_page && known != Some(key)) {
