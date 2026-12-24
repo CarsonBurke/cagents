@@ -1136,6 +1136,25 @@ fn assert_unsaved_form(state: &State) {
 }
 
 #[test]
+fn saved_as_paused_retires_once_the_automation_is_read_enabled() {
+    let mut state = saved_notice_state();
+    let read = |state: &mut State, enabled| {
+        let mut automation = state.selected.clone().unwrap();
+        automation.enabled = enabled;
+        state.sequence += 1;
+        state.pending = Some((state.sequence, Pending::RefreshAutomation));
+        state.update(Action::Received {
+            sequence: state.sequence,
+            result: std::sync::Arc::new(Ok(Response::Automation(Box::new(automation)))),
+        });
+    };
+    read(&mut state, false);
+    assert_eq!(state.notice.as_deref(), Some(SAVED_PAUSED));
+    read(&mut state, true);
+    assert_eq!(state.notice, None, "it was enabled somewhere else");
+}
+
+#[test]
 fn saved_confirmation_retires_when_new_opens_an_unsaved_blank_draft() {
     let mut state = saved_notice_state();
     assert!(
