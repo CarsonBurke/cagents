@@ -1044,12 +1044,11 @@ where
             crate::app::cosmic::WINDOWING_SYSTEM.get(),
             Some(crate::app::cosmic::WindowingSystem::Wayland)
         ) {
+            use iced_core::widget::text::HasSelectableText;
+
             let state = tree.state.downcast_ref::<State>();
             if state.context_menu_position.is_some() {
-                let selected_text = state
-                    .cursor()
-                    .selection(&state.tracked_value)
-                    .map(|(start, end)| state.tracked_value.select(start, end).to_string());
+                let selected_text = self.selected_text(tree);
                 let has_selection = selected_text.is_some();
                 let click_position = state.context_menu_position.unwrap();
                 let menu_bar_state = state.menu_bar_state.clone();
@@ -1078,7 +1077,6 @@ where
             if let Some(action) =
                 crate::widget::text_context_menu::take_pending_action(&pending_action)
             {
-                use iced_core::widget::text::HasSelectableText;
                 match action {
                     crate::widget::text_context_menu::TextCtxAction::Copy => {}
                     crate::widget::text_context_menu::TextCtxAction::Cut => {
@@ -3653,7 +3651,12 @@ use iced_core::widget::tree::Tree as WidgetTree;
 impl<Message: Clone + 'static> iced_core::widget::text::HasSelectableText
     for TextInput<'_, Message>
 {
+    /// What the field's menu can copy or cut. A hidden value is neither, as
+    /// the keys refuse it too.
     fn selected_text(&self, tree: &WidgetTree) -> Option<String> {
+        if self.is_secure {
+            return None;
+        }
         let state = tree.state.downcast_ref::<State>();
         let (start, end) = state.cursor().selection(&state.tracked_value)?;
         Some(state.tracked_value.select(start, end).to_string())

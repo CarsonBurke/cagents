@@ -84,6 +84,34 @@ fn both_layouts_count_the_same_matches() {
     }
 }
 
+/// A line whose whitespace change is hidden is searched as it is now, so its
+/// old text, where the bytes are others, isn't marked.
+#[test]
+fn a_hidden_whitespace_change_is_marked_in_the_new_text_alone() {
+    let mut pane = Pane::new("a\n", "b\n").split();
+    pane.runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(super::super::tests::staged_text_diff(
+            super::super::tests::unspaced_diff(
+                "\u{e9}t\u{e9} now\nsame now\nold\n",
+                "\t\u{e9}t\u{e9}  now\nsame now\nnew\n",
+            ),
+        )),
+    );
+    find(&mut pane, "now");
+    assert_eq!(position(&pane), (0, 2));
+    let marks = |side, row| {
+        pane.runtime
+            .diff_marks(side, row)
+            .map(|marks| marks.ranges.to_vec())
+    };
+    assert_eq!(marks(OLD, 0), None);
+    let ranges = marks(NEW, 0).unwrap();
+    let text = pane.runtime.line(NEW, 0).unwrap();
+    assert_eq!(&text[ranges[0].clone()], "now");
+    assert_eq!(marks(OLD, 1), marks(NEW, 1));
+}
+
 /// Steps wrap at either end, and closing Find leaves the match selected with
 /// the keyboard on the text.
 #[test]

@@ -531,14 +531,19 @@ pub fn surface_overlay_anchor<'a, Message: Clone + 'a>(
 /// A [`surface_overlay_anchor`]'s overlay, `content` framed as it frames
 /// itself, for the view of the surface it is drawn in, which the interface
 /// scale `scale` enlarges: the surface takes the size it lays out at, made
-/// a whole number of its pixels.
+/// a whole number of its pixels. Input there is noted as the window's is: see
+/// [`crate::interaction::notes_input`].
 pub fn overlay_surface<'a, Message: 'static>(
     content: impl Into<Element<'a, Message>>,
     scale: f32,
 ) -> Element<'a, Message> {
     static AUTOSIZE: std::sync::LazyLock<widget::Id> =
         std::sync::LazyLock::new(|| widget::Id::new("cagents-overlay-surface"));
-    whole_pixel_surface(content, scale, AUTOSIZE.clone())
+    whole_pixel_surface(
+        crate::interaction::notes_input(content),
+        scale,
+        AUTOSIZE.clone(),
+    )
 }
 
 /// How the window keeps a dialog drawn as a surface of its own: see
@@ -576,6 +581,54 @@ pub fn dialog_in_window<'a, Message: 'a>(
         scrim: kept == InWindow::Opening,
         handed_over: kept == InWindow::HandedOver,
     })
+}
+
+thread_local! {
+    /// The control [`focus_from`] took the keyboard from.
+    static LEFT: std::cell::RefCell<Option<widget::Id>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Focuses `field`, of a surface that opens over the window, noting the
+/// control it takes the keyboard from for [`take_left`] to return it to. A
+/// menu that opened the surface has gone by now, and with it the item that had
+/// the keyboard, so then it is the menu's own opener.
+pub fn focus_from<T: Send + 'static>(field: widget::Id) -> iced::Task<T> {
+    struct Leave {
+        field: widget::Id,
+    }
+    impl<T: Send + 'static> Operation<T> for Leave {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused()
+                && let Some(id) = id
+                && *id != self.field
+            {
+                LEFT.set(Some(id.clone()));
+            }
+        }
+        fn finish(&self) -> operation::Outcome<T> {
+            operation::Outcome::Chain(Box::new(operation::focusable::focus(self.field.clone())))
+        }
+    }
+    LEFT.set(
+        (!crate::interaction::pointer_pressed_last())
+            .then(crate::interaction::key_popover)
+            .flatten(),
+    );
+    iced::advanced::widget::operate(Leave { field })
+}
+
+/// The control the last [`focus_from`] took the keyboard from, if one had it.
+/// Answers once.
+pub fn take_left() -> Option<widget::Id> {
+    LEFT.take()
 }
 
 /// Which control has the keyboard focus in any of the application's

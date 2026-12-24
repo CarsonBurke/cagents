@@ -33,6 +33,7 @@ mod formatting;
 mod rows;
 mod run_page;
 mod run_result;
+mod run_work;
 use draft_view::*;
 use formatting::*;
 pub use formatting::{
@@ -41,6 +42,7 @@ pub use formatting::{
     permission_label, question_opener_id, schedule_description, when_description,
 };
 use rows::{Derived, Tracked};
+pub use run_work::{RunWork, WorkItem};
 
 /// Why an automation can't be added while no project is open.
 const NEEDS_PROJECT: &str = "Open a project folder first";
@@ -223,6 +225,8 @@ pub enum Action {
     /// Shows or hides the selected automation's instructions and launch
     /// settings, which fold beneath its actions.
     ToggleLaunchSettings,
+    /// Shows or hides the prompt the open run's agent was sent.
+    ToggleRunPrompt,
     Prompt(text_editor::Action),
     PromptCursor(text_editor::Cursor),
     Shell(text_editor::Action),
@@ -1556,6 +1560,10 @@ pub struct State {
     run: Option<RunDetail>,
     /// What the open run said, read as Markdown.
     run_result: run_result::RunResult,
+    /// The work the open run's chat did, as the window last read it.
+    run_work: Option<RunWork>,
+    /// The run whose prompt is shown. Any other opens with it folded.
+    run_prompt_open: Option<Uuid>,
     error: Option<String>,
     /// A command failure belongs to the user's action, not to later reads.
     error_is_command: bool,
@@ -2252,6 +2260,16 @@ impl State {
             return;
         }
         if let Some(row) = self.rows.iter_mut().find(|row| row.id == firing.automation) {
+            // One that may have several under way tells of the one that needs
+            // the person first, which only the list knows.
+            if row.active_firing.is_some()
+                && matches!(
+                    row.event,
+                    Some(crate::automations::When::StewardQueue { .. })
+                )
+            {
+                return;
+            }
             // Nor does one that is over tell of an automation still at another.
             if !firing.state.is_active()
                 && row.active_firing.is_some_and(|active| active != firing.id)
@@ -4045,6 +4063,14 @@ impl State {
                     None
                 } else {
                     selected
+                };
+            }
+            Action::ToggleRunPrompt => {
+                let run = self.run.as_ref().map(|run| run.firing.id);
+                self.run_prompt_open = if self.run_prompt_open == run {
+                    None
+                } else {
+                    run
                 };
             }
             Action::PromptCursor(cursor) => {

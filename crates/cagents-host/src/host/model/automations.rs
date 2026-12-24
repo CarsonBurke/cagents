@@ -966,12 +966,20 @@ impl Registry {
             }
             _ => false,
         };
+        // The rest of the account stands without it.
+        let prompt = run.as_ref().and_then(|run| {
+            self.agent_request(run.id)
+                .inspect_err(|error| tracing::warn!(%error, "a run's prompt could not be read"))
+                .ok()
+                .map(|request| request.prompt)
+        });
         Ok(crate::automations::RunDetail {
             definition,
             firing,
             agent,
             run,
             chat_detached,
+            prompt,
         })
     }
 
@@ -1389,6 +1397,43 @@ impl Registry {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Has a run whose chat was closed say what of its own was still running
+    /// and ended with it, as its agent may have finished only to wait for that.
+    pub(crate) fn automation_left_running(
+        &mut self,
+        firing_id: Uuid,
+        commands: &[String],
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut firing = read_firing(&tx, firing_id)?;
+        let mut automation = read_automation(&tx, firing.automation)?;
+        let says = |note: &String| note != SLOT_WAITED;
+        // How a run that was stopped or failed ended matters more.
+        if !automation.holds(firing.id)
+            || firing.state != FiringState::Succeeded
+            || firing.diagnostic.as_ref().is_some_and(says)
+        {
+            return Ok(());
+        }
+        let mut note = format!(
+            "{}{}",
+            crate::automations::STOPPED_WITH_IT,
+            commands.join(", ")
+        );
+        if crate::agent_execution::truncate(&mut note, 400) {
+            note.push('…');
+        }
+        firing.diagnostic = Some(note);
+        automation.updated_ms = now_ms;
+        write_firing(&tx, &firing)?;
+        write_automation(&tx, &automation)?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     pub(crate) fn block_automation_release(
         &mut self,
         firing_id: Uuid,
@@ -1519,6 +1564,9 @@ impl Registry {
             automation.release(firing.id);
             automation.updated_ms = now_ms;
             write_firing(tx, &firing)?;
+            if accepted.run.started_ms.is_none() {
+                super::steward_queue::give_back(tx, firing.id, diagnostic)?;
+            }
             write_automation(tx, &automation)?;
             tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
                 .map_err(|error| error.to_string())?;
@@ -1831,7 +1879,7 @@ impl Registry {
                 SkipReason::MissedDeadline
             }),
             diagnostic: Some(format!(
-                "Skipped every time it was due from {} until {} ({}), its next.",
+                "Skipped every time from {} up to its next, {} ({}).",
                 expected.local.replacen('T', " ", 1),
                 next.local.replacen('T', " ", 1),
                 automation
@@ -2016,15 +2064,15 @@ impl Registry {
             .collect()
     }
 
-    /// The summary saved as `record`, with what its active run waits for.
+    /// The summary saved as `record`, with how the run it tells of stands now.
     fn listed(&self, record: &str) -> Result<Summary, String> {
         let mut summary: Summary = decode(record)?;
-        if summary.last_state == Some(FiringState::Accepted)
-            && let Some(active) = summary.active_firing
-        {
-            summary.waiting = read_firing(&self.db, active)?
-                .waits_for()
-                .map(str::to_owned);
+        if summary.active_firing.is_some() {
+            let automation = read_automation(&self.db, summary.id)?;
+            if let Some(firing) = told_of(&self.db, &automation)? {
+                summary.waiting = firing.waits_for().map(str::to_owned);
+                summary.last_state = Some(firing.state);
+            }
         }
         Ok(summary)
     }
@@ -2444,7 +2492,7 @@ impl Registry {
         let more = firings.len() > limit;
         firings.truncate(limit);
         for firing in &mut firings {
-            firing.said = self.run_said(firing)?;
+            firing.said = run_said(&self.db, firing)?;
         }
         let next = more
             .then(|| {
@@ -2456,26 +2504,29 @@ impl Registry {
             .flatten();
         Ok(HistoryPage { firings, next })
     }
+}
 
-    /// How what the run of a finished `firing` said reads on a line, if it
-    /// said anything.
-    fn run_said(&self, firing: &Firing) -> Result<Option<String>, String> {
-        let Some(run) = firing.run.filter(|_| !firing.state.is_active()) else {
-            return Ok(None);
-        };
-        // A preview looks at no more than this many bytes of it.
-        let text: Option<String> = self
-            .db
-            .prepare_cached(
-                "SELECT substr(json_extract(record,'$.result.text'),1,8192) FROM agent_runs WHERE id=?1",
-            )
-            .and_then(|mut query| query.query_row([run.to_string()], |row| row.get(0)).optional())
-            .map_err(|error| error.to_string())?
-            .flatten();
-        Ok(text
-            .map(|text| crate::notifications::presentation::result_line(&text))
-            .filter(|said| !said.is_empty()))
-    }
+/// How what the run of a finished `firing` said reads on a line, if it said
+/// anything.
+pub(super) fn run_said(db: &Connection, firing: &Firing) -> Result<Option<String>, String> {
+    let Some(run) = firing.run.filter(|_| !firing.state.is_active()) else {
+        return Ok(None);
+    };
+    // A preview looks at no more than this many bytes of it.
+    let text: Option<String> = db
+        .prepare_cached(
+            "SELECT substr(json_extract(record,'$.result.text'),1,8192) FROM agent_runs WHERE id=?1",
+        )
+        .and_then(|mut query| {
+            query
+                .query_row([run.to_string()], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|error| error.to_string())?
+        .flatten();
+    Ok(text
+        .map(|text| crate::notifications::presentation::result_line(&text))
+        .filter(|said| !said.is_empty()))
 }
 
 /// The proposal receipt and activation use the same transaction as creation.
@@ -2666,13 +2717,45 @@ fn write_automation_alone(tx: &Connection, automation: &Automation) -> Result<()
     Ok(())
 }
 
-/// How the run the list tells of stands: the newest under way, or else the
-/// newest there was. A time skipped because a run was under way says nothing
-/// that run doesn't, and would hide how it ends.
-fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringState>, String> {
+/// The run the automation holds that the list tells of: one that needs the
+/// person, or else one kept from going on, or else the newest under way, before
+/// one that is over and only has its chat to close.
+fn told_of(db: &Connection, automation: &Automation) -> Result<Option<Firing>, String> {
     let held = encode(&automation.held().collect::<Vec<_>>())?;
+    let records: Vec<String> = db
+        .prepare_cached(
+            "SELECT record FROM automation_firings
+             WHERE id IN (SELECT value FROM json_each(?1)) AND automation=?2",
+        )
+        .and_then(|mut query| {
+            query
+                .query_map([held, automation.id.to_string()], |row| row.get(0))?
+                .collect()
+        })
+        .map_err(|error| error.to_string())?;
+    let held: Vec<Firing> = records
+        .iter()
+        .map(|record| decode(record))
+        .collect::<Result<_, _>>()?;
+    Ok(held.into_iter().max_by_key(|firing| {
+        (
+            firing.state == FiringState::Waiting,
+            firing.waits_for().is_some(),
+            firing.state.is_active(),
+            firing.created_ms,
+            firing.id,
+        )
+    }))
+}
+
+/// How the run the list tells of stands: one under way, or else the newest
+/// there was. A time skipped because a run was under way says nothing that run
+/// doesn't, and would hide how it ends.
+fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringState>, String> {
+    if let Some(firing) = told_of(tx, automation)? {
+        return Ok(Some(firing.state));
+    }
     for which in [
-        "id IN (SELECT value FROM json_each(?2))",
         "json_extract(record,'$.skip') IS NOT 'overlap'",
         // Only the times skipped for a run are left once that is pruned.
         "1",
@@ -2680,11 +2763,11 @@ fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringS
         let record: Option<String> = tx
             .prepare_cached(&format!(
                 "SELECT record FROM automation_firings WHERE automation=?1 AND {which}
-                 AND ?2 IS NOT NULL ORDER BY created_ms DESC,id DESC LIMIT 1"
+                 ORDER BY created_ms DESC,id DESC LIMIT 1"
             ))
             .and_then(|mut query| {
                 query
-                    .query_row(params![automation.id.to_string(), held], |row| row.get(0))
+                    .query_row([automation.id.to_string()], |row| row.get(0))
                     .optional()
             })
             .map_err(|error| error.to_string())?;

@@ -2267,7 +2267,10 @@ impl Codex {
                     subject.unshown =
                         "Codex didn\u{2019}t say which command it wants to run.".into();
                 }
-                subject.detail("Folder", params["cwd"].as_str().unwrap_or("Not stated"));
+                subject.detail(
+                    chat::subject::FOLDER,
+                    params["cwd"].as_str().unwrap_or("Not stated"),
+                );
                 terms::subject_details(details.clone(), &mut subject);
                 if !details.is_empty() {
                     description.push('\n');
@@ -2322,7 +2325,7 @@ impl Codex {
                     );
                     let folder = crate::chat::readable::value(&params["grantRoot"]);
                     beyond_parts.push_str(&format!("\nAsks to write in:\n{folder}"));
-                    subject.detail("Asks to write in", folder);
+                    subject.detail(chat::subject::WRITES_IN, folder);
                 }
                 subject.unshown = unshown.join(" ");
                 for said in unshown.iter().chain([&beyond_parts]) {
@@ -2335,7 +2338,7 @@ impl Codex {
                                   until this chat closes.";
                     description = format!("{description}\n{beyond}");
                     subject.notes.push(beyond.into());
-                    subject.detail("Asks to write in", root);
+                    subject.detail(chat::subject::WRITES_IN, root);
                 }
                 if let Some(note) = may_replace(&changes) {
                     description = format!("{description}\n{note}");
@@ -2360,7 +2363,7 @@ impl Codex {
                 ));
                 subject.heading = format!("{agent} wants more access");
                 subject.detail(
-                    "Access",
+                    chat::subject::ACCESS,
                     terms::permissions_in_words(&params["permissions"]),
                 );
                 let details = details_beyond(&ACCESS_APPROVAL_CONVEYED, params);

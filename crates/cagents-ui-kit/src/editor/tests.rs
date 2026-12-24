@@ -1409,6 +1409,26 @@ fn svg_preview_reuses_cached_fontdb_until_font_version_changes() {
 }
 
 #[test]
+fn only_the_listed_file_or_folder_is_trashed() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("notes.md"), "notes").unwrap();
+    std::fs::create_dir(root.path().join("drafts")).unwrap();
+    std::os::unix::fs::symlink("notes.md", root.path().join("link")).unwrap();
+
+    assert!(TrashEntry::find(root.path(), Path::new("link")).is_err());
+    assert!(TrashEntry::find(root.path(), Path::new("../escape")).is_err());
+    assert!(TrashEntry::find(root.path(), Path::new("drafts")).is_ok());
+
+    let entry = TrashEntry::find(root.path(), Path::new("notes.md")).unwrap();
+    let found = || std::fs::symlink_metadata(root.path().join("notes.md")).unwrap();
+    entry.check(&found()).unwrap();
+    // Kept under another name, so its inode number can't be given out again.
+    std::fs::rename(root.path().join("notes.md"), root.path().join("moved.md")).unwrap();
+    std::fs::write(root.path().join("notes.md"), "another file").unwrap();
+    assert!(entry.check(&found()).is_err());
+}
+
+#[test]
 fn deleting_a_folder_removes_links_in_it_without_following_them() {
     let root = tempdir().unwrap();
     let outside = tempdir().unwrap();

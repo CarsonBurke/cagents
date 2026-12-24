@@ -94,6 +94,9 @@ int main(int argc, char **argv)
      * Terminal and opens Cagents again when it finishes. */
     if (WEXITSTATUS(status) == EX_TEMPFAIL)
         return 0;
+    /* The installation failed, and first-launch has shown why. */
+    if (WEXITSTATUS(status) == EX_SOFTWARE)
+        return 1;
     if (WEXITSTATUS(status) != 0)
         report("Cagents could not finish installation. Open Cagents again to retry.");
 #else

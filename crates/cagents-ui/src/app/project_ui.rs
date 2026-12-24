@@ -755,7 +755,7 @@ impl Cagents {
             .notices
             .recent()
             .filter(|entry| entry_id.is_none_or(|id| entry.id == id))
-            .any(|entry| entry.notice.key == Some(NoticeKey::DiskFull))
+            .any(|entry| entry.notice.key == Some(NoticeKey::DiskNearlyFull))
         {
             changed |= !std::mem::replace(&mut self.device_ui.disk_notice.seen, true);
         }

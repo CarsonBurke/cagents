@@ -23,6 +23,9 @@ pub const MAX_LIFECYCLE_EVENTS: usize = 256;
 pub const MAX_CONCURRENT_PRECHECKS: usize = 4;
 pub const DEFAULT_PRECHECK_SECONDS: u32 = 30;
 pub const MAX_PRECHECK_SECONDS: u32 = 300;
+/// What a run's diagnostic starts with that lists what ended with its chat.
+pub const STOPPED_WITH_IT: &str =
+    "What its agent had left running in the background stopped with it: ";
 pub const MISFIRE_GRACE_MS: u64 = 15 * 60 * 1000;
 /// The longest [`Definition::reuse_minutes`]: thirty days.
 pub const MAX_REUSE_MINUTES: u32 = 30 * 24 * 60;
@@ -386,6 +389,11 @@ pub struct RunDetail {
     /// The chat belongs to the workspace after interactive takeover.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat_detached: bool,
+    /// The prompt its agent was sent, once it was: the automation's
+    /// instructions with whatever the run was about filled in. Absent from
+    /// a daemon that doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

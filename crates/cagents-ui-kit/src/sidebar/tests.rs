@@ -1629,7 +1629,7 @@ fn navigation_cache_redraws_when_a_channels_members_change() {
     let alone = sidebar_props(&model, &state);
 
     let mut members = ChannelMembers::default();
-    members.add_agent(Provider::Claude, ChannelMemberState::Working);
+    members.add_agent(Provider::Claude, Standing::Working);
     let channel = &mut model.projects[0].channels[0];
     *channel = channel.clone().with_members(members);
     let working = sidebar_props(&model, &state);
@@ -1639,7 +1639,7 @@ fn navigation_cache_redraws_when_a_channels_members_change() {
     *channel = channel.clone().with_members(members);
     assert_eq!(working, sidebar_props(&model, &state));
 
-    members.add_agent(Provider::Codex, ChannelMemberState::Idle);
+    members.add_agent(Provider::Codex, Standing::Idle);
     let channel = &mut model.projects[0].channels[0];
     *channel = channel.clone().with_members(members);
     assert_ne!(
@@ -3709,7 +3709,7 @@ fn channel_row_layout(channel: &SidebarChannel, width: f32, hovered: bool) -> Ch
 /// A channel titled `title` whose members are `agents` and `terminals`.
 fn channel_with(
     title: &str,
-    agents: &[(crate::agent::Provider, ChannelMemberState)],
+    agents: &[(crate::agent::Provider, Standing)],
     terminals: usize,
 ) -> SidebarChannel {
     let mut members = ChannelMembers::default();
@@ -3738,9 +3738,9 @@ fn crowded(title: &str) -> SidebarChannel {
     channel_with(
         title,
         &[
-            (Provider::Claude, ChannelMemberState::Working),
-            (Provider::Codex, ChannelMemberState::Idle),
-            (Provider::Omp, ChannelMemberState::Idle),
+            (Provider::Claude, Standing::Working),
+            (Provider::Codex, Standing::Idle),
+            (Provider::Omp, Standing::Idle),
         ],
         1,
     )
@@ -3756,9 +3756,9 @@ fn badged_channels() -> Vec<(SidebarChannel, &'static str)> {
             channel_with(
                 "Release prep",
                 &[
-                    claude(ChannelMemberState::Working),
-                    claude(ChannelMemberState::Idle),
-                    claude(ChannelMemberState::Idle),
+                    claude(Standing::Working),
+                    claude(Standing::Idle),
+                    claude(Standing::Idle),
                 ],
                 0,
             ),
@@ -3840,6 +3840,7 @@ fn left_fact(words: &str, detail: Option<&str>) -> crate::chat::unfinished::Fact
         unfinished: true,
         at_ms: None,
         detail: detail.map(str::to_owned),
+        restarted_at_ms: None,
         pull_request: None,
     }
 }
@@ -3886,6 +3887,31 @@ fn a_row_says_until_when_its_agent_is_out_of_usage() {
         Unfinished::shown(left_words("cut off", None).as_ref(), attention),
         None
     );
+}
+
+/// A failure that both the members and the line on what stopped them tell is
+/// taken off the row's count once, so another chat's stays told.
+#[test]
+fn a_failure_told_twice_hides_no_other() {
+    use crate::agent::{Provider, standing::Failure};
+    let mut fact = left_fact("the agent stopped", None);
+    fact.kind = crate::chat::unfinished::FAILED.into();
+    let failing = |count| AttentionSummary {
+        failed: count,
+        ..AttentionSummary::default()
+    };
+    let row = |count| {
+        channel_with(
+            "Release prep",
+            &[(Provider::Claude, Standing::Failed(Failure::Failed))],
+            0,
+        )
+        .with_unfinished(Unfinished::of([&fact]))
+        .with_attention(failing(count))
+        .tooltip
+    };
+    assert!(!row(1).contains("1 chat failed"), "{}", row(1));
+    assert!(row(2).contains("1 chat failed"), "{}", row(2));
 }
 
 /// `channel` with a stopped chat that `words` say was left unfinished.
@@ -4138,11 +4164,7 @@ fn a_header_says_what_chats_without_a_row_of_their_own_left_unfinished() {
 fn a_channel_of_one_member_draws_no_badge() {
     use crate::agent::Provider;
     for channel in [
-        channel_with(
-            "Release prep",
-            &[(Provider::Claude, ChannelMemberState::Working)],
-            0,
-        ),
+        channel_with("Release prep", &[(Provider::Claude, Standing::Working)], 0),
         channel_with("Shell", &[], 1),
     ] {
         let row = channel_row_layout(&channel, 260.0, false);
@@ -4280,8 +4302,8 @@ fn a_channel_title_keeps_its_line_beside_a_badge() {
     let badged = channel_with(
         title,
         &[
-            (Provider::Claude, ChannelMemberState::Working),
-            (Provider::Codex, ChannelMemberState::Idle),
+            (Provider::Claude, Standing::Working),
+            (Provider::Codex, Standing::Idle),
         ],
         0,
     );
@@ -4313,11 +4335,7 @@ fn a_channel_mark_elsewhere_carries_the_rows_badge() {
     for (channel, count) in badged_channels() {
         assert_eq!(badge(&channel), vec![count], "{:?}", channel.title);
     }
-    let lone = channel_with(
-        "Release prep",
-        &[(Provider::Claude, ChannelMemberState::Working)],
-        0,
-    );
+    let lone = channel_with("Release prep", &[(Provider::Claude, Standing::Working)], 0);
     assert!(badge(&lone).is_empty());
 }
 
@@ -4975,14 +4993,26 @@ fn a_row_without_focus_pointer_or_menu_leaves_keys_alone() {
         away,
     );
 
+    // An operation that moves no focus, such as one that scrolls a chat,
+    // leaves the row's controls alone once it is known they have none.
+    let mut operate = |tree: &mut Tree, target| {
+        element.as_widget_mut().operate(
+            tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::focus::<()>(target),
+        );
+    };
+    let elsewhere = || cosmic::widget::Id::new("composer");
+    operate(&mut tree, elsewhere());
+    let before = walks();
+    operate(&mut tree, elsewhere());
+    assert_eq!(walks(), before, "an operation elsewhere walked an idle row");
+
     // Focus moved in by an operation, as keyboard navigation moves it, keeps
     // the row's keys with the pointer away and after a rebuild.
-    element.as_widget_mut().operate(
-        &mut tree,
-        Layout::new(&node),
-        &renderer,
-        &mut operation::focusable::focus::<()>(selection_row_focus_id(row)),
-    );
+    operate(&mut tree, selection_row_focus_id(row));
+    assert!(walks() > before, "the row found the focus moved into it");
     element.as_widget_mut().diff(&mut tree);
     assert_eq!(
         dispatch(&mut element, &mut tree, delete(), away),
@@ -10438,29 +10468,10 @@ fn upward_reveal_keeps_the_channel_below_its_own_sticky_header_and_preserves_foc
             }),
             "the header's layer holds a focused row's whole ring: {clips:?} {header:?}"
         );
-        let dragged = row_interaction::capture_headers(row_interaction::HeaderPass::Drag, || {
-            drop(ui.dnd_rectangles(0, &renderer));
-        });
-        assert!(
-            dragged
-                .iter()
-                .any(|drag| (f64::from(drag.y) - header.y0).abs() < 0.01
-                    && (f64::from(drag.height) - (header.y1 - header.y0)).abs() < 0.01),
-            "actual drag-destination header must retain the viewport before AX refresh: {dragged:?} {header:?}"
-        );
-        let after_drag = ui.a11y_nodes(cosmic::iced::mouse::Cursor::Unavailable);
-        let drag_header = after_drag
-            .root()
-            .iter()
-            .chain(after_drag.children())
-            .find(|node| node.node().label() == Some(header_label.as_ref()))
-            .unwrap()
-            .node()
-            .bounds()
-            .unwrap();
         assert_eq!(
-            drag_header, header,
-            "drag-destination traversal preserves the viewport origin"
+            ui.dnd_rectangles(0, &renderer).as_ref().len(),
+            1,
+            "only the composer takes drops; the list has no target"
         );
         if !focus {
             ui = ui.relayout(Size::new(240.0, 280.0), &mut renderer);
@@ -19571,7 +19582,7 @@ fn too_many_untracked_files_are_said_and_never_called_clean() {
         );
         assert!(says("No tracked changes"), "{texts:?}");
         assert!(
-            !says("Working tree clean") && !says("No changes"),
+            !says("Nothing to commit") && !says("No changes"),
             "{texts:?}"
         );
     }
@@ -20266,7 +20277,7 @@ fn a_channel_describes_the_members_its_badge_counts() {
     shells.add_terminal();
     shells.add_terminal();
     let mut agent = ChannelMembers::default();
-    agent.add_agent(Provider::Claude, ChannelMemberState::Idle);
+    agent.add_agent(Provider::Claude, Standing::Idle);
 
     let channel = row("main", 2, shells);
     assert_eq!(

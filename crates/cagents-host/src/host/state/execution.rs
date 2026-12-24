@@ -14,6 +14,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, PoisonError, Weak},
+    time::{Duration, Instant},
 };
 
 use crate::model::{AgentId, RunId, TerminalId};
@@ -34,6 +35,17 @@ struct Reopening {
     failures: usize,
     /// When it is tried again, in milliseconds since the epoch.
     due: u64,
+}
+
+/// How long a run that ended has had subagents at work. A computer's sleep
+/// doesn't count, as nothing works then.
+struct LeftAtWork {
+    since: Instant,
+    /// Since when each only waits on background work of its own.
+    waiting: Option<Instant>,
+    seen: Instant,
+    /// The names of those asked to stop.
+    stopped: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -60,6 +72,9 @@ struct Inner {
     reopenings: BTreeMap<AgentId, Reopening>,
     /// Last run output acknowledged by each live automation console.
     console_run_reads: BTreeMap<TerminalId, (RunId, u64)>,
+    /// The runs whose chats their subagents keep open. Lost with the daemon,
+    /// after which they have the whole time again.
+    left_at_work: BTreeMap<RunId, LeftAtWork>,
 }
 
 impl ExecutionCoordination {
@@ -177,6 +192,50 @@ impl ExecutionCoordination {
             .remove(&terminal_id);
     }
 
+    /// Records that subagents of `run`, which ended, are still there, all
+    /// only `waiting` on background work of their own or not. How long that
+    /// has been so, and for how long all have only waited.
+    pub(in crate::host) fn left_at_work(
+        &self,
+        run: RunId,
+        waiting: bool,
+        now: Instant,
+    ) -> (Duration, Option<Duration>) {
+        /// They are looked at every minute; a run that isn't is let go of.
+        const FORGOTTEN: Duration = Duration::from_secs(60 * 60);
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .left_at_work
+            .retain(|id, left| *id == run || now.duration_since(left.seen) < FORGOTTEN);
+        let left = inner.left_at_work.entry(run).or_insert(LeftAtWork {
+            since: now,
+            waiting: None,
+            seen: now,
+            stopped: None,
+        });
+        left.seen = now;
+        left.waiting = waiting.then(|| left.waiting.unwrap_or(now));
+        (
+            now.duration_since(left.since),
+            left.waiting.map(|since| now.duration_since(since)),
+        )
+    }
+
+    /// Remembers the names of the subagents of `run` that were asked to stop.
+    pub(in crate::host) fn stopped_at_work(&self, run: RunId, names: Option<String>) {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(left) = inner.left_at_work.get_mut(&run) {
+            left.stopped = left.stopped.take().or(names);
+        }
+    }
+
+    /// Forgets the subagents of `run`, whose chat has closed. The names of
+    /// those stopped for that.
+    pub(in crate::host) fn none_left_at_work(&self, run: RunId) -> Option<String> {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.left_at_work.remove(&run)?.stopped
+    }
+
     #[cfg(test)]
     pub(in crate::host) fn agent_gates_len(&self) -> usize {
         self.0
@@ -224,7 +283,11 @@ fn shared_gate<T: Default>(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, thread};
+    use std::{
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
 
     use crate::{
         host::state::{HostLock, HostState},
@@ -315,5 +378,31 @@ mod tests {
         assert!(!coordination.is_reopened_run(first));
         assert!(coordination.is_reopened_run(second));
         assert!(coordination.is_reopened_run(third));
+    }
+
+    #[test]
+    fn a_subagent_that_works_again_has_not_only_waited() {
+        let execution = super::ExecutionCoordination::default();
+        let run = RunId::new();
+        let start = Instant::now();
+        let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+        for (at, waiting, only_waited) in [
+            (0, true, Some(0)),
+            (50, true, Some(50)),
+            (55, false, None),
+            (70, true, Some(0)),
+            (80, true, Some(10)),
+        ] {
+            assert_eq!(
+                execution.left_at_work(run, waiting, start + minutes(at)),
+                (minutes(at), only_waited.map(minutes))
+            );
+        }
+        execution.stopped_at_work(run, Some("“Server”".into()));
+        assert_eq!(
+            execution.none_left_at_work(run).as_deref(),
+            Some("“Server”")
+        );
+        assert_eq!(execution.none_left_at_work(run), None);
     }
 }

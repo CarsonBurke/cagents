@@ -67,6 +67,20 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + crate::worktree_deletion::DEADLINE)
     }
 
+    /// One step of [`crate::worktree_creation`], as a window's own requests
+    /// carry it. `Ok(None)` from a daemon that predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn worktree_creation(
+        &mut self,
+        request: String,
+        timeout: Duration,
+    ) -> Result<Option<String>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::WorktreeCreation(request),
+            Instant::now() + timeout,
+        )
+    }
+
     /// Whether a landed worktree may be cleared with others. `Ok(None)` from
     /// a daemon that predates it.
     pub fn plan_worktree_clearing(
@@ -104,6 +118,51 @@ impl ControlClient {
             })
         })
         .transpose()
+    }
+
+    /// Offers a device's daemon this computer's desktop for its notices; see
+    /// [`crate::terminal_ipc::named::PresentNotices`]. `Ok(None)` from a
+    /// daemon that predates it, which shows them on its own desktop.
+    pub fn present_notices(
+        &mut self,
+        request: crate::terminal_ipc::named::PresentNotices,
+    ) -> Result<Option<crate::terminal_ipc::named::PresentNoticesReply>, ControlError> {
+        self.request_named_until(request, Instant::now() + super::IO_TIMEOUT)
+    }
+
+    /// Asks this computer's daemon to show a device's notices on this desktop;
+    /// see [`crate::terminal_ipc::named::ShowDeviceNotices`]. `Ok(None)` from
+    /// a daemon that predates it.
+    pub fn show_device_notices(
+        &mut self,
+        request: crate::terminal_ipc::named::ShowDeviceNotices,
+    ) -> Result<Option<crate::terminal_ipc::named::ShowDeviceNoticesReply>, ControlError> {
+        // The daemon waits as long as a test notification for its desktop.
+        self.request_named_until(
+            request,
+            Instant::now() + crate::notifications::TEST_TIMEOUT + super::IO_TIMEOUT,
+        )
+    }
+
+    /// Whose windows are in use; see
+    /// [`crate::terminal_ipc::named::AttendedSide`]. `None` also from a daemon
+    /// that predates it, whose notices no other computer shows. `used` names
+    /// the window someone came back to, and when they pressed something there.
+    pub fn attended_side(
+        &mut self,
+        used: Option<(&str, Instant)>,
+    ) -> Result<Option<crate::notifications::Side>, ControlError> {
+        Ok(self
+            .request_named_until(
+                crate::terminal_ipc::named::AttendedSide {
+                    used: used.map(|(window, at)| crate::terminal_ipc::named::WindowUsed {
+                        window: window.into(),
+                        ms_ago: u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    }),
+                },
+                Instant::now() + super::IO_TIMEOUT,
+            )?
+            .and_then(|reply| reply.side))
     }
 
     /// Removes the name an agent gave a pane or channel, as the person; see
@@ -653,6 +712,21 @@ impl ControlClient {
             }),
         );
         self.restore_request_timeouts(result)
+    }
+
+    /// [`Self::request_named_until`] for an answer the caller may stop
+    /// wanting: cancelling closes this connection, which ends the wait here
+    /// and tells the daemon that nobody waits any more.
+    #[cfg(feature = "ui")]
+    pub(crate) fn request_named_unless<R: Operation>(
+        &mut self,
+        request: R,
+        deadline: Instant,
+        cancel: &crate::process::CancellationToken,
+    ) -> Result<Option<R::Reply>, ControlError> {
+        let connection = self.stream.try_clone().map_err(ControlError::Configure)?;
+        let _hang_up = cancel.hang_up(connection);
+        self.request_named_until(request, deadline)
     }
 
     fn request_named_at<R: Operation>(

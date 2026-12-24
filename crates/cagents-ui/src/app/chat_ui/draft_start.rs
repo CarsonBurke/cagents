@@ -119,7 +119,7 @@ impl Cagents {
             return;
         };
         let (state, background) = handle.take_activity();
-        let activity = Activity::new(runtime.session.launch.provider, state);
+        let activity = runtime.observed_activity(state);
         self.observe_agent_status_for_card(target.card, Some(activity), background);
     }
     /// The chat runtime the card `target` names shows, never one parked

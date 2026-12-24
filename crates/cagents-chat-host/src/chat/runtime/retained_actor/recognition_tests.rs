@@ -326,6 +326,7 @@ for line in sys.stdin:
             source.clone(),
             Some(prepared),
             BTreeMap::new(),
+            None,
             |_| {},
         )
         .unwrap(),
