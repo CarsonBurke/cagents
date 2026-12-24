@@ -18,22 +18,30 @@ use std::{
     fmt::Write as _,
     future::Future,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
-    sync::LazyLock,
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
     net::TcpStream,
-    sync::Semaphore,
+    sync::{Notify, Semaphore},
 };
 use url::{Host, Url};
 
 /// Connections carried at once for one port. A browser opens six to a host,
 /// and a page's sockets a few more; each is a process here.
 const CONNECTIONS: usize = 48;
-/// The most of what SSH says of a failure that is kept.
-const SAID_LIMIT: u64 = 4096;
-/// How long a connection's other direction may go on once SSH has ended.
+/// The most of what SSH says that is kept: the end, where its reason is.
+const SAID_LIMIT: usize = 4096;
+/// How long SSH's reason and the request may still take to be read once its
+/// side has ended.
 const LAST_WORDS: Duration = Duration::from_secs(1);
+/// How long the device may go on answering a client that says no more. One
+/// that closed looks the same until something is written to it, and a server
+/// with nothing to say would keep its connection for good.
+const CLIENT_LEFT: Duration = Duration::from_secs(5 * 60);
 
 /// Where on the device a link leads.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -56,10 +64,11 @@ impl Destination {
                     .then(|| "localhost".to_owned())?
             }
             // Servers print the address they listen on, which may be all.
-            Host::Ipv4(ip) if ip.is_unspecified() => "localhost".into(),
-            Host::Ipv6(ip) if ip.is_unspecified() => "localhost".into(),
+            Host::Ipv4(ip) if ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST => {
+                "localhost".into()
+            }
+            Host::Ipv6(ip) if ip.is_unspecified() || ip.is_loopback() => "localhost".into(),
             Host::Ipv4(ip) if ip.is_loopback() => ip.to_string(),
-            Host::Ipv6(ip) if ip.is_loopback() => format!("[{ip}]"),
             _ => return None,
         };
         Some(Self {
@@ -109,8 +118,15 @@ pub fn open(device: &Device, url: &Url) -> io::Result<Opened> {
         }
     };
     let mut url = url.clone();
-    // Both loopback addresses listen here under the name.
-    if !matches!(url.host(), Some(Host::Domain(_))) {
+    // A page's origin stays what the server expects where it can. Only these
+    // listen here.
+    let listens = match url.host() {
+        Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        Some(Host::Domain(_)) => true,
+        None => false,
+    };
+    if !listens {
         url.set_host(Some("localhost"))
             .map_err(|_| io::ErrorKind::InvalidInput)?;
     }
@@ -242,58 +258,70 @@ async fn connection(client: TcpStream, ends: &Ends) {
 /// before it answered a request gets a page that says why.
 async fn relay(
     mut client: TcpStream,
-    mut to: impl AsyncWrite + Unpin,
+    to: impl AsyncWrite + Unpin,
     mut from: impl AsyncRead + Unpin,
-    errors: impl AsyncRead + Unpin,
+    mut errors: impl AsyncRead + Unpin,
     ends: &Ends,
 ) {
     let _ = client.set_nodelay(true);
     let (mut client_from, mut client_to) = client.split();
-    let mut asked = false;
+    let (asked, request) = (AtomicBool::new(false), Notify::new());
     let mut said = Vec::new();
     let answered = {
         let up = async {
+            let mut to = to;
             let mut buffer = vec![0; 16 * 1024];
-            loop {
-                match client_from.read(&mut buffer).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => {
-                        asked = true;
-                        if to.write_all(&buffer[..read]).await.is_err() || to.flush().await.is_err()
-                        {
-                            break;
-                        }
-                    }
+            while let Ok(read @ 1..) = client_from.read(&mut buffer).await {
+                if !asked.swap(true, Ordering::Relaxed) {
+                    request.notify_one();
+                }
+                if to.write_all(&buffer[..read]).await.is_err() || to.flush().await.is_err() {
+                    break;
                 }
             }
-            // The client has nothing more to say, which the server may wait
-            // for before it answers.
+            // SSH hears that the client is done only once its input closes,
+            // which for a child's is when it is dropped. The server may wait
+            // for that before it answers.
             let _ = to.shutdown().await;
-            std::future::pending::<()>().await;
+            drop(to);
+            tokio::time::sleep(CLIENT_LEFT).await;
         };
-        let mut errors = errors.take(SAID_LIMIT);
         let heard = async {
-            let _ = errors.read_to_end(&mut said).await;
-            std::future::pending::<()>().await;
+            let mut buffer = [0; 1024];
+            // Read to the end: SSH would stop at a full pipe.
+            while let Ok(read @ 1..) = errors.read(&mut buffer).await {
+                said.extend_from_slice(&buffer[..read]);
+                if let Some(excess) = said.len().checked_sub(SAID_LIMIT) {
+                    said.drain(..excess);
+                }
+            }
         };
         let down = tokio::io::copy(&mut from, &mut client_to);
         tokio::pin!(up, heard, down);
-        let answered = tokio::select! {
-            answered = &mut down => answered.unwrap_or(1),
-            () = &mut up => unreachable!("waits for the device's side"),
-            () = &mut heard => unreachable!("waits for the device's side"),
+        let mut heard_all = false;
+        let answered = loop {
+            tokio::select! {
+                answered = &mut down => break !matches!(answered, Ok(0)),
+                () = &mut up => return,
+                () = &mut heard, if !heard_all => heard_all = true,
+            }
         };
-        if answered == 0 {
-            // SSH closes its output as it exits: a moment for the request
-            // already on its way here, and for its reason.
-            let _ = tokio::time::timeout(LAST_WORDS, async {
-                tokio::join!(&mut up, &mut heard);
-            })
-            .await;
+        if !answered {
+            let settled = async {
+                if !heard_all {
+                    heard.await;
+                }
+                request.notified().await;
+            };
+            tokio::select! {
+                () = settled => {}
+                () = &mut up => {}
+                () = tokio::time::sleep(LAST_WORDS) => {}
+            }
         }
         answered
     };
-    if answered == 0 && asked && ends.plain {
+    if !answered && asked.load(Ordering::Relaxed) && ends.plain {
         let page = failure_page(ends, &String::from_utf8_lossy(&said));
         let _ = client_to.write_all(page.as_bytes()).await;
     }
@@ -304,14 +332,15 @@ async fn relay(
 fn failure_page(ends: &Ends, said: &str) -> String {
     let name = escaped(&ends.device.name);
     let port = ends.destination.port;
+    let forwarding = "AllowTcpForwarding in its sshd_config decides that.";
     let (title, next) = if said.contains("administratively prohibited") {
         (
             format!("{name} doesn’t allow this"),
             format!(
-                "Its SSH server refuses to forward connections, so port {port} there can’t be opened here. AllowTcpForwarding in its sshd_config decides that."
+                "Its SSH server refuses to forward connections, so port {port} there can’t be opened here. {forwarding}"
             ),
         )
-    } else if let Some(reason) = ssh_reason(said) {
+    } else if let Some(reason) = ssh_diagnostics::ssh_reason(said) {
         let next = if network_failure(&reason) {
             format!("Port {port} is on {name}. Reload once it is back.")
         } else {
@@ -321,10 +350,23 @@ fn failure_page(ends: &Ends, said: &str) -> String {
             format!("Can’t reach {name}"),
             format!("SSH says: {}. {next}", escaped(&reason)),
         )
-    } else {
+    } else if said.contains("connect failed") {
         (
             format!("Nothing answered on port {port} on {name}"),
             format!("Start the server on {name}, then reload."),
+        )
+    } else if said.contains("orwarding") {
+        // The shared connection keeps the reason to itself.
+        (
+            format!("Nothing answered on port {port} on {name}"),
+            format!(
+                "Start the server on {name}, then reload. If it is running, {name}’s SSH server may not forward connections: {forwarding}"
+            ),
+        )
+    } else {
+        (
+            format!("Port {port} on {name} sent nothing back"),
+            "The connection closed without an answer. The server there may have stopped, or expect https.".into(),
         )
     };
     let body = format!(
@@ -379,8 +421,9 @@ mod tests {
             ("https://localhost", "localhost", 443),
             ("http://0.0.0.0:8000", "localhost", 8000),
             ("http://[::]:8000", "localhost", 8000),
-            ("http://127.0.0.1:8080", "127.0.0.1", 8080),
-            ("http://[::1]:8080", "[::1]", 8080),
+            ("http://127.0.0.1:8080", "localhost", 8080),
+            ("http://127.0.1.1:8080", "127.0.1.1", 8080),
+            ("http://[::1]:8080", "localhost", 8080),
         ] {
             assert_eq!(
                 Destination::of(&url(link)),
@@ -414,13 +457,16 @@ mod tests {
         assert_eq!(opened.moved, Some((there, here)));
         assert_eq!(
             opened.url.as_str(),
-            format!("http://localhost:{here}/a?b=c#d")
+            format!("http://127.0.0.1:{here}/a?b=c#d")
         );
         assert!(opened.carry.is_some());
 
         let again = open(&device, &link).unwrap();
         assert_eq!(again.url, opened.url);
         assert!(again.carry.is_none(), "one listener carries every link");
+        let named = open(&device, &url(&format!("http://localhost:{there}/"))).unwrap();
+        assert_eq!(named.url.as_str(), format!("http://localhost:{here}/"));
+        assert!(named.carry.is_none(), "by either name");
     }
 
     async fn answer(device_says: &[u8], ssh_says: &[u8]) -> String {
@@ -460,6 +506,11 @@ mod tests {
                 "build &#60;host&#62; doesn’t allow this",
             ),
             (
+                "mux_client_request_stdio_fwd: Stdio forwarding request failed: Session open refused by peer\r\n",
+                "Nothing answered on port 5173 on build &#60;host&#62;",
+            ),
+            ("", "Port 5173 on build &#60;host&#62; sent nothing back"),
+            (
                 "ssh: connect to host build-host port 22: No route to host\r\n",
                 "Can’t reach build &#60;host&#62;",
             ),
@@ -472,5 +523,42 @@ mod tests {
             assert!(page.starts_with("HTTP/1.1 502 "), "{page}");
             assert!(page.contains(&format!("<h1>{title}</h1>")), "{page}");
         }
+    }
+
+    /// `cat` answers only what it is sent, and ends only once its input
+    /// closes, as SSH does for a server that waits for the client.
+    #[tokio::test]
+    async fn a_client_that_is_done_ends_the_connection() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client.write_all(b"hello").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).await.unwrap();
+            answer
+        });
+        let (accepted, _) = listener.accept().await.unwrap();
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (to, from, errors) = (
+            child.stdin.take().unwrap(),
+            child.stdout.take().unwrap(),
+            child.stderr.take().unwrap(),
+        );
+        let ends = ends();
+        let relayed = relay(accepted, to, from, errors, &ends);
+        tokio::time::timeout(Duration::from_secs(60), relayed)
+            .await
+            .expect("the child ended with the client");
+        assert_eq!(client.await.unwrap(), "hello");
     }
 }

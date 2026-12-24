@@ -6725,6 +6725,6 @@ fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
     );
     assert_eq!(
         app.status.as_ref().unwrap().message,
-        format!("Port {there} is in use on this computer, so links-test's opens on port {here}.")
+        format!("Port {there} on links-test opens as port {here} on this computer.")
     );
 }
