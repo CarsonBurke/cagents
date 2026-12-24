@@ -4152,62 +4152,111 @@ impl Registry {
             {
                 continue;
             }
-            // A run a confirmed update stopped ended because of the update,
-            // even when the daemon went before the provider said so: it
-            // carries on its turn where it can, or else ends as stopped, and
-            // its agent goes on to its queued prompts either way.
-            // So does one sent to carry on such a turn before it started:
-            // it is sent again, unless its owner interrupted it meanwhile.
-            // Any other that its provider had was cut off, and goes on once
-            // its conversation is open again, where the daemon decides that.
-            // One the update stopped before its provider started it goes
-            // back to the queue, to be sent after the update, unless a
-            // retained helper this daemon did not adopt may already have it.
-            let suspension = update_suspension(&self.db, run.id)?;
-            if suspension == Some(UpdateSuspension::Stopped)
-                || run.state == State::Accepted
-                    && resumes_after_update(&self.db, run.id)?
-                    && limits::stopped(&self.db, run.id)?.is_none()
-            {
-                self.advance_agent_run(
-                    run.id,
-                    run.revision,
-                    Update::Finished {
-                        state: State::Interrupted,
-                        result: ResultSummary::default(),
-                    },
-                    now_ms,
-                    Settler::Lost {
-                        requeue: retained_actor
-                            .is_none_or(|source| retained.actors.contains(source)),
-                    },
-                )?;
-                continue;
-            }
-            if suspension.is_none() && self.cut_off_agent_run(&run, now_ms)? {
-                continue;
-            }
-            let (state, diagnostic) = if let Some(suspension) = suspension {
-                (State::Cancelled, suspension.unconfirmed())
-            } else {
-                (
-                    State::Interrupted,
-                    "The daemon restarted without proof of this prompt's final outcome. Its effects may have occurred; inspect the conversation before sending more work.",
-                )
-            };
-            self.update_agent_run(
-                run.id,
-                run.revision,
-                Update::Finished {
-                    state,
-                    result: ResultSummary {
-                        diagnostic: Some(diagnostic.into()),
-                        ..Default::default()
-                    },
-                },
+            self.settle_lost_run(
+                &run,
+                retained_actor.is_none_or(|source| retained.actors.contains(source)),
+                "The daemon restarted without proof of this prompt's final outcome. Its effects may have occurred; inspect the conversation before sending more work.",
                 now_ms,
             )?;
         }
+        Ok(())
+    }
+
+    /// Settles what the agent in `source` had been sent, whose process is gone
+    /// with no word of how any of it ended. Its unsent prompts stay queued.
+    pub(in crate::host) fn settle_lost_agent_runs(
+        &mut self,
+        source: &HostedSession,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let Some(agent) = self.agent_for_session(source.id())?.filter(|agent| {
+            agent
+                .session
+                .as_ref()
+                .is_some_and(|bound| bound.same_process(source))
+        }) else {
+            return Ok(());
+        };
+        let records = self
+            .db
+            .prepare(&format!(
+                "SELECT r.record FROM agent_runs r WHERE r.agent = ?1
+                 AND r.state IN ('accepted', 'running', 'waiting') AND NOT ({UNSENT})"
+            ))
+            .map_err(|error| error.to_string())?
+            .query_map([agent.id.to_string()], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        for record in records {
+            self.settle_lost_run(
+                &decode(&record)?,
+                false,
+                "The agent's process was lost without proof of this prompt's final outcome. Its effects may have occurred; inspect the conversation before sending more work.",
+                now_ms,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Settles `run`, which was sent to a process that is gone, as it goes on
+    /// or, where it can't, as ended with `unproven` for its outcome.
+    /// `requeue` as for [`Settler::Lost`].
+    fn settle_lost_run(
+        &mut self,
+        run: &Run,
+        requeue: bool,
+        unproven: &str,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        // A run a confirmed update stopped ended because of the update,
+        // even when the daemon went before the provider said so: it
+        // carries on its turn where it can, or else ends as stopped, and
+        // its agent goes on to its queued prompts either way.
+        // So does one sent to carry on such a turn before it started:
+        // it is sent again, unless its owner interrupted it meanwhile.
+        // Any other that its provider had was cut off, and goes on once
+        // its conversation is open again, where the daemon decides that.
+        // One the update stopped before its provider started it goes
+        // back to the queue, to be sent after the update, unless a
+        // retained helper this daemon did not adopt may already have it.
+        let suspension = update_suspension(&self.db, run.id)?;
+        if suspension == Some(UpdateSuspension::Stopped)
+            || run.state == State::Accepted
+                && resumes_after_update(&self.db, run.id)?
+                && limits::stopped(&self.db, run.id)?.is_none()
+        {
+            self.advance_agent_run(
+                run.id,
+                run.revision,
+                Update::Finished {
+                    state: State::Interrupted,
+                    result: ResultSummary::default(),
+                },
+                now_ms,
+                Settler::Lost { requeue },
+            )?;
+            return Ok(());
+        }
+        if suspension.is_none() && self.cut_off_agent_run(run, now_ms)? {
+            return Ok(());
+        }
+        let (state, diagnostic) = if let Some(suspension) = suspension {
+            (State::Cancelled, suspension.unconfirmed())
+        } else {
+            (State::Interrupted, unproven)
+        };
+        self.update_agent_run(
+            run.id,
+            run.revision,
+            Update::Finished {
+                state,
+                result: ResultSummary {
+                    diagnostic: Some(diagnostic.into()),
+                    ..Default::default()
+                },
+            },
+            now_ms,
+        )?;
         Ok(())
     }
 

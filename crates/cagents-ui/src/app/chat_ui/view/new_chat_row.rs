@@ -20,6 +20,7 @@ impl Runtime {
         let NewChatScope {
             project,
             device,
+            adds,
             local,
             rows,
         } = scope;
@@ -54,7 +55,6 @@ impl Runtime {
             .as_ref()
             .filter(|_| !transitioning)
             .map(|picker| picker.kind);
-        let adds = device.is_some();
         let mut rows = Some(rows);
         let mut chooser = |kind: ScopeKind, icon: Icon, name: String| {
             let rows = (open == Some(kind)).then(|| rows.take().unwrap_or_default());
@@ -198,12 +198,22 @@ impl Runtime {
                 ScopeChoice::Device(name) if name == "local" => Icon::Display,
                 ScopeChoice::Device(_) => Icon::Server,
             };
-            let mut item = crate::ui_controls::list_row(Some(icon), row.label.clone())
+            let mut item = crate::ui_controls::list_row(Some(icon), row.label.clone());
+            if let Some(avatar) = &row.avatar {
+                item = item.icon_element(crate::ui_controls::project_icon(
+                    Some(avatar),
+                    design::ROW_ICON_SIZE,
+                ));
+            }
+            let mut item = item
                 .menu()
                 .id(scope_row_control(target.card, index))
                 .on_press_maybe(row.available.then(|| choose(&row.choice)));
             if let Some(detail) = &row.detail {
-                item = item.caption(detail.clone());
+                item = match &row.choice {
+                    ScopeChoice::Project(_) => item.caption_path(detail.clone()),
+                    ScopeChoice::Device(_) => item.caption(detail.clone()),
+                };
             }
             // The row Enter takes shows its key, as the search's answer.
             if top.as_ref().is_some_and(|(best, _)| *best == index) {

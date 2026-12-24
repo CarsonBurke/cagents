@@ -671,9 +671,9 @@ pub(super) fn header<'a>(
             actions.push(crate::ui_controls::popover(
                 search_button,
                 (state.nav.controls_expanded && !modal_open).then(|| {
-                    widget::container(search(state, false))
-                        .width(DEFAULT_EXPANDED_WIDTH)
-                        .into()
+                    crate::input_trace::sidebar_popover(
+                        widget::container(search(state, false)).width(DEFAULT_EXPANDED_WIDTH),
+                    )
                 }),
                 widget::popover::Position::Point(cosmic::iced::Point::new(COMPACT_WIDTH, 0.0)),
                 // Escape hides it as the toggle does, back on the toggle.
@@ -1864,7 +1864,11 @@ pub(super) fn project_identity_row(
     }
     let control = grid
         .control(
-            grid.content(project_icon(project, ROW_ICON_SIZE), label, None),
+            grid.content(
+                crate::ui_controls::project_icon(project.avatar.as_ref(), ROW_ICON_SIZE),
+                label,
+                None,
+            ),
             selected,
         )
         .id(chrome.open_id.clone())
@@ -2165,7 +2169,7 @@ fn unreachable_project<'a>(
             name: &project.name,
             avatar: project.avatar.as_ref(),
             icon: if waiting {
-                project_icon(project, ROW_ICON_SIZE)
+                crate::ui_controls::project_icon(project.avatar.as_ref(), ROW_ICON_SIZE)
             } else {
                 toned_icon(Icon::Warning, BadgeTone::Warning)
             },
@@ -3453,8 +3457,10 @@ pub fn workspace_mark<Message: 'static>(
     ink: RowInk,
 ) -> Element<'static, Message> {
     let glyph = match mark {
-        WorkspaceMark::Project(project) => project_icon(project, ROW_ICON_SIZE),
-        WorkspaceMark::Folder => folder_icon(ROW_ICON_SIZE),
+        WorkspaceMark::Project(project) => {
+            crate::ui_controls::project_icon(project.avatar.as_ref(), ROW_ICON_SIZE)
+        }
+        WorkspaceMark::Folder => crate::ui_controls::project_icon(None, ROW_ICON_SIZE),
         WorkspaceMark::Worktree(Some(worktree)) => worktree_status_glyph(worktree, false, ink),
         WorkspaceMark::Worktree(None) => {
             ink_glyph(worktree_icon(), ink, CHILD_ROW_ICON_SIZE).into()
@@ -5166,31 +5172,6 @@ pub(super) fn worktree_view(
             dismiss_id: entity_id("worktree.dismiss-delete", worktree.id),
         },
     ))
-}
-
-fn project_icon<Message: 'static>(
-    project: &SidebarProject,
-    size: u16,
-) -> Element<'static, Message> {
-    match &project.avatar {
-        Some(handle) => cosmic::iced::widget::image(handle.clone())
-            .width(size)
-            .height(size)
-            .into(),
-        None => folder_icon(size),
-    }
-}
-
-/// A folder with no avatar of its own.
-fn folder_icon<Message: 'static>(size: u16) -> Element<'static, Message> {
-    widget::container(Icon::Folder.handle().icon().size(size))
-        .class(theme::Container::custom(move |theme| {
-            cosmic::iced::widget::container::Style {
-                icon_color: Some(design::muted_icon_color(theme)),
-                ..Default::default()
-            }
-        }))
-        .into()
 }
 
 /// The plain worktree glyph, muted: a worktree being created or deleted.
