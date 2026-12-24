@@ -299,8 +299,13 @@ fn mixed(count: u128) -> Vec<SidebarChannel> {
 
 /// The heights of `channels`' rows in the list as `state` draws it.
 fn list_heights(channels: &[SidebarChannel], state: &SidebarState, compact: bool) -> Vec<f32> {
-    let model = model(channels.to_vec());
-    let mut element = project_list(&model, state, compact, false);
+    let rows: Vec<_> = channels.iter().map(|row| row.open_id.clone()).collect();
+    row_heights(&model(channels.to_vec()), state, compact, &rows)
+}
+
+/// The heights of those of `rows` that the list of `model` draws.
+fn row_heights(model: &SidebarModel, state: &SidebarState, compact: bool, rows: &[Id]) -> Vec<f32> {
+    let mut element = project_list(model, state, compact, false);
     let renderer = headless_renderer();
     let mut tree = Tree::new(&element);
     let node = element.as_widget_mut().layout(
@@ -312,10 +317,8 @@ fn list_heights(channels: &[SidebarChannel], state: &SidebarState, compact: bool
     element
         .as_widget_mut()
         .operate(&mut tree, Layout::new(&node), &renderer, &mut collect);
-    channels
-        .iter()
-        .filter_map(|channel| {
-            let id = &channel.open_id;
+    rows.iter()
+        .filter_map(|id| {
             let found = collect.controls.iter().find(|(control, _)| control == id);
             found.map(|(_, bounds)| bounds.height)
         })
@@ -324,7 +327,7 @@ fn list_heights(channels: &[SidebarChannel], state: &SidebarState, compact: bool
 
 #[test]
 fn only_the_full_list_with_the_setting_on_grows_its_rows() {
-    let mut channels = vec![channel(1, "Short title"), channel(2, LONG)];
+    let channels = [channel(1, "Short title"), channel(2, LONG)];
     let mut state = expanded_worktree_state();
     assert_eq!(list_heights(&channels, &state, false), [32.0, 50.0]);
     state.set_long_titles(SidebarTitles::OneLine);
@@ -336,9 +339,17 @@ fn only_the_full_list_with_the_setting_on_grows_its_rows() {
     assert_eq!(rail, list_heights(&channels, &state, true));
     state.set_long_titles(SidebarTitles::TwoLines);
 
-    channels[1].attention.unread = 1;
-    state.set_filter(SidebarFilter::Attention);
-    assert_eq!(list_heights(&channels, &state, false), [32.0]);
+    // The Attention list names panes, one line each.
+    let (mut model, mut durable, cards) = relocated_attention_model(1);
+    Arc::make_mut(&mut durable).cards[0].title = LONG.into();
+    let project = &model.projects[0];
+    state.observe_agent_update(cards[0], project.id, project.worktrees[0].id);
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    refresh_attention(&mut state, &mut model, &durable);
+    let pane = &model.projects[0].panes[0];
+    assert_eq!(pane.title, LONG);
+    let row = pane.open_id.clone();
+    assert_eq!(row_heights(&model, &state, false, &[row]), [32.0]);
 }
 
 /// Where the list is scrolled to, and where each control is in its content.
