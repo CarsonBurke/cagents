@@ -2408,7 +2408,13 @@ impl Codex {
                     }
                     Some("form") => {
                         match super::super::elicitation::form(&params["requestedSchema"], super::super::elicitation::Dialect::Mcp) {
-                            Ok((_, value)) => { fields = value; actions.insert("accept".into(), json!("accept")); }
+                            Ok((_, value)) => {
+                                fields = value;
+                                actions.insert("accept".into(), json!("accept"));
+                                if fields.is_empty() {
+                                    actions.extend(terms::lasting_tool_approvals(&params["_meta"]));
+                                }
+                            }
                             Err(error) => description.push_str(&format!("\nCannot safely render this form: {error}. Decline/cancel remain available.")),
                         }
                     }
@@ -2515,6 +2521,8 @@ impl Codex {
                     )?;
                     let content = form.content(&answers)?;
                     json!({"action":"accept","content":content})
+                } else if let Some(persist) = terms::persistence(&action) {
+                    json!({"action":"accept","content":{},"_meta":{"persist":persist}})
                 } else {
                     json!({"action":choice})
                 }
@@ -2522,6 +2530,7 @@ impl Codex {
         };
         self.idle_retirement.changed_settings |= result["scope"] == "session"
             || result["decision"] == "acceptForSession"
+            || result["_meta"]["persist"] == "session"
             || result["decision"].get("acceptSettings").is_some()
             || result["decision"]
                 .get("acceptWithExecpolicyAmendment")

@@ -700,6 +700,8 @@ const LASTING_ACTIONS: &[&str] = &[
     "acceptForSession",
     "grant-session",
     "acceptWithExecpolicyAmendment",
+    chat::ALLOW_TOOL_IN_CHAT,
+    chat::ALLOW_TOOL_ALWAYS,
 ];
 
 /// How providers whose IDs are opaque label and describe lasting choices. A
