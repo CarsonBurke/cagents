@@ -349,6 +349,7 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
         let target = TargetChoice {
             label: "Original target".into(),
             target: existing.definition.agent.target.clone(),
+            may_leave: Arc::default(),
         };
         let mut state = State {
             selected: Some(existing.clone()),
@@ -2857,6 +2858,7 @@ fn editing(model: Option<&str>, effort: Option<&str>) -> (State, Automation) {
         vec![TargetChoice {
             label: "Fixture".into(),
             target: agent.target.clone(),
+            may_leave: Arc::default(),
         }],
         vec![AccountChoice {
             label: "Codex".into(),
@@ -3246,6 +3248,7 @@ fn a_new_automation_leaves_its_account_to_each_run() {
     let target = TargetChoice {
         label: "Work project".into(),
         target: automation().definition.agent.target,
+        may_leave: Arc::default(),
     };
     let mut state = State::default();
     state.set_choices(
@@ -3406,6 +3409,62 @@ fn archived_accounts_remain_editable_only_for_their_existing_automation() {
     state.update(Action::New);
     assert!(state.draft.as_ref().unwrap().accounts.is_empty());
 }
+
+/// An automation saved before accounts were picked for it says where its runs
+/// may leave the one it names, and keeps it so until someone picks one.
+#[test]
+fn an_older_automation_may_leave_its_account_until_one_is_picked() {
+    let (_, existing) = editing(None, None);
+    let saved = existing.definition.agent.account.clone().unwrap();
+    let open = |may_leave: &[AccountId]| {
+        let mut state = State {
+            selected: Some(existing.clone()),
+            ..State::default()
+        };
+        state.set_choices(
+            vec![TargetChoice {
+                label: "Fixture".into(),
+                target: Target {
+                    directory: "/elsewhere".into(),
+                    ..existing.definition.agent.target.clone()
+                },
+                may_leave: may_leave.into(),
+            }],
+            vec![AccountChoice {
+                label: "Codex".into(),
+                provider: Provider::Codex,
+                id: saved.clone(),
+            }],
+            models(),
+        );
+        state.update(Action::Edit);
+        state
+    };
+    let says = |state: &State, start: &str| {
+        Outline::of(state, 900.0, 2000.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text.starts_with(start))
+    };
+    let chosen = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        draft.definition(&state.models).unwrap().account_chosen
+    };
+    const MOVES: &str = "Runs may move to another account";
+    const STAYS: &str = "Every run stays on this account";
+    assert!(says(&open(&[]), STAYS));
+
+    let mut state = open(std::slice::from_ref(&saved));
+    assert!(says(&state, MOVES));
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    assert!(!chosen(&state));
+    // The one it already names.
+    state.update(Action::Account(1));
+    assert!(chosen(&state) && says(&state, STAYS));
+    state.update(Action::Account(0));
+    assert!(!chosen(&state));
+}
+
 /// Opening a paused automation acknowledges the notice that said why
 /// the system paused it, so its header says why instead (#7955): read
 /// by itself once nothing else is in flight, without holding up the

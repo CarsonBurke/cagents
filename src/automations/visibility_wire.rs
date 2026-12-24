@@ -164,6 +164,7 @@ impl<'de> Deserialize<'de> for Definition {
             when: When::Schedule(baseline.schedule),
             session_mode: baseline.session_mode,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: baseline.precheck,
             visibility: None,
             builtin: None,

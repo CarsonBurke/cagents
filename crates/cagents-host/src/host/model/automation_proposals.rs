@@ -140,6 +140,7 @@ impl Registry {
             .visibility
             .get_or_insert(crate::automations::Visibility::Headfull);
         definition.visibility = requested.visibility;
+        definition.settle_account(None);
         let proposal = Proposal {
             id,
             revision: 1,
@@ -414,6 +415,7 @@ mod tests {
             visibility: None,
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
         };
         let proposal = registry

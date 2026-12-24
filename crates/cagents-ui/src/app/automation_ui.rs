@@ -235,6 +235,7 @@ impl Cagents {
     fn refresh_automation_choices(&mut self) {
         let mut targets = Vec::new();
         for project in self.automation_projects() {
+            let may_leave = self.automation_accounts_left(&project.repository);
             targets.extend(
                 automation_directories(project).map(|directory| TargetChoice {
                     label: format!("{} · {}", project.name, display_path(directory)),
@@ -243,6 +244,7 @@ impl Cagents {
                         directory: directory.to_path_buf(),
                         placement: None,
                     },
+                    may_leave: Arc::clone(&may_leave),
                 }),
             );
         }

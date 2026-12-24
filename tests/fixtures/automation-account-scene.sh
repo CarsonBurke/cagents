@@ -14,6 +14,8 @@
 #   named   "Release notes" and its run.
 #   auto    "Daily risk review" and its run.
 #   edit    the editor of "Daily risk review", at its account.
+#   older   the editor of "Weekly digest", which was saved with the default
+#           before it was kept whether someone chose an automation's account.
 set -euo pipefail
 here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 . "$here/lib/fixture-home.sh"
@@ -134,3 +136,20 @@ sleep 2
 "$ne" drive click Edit >/dev/null
 sleep 2
 shot edit
+"$ne" drive click Cancel >/dev/null
+sleep 1
+"$ne" drive click 'Back to Automations' >/dev/null
+digest=$(create 'Weekly digest' '"codex/system"' "Summarize the week's changes.")
+"$ne" env python3 -c '
+import os, pathlib, sqlite3, sys
+model = next(pathlib.Path(os.environ["XDG_DATA_HOME"]).rglob("workspace-model.sqlite3"))
+with sqlite3.connect(model, timeout=30) as db:
+    db.execute("UPDATE automations SET record = json_remove(record, ?) WHERE id = ?",
+               ("$.definition.account_chosen", sys.argv[1]))
+' "$(jq -r .id <<<"$digest")"
+"$ne" drive wait 'Weekly digest' --timeout 30 >/dev/null
+"$ne" drive click 'Select automation Weekly digest' >/dev/null
+sleep 3
+"$ne" drive click Edit >/dev/null
+sleep 2
+shot older

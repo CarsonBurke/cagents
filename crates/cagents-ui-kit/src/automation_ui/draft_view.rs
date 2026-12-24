@@ -101,6 +101,9 @@ impl Draft {
                 DraftAccount::Auto => {
                     "cagents picks each run's account by the usage each has left. Your default account, if you set one, comes first while it has usage. An account set for the project is always used."
                 }
+                DraftAccount::Listed(_) if self.may_leave_account() => {
+                    "Runs may move to another account when this one is out of usage. Choose it again to keep them on it."
+                }
                 DraftAccount::Listed(_) => {
                     "Every run stays on this account, and waits while it is out or signed out."
                 }

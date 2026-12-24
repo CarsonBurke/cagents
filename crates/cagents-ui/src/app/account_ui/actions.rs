@@ -78,6 +78,34 @@ impl Cagents {
         choices
     }
 
+    /// The accounts that an automation's run in `repository` may leave although
+    /// the automation names them, where nobody chose them for it.
+    pub(in crate::app) fn automation_accounts_left(&self, repository: &Path) -> Arc<[AccountId]> {
+        use crate::account::routing::Reach;
+        let accounts = &self.account_ui;
+        accounts
+            .accounts
+            .iter()
+            .filter(|state| {
+                let only = match accounts.registry.reach(
+                    Some(repository),
+                    state.account.provider,
+                    Some(&state.account),
+                    None,
+                    accounts.homes.as_ref(),
+                ) {
+                    Reach::Stays => return false,
+                    Reach::Only(account) => Some(account.id()),
+                    Reach::Anywhere => None,
+                };
+                accounts
+                    .alternate_accounts(&state.account, only.as_ref())
+                    .any(|other| table::listed(accounts, other))
+            })
+            .map(|state| state.id.clone())
+            .collect()
+    }
+
     /// The usage surfaces and the existing background policy for providers
     /// whose work can go on another account, which is chosen by what each has
     /// left. An Accounts pane behind another tab is not one: it catches up

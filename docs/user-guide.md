@@ -1286,7 +1286,11 @@ Under **Where**, choose the project or worktree, the agent, its account, model
 and effort. The account starts as **Auto**: cagents picks each run's account by
 the usage each has left. Your default account, if you set one, comes first until
 it is out of usage or signed out, and an account set for the project is always
-used. Choose an account to keep every run on it. **Show more
+used. Choose an account to keep every run on it. An automation saved before
+Auto was offered works as it did: on your default account, a run may move to
+another while that one can't take it, and on any other account it waits. The
+form says so where runs may move; choose Auto, or choose the account again to
+keep every run on it. **Show more
 settings** has the permissions and a command to run first. New automations are paused. **Enable…** and **Run now…** show the
 exact saved launch settings before confirmation; changing those settings or the
 schedule pauses future runs until you confirm again. Renaming preserves the
@@ -1360,8 +1364,9 @@ The automation's directory and account are checked before anything is created
 for a run. If the directory or the account is gone, the run fails without a new
 agent or channel, and the automation is paused until you fix it.
 
-A run moves to another account only where the automation's account is **Auto**
-and its project has no account of its own. One that names an account waits for
+A run moves to another account only where the automation's account is **Auto**,
+or one saved before Auto was offered is on your default account, and its project
+has no account of its own. Any other automation that names an account waits for
 that one, and says so when choosing Auto would let it start now. A run's page
 says which account it went to and why. A run that was stopped continues in the
 same chat with a short prompt saying what happened; its own prompt is never sent
@@ -1503,7 +1508,10 @@ chat composer does.
 
 An omitted or `null` `account` is **Auto**: each run's account is chosen as it
 starts. `cagents automation run` says which account a run went to and why. Name
-an account to keep every run on it. Agent child capabilities cannot create or modify unattended schedules. A hosted
+an account to keep every run on it. `cagents automation show` then lists
+`"account_chosen": true`. An automation saved before Auto was offered lacks it.
+Editing one leaves it so while the definition names the same account; add
+`"account_chosen": true` to keep every run there. Agent child capabilities cannot create or modify unattended schedules. A hosted
 conversation can inspect automations in its project and prepare an approval
 request:
 

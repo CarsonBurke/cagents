@@ -707,7 +707,11 @@ stores, so an old copy can never feed a later upgrade or seed.
   notice, also over a restart. The 70 → 69 step drops both tables. The runs
   stay, and an older daemon starts those yet to start as if they had waited for
   an agent slot.
-- An added field needs no step: a reader skips it. Protocol 326's
+- An added field needs no step: a reader skips it. An automation's
+  `account_chosen`, whether someone chose the account it names, is absent from
+  definitions saved before it was kept, and an older daemon drops it from those
+  it saves. Without it, runs hold to that account as they did before. Protocol
+  326's
   `chat::Request::subject` is stored only in JSON (settled permission prompts,
   final chat snapshots), and its `Command::RevisePlan` is never stored, so 325
   reads a store 326 wrote.

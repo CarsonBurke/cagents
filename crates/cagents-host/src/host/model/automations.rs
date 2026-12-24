@@ -258,12 +258,12 @@ fn active_firing_of(
         .filter(|firing| firing.agent == Some(agent)))
 }
 
-/// The account `automation` was saved with, unless it was removed.
-pub(super) fn saved_account(
+/// What `automation` is saved as, unless it was removed.
+pub(super) fn saved_definition(
     db: &Connection,
     automation: Uuid,
-) -> Result<Option<Option<crate::account::AccountId>>, String> {
-    Ok(find_automation(db, automation)?.map(|automation| automation.definition.agent.account))
+) -> Result<Option<Definition>, String> {
+    Ok(find_automation(db, automation)?.map(|automation| automation.definition))
 }
 
 /// Whether the firing of `automation` that `agent` runs may still go on by
@@ -1937,6 +1937,7 @@ impl Registry {
         let mut automation = read_automation(&tx, id)?;
         require_revision(&automation, expected_revision)?;
         definition.visibility = definition.visibility.or(automation.definition.visibility);
+        definition.settle_account(Some(&automation.definition));
         // A place saved earlier may have closed since; the next run replaces it.
         let (chosen, saved) = (
             &definition.agent.target,
@@ -1954,9 +1955,8 @@ impl Registry {
         // A presentation edit never refreshes filesystem authority.
         let material = !definition.same_execution_as(&automation.definition)
             || (definition == automation.definition && target_changed);
-        let new_agent = definition.agent != automation.definition.agent
-            || definition.session_mode != automation.definition.session_mode
-            || (material && target_changed);
+        let new_agent =
+            !definition.same_launch_as(&automation.definition) || (material && target_changed);
         let new_target = definition.agent.target != automation.definition.agent.target;
         if material && (automation.active_firing.is_some() || automation.blocked.is_some()) {
             return Err(match active_firing_waits(&tx, &automation)? {
@@ -2314,6 +2314,7 @@ pub(super) fn create_automation_with_id(
     definition
         .visibility
         .get_or_insert(crate::automations::Visibility::Headfull);
+    definition.settle_account(None);
     require_project(tx, &definition)?;
     let channel = definition.agent.target.channel();
     let automation = Automation {

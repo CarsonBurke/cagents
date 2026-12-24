@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    account::AccountId,
+    account::{AccountId, routing::Hold},
     agent_execution,
     model::{AgentId, ChannelId, RunId},
 };
@@ -603,6 +603,16 @@ pub struct Definition {
     /// place for it, and a peer from before it drops it when saving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuse_minutes: Option<u32>,
+    /// Someone chose [`agent.account`](agent_execution::Spec::account) for
+    /// its runs, which then stay on it. One saved before this was kept may
+    /// name an account only because every definition did, so without it the
+    /// runs hold to that account as they did then; see [`Self::hold`]. A
+    /// writer needn't say it: the daemon [settles it](Self::settle_account)
+    /// as it saves.
+    ///
+    /// Carried only as JSON, as [`Self::reuse_minutes`] is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_chosen: bool,
     pub precheck: Option<Precheck>,
     /// None on a write from a client that did not specify a mode.
     /// Saved definitions without a mode appear in the workspace by default.
@@ -623,10 +633,40 @@ impl Definition {
     /// consent and the automation's schedule.
     pub fn same_execution_as(&self, other: &Self) -> bool {
         self.prompt == other.prompt
-            && self.agent == other.agent
+            && self.same_launch_as(other)
             && self.when == other.when
-            && self.session_mode == other.session_mode
             && self.precheck == other.precheck
+    }
+
+    /// Whether an agent started for `other` could take this one's runs.
+    pub fn same_launch_as(&self, other: &Self) -> bool {
+        self.agent == other.agent
+            && self.account_chosen == other.account_chosen
+            && self.session_mode == other.session_mode
+    }
+
+    /// Settles, as this is saved in place of `saved`, whether its account was
+    /// chosen for it. Naming one is a choice, but for the one `saved` names:
+    /// an edit of something else sends that along.
+    pub fn settle_account(&mut self, saved: Option<&Self>) {
+        self.account_chosen = match (&self.agent.account, saved) {
+            (None, _) => false,
+            (account, Some(saved)) if *account == saved.agent.account => {
+                self.account_chosen || saved.account_chosen
+            }
+            _ => true,
+        };
+    }
+
+    /// How firmly its runs hold to their account. `None` for one saved before
+    /// that was kept: only the reader's default can be told from an account
+    /// someone chose, as [`Registry::hold`](crate::account::registry::Registry::hold)
+    /// does.
+    pub fn hold(&self) -> Option<Hold> {
+        match self.agent.account {
+            None => Some(Hold::Preferred),
+            Some(_) => self.account_chosen.then_some(Hold::Pinned),
+        }
     }
 
     /// Refuses a saved definition that can no longer start, saying how to
@@ -1092,7 +1132,7 @@ impl RunAccount {
             (_, Some(false)) => {
                 ". Every account may run out, and this one holds up the least work".into()
             }
-            (AccountReason::Chosen, _) => ", the account chosen for this automation".into(),
+            (AccountReason::Chosen, _) => ", the account this automation names".into(),
             (AccountReason::Default, _) => ", the default account for its project".into(),
             (AccountReason::SameAgent, _) => ", the account its agent was already on".into(),
             (AccountReason::Routed(reason), _) => format!(": {}", reason.describe()),
@@ -1258,6 +1298,67 @@ mod tests {
         assert_eq!(read, without);
     }
 
+    /// Whether an account was chosen is kept only where it was, so that one
+    /// saved before reads as it was written, and an older cagents reads what
+    /// this one writes.
+    #[test]
+    fn an_account_is_chosen_once_someone_names_another() {
+        let target = agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        };
+        let auto = builtin::default(builtin::MERGED_WORKTREES, target).unwrap();
+        let named = |key: &str, chosen| {
+            let mut definition = auto.clone();
+            definition.agent.account = Some(key.parse().unwrap());
+            definition.account_chosen = chosen;
+            definition
+        };
+        let (older, chosen) = (named("codex/system", false), named("codex/system", true));
+        let other = named("codex/5f0f3c1e-6d0f-4c3b-9d25-2f0f6f9b1a11", false);
+        assert_eq!(auto.hold(), Some(Hold::Preferred));
+        assert_eq!(older.hold(), None);
+        assert_eq!(chosen.hold(), Some(Hold::Pinned));
+        for (sent, saved, expected) in [
+            (&older, None, true),
+            (&older, Some(&older), false),
+            (&chosen, Some(&older), true),
+            // A peer from before this drops it from what it saves.
+            (&older, Some(&chosen), true),
+            (&other, Some(&older), true),
+            (&older, Some(&auto), true),
+            (&auto, Some(&chosen), false),
+            (&auto, None, false),
+        ] {
+            let mut settled = sent.clone();
+            settled.settle_account(saved);
+            assert_eq!(settled.account_chosen, expected, "{sent:?} over {saved:?}");
+        }
+        assert!(!chosen.same_execution_as(&older));
+
+        let saved = serde_json::to_value(&older).unwrap();
+        assert!(saved.get("account_chosen").is_none());
+        assert_eq!(serde_json::from_value::<Definition>(saved).unwrap(), older);
+        let mut saved = serde_json::to_value(&chosen).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Definition>(saved.clone()).unwrap(),
+            chosen
+        );
+        // A key this cagents doesn't know, as this one is to an older.
+        saved["kept_later"] = true.into();
+        assert_eq!(serde_json::from_value::<Definition>(saved).unwrap(), chosen);
+        let positional = |definition: &Definition| {
+            let mut definition = definition.clone();
+            definition.when = When::Schedule(Schedule {
+                pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+                timezone: "UTC".into(),
+            });
+            postcard::to_allocvec(&definition).unwrap()
+        };
+        assert_eq!(positional(&chosen), positional(&older));
+    }
+
     #[test]
     fn schedule_and_firing_identity_roundtrip_on_the_shared_wire() {
         let schedule = Schedule {
@@ -1346,6 +1447,7 @@ mod tests {
                 }),
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
+                account_chosen: false,
                 precheck: None,
                 visibility: Some(Visibility::Headless),
                 builtin: None,

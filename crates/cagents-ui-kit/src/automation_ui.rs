@@ -22,6 +22,7 @@ use cosmic::{
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -112,6 +113,9 @@ const WEEKDAYS: [&str; 7] = [
 pub struct TargetChoice {
     pub label: String,
     pub target: Target,
+    /// The accounts that a run here may leave although its automation names
+    /// them, where nobody chose them for it.
+    pub may_leave: Arc<[AccountId]>,
 }
 
 impl AsRef<str> for TargetChoice {
@@ -544,6 +548,7 @@ struct DraftValues {
     timeout: String,
     provider: usize,
     account: DraftAccount,
+    account_chosen: bool,
     target: Option<usize>,
     trigger: usize,
     scope: PromptScope,
@@ -578,6 +583,9 @@ pub struct Draft {
     timeout: String,
     provider: usize,
     account: DraftAccount,
+    /// Whether that was picked for it here or before, rather than only saved
+    /// with it; see [`Definition::account_chosen`].
+    account_chosen: bool,
     target: Option<usize>,
     /// What starts its runs: an index into [`TRIGGERS`].
     trigger: usize,
@@ -627,6 +635,7 @@ impl Draft {
             timeout: "30".into(),
             provider: 0,
             account: DraftAccount::Auto,
+            account_chosen: false,
             target: (!targets.is_empty()).then_some(0),
             trigger: 0,
             scope: PromptScope::default(),
@@ -673,6 +682,7 @@ impl Draft {
                 .position(|entry| entry.id == *saved)
                 .map_or(DraftAccount::Gone, DraftAccount::Listed),
         };
+        self.account_chosen = definition.account_chosen;
         self.target = self
             .targets
             .iter()
@@ -687,6 +697,12 @@ impl Draft {
                     crate::ui_controls::display_path(&definition.agent.target.directory)
                 ),
                 target: definition.agent.target.clone(),
+                may_leave: self
+                    .targets
+                    .iter()
+                    .find(|entry| entry.target.repository == definition.agent.target.repository)
+                    .map(|entry| Arc::clone(&entry.may_leave))
+                    .unwrap_or_default(),
             });
         }
         self.visibility = definition.visibility.unwrap_or_default();
@@ -789,6 +805,7 @@ impl Draft {
             timeout: self.timeout.clone(),
             provider: self.provider,
             account: self.account,
+            account_chosen: self.account_chosen,
             target: self.target,
             trigger: self.trigger,
             scope: self.scope,
@@ -863,9 +880,10 @@ impl Draft {
         let reuse_minutes =
             builtin::chose_reuse_time(&reference, target, self.reuse, self.reuse_minutes)
                 .then_some(self.reuse_minutes);
-        let (account, visibility) = (self.account, self.visibility);
+        let (account, chosen, visibility) = (self.account, self.account_chosen, self.visibility);
         self.fill(&default);
         self.account = account;
+        self.account_chosen = chosen;
         self.visibility = visibility;
         if let Some(minutes) = reuse_minutes
             && self.reuse
@@ -906,6 +924,26 @@ impl Draft {
             .get(query)
             .is_err()
             .then(|| timezone_matches(query, 6));
+    }
+
+    /// Someone picks `account` here, even the one it already has.
+    fn choose_account(&mut self, account: DraftAccount) {
+        self.account = account;
+        self.account_chosen = account != DraftAccount::Auto;
+    }
+
+    /// Whether its runs may leave the account it names, which nobody is known
+    /// to have chosen for it.
+    fn may_leave_account(&self) -> bool {
+        let DraftAccount::Listed(account) = self.account else {
+            return false;
+        };
+        !self.account_chosen
+            && self
+                .target
+                .and_then(|index| self.targets.get(index))
+                .zip(self.accounts.get(account))
+                .is_some_and(|(target, account)| target.may_leave.contains(&account.id))
     }
 
     /// The accounts offered for the chosen provider, after Auto.
@@ -1035,6 +1073,7 @@ impl Draft {
                 SessionMode::Fresh
             },
             reuse_minutes: self.reuse_minutes.filter(|_| self.reuse),
+            account_chosen: self.account_chosen,
             precheck: if self.precheck && !self.answers_prompts() {
                 Some(crate::automations::Precheck {
                     command: self.shell.text(),
@@ -3273,7 +3312,7 @@ impl State {
                         })
                     {
                         draft.provider = index;
-                        draft.account = DraftAccount::Auto;
+                        draft.choose_account(DraftAccount::Auto);
                         draft.choose_model(ModelChoice::Default, &self.models);
                     }
                 }
@@ -3366,7 +3405,7 @@ impl State {
                 {
                     draft.provider = index;
                     // An account belongs to one provider.
-                    draft.account = DraftAccount::Auto;
+                    draft.choose_account(DraftAccount::Auto);
                     // Model IDs and effort names belong to one provider.
                     draft.choose_model(ModelChoice::Default, &self.models);
                 }
@@ -3385,7 +3424,7 @@ impl State {
                 if let Some(draft) = &mut self.draft
                     && let Some(choice) = draft.account_choices().get(index)
                 {
-                    draft.account = *choice;
+                    draft.choose_account(*choice);
                 }
             }
             Action::Target(index) => {
@@ -4811,6 +4850,7 @@ pub mod test_support {
                 visibility: Some(Visibility::Headless),
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
+                account_chosen: false,
                 precheck: None,
             },
             target_identity: crate::automations::DirectoryIdentity {

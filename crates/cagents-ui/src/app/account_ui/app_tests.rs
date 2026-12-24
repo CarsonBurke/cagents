@@ -2352,6 +2352,53 @@ fn an_accounts_file_written_from_scratch_replaces_the_one_the_window_held() {
     );
 }
 
+/// An older automation's runs may leave only the default account, and only
+/// for another there is; a project's own account is the one place they go.
+#[test]
+fn older_automations_may_leave_the_default_account() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().join("project");
+    std::fs::create_dir(&repository).unwrap();
+    let mut app = context_inspector_test_app(false);
+    let left = |app: &Cagents| {
+        let mut left = app.automation_accounts_left(&repository).to_vec();
+        left.retain(|id| id.as_str().starts_with("codex/"));
+        left
+    };
+    let system = Account::system(Provider::Codex);
+    app.account_ui.registry.set_default(&system);
+    app.account_ui
+        .accounts
+        .retain(|state| state.account.provider != Provider::Codex || state.account.is_system());
+    assert!(left(&app).is_empty(), "there is no other");
+
+    let accounts = linked_logins(
+        &mut app,
+        directory.path(),
+        &["first@example.com", "second@example.com"],
+    );
+    assert_eq!(left(&app), [system.id()]);
+    let own = app
+        .account_ui
+        .account(&accounts[0].1)
+        .unwrap()
+        .account
+        .clone();
+    app.account_ui.registry.set_default(&own);
+    assert_eq!(left(&app), [own.id()]);
+    app.account_ui.registry.set_automatic(Provider::Codex);
+    assert!(left(&app).is_empty(), "without a default each was chosen");
+
+    app.account_ui
+        .registry
+        .set_project_default(&repository, &own);
+    let mut others = left(&app);
+    others.sort();
+    let mut expected = vec![system.id(), accounts[1].1.clone()];
+    expected.sort();
+    assert_eq!(others, expected);
+}
+
 #[test]
 fn archiving_a_duplicate_keeps_existing_session_resolution() {
     let directory = tempfile::tempdir().unwrap();

@@ -539,7 +539,7 @@ impl Handle {
                 {
                     return Ok(Routed::to(AccountRoute::Refused(why)));
                 }
-                agent_execution::continuation::route(host, &definition.agent)
+                agent_execution::continuation::route(host, definition)
             })
             .unwrap_or_else(|error| {
                 tracing::debug!(%id, %error, "cannot tell whether an automation's account can take its work");

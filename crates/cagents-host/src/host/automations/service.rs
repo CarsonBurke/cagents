@@ -430,11 +430,11 @@ pub(super) fn edit(
         .automation_for_start(id)?;
     let target_changed = !previous_target.matches(&identity);
     definition.visibility = definition.visibility.or(previous.definition.visibility);
+    definition.settle_account(Some(&previous.definition));
     let material = !definition.same_execution_as(&previous.definition)
         || (definition == previous.definition && target_changed);
-    let new_agent = definition.agent != previous.definition.agent
-        || definition.session_mode != previous.definition.session_mode
-        || (material && target_changed);
+    let new_agent =
+        !definition.same_launch_as(&previous.definition) || (material && target_changed);
     if new_agent {
         retire_reuse_under_control(host, &previous, revision)?;
     }
@@ -971,6 +971,7 @@ mod tests {
                 visibility: None,
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
+                account_chosen: false,
                 precheck: None,
             };
             let own = registry
@@ -1166,6 +1167,7 @@ mod tests {
                 visibility: None,
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
+                account_chosen: false,
                 precheck: Some(Precheck {
                     command: "exit 1".into(),
                     timeout_seconds: 1,
@@ -1353,6 +1355,7 @@ mod tests {
                     visibility: None,
                     session_mode: SessionMode::Fresh,
                     reuse_minutes: None,
+                    account_chosen: false,
                     precheck: None,
                 },
             },

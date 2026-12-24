@@ -50,6 +50,7 @@ fn fixture() -> (Registry, tempfile::TempDir, Definition) {
         visibility: Some(crate::automations::Visibility::Headless),
         session_mode: SessionMode::Reuse,
         reuse_minutes: None,
+        account_chosen: false,
         precheck: None,
     };
     (registry, directory, definition)

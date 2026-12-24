@@ -21,10 +21,10 @@ use crate::{
         routing::{CapacityScore, Selected},
     },
     agent::Provider,
-    agent_execution::{Accepted, HostedSession, Spec},
+    agent_execution::{Accepted, HostedSession},
     automations::{
         AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_SIGN_IN, AWAITING_USAGE, AccountReason,
-        LeftAccount, LeftBecause, RunAccount,
+        Definition, LeftAccount, LeftBecause, RunAccount,
     },
     chat,
     commands::RoutingReason,
@@ -191,12 +191,13 @@ impl Routed {
     }
 }
 
-/// The account an automation's new agent starts on, from what is known of
-/// `spec`'s now, as a command is routed. An account known to be out or signed
-/// out gets no work: one nobody chose is left for another with room, and
-/// otherwise the firing waits. It stays so while nothing newer is known, since
-/// no agent may be running whose usage would tell.
-pub(in crate::host) fn route(host: &SharedHost, spec: &Spec) -> Result<Routed, String> {
+/// The account a new agent of an automation starts on, by what is known of
+/// the accounts now, as a command is routed. An account known to be out or
+/// signed out gets no work: one that nobody chose is left for another with
+/// room, and otherwise the firing waits. It stays so while nothing newer is
+/// known, since no agent may be running whose usage would tell.
+pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Result<Routed, String> {
+    let spec = &definition.agent;
     let reservations = Arc::clone(host.account_reservations());
     let mut routing = account_selection::Routing::lock(&reservations);
     let accounts = AccountSelection::current(host)?.with_load(host, &mut routing);
@@ -239,7 +240,7 @@ pub(in crate::host) fn route(host: &SharedHost, spec: &Spec) -> Result<Routed, S
             });
         return Ok(on(first, left));
     };
-    let reach = accounts.reach(spec, &account);
+    let reach = accounts.reach(spec, &account, definition.hold());
     let (others, barred) = accounts.others(spec.provider, &account.id(), &reach);
     let elsewhere =
         |left: &BTreeSet<AccountId>| accounts.select_elsewhere(spec.provider, left, model, effort);

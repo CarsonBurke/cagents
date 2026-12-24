@@ -593,17 +593,19 @@ impl AccountSelection {
             .select_running(provider, &handle)
     }
 
-    /// Where new work of `spec` that would start on `account` can go instead.
-    pub(in crate::host) fn reach(&self, spec: &Spec, account: &Account) -> Reach {
-        let asked = match &spec.account {
-            Some(_) => Hold::Pinned,
-            None => Hold::Preferred,
-        };
+    /// Where new work of `spec` that would start on `account` can go instead,
+    /// given how firmly it was `asked` to hold to that.
+    pub(in crate::host) fn reach(
+        &self,
+        spec: &Spec,
+        account: &Account,
+        asked: Option<Hold>,
+    ) -> Reach {
         self.registry.reach(
             Some(&spec.target.repository),
             spec.provider,
             Some(account),
-            Some(asked),
+            asked,
             self.homes.as_ref(),
         )
     }

@@ -62,7 +62,7 @@ fn the_account_a_run_went_to_is_saved_but_leaves_the_positional_layout_alone() {
     for (reason, says) in [
         (
             AccountReason::Chosen,
-            "Ran on Spare, the account chosen for this automation.",
+            "Ran on Spare, the account this automation names.",
         ),
         (
             AccountReason::Routed(RoutingReason::MissingUsage {

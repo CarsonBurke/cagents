@@ -4600,11 +4600,14 @@ fn state_key(state: State) -> &'static str {
 /// [`Registry::agent_hold`], inside the caller's transaction.
 fn agent_hold(db: &Connection, agent: &Agent) -> Result<Option<Hold>, String> {
     if let Origin::Automation { id } = agent.origin {
-        let saved = super::automations::saved_account(db, id)?;
-        return Ok(saved.map(|account| match account {
-            Some(_) => Hold::Pinned,
-            None => Hold::Preferred,
-        }));
+        let Some(saved) = super::automations::saved_definition(db, id)? else {
+            return Ok(None);
+        };
+        // One on another account than an older automation names was sent there
+        // because that one had no room.
+        return Ok(saved
+            .hold()
+            .or_else(|| (agent.spec.account != saved.agent.account).then_some(Hold::Preferred)));
     }
     let first: Option<String> = db
         .query_row(

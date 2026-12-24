@@ -79,6 +79,7 @@ impl Fixture {
                 visibility: None,
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
+                account_chosen: false,
                 precheck: None,
             },
         )
@@ -101,6 +102,27 @@ impl Fixture {
             registry.set_project_default(&fixture.root.join("project"), &fixture.accounts.default);
         });
         fixture
+    }
+
+    /// An automation that names `account`, saved before it was kept whether
+    /// someone chose that.
+    fn older(&self, account: &Account) -> Automation {
+        let mut definition = self.automation.definition.clone();
+        definition.name = "Older".into();
+        definition.agent.account = Some(account.id());
+        let id = service::create(&self.host, definition).unwrap().id;
+        let registry = self.handle.0.registry.lock().unwrap();
+        registry
+            .fixture_connection()
+            .execute(
+                "UPDATE automations
+                 SET record = json_remove(record, '$.definition.account_chosen') WHERE id = ?1",
+                [id.to_string()],
+            )
+            .unwrap();
+        let automation = registry.automation(id).unwrap();
+        assert!(!automation.definition.account_chosen);
+        automation
     }
 
     fn fire(&self) -> Firing {
@@ -446,6 +468,104 @@ fn an_automation_that_names_an_account_waits_for_it() {
         (on.account, on.reason),
         (default.id(), AccountReason::Chosen)
     );
+}
+
+/// Every automation used to be saved with an account. One on the reader's
+/// default leaves it while it is out, as it always did, before a run starts
+/// and once one was stopped.
+#[test]
+fn an_older_automation_on_the_default_goes_on_leaving_it() {
+    if isolated(
+        "host::automations::broker::account_tests::an_older_automation_on_the_default_goes_on_leaving_it",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::new("USAGE_LIMIT");
+    let Accounts { default, other, .. } = &fixture.accounts;
+    let automation = fixture.older(default);
+    fixture.keeps_history();
+    let firing = fixture.fire_of(&automation);
+    fixture.assert_went_on(&firing);
+    let on = fixture.saved(&firing).account.unwrap();
+    assert_eq!(
+        (on.account, on.instead_of),
+        (other.id(), Some(out_of_usage(default)))
+    );
+
+    fixture.accounts.keep(default, UsageStatus::Limited, 1.0);
+    fixture.handle.tick(&fixture.host).unwrap();
+    let automation = {
+        let registry = fixture.handle.0.registry.lock().unwrap();
+        registry.automation(automation.id).unwrap()
+    };
+    let mut definition = automation.definition;
+    definition.prompt = "Read the owned fixture".into();
+    let automation = service::edit(
+        &fixture.host,
+        automation.id,
+        automation.revision,
+        definition,
+    )
+    .unwrap();
+    assert!(!automation.definition.account_chosen);
+    let firing = fixture.fire_of(&automation);
+    assert_eq!(fixture.account(&firing), Some(other.id()));
+    assert_eq!(
+        fixture.saved(&firing).account.unwrap().instead_of,
+        Some(out_of_usage(default))
+    );
+    assert_eq!(fixture.ended(&firing).state, State::Succeeded);
+}
+
+#[test]
+fn an_older_automation_on_another_account_goes_on_waiting_for_it() {
+    if isolated(
+        "host::automations::broker::account_tests::an_older_automation_on_another_account_goes_on_waiting_for_it",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let other = &fixture.accounts.other;
+    let automation = fixture.older(other);
+    fixture.accounts.keep(other, UsageStatus::Limited, 1.0);
+    let firing = fixture.fire_of(&automation);
+    let said = fixture.waits(&firing, AWAITING_USAGE);
+    assert!(said.contains("Work is out"), "{said}");
+    assert!(fixture.saved(&firing).awaits_start());
+}
+
+/// Picking the account it already had is a choice; saving it for another
+/// reason isn't.
+#[test]
+fn an_older_automation_stays_once_its_account_is_picked() {
+    if isolated(
+        "host::automations::broker::account_tests::an_older_automation_stays_once_its_account_is_picked",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let default = &fixture.accounts.default;
+    let older = fixture.older(default);
+    let mut definition = older.definition.clone();
+    definition.name = "Renamed".into();
+    let renamed =
+        service::edit(&fixture.host, older.id, older.revision, definition.clone()).unwrap();
+    assert!(!renamed.definition.account_chosen);
+    assert_eq!(renamed.execution_revision, older.execution_revision);
+
+    definition.account_chosen = true;
+    let picked = service::edit(&fixture.host, older.id, renamed.revision, definition).unwrap();
+    assert!(picked.definition.account_chosen);
+    fixture.accounts.keep(default, UsageStatus::Limited, 1.0);
+    let firing = fixture.fire_of(&picked);
+    let said = fixture.waits(&firing, AWAITING_USAGE);
+    assert!(said.contains("Personal is out"), "{said}");
 }
 
 /// To use another account instead of waiting, the waiting run is cancelled
