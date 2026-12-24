@@ -9,6 +9,9 @@
 
 use std::{fmt, io, path::Path, str::FromStr};
 
+#[cfg(feature = "host")]
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 use super::State;
@@ -324,24 +327,27 @@ pub fn path() -> std::io::Result<std::path::PathBuf> {
 /// The limits configured in `directory`, or this computer's own when it has no
 /// file.
 pub fn load_from(directory: &Path) -> io::Result<Limits> {
+    Ok(configured_in(directory)?.unwrap_or_else(Limits::automatic))
+}
+
+/// The limits configured in `directory`, if it has a file.
+fn configured_in(directory: &Path) -> io::Result<Option<Limits>> {
     use crate::fs_safety::Root;
     crate::secure_file::reject_symlink_components(directory)?;
     let root = match Root::open(directory) {
         Ok(root) => root,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Limits::automatic()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    read_in(&root).map(|(_, limits)| limits)
+    Ok(read_in(&root)?.map(|(_, limits)| limits))
 }
 
-/// What the file under `root` sets, and the limits that makes.
-fn read_in(root: &crate::fs_safety::Root) -> io::Result<(Configuration, Limits)> {
+/// What the file under `root` sets, and the limits that makes, if it is there.
+fn read_in(root: &crate::fs_safety::Root) -> io::Result<Option<(Configuration, Limits)>> {
     use crate::fs_safety;
     let mut file = match fs_safety::open_beneath(root, Path::new(FILE_NAME)) {
         Ok(file) => file,
-        Err(error) if error.is_not_found() => {
-            return Ok((Configuration::default(), Limits::automatic()));
-        }
+        Err(error) if error.is_not_found() => return Ok(None),
         Err(error) => return Err(io::Error::other(error)),
     };
     let bytes = fs_safety::read_bounded(&mut file, MAX_FILE_BYTES)?;
@@ -366,7 +372,7 @@ fn read_in(root: &crate::fs_safety::Root) -> io::Result<(Configuration, Limits)>
     let limits = configuration
         .limits()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    Ok((configuration, limits))
+    Ok(Some((configuration, limits)))
 }
 
 /// This installation's limits.
@@ -442,7 +448,9 @@ fn update_with_lock(
     let configuration = if replaces {
         named
     } else {
-        let (current, _) = read_in(&root).map_err(UpdateError::Read)?;
+        let current = read_in(&root)
+            .map_err(UpdateError::Read)?
+            .map_or_else(Configuration::default, |(current, _)| current);
         Configuration {
             per_caller: per_caller.or(current.per_caller),
             total: total.or(current.total),
@@ -481,8 +489,34 @@ pub fn save(limits: Limits) -> std::io::Result<()> {
 pub struct Setting {
     /// The configuration directory, or none for fixed limits.
     directory: Option<std::path::PathBuf>,
-    cached: std::sync::Mutex<(Option<Stamp>, Limits)>,
+    cached: std::sync::Mutex<Cached>,
 }
+
+#[cfg(feature = "host")]
+#[derive(Debug)]
+struct Cached {
+    /// The version of the file last read, if any was.
+    stamp: Option<Stamp>,
+    limits: Limits,
+    /// When that version was first found gone, until its absence counts.
+    gone: Option<Instant>,
+}
+
+#[cfg(feature = "host")]
+impl Cached {
+    const fn new(limits: Limits) -> Self {
+        Self {
+            stamp: None,
+            limits,
+            gone: None,
+        }
+    }
+}
+
+/// How long after it was first missed a file must still be gone to count as
+/// deleted. An editor that replaces it leaves it missing for a moment.
+#[cfg(feature = "host")]
+const GONE_AFTER: Duration = Duration::from_secs(2);
 
 /// What identifies one version of the file without reading it.
 #[cfg(feature = "host")]
@@ -504,7 +538,7 @@ impl Setting {
     pub fn fixed(limits: Limits) -> Self {
         Self {
             directory: None,
-            cached: std::sync::Mutex::new((None, limits)),
+            cached: std::sync::Mutex::new(Cached::new(limits)),
         }
     }
 
@@ -516,39 +550,67 @@ impl Setting {
     pub fn in_directory(directory: std::path::PathBuf) -> Self {
         Self {
             directory: Some(directory),
-            cached: std::sync::Mutex::new((None, Limits::automatic())),
+            cached: std::sync::Mutex::new(Cached::new(Limits::default())),
         }
     }
 
     /// The limits in effect now. A file that cannot be read or holds invalid
     /// limits, as while an editor rewrites it, leaves the last valid ones in
-    /// effect, so it never raises a lowered limit. It is reported once per
-    /// change. Until one was read, and without a file, those are this
-    /// computer's own.
+    /// effect, or the defaults if none was read, so it never raises a lowered
+    /// limit. It is reported once per change. Without a file they are this
+    /// computer's own, once it is not only missing while an editor replaces it.
     pub fn current(&self) -> Limits {
+        self.current_at(Instant::now())
+    }
+
+    fn current_at(&self, now: Instant) -> Limits {
         let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
         let Some(directory) = &self.directory else {
-            return cached.1;
+            return cached.limits;
         };
         let stamp = stamp(&directory.join(FILE_NAME));
-        if cached.0 != Some(stamp) {
-            cached.0 = Some(stamp);
-            let limits = match stamp {
-                Stamp::Absent => Ok(Limits::automatic()),
-                Stamp::Unreadable(_) | Stamp::Present { .. } => load_from(directory),
-            };
-            match limits {
-                Ok(limits) => cached.1 = limits,
-                Err(error) => tracing::warn!(
+        if cached.stamp == Some(stamp) {
+            cached.gone = None;
+            return cached.limits;
+        }
+        let configured = match stamp {
+            Stamp::Absent => Ok(None),
+            Stamp::Unreadable(_) | Stamp::Present { .. } => configured_in(directory),
+        };
+        match configured {
+            Ok(Some(limits)) => {
+                *cached = Cached {
+                    stamp: Some(stamp),
+                    limits,
+                    gone: None,
+                };
+            }
+            Ok(None) => {
+                // Where there was none from the start, none went missing.
+                let never =
+                    stamp == Stamp::Absent && cached.stamp.is_none() && cached.gone.is_none();
+                let since = *cached.gone.get_or_insert(now);
+                if never || now.duration_since(since) >= GONE_AFTER {
+                    *cached = Cached {
+                        stamp: Some(Stamp::Absent),
+                        limits: Limits::automatic(),
+                        gone: None,
+                    };
+                }
+            }
+            Err(error) => {
+                cached.stamp = Some(stamp);
+                cached.gone = None;
+                tracing::warn!(
                     %error,
                     file = FILE_NAME,
-                    per_caller = cached.1.per_caller,
-                    total = cached.1.total,
+                    per_caller = cached.limits.per_caller,
+                    total = cached.limits.total,
                     "the agent concurrency limits cannot be used; those before them stay in effect"
-                ),
+                );
             }
         }
-        cached.1
+        cached.limits
     }
 }
 
@@ -851,15 +913,45 @@ mod tests {
             std::fs::write(temp.path().join(FILE_NAME), text).unwrap();
             assert_eq!(setting.current(), lowered, "{text:?}");
         }
-        // A daemon that starts with such a file has no limits before it.
+        // A daemon that starts with such a file has no limits before it, and
+        // takes the least a computer allows.
         let unread = Setting::in_directory(temp.path().to_path_buf());
-        assert_eq!(unread.current(), Limits::automatic());
-        std::fs::remove_file(temp.path().join(FILE_NAME)).unwrap();
-        assert_eq!(setting.current(), Limits::automatic());
+        assert_eq!(unread.current(), Limits::default());
         let fixed = Limits {
             per_caller: 2,
             total: 3,
         };
         assert_eq!(Setting::fixed(fixed).current(), fixed);
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_file_an_editor_replaces_keeps_its_limits_and_a_deleted_one_does_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join(FILE_NAME);
+        let lowered = Limits {
+            per_caller: 1,
+            total: 2,
+        };
+        save_to(temp.path(), lowered).unwrap();
+        let setting = Setting::in_directory(temp.path().to_path_buf());
+        let start = Instant::now();
+        assert_eq!(setting.current_at(start), lowered);
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(setting.current_at(start), lowered);
+        let replaced = Limits {
+            per_caller: 2,
+            total: 3,
+        };
+        save_to(temp.path(), replaced).unwrap();
+        assert_eq!(setting.current_at(start + GONE_AFTER), replaced);
+
+        // The time it was missing before does not count.
+        std::fs::remove_file(&file).unwrap();
+        let missed = start + GONE_AFTER * 2;
+        assert_eq!(setting.current_at(missed), replaced);
+        assert_eq!(setting.current_at(missed + GONE_AFTER / 2), replaced);
+        assert_eq!(setting.current_at(missed + GONE_AFTER), Limits::automatic());
     }
 }
