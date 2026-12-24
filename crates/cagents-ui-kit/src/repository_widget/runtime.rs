@@ -124,6 +124,9 @@ impl RepositoryRuntime {
             basis_resolution: None,
             auto_save: true,
             wrap: crate::settings::EditorWrap::default(),
+            wrap_diff: None,
+            opened_diff_offset: None,
+            measuring_wrap: None,
             line_height: 1.5,
             syntax_theme: crate::settings::SyntaxTheme::Auto,
             listed_directories: BTreeSet::new(),
@@ -287,8 +290,10 @@ impl RepositoryRuntime {
     }
 
     /// Changes presentation without replacing the open buffer or its edit history.
-    pub fn set_wrap(&mut self, wrap: crate::settings::EditorWrap) {
+    /// A diff that no longer wraps scrolls to where the reader was.
+    pub fn set_wrap(&mut self, wrap: crate::settings::EditorWrap) -> Task<RepositoryAction> {
         self.wrap = wrap;
+        self.unwrap_diffs()
     }
 
     /// Changes the editor's relative line height without replacing the buffer.

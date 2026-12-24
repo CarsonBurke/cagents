@@ -437,7 +437,7 @@ impl Editor {
         runtime.set_standalone(true);
         runtime.set_note(untitled);
         runtime.set_auto_save(self.settings.editor_auto_save);
-        runtime.set_wrap(self.settings.editor_wrap());
+        drop(runtime.set_wrap(self.settings.editor_wrap()));
         runtime.set_line_height(self.settings.terminal_line_height);
         runtime.set_syntax_theme(self.settings.syntax_theme());
         runtime.set_find_preferences(
@@ -1651,10 +1651,12 @@ impl Editor {
     /// Rewraps every open tab for the wrap settings, and saves them.
     pub(super) fn apply_wrap(&mut self) -> Task<Message> {
         let wrap = self.settings.editor_wrap();
-        for tab in &mut self.tabs {
-            tab.runtime.set_wrap(wrap);
-        }
-        self.save_settings(false)
+        let scrolls: Vec<_> = self
+            .tabs
+            .iter_mut()
+            .map(|tab| repository_task(tab.runtime.set_wrap(wrap)))
+            .collect();
+        Task::batch([Task::batch(scrolls), self.save_settings(false)])
     }
 
     pub(super) fn save_settings(&mut self, reset: bool) -> Task<Message> {

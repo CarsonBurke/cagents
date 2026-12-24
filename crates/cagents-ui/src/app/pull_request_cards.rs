@@ -474,7 +474,7 @@ impl Cagents {
             cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
         );
-        runtime.set_wrap(self.settings.editor_wrap());
+        drop(runtime.set_wrap(self.settings.editor_wrap()));
         runtime.set_find_preferences(
             self.settings.editor_find_options,
             self.settings.editor_replace_preserve_case,
