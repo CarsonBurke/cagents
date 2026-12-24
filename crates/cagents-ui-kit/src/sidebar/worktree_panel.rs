@@ -2,7 +2,7 @@ use super::{
     context_menus::{ChangeEntry, ChangeKey, change_context_controls, file_commands},
     *,
 };
-use crate::interaction::{Passing, RowKind, RowMark, focus_row, passing_control};
+use crate::interaction::{Passing, RowKind, RowMark, focus_row, mark_hash, passing_control};
 
 /// The selected worktree's Git surface, independent of the focused card kind.
 ///
@@ -3447,11 +3447,6 @@ fn passing_to_rows<'a>(
             wanted: Vec::new(),
         },
     )
-}
-
-fn mark_hash(value: impl std::hash::Hash) -> u64 {
-    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
 }
 
 /// [`change_row_mark`] for a row of any list a diff steps through.

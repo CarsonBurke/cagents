@@ -33,6 +33,10 @@ use crate::{
         FileViewedState, GitHubRepoKey, GitHubReviewApi, PullRequest, PullRequestFiles,
         PullRequestKey, PullRequestPage, ReviewContext, ReviewMutationOutcome,
     },
+    interaction::{
+        RowKind, RowMark, focus_row, keyboard_list, mark_hash, marked_control, retain_row_focus,
+        row_content,
+    },
     question::Question,
     repository::{
         CancellationToken, ChangeKind, DiffBasis, DiffEntry, Oid, PullRequestFetch,
@@ -4092,6 +4096,55 @@ impl State {
             .collect()
     }
 
+    /// Names `row` in the file list, so the keyboard stays on it as files
+    /// come and go; see [`retain_row_focus`].
+    fn row_mark(&self, row: &Row) -> RowMark {
+        RowMark {
+            scope: self.generation,
+            list: 0,
+            group: 0,
+            kind: match row.file {
+                Some(_) => RowKind::Item,
+                None => RowKind::Folder,
+            },
+            key: mark_hash(&row.path),
+            control: 0,
+        }
+    }
+
+    /// Gives the keyboard to the row of the file shown, or to the nearest
+    /// folder around it that is listed. `None` while neither is.
+    pub fn focus_file_row<T: Send + 'static>(&mut self) -> Option<iced::Task<T>> {
+        let selected = self.selected.as_ref()?;
+        let at = self.rows.iter().position(|row| row.path == *selected)?;
+        let displayed = self.displayed_file_rows(&directory_tallies(&self.rows, &self.files));
+        // Backward, each row less deep than the last is the folder around it.
+        let mut depth = usize::MAX;
+        let position = (0..=at)
+            .rev()
+            .filter(|index| {
+                let around = self.rows[*index].depth < depth;
+                if around {
+                    depth = self.rows[*index].depth;
+                }
+                around
+            })
+            .find_map(|index| displayed.iter().position(|shown| *shown == index))?;
+        let row = &self.rows[displayed[position]];
+        let wanted = vec![self.row_mark(row)];
+        // Only rows near the view are drawn, and the list may have been
+        // scrolled away from this one since.
+        self.pages.offset = file_pages::reveal_offset(
+            position,
+            row.depth,
+            space::XS,
+            self.pages.offset,
+            self.pages.height,
+            displayed.len() as f32 * design::DENSE_ROW_HEIGHT,
+        );
+        Some(focus_row(Some(self.file_scroll_id.clone()), wanted))
+    }
+
     fn file_scrollable(
         &self,
         modal_open: bool,
@@ -4166,7 +4219,7 @@ impl State {
             }
         }
         let count = displayed.len();
-        crate::interaction::report_scroll_when(
+        let list = crate::interaction::report_scroll_when(
             widget::scrollable(
                 widget::container(crate::sticky_tree::rows(rows, design::DENSE_ROW_HEIGHT))
                     .padding(design::with_vertical_rail(Padding::from([
@@ -4183,7 +4236,8 @@ impl State {
             &self.pages.scroll_seen,
             move |now, known| file_pages::rebuilds(now, known, count),
             |offset, height| Action::FilePage(file_pages::PageAction::Viewport { offset, height }),
-        )
+        );
+        keyboard_list(retain_row_focus(list, !modal_open, None), !modal_open)
     }
 
     fn file_row<'a>(
@@ -4247,8 +4301,9 @@ impl State {
                 .into(),
             );
         }
+        let mark = self.row_mark(row);
         let known = !matches!(file.sync, ViewedSync::Unknown | ViewedSync::Unlisted);
-        trailing.push(viewed_control(
+        let viewed = viewed_control(
             &row.path,
             known.then(|| file.viewed.into()),
             match (file.sync, file.viewed) {
@@ -4263,7 +4318,8 @@ impl State {
             // it isn't dimmed until it is there.
             (self.context.is_some() && !modal_open)
                 .then(|| self.fenced(Action::ToggleViewed(row.path.clone()))),
-        ));
+        );
+        trailing.push(marked_control(viewed, mark.control(1)));
         let name = crate::ui_controls::file_label(&*row.label).width(Length::Fill);
         let name: Element<'a, Action> = if file.viewed {
             name.class(cosmic::theme::Text::Custom(design::muted_text))
@@ -4291,7 +4347,7 @@ impl State {
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .height(Length::Fill);
-        button::custom(content)
+        button::custom(row_content(content, mark))
             .class(sidebar_button_style(selected))
             .name(if updated {
                 format!("Review {}, changed since you viewed it", row.path.display())
@@ -4336,7 +4392,8 @@ impl State {
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .height(Length::Fill);
-        let folder = button::custom(content)
+        let mark = self.row_mark(row);
+        let folder = button::custom(row_content(content, mark))
             .class(pinning_row_style(false))
             .name(format!(
                 "{} folder {}",
@@ -4347,24 +4404,25 @@ impl State {
             .padding([0.0, space::XS])
             .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
             .width(Length::Fill);
+        let viewed_mark = viewed_control(
+            &row.innermost,
+            state,
+            if all_viewed {
+                "Mark folder not viewed"
+            } else {
+                "Mark folder viewed"
+            },
+            None,
+            (self.context.is_some() && !modal_open && markable).then(|| {
+                self.fenced(Action::SetDirectoryViewed {
+                    directory: row.path.clone(),
+                    viewed: !all_viewed,
+                })
+            }),
+        );
         widget::row::with_children(vec![
             folder.into(),
-            viewed_control(
-                &row.innermost,
-                state,
-                if all_viewed {
-                    "Mark folder not viewed"
-                } else {
-                    "Mark folder viewed"
-                },
-                None,
-                (self.context.is_some() && !modal_open && markable).then(|| {
-                    self.fenced(Action::SetDirectoryViewed {
-                        directory: row.path.clone(),
-                        viewed: !all_viewed,
-                    })
-                }),
-            ),
+            marked_control(viewed_mark, mark.control(1)),
         ])
         .align_y(Alignment::Center)
         // The end a file's row keeps, so their marks share one column.

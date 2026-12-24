@@ -54,7 +54,9 @@ pub(crate) use reveal_focus::revealing_focused;
 pub use reveal_focus::{focus_group, focus_if_free, holds_place, reveal_focus, reveal_focused};
 mod row_focus;
 pub use row_focus::retain_row_focus;
-pub(crate) use row_focus::{Passing, RowKind, RowMark, focus_row, passing_control};
+pub(crate) use row_focus::{
+    Passing, RowKind, RowMark, focus_row, mark_hash, marked_control, passing_control, row_content,
+};
 mod focus_fallback;
 pub use focus_fallback::{
     Watch, focus_fallbacks, region_focus_fallback, region_focus_fallback_beside,
@@ -3105,6 +3107,10 @@ enum Kind {
     UnclaimedKey(Focus),
     /// Says where the keyboard goes when the control goes away.
     Passing(Passing),
+    /// Names the control for [`retain_row_focus`].
+    Marked(RowMark),
+    /// The content of a list row's button: see [`row_content`].
+    RowContent(RowMark),
     KeyOutOfView {
         /// The controls that take no key unseen.
         controls: Vec<Id>,
@@ -3276,6 +3282,8 @@ struct FocusedKeyTag;
 struct UnclaimedKeyTag;
 struct KeyOutOfViewTag;
 struct PassingTag;
+struct MarkedTag;
+struct RowContentTag;
 struct ListRowTag;
 struct FadeTag;
 struct TooltipTag;
@@ -3840,6 +3848,8 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::KeyOutOfView { .. } => tree::Tag::of::<KeyOutOfViewTag>(),
             Kind::ListRow | Kind::ListEntry => tree::Tag::of::<ListRowTag>(),
             Kind::Passing(_) => tree::Tag::of::<PassingTag>(),
+            Kind::Marked(_) => tree::Tag::of::<MarkedTag>(),
+            Kind::RowContent(_) => tree::Tag::of::<RowContentTag>(),
             Kind::TabHistory(_) => tree::Tag::of::<TabHistoryTag>(),
             Kind::Hover => tree::Tag::of::<HoverTag>(),
             Kind::Fade(_) => tree::Tag::of::<FadeTag>(),
@@ -3941,6 +3951,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         if let Kind::Passing(passing) = &mut self.kind {
             operation.custom(None, layout.bounds(), passing);
         }
+        if let Kind::Marked(mut mark) = self.kind {
+            operation.custom(None, layout.bounds(), &mut mark);
+        }
         if matches!(self.kind, Kind::Tooltip) {
             operation.custom(
                 None,
@@ -3954,6 +3967,15 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             renderer,
             operation,
         );
+        // The button reports itself next, after the controls inside it.
+        if let Kind::RowContent(mut mark) = self.kind {
+            operation.custom(
+                None,
+                layout.bounds() - layout.virtual_offset(),
+                &mut ListRowMarker { entry: false },
+            );
+            operation.custom(None, layout.bounds(), &mut mark);
+        }
     }
     fn update(
         &mut self,

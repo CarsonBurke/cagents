@@ -381,6 +381,9 @@ impl Cagents {
             pane.read = None;
         }
         let attends = attends(&action);
+        // One opened with the pointer leaves the keyboard where it was.
+        let from_row = matches!(&action, pull_request_review::Action::SelectFile(_))
+            && !crate::interaction::pointer_pressed_last();
         let wanted = match &action {
             pull_request_review::Action::Open(target) => Some(target.pull_request.number),
             pull_request_review::Action::OpenNumber(number)
@@ -493,7 +496,72 @@ impl Cagents {
         self.cancel_stale_pr_creations();
         tasks.push(self.complete_closed_projects());
         tasks.push(self.pull_request_read(card));
+        if from_row {
+            tasks.push(self.read_opened_file(card));
+        }
         Task::batch(tasks)
+    }
+
+    /// Moves the keyboard from a file's row to the diff it opened. Until that
+    /// is drawn the pane's title holds it, and [`Self::settle_opened_file`]
+    /// hands it on.
+    fn read_opened_file(&mut self, card: CardId) -> Task<Message> {
+        if !self.card_holds_keyboard(card) {
+            return Task::none();
+        }
+        let target = self.card_keyboard_focus(card);
+        self.input_focus.opened_file = Some(keyboard_focus::OpenedFile {
+            card,
+            owed: target == self.card_header_widget_id(card),
+        });
+        iced::widget::operation::focus(target).map(cosmic::Action::App)
+    }
+
+    /// Hands the keyboard to a diff that was still loading when its file was
+    /// opened, unless the person chose another control since.
+    pub(super) fn settle_opened_file(&mut self) -> Task<Message> {
+        let Some(opened) = self.input_focus.opened_file.filter(|opened| opened.owed) else {
+            return Task::none();
+        };
+        let card = opened.card;
+        let settled = Some(keyboard_focus::OpenedFile {
+            owed: false,
+            ..opened
+        });
+        if self.workspace.focused() != Some(card) {
+            self.input_focus.opened_file = settled;
+            return Task::none();
+        }
+        let title = self.card_header_widget_id(card);
+        let target = self.card_keyboard_focus(card);
+        if target == title || !self.card_holds_keyboard(card) {
+            return Task::none();
+        }
+        self.input_focus.opened_file = settled;
+        workspace_widget::focus_after_loading(title, target).map(cosmic::Action::App)
+    }
+
+    /// Gives the keyboard back to the file list of the focused pull request,
+    /// to the row of the file it shows now, which stepping may have changed.
+    /// `None` where no file was opened from there with the keyboard, or the
+    /// list is hidden.
+    pub(super) fn return_to_file_row(&mut self) -> Option<Task<Message>> {
+        let card = self.workspace.focused()?;
+        self.input_focus
+            .opened_file
+            .filter(|opened| opened.card == card)?;
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+            return None;
+        };
+        if self.pane_content_inputs_blocked(card) || !self.pull_request_side_shown(card, pane) {
+            return None;
+        }
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
+            return None;
+        };
+        let row = pane.review.focus_file_row()?;
+        self.input_focus.opened_file = None;
+        Some(row.map(cosmic::Action::App))
     }
 
     /// Shows every pull request's description with its sections open, or
@@ -945,7 +1013,9 @@ fn pull_request_refused(error: &crate::github_identity::GitHubValidationError) -
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{accessible_nodes, headless_renderer, pull_request_test_app};
+    use super::super::tests::{
+        accessible_nodes, headless_renderer, pull_request_test_app, task_focuses_from,
+    };
     use super::*;
     use crate::{
         pull_request_review::{Action, test_support as review},

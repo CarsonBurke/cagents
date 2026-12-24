@@ -30,6 +30,9 @@ pub(super) struct State {
     /// The comparison last opened from the source control panel with the
     /// keyboard; see [`Cagents::return_to_review_row`].
     pub(super) reviewed: Option<Reviewed>,
+    /// The pull request file last opened from its row with the keyboard; see
+    /// [`Cagents::return_to_file_row`].
+    pub(super) opened_file: Option<OpenedFile>,
     /// The agent panes last in front, the latest first: the status bar goes
     /// on naming the account of the last one while a file or a page is; see
     /// [`Cagents::note_agent_in_front`].
@@ -200,6 +203,14 @@ pub(super) struct Reviewed {
     pub(super) card: CardId,
     pub(super) path: RepoPath,
     pub(super) opener: CardId,
+}
+
+/// A file opened from its row in a pull request pane's file list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OpenedFile {
+    pub(super) card: CardId,
+    /// Whether its diff takes the keyboard once it is drawn.
+    pub(super) owed: bool,
 }
 
 impl State {
@@ -1507,6 +1518,9 @@ impl Cagents {
             if let Some(task) = self.return_to_review_row() {
                 return (task, Projection::Full);
             }
+            if let Some(task) = self.return_to_file_row() {
+                return (task, Projection::Full);
+            }
             if let Some(task) = self.return_to_file_search() {
                 return (task, Projection::Full);
             }
@@ -1858,6 +1872,10 @@ impl Cagents {
             {
                 repository_widget::find_focus_id(card)
             }
+            Some(CardRuntime::PullRequests(pane)) if pane.review.selected().is_some() => pane
+                .runtime
+                .diff_focus_target(card)
+                .unwrap_or_else(|| self.card_header_widget_id(card)),
             // A page that waits on a dialog takes no typing, and its dialog
             // the keys that answer it. A PDF shown in its place scrolls.
             #[cfg(target_os = "linux")]
