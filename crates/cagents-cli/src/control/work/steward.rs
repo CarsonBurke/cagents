@@ -182,24 +182,31 @@ fn human(queue: &Queue, now_ms: u64) -> String {
     out
 }
 
-/// How to answer the runs that wait for the person, naming the agent when only
-/// one does. A run that ended needing something has nothing left to answer.
+/// How to answer each run that waits for the person. A run that ended needing
+/// something has nothing left to answer.
 fn answer_steps(queue: &Queue) -> Option<String> {
-    let mut asking = queue
+    let steps: Vec<_> = queue
         .entries
         .iter()
         .filter(|entry| entry.state == State::NeedsMe && entry.is_held())
-        .filter_map(|entry| entry.agent);
-    let first = asking.next()?;
-    let agent = if asking.next().is_none() {
-        first.to_string()
-    } else {
-        "AGENT".into()
-    };
-    Some(hint(&[(
-        format!("{} agent requests {agent}", program()),
-        "lists what it asks",
-    )]))
+        .filter_map(|entry| {
+            let command = format!("{} agent requests {}", program(), entry.agent?);
+            Some((command, format!("lists what {} asks", work_name(entry))))
+        })
+        .collect();
+    let steps: Vec<_> = steps
+        .iter()
+        .map(|(command, does)| (command, does.as_str()))
+        .collect();
+    (!steps.is_empty()).then(|| hint(&steps))
+}
+
+/// The branch or worktree an entry is about, without where it is.
+fn work_name(entry: &Entry) -> String {
+    plain(&match &entry.item.key {
+        ItemKey::Branch(identity) => branch_display(&branch_name(identity)),
+        ItemKey::Worktree(path) => path.display().to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -281,10 +288,18 @@ mod tests {
         let shown = human(&queue, 60_000);
         assert!(
             shown.ends_with(&format!(
-                "\nhint: `cagents agent requests {agent}` lists what it asks"
+                "\nhint: `cagents agent requests {agent}` lists what fix asks"
             )),
             "{shown}"
         );
+        let other = Uuid::from_u128(8);
+        let mut second = queue.entries[0].clone();
+        second.agent = Some(other.into());
+        queue.entries.push(second);
+        let shown = human(&queue, 60_000);
+        assert!(shown.contains(&format!("requests {agent}`")), "{shown}");
+        assert!(shown.contains(&format!("requests {other}`")), "{shown}");
+        queue.entries.truncate(1);
         queue.entries[0].finished_at_unix_ms = Some(1);
         let shown = human(&queue, 60_000);
         assert!(!shown.contains("hint:"), "{shown}");

@@ -6087,7 +6087,8 @@ fn the_person_answers_what_an_automations_run_asks() {
     bystander.idempotency_key = "bystander".into();
     let bystander = submit(&host, &person, bystander).unwrap();
     assert_eq!(settled(&host, bystander.run.id).state, State::Succeeded);
-    let bystander = agent_authority(&host, bystander.agent.id);
+    let bystander_agent = bystander.agent.id;
+    let bystander = agent_authority(&host, bystander_agent);
     spec.permission_mode = Some("default".into());
     let automation = crate::host::automations::service::create(
         &host,
@@ -6158,8 +6159,23 @@ fn the_person_answers_what_an_automations_run_asks() {
         including_subagents: false,
     };
     let refused = answer(&person, interrupt).unwrap_err();
+    assert!(refused.contains("automation cancel"), "{refused}");
+    // A shell the person opened in cagents is theirs too, unless an agent
+    // runs in it.
+    let session = session(&host, bystander_agent);
+    let presented = |person| {
+        let mut shell = bystander.clone();
+        shell.presented_by(Arc::new(crate::agent_execution::Presenter {
+            terminal: session,
+            agents: vec![],
+            root_is_agent: false,
+            person,
+        }));
+        shell
+    };
+    let refused = answer(&presented(false), allow()).unwrap_err();
     assert!(refused.contains("does not own"), "{refused}");
-    let answered = answer(&person, allow());
+    let answered = answer(&presented(true), allow());
     assert!(matches!(answered, Ok(Reply::Requests(_))), "{answered:?}");
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     assert_eq!(

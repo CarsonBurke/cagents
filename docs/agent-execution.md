@@ -76,7 +76,7 @@ column and full directories instead.
 
 You can also read and answer an agent one of your automations started: `agent
 status`, `requests` and `answer` take the ID that `cagents automation run` or
-`cagents work steward` gives. Stop its run with `cagents automation cancel`. An
+`cagents work steward` gives while a run waits for you. Stop its run with `cagents automation cancel`. An
 agent can answer only the agents it started.
 
 A run that needs something from you adds a `hint:` line to the output of

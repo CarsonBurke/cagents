@@ -2652,15 +2652,28 @@ pub(super) fn status(
     Ok((agent, run))
 }
 
-/// Whether `caller` may read how `agent` stands and answer what it asks: its
-/// owner, and the person for what an automation started. Nobody else is there
-/// to answer that one, and a window offers the person the same.
-fn may_answer(caller: &Origin, agent: &Agent) -> bool {
-    agent.origin == *caller
-        || matches!(
-            (caller, &agent.origin),
-            (Origin::User, Origin::Automation { .. })
-        )
+/// Who asks how an agent stands, or answers what it asks.
+struct Answerer {
+    origin: Origin,
+    /// The person, from outside cagents or in a shell they opened in it.
+    person: bool,
+}
+
+impl Answerer {
+    fn of(host: &SharedHost, authority: &Authority) -> Result<Self, String> {
+        let (origin, session) = caller(host, authority)?;
+        let person = origin == Origin::User
+            || session.is_some_and(|session| presenter::person_in(authority, session));
+        Ok(Self { origin, person })
+    }
+
+    /// An agent's owner may, and the person for what an automation started.
+    /// Nobody else is there to answer that one, and a window offers the person
+    /// the same.
+    fn may_answer(&self, agent: &Agent) -> bool {
+        agent.origin == self.origin
+            || (self.person && matches!(agent.origin, Origin::Automation { .. }))
+    }
 }
 
 /// [`status`], also for the person reading an automation's agent.
@@ -2669,11 +2682,11 @@ fn answerable_status(
     authority: &Authority,
     id: AgentId,
 ) -> Result<(Agent, Run), String> {
-    let origin = origin(host, authority)?;
+    let answerer = Answerer::of(host, authority)?;
     let registry = registry(host)?;
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let agent = registry.agent(id)?;
-    if !may_answer(&origin, &agent) {
+    if !answerer.may_answer(&agent) {
         return Err(unowned_status(id));
     }
     let run = registry.standing_agent_run(id)?;
@@ -3829,12 +3842,12 @@ pub(super) fn process(
             answerable_status(host, &authority, id).map(|(agent, run)| Reply::Status { agent, run })
         }
         Operation::Run(id) => {
-            let origin = origin(host, &authority)?;
+            let answerer = Answerer::of(host, &authority)?;
             let registry = registry(host)?;
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let run = registry.agent_run(id)?;
             let agent = registry.agent(run.agent)?;
-            if !may_answer(&origin, &agent) {
+            if !answerer.may_answer(&agent) {
                 return Err(unowned_status(agent.id));
             }
             Ok(Reply::Status { agent, run })
@@ -4209,10 +4222,12 @@ fn control(
     // Ownership first, so a caller cannot make the daemon keep a gate for an
     // agent it does not own. An automation's run is stopped through its
     // automation, which then says so; the person answers it as its owner would.
-    match command {
-        Control::Answer { .. } => answerable_status(host, authority, id)?,
-        Control::Interrupt { .. } => status(host, authority, id)?,
-    };
+    let (agent, _) = answerable_status(host, authority, id)?;
+    if matches!(command, Control::Interrupt { .. }) && agent.origin != origin(host, authority)? {
+        return Err(
+            "An automation started this agent. `cagents automation cancel` stops its run".into(),
+        );
+    }
     let gate = agent_gate(host, id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     if registry(host)?
