@@ -762,21 +762,46 @@ impl EditorDocument {
         &mut self,
         recovered: crate::editor::unsaved::Recovered,
     ) -> Vec<Option<LspTextEdit>> {
-        let superseded = recovered.base != self.disk_hash;
-        let made_from = Basis::recovered(recovered.base);
-        if superseded {
-            // The file was read after the version these are edits of.
-            self.file_basis = Basis::read(self.disk_hash);
-            self.history.set_basis(self.file_basis.clone());
-        }
-        let edits = self.carry_text(&recovered.text);
+        let edits = self.carry_text_made_from(&recovered.text, recovered.base, true);
         self.unsaved_copy = crate::editor::unsaved::UnsavedCopy::recovered(recovered);
         self.settle_unsaved_copy();
         if self.dirty {
-            if superseded {
-                self.history.set_basis(made_from);
-            }
             self.ask_about(DiskVersionOrigin::Recovered);
+        }
+        edits
+    }
+
+    /// Puts text this file held unsaved before it was reopened over it,
+    /// asking about it if the file has changed since. Reported like
+    /// [`EditorDocument::step_history`].
+    pub(super) fn carry_unsaved(&mut self, unsaved: &UnsavedText) -> Vec<Option<LspTextEdit>> {
+        let edits = self.carry_text_made_from(&unsaved.text, unsaved.base, unsaved.recovered);
+        self.ask_if_older();
+        edits
+    }
+
+    /// Puts `text`, made from the version `base` of the file just read, over
+    /// a clean buffer.
+    fn carry_text_made_from(
+        &mut self,
+        text: &str,
+        base: blake3::Hash,
+        recovered: bool,
+    ) -> Vec<Option<LspTextEdit>> {
+        if base == self.disk_hash {
+            return self.carry_text(text);
+        }
+        let made_from = if recovered {
+            Basis::recovered(base)
+        } else {
+            Basis::read(base)
+        };
+        // The file was read after the version the text was made from.
+        self.file_basis = Basis::read(self.disk_hash);
+        self.history.set_basis(self.file_basis.clone());
+        let edits = self.carry_text(text);
+        if self.dirty {
+            self.history.set_basis(made_from);
         }
         edits
     }

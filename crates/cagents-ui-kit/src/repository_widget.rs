@@ -1666,13 +1666,37 @@ struct DiskVersion {
     origin: DiskVersionOrigin,
 }
 
+/// Unsaved text on its way from one opening of a file to another, as when the
+/// file is renamed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsavedText {
+    pub text: String,
+    /// The version of the file the text was made from.
+    base: blake3::Hash,
+    /// Whether a window that is gone left it, and the reader has not chosen
+    /// it.
+    recovered: bool,
+}
+
+impl UnsavedText {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            base: blake3::hash(b""),
+            recovered: false,
+        }
+    }
+}
+
 /// How the buffer and the file on disk came to differ, with the reader asked
 /// which to keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiskVersionOrigin {
     /// The file changed under unsaved edits.
     Changed,
-    /// The reader undid a reload.
+    /// The reader came back to text from before the file changed, as by
+    /// undoing a reload.
     Undone,
     /// A window that ended before saving them left these edits.
     Recovered,
