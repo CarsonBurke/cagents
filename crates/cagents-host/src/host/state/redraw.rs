@@ -742,13 +742,13 @@ pub(super) fn record_event_from(
             _ => false,
         };
         // Not an agent's arrival, nor a name withdrawn, as its arrival does
-        // to the last one's: the title still there may be the shell's.
-        let names_channel = (agent_renamed
-            || matches!(
-                &wire_event,
-                WireTerminalEvent::ConversationTitleChanged { title } if !title.is_empty()
-            ))
-            && record.channel_name().is_some();
+        // to the last one's: the title still there may be the shell's. Nor a
+        // title under a name that stands, which could be read once it is gone.
+        let named = match &wire_event {
+            WireTerminalEvent::ConversationTitleChanged { title } => !title.is_empty(),
+            _ => agent_renamed && record.conversation_title.is_none(),
+        };
+        let names_channel = named && record.channel_name().is_some();
         let exit = if let WireTerminalEvent::Exited {
             exit_code, signal, ..
         } = &wire_event
