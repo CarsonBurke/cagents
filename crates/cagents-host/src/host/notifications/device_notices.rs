@@ -35,8 +35,8 @@ pub(super) struct Posted {
     pub notice: Uuid,
     pub window: String,
     /// Whether it quotes the conversation. `None` for one an earlier daemon
-    /// posted, until this computer's settings, taken to be the ones it was
-    /// posted by, say.
+    /// posted, until this computer's settings say: its window doesn't claim
+    /// one was left there that they no longer let quote.
     pub quotes: Option<bool>,
 }
 

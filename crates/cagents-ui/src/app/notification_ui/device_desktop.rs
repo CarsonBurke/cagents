@@ -336,6 +336,11 @@ fn same_toast(old: &CarriedNotice, new: &CarriedNotice) -> bool {
             && matches!((old.event(), new.event()), (Some(old), Some(new)) if old.target == new.target)
 }
 
+/// Whether `notice` came with something of its conversation to quote.
+fn quotable(notice: &CarriedNotice) -> bool {
+    notice.event().is_some_and(|event| event.content.is_some())
+}
+
 struct Courier<D, H> {
     device: D,
     here: H,
@@ -343,6 +348,8 @@ struct Courier<D, H> {
     window: uuid::Uuid,
     /// What this desktop shows.
     shown: Vec<CarriedNotice>,
+    /// Whether previews were on when it last showed them.
+    previews: bool,
     /// Notices this desktop turned away or took down, until the device hears.
     returned: Vec<uuid::Uuid>,
     allowance: Allowance,
@@ -361,6 +368,7 @@ impl<D: Device, H: Desktop> Courier<D, H> {
             here,
             window: uuid::Uuid::new_v4(),
             shown: Vec::new(),
+            previews: false,
             returned: Vec::new(),
             allowance: Allowance::new(Instant::now()),
             told: None,
@@ -465,7 +473,8 @@ impl<D: Device, H: Desktop> Courier<D, H> {
                     }
                     allowed
                 });
-                match self.here.show(&notices, &self.shown) {
+                let left = self.left_as_shown(&notices, wanted.preferences.message_previews);
+                match self.here.show(&notices, &left) {
                     Ok(Some(ShowDeviceNoticesReply {
                         problem: None,
                         declined,
@@ -473,6 +482,7 @@ impl<D: Device, H: Desktop> Courier<D, H> {
                         notices.retain(|notice| !declined.contains(&notice.id));
                         self.returned.extend(declined);
                         self.shown.clone_from(&notices);
+                        self.previews = wanted.preferences.message_previews;
                     }
                     Err(error) => {
                         // What its daemon showed is still on the desktop, for
@@ -551,6 +561,24 @@ impl<D: Device, H: Desktop> Courier<D, H> {
         self.take_down();
         self.returned.clear();
         Place::DeviceOutdated
+    }
+
+    /// What a new daemon here may leave on the desktop as the last one posted
+    /// it. One that may quote what is no longer to be quoted isn't among
+    /// them, as previews can be turned off here or there while none runs.
+    fn left_as_shown(&self, notices: &[CarriedNotice], previews: bool) -> Vec<CarriedNotice> {
+        self.shown
+            .iter()
+            .filter(|shown| {
+                let quoted = self.previews && quotable(shown);
+                let quotes = previews
+                    && notices
+                        .iter()
+                        .any(|notice| notice.id == shown.id && quotable(notice));
+                !quoted || quotes
+            })
+            .cloned()
+            .collect()
     }
 
     fn take_down(&mut self) {
@@ -914,6 +942,73 @@ mod tests {
         assert_eq!(courier.here.shown, [asked.clone()]);
         assert_eq!(courier.here.kept, [asked.clone()]);
         assert_eq!(courier.device.offer.unwrap().posted, [asked.id]);
+    }
+
+    /// Previews turned off while no daemon runs here: the next one replaces
+    /// what the last one quoted, and leaves the rest where it is.
+    #[test]
+    fn a_quote_does_not_outlive_previews_turned_off_between_daemons() {
+        use crate::{
+            model::TerminalId,
+            notifications::{Content, Event, Evidence, Notice},
+        };
+        let carried = |content: Option<Content>| {
+            CarriedNotice::new(&Notice {
+                id: uuid::Uuid::new_v4(),
+                event: Event {
+                    target: Target::Session(TerminalId::new()),
+                    source_session: None,
+                    provider: Some(crate::agent::Provider::Codex),
+                    directory: Some("/srv/project".into()),
+                    destination: None,
+                    evidence: Evidence {
+                        key: "turn".into(),
+                        kind: Kind::Succeeded,
+                    },
+                    content,
+                },
+                delivered: false,
+                acknowledged: false,
+                window: None,
+            })
+            .unwrap()
+        };
+        let quoting = carried(Some(Content {
+            conversation: "Fix the parser".into(),
+            preview: "It is fixed".into(),
+            request: None,
+        }));
+        let plain = carried(None);
+        let previews = |message_previews| Wanted {
+            preferences: Preferences {
+                message_previews,
+                ..Default::default()
+            },
+            ..wanted()
+        };
+        let now = Instant::now();
+        for (still_on, there, left) in [
+            (true, quoting.clone(), vec![quoting.clone(), plain.clone()]),
+            (false, quoting.clone(), vec![plain.clone()]),
+            // Turned off on the device: what it sends quotes nothing.
+            (
+                true,
+                CarriedNotice {
+                    id: quoting.id,
+                    ..carried(None)
+                },
+                vec![plain.clone()],
+            ),
+        ] {
+            let mut courier = courier();
+            courier.device.belongs = vec![quoting.clone(), plain.clone()];
+            assert_eq!(courier.round(previews(true), now), Ok(Place::Here));
+
+            courier.here.open = false;
+            courier.device.belongs[0] = there;
+            assert_eq!(courier.round(previews(still_on), now), Ok(Place::Here));
+            assert_eq!(courier.here.kept, left, "previews here: {still_on}");
+        }
     }
 
     #[test]
