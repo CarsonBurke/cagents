@@ -661,7 +661,7 @@ impl Handle {
         let described: Vec<((Key, chat::Request), shared::PromptContext)> = due
             .into_iter()
             .filter_map(|(key, request)| {
-                match context(host, registry, key.0, &request, String::new()) {
+                match context(host, registry, key.0, &request) {
                     Ok(context) => Some(((key, request), context)),
                     Err(error) => {
                         tracing::debug!(%error, session = %key.0, "a prompt can no longer be answered");
@@ -671,11 +671,6 @@ impl Handle {
                         None
                     }
                 }
-            })
-            .enumerate()
-            .map(|(index, (prompt, mut context))| {
-                context.reference = format!("P{}", index + 1);
-                (prompt, context)
             })
             .collect();
         if described.is_empty() {
@@ -702,7 +697,8 @@ impl Handle {
             firing: firing.id,
             prompts: described
                 .into_iter()
-                .map(|((key, request), context)| (context.reference, key, request))
+                .enumerate()
+                .map(|(index, ((key, request), _))| (shared::reference(index), key, request))
                 .collect(),
         }))
     }
@@ -1440,7 +1436,6 @@ fn context(
     registry: &agent_execution::SharedRegistry,
     session: TerminalId,
     request: &chat::Request,
-    reference: String,
 ) -> Result<shared::PromptContext, String> {
     let (provider, directory, handle) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -1487,7 +1482,6 @@ fn context(
         field.initial.clear();
     }
     Ok(shared::PromptContext {
-        reference,
         request,
         provider,
         directory,

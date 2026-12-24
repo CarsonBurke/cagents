@@ -65,6 +65,18 @@ impl GitHubRepoKey {
         }
     }
 
+    /// Whether the host, owner and name hold only the characters GitHub allows
+    /// in them. A valid key can hold others, such as spaces and quotes, which
+    /// text for a shell or an agent must not take from it.
+    pub fn is_plain(&self) -> bool {
+        let plain = |value: &str| {
+            value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        };
+        plain(&self.host) && plain(&self.owner) && plain(&self.name) && self.validate().is_ok()
+    }
+
     /// The address of pull request `number`'s page.
     pub fn pull_request_url(&self, number: u64) -> String {
         format!(
