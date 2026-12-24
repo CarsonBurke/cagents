@@ -154,12 +154,22 @@ impl Creations {
         let reports = RepositoryService::system("git")
             .rehydrate_worktree_operations(store)
             .map_err(|error| format!("Couldn't read the journal of worktree creations: {error}"))?;
-        lock(&self.creations).extend(
-            reports
-                .into_iter()
-                .map(|report| (report.operation_id, Creation::finished(report))),
-        );
+        self.adopt(reports);
         Ok(())
+    }
+
+    fn adopt(&self, reports: Vec<WorktreeOperationReport>) {
+        let mut creations = lock(&self.creations);
+        for report in reports {
+            // The journal can't say whether a setup still waits for a window,
+            // so what is settled here keeps what it knows.
+            if creations
+                .get(&report.operation_id)
+                .is_none_or(Creation::unsettled)
+            {
+                creations.insert(report.operation_id, Creation::finished(report));
+            }
+        }
     }
 
     /// Starts `request`, or answers how it is going if it already was.
@@ -571,6 +581,42 @@ mod tests {
         assert!(!creations.take_setup(operation));
         assert!(waits(&creations).is_empty());
         assert_eq!(creations.operations(true).unwrap().len(), 2);
+    }
+
+    /// Any window's listing reads the journal again while one creation is
+    /// unsettled, which must not cost another worktree its setup.
+    #[test]
+    fn reading_the_journal_again_leaves_a_waiting_setup_waiting() {
+        let report = |operation_id, state| WorktreeOperationReport {
+            operation_id,
+            generation: GENERATION,
+            request: None,
+            state,
+            outcome: None,
+            detail: String::new(),
+            created_at_unix_ms: 1,
+        };
+        let creations = Creations::default();
+        let (created, unknown) = (OperationId::new(), OperationId::new());
+        lock(&creations.creations).extend([
+            (
+                created,
+                Creation::Finished {
+                    report: Box::new(report(created, WorktreeOperationState::Created)),
+                    setup_waits: true,
+                },
+            ),
+            (
+                unknown,
+                Creation::finished(report(unknown, WorktreeOperationState::OutcomeUnknown)),
+            ),
+        ]);
+        creations.adopt(vec![
+            report(created, WorktreeOperationState::Created),
+            report(unknown, WorktreeOperationState::NotCreated),
+        ]);
+        assert!(creations.take_setup(created));
+        assert!(!lock(&creations.creations)[&unknown].unsettled());
     }
 
     #[test]
