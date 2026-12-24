@@ -437,15 +437,17 @@ impl Connection {
             read_notice: notice,
             ending: false,
         };
+        // Before `send`, as in `publish`: finding the pictures reads the disk.
+        let update = self.current.active().then(|| {
+            followed
+                .mirror
+                .update(&followed.session, &followed.snapshot, true)
+        });
         // The phone may have stopped or replaced this watch while it was
         // attaching; then neither the answer nor the conversation is wanted.
         let opened = self.current.send(|| {
             self.outbox.ok(id);
-            if let Some(mut update) =
-                followed
-                    .mirror
-                    .update(&followed.session, &followed.snapshot, true)
-            {
+            if let Some(mut update) = update.flatten() {
                 if update.reset {
                     update.read_checkpoint = Some(followed.read_checkpoint.to_string());
                 }
