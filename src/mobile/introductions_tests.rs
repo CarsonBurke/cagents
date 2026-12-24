@@ -420,6 +420,7 @@ fn a_device_changes_nothing_for_an_agent_or_a_request_it_cannot_trust() {
         receive(
             &path,
             &mut laptop.daemon,
+            Some(saved(1, "laptop").0),
             &keys,
             Path::new(CLI),
             &good,
