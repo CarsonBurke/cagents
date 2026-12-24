@@ -310,7 +310,7 @@ def lane_command(root, lane, *options):
 
 
 # A release compiles without debug assertions, and so without the items only they
-# keep. Other packages' stay on, so that what the tests built of them is reused.
+# keep. Other packages' stay on, so that the build scripts and macros the tests built are reused.
 RELEASE_CODE = ("--config", "profile.dev.debug-assertions=false", "--config", 'profile.dev.package."*".debug-assertions=true')
 
 
