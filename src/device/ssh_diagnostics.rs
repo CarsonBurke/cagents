@@ -71,6 +71,7 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
         .filter(|line| !line.is_empty())
         .rev();
     let mut line = lines.next()?;
+    let mut before_login = false;
     if starts(line, PROXIED_END) {
         // Each jump host on the way ends like this too.
         line = lines
@@ -78,6 +79,10 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
             .unwrap_or(line);
     } else if !OWN.iter().any(|own| line.contains(own)) && !ended_by_timeout(line) {
         return None;
+    } else if starts(line, &["Connection closed by", "Connection reset by"]) {
+        // SSH ends alike for a device that hung up on a login, and says that
+        // none had begun only on the line before.
+        before_login = lines.next().is_some_and(|line| starts(line, HELLO_FAILED));
     }
     // SSH ends alike for a key it never saw and one that differs, which call
     // for different care, and says which only further up.
@@ -96,7 +101,23 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
     while !reason.is_char_boundary(end) {
         end -= 1;
     }
-    Some(reason[..end].to_owned())
+    let suffix = if before_login { BEFORE_LOGIN } else { "" };
+    Some(format!("{}{suffix}", &reason[..end]))
+}
+
+/// How SSH names the greeting that comes before any login.
+const HELLO_FAILED: &[&str] = &["kex_exchange_identification", "ssh_exchange_identification"];
+const BEFORE_LOGIN: &str = " before signing in";
+
+/// Whether SSH's `message` says the device hung up before any login, as one
+/// can while it wakes. A hang-up alone doesn't: a device ends that way too
+/// after it took the key and refused the account.
+#[cfg(feature = "ui")]
+pub(super) fn hung_up_before_login(message: &str) -> bool {
+    HELLO_FAILED
+        .iter()
+        .chain(&[BEFORE_LOGIN, "banner exchange"])
+        .any(|sign| message.contains(sign))
 }
 
 /// How SSH ends, naming the address, when a device accepted the connection and
@@ -231,6 +252,27 @@ mod tests {
             ssh_reason("tunnel: slow\nConnection closed by 192.0.2.1 port 22").as_deref(),
             Some("Connection closed by 192.0.2.1 port 22")
         );
+    }
+
+    #[test]
+    fn a_hang_up_says_when_no_login_had_begun() {
+        for (stderr, reason) in [
+            (
+                "kex_exchange_identification: Connection closed by remote host\r\nConnection closed by 192.0.2.1 port 22\r\n",
+                "Connection closed by 192.0.2.1 port 22 before signing in",
+            ),
+            (
+                "kex_exchange_identification: read: Connection reset by peer\r\nConnection reset by 192.0.2.1 port 22\r\n",
+                "Connection reset by 192.0.2.1 port 22 before signing in",
+            ),
+            // The account may have been refused after its key was accepted.
+            (
+                "Connection closed by 192.0.2.1 port 22\r\n",
+                "Connection closed by 192.0.2.1 port 22",
+            ),
+        ] {
+            assert_eq!(ssh_reason(stderr).as_deref(), Some(reason));
+        }
     }
 
     #[test]

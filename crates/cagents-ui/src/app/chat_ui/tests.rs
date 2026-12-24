@@ -16623,8 +16623,8 @@ fn a_chooser_choice_stages_every_file_after_a_deferred_account_change() {
     assert!(runtime.composer_note().is_none());
     assert_eq!(
         task.units(),
-        3,
-        "skills and permission are refreshed while the files stage"
+        4,
+        "skills, permission and the model are refreshed while the files stage"
     );
     assert!(runtime.draft_permission.pending.is_some());
     assert_eq!(
@@ -25516,6 +25516,112 @@ fn draft_permission_preview_resolves_once_and_discards_superseded_reads() {
     assert_eq!(app.load_draft_permission(target).units(), 0);
 }
 
+/// An untouched Claude draft names the model its settings start it on, and
+/// still sends none. Claude's Default is a choice of its own beside it.
+#[test]
+fn an_untouched_claude_draft_names_the_model_its_settings_start_it_on() {
+    use iced::futures::StreamExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let account = home.path().join(".claude");
+    std::fs::create_dir_all(&account).unwrap();
+    let settings = account.join("settings.json");
+    std::fs::write(&settings, r#"{"model":"haiku"}"#).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = draft_chat_in(&mut app, Provider::Claude, home.path());
+    let target = chat_runtime(&app, card).target;
+    let recipe = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: home.path().join("project"),
+        environment: [
+            ("HOME", home.path().to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", account.to_str().unwrap()),
+            // Whatever the tests' own environment names.
+            ("ANTHROPIC_MODEL", ""),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .into(),
+    };
+    let runtime = chat_runtime_mut(&mut app, card);
+    runtime.session.launch.recipe = recipe.clone();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.selected_model = None;
+    snapshot.reasoning = None;
+    snapshot.models = [
+        ("default", "Default (Opus 5.6)"),
+        ("opus", "Opus 5.6"),
+        ("haiku", "Haiku 5.5"),
+    ]
+    .map(|(id, label)| chat::Model {
+        id: id.into(),
+        label: label.into(),
+        reasoning: Vec::new(),
+    })
+    .into();
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let read = |task| {
+        executor.block_on(async move {
+            let mut outputs = iced::runtime::task::into_stream(task).unwrap();
+            let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
+                outputs.next().await
+            else {
+                panic!("the worker must answer");
+            };
+            message
+        })
+    };
+    let shown = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        let model = runtime.shown_model();
+        model
+            .model(&runtime.snapshot)
+            .map(|model| model.label.clone())
+            .or(model.id.map(str::to_owned))
+    };
+    let first = app.load_configured_model(target);
+    assert_eq!(shown(&app).as_deref(), Some("Default (Opus 5.6)"));
+    assert_eq!(app.load_configured_model(target).units(), 0, "asked once");
+    let first = read(first);
+    let _ = app.update(first.clone());
+    assert_eq!(shown(&app).as_deref(), Some("Haiku 5.5"));
+    assert_eq!(
+        chat_runtime(&app, card).chosen_model().id,
+        None,
+        "nothing is chosen for the person"
+    );
+
+    // Another launch reads its own settings, and an answer about the one
+    // before no longer counts.
+    std::fs::write(&settings, r#"{"model":"opusplan"}"#).unwrap();
+    let runtime = chat_runtime_mut(&mut app, card);
+    runtime.session.launch.recipe.working_directory = home.path().join("other");
+    let second = read(app.load_configured_model(target));
+    let _ = app.update(second);
+    assert_eq!(
+        shown(&app).as_deref(),
+        Some("opusplan"),
+        "a model that isn't listed is named as the settings do"
+    );
+    let _ = app.update(first);
+    assert_eq!(shown(&app).as_deref(), Some("opusplan"));
+
+    // The Default row is a choice, and runs what it says.
+    drop(app.handle_chat_ui(Action::DraftModel(
+        target,
+        Provider::Claude,
+        Some("default".into()),
+    )));
+    assert_eq!(
+        chat_runtime(&app, card).shown_model().id,
+        Some("default"),
+        "the settings no longer decide"
+    );
+}
+
 #[test]
 fn a_returned_draft_can_restart_a_preview_in_flight_during_first_send() {
     let home = tempfile::tempdir().unwrap();
@@ -27881,6 +27987,141 @@ fn reasoning_action_draft(app: &mut Cagents, provider: Provider) -> CardId {
     card
 }
 
+/// Choosing only an effort leaves the model to the settings that name it:
+/// `opus[1m]` is listed as `opus`, which would drop its context size. A
+/// model no list has keeps the effort control too.
+#[test]
+fn an_effort_alone_leaves_a_drafts_model_to_claudes_settings() {
+    for (configured, listed) in [("opus[1m]", "opus"), ("opusplan", "default")] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.observe_listed_models(
+            Provider::Claude,
+            vec![
+                fixture_model("default", &["low", "high"]),
+                fixture_model("opus", &["low", "high"]),
+            ],
+            None,
+        ));
+        let card = draft_chat_for_provider(&mut app, Provider::Claude);
+        let target = chat_runtime(&app, card).target;
+        let runtime = chat_runtime_mut(&mut app, card);
+        let launch = runtime.session.launch.clone();
+        runtime.configured_model.ask(&launch);
+        runtime
+            .configured_model
+            .answer(&launch, Ok(Some(configured.into())));
+        let remembered = app
+            .settings
+            .chat_model_preference(Provider::Claude)
+            .map(|(model, _)| model.to_owned());
+
+        drop(app.update(Message::ChatUi(Action::Reasoning(
+            target,
+            listed.into(),
+            Some("high".into()),
+        ))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.chosen_model().id, None, "{configured}");
+        assert_eq!(
+            runtime.model_preference(),
+            None,
+            "Make default has no model to keep the effort with"
+        );
+        assert_eq!(runtime.chosen_model().reasoning, Some("high"));
+        assert_eq!(
+            app.settings
+                .chat_model_preference(Provider::Claude)
+                .map(|(model, _)| model.to_owned()),
+            remembered
+        );
+
+        write(&mut app, card, "hello");
+        submit(&mut app, card);
+        let queued = chat_runtime(&app, card).queued.as_ref().unwrap();
+        assert_eq!(queued.model, None, "no switch once it has started");
+        let arguments = &queued.draft.launch.recipe.arguments;
+        assert!(
+            arguments
+                .windows(2)
+                .any(|pair| pair == ["--effort", "high"]),
+            "{arguments:?}"
+        );
+        assert!(!arguments.iter().any(|argument| argument == "--model"));
+    }
+}
+
+/// An effort chosen before the settings were read leaves the model to them,
+/// and Make default keeps the model they name.
+#[test]
+fn an_effort_chosen_while_claudes_settings_are_read_chooses_no_model() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    drop(app.observe_listed_models(
+        Provider::Claude,
+        vec![
+            fixture_model("default", &["low", "high"]),
+            fixture_model("haiku", &["low", "high"]),
+            fixture_model("opus", &["low", "high"]),
+        ],
+        None,
+    ));
+    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    let target = chat_runtime(&app, card).target;
+    let launch = chat_runtime(&app, card).session.launch.clone();
+    let configured = &mut chat_runtime_mut(&mut app, card).configured_model;
+    *configured = Default::default();
+    configured.ask(&launch);
+    drop(app.update(Message::ChatUi(Action::Reasoning(
+        target,
+        "default".into(),
+        Some("high".into()),
+    ))));
+    assert_eq!(chat_runtime(&app, card).chosen_model().id, None);
+    drop(app.update(Message::ChatUi(Action::DraftModelConfigured(
+        target,
+        launch.clone(),
+        Err("too old to be asked".into()),
+    ))));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.chosen_model().id, None);
+    assert_eq!(
+        runtime.model_preference(),
+        None,
+        "there is no model to keep"
+    );
+    drop(app.update(Message::ChatUi(Action::DraftModelConfigured(
+        target,
+        launch.clone(),
+        Ok(Some("haiku".into())),
+    ))));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.shown_model().id, Some("haiku"));
+    assert_eq!(runtime.shown_model().reasoning, Some("high"));
+    let kept = Some(("haiku".to_owned(), Some("high".to_owned())));
+    assert_eq!(runtime.model_preference(), Some(kept));
+
+    let runtime = chat_runtime_mut(&mut app, card);
+    Arc::make_mut(&mut runtime.snapshot).reasoning = None;
+    for (configured, kept) in [("haiku", Some("haiku")), ("opus[1m]", None)] {
+        runtime.configured_model = Default::default();
+        runtime.configured_model.ask(&launch);
+        runtime
+            .configured_model
+            .answer(&launch, Ok(Some(configured.into())));
+        assert_eq!(
+            runtime.model_preference(),
+            Some(kept.map(|model| (model.to_owned(), None)))
+        );
+    }
+
+    // Settings read since that can't be read name no model, not the last one.
+    let mut elsewhere = launch;
+    elsewhere.recipe.working_directory.push("elsewhere");
+    let configured = &mut chat_runtime_mut(&mut app, card).configured_model;
+    assert!(configured.ask(&elsewhere));
+    configured.answer(&elsewhere, Err("disconnected".into()));
+    assert_eq!(configured.of(Provider::Claude), None);
+}
+
 /// Picking an effort keeps the model picker open where the reader was, so
 /// fast mode and the model can still be set in the same visit.
 #[test]
@@ -28633,6 +28874,13 @@ fn reasoning_action_implicit_default_alias_preserves_high_and_reset_for_first_su
                 "default"
             );
             let target = runtime.target;
+            let launch = runtime.session.launch.clone();
+            // Claude's settings name no model.
+            drop(app.update(Message::ChatUi(Action::DraftModelConfigured(
+                target,
+                launch,
+                Ok(None),
+            ))));
             drop(app.update(Message::ChatUi(Action::Reasoning(
                 target,
                 "other-model".into(),

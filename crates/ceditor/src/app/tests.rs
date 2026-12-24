@@ -5313,10 +5313,10 @@ fn a_git_tab_names_the_branch_each_snapshot_reads() {
     let id = add(&mut app, "/workspace", None);
     app.tab_mut(id).unwrap().git = true;
     drop(app.refresh_snapshot(id, false));
-    drop(app.update(Message::Snapshot(id, Ok(branch("main")))));
+    drop(app.update(Message::Snapshot(id, Box::new(Ok(branch("main"))))));
     assert_eq!(row(&app, id), (Some("main".into()), false));
     drop(app.refresh_snapshot(id, false));
-    drop(app.update(Message::Snapshot(id, Ok(branch("feature")))));
+    drop(app.update(Message::Snapshot(id, Box::new(Ok(branch("feature"))))));
     assert_eq!(row(&app, id), (Some("feature".into()), false));
 
     let mut unborn = changes_snapshot(Vec::new());
@@ -5346,14 +5346,14 @@ fn mutation_refresh_discards_superseded_snapshot_results() {
 
     // The old read must not publish even an error after a mutation has
     // requested a replacement.
-    drop(app.update(Message::Snapshot(id, Err("superseded".into()))));
+    drop(app.update(Message::Snapshot(id, Box::new(Err("superseded".into())))));
     assert!(app.notice.is_none());
-    drop(app.update(Message::Snapshot(id, Err("current".into()))));
+    drop(app.update(Message::Snapshot(id, Box::new(Err("current".into())))));
     assert_eq!(app.notice.as_deref(), Some("current"));
 
     // Several forced requests coalesce to one replacement, not a queue
     // that can keep publishing results after that replacement completes.
-    drop(app.update(Message::Snapshot(id, Err("unexpected".into()))));
+    drop(app.update(Message::Snapshot(id, Box::new(Err("unexpected".into())))));
     assert_eq!(app.notice.as_deref(), Some("current"));
 }
 
