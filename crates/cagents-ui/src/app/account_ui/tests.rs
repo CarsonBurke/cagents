@@ -737,7 +737,7 @@ fn snapshot(windows: Vec<UsageWindow>, observed_at: Millis) -> UsageSnapshot {
 }
 
 #[test]
-fn usage_preview_defaults_follow_the_headline_and_explicit_rows_keep_identity() {
+fn usage_preview_rows_are_ticked_only_where_chosen_and_keep_identity() {
     let mut weekly = window(0.7, None);
     weekly.key = "seven_day".into();
     weekly.label = "Weekly".into();
@@ -747,22 +747,7 @@ fn usage_preview_defaults_follow_the_headline_and_explicit_rows_keep_identity() 
     fable.label = "Fable".into();
     fable.kind = WindowKind::Scoped;
     let state = state_with(Some(snapshot(vec![window(0.1, None), weekly, fable], NOW)));
-    let usage = state.usage().snapshot.as_ref().unwrap();
-    let claude = Provider::Claude;
-    assert!(preview_row_included(
-        claude,
-        usage,
-        NOW,
-        None,
-        "window:seven_day"
-    ));
-    assert!(!preview_row_included(
-        claude,
-        usage,
-        NOW,
-        None,
-        "window:seven_day_fable"
-    ));
+    assert!(!preview_row_included(None, "window:seven_day"));
     assert_eq!(
         preview_chips(&state, "Claude", NOW, None, AccountUsageDisplay::Left),
         vec![chip(&state, "Claude", NOW, AccountUsageDisplay::Left)]
@@ -772,6 +757,7 @@ fn usage_preview_defaults_follow_the_headline_and_explicit_rows_keep_identity() 
         "window:seven_day".into(),
         "window:seven_day_fable".into(),
     ];
+    assert!(preview_row_included(Some(&selected), "window:seven_day"));
     let chips = preview_chips(
         &state,
         "Claude",
@@ -794,13 +780,7 @@ fn usage_preview_defaults_follow_the_headline_and_explicit_rows_keep_identity() 
         )
         .is_empty()
     );
-    assert!(!preview_row_included(
-        claude,
-        usage,
-        NOW,
-        Some(&empty),
-        "window:seven_day"
-    ));
+    assert!(!preview_row_included(Some(&empty), "window:seven_day"));
 }
 
 /// A selection the account no longer reports - a Fable window saved

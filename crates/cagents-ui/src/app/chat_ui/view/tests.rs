@@ -8011,6 +8011,7 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
     let gauge = crate::app::account_ui::AccountGauge {
         fraction: 0.05,
         tone: crate::app::account_ui::ChipTone::Exhausted,
+        out: false,
         label: "Session usage: 5% left".into(),
         rows: Vec::new(),
         notes: Vec::new(),

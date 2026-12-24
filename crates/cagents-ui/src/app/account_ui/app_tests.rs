@@ -419,7 +419,7 @@ use crate::account::WindowKind;
 use crate::app::tests::context_inspector_test_app;
 
 #[test]
-fn usage_preview_toggle_preserves_the_default_row_and_rejects_unknown_rows() {
+fn usage_preview_toggle_adds_only_that_row_and_rejects_unknown_rows() {
     let mut app = context_inspector_test_app(false);
     let account = app
         .account_ui
@@ -458,23 +458,18 @@ fn usage_preview_toggle_preserves_the_default_row_and_rejects_unknown_rows() {
             included: true,
         });
     }
-    assert_eq!(
-        app.settings.usage_preview_rows["claude"],
-        ["window:five_hour", "window:weekly"]
-    );
+    assert_eq!(app.settings.usage_preview_rows["claude"], ["window:weekly"]);
     let _ = app.update_account_ui(Action::PreviewRow {
         id: id.clone(),
         key: "window:missing".into(),
         included: true,
     });
-    assert_eq!(app.settings.usage_preview_rows["claude"].len(), 2);
-    for key in ["window:five_hour", "window:weekly"] {
-        let _ = app.update_account_ui(Action::PreviewRow {
-            id: id.clone(),
-            key: key.into(),
-            included: false,
-        });
-    }
+    assert_eq!(app.settings.usage_preview_rows["claude"].len(), 1);
+    let _ = app.update_account_ui(Action::PreviewRow {
+        id,
+        key: "window:weekly".into(),
+        included: false,
+    });
     assert!(app.settings.usage_preview_rows["claude"].is_empty());
     assert!(!app.settings.usage_preview_rows.contains_key("codex"));
 }

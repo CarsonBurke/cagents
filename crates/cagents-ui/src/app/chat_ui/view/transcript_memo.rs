@@ -908,7 +908,7 @@ impl Runtime {
                     }
                     hasher.finish()
                 });
-                (self.finished_outcome(), caption, full, again, copy_hash)
+                (self.closing_outcome(), caption, full, again, copy_hash)
             })
         } else {
             None
