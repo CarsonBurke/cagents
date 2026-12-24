@@ -556,7 +556,9 @@ impl SidebarModel {
             .find(|project| project.id == project_id)
     }
 
-    /// The worktree whose path is exactly `path`.
+    /// The worktree whose path is exactly `path`, or the main checkout when
+    /// `path` is the Git directory that stood for it before it was found; see
+    /// [`SidebarProject::is_relocated`].
     ///
     /// Equality is exact rather than a prefix or a canonicalizing comparison:
     /// a terminal running in a subdirectory of a worktree is not the worktree,
@@ -565,10 +567,15 @@ impl SidebarModel {
         // Asked for each pane and row, among every worktree of every project.
         let is_path = same_path_as(path);
         self.projects.iter().find_map(|project| {
-            if is_path(&project.repository)
-                && let Some(key) = project.folder_key()
-            {
-                return Some(key);
+            if is_path(&project.repository) {
+                let main = if project.is_relocated() {
+                    project.main_key()
+                } else {
+                    project.folder_key()
+                };
+                if main.is_some() {
+                    return main;
+                }
             }
             project
                 .worktrees

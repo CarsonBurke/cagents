@@ -1122,6 +1122,9 @@ impl Cagents {
         let Some(working_directory) = directory.or_else(|| self.terminal_directory()) else {
             return (None, cosmic::task::message(Message::OpenRepository));
         };
+        if self.refuse_without_main_checkout(&working_directory) {
+            return (None, Task::none());
+        }
         // The conversation joins the view the window shows, if any, rather
         // than its directory's (see `new_pane_view`), so that view's writes
         // are what admit it.
@@ -1159,13 +1162,6 @@ impl Cagents {
         provider: Provider,
         working_directory: PathBuf,
     ) -> Result<chat::Session, String> {
-        if !crate::device::is_remote()
-            && self.sidebar_model.projects.iter().any(|project| {
-                project.repository == working_directory && project.lacks_main_checkout()
-            })
-        {
-            return Err(crate::project_location::NO_MAIN_CHECKOUT.into());
-        }
         let account = self.default_account_for_directory(provider, &working_directory);
         let movable = self.project_leaves_account(provider, &working_directory);
         let mut session = fresh_chat_session(

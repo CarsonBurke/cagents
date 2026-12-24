@@ -6,9 +6,9 @@ use std::{
     process::{Command, Stdio},
 };
 
+use crate::{git_requirement, model::ProjectKind};
+#[cfg(any(feature = "ui", feature = "host"))]
 use crate::{
-    git_requirement,
-    model::ProjectKind,
     repository::{WorktreeRecord, stable_worktree_id, worktree_birth_time},
     workspace_model::primary_checkout,
 };
@@ -380,27 +380,10 @@ pub fn primary_git_checkout(
     repository: &Path,
     cancellation: &crate::process::CancellationToken,
 ) -> Option<PathBuf> {
-    use crate::process::{CommandSpec, ProcessExecutor, SystemProcessExecutor};
     use std::os::unix::ffi::OsStrExt;
 
-    let mut command = CommandSpec::new("git").output_limits(64 * 1024, 64 * 1024);
-    for variable in GIT_REPOSITORY_ENVIRONMENT {
-        command = command.env_remove(variable);
-    }
     let verified_root = |from: &Path| {
-        let output = SystemProcessExecutor
-            .execute(
-                &command
-                    .clone()
-                    .cwd(from)
-                    .args(git_read::locating(from))
-                    .args(["rev-parse", "--path-format=absolute", "--show-toplevel"]),
-                cancellation,
-            )
-            .ok()?;
-        if !output.success {
-            return None;
-        }
+        let output = rev_parse(from, "--show-toplevel", cancellation).ok()?;
         let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
         let path = Path::new(std::ffi::OsStr::from_bytes(path));
         if !path.is_absolute() {
@@ -414,6 +397,31 @@ pub fn primary_git_checkout(
             .then(|| verified_root(repository))
             .flatten()
     })
+}
+
+/// What Git answers `query` with from `from`, whichever repository the
+/// environment names.
+fn rev_parse(
+    from: &Path,
+    query: &str,
+    cancellation: &crate::process::CancellationToken,
+) -> Result<crate::process::ProcessOutput, crate::process::ProcessFailure> {
+    use crate::process::{CommandSpec, ProcessExecutor, SystemProcessExecutor};
+
+    let mut command = CommandSpec::new("git").output_limits(64 * 1024, 64 * 1024);
+    for variable in GIT_REPOSITORY_ENVIRONMENT {
+        command = command.env_remove(variable);
+    }
+    SystemProcessExecutor
+        .execute(
+            &command.cwd(from).args(git_read::locating(from)).args([
+                "rev-parse",
+                "--path-format=absolute",
+                query,
+            ]),
+            cancellation,
+        )?
+        .require_success(Path::new("git"))
 }
 
 /// Whether `root` is the main checkout of `repository` itself, rather than one
@@ -431,11 +439,12 @@ pub fn is_primary_checkout(root: &Path, repository: &Path) -> bool {
 /// the path, and with it the ID and birth time, of the checkout found from
 /// `selected`. A checkout found by an earlier listing (`known`) stands when
 /// Git can't find it now, so a passing failure doesn't bring the Git
-/// directory back.
+/// directory back, unless its folder holds another repository by now.
 ///
 /// `None` for a repository inside its checkout, whose key names it, and for a
 /// bare one, which has none: neither asks Git anything. The key itself when
 /// the main checkout can't be found.
+#[cfg(any(feature = "ui", feature = "host"))]
 pub fn resolve_primary_row(
     records: &mut [WorktreeRecord],
     selected: &Path,
@@ -453,7 +462,13 @@ pub fn resolve_primary_row(
     }
     let known = known.filter(|known| *known != repository);
     let Some(root) = primary_git_checkout(known.unwrap_or(selected), repository, cancellation)
-        .or_else(|| known.map(Path::to_path_buf))
+        .or_else(|| {
+            known
+                .filter(|known| {
+                    git_directories(known).is_none() || is_primary_checkout(known, repository)
+                })
+                .map(Path::to_path_buf)
+        })
     else {
         return Some(repository.to_path_buf());
     };
@@ -469,30 +484,40 @@ pub fn resolve_primary_row(
 /// directory is kept apart from its checkout is keyed by that directory, so
 /// naming the project alone names a place holding only Git's own data: its
 /// main checkout, found from `selected`, stands in, and without one nothing
-/// starts there. A bare repository is its own folder.
+/// starts there. A bare repository, like a plain folder, is its own.
+#[cfg(any(feature = "ui", feature = "host"))]
 pub fn start_directory(
     directory: PathBuf,
-    repository: &Path,
+    project: &ProjectLocation,
     selected: &Path,
 ) -> Result<PathBuf, String> {
-    if directory != repository
+    let repository = project.key.as_path();
+    if project.kind != ProjectKind::Git
+        || directory != repository
         || primary_checkout(repository) != repository
         || !repository.join("HEAD").is_file()
     {
         return Ok(directory);
     }
     let cancellation = crate::process::CancellationToken::new();
+    let bare = rev_parse(repository, "--is-bare-repository", &cancellation);
+    if matches!(&bare, Ok(output) if output.stdout.trim_ascii() == b"true") {
+        return Ok(directory);
+    }
     if let Some(checkout) = primary_git_checkout(selected, repository, &cancellation) {
         return Ok(checkout);
     }
-    let bare = crate::repository::RepositoryService::system("git")
-        .discover(repository, &cancellation)
-        .is_ok_and(|repository| repository.is_bare);
-    if bare {
-        Ok(directory)
-    } else {
-        Err(NO_MAIN_CHECKOUT.into())
-    }
+    Err(match bare {
+        Ok(_) => NO_MAIN_CHECKOUT.into(),
+        // Git also fails where the checkout it was told of is gone.
+        Err(failure) if failure.kind == crate::process::ProcessFailureKind::Exit => {
+            format!(
+                "{NO_MAIN_CHECKOUT}. Git says: {}",
+                failure.reported_detail()
+            )
+        }
+        Err(failure) => format!("Couldn't read this project with Git: {failure}"),
+    })
 }
 
 /// Why nothing starts in a project whose main checkout can't be found.
@@ -957,7 +982,7 @@ mod tests {
 
     /// Git lists a submodule's main checkout, and a `--separate-git-dir` one,
     /// as the Git directory that keys it.
-    #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
+    #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
     fn a_main_checkout_kept_apart_from_its_git_directory_is_found() {
         if isolated_git_case(concat!(
@@ -1000,19 +1025,40 @@ mod tests {
             resolve_primary_row(records, selected, known, &key, &cancellation)
         };
 
+        let project = |key: &Path| ProjectLocation {
+            key: key.to_path_buf(),
+            kind: ProjectKind::Git,
+        };
+
         // Only its own checkout can name it until Git records where that is.
         let raw = list(&key);
         let mut records = raw.clone();
         assert_eq!(resolve(&mut records, &key, None), Some(key.clone()));
         assert_eq!(records, raw);
         assert_eq!(
-            start_directory(key.clone(), &key, &key),
+            start_directory(key.clone(), &project(&key), &key),
             Err(NO_MAIN_CHECKOUT.to_owned())
         );
         assert_eq!(
-            start_directory(key.clone(), &key, &apart),
+            start_directory(key.clone(), &project(&key), &apart),
             Ok(apart.clone())
         );
+        let folder = ProjectLocation {
+            key: key.clone(),
+            kind: ProjectKind::Folder,
+        };
+        assert_eq!(start_directory(key.clone(), &folder, &key), Ok(key.clone()));
+        // One found before stands while its folder is missing, but not once
+        // another repository has taken the folder.
+        let gone = root.join("gone");
+        for (known, primary) in [(&gone, &gone), (&plain, &key)] {
+            let mut records = raw.clone();
+            assert_eq!(
+                resolve(&mut records, &key, Some(known.as_path())),
+                Some(primary.clone())
+            );
+            assert_eq!(records[0].path, *primary);
+        }
         for (selected, known) in [(&apart, None), (&key, Some(apart.as_path()))] {
             let mut records = raw.clone();
             assert_eq!(resolve(&mut records, selected, known), Some(apart.clone()));
@@ -1026,7 +1072,10 @@ mod tests {
         run(&apart, &["config", "core.worktree", "../apart"]);
         let mut records = raw.clone();
         assert_eq!(resolve(&mut records, &key, None), Some(apart.clone()));
-        assert_eq!(start_directory(key.clone(), &key, &key), Ok(apart.clone()));
+        assert_eq!(
+            start_directory(key.clone(), &project(&key), &key),
+            Ok(apart.clone())
+        );
         assert!(is_primary_checkout(&apart, &key));
         assert!(!is_primary_checkout(&plain, &key));
 
@@ -1040,7 +1089,7 @@ mod tests {
             );
             assert_eq!(records, raw);
             assert_eq!(
-                start_directory(start.clone(), &key, &key),
+                start_directory(start.clone(), &project(&key), &key),
                 Ok(start.clone())
             );
         }

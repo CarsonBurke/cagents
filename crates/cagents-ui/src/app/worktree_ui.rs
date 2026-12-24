@@ -949,8 +949,41 @@ pub(super) fn retired_key_row(project: &SidebarProject) -> Option<WorktreeState>
         generation: 0,
         path: row.path.clone(),
         branch: row.branch.clone(),
-        existence: project_ui::removed_existence("main checkout found in its own folder"),
+        existence: main_checkout_found(),
     })
+}
+
+fn main_checkout_found() -> Existence {
+    project_ui::removed_existence("main checkout found in its own folder")
+}
+
+/// As [`retired_key_row`], for the restored records of projects whose main
+/// checkout already has a row, returning the ones that changed so they can be
+/// saved.
+pub(super) fn retire_key_rows(
+    projects: &[ProjectState],
+    worktrees: &mut [WorktreeState],
+) -> Vec<WorktreeState> {
+    projects
+        .iter()
+        .filter(|project| project.existence.is_open())
+        .filter_map(|project| {
+            let open =
+                |row: &WorktreeState| row.project_id == project.id && row.existence.is_open();
+            repository_load::saved_primary(
+                project,
+                worktrees
+                    .iter()
+                    .filter(|row| open(row))
+                    .map(|row| row.path.as_path()),
+            )?;
+            let row = worktrees
+                .iter_mut()
+                .find(|row| open(row) && row.path == project.repository)?;
+            row.existence = main_checkout_found();
+            Some(row.clone())
+        })
+        .collect()
 }
 
 /// How a record closes when its checkout left the disk by some other hand: a
@@ -2782,8 +2815,9 @@ impl Cagents {
             .projects
             .iter()
             .filter_map(|project| {
-                let root = crate::workspace_model::primary_checkout(&project.repository);
+                let root = project.primary_worktree();
                 if !removed.starts_with(root)
+                    && !removed.starts_with(&project.repository)
                     && !project
                         .worktrees
                         .iter()
@@ -2814,7 +2848,12 @@ impl Cagents {
         let removed_scope = self.durable.active_worktree.clone().filter(|scope| {
             let catalogued = self.known_worktree_roots.contains(scope);
             (!worktree_directory_available(scope) && (has_saved_view || catalogued))
-                || (catalogued && self.sidebar_model.worktree_at(scope).is_none())
+                // A Git directory whose checkout was found gives way to it.
+                || (catalogued
+                    && self
+                        .sidebar_model
+                        .worktree_at(scope)
+                        .is_none_or(|key| key.canonical_path != *scope))
         });
         if let Some(scope) = &removed_scope {
             // Retained panes keep their former boundary instead of falling

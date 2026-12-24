@@ -1528,7 +1528,8 @@ impl Application for Cagents {
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
         let browser_agents =
             browser_agents::State::beside(session.as_ref().map(|session| session.database_path()));
-        let retired = worktree_ui::retire_missing_worktrees(&mut worktrees);
+        let mut retired = worktree_ui::retire_missing_worktrees(&mut worktrees);
+        retired.extend(worktree_ui::retire_key_rows(&projects, &mut worktrees));
         let scope_project = durable.active_worktree.as_ref().and_then(|scope| {
             worktrees
                 .iter()
@@ -1573,7 +1574,10 @@ impl Application for Cagents {
                         )
                     })
                     .collect::<Vec<_>>();
-                let primary = repository_load::saved_primary(project, &rows);
+                let primary = repository_load::saved_primary(
+                    project,
+                    rows.iter().map(|row| row.path.as_path()),
+                );
                 let mut row = SidebarProject::new(
                     project.id,
                     RepositoryId(project.id.as_uuid()),

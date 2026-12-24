@@ -315,7 +315,10 @@ pub(super) fn prepare(
     let mut launch = launch_target(&target);
     match crate::project_location::start_directory(
         launch.directory.clone(),
-        &launch.repository,
+        &crate::project_location::ProjectLocation {
+            key: launch.repository.clone(),
+            kind: target.project.kind,
+        },
         request.project.as_deref().unwrap_or(&launch.repository),
     ) {
         Ok(directory) => launch.directory = directory,

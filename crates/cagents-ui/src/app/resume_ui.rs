@@ -2752,6 +2752,10 @@ impl Cagents {
         entry: SavedConversation,
         destination: PathBuf,
     ) -> Task<Message> {
+        if let Some(reason) = self.missing_checkout_reason(&destination) {
+            self.resume_error(reason);
+            return Task::none();
+        }
         let session = match self.new_draft_session(entry.session.launch.provider, destination) {
             Ok(session) => session,
             Err(error) => {

@@ -481,8 +481,7 @@ fn spawn_spec(
 ) -> Result<SpawnSpec, String> {
     let mut selected = spec.clone();
     let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
-    selected.target.repository =
-        crate::project_location::resolve(&spec.target.repository, Some(&model))?.key;
+    let project = crate::project_location::resolve(&spec.target.repository, Some(&model))?;
     selected.target.directory =
         std::fs::canonicalize(&spec.target.directory).map_err(|e| e.to_string())?;
     // A saved conversation goes on where it was, which its provider files it
@@ -490,10 +489,11 @@ fn spawn_spec(
     if matches!(destination, Destination::New(_)) {
         selected.target.directory = crate::project_location::start_directory(
             selected.target.directory,
-            &selected.target.repository,
-            &selected.target.repository,
+            &project,
+            &project.key,
         )?;
     }
+    selected.target.repository = project.key;
     if !selected.target.directory.is_dir() {
         return Err("The agent working directory is not a directory".into());
     }

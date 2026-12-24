@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::github::{GitHubAvailability, GitHubService};
 use crate::model::{Existence, ProjectId, ProjectKind, ProjectState, WorktreeState};
 use crate::repository::{CancellationToken, RepositoryInfo, RepositoryService};
-use crate::sidebar::{SidebarDataState, SidebarModel, SidebarProject, SidebarWorktree};
+use crate::sidebar::{SidebarDataState, SidebarModel, SidebarProject};
 
 use super::worktree_pr_refresh::LoadedRepository;
 use super::{display_path, review_request_ui, worktree_ui};
@@ -66,9 +66,9 @@ pub(super) fn reconcile_restored_projects(
 /// The main checkout of a restored project whose key doesn't name it, among
 /// its saved rows, so that it is never taken for a linked worktree before the
 /// project is read again, or when it can't be.
-pub(super) fn saved_primary(
+pub(super) fn saved_primary<'a>(
     project: &ProjectState,
-    worktrees: &[SidebarWorktree],
+    mut rows: impl Iterator<Item = &'a Path>,
 ) -> Option<PathBuf> {
     let repository = &project.repository;
     if crate::device::is_remote()
@@ -77,11 +77,8 @@ pub(super) fn saved_primary(
     {
         return None;
     }
-    worktrees
-        .iter()
-        .map(|worktree| &worktree.path)
-        .find(|path| crate::project_location::is_primary_checkout(path, repository))
-        .cloned()
+    rows.find(|path| crate::project_location::is_primary_checkout(path, repository))
+        .map(Path::to_path_buf)
 }
 
 /// Record a failed repository read on the project it belongs to.

@@ -908,9 +908,9 @@ mod tests {
             vec![old.clone()],
             Vec::new(),
         ));
-        let settle = |app: &mut Cagents, generation| {
+        let settle = |app: &mut Cagents, path: &Path, generation| {
             let loaded =
-                load_repository_checkout(&metadata, Some(id), &CancellationToken::new()).unwrap();
+                load_repository_checkout(path, Some(id), &CancellationToken::new()).unwrap();
             app.repository_load.generations.insert(id, generation);
             drop(app.update(Message::RepositoryLoaded {
                 open_cards: false,
@@ -919,7 +919,7 @@ mod tests {
                 result: Ok(Box::new(loaded)),
             }));
         };
-        settle(&mut app, 1);
+        settle(&mut app, &metadata, 1);
 
         let project = app.sidebar_model.project(id).unwrap();
         assert_eq!(project.name, "primary");
@@ -958,17 +958,38 @@ mod tests {
         let rows = [&linked, &primary].map(|path| {
             SidebarWorktree::from_durable(crate::model::WorktreeId::new(), path.clone(), None)
         });
-        assert_eq!(saved_primary(&state, &rows), Some(primary.clone()));
+        assert_eq!(
+            saved_primary(&state, rows.iter().map(|row| row.path.as_path())),
+            Some(primary.clone())
+        );
+        // One saved beside the Git directory's own row closes that row then.
+        let mut saved = [&metadata, &linked, &primary].map(|path| WorktreeState {
+            id: crate::model::WorktreeId::new(),
+            project_id: id,
+            generation: 3,
+            path: path.clone(),
+            branch: None,
+            existence: Existence::Open,
+        });
+        let retired =
+            worktree_ui::retire_key_rows(std::slice::from_ref(&state), saved.as_mut_slice());
+        assert_eq!(retired, saved[..1]);
+        assert!(!saved[0].existence.is_open());
+        assert!(saved[1..].iter().all(|row| row.existence.is_open()));
 
         // With nothing left to name it, no chat starts among Git's own data.
         git(&primary, &["config", "--unset", "core.worktree"]);
-        settle(&mut app, 2);
+        settle(&mut app, &linked, 2);
         assert!(app.sidebar_model.project(id).unwrap().lacks_main_checkout());
+        drop(app.new_native_chat(crate::agent::Provider::Codex, Some(metadata.clone())));
         assert_eq!(
-            app.new_draft_session(crate::agent::Provider::Codex, metadata.clone())
-                .err()
-                .as_deref(),
+            app.status.as_ref().map(|notice| notice.message.as_str()),
             Some(crate::project_location::NO_MAIN_CHECKOUT)
+        );
+        // Moving a draft out still asks which account it would have used.
+        assert!(
+            app.new_draft_session(crate::agent::Provider::Codex, metadata.clone())
+                .is_ok()
         );
     }
 

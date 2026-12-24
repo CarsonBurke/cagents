@@ -16432,6 +16432,16 @@ fn primary_worktree_matches_repository_root_or_git_directory() {
     assert_eq!(submodule.folder(), checkout);
     submodule.primary = Some(key.into());
     assert!(submodule.lacks_main_checkout() && !submodule.is_relocated());
+
+    // A pane saved at the Git directory is in the checkout found for it.
+    submodule.primary = Some(checkout.into());
+    submodule.worktrees = ["/repo/app/lib-fix", "/repo/app/lib"]
+        .map(|path| SidebarWorktree::from_durable(WorktreeId::new(), path.into(), None))
+        .into();
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![submodule]);
+    let main = model.worktree_at(checkout).unwrap();
+    assert_eq!(main.canonical_path, checkout);
+    assert_eq!(model.worktree_at(key), Some(main));
 }
 
 /// The rail keeps the handle that folded the pane to it, at its own edge, so
