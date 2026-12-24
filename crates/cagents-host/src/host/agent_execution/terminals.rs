@@ -732,7 +732,7 @@ const PEER_REFUSAL: &str =
     "An agent session's connection may only read terminals and change its own";
 
 fn limited_refusal() -> String {
-    "This agent can't change other sessions, the shared workspace or this daemon because its approvals are limited: it reads them, and changes only its own session and the terminals and agents it started. Message another session with `cagents send`, or ask the person.".into()
+    "This agent can't change other sessions, projects, channels or this daemon because its approvals are limited: it reads them, and changes only its own session and the terminals and agents it started. Message another session with `cagents send`, or ask the person.".into()
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -243,7 +243,7 @@ pub(super) fn end_saved_windows(
         let pid = window.pid;
         if signal(slot, window, libc::SIGTERM, "SIGTERM")? {
             eprintln!(
-                "Window {slot} (pid {pid}) saved its workspace and acknowledged closing, but is still running after {}s; sent SIGTERM.",
+                "Window {slot} (pid {pid}) saved its layout and acknowledged closing, but is still running after {}s; sent SIGTERM.",
                 waited.as_secs()
             );
             running.push((slot, window));
@@ -949,7 +949,7 @@ impl UiUpdateGuard {
         match flushed(window.pid, *requested) {
             Ok(true) => Ok(Some(window)),
             Ok(false) => Err(Unproven::closing(
-                "has not reported that its workspace was saved".into(),
+                "has not reported that its layout was saved".into(),
                 window,
                 true,
             )),
