@@ -385,7 +385,7 @@ pub(super) struct Outgoing {
     service: Option<HostSessionProof>,
     /// See [`UnconfirmedMessage::distinct`].
     distinct: bool,
-    /// See [`UnconfirmedMessage::lost`].
+    /// See [`MessageSending::lost`].
     pub(super) lost: bool,
     /// The earlier times this was sent, oldest first, where the reader sent
     /// it again from not confirmed. It goes back there, not to the composer,
@@ -466,13 +466,13 @@ impl Outgoing {
         .unwrap_or_else(|| MessageSending {
             key: self.delivery,
             service: self.service.clone(),
+            lost: self.lost,
         });
         UnconfirmedMessage {
             text: self.prompt.text().to_owned(),
             attachments: self.prompt.attachments.clone(),
             mode: self.mode,
             distinct: self.distinct && sending.key == self.delivery,
-            lost: self.lost,
             sending,
             earlier,
         }
@@ -498,7 +498,7 @@ impl Outgoing {
             delivery: saved.sending.key,
             service: saved.sending.service,
             distinct: saved.distinct,
-            lost: saved.lost,
+            lost: saved.sending.lost,
             again: saved.earlier,
             sent: SentFrom::EarlierRuntime,
         }
@@ -1316,7 +1316,7 @@ impl Commands {
             outgoing.delivery = before.key;
             outgoing.service = before.service;
             outgoing.distinct = false;
-            outgoing.lost = false;
+            outgoing.lost = before.lost;
         }
         self.keep_unconfirmed(outgoing, command, Doubt::Unknown);
     }
@@ -1696,8 +1696,8 @@ impl Commands {
         } = self.unconfirmed.remove(index);
         let key = std::mem::replace(&mut outgoing.delivery, chat::DeliveryKey::new_v4());
         let service = outgoing.service.take();
-        outgoing.lost = false;
-        outgoing.again.push(MessageSending { key, service });
+        let lost = std::mem::take(&mut outgoing.lost);
+        outgoing.again.push(MessageSending { key, service, lost });
         Some((outgoing, command))
     }
 
@@ -3198,9 +3198,12 @@ mod tests {
             text: "continue".into(),
             attachments: Vec::new(),
             mode: PromptMode::Send,
-            sending: MessageSending { key, service: None },
+            sending: MessageSending {
+                key,
+                service: None,
+                lost: false,
+            },
             distinct: false,
-            lost: false,
             earlier: Vec::new(),
         }]);
         assert!(!commands.schedule_delivering());
@@ -3366,9 +3369,15 @@ mod tests {
                 assert_eq!(commands.unconfirmed()[0].doubt, Doubt::Unknown);
                 assert!(commands.unconfirmed()[0].outgoing.lost);
             }
-            // Sent again, it is a message like any other.
-            let (copy, _) = later.take_unconfirmed(asked[0].key).unwrap();
+            // A copy is a message like any other. Refused, it leaves the
+            // one it is a copy of as it was, also in the next window.
+            let (copy, command) = later.take_unconfirmed(asked[0].key).unwrap();
             assert!(!copy.lost);
+            assert!(copy.to_save().sending.lost);
+            later.return_unconfirmed(copy, command);
+            let mut last = next_window(&later);
+            assert!(later.unconfirmed()[0].outgoing.lost);
+            assert!(last.ask_unconfirmed().is_empty());
         }
     }
 
@@ -3392,7 +3401,10 @@ mod tests {
                 assert_eq!(commands.accepted().count(), 0);
                 assert_eq!(commands.unconfirmed().len(), usize::from(kept));
                 let saved = commands.unconfirmed_to_save(Leaving::Window);
-                assert_eq!(saved.iter().filter(|saved| saved.lost).count(), saved.len());
+                assert_eq!(
+                    saved.iter().filter(|saved| saved.sending.lost).count(),
+                    saved.len()
+                );
                 assert_eq!(saved.len(), usize::from(kept));
 
                 // A hidden chat finds it once it is shown.
@@ -3458,9 +3470,12 @@ mod tests {
             text: "continue".into(),
             attachments: Vec::new(),
             mode: PromptMode::Send,
-            sending: MessageSending { key, service: None },
+            sending: MessageSending {
+                key,
+                service: None,
+                lost: false,
+            },
             distinct: false,
-            lost: false,
             earlier: Vec::new(),
         }]);
         let snapshot = Snapshot {

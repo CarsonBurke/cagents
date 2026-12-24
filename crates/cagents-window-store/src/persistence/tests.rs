@@ -2333,9 +2333,9 @@ fn a_closed_chats_unconfirmed_messages_outlive_an_older_builds_save() {
             sending: crate::model::MessageSending {
                 key: crate::chat::DeliveryKey::new_v4(),
                 service: None,
+                lost: false,
             },
             distinct: false,
-            lost: false,
             earlier: Vec::new(),
         }],
         closed_at_unix_ms: now_unix_ms(),

@@ -46,7 +46,8 @@ impl Runtime {
             || self.auth_error().is_some()
             || self.unanswered().is_some()
             // A later message may have arrived; its own row asks about it.
-            || !self.commands.unconfirmed().is_empty()
+            // One lost with its provider has not.
+            || !self.commands.unconfirmed().iter().all(|message| message.outgoing.lost)
         {
             return None;
         }
