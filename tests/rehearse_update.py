@@ -1745,6 +1745,10 @@ class ChatViews(unittest.TestCase):
         observation['runs'].append({'ref':'other','text':'Codex rehearsal','x':33,'y':200})
         with self.assertRaisesRegex(RuntimeError,'no unique sidebar reference'):
             scenario.sidebar_channel_ref(observation,'Codex rehearsal')
+        # OCR read one letter twice.
+        observation = {'runs':[{'ref':'row','text':'Seeded d console','x':40,'y':300},
+                               {'ref':'other','text':'Release Details: rollout','x':40,'y':320}]}
+        self.assertEqual(scenario.sidebar_channel_ref(observation,'Seeded console'),'row')
 
     def test_channel_navigation_reobserves_after_a_row_moves_under_the_click(self):
         scenario = self.module()

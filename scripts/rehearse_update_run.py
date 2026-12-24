@@ -800,13 +800,15 @@ def sidebar_labels(text):
 
 def sidebar_channel_ref(observation, title):
     """Resolve the visible sidebar row, excluding headers and hover tooltips."""
-    candidates = [run['ref'] for run in observation.get('runs',[])
-                  if run.get('x',260)<260 and run.get('y',0)>80
-                  and title.casefold() in sidebar_labels(run.get('text',''))]
+    rows = [run for run in observation.get('runs',[]) if run.get('x',260)<260 and run.get('y',0)>80]
+    candidates = [run['ref'] for run in rows if title.casefold() in sidebar_labels(run.get('text',''))]
+    if not candidates:
+        # OCR can read a neighbor's letter twice ("Seeded d console").
+        candidates = [run['ref'] for run in rows if visible_phrase(run.get('text',''),title)
+                      and len(run['text'].split()) <= len(title.split())+2]
     if len(candidates) != 1:
         # Say what the sidebar read, so a misread label can be told from a missing one.
-        sidebar = [run.get('text','') for run in observation.get('runs',[])
-                   if run.get('x',260)<260 and run.get('y',0)>80]
+        sidebar = [run.get('text','') for run in rows]
         raise RuntimeError(f'canonical channel label has no unique sidebar reference: {title}; '
                            f'sidebar read {json.dumps(sidebar, ensure_ascii=False)}')
     return candidates[0]
