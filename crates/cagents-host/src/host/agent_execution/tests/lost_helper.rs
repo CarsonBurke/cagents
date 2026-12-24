@@ -368,14 +368,14 @@ fn an_agent_goes_on_when_the_helper_that_reopens_it_is_killed() {
     work.assert_went_on();
 }
 
-/// Closed before its conversation is opened again, the agent leaves nothing of
-/// the killed start behind, which would keep its worktree from being removed.
+/// Closed while the killed helper was still to be given up, the agent leaves
+/// that start to nobody. It doesn't keep the worktree from being deleted.
 #[test]
 #[cfg_attr(
     target_os = "macos",
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
-fn an_agent_closed_after_the_helper_that_reopens_it_is_killed_leaves_no_start() {
+fn a_killed_start_of_a_closed_agent_does_not_hold_its_worktree() {
     if isolated_retained() {
         return;
     }
@@ -388,54 +388,33 @@ fn an_agent_closed_after_the_helper_that_reopens_it_is_killed_leaves_no_start() 
         .unwrap();
     work.owner = other_helper(Some(&work.owner));
     work.lose_helper();
-    // Held, so that it can't be tried again before the killed start is seen.
-    let gate = agent_gate(&work.host, work.agent);
-    let held = gate.lock().unwrap();
+    process(
+        &work.host,
+        Authority::default(),
+        Operation::Close(work.agent),
+    )
+    .unwrap();
     release.send(()).unwrap();
     eventually(
-        || {
-            let state = work.host.lock().unwrap();
-            state.chat_spawning.is_empty() && !state.native_actor_startups.is_empty()
-        },
+        || work.host.lock().unwrap().chat_spawning.is_empty(),
         "the killed start was never given up",
     );
-    drop(held);
-    process(
-        &work.host,
-        Authority::default(),
-        Operation::Close(work.agent),
-    )
-    .unwrap();
-    assert_nothing_held(&work.host, None);
-}
-
-/// As above, closed while that start is still under way.
-#[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
-)]
-fn an_agent_closed_while_the_helper_that_reopens_it_starts_leaves_no_start() {
-    if isolated_retained() {
-        return;
-    }
-    let mut work = AtWork::new();
-    let (arrived, release) = crate::host::chat::retained_actor::startup_install_fixture::arm_next();
-    work.courier = Some(mailbox::Courier::start(&work.host).unwrap());
-    work.lose_helper();
-    arrived
-        .recv_timeout(crate::test_timing::EVENTUALLY)
-        .unwrap();
-    work.owner = other_helper(Some(&work.owner));
-    work.lose_helper();
-    process(
-        &work.host,
-        Authority::default(),
-        Operation::Close(work.agent),
-    )
-    .unwrap();
     assert!(!work.host.lock().unwrap().native_actor_startups.is_empty());
-    release.send(()).unwrap();
+    let directory = registry(&work.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(work.agent)
+        .unwrap()
+        .spec
+        .target
+        .directory;
+    let worktree =
+        crate::host::worktree_removal::Reservation::install(&work.host, &directory).unwrap();
+    eventually(
+        || worktree.ensure_unoccupied(&work.host).is_ok(),
+        "the killed start still holds the worktree",
+    );
     assert_nothing_held(&work.host, None);
 }
 

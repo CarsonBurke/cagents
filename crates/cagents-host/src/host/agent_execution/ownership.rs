@@ -392,14 +392,6 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         let HostedSession::Chat(source) = source else {
             return Err("This agent has no native cleanup contract".into());
         };
-        // As a Close does. The run is over either way, so what can't be let go
-        // of yet doesn't hold its automation up.
-        if release != AutomationRelease::Reuse
-            && let Err(error) =
-                super::super::chat::retained_actor::release_ended_startups(host, source, false)
-        {
-            tracing::warn!(agent = %agent.id, %error, "A start of a finished run's conversation was not released");
-        }
         let (handle, reserved, ended) = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             // The user took control while this actor's workspace authority

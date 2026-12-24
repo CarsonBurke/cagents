@@ -404,6 +404,47 @@ pub(in crate::host) fn release_ended_startups(
     Ok(())
 }
 
+/// Lets go of starts in the directories `within` names whose helper ended or
+/// was killed and that no agent, launch or pane names. A start that was to
+/// reopen a conversation is one once it fails: opening the conversation again
+/// lets go of it, but an agent or pane closed since never does. One that
+/// something still runs of stays, as does one that is changing hands.
+pub(in crate::host) fn release_abandoned_startups(
+    host: &SharedHost,
+    within: impl Fn(&std::path::Path) -> bool,
+) -> Result<(), String> {
+    let failed: Vec<_> = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .native_actor_startups
+            .values()
+            .filter(|pending| {
+                !pending.local
+                    && within(pending.working_directory())
+                    && !state.chat_spawning.contains_key(&pending.source.id)
+                    && !state.chats.contains_key(&pending.source.id)
+            })
+            .map(|pending| pending.source.clone())
+            .collect()
+    };
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let registry = crate::host::agent_execution::registry(host)?;
+    for source in failed {
+        let named = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            registry.agent_for_session(source.id)?.is_some()
+                || registry.has_agent_launch_for_session(source.id)?
+                || registry.chat_pane_descriptor(source.id)?.is_some()
+        };
+        if !named && let Err(error) = release_ended_startups(host, &source, false) {
+            tracing::warn!(chat = %source.id, %error, "A failed start was not released");
+        }
+    }
+    Ok(())
+}
+
 /// [`release_ended_startups`] for a Close of `source`. Its own start that was
 /// never installed is returned, still registered: nothing else proves that
 /// this conversation ended, so the Close forgets it only once it is done.
