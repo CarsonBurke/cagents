@@ -144,7 +144,7 @@ def source_key(arguments, slot, dep_info):
         if word in ("-C", "-L", "--extern"):
             value = next(given, "")
         name = value.removeprefix("-C").removeprefix("--extern=")
-        if (word.startswith("-L") or name.startswith("incremental=")
+        if (word.startswith("-L") or name.startswith(("incremental=", "codegen-units="))
                 or word.startswith(("--remap-path-prefix=", "-Zthreads="))):
             continue
         if word.startswith("--extern"):

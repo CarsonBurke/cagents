@@ -22,6 +22,8 @@ BUILD_DIR = "CAGENTS_BUILD_OFFLOAD_BUILD_DIR"
 WORKSPACE_DIRS = "CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"
 FRONTEND_THREADS = "CAGENTS_FRONTEND_THREADS"
 DEFAULT_FRONTEND_THREADS = 8
+# More than any crate here has, so rustc has none to merge.
+MODULE_UNITS = 8192
 UNDEFINED = re.compile(rb"\bundefined (?:hidden symbol|symbol|reference to)\b", re.I)
 COLOR = re.compile(rb"\x1b\[[0-9;]*m")
 HUMAN_DIAGNOSTIC = re.compile(rb"^(?:error|warning|note|help)(?:\[[^]]+\])?:")
@@ -109,6 +111,24 @@ def parallel_frontend(arguments):
     # it runs start another compiler.
     os.environ["RUSTC_BOOTSTRAP"] = crate
     return [*arguments, f"-Zthreads={threads}", "-Zallow-features="]
+
+
+def module_units(arguments):
+    """Let an incremental compile keep the code of every module it can.
+
+    Rustc generates a module's code in units of its own and reuses a unit
+    whose module hasn't changed. Above 256 units it merges the smallest by
+    size, though, and names the result after all it holds. Our large crates
+    have more, so any edit used to rename most of their units and generate
+    their code again. Rustc doesn't track the count, so state made with
+    another one stays good. Without incremental state fewer, larger units are
+    faster, so leave rustc its default there, and a profile its own choice.
+    """
+    if (not codegen(arguments, "incremental") or codegen(arguments, "codegen-units")
+            or "link" not in flag(arguments, "--emit").split(",") or not workspace_member()
+            or any(word.startswith("@") for word in arguments[1:])):
+        return arguments
+    return [*arguments, f"-Ccodegen-units={MODULE_UNITS}"]
 
 
 def serial_frontend(arguments):
@@ -400,6 +420,9 @@ def main(arguments):
     if unit is not None:
         arguments = unit.arguments
         note_store("miss", looked)
+    # After the store's look: its key doesn't say whether a unit was compiled
+    # incrementally either.
+    arguments = module_units(arguments)
     target = invocation(arguments)
     if target is None and not parallel and unit is None and not recorded(arguments):
         os.execvp(arguments[0], arguments)

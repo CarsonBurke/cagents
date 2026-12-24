@@ -370,6 +370,25 @@ class ParallelFrontend(unittest.TestCase):
                 self.assertEqual(self.compile(environment={"CAGENTS_FRONTEND_THREADS": setting}),
                                  ([f"-Zthreads={threads}", "-Zallow-features="], "fixture"))
 
+    def test_an_incremental_compile_keeps_each_modules_code_apart(self):
+        """Rustc merges units above its default count by size, so any edit
+        would rename most of a large crate's and discard their code."""
+        incremental = ("-C", f"incremental={self.build / 'debug/incremental'}")
+        link = "--emit=dep-info,metadata,link"
+        added = ["-Zthreads=8", "-Zallow-features=", "-Ccodegen-units=8192"]
+        self.assertEqual(self.compile(link, *incremental), (added, "fixture"))
+        self.assertEqual(self.compile(link, *incremental, environment={"CAGENTS_FRONTEND_THREADS": "0"}),
+                         (added[2:], None))
+        for name, flags, environment in (
+            ("not incremental", (link,), {}),
+            ("only checked", ("--emit=dep-info,metadata", *incremental), {}),
+            ("the profile's count", (link, *incremental, "-C", "codegen-units=256"), {}),
+            ("a dependency", (link, *incremental),
+             {"CARGO_MANIFEST_DIR": str(self.root / "registry/dependency")}),
+        ):
+            with self.subTest(name):
+                self.assertNotIn(added[2], self.compile(*flags, environment=environment)[0])
+
     def test_dependencies_explicit_choices_and_the_setting_keep_the_command(self):
         for flags, environment in (
             ((), {"CARGO_MANIFEST_DIR": str(self.root / "registry/dependency")}),
