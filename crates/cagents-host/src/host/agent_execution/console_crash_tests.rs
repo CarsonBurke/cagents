@@ -607,6 +607,32 @@ fn an_agent_whose_console_was_dropped_by_a_failed_start_goes_on() {
     fixture.close(daemon);
 }
 
+/// Its console was put away for a move that didn't happen, no other could be
+/// opened, and then its provider ended while its helper stayed.
+#[test]
+fn an_agent_whose_provider_ended_after_its_console_was_put_away_goes_on() {
+    let Some((mut fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "two");
+    let agent = daemon.agent(fixture.agent);
+    let Some(HostedSession::Chat(session)) = &agent.session else {
+        panic!("the agent has no conversation: {agent:?}");
+    };
+    assert!(session.terminal.is_some(), "its record names its console");
+    fixture.put_away(&daemon).unwrap();
+    let (_, handle) = daemon.chat(fixture.agent);
+    let helper = handle.actor_identity().unwrap().record;
+    stop_fixture_process(&helper.root);
+    wait(|| handle.is_completed(), "the provider never ended");
+    assert!(helper.holder.is_current(), "its helper stays");
+    drop(handle);
+    fixture.goes_on(&daemon, 2);
+    fixture.close(daemon);
+}
+
 /// Closing an agent needs no prompt first when everything of it was killed.
 #[test]
 fn an_agent_killed_with_its_provider_and_console_can_be_closed() {
