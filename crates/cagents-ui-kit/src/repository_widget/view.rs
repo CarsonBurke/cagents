@@ -2745,7 +2745,7 @@ pub(super) fn editable_document_view<'a>(
                     press.status,
                     iced::widget::text_editor::Status::Focused { .. }
                 ) {
-                    return text_editor::default_bindings(press);
+                    return None;
                 }
                 if let Some(edit) = LineEdit::from_press(&press) {
                     return Some(text_editor::Binding::Custom(RepositoryAction::EditLines {
@@ -2828,7 +2828,10 @@ pub(super) fn editable_document_view<'a>(
                                 })
                             })
                     })
-                    .or_else(|| text_editor::default_bindings(press))
+                    .or_else(|| {
+                        let selected = document.content.cursor().selection.is_some();
+                        text_editor::default_bindings(press, selected)
+                    })
                     // The edit half of a Cut is refused during a Reload's
                     // read, so the chord only copies rather than taking text
                     // to the clipboard while leaving it in place.

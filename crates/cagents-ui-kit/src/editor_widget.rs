@@ -1088,7 +1088,7 @@ where
 /// Ctrl deletes a word on Linux and Option does on macOS, as each system's
 /// own text fields do; iced's editor treats any modified Backspace as a
 /// single character.
-pub fn deletion_motion(modifiers: keyboard::Modifiers, key: &keyboard::Key) -> Option<Motion> {
+fn deletion_motion(modifiers: keyboard::Modifiers, key: &keyboard::Key) -> Option<Motion> {
     use keyboard::{Modifiers, key::Named};
     let forward = match key.as_ref() {
         keyboard::Key::Named(Named::Backspace) => false,
@@ -1162,22 +1162,41 @@ pub fn alt_digit(
         })
 }
 
-/// The platform's word and line deletions (see [`deletion_motion`]), then the
-/// usual iced editor chords (copy/cut/paste/select-all and caret motion).
-pub fn default_bindings<Message>(press: KeyPress) -> Option<Binding<Message>> {
+/// What Backspace or Delete does with the platform's word or line modifier in
+/// the focused editor, whose text is `selected` or not; `None` for any other
+/// press.
+///
+/// With a selection it deletes that and nothing more, as the bare key does.
+/// Without one it selects what the chord reaches and deletes it with the
+/// chord's own key, which at either end of the text finds nothing to delete
+/// rather than a character on the caret's other side.
+pub fn deletion<Message>(press: &KeyPress, selected: bool) -> Option<Binding<Message>> {
+    if !matches!(press.status, Status::Focused { .. }) {
+        return None;
+    }
+    let motion = deletion_motion(press.modifiers, &press.key)?;
+    let delete = match press.key {
+        keyboard::Key::Named(keyboard::key::Named::Delete) => Binding::Delete,
+        _ => Binding::Backspace,
+    };
+    Some(if selected {
+        delete
+    } else {
+        Binding::Sequence(vec![Binding::Select(motion), delete])
+    })
+}
+
+/// The platform's word and line deletions (see [`deletion`]), then the usual
+/// iced editor chords (copy/cut/paste/select-all and caret motion), in an
+/// editor whose text is `selected` or not.
+pub fn default_bindings<Message>(press: KeyPress, selected: bool) -> Option<Binding<Message>> {
     // Every editor on screen sees every key press. Only the focused one may
     // act on it, or Ctrl+Backspace typed anywhere else would delete a word
     // from each unfocused buffer too.
     if !matches!(press.status, Status::Focused { .. }) || switches_tabs(&press) {
         return None;
     }
-    if let Some(motion) = deletion_motion(press.modifiers, &press.key) {
-        return Some(Binding::Sequence(vec![
-            Binding::Select(motion),
-            Binding::Delete,
-        ]));
-    }
-    Binding::from_key_press(press)
+    deletion(&press, selected).or_else(|| Binding::from_key_press(press))
 }
 
 /// A step through the edit history that a chord asked for.

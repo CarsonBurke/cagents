@@ -3887,7 +3887,7 @@ fn history_chords_act_only_in_the_focused_editor() {
         ..press("", ctrl, false)
     };
     assert!(
-        default_bindings::<()>(backspace).is_none(),
+        default_bindings::<()>(backspace, false).is_none(),
         "an unfocused editor must not delete a word typed at another widget"
     );
 }

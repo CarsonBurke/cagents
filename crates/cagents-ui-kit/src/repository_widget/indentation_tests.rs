@@ -588,6 +588,76 @@ fn key_press(named: keyboard::key::Named, modifiers: keyboard::Modifiers) -> cos
     })
 }
 
+/// A word deletion takes what is selected, or the word beside the caret, and
+/// at either end of the file nothing.
+#[test]
+fn word_deletions_in_the_file_editor_take_the_selection_or_one_word() {
+    use cosmic::iced::advanced::{clipboard, widget::operation::focusable};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Size, mouse};
+    use keyboard::key::Named;
+
+    const TEXT: &str = "one two three\n";
+    const LESS_TWO: &str = "one  three\n";
+    let word = if cfg!(target_os = "macos") {
+        keyboard::Modifiers::ALT
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let card = CardId::new();
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let both = [Named::Backspace, Named::Delete];
+    for (keys, caret, anchor, double_clicked, expected) in [
+        (&both[..], at(1, 0), Some(at(0, 0)), false, ""),
+        (&both[..], at(0, 7), Some(at(0, 4)), false, LESS_TWO),
+        (&both[..], at(0, 4), Some(at(0, 7)), false, LESS_TWO),
+        (&both[..], at(0, 5), None, true, LESS_TWO),
+        (&both[..1], at(0, 7), None, false, LESS_TWO),
+        (&both[1..], at(0, 4), None, false, LESS_TWO),
+        (&both[..1], at(0, 0), None, false, TEXT),
+        (&both[1..], at(1, 0), None, false, TEXT),
+    ] {
+        for key in keys {
+            let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "a.txt", TEXT);
+            let DocumentState::Editable(document) = &mut runtime.document else {
+                panic!("the fixture opens an editable buffer");
+            };
+            place(document, caret, anchor);
+            if double_clicked {
+                document.apply(Action::SelectWord);
+            }
+            let mut published = Vec::new();
+            {
+                let mut ui = UserInterface::build(
+                    editor_between_controls(card, &runtime, TabFocus::default()),
+                    Size::new(600.0, 400.0),
+                    Cache::new(),
+                    &mut renderer,
+                );
+                ui.operate(
+                    &renderer,
+                    &mut focusable::focus::<()>(editor_focus_id(card)),
+                );
+                let _ = ui.update(
+                    &[key_press(*key, word)],
+                    mouse::Cursor::Unavailable,
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut published,
+                );
+            }
+            for action in published {
+                drop(runtime.update(action));
+            }
+            assert_eq!(
+                runtime.editor_text().as_deref(),
+                Some(expected),
+                "{key:?} at {caret:?}, selected from {anchor:?}"
+            );
+        }
+    }
+}
+
 /// Escape gives up the keyboard without losing the editor's place in the
 /// Tab order: Tab then moves to the control after it, and Shift+Tab to the
 /// one before, rather than to the window's first or last control. The
