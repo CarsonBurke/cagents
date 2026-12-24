@@ -988,13 +988,13 @@ fn a_record_longer_than_several_reads_is_skipped_whole() {
 
 #[test]
 fn the_skipped_records_notice_reads_in_plain_words() {
-    assert_eq!(skipped_records(0, 0, true, true), None);
+    assert_eq!(skipped_records(0, 0, true, true, true), None);
     assert_eq!(
-        skipped_records(1, 0, true, true).unwrap(),
+        skipped_records(1, 0, true, true, true).unwrap(),
         "One saved message could not be read: it was cut short, for example when Claude Code was stopped while saving. It is marked where it was. Everything else in the conversation is shown, and Claude Code continues it as usual."
     );
     assert_eq!(
-        skipped_records(2, 3, false, false).unwrap(),
+        skipped_records(2, 3, false, true, false).unwrap(),
         "2 saved messages could not be read: they were cut short, for example when Claude Code was stopped while saving. 3 saved messages are too large to show, such as a very long tool output. Everything else in the conversation is shown."
     );
     let gap = |damaged, oversized| match gap_item(Gap {
