@@ -1961,7 +1961,8 @@ impl Cagents {
             return Err("scope admission is unsettled");
         }
         let selected: HashSet<_> = before.panes.iter().map(|pane| pane.id).collect();
-        if self.navigation_save.is_some()
+        // A snapshot still to be saved holds nothing a shared view reads.
+        if self.navigation_save == Some(DeferredSave::Views)
             || self.shared_views.creating_default.is_some()
             || self.shared_views.deferred_default.is_some()
             || !self.shared_views.requested_transfers.is_empty()

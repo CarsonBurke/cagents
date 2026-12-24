@@ -4435,3 +4435,22 @@ fn a_key_is_taken_from_a_named_control_that_is_cut_off() {
     assert!(taken(0.0, 0.0, narrow, named.clone()), "past the pane");
     assert!(!taken(0.0, 0.0, narrow, Id::new("other")), "not asked for");
 }
+
+/// Option types characters on macOS, such as `@` on a German keyboard; Alt
+/// makes a chord everywhere else.
+#[test]
+fn option_types_on_macos_and_alt_is_a_chord_elsewhere() {
+    use cosmic::iced::keyboard::Modifiers as Held;
+    for (held, macos, linux) in [
+        (Held::empty(), false, false),
+        (Held::SHIFT, false, false),
+        (Held::ALT, false, true),
+        (Held::ALT | Held::SHIFT, false, true),
+        (Held::CTRL, true, true),
+        (Held::LOGO, true, true),
+        (Held::ALT | Held::LOGO, true, true),
+    ] {
+        assert_eq!(super::chord_held(held, true), macos, "{held:?} on macOS");
+        assert_eq!(super::chord_held(held, false), linux, "{held:?} on Linux");
+    }
+}

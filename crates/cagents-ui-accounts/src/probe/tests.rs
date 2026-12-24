@@ -682,6 +682,29 @@ fn antigravity_busy_releases_manual_refresh_and_signed_out_is_an_answer() {
     assert!(!owner.schedule().manual_ready(NOW + 2));
 }
 
+/// Coming back to a page that says an agent is signed out asks again at once,
+/// without trusting the answer another window saved. A signed-in one waits as
+/// usual.
+#[test]
+fn coming_back_rechecks_only_an_account_that_was_signed_out() {
+    for (status, asks) in [(UsageStatus::NeedsLogin, true), (UsageStatus::Ok, false)] {
+        let mut owner = ProbeOwner::new(Account::system(Provider::Codex));
+        let first = request(&mut owner, Trigger::Focus, NOW);
+        applied(
+            &mut owner,
+            answer(first, UsageSnapshot::state(status, "", NOW), None),
+            NOW,
+        );
+        let back = NOW + schedule::LOGIN_RETURN;
+        assert!(!owner.due(Trigger::Focus, back, true));
+        owner.recheck_signed_out(back);
+        assert_eq!(owner.due(Trigger::Focus, back, true), asks);
+        if asks {
+            assert!(request(&mut owner, Trigger::Focus, back).force());
+        }
+    }
+}
+
 #[test]
 fn a_limit_reply_stays_with_the_organization_that_exhausted_its_quota() {
     let mut owner = ProbeOwner::new(Account::system(Provider::Codex));

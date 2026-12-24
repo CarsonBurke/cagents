@@ -132,6 +132,9 @@ pub(crate) fn main_with_before_start(
     if let Err(error) = before_start() {
         return report(Err(error));
     }
+    // SAFETY: no thread has been started yet.
+    #[cfg(target_os = "macos")]
+    let ask_login_shell_again = unsafe { cagents::account::probe::login_path::adopt_in_window() };
 
     // Diagnostics come before every other statement. The startup sequence
     // below - window lease, session store, activation socket, daemon launch,
@@ -167,6 +170,10 @@ pub(crate) fn main_with_before_start(
     let send_diagnostics = cagents::diagnostics::start_chat_send_writer()
         .inspect_err(|_| eprintln!("{PRODUCT}: chat send diagnostics are unavailable"))
         .ok();
+    #[cfg(target_os = "macos")]
+    if let Some(ask) = ask_login_shell_again {
+        std::thread::spawn(ask);
+    }
     let caller_reports_startup_failure = options.caller_reports_startup_failure;
     let result = run(options, false);
     drop(send_diagnostics);
@@ -676,6 +683,9 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 notice_shown = true;
                 show_startup_wait_notice(StartupWaitKind::Daemon);
             })?;
+        if !first_frame_probe && let Some(dirs) = cagents::instance::project_dirs() {
+            cagents_ui_kit::editor::unsaved::keep_in(dirs.data_dir().join("unsaved-edits"));
+        }
         // Only the process that owns the window should start renderer preparation.
         #[cfg(target_os = "linux")]
         if !first_frame_probe {

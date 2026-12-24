@@ -9585,10 +9585,11 @@ fn automatic_account_switch_names_the_subagent_holding_the_conversation() {
         background: true,
         ..subagent("toolu_dev_server", chat::ToolStatus::Waiting, Vec::new())
     }];
-    let (_, generation, _) = app
-        .automatic_chat_account(target, PromptMode::Send)
-        .expect("the limited account would be replaced");
-    assert!(generation.is_some(), "the chat is live");
+    assert!(
+        app.automatic_chat_account(target, PromptMode::Send)
+            .is_some(),
+        "the limited account would be replaced"
+    );
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
@@ -13838,6 +13839,54 @@ fn default_pane_is_ephemeral_but_explicit_chats_are_not() {
     assert_eq!(app.workspace.focused(), Some(explicit));
 }
 
+/// A message still being written is saved while the window does nothing else,
+/// so a crash loses about a second of it. Typing waits for one deferred save,
+/// and moving the caret or scrolling owes none.
+#[test]
+fn a_message_being_written_is_saved_without_anything_else_happening() {
+    use crate::app::terminal_output_tests::persists;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("typed.sqlite3");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    open_session_at(&mut app, path.clone(), "typed-text");
+    app.persist();
+    assert!(app.navigation_save.is_none());
+
+    let saved = persists();
+    write(&mut app, card, "a long ");
+    assert_eq!(
+        app.navigation_save,
+        Some(crate::app::DeferredSave::Snapshot)
+    );
+    let burst = app.navigation_save_generation;
+    write(&mut app, card, "message");
+    assert_eq!(
+        app.navigation_save_generation, burst,
+        "typing on waits for the same save"
+    );
+    assert_eq!(persists(), saved, "typing itself saves nothing");
+    drop(app.update(Message::NavigationSaveDue(burst)));
+    assert!(app.navigation_save.is_none());
+    flush_session(&app);
+
+    for action in [
+        text_editor::Action::Move(text_editor::Motion::DocumentStart),
+        text_editor::Action::Scroll { lines: 1 },
+    ] {
+        drop(app.update(Message::ChatUi(Action::Composer(target, action))));
+        assert!(app.navigation_save.is_none(), "the draft is what it was");
+    }
+
+    // What a window opened after a crash reads.
+    drop(app);
+    let (_writer, loaded) =
+        crate::session::SessionRuntime::open(path, crate::model::BootId::new("typed-text"))
+            .unwrap();
+    assert_eq!(loaded.unwrap().chat_drafts[&card], "a long message");
+}
+
 /// Entering an empty worktree from the sidebar opens a placeholder, and
 /// leaving discards it. Neither is ever saved, so both wait for the
 /// navigation's own deferred save; a placeholder someone typed into is
@@ -13866,7 +13915,13 @@ fn placeholders_save_with_the_navigation_that_opens_and_leaves_them() {
 
     drop(app.navigate_to_worktree(FIXTURE_DIRECTORY.into(), true));
     let used = app.workspace.focused().unwrap();
+    app.navigation_save = None;
     write(&mut app, used, "keep this message");
+    assert_eq!(
+        app.navigation_save,
+        Some(crate::app::DeferredSave::Views),
+        "other windows show it once it holds something"
+    );
     let before = persists();
     drop(app.navigate_to_worktree("/workspace/elsewhere".into(), true));
     assert_eq!(

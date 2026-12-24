@@ -368,11 +368,9 @@ fn an_agent_goes_on_when_the_helper_that_reopens_it_is_killed() {
 
 /// Closed while the killed helper was still to be given up, the agent leaves
 /// that start to nobody. It doesn't keep the worktree from being deleted.
+// Needs `startup_install_fixture`, which is Linux-only.
+#[cfg(target_os = "linux")]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
-)]
 fn a_killed_start_of_a_closed_agent_does_not_hold_its_worktree() {
     if isolated_retained() {
         return;
