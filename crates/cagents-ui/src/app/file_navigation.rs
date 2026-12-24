@@ -43,12 +43,19 @@ impl Cagents {
         self.editor_in_front()?.1.line_count()
     }
 
-    /// The palette's result for a query such as `:42` or `:42:7`.
+    /// The palette's result for a query such as `:42` or `:42:7`, or for the
+    /// open file's path with a line, as compilers print one.
     pub(super) fn palette_line_result(&self, query: &str) -> Option<(String, String, Message)> {
-        let ("", Some(target)) = split_line(query.trim()) else {
+        let (path, Some(target)) = split_line(query.trim()) else {
             return None;
         };
         let (card, runtime) = self.editor_in_front()?;
+        if !path.is_empty() {
+            let open = runtime.descriptor.worktree.join(runtime.selected_path()?);
+            if !open.ends_with(path.strip_prefix("./").unwrap_or(path)) {
+                return None;
+            }
+        }
         let lines = runtime.line_count()?;
         // Past the end goes to the end, and says so before it does.
         let line = target.line.min(lines);

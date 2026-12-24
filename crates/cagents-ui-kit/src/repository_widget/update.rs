@@ -818,11 +818,17 @@ impl RepositoryRuntime {
                     .map_or_else(Task::none, |fragment| {
                         self.show_fragment(identity.card, &fragment)
                     });
+                let preview = self
+                    .trail
+                    .opening_preview
+                    .take()
+                    .map_or_else(Task::none, |scroll| self.preview_at(identity.card, scroll));
                 Task::batch([
                     retone,
                     self.restore_visible_scroll(),
                     reload,
                     fragment,
+                    preview,
                     line_task,
                 ])
             }

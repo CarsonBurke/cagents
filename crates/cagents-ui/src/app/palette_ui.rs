@@ -1990,12 +1990,11 @@ impl Cagents {
         let moving = self.palette_is_picker();
         let (category, query) =
             palette_mode_query(self.palette.query.as_deref().unwrap_or(""), moving);
+        // There only while the query names a line, which nothing answers
+        // better.
+        let line = entries.iter().position(|entry| entry.category == ':');
         if category == Some(':') {
-            return entries
-                .iter()
-                .position(|entry| entry.category == ':')
-                .into_iter()
-                .collect();
+            return line.into_iter().collect();
         }
         let query = matching::lowercase(query);
         let picked = moving.then(|| crate::search_match::PreparedQuery::new(&query));
@@ -2004,7 +2003,9 @@ impl Cagents {
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
-                if category.is_some_and(|category| entry.category != category) {
+                if category.is_some_and(|category| entry.category != category)
+                    || Some(index) == line
+                {
                     return None;
                 }
                 let (recent, common) = entry.rank;
@@ -2031,7 +2032,9 @@ impl Cagents {
             })
             .collect();
         scored.sort_by_key(|(key, _)| *key);
-        scored.into_iter().map(|(_, index)| index).collect()
+        line.into_iter()
+            .chain(scored.into_iter().map(|(_, index)| index))
+            .collect()
     }
 
     fn palette_detail<'a>(&self, detail: &'a Detail) -> Cow<'a, str> {
@@ -2792,7 +2795,7 @@ impl Cagents {
                 "Move pane to another project's channel…".into()
             }
             None if self.palette.move_pane.is_some() => "Move pane to channel…".into(),
-            None => "Search everything: / commands, > actions, @ panes, # channels".into(),
+            None => "Search everything: / commands, > actions, @ panes, # channels, : line".into(),
         };
         let input = crate::ui_controls::field::search(placeholder, query)
             .id(widget::Id::new("palette.query"))

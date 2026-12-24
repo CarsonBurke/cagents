@@ -4,7 +4,7 @@
 //! it on the trail. Moving the caret by hand or typing does not: going back
 //! undoes a jump, not each step taken since.
 use super::*;
-use crate::model::EditorNavigation;
+use crate::model::{EditorNavigation, RepositoryView};
 
 const LIMIT: usize = 64;
 
@@ -18,8 +18,12 @@ pub enum Travel {
 /// What was on screen at a [`Place`].
 #[derive(Debug, Clone, PartialEq)]
 enum View {
-    /// The file itself, with the caret and view where it has text.
-    File(Option<EditorNavigation>),
+    /// The file itself, with the caret and view where it has text, and how
+    /// far down its preview was where that is what showed.
+    File {
+        editor: Option<EditorNavigation>,
+        preview: Option<f32>,
+    },
     /// Its staged or unstaged changes.
     Changes(DiffBasis),
     /// Its changes in a commit or on a branch, and the path they are from.
@@ -28,19 +32,52 @@ enum View {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Place {
+    /// What the pane was on. One that holds a single file is given others,
+    /// from other worktrees too, by the links that open in it.
+    pane: RepositoryView,
     path: PathBuf,
     view: View,
 }
 
 impl Place {
+    fn is_preview(&self) -> bool {
+        matches!(
+            self.view,
+            View::File {
+                preview: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn same_file(&self, other: &Self) -> bool {
+        self.pane.worktree == other.pane.worktree && self.path == other.path
+    }
+
     /// Whether nothing lies between the two to go back over: the same line
-    /// of the same file, or the same comparison.
+    /// of the same file, the same part of its preview, or the same
+    /// comparison.
     fn same_as(&self, other: &Self) -> bool {
-        self.path == other.path
+        self.same_file(other)
             && match (&self.view, &other.view) {
-                (View::File(a), View::File(b)) => {
-                    a.map(|editor| editor.caret.line) == b.map(|editor| editor.caret.line)
-                }
+                (
+                    View::File {
+                        preview: Some(a), ..
+                    },
+                    View::File {
+                        preview: Some(b), ..
+                    },
+                ) => (a - b).abs() < 1.0,
+                (
+                    View::File {
+                        editor: a,
+                        preview: None,
+                    },
+                    View::File {
+                        editor: b,
+                        preview: None,
+                    },
+                ) => a.map(|editor| editor.caret.line) == b.map(|editor| editor.caret.line),
                 (a, b) => a == b,
             }
     }
@@ -53,6 +90,8 @@ pub(super) struct Trail {
     /// The file being opened is one the reader is going back or forward to,
     /// so opening it is not a jump of its own.
     travelling: bool,
+    /// How far down its preview the file being opened is to show.
+    pub(super) opening_preview: Option<f32>,
 }
 
 impl Trail {
@@ -93,9 +132,17 @@ impl RepositoryRuntime {
         {
             View::Changes(self.diff_basis.clone())
         } else {
-            View::File(self.navigation().and_then(|navigation| navigation.editor))
+            View::File {
+                editor: self.navigation().and_then(|navigation| navigation.editor),
+                // One still loading is on its way to where it was.
+                preview: self.trail.opening_preview.or_else(|| {
+                    self.preview_surface_visible()
+                        .then(|| self.preview_scroll().unwrap_or(0.0))
+                }),
+            }
         };
         Some(Place {
+            pane: self.descriptor.clone(),
             path: self.selected.as_ref()?.path.clone(),
             view,
         })
@@ -113,8 +160,10 @@ impl RepositoryRuntime {
 
     /// Records that a jump left `from`, unless it went nowhere.
     pub(super) fn left(&mut self, from: Option<Place>) {
+        // A preview reaches the heading it was sent to only once drawn. One
+        // that was there already is passed over on the way back.
         if let Some(from) = from
-            && !self.place().is_some_and(|now| now.same_as(&from))
+            && (from.is_preview() || !self.place().is_some_and(|now| now.same_as(&from)))
         {
             self.trail.jumped(from);
         }
@@ -146,8 +195,9 @@ impl RepositoryRuntime {
     /// Whether `place` is in the buffer that is open, so going there only
     /// moves in it.
     fn has_open(&self, place: &Place) -> bool {
-        matches!(place.view, View::File(_))
+        matches!(place.view, View::File { .. })
             && self.committed_selection.is_none()
+            && self.descriptor.worktree == place.pane.worktree
             && self.selected_path() == Some(place.path.as_path())
     }
 
@@ -158,11 +208,7 @@ impl RepositoryRuntime {
             let task = if here.as_ref().is_some_and(|here| here.same_as(&target)) {
                 None
             } else if self.has_open(&target) {
-                let View::File(Some(editor)) = target.view else {
-                    self.trail.stack(travel).pop();
-                    continue;
-                };
-                match self.return_to(card, editor) {
+                match self.return_to(card, &target.view) {
                     Ok(task) => Some(task),
                     // A save or a comparison with the disk holds the view.
                     Err(RevealRefusal::Busy) => return Task::none(),
@@ -184,8 +230,8 @@ impl RepositoryRuntime {
                 task
             };
             self.trail.stack(travel).pop();
-            // One there is no going to, such as a file that is gone from the
-            // list, gives way to the one beyond it.
+            // One there is no going to, such as the place on screen, gives
+            // way to the one beyond it.
             let Some(task) = task else { continue };
             if let Some(here) = here {
                 push(
@@ -201,8 +247,23 @@ impl RepositoryRuntime {
         Task::none()
     }
 
-    /// Opens the file or comparison of `place`; `None` if it isn't there.
+    /// Opens the file or comparison of `place`. A file that is gone by now
+    /// opens too, and the pane says so: what a pane lists is only what has
+    /// changed, or what has been read so far, and can't tell.
     fn open_place(&mut self, card: CardId, place: Place) -> Option<Task<RepositoryAction>> {
+        if self.descriptor.worktree != place.pane.worktree {
+            self.descriptor.selected_file.as_ref()?;
+            let task = self.retarget_file(
+                card,
+                RepositoryView {
+                    selected_file: Some(place.path),
+                    reveal: None,
+                    ..place.pane
+                },
+            );
+            self.land_on(&place.view);
+            return Some(task);
+        }
         if let View::Committed(basis, old_path) = place.view {
             let old_path = match old_path {
                 Some(path) => Some(RepoPath::parse(&path).ok()?),
@@ -211,8 +272,14 @@ impl RepositoryRuntime {
             let path = RepoPath::parse(&place.path).ok()?;
             return Some(self.open_committed_file(card, path, old_path, basis));
         }
+        let file = self
+            .file(&place.path)
+            .cloned()
+            .unwrap_or_else(|| RepositoryFile {
+                path: place.path,
+                ..RepositoryFile::default()
+            });
         if let View::Changes(basis) = &place.view
-            && let Some(file) = self.file(&place.path).cloned()
             && self.file_has_basis(&file, basis)
         {
             return Some(self.update_inner(RepositoryAction::OpenWorkingDiff {
@@ -221,27 +288,48 @@ impl RepositoryRuntime {
                 basis: basis.clone(),
             }));
         }
-        let before = self.generation;
-        let task = self.open_file(card, place.path);
-        // Nothing opened: the pane no longer lists the file.
-        if self.generation == before {
-            return None;
-        }
-        if let View::File(Some(editor)) = place.view {
+        let task = self.open_file_entry(card, file);
+        self.land_on(&place.view);
+        Some(task)
+    }
+
+    /// Has the file now loading show as it did in `view`.
+    fn land_on(&mut self, view: &View) {
+        let View::File { editor, preview } = view else {
+            return;
+        };
+        if let Some(editor) = editor {
             self.restore_opening_editor(EditorNavigation {
                 selection: None,
-                ..editor
+                ..*editor
             });
         }
-        Some(task)
+        self.trail.opening_preview = *preview;
     }
 
     /// Goes to a place in the buffer that is open.
     fn return_to(
         &mut self,
         card: CardId,
-        editor: EditorNavigation,
+        view: &View,
     ) -> Result<Task<RepositoryAction>, RevealRefusal> {
+        let View::File { editor, preview } = view else {
+            return Err(RevealRefusal::NotInBuffer);
+        };
+        if let Some(scroll) = preview {
+            if !matches!(self.document, DocumentState::Editable(_)) {
+                return Err(RevealRefusal::NotInBuffer);
+            }
+            if self.current_disk_comparison().is_some() {
+                return Err(RevealRefusal::Busy);
+            }
+            self.capture_native_viewport();
+            return Ok(Task::batch([
+                self.preview_at(card, *scroll),
+                iced::widget::operation::focus(preview_focus_id(card)),
+            ]));
+        }
+        let editor = editor.ok_or(RevealRefusal::NotInBuffer)?;
         let shown = self.show_buffer_for_jump(card)?;
         let DocumentState::Editable(document) = &mut self.document else {
             return Err(RevealRefusal::NotInBuffer);
@@ -354,19 +442,91 @@ mod tests {
         assert!(!runtime.can_travel(Travel::Forward));
     }
 
+    /// What a pane lists says nothing of whether a file can be opened: it
+    /// may be read again just now, and holds no file without changes.
     #[test]
-    fn a_file_that_is_gone_gives_way_to_the_place_before_it() {
+    fn a_file_the_pane_does_not_list_is_still_gone_back_to() {
         let card = CardId::new();
-        let mut runtime = browser(card, &["a.rs", "gone.rs", "c.rs"]);
-        open(&mut runtime, card, "gone.rs");
+        let mut runtime = browser(card, &["a.rs", "committed.rs", "c.rs"]);
+        open(&mut runtime, card, "committed.rs");
         open(&mut runtime, card, "c.rs");
         let FileListState::Ready(files) = &mut runtime.files else {
             panic!("the list is ready");
         };
-        files.retain(|file| file.path != Path::new("gone.rs"));
+        files.retain(|file| file.path != Path::new("committed.rs"));
+        travel(&mut runtime, card, Travel::Back);
+        load(&mut runtime, card, "committed.rs");
+        assert_eq!(at(&runtime).0, "committed.rs");
+        runtime.files = FileListState::Loading;
         travel(&mut runtime, card, Travel::Back);
         load(&mut runtime, card, "a.rs");
         assert_eq!(at(&runtime).0, "a.rs");
         assert!(!runtime.can_travel(Travel::Back));
+    }
+
+    /// Links give a pane that holds one file others in its place, whose
+    /// folders may hold files of the same name.
+    #[test]
+    fn back_returns_to_the_folder_a_link_left() {
+        let card = CardId::new();
+        let folders = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let [first, second] = folders.each_ref().map(|folder| RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: folder.path().into(),
+            worktree: folder.path().into(),
+            selected_file: Some("README".into()),
+            reveal: None,
+        });
+        let mut runtime = RepositoryRuntime::new_directory(first.clone());
+        drop(runtime.retarget_file(card, first.clone()));
+        load(&mut runtime, card, "README");
+        drop(runtime.go_to_line(card, 4, None));
+        drop(runtime.retarget_file(card, second.clone()));
+        load(&mut runtime, card, "README");
+        assert_eq!(at(&runtime), ("README".into(), 1));
+
+        travel(&mut runtime, card, Travel::Back);
+        load(&mut runtime, card, "README");
+        assert_eq!(runtime.descriptor.worktree, first.worktree);
+        assert_eq!(at(&runtime), ("README".into(), 4));
+        travel(&mut runtime, card, Travel::Forward);
+        load(&mut runtime, card, "README");
+        assert_eq!(runtime.descriptor.worktree, second.worktree);
+        assert_eq!(at(&runtime), ("README".into(), 1));
+    }
+
+    #[test]
+    fn back_returns_to_the_preview_a_link_was_read_in() {
+        let card = CardId::new();
+        let mut runtime = browser(card, &["notes.md", "b.rs"]);
+        let identity = runtime.current_identity(card, "notes.md".into());
+        let read = |identity| RepositoryAction::FileLoaded {
+            identity,
+            result: Ok(LoadedFile {
+                source: "notes.md".into(),
+                content: crate::editor::FileContent::Editable {
+                    content_hash: blake3::hash(b"# One\n\n## Two\n"),
+                    text: "# One\n\n## Two\n".into(),
+                    markdown: true,
+                },
+            }),
+        };
+        drop(runtime.update(read(identity)));
+        drop(runtime.preview_at(card, 120.0));
+        open(&mut runtime, card, "b.rs");
+        assert!(!runtime.preview_surface_visible());
+
+        travel(&mut runtime, card, Travel::Back);
+        let identity = runtime.current_identity(card, "notes.md".into());
+        drop(runtime.update(read(identity)));
+        assert!(runtime.preview_surface_visible());
+        assert_eq!(runtime.preview_scroll(), Some(120.0));
+
+        // A heading, and then a line of the source, are jumps from there.
+        drop(runtime.preview_fragment(card, "two"));
+        drop(runtime.go_to_line(card, 3, None));
+        assert!(!runtime.preview_surface_visible());
+        travel(&mut runtime, card, Travel::Back);
+        assert!(runtime.preview_surface_visible());
     }
 }

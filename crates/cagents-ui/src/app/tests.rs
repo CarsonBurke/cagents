@@ -10581,9 +10581,13 @@ mod repository_clone_navigation {
         let task = app.travel(repository_widget::Travel::Back);
         settle(&mut app, task).await;
         assert_eq!(caret(&app), "Ln 1, Col 1");
-        let task = app.travel(repository_widget::Travel::Forward);
+        // As the mouse's forward button does.
+        let task = app.update(Message::Travel(repository_widget::Travel::Forward));
         settle(&mut app, task).await;
         assert_eq!(caret(&app), "Ln 42, Col 3");
+        // A compiler's line names the file, and no other file's does.
+        assert!(app.palette_line_result("./current.txt:7:2:").is_some());
+        assert!(app.palette_line_result("other.txt:7").is_none());
     }
 
     /// Four panes, none of them a repository browser, with the first focused

@@ -1079,8 +1079,12 @@ impl RepositoryRuntime {
         {
             return Task::none();
         }
+        let elsewhere = self.descriptor.worktree != view.worktree;
+        if elsewhere {
+            self.leave_place();
+        }
         let protection = self.protect_editor_worktree(&view.worktree);
-        if self.descriptor.worktree != view.worktree {
+        if elsewhere {
             self.original_editor_root = None;
             self.original_read_attested = false;
             self.file_histories.clear();

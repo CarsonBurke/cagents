@@ -417,6 +417,7 @@ impl RepositoryRuntime {
             .and_then(|navigation| navigation.editor)
             .map(|editor| (path.clone(), editor));
         self.pending_fragment = None;
+        self.trail.opening_preview = None;
         self.pending_editor_navigation = place;
         self.pending_line = None;
         self.pending_editor_focus = None;

@@ -2081,6 +2081,21 @@ impl Application for Cagents {
                 event @ iced::Event::PlatformSpecific(_) => {
                     window_edge_message(&event, event_window)
                 }
+                // What shows the event first may take it, as a page in the
+                // browser does.
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(button))
+                    if status == event::Status::Ignored =>
+                {
+                    match button {
+                        iced::mouse::Button::Back => {
+                            Some(Message::Travel(repository_widget::Travel::Back))
+                        }
+                        iced::mouse::Button::Forward => {
+                            Some(Message::Travel(repository_widget::Travel::Forward))
+                        }
+                        _ => None,
+                    }
+                }
                 _ => None,
             }),
         ];
