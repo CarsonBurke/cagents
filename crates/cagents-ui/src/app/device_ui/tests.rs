@@ -1103,14 +1103,33 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     crate::device::select(Some("navigation-test")).unwrap();
     let mut app = super::super::tests::context_inspector_test_app(false);
     drop(app.update(Message::GitUi(git_ui::Action::Changed)));
+    let editor = sidebar::SidebarEditor {
+        id: "vscode".into(),
+        name: "VS Code".into(),
+        icon: "vscode".into(),
+    };
     drop(
         app.update(Message::ProjectUi(project_ui::Action::EditorsLoaded(Ok(
-            Vec::new(),
+            vec![crate::external_editor::Editor {
+                choice: editor.clone(),
+                executable: "/usr/bin/code".into(),
+            }],
         )))),
     );
+    assert_eq!(*app.sidebar_model.external_editors, [editor]);
+    drop(app.update(Message::ProjectUi(project_ui::Action::Finished(Ok(())))));
     assert!(
         app.status.is_none(),
         "Background local completions must not warn in a device window"
+    );
+    drop(
+        app.update(Message::ProjectUi(project_ui::Action::Finished(Err(
+            "code exited".into(),
+        )))),
+    );
+    assert_eq!(
+        app.status.take().unwrap().message,
+        "Couldn't open that app."
     );
     let root = tempfile::tempdir().unwrap();
     let local_target = root.path().join("unrelated-local");

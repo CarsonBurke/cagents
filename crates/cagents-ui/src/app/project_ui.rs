@@ -3625,7 +3625,8 @@ pub(super) fn files_stay() -> String {
 /// Whether `action` works in a device window, which refuses the rest of
 /// this computer's project and Git work. Removing a project edits the
 /// device's registry and deleting a worktree runs the device's Git, so their
-/// confirmations and results run there.
+/// confirmations and results run there. An editor here opens what is on the
+/// device over SSH.
 pub(super) fn runs_in_device_window(action: &Action) -> bool {
     match action {
         Action::ConfirmRemove
@@ -3640,13 +3641,11 @@ pub(super) fn runs_in_device_window(action: &Action) -> bool {
         | Action::DeletionChecked { .. }
         | Action::CheckDeletionAgain
         | Action::DeleteBranchToo(..)
-        | Action::Dismiss => true,
-        // Opening an editor or file manager uses this computer; commands arrive
-        // through the sidebar.
-        Action::Command { .. }
+        | Action::Dismiss
         | Action::EditorsLoaded(_)
-        | Action::AvatarLoaded { .. }
-        | Action::Finished(_) => false,
+        | Action::Finished(_) => true,
+        // Commands arrive through the sidebar.
+        Action::Command { .. } | Action::AvatarLoaded { .. } => false,
     }
 }
 
