@@ -2426,9 +2426,25 @@ impl Codex {
                 actions.insert("decline".into(), json!("decline"));
                 actions.insert("cancel".into(), json!("cancel"));
                 match params["mode"].as_str() {
+                    // Accepting says the page is done with, as Codex's own
+                    // client does once the person confirms it.
                     Some("url") => {
-                        step.events.push(Event::OpenUrl { url: string(params, "url")?.into(), instructions: description.clone() });
-                        // URL elicitation completion is provider-managed, not an invented form acceptance.
+                        asked = terms::Asked::Page;
+                        match params["url"].as_str().filter(|url| {
+                            url::Url::parse(url)
+                                .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+                        }) {
+                            Some(url) => {
+                                step.events.push(Event::OpenUrl {
+                                    url: url.into(),
+                                    instructions: description.clone(),
+                                });
+                                actions.insert("accept".into(), json!("accept"));
+                            }
+                            None => description.push_str(
+                                "\nThe server gave no web address cagents can open. Decline/cancel remain available.",
+                            ),
+                        }
                     }
                     Some("form") => {
                         match super::super::elicitation::form(&params["requestedSchema"], super::super::elicitation::Dialect::Mcp) {
@@ -2549,7 +2565,12 @@ impl Codex {
                 json!({"answers":response})
             }
             RequestKind::Elicitation => {
-                if action == "accept" {
+                if action == "accept" && request.frame["params"]["mode"] == "url" {
+                    if !answers.is_empty() {
+                        return Err("A web page's request takes no form fields".into());
+                    }
+                    json!({"action":"accept"})
+                } else if action == "accept" {
                     let (form, _) = super::super::elicitation::form(
                         &request.frame["params"]["requestedSchema"],
                         super::super::elicitation::Dialect::Mcp,

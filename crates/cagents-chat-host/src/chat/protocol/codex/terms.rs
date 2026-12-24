@@ -24,6 +24,8 @@ pub(super) enum Asked {
     Other,
     /// To fill in a form, or to answer questions.
     Form,
+    /// To finish something on a web page.
+    Page,
 }
 
 /// Answers that approve an MCP tool's call and its later ones, by what Codex
@@ -107,6 +109,7 @@ fn decision_label(asked: Asked, id: &str, value: &Value) -> String {
         _ => id,
     };
     match name {
+        "accept" if asked == Asked::Page => "Submit",
         "accept" => "Allow once",
         chat::ALLOW_TOOL_IN_CHAT => "Allow in this chat",
         chat::ALLOW_TOOL_ALWAYS => chat::ALLOW_AND_REMEMBER,
@@ -117,7 +120,9 @@ fn decision_label(asked: Asked, id: &str, value: &Value) -> String {
                 _ => "Allow in this chat".into(),
             };
         }
+        "decline" if asked == Asked::Page => "Decline",
         "decline" | "deny" => "Deny",
+        "cancel" if asked == Asked::Page => "Cancel",
         "cancel" if asked == Asked::Form => "Deny and cancel",
         "cancel" => "Deny and stop the turn",
         "grant-turn" => "Allow for this turn",
@@ -233,7 +238,7 @@ fn decision_terms(asked: Asked, id: &str, value: &Value) -> String {
                     "Allows any further change to these files, and may allow any change in that \
                      folder, until this chat closes."
                 }
-                Asked::Other | Asked::Form => {
+                Asked::Other | Asked::Form | Asked::Page => {
                     "Allows the same request again until this chat closes."
                 }
             }

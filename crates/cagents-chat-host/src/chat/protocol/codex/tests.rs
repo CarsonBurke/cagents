@@ -10302,6 +10302,64 @@ fn offered(step: &Step) -> Option<&chat::Request> {
 }
 
 #[test]
+fn an_mcp_request_to_visit_a_page_is_accepted_once_the_person_is_done() {
+    let asks = |url: Value| json!({"id":"visit","method":"mcpServer/elicitation/request","params":{"threadId":"thread-exact","turnId":"turn","serverName":"fixture","mode":"url","_meta":null,"message":"Sign in to the fixture","url":url,"elicitationId":"elicitation"}});
+    let answers = |step: &Step| {
+        offered(step)
+            .unwrap()
+            .actions
+            .iter()
+            .map(|action| (action.id.clone(), action.label.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let named = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(id, label)| ((*id).to_owned(), (*label).to_owned()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut adapter = adapter();
+    let step = adapter
+        .receive(asks(json!("https://example.test/sign-in")))
+        .unwrap();
+    assert!(step.events.iter().any(|event| matches!(
+        event,
+        Event::OpenUrl { url, instructions }
+            if url == "https://example.test/sign-in" && instructions == "Sign in to the fixture"
+    )));
+    assert_eq!(
+        answers(&step),
+        named(&[
+            ("accept", "Submit"),
+            ("cancel", "Cancel"),
+            ("decline", "Decline"),
+        ])
+    );
+    assert!(
+        adapter
+            .command(mcp_accept("visit", vec![("invented", vec!["yes"])]))
+            .is_err()
+    );
+    let step = adapter.command(mcp_accept("visit", vec![])).unwrap();
+    assert_eq!(step.writes[0]["result"], json!({"action":"accept"}));
+
+    // An address that can't be opened can't have been visited.
+    for url in [json!("file:///etc/passwd"), json!("sign in"), Value::Null] {
+        let step = adapter.receive(asks(url)).unwrap();
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::OpenUrl { .. }))
+        );
+        assert_eq!(
+            answers(&step),
+            named(&[("cancel", "Cancel"), ("decline", "Decline")])
+        );
+    }
+}
+
+#[test]
 fn an_mcp_tool_approval_without_fields_is_accepted_with_empty_content() {
     // Codex asks to approve an MCP tool call with a form of no fields, its
     // terms in `_meta`, as codex 0.172 does; a form may also leave its
