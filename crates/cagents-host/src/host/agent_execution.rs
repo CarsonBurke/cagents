@@ -5119,7 +5119,7 @@ pub(super) fn usage_limited(
     .is_some()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod console_crash_tests;
 #[cfg(test)]
 pub(super) mod tests;
