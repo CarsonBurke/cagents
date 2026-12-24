@@ -106,7 +106,7 @@ const DEFAULT_ROWS_PER_WHEEL_NOTCH: isize = 2;
 /// that size is what makes a whole run of cells land on the grid: see
 /// [`shape_segment`].
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CellMetrics {
+struct CellMetrics {
     pub width: f32,
     pub height: f32,
     faces: [f32; FACE_COUNT],
@@ -268,12 +268,6 @@ impl CellMetrics {
     /// The font size at which `key` advances by exactly one cell.
     fn face_size(&self, key: Face) -> f32 {
         self.faces[key.index()]
-    }
-}
-
-impl Default for CellMetrics {
-    fn default() -> Self {
-        Self::resolve(DEFAULT_FONT_SIZE, 1.0, "")
     }
 }
 
@@ -4085,9 +4079,9 @@ fn draw_row(
 ) {
     // Backgrounds. Cells matching the terminal default are already covered by
     // the widget-wide fill, so only runs that differ are drawn.
-    for run in runs(cells, |cell| (resolved(cell).1, cell.selected)) {
-        let (background, selected) = run.key;
-        if background == default_background && !selected {
+    for run in runs(cells, |cell| cell.background) {
+        let background = run.key;
+        if background == default_background {
             continue;
         }
         let Some(bounds) = geometry.run_bounds(run.start, run.len, row) else {
@@ -4107,9 +4101,8 @@ fn draw_row(
     // Decorations. Keyed on colour plus only the line-drawing bits, so a
     // bold/italic change inside an underlined span does not split the rule.
     for run in runs(cells, |cell| {
-        let (foreground, _) = resolved(cell);
         (
-            foreground,
+            cell.foreground,
             cell.style.underline,
             cell.style.strikethrough,
             cell.style.overline,
@@ -4243,7 +4236,7 @@ fn shape_segment(
             bold: cell.style.bold,
             italic: cell.style.italic,
         };
-        let foreground = resolved(cell).0;
+        let foreground = cell.foreground;
         let attrs = graphics_text::to_attributes(font(metrics.family, key))
             .metrics(cosmic_text::Metrics::new(
                 metrics.face_size(key),
@@ -4285,16 +4278,6 @@ fn shape_segment(
     );
     buffer.shape_until_scroll(font_system, false);
     buffer
-}
-
-/// The foreground/background pair a cell is actually drawn with, after applying
-/// the selection swap.
-fn resolved(cell: &CellSnapshot) -> (Rgb, Rgb) {
-    if cell.selected {
-        (cell.background, cell.foreground)
-    } else {
-        (cell.foreground, cell.background)
-    }
 }
 
 struct Run<Key> {
