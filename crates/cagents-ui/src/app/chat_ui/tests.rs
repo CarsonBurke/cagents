@@ -8259,7 +8259,9 @@ fn closing_a_chat_takes_its_usage_limit_off_its_candidate() {
 /// stands. It goes once, when the limit is gone.
 #[test]
 fn a_followup_waits_while_its_account_is_out_of_usage() {
-    for judged in [false, true] {
+    let undated = "You've hit your usage limit.";
+    let dated = "You've hit your usage limit. Try again at Nov 8th, 2026 11:11 AM.";
+    for (judged, error) in [(false, undated), (false, dated), (true, undated)] {
         let (mut app, card, target) = live_app(Some("followup"));
         let handle = chat_runtime(&app, card).handle().unwrap().clone();
         publish(&mut app, target, &handle, |snapshot| {
@@ -8275,11 +8277,11 @@ fn a_followup_waits_while_its_account_is_out_of_usage() {
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.busy = false;
             snapshot.finished_at = chat::now_ms();
-            snapshot.error = Some("You've hit your usage limit.".into());
+            snapshot.error = Some(error.into());
         });
         drop(app.dispatch_queued(target));
         let runtime = chat_runtime(&app, card);
-        assert!(runtime.commands.is_idle(), "nothing is sent");
+        assert!(runtime.commands.is_idle(), "nothing is sent: {error}");
         assert_eq!(runtime.followups.len(), 1);
         assert_eq!(runtime.queue_title(1), "Queued · 1 · waiting for usage");
 

@@ -1109,15 +1109,15 @@ pub fn account_wide_limit(summary: &str) -> bool {
 
 /// The name of the limit a classified usage-limit `summary` says was reached,
 /// such as "weekly" or "Opus", where it says more than that usage ran out.
-/// The summary may go on with when it resets.
 pub fn named_limit(summary: &str) -> Option<&str> {
-    let reached = summary.split_once(" · ").map_or(summary, |(name, _)| name);
-    reached_limit_name(reached).filter(|name| *name != "usage")
+    reached_limit_name(summary).filter(|name| *name != "usage")
 }
 
 /// The name of the limit a classified usage-limit `summary` says was reached.
+/// The summary may go on with when it resets.
 pub(crate) fn reached_limit_name(summary: &str) -> Option<&str> {
-    summary
+    let reached = summary.split_once(" · ").map_or(summary, |(name, _)| name);
+    reached
         .split_once(' ')
         .and_then(|(_, text)| text.strip_suffix(" limit reached"))
         .filter(|name| !name.is_empty())
@@ -1916,6 +1916,15 @@ mod tests {
         ] {
             assert_eq!(named_limit(summary), name, "{summary}");
             assert_eq!(name.is_some_and(model_limit), model, "{summary}");
+        }
+        // Also while the summary still says when the limit resets.
+        for (summary, account_wide) in [
+            ("Claude weekly limit reached · resets 3pm", true),
+            ("Codex usage limit reached · resets 3pm", true),
+            ("Claude Opus limit reached · resets 3pm", false),
+            ("Claude isn't signed in", false),
+        ] {
+            assert_eq!(account_wide_limit(summary), account_wide, "{summary}");
         }
     }
 
