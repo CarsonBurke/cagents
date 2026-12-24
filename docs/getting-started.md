@@ -91,8 +91,8 @@ steps below.
    itself. Later, `Ctrl+T`, or `Cmd+T` on a Mac, starts another.
 2. Look under the message box. It shows the agent's model and what it may do
    without asking. Click either to change it. For a first try, choose **Ask
-   before edits** for Claude Code or **Read only** for Codex. Oh My Pi has none
-   to choose from.
+   before edits** for Claude Code or **Read only** for Codex. The agent then
+   asks you before it changes a file. Oh My Pi has none to choose from.
 3. Type something small that you can check, such as:
 
    ```text
@@ -125,8 +125,8 @@ If the agent you want isn't offered, see [If something goes wrong](#if-something
 To commit only some of the files, point at each one and click the **+** that appears.
 The button then says **Commit** and takes just those.
 
-That is a finished piece of work. If the project has a remote, such as GitHub, the
-arrow button at the top of the same place pushes it.
+That is a finished piece of work. If the project has a remote, such as GitHub,
+the up arrow at the top of the same place pushes it.
 
 ## What to do next
 

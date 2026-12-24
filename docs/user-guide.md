@@ -48,16 +48,18 @@ are listed there too, if there are any.
 
 ### Open a project or folder
 
-- **Projects** on the left lists your folders and repositories, with the chats,
-  terminals and other panes open in each. A repository's worktrees are in the
-  Worktrees pane (`Ctrl+Shift+E`). Opening an
+- **Projects** on the left lists your folders and repositories. Under a
+  repository are its channels and the chats, terminals and other panes open in
+  it; under a folder without Git, only its channels. A repository's worktrees are
+  in the Worktrees pane (`Ctrl+Shift+E`, or `Cmd+Shift+E` on macOS). Opening an
   already registered repository selects it without duplicating the project or
   disturbing existing sessions. Selecting a worktree restores its panes;
   selecting it again does not create another terminal.
 - **Open folder** also accepts folders without Git. Click a project's row to
-  open it while nothing is listed under it. Once something is, the row folds and
-  unfolds instead; to open the project itself, use its row in the Worktrees pane,
-  named **Project folder** for a folder without Git. The Files panel
+  open it. Once it has a channel or an open pane, the row folds and unfolds
+  instead. To open the project itself then, use the Worktrees pane: the row with
+  the house for a repository, or **Project folder** for a folder without Git.
+  The Files panel
   lists children as you expand directories; Git actions appear only for Git
   projects. Folder projects survive restarts. If you later run `git init`,
   remove and reopen the project to enable Git features; existing open folder
@@ -161,9 +163,9 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
 ### Read and order the project list
 
 - Drag a project header to reorder projects; every window on the device, and a device window viewing it, shows the same order, and it survives restarts.
-  Project headers stay visible while scrolling. In the Worktrees pane, the
-  primary worktree stays first; **Settings → Projects** orders the rest by
-  newest, oldest, or name.
+  Project headers stay visible while scrolling. The Worktrees pane lists the
+  main checkout first, then the newest worktrees. **Order worktrees by** under
+  **Settings → Projects** changes the order in the sidebar, not in that pane.
 - Worktree labels prefer the matching pull request title and fall back to a
   readable branch basename; tooltips and search keep the full branch name.
   Rows show matching pull requests and their CI status. See
@@ -2540,12 +2542,12 @@ while the turn is stopping. A turn that ends by itself sends the queue as usual.
 
 ### Branches and child agents
 
-Choose **Fork chat…** in the message box's **+** menu to go on from an earlier
-point in a separate chat. With Codex, pick a completed turn or **Fork entire
-chat**. With OMP, pick one of your messages: the new chat starts before it, with
-that message as a draft to edit. For OMP the same menu also says when it reads
-messages you send while it works: **Reads messages at its next step** or **Reads
-messages when it's done**. Press it to change that.
+In a Codex or OMP chat, choose **Fork chat…** in the message box's **+** menu to
+go on from an earlier point in a separate chat. With Codex, pick a completed
+turn or **Fork entire chat**. With OMP, pick one of your messages: the new chat
+starts before it, with that message as a draft to edit. For OMP the same menu
+also says when it reads messages you send while it works: **Reads messages at
+its next step** or **Reads messages when it's done**. Press it to change that.
 
 Child agent tabs show isolated transcripts and lifecycle status for all three
 providers. Codex child approvals remain explicit and are labeled as child
@@ -2556,8 +2558,9 @@ without disconnecting the parent, while live activity remains available.
 ### When a chat has finished
 
 Once the agent and anything it delegated are done, the chat ends with a line such
-as **Finished 5 min ago**. It says **Stopped** or **Failed** instead when the turn
-ended that way. Its tooltip includes the full date. Resumed
+as **Finished 5 min ago**. It says **Stopped** instead if the turn was
+stopped; after a failure, the error itself usually ends the chat. Point at the
+line for the full date. Resumed
 work clears it until the chat settles again. Imported history whose
 completion time is unknown has no marker. This time records completion, not a
 guarantee that a provider's prompt cache remains available.
