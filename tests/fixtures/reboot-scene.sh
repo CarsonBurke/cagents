@@ -23,11 +23,10 @@
 set -euo pipefail
 here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 . "$here/lib/fixture-home.sh"
-: "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
 export CAGENTS_EVIDENCE_TOOL=${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}
 evidence() { "$CAGENTS_EVIDENCE_TOOL" --task "$CAGENTS_EVIDENCE_TASK" "$@"; }
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
 fx=$CAGENTS_EVIDENCE_TASK/fixture
-require_fixture_home HOME "$fx/home"
 require_fixture_home CLAUDE_CONFIG_DIR "$fx/home/.claude"
 ending=${1:-reboot}
 case $ending in
