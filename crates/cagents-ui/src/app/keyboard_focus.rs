@@ -686,6 +686,11 @@ impl Cagents {
             && !self.pane_content_inputs_blocked(card)
             && let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card)
         {
+            // A diff's header offers the file's staging, and the chord does
+            // what that button does.
+            if runtime.shows_diff() && self.finishes_file(card) {
+                return (self.finish_review_file(card), Projection::Full);
+            }
             let stage = runtime.selected_staging_selection(true).is_some();
             if stage || runtime.selected_staging_selection(false).is_some() {
                 return (

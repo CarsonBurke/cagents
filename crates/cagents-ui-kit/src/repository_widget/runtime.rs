@@ -3471,14 +3471,28 @@ impl RepositoryRuntime {
         &self,
         stage: bool,
     ) -> Option<crate::repository::PathSelection> {
-        use crate::repository::{PathSelection, RepoPath};
-        let file = self.subject_file()?;
         if self.mutation_refresh_pending
             || self.blocks_navigation()
-            || !(if stage { file.unstaged } else { file.staged })
+            || !self.subject_has_changes(!stage)
         {
             return None;
         }
+        self.subject_selection(stage)
+    }
+
+    /// Whether the file the buffer is has staged (`staged`) or unstaged
+    /// changes, whatever is keeping them from being staged just now.
+    pub fn subject_has_changes(&self, staged: bool) -> bool {
+        self.subject_file()
+            .is_some_and(|file| if staged { file.staged } else { file.unstaged })
+    }
+
+    /// What staging (`stage`) or unstaging the file the buffer is names,
+    /// whether or not it can be staged just now: for a save that is about to
+    /// give the file the changes it stages.
+    pub fn subject_selection(&self, stage: bool) -> Option<crate::repository::PathSelection> {
+        use crate::repository::{PathSelection, RepoPath};
+        let file = self.subject_file()?;
         let old_path = if stage {
             &file.unstaged_old_path
         } else {

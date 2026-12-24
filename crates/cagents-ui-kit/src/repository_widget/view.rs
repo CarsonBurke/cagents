@@ -270,10 +270,44 @@ pub fn selected_file_toolbar_with<'a>(
     selected_file_toolbar_mapped_with(card, runtime, trailing, chords, tab, std::convert::identity)
 }
 
+/// What a shell adds to the header of a pane's diff: the way through the
+/// files the comparison belongs to, and the action that finishes with one.
+#[derive(Debug, Clone)]
+pub struct DiffReview<M> {
+    pub stepper: Option<FileStepper<M>>,
+    pub action: Option<ReviewAction<M>>,
+}
+
+/// Previous and next among the files a pane's comparison steps through.
+#[derive(Debug, Clone)]
+pub struct FileStepper<M> {
+    /// Where the file is, such as "2 of 5 unstaged".
+    pub position: String,
+    /// The same said in full, for the tooltip and assistive technology.
+    pub description: String,
+    pub previous: Option<M>,
+    pub next: Option<M>,
+    pub previous_chord: Option<String>,
+    pub next_chord: Option<String>,
+}
+
+/// The diff's primary action, such as staging the file.
+#[derive(Debug, Clone)]
+pub struct ReviewAction<M> {
+    pub label: &'static str,
+    /// Every label this slot can show, whose room it keeps so the header
+    /// doesn't move as the label changes.
+    pub labels: &'static [&'static str],
+    pub message: Option<M>,
+    /// What the tooltip says while the action can't be taken.
+    pub disabled_reason: Option<String>,
+    pub chord: Option<String>,
+}
+
 /// Compose shell actions into the file header while retaining the find strip
 /// as a separate row. The shell owns its message type and its extra controls,
 /// and says which chords it binds to the header's commands.
-pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
+pub fn selected_file_toolbar_mapped_with<'a, M: Clone + 'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     trailing: Option<Element<'a, M>>,
@@ -281,7 +315,26 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     tab: TabFocus<'_>,
     map: impl Fn(RepositoryAction) -> M + Clone + 'a,
 ) -> Option<Element<'a, M>> {
+    selected_file_chrome_mapped_with(card, runtime, trailing, chords, tab, None, map)
+}
+
+/// [`selected_file_toolbar_mapped_with`] for a shell that reviews changes:
+/// while the pane shows a diff, a header under the toolbar holds the diff's
+/// controls with `review`'s stepper and action, rather than the toolbar's
+/// overflow.
+pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    trailing: Option<Element<'a, M>>,
+    chords: &crate::shortcut_hints::EditorChords,
+    tab: TabFocus<'_>,
+    review: Option<DiffReview<M>>,
+    map: impl Fn(RepositoryAction) -> M + Clone + 'a,
+) -> Option<Element<'a, M>> {
     let selected = runtime.selected.as_ref()?;
+    // The diff's own controls move from the overflow to its header.
+    let review = review.filter(|_| runtime.source_surface == SourceSurface::Diff);
+    let in_header = review.is_some();
     let editing = runtime.source_surface == SourceSurface::Editor
         && runtime.markdown_mode == MarkdownMode::Edit;
     // A Reload keeps its buffer on screen, and the controls around it.
@@ -500,7 +553,12 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     let subject = runtime.subject_file();
     let staged = subject.as_ref().is_some_and(|file| file.staged);
     let unstaged = subject.as_ref().is_some_and(|file| file.unstaged);
-    for &(stage, icon, label) in staging_choices(runtime) {
+    let staging = if in_header {
+        &[]
+    } else {
+        staging_choices(runtime)
+    };
+    for &(stage, icon, label) in staging {
         let has_changes = if stage { unstaged } else { staged };
         document_actions.push(
             icon_button(icon, label)
@@ -518,11 +576,13 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     }
     // Diff navigation follows the file it compares: view modes, file
     // actions, then diff scope.
-    if !runtime.directory_only && !runtime.reviews_pull_request() {
-        controls.push(diff_basis_controls(card, runtime));
-    }
-    if runtime.source_surface == SourceSurface::Diff {
-        controls.push(diff_review_controls(card, runtime, chords));
+    if !in_header {
+        if !runtime.directory_only && !runtime.reviews_pull_request() {
+            controls.push(diff_basis_controls(card, runtime));
+        }
+        if runtime.source_surface == SourceSurface::Diff {
+            controls.push(diff_review_controls(card, runtime, chords));
+        }
     }
     if editing && runtime.lsp_document.is_some() {
         let errors = runtime
@@ -666,14 +726,109 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     // The strip is mounted here rather than beside the buffer because it is
     // a subordinate row of this editor's chrome, not a surface of its own:
     // it must sit under the toolbar and directly above the text it searches.
-    let Some(find) = find_strip(card, runtime) else {
-        return Some(toolbar.into());
-    };
+    let mut rows = vec![toolbar.into()];
+    if let Some(review) = review {
+        rows.push(crate::design::horizontal_rule());
+        rows.push(diff_header(card, runtime, review, chords, map.clone()));
+    }
+    rows.extend(find_strip(card, runtime).map(|find| find.map(map)));
     Some(
-        widget::column::with_children(vec![toolbar.into(), find.map(map)])
+        widget::column::with_children(rows)
             .width(Length::Fill)
             .into(),
     )
+}
+
+/// Below this width the diff header puts its comparison controls on a line
+/// of their own, under the file stepper and the primary action.
+const DIFF_HEADER_ONE_LINE: f32 = 720.0;
+
+/// The header of a pane's diff: where the file is among its changes and the
+/// way to the others, what it is compared against, its size, the way
+/// through its hunks, and what finishes with it.
+fn diff_header<'a, M: Clone + 'a>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    review: DiffReview<M>,
+    chords: &crate::shortcut_hints::EditorChords,
+    map: impl Fn(RepositoryAction) -> M + Clone + 'a,
+) -> Element<'a, M> {
+    let chords = chords.clone();
+    crate::ui_controls::responsive(move |size| {
+        let stepper = review.stepper.clone().map(|stepper| {
+            let label = crate::interaction::tooltip(
+                crate::design::caption(stepper.position.clone()),
+                stepper.description.clone(),
+            );
+            crate::ui_controls::toolbar_actions(vec![
+                icon_button(Icon::ChevronUp, "Previous changed file")
+                    .chord(stepper.previous_chord.clone())
+                    .on_press_maybe(stepper.previous.clone())
+                    .into(),
+                label,
+                icon_button(Icon::ChevronDown, "Next changed file")
+                    .chord(stepper.next_chord.clone())
+                    .on_press_maybe(stepper.next.clone())
+                    .into(),
+            ])
+        });
+        let action = review.action.clone().map(|action| {
+            let button = crate::ui_controls::button::primary(action.label)
+                .keep_room_for(action.labels.iter().copied())
+                .compact()
+                .on_press_maybe(action.message.clone());
+            let button = match action.disabled_reason.clone() {
+                Some(reason) => button.disabled_reason(reason),
+                None => button,
+            };
+            match action.chord.clone() {
+                Some(chord) if action.message.is_some() => crate::interaction::tooltip(
+                    button,
+                    crate::interaction::RichTip::new(action.label).shortcut(chord),
+                ),
+                _ => button.into(),
+            }
+        });
+        let mut comparison: Vec<Element<'a, RepositoryAction>> = Vec::new();
+        if !runtime.directory_only && !runtime.reviews_pull_request() {
+            comparison.push(diff_basis_controls(card, runtime));
+        }
+        comparison.push(diff_review_controls(card, runtime, &chords));
+        let comparison: Element<'a, RepositoryAction> = widget::row::with_children(comparison)
+            .spacing(crate::design::TOOLBAR_GROUP_SPACING)
+            .align_y(Alignment::Center)
+            .into();
+        let comparison = comparison.map(map.clone());
+        let spacer = || -> Element<'a, M> { iced::widget::Space::new().width(Length::Fill).into() };
+        let line = |children: Vec<Element<'a, M>>| -> Element<'a, M> {
+            widget::container(
+                widget::row::with_children(children)
+                    .spacing(crate::design::TOOLBAR_GROUP_SPACING)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+            )
+            .padding([0.0, crate::design::TOOLBAR_INSET])
+            .height(crate::design::HEADER_CONTENT_HEIGHT)
+            .width(Length::Fill)
+            .into()
+        };
+        if size.width >= DIFF_HEADER_ONE_LINE {
+            let mut children: Vec<Element<'a, M>> = stepper.into_iter().collect();
+            children.push(comparison);
+            children.push(spacer());
+            children.extend(action);
+            line(children)
+        } else {
+            let mut first: Vec<Element<'a, M>> = stepper.into_iter().collect();
+            first.push(spacer());
+            first.extend(action);
+            widget::column::with_children(vec![line(first), line(vec![comparison])])
+                .width(Length::Fill)
+                .into()
+        }
+    })
+    .height(Length::Shrink)
+    .into()
 }
 
 /// Stage and unstage, where the pane has an index to move the file's changes
@@ -2631,6 +2786,12 @@ pub(super) fn diff_surface<'a>(
             information_state("Comparison unavailable", message.clone())
         }
         None => match runtime.displayed_diff_state() {
+            None if runtime.diff_basis == DiffBasis::IndexToWorktree
+                && runtime.subject_has_changes(true)
+                && !runtime.subject_has_changes(false) =>
+            {
+                information_state("Nothing unstaged", "All of this file’s changes are staged.")
+            }
             None => information_state(
                 "Nothing to compare",
                 "This file has nothing to show for the selected comparison.",

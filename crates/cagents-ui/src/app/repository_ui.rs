@@ -275,6 +275,9 @@ impl Cagents {
         {
             tasks.push(self.reload_source_control(&key));
         }
+        if save_finished {
+            tasks.push(self.stage_after_save_finished(card, saved));
+        }
         if save_finished && closing_card == Some(card) {
             tasks.push(self.advance_dirty_close());
         }

@@ -7,6 +7,32 @@ use crate::{
 };
 use std::sync::Arc;
 
+/// The fixed shortcut that stages or unstages, which a diff's header action
+/// answers to.
+const STAGE_SHORTCUT: &str = "Stage / unstage selected lines";
+
+/// A "Save and stage" waiting on its save: what to stage when the save
+/// lands, and where to go next.
+#[derive(Debug)]
+pub(super) struct StageAfterSave {
+    key: ActiveWorktreeKey,
+    selection: PathSelection,
+    next: Option<(ActiveWorktreeKey, ReviewScope, ReviewFile)>,
+}
+
+/// How a diff's header names the list it steps through: briefly, as in
+/// "2 of 5 unstaged", and in full, for its tooltip.
+fn review_scope_words(scope: &ReviewScope) -> (&'static str, &'static str) {
+    match scope {
+        ReviewScope::Changes(ChangeArea::Staged) => ("staged", "staged changes"),
+        ReviewScope::Changes(ChangeArea::Unstaged) => ("unstaged", "unstaged changes"),
+        ReviewScope::Changes(ChangeArea::Untracked) => ("untracked", "untracked files"),
+        ReviewScope::Changes(ChangeArea::Conflict) => ("conflicted", "conflicted files"),
+        ReviewScope::Branch => ("on branch", "files the branch changes"),
+        ReviewScope::Commit(_) => ("in commit", "files the commit changes"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     key: ActiveWorktreeKey,
@@ -568,6 +594,18 @@ impl Cagents {
         let Some(file) = position.neighbor(forward).cloned() else {
             return Task::none();
         };
+        self.go_to_review_file(key, scope, file, card)
+    }
+
+    /// Opens another file of the review `card` was opened for, which it stays
+    /// part of.
+    fn go_to_review_file(
+        &mut self,
+        key: ActiveWorktreeKey,
+        scope: ReviewScope,
+        file: ReviewFile,
+        card: CardId,
+    ) -> Task<Message> {
         let path = file.path.clone();
         // A step repeated before the pane has shown the last one goes to the
         // same file, which is noted already.
@@ -581,6 +619,261 @@ impl Cagents {
         let open = self.open_review_file(key, scope, file, card);
         self.set_review_opener(opener, &path);
         open
+    }
+
+    /// Whether `card`'s diff offers to stage or unstage its file.
+    pub(super) fn finishes_file(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+            if matches!(
+                runtime.selected_diff_basis(),
+                DiffBasis::IndexToWorktree | DiffBasis::HeadToIndex
+            ) && self
+                .sidebar_model
+                .source_control
+                .as_ref()
+                .is_some_and(|source| source.key.canonical_path == runtime.descriptor.worktree))
+    }
+
+    /// The header a pane's diff shows: where its file is among the changes
+    /// it steps through, and staging it.
+    pub(super) fn diff_review(
+        &self,
+        card: CardId,
+        chords: &crate::shortcut_hints::EditorChords,
+    ) -> repository_widget::DiffReview<Message> {
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return repository_widget::DiffReview {
+                stepper: None,
+                action: None,
+            };
+        };
+        let review = self.review_position(card);
+        let modal_open = self.modal_is_open();
+        let stepper = review.as_ref().and_then(|(_, scope, position)| {
+            let count = position.files.len();
+            if count == 0 {
+                return None;
+            }
+            let (short, long) = review_scope_words(scope);
+            let (label, mut description) = match position.at {
+                Ok(index) => (
+                    format!("{} of {count} {short}", index + 1),
+                    format!("File {} of {count} {long}", index + 1),
+                ),
+                Err(_) => (
+                    format!("{count} {short}"),
+                    format!("This file is no longer among the {count} {long}"),
+                ),
+            };
+            let blocked = runtime.blocks_navigation();
+            if blocked {
+                description.push_str(". Save or discard your edits to move to another file");
+            }
+            let step = |forward: bool| {
+                (!blocked && !modal_open && position.neighbor(forward).is_some())
+                    .then_some(Message::ReviewStepFile { card, forward })
+            };
+            Some(repository_widget::FileStepper {
+                position: label,
+                description,
+                previous: step(false),
+                next: step(true),
+                previous_chord: chords.previous_file.clone(),
+                next_chord: chords.next_file.clone(),
+            })
+        });
+        let source = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .filter(|source| source.key.canonical_path == runtime.descriptor.worktree);
+        let stage = match (runtime.selected_diff_basis(), source) {
+            (DiffBasis::IndexToWorktree, Some(_)) => true,
+            (DiffBasis::HeadToIndex, Some(_)) => false,
+            _ => {
+                return repository_widget::DiffReview {
+                    stepper,
+                    action: None,
+                };
+            }
+        };
+        let conflict = matches!(
+            review,
+            Some((_, ReviewScope::Changes(ChangeArea::Conflict), _))
+        );
+        let save_first = stage && runtime.is_dirty();
+        let label = if !stage {
+            "Unstage file"
+        } else if save_first {
+            "Save and stage"
+        } else if conflict {
+            "Mark resolved"
+        } else {
+            "Stage file"
+        };
+        let disabled_reason = if source.is_some_and(|source| source.busy()) {
+            Some("Waiting for Git to finish the last change")
+        } else if runtime.is_saving() {
+            Some("Waiting for the save to finish")
+        } else if save_first {
+            (!runtime.can_save()).then_some("Resolve the file's save problem first")
+        } else if runtime.is_dirty() {
+            Some("Save or discard your edits first")
+        } else if runtime.blocks_navigation() {
+            Some("Resolve the file's save problem first")
+        } else if !runtime.subject_has_changes(!stage) {
+            Some(if stage {
+                "This file has no unstaged changes"
+            } else {
+                "This file has no staged changes"
+            })
+        } else if runtime.selected_staging_selection(stage).is_none() {
+            Some("Waiting for the file's Git status to refresh")
+        } else {
+            None
+        };
+        let message = (disabled_reason.is_none() && !modal_open)
+            .then_some(Message::ReviewFinishFile { card });
+        repository_widget::DiffReview {
+            stepper,
+            action: Some(repository_widget::ReviewAction {
+                label,
+                labels: &[
+                    "Stage file",
+                    "Save and stage",
+                    "Mark resolved",
+                    "Unstage file",
+                ],
+                message,
+                disabled_reason: disabled_reason.map(str::to_owned),
+                chord: crate::shortcut_hints::fixed_chord(STAGE_SHORTCUT).map(str::to_owned),
+            }),
+        }
+    }
+
+    /// Stages or unstages the file `card`'s diff compares, as its header's
+    /// action does, then goes on to the next file in its list, or the one
+    /// before when it was the last. A file with unsaved edits is saved
+    /// first and staged once the save lands. A conflicted file stays on
+    /// screen, as marking it resolved may first ask about its markers.
+    pub(super) fn finish_review_file(&mut self, card: CardId) -> Task<Message> {
+        if self.modal_is_open() {
+            return Task::none();
+        }
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return Task::none();
+        };
+        let stage = match runtime.selected_diff_basis() {
+            DiffBasis::IndexToWorktree => true,
+            DiffBasis::HeadToIndex => false,
+            _ => return Task::none(),
+        };
+        let Some(key) = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .filter(|source| {
+                source.key.canonical_path == runtime.descriptor.worktree && !source.busy()
+            })
+            .map(|source| source.key.clone())
+        else {
+            return Task::none();
+        };
+        let review = self.review_position(card);
+        let next = review.and_then(|(key, scope, position)| {
+            if scope == ReviewScope::Changes(ChangeArea::Conflict) {
+                return None;
+            }
+            let file = position
+                .neighbor(true)
+                .or_else(|| position.neighbor(false))
+                .cloned()?;
+            Some((key, scope, file))
+        });
+        if stage && runtime.is_dirty() {
+            let Some(selection) = runtime
+                .can_save()
+                .then(|| runtime.subject_selection(true))
+                .flatten()
+            else {
+                return Task::none();
+            };
+            self.stage_after_save.insert(
+                card,
+                StageAfterSave {
+                    key,
+                    selection,
+                    next,
+                },
+            );
+            let save = self.dispatch(Message::Repository(RepositoryAction::Save {
+                card,
+                overwrite: false,
+            }));
+            // A save that didn't start must not have a later one stage it.
+            if !matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.is_saving())
+            {
+                self.stage_after_save.remove(&card);
+            }
+            return save;
+        }
+        let Some(selection) = runtime.selected_staging_selection(stage) else {
+            return Task::none();
+        };
+        self.stage_and_advance(card, stage, key, selection, next)
+    }
+
+    /// Runs the stage the header asked for, then opens the next file. The
+    /// selection was taken from the file on screen before anything moved.
+    fn stage_and_advance(
+        &mut self,
+        card: CardId,
+        stage: bool,
+        key: ActiveWorktreeKey,
+        selection: PathSelection,
+        next: Option<(ActiveWorktreeKey, ReviewScope, ReviewFile)>,
+    ) -> Task<Message> {
+        let selection = vec![selection];
+        let staging = self.dispatch(Message::Sidebar(if stage {
+            SidebarAction::Stage { key, selection }
+        } else {
+            SidebarAction::Unstage { key, selection }
+        }));
+        // A refused mutation leaves the file where it was, on screen.
+        let started = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .is_some_and(|source| source.busy());
+        let advance = match next {
+            Some((key, scope, file)) if started => self.go_to_review_file(key, scope, file, card),
+            _ => Task::none(),
+        };
+        Task::batch([staging, advance])
+    }
+
+    /// Stages the file a "Save and stage" saved, now that the save has
+    /// finished, and goes on to the next one. A failed save leaves the file
+    /// unstaged, with its edits and the failure on screen.
+    pub(super) fn stage_after_save_finished(&mut self, card: CardId, saved: bool) -> Task<Message> {
+        let Some(StageAfterSave {
+            key,
+            selection,
+            next,
+        }) = self.stage_after_save.remove(&card)
+        else {
+            return Task::none();
+        };
+        if !saved {
+            return Task::none();
+        }
+        // What was typed since, or a file opened since, stays on screen.
+        let next = next.filter(|_| {
+            matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+                if !runtime.blocks_navigation()
+                    && runtime.subject_selection(true).as_ref() == Some(&selection))
+        });
+        self.stage_and_advance(card, true, key, selection, next)
     }
 
     fn open_review_file(

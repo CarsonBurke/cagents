@@ -10558,6 +10558,149 @@ mod repository_clone_navigation {
         assert!(app.return_to_review_row().is_none(), "opened from a chat");
     }
 
+    /// A diff's header says where its file is among its group's, and its
+    /// primary action stages the file and goes on to the next one, or the
+    /// one before at the end of the list. A file with unsaved edits is saved
+    /// first, then staged.
+    #[tokio::test]
+    async fn the_diff_header_stages_a_file_and_goes_on_to_the_next() {
+        let fixture = Fixture::new().await;
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(&fixture.root)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        for name in ["a.txt", "z.txt"] {
+            std::fs::write(fixture.root.join(name), "committed\n").unwrap();
+        }
+        git(&["add", "a.txt", "z.txt"]);
+        git(&["commit", "-qm", "more"]);
+        let (mut app, first) = fixture.app(false, false).await;
+        for name in ["a.txt", "current.txt", "other.txt", "z.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let key = bind_sidebar(&mut app, &fixture, first);
+        let read = |app: &mut Cagents| {
+            let snapshot = RepositoryService::system("git")
+                .snapshot_with_options(
+                    &fixture.root,
+                    crate::repository::SnapshotOptions::default(),
+                    &CancellationToken::default(),
+                )
+                .unwrap();
+            app.sidebar_model.source_control =
+                Some(SourceControlModel::ready(key.clone(), &snapshot));
+        };
+        read(&mut app);
+        // `settle`, also finishing the Git mutations the header starts.
+        async fn finish(app: &mut Cagents, task: Task<Message>) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut pending = VecDeque::from([task]);
+                while let Some(task) = pending.pop_front() {
+                    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                        continue;
+                    };
+                    while let Some(action) = stream.next().await {
+                        if let iced::runtime::Action::Output(cosmic::Action::App(
+                            message @ (Message::Repository(_)
+                            | Message::SourceControlMutated { .. }),
+                        )) = action
+                        {
+                            pending.push_back(app.update(message));
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the stage and the loads it starts finish");
+        }
+        let staged = || git(&["diff", "--cached", "--name-only"]);
+        let unstaged = DiffBasis::IndexToWorktree;
+
+        let task = open_change(&mut app, &key, "current.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        let chords = crate::shortcut_hints::EditorChords::default();
+        let review = app.diff_review(card, &chords);
+        let stepper = review.stepper.unwrap();
+        assert_eq!(stepper.position, "2 of 4 unstaged");
+        assert!(stepper.previous.is_some() && stepper.next.is_some());
+        let action = review.action.unwrap();
+        assert_eq!(action.label, "Stage file");
+        assert!(action.message.is_some(), "{:?}", action.disabled_reason);
+
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert_eq!(staged(), "current.txt\n");
+        assert_eq!(app.workspace.focused(), Some(card), "the same pane goes on");
+        assert_shows(&app, card, "other.txt", &unstaged);
+        read(&mut app);
+        assert_eq!(
+            app.diff_review(card, &chords).stepper.unwrap().position,
+            "2 of 3 unstaged"
+        );
+
+        // The last file goes back to the one before it.
+        let task = app.update(Message::ReviewStepFile {
+            card,
+            forward: true,
+        });
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "z.txt", &unstaged);
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert_eq!(staged(), "current.txt\nz.txt\n");
+        assert_shows(&app, card, "other.txt", &unstaged);
+        read(&mut app);
+
+        // Unsaved edits are saved, then staged.
+        edit_in_editor(&mut app, card).await;
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card,
+            diff: true,
+        }));
+        settle(&mut app, task).await;
+        let review = app.diff_review(card, &chords);
+        assert!(
+            review.stepper.unwrap().next.is_none(),
+            "unsaved edits keep the pane on its file"
+        );
+        let action = review.action.unwrap();
+        assert_eq!(action.label, "Save and stage");
+        assert!(action.message.is_some(), "{:?}", action.disabled_reason);
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert!(!runtime(&app, card).is_dirty());
+        assert_eq!(staged(), "current.txt\nother.txt\nz.txt\n");
+        assert_eq!(
+            git(&["show", ":other.txt"]),
+            std::fs::read_to_string(fixture.root.join("other.txt")).unwrap(),
+            "the saved edits are what is staged"
+        );
+        assert_shows(&app, card, "a.txt", &unstaged);
+    }
+
     /// Four panes, none of them a repository browser, with the first focused
     /// and Source control bound to the fixture worktree showing other.txt
     /// modified.

@@ -38,15 +38,16 @@ use view::{
     inline_diff_row_with_review, pdf_document_view, replace_field_key, split_diff_row,
     split_diff_row_with_review, staging_choices,
 };
+pub use view::{
+    DiffReview, FileStepper, ReviewAction, diff_focus_id, editor_focus_id, find_focus_id,
+    focus_restore_id, no_text_summary, preview_focus_id, replace_focus_id,
+    selected_file_chrome_mapped_with, selected_file_toolbar, selected_file_toolbar_mapped_with,
+    selected_file_toolbar_with, toolbar_overflow_content_id, toolbar_overflow_id, view,
+    view_with_review,
+};
 use view::{
     DiffTypography, corresponding_row, diff_row_lines, local_file_error_detail, read_only_detail,
     review_begin_anchor,
-};
-pub use view::{
-    diff_focus_id, editor_focus_id, find_focus_id, focus_restore_id, no_text_summary,
-    preview_focus_id, replace_focus_id, selected_file_toolbar, selected_file_toolbar_mapped_with,
-    selected_file_toolbar_with, toolbar_overflow_content_id, toolbar_overflow_id, view,
-    view_with_review,
 };
 #[cfg(test)]
 mod live_tests;
