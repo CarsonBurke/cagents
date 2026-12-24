@@ -174,6 +174,8 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
             | ProjectCommand::MoveUp
             | ProjectCommand::MoveDown
             | ProjectCommand::ResetSidebarOrder
+            // The editors offered reach the device over SSH themselves.
+            | ProjectCommand::OpenEditor(_)
             | ProjectCommand::Remove
             // The queue is the daemon's this window works with, on the device.
             | ProjectCommand::Steward(_)
@@ -197,7 +199,6 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
             ProjectCommand::RepositoryUrl => SidebarRoute::GitHub {
                 project_id: *project_id,
             },
-            ProjectCommand::OpenEditor(_) => SidebarRoute::Unavailable(EXTERNAL_EDITORS_ARE_LOCAL),
         },
         SidebarAction::NewWorktree { project_id, .. } => SidebarRoute::DeviceWorktrees {
             project_id: *project_id,
@@ -224,19 +225,13 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::FilesPage { .. }
         | SidebarAction::FilesQueryChanged { .. }
         | SidebarAction::ToggleDirectory { .. }
-        | SidebarAction::OpenFile { .. } => return None,
-        SidebarAction::OpenFileInEditor { .. } => SidebarRoute::Unavailable(
-            EXTERNAL_EDITORS_ARE_LOCAL,
-        ),
+        | SidebarAction::OpenFile { .. }
+        | SidebarAction::OpenFileInEditor { .. } => return None,
     })
 }
 
 pub(super) const CHECKOUT_NOT_LOADED: &str =
     "That checkout hasn't loaded from the device yet. Try again in a moment.";
-
-/// Why a device window opens no external editor.
-pub(in crate::app) const EXTERNAL_EDITORS_ARE_LOCAL: &str = "External editors open files on this computer. \
-     Open a file from Files or Changes to edit it on the device here.";
 
 /// The status bar's device chooser control.
 pub(in crate::app) const MENU_CONTROL_ID: &str = "device.menu";
