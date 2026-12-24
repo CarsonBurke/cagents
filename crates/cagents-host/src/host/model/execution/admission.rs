@@ -19,15 +19,23 @@ use crate::{
         Update,
         concurrency::{self, Holder, LimitReached, Limits},
     },
+    chat,
     commands::RunError,
     model::{AgentId, ChannelId, RunId},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+/// What the daemon settled for a request before it is accepted.
 #[derive(Default)]
-struct Selection<'a> {
-    spec: Option<&'a Spec>,
-    directory: Option<DirectoryIdentity>,
+pub(in crate::host) struct Selection<'a> {
+    /// How a new agent launches, with its account chosen.
+    pub(in crate::host) spec: Option<&'a Spec>,
+    /// The working directory the caller opened and checked for a new agent.
+    /// It is recorded with the agent, so no start can find the agent accepted
+    /// without the directory it was accepted in.
+    pub(in crate::host) directory: Option<DirectoryIdentity>,
+    /// What the prompt carries; see [`Registry::agent_request_attachments`].
+    pub(in crate::host) attachments: &'a [chat::Attachment],
 }
 
 impl Registry {
@@ -39,18 +47,14 @@ impl Registry {
         request: &Submit,
         now_ms: u64,
     ) -> Result<Accepted, AcceptanceError> {
-        self.submit_agent_with_spec(origin, request, None, None, None, now_ms)
+        self.submit_agent_with_spec(origin, request, Selection::default(), None, now_ms)
     }
 
-    /// `directory` identifies the working directory the caller opened and
-    /// checked for a new agent. It is recorded with the agent, so no start
-    /// can find the agent accepted without the directory it was accepted in.
-    pub(crate) fn submit_agent_with_spec(
+    pub(in crate::host) fn submit_agent_with_spec(
         &mut self,
         origin: &Origin,
         request: &Submit,
-        selected: Option<&Spec>,
-        directory: Option<DirectoryIdentity>,
+        selection: Selection<'_>,
         acknowledge_interrupted: Option<RunId>,
         now_ms: u64,
     ) -> Result<Accepted, AcceptanceError> {
@@ -63,10 +67,7 @@ impl Registry {
             &tx,
             origin,
             request,
-            Selection {
-                spec: selected,
-                directory,
-            },
+            selection,
             acknowledge_interrupted,
             now_ms,
             limits,
@@ -116,6 +117,7 @@ impl Registry {
         let selection = Selection {
             spec: selected,
             directory,
+            attachments: &[],
         };
         let mut execution = execution.clone();
         // The caller's command key lives in command_run_receipts. An older
@@ -386,6 +388,29 @@ impl Registry {
              VALUES (?1, ?2, ?3, ?4, ?5, 'accepted', 1, ?6)",
             params![run.id.to_string(), agent.id.to_string(), origin_json, request.idempotency_key, encode(request)?, encode(&run)?],
         ).map_err(|error| error.to_string())?;
+        if !selection.attachments.is_empty() {
+            tx.execute(
+                "UPDATE agent_runs SET request = json_set(request, '$.attachments', json(?2))
+                 WHERE id = ?1",
+                params![run.id.to_string(), encode(&selection.attachments)?],
+            )
+            .map_err(|error| error.to_string())?;
+        } else if let Some(first) = request
+            .idempotency_key
+            .strip_prefix(super::RESUMED_SIGN_IN_KEY)
+        {
+            // The agent's first prompt again, with what it carried.
+            tx.execute(
+                "UPDATE agent_runs SET request = json_set(request, '$.attachments',
+                     json((SELECT json_extract(f.request, '$.attachments') FROM agent_runs f
+                      WHERE f.id = ?2 AND f.agent = agent_runs.agent)))
+                 WHERE id = ?1 AND EXISTS(SELECT 1 FROM agent_runs f
+                     WHERE f.id = ?2 AND f.agent = agent_runs.agent
+                       AND json_extract(f.request, '$.attachments') IS NOT NULL)",
+                params![run.id.to_string(), first],
+            )
+            .map_err(|error| error.to_string())?;
+        }
         if let Some(interrupted) = acknowledge_interrupted {
             tx.execute(
                 "INSERT INTO agent_run_continuations(interrupted, continuation) VALUES (?1, ?2)",

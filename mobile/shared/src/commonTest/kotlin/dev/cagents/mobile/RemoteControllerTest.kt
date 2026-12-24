@@ -268,6 +268,30 @@ class RemoteControllerTest {
     }
 
     @Test
+    fun readsOneDetailAtATimeAndHearsOutOneNobodyWaitsFor() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        controller.open(S)
+        connection.ok(connection.expect("conversation.watch"))
+        val left = async { controller.readDetail(Call.ReadDetail(S, "a", DetailKind.Output)) }
+        val first = connection.expect("conversation.output")
+        val wanted = async { controller.readDetail(Call.ReadDetail(S, "b", DetailKind.Output)) }
+        runCurrent()
+        left.cancel()
+        runCurrent()
+        assertTrue(connection.isQuiet())
+
+        fun answer(request: kotlinx.serialization.json.JsonObject, text: String) =
+            connection.send("""{"type":"ok","id":${request["id"]!!.jsonPrimitive.long},"page":{"kind":"output","text":"$text"}}""")
+        answer(first, "A")
+        val second = connection.expect("conversation.output")
+        assertEquals("b", second.params["item"]!!.jsonPrimitive.content)
+        answer(second, "B")
+        assertEquals("B", wanted.await().text)
+    }
+
+    @Test
     fun sendsOnePhotoAsOlderComputersTakeItAndSeveralTogether() = runTest {
         val controller = controller()
         controller.start()

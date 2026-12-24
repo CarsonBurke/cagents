@@ -36,6 +36,21 @@ pub enum RemoteBranch {
     Unanswered,
 }
 
+/// Why a push is refused for `submodules`, which are at commits none of their
+/// remotes has.
+pub fn submodules_unpushed(submodules: &[String]) -> String {
+    match submodules {
+        [names @ .., last] if !names.is_empty() => format!(
+            "The {} and {last} submodules are at commits no remote has. Push those first",
+            names.join(", ")
+        ),
+        names => format!(
+            "The {} submodule is at a commit no remote has. Push that one first",
+            names.concat()
+        ),
+    }
+}
+
 /// How long a remote may take to say what it has.
 const REMOTE_ANSWERS: Duration = Duration::from_secs(5);
 

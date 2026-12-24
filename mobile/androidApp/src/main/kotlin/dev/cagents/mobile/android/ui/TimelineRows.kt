@@ -104,6 +104,10 @@ internal class TimelineContext(
     val onDetail: ((TranscriptDetail) -> Unit)?,
     val updateOn: String?,
     val streaming: String?,
+    /** Shows pictures where they are; null where the computer doesn't tell this phone of them. */
+    val pictures: ChatPictures? = null,
+    /** What the person can do about that, said beneath an answer that names some. */
+    val noPictures: String? = null,
 )
 
 /** One row of the timeline: prose in full, work as lines that open on a tap. */
@@ -112,7 +116,7 @@ internal fun TimelineRowView(row: TimelineRow, context: TimelineContext) {
     when (row) {
         is TimelineRow.Prompt, is TimelineRow.Prose -> {
             val item = if (row is TimelineRow.Prompt) row.item else (row as TimelineRow.Prose).item
-            TranscriptItem(item, context.onDetail, streaming = item.id == context.streaming, updateOn = context.updateOn)
+            TranscriptItem(item, context)
         }
         is TimelineRow.Step -> StepRow(row.item, context)
         is TimelineRow.Steps -> StepsStrip(row, context)
@@ -295,7 +299,7 @@ internal fun StepRow(item: Item, context: TimelineContext) {
                 Modifier.padding(start = TIMELINE_EDGE + ICON + ICON_GAP, end = 12.dp, bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                StepDetail(item, context.onDetail, hint)
+                StepDetail(item, context, hint)
             }
         }
     }

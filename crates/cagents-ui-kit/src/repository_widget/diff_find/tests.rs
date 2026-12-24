@@ -31,6 +31,19 @@ fn step(pane: &mut Pane, forward: bool) {
     );
 }
 
+/// Shows the comparison of `before` and `after` in place of the one there is,
+/// and searches it.
+fn replace(pane: &mut Pane, before: &str, after: &str) {
+    pane.runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(super::super::tests::staged_text_diff(build_diff(
+            before, after,
+        ))),
+    );
+    let task = pane.runtime.sync_diff_find(pane.card);
+    settle_find_tasks(&mut pane.runtime, task);
+}
+
 /// The match Find is on and how many there are.
 fn position(pane: &Pane) -> (usize, usize) {
     let find = &pane.runtime.diff_find;
@@ -221,6 +234,63 @@ fn a_rebuilt_comparison_is_searched_again_in_place() {
     settle_find_tasks(&mut pane.runtime, task);
     assert_eq!(position(&pane), (1, 3));
     assert_eq!(pane.runtime.selection(), selected);
+}
+
+/// A match above the one Find is on moves it along by one, not to another
+/// line, in either layout.
+#[test]
+fn a_match_added_above_leaves_find_on_the_same_line() {
+    for split in [false, true] {
+        let mut pane = Pane::new(BEFORE, AFTER);
+        if split {
+            pane = pane.split();
+        }
+        find(&mut pane, "let");
+        step(&mut pane, true);
+        assert_eq!(position(&pane), (1, 2));
+        replace(&mut pane, BEFORE, &format!("let first = 0;\n{AFTER}"));
+        assert_eq!(position(&pane), (2, 3));
+    }
+}
+
+/// Edits above and below it at once leave Find on the same line too.
+#[test]
+fn edits_on_both_sides_leave_find_on_the_same_line() {
+    for split in [false, true] {
+        let mut pane = Pane::new("", "let one\nlet two\nlet three\n");
+        if split {
+            pane = pane.split();
+        }
+        find(&mut pane, "let");
+        step(&mut pane, true);
+        assert_eq!(position(&pane), (1, 3));
+        replace(
+            &mut pane,
+            "",
+            "let zero\nlet one\nlet two\nlet three\nlet four\n",
+        );
+        assert_eq!(position(&pane), (2, 5));
+    }
+}
+
+/// When the line Find was on is gone, as after choosing another comparison of
+/// the file, Find is on the first match on screen.
+#[test]
+fn another_comparison_goes_on_from_what_is_on_screen() {
+    let lines = |line: &str| -> String { (0..200).map(|n| format!("{n} {line}\n")).collect() };
+    let mut pane = Pane::new("", &lines("needle"));
+    find(&mut pane, "needle");
+    step(&mut pane, false);
+    assert_eq!(position(&pane), (199, 200));
+    replace(&mut pane, "", &lines("needle needle"));
+    let runtime = &pane.runtime;
+    let find = &runtime.diff_find;
+    assert_eq!(find.total(), 400);
+    let (matched, _) = find.matches.get(find.current()).unwrap();
+    let (top, height) = runtime.extent(matched.row);
+    let shown = runtime.live_diff_viewport();
+    assert!(shown.offset > 0.0);
+    assert!(top + height > shown.offset && top < shown.offset + shown.height);
 }
 
 /// The match Find is on keeps its own ground and outline though stepping

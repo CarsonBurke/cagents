@@ -1256,17 +1256,14 @@ impl Runtime {
         {
             let detail = child.detail.trim();
             let words = match chat::failure::Failure::parse(self.session.launch.provider, detail) {
-                Some(failure) if !detail.is_empty() => failure.summary,
+                Some(_) if !detail.is_empty() => self.child_failure_words(child, detail),
                 _ if !detail.is_empty() => Self::short_description(detail, STATE_CHARS),
                 _ => self.native_child_status(child).to_owned(),
             };
             return (words, true);
         }
         if let Some(error) = self.child_error(child) {
-            return (
-                chat::failure::summary(self.session.launch.provider, error).into_owned(),
-                false,
-            );
+            return (self.child_failure_words(child, error), false);
         }
         if child.is_running() {
             return (view::items_activity(&child.items).to_owned(), false);

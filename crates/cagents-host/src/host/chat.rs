@@ -835,7 +835,7 @@ fn changed_for_instance(
             return;
         }
         if let Update::TurnStarted { generation } = &update {
-            super::unfinished::turn_started(&host, id, *generation, &predecessors);
+            super::unfinished::turn_started(&host, id, *generation);
             if let Some(notifications) = host.services().notifications() {
                 notifications.session_started_turn(id, predecessors);
             }

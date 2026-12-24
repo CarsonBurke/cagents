@@ -22,6 +22,9 @@ const ACCOUNT_MODELS_TIMEOUT: Duration = Duration::from_secs(60);
 /// The daemon answers this from what it already knows.
 const SENT_BACK_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long a conversation may take to go on under another account.
+const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+
 struct RequestBudget {
     max_write_time: Option<Duration>,
     reply: Instant,
@@ -232,6 +235,18 @@ impl ControlClient {
         )
     }
 
+    /// Continues a conversation its account stopped on another account; see
+    /// [`crate::terminal_ipc::named::ChatContinueOn`]. `Ok(None)` from a
+    /// daemon that predates it, which a caller reports as one to restart.
+    pub fn chat_continue_on(
+        &mut self,
+        request: crate::terminal_ipc::named::ChatContinueOn,
+    ) -> Result<Option<crate::terminal_ipc::named::ChatContinueOnReply>, ControlError> {
+        // It may wait for another move, reopen a paused conversation, and
+        // then takes as long as a provider does to start.
+        self.request_named_until(request, Instant::now() + CONTINUE_TIMEOUT)
+    }
+
     /// Changes the model, reasoning effort or fast mode of an agent the
     /// caller owns; see [`crate::terminal_ipc::named::AgentSettings`].
     /// `Ok(None)` from a daemon that predates the change, which a caller
@@ -289,6 +304,35 @@ impl ControlClient {
             }),
             _ => Err(unexpected),
         }
+    }
+
+    /// Whether [`Self::start_attached`] is served.
+    pub fn starts_attached(&self) -> bool {
+        self.supports(crate::terminal_ipc::named::StartAttached::CAPABILITY)
+    }
+
+    /// Starts a new agent whose first message carries `attachments`; see
+    /// [`crate::terminal_ipc::named::StartAttached`].
+    pub fn start_attached(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        request: crate::agent_execution::Submit,
+        attachments: Vec<crate::chat::Attachment>,
+    ) -> Result<crate::agent_execution::Accepted, ControlError> {
+        let authority = self.device_authority(authority)?;
+        self.request_named_until(
+            crate::terminal_ipc::named::StartAttached {
+                authority,
+                request,
+                attachments,
+            },
+            Instant::now() + super::AGENT_SUBMIT_TIMEOUT,
+        )?
+        .map(|started| started.accepted)
+        .ok_or(ControlError::UnexpectedResponse {
+            expected: "a started agent",
+            actual: "another agent reply",
+        })
     }
 
     /// The agents the conversation of session or lineage `chat` started

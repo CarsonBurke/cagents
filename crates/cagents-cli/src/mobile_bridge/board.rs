@@ -932,13 +932,16 @@ fn work_changes(
             })
             .collect();
     }
+    let count = |files: usize| u32::try_from(files).unwrap_or(u32::MAX);
     let listed = changes.files.len() + uncommitted.len();
+    let more_uncommitted = uncommitted.len().saturating_sub(MAX_FILES);
     // What is only in the checkout exists nowhere else, so it is kept first.
     uncommitted.truncate(MAX_FILES);
     changes.files.truncate(MAX_FILES - uncommitted.len());
     changes.uncommitted = uncommitted;
     let left = listed - changes.files.len() - changes.uncommitted.len();
-    changes.more_files = u32::try_from(left).unwrap_or(u32::MAX);
+    changes.more_files = count(left);
+    changes.more_uncommitted = (left > 0).then(|| count(more_uncommitted));
     changes
 }
 

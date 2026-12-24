@@ -431,9 +431,10 @@ pub fn plan(
                 branch: ValidatedBranchName::parse(branch).map_err(|e| e.to_string())?,
                 head_repository: head.repository.clone(),
                 head_branch: ValidatedBranchName::parse(&head.branch).map_err(|e| e.to_string())?,
+                head_branch_deleted: head.branch_deleted,
                 expected_head: target.head.clone(),
                 remote: tracking_remote,
-                tracking: if head.can_push || local.upstream.is_some() {
+                tracking: if local.upstream.is_some() || (head.can_push && !head.branch_deleted) {
                     PrCheckoutTracking::RemoteBranch
                 } else {
                     PrCheckoutTracking::ReadOnly
@@ -442,7 +443,9 @@ pub fn plan(
             notice: format!(
                 "Open the existing worktree for PR branch {}.{}",
                 head.branch,
-                if head.can_push {
+                if head.branch_deleted {
+                    " The branch no longer exists on GitHub."
+                } else if head.can_push {
                     ""
                 } else {
                     " You do not have permission to push to the PR head."
@@ -450,22 +453,60 @@ pub fn plan(
             ),
         });
     }
-    if !head.can_push {
+    if head.branch_deleted || !head.can_push {
         let branch = format!("pr/{}", target.number);
-        let worktree = worktrees.iter().find(|worktree| {
-            worktree.branch.as_deref() == Some(format!("refs/heads/{branch}").as_str())
-        });
+        let local = ValidatedBranchName::parse(&branch).map_err(|e| e.to_string())?;
+        let head_branch = ValidatedBranchName::parse(&head.branch).map_err(|e| e.to_string())?;
+        let worktree = worktrees
+            .iter()
+            .find(|worktree| worktree.branch.as_deref() == Some(local.full_ref().as_str()));
         ensure_remote()?;
-        return Ok(PreparedCheckout { repository: target.repository.clone(), branch_input: branch.clone(), base: target.head.as_str().to_owned(),
-            existing_worktree: worktree.map(|worktree|worktree.path.clone()), reconciliation:None,
-            creation_consent: if worktree.is_none() { Some(PrWorktreeCreationConsent::new(head.repository.clone(), ValidatedBranchName::parse(&head.branch).map_err(|e|e.to_string())?, target.head.clone(), remote.clone(), false).map_err(|e|e.to_string())?) } else { None },
-            existing_request: worktree.map(|worktree| Ok::<_,String>(ExistingPrCheckoutRequest {
-                repository:target.repository.clone(),worktree:worktree.path.clone(),
-                branch:ValidatedBranchName::parse(&branch).map_err(|e|e.to_string())?,
-                head_repository:head.repository.clone(),head_branch:ValidatedBranchName::parse(&head.branch).map_err(|e|e.to_string())?,
-                expected_head:target.head.clone(),remote:remote.clone(),tracking:PrCheckoutTracking::ReadOnly,
-            })).transpose()?,
-            notice: "You do not have permission to push to the PR head. This checkout uses a read-only local branch; commits cannot be pushed to the PR.".into() });
+        let (repository, commit) = (head.repository.clone(), target.head.clone());
+        let creation_consent = match worktree {
+            Some(_) => None,
+            None if head.branch_deleted => Some(PrWorktreeCreationConsent::of_deleted_branch(
+                repository,
+                head_branch.clone(),
+                commit,
+                remote.clone(),
+            )),
+            None => Some(PrWorktreeCreationConsent::new(
+                repository,
+                head_branch.clone(),
+                commit,
+                remote.clone(),
+                false,
+            )),
+        }
+        .transpose()
+        .map_err(|e| e.to_string())?;
+        return Ok(PreparedCheckout {
+            repository: target.repository.clone(),
+            base: target.head.as_str().to_owned(),
+            existing_worktree: worktree.map(|worktree| worktree.path.clone()),
+            reconciliation: None,
+            creation_consent,
+            existing_request: worktree.map(|worktree| ExistingPrCheckoutRequest {
+                repository: target.repository.clone(),
+                worktree: worktree.path.clone(),
+                branch: local,
+                head_repository: head.repository.clone(),
+                head_branch,
+                head_branch_deleted: head.branch_deleted,
+                expected_head: target.head.clone(),
+                remote: remote.clone(),
+                tracking: PrCheckoutTracking::ReadOnly,
+            }),
+            notice: if head.branch_deleted {
+                format!(
+                    "The branch {} no longer exists on GitHub. This checks out the reviewed commit on a local branch, {branch}, that tracks nothing.",
+                    head.branch
+                )
+            } else {
+                "You do not have permission to push to the PR head. This checkout uses a read-only local branch; commits cannot be pushed to the PR.".into()
+            },
+            branch_input: branch,
+        });
     }
     ensure_remote()?;
     Ok(PreparedCheckout {
@@ -534,6 +575,7 @@ mod tests {
         let head = CheckoutHead {
             repository: repo,
             branch: "feature/x".into(),
+            branch_deleted: false,
             oid: "a".repeat(40),
             clone_url: "https://github.com/owner/repo.git".into(),
             ssh_url: "git@github.com:owner/repo.git".into(),
@@ -662,6 +704,51 @@ mod tests {
             prepared.creation_consent.as_ref().unwrap().remote(),
             "pr-owner"
         );
+    }
+
+    /// Tracking a deleted branch would have Push create it again.
+    #[test]
+    fn a_deleted_branch_is_checked_out_at_its_commit_and_never_tracked() {
+        let (target, mut head, mut git) = fixture();
+        head.branch_deleted = true;
+        let prepared = plan(&target, &head, &git).unwrap();
+        assert_eq!(prepared.branch_input, "pr/7");
+        assert_eq!(prepared.base, target.head.as_str());
+        assert!(prepared.notice.contains("no longer exists on GitHub"));
+        assert_eq!(
+            prepared.creation_consent,
+            Some(
+                PrWorktreeCreationConsent::of_deleted_branch(
+                    head.repository.clone(),
+                    ValidatedBranchName::parse("feature/x").unwrap(),
+                    target.head.clone(),
+                    "origin".into(),
+                )
+                .unwrap()
+            )
+        );
+
+        // A checkout of the person's own gets no upstream either.
+        git.refs.push(LocalRefRecord {
+            name: ValidatedRefName::parse("refs/heads/feature/x").unwrap(),
+            oid: target.head.clone(),
+            upstream: None,
+            head: false,
+        });
+        git.worktrees = crate::repository::parse_worktree_list(
+            format!(
+                "worktree /existing\0HEAD {}\0branch refs/heads/feature/x\0\0",
+                target.head.as_str()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let request = plan(&target, &head, &git)
+            .unwrap()
+            .existing_request
+            .unwrap();
+        assert!(request.head_branch_deleted);
+        assert_eq!(request.tracking, PrCheckoutTracking::ReadOnly);
     }
 
     #[test]

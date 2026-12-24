@@ -3609,7 +3609,9 @@ fn a_child_tab_describes_its_reported_model_and_waiting_state() {
     child.detail =
         r#"{"message":"You've hit your limit · resets 1:30pm","type":"rate_limit_error"}"#.into();
     let limited = describe(&runtime, &child);
-    assert!(limited.contains("Claude usage limit reached · resets 1:30pm"));
+    assert!(limited.contains("Claude usage limit reached"));
+    // Nothing says which day's 1:30pm it was.
+    assert!(!limited.contains("1:30pm"));
     assert!(!limited.contains("rate_limit_error"));
     // A finished child's own report is quoted, never read as a failure.
     child.waiting = false;
@@ -3639,7 +3641,8 @@ fn a_child_on_a_usage_limit_says_so_without_the_conversation_waiting_on_the_read
     Arc::make_mut(&mut runtime.snapshot)
         .subagents
         .push(child.clone());
-    let summary = chat::failure::summary(runtime.session.launch.provider, limit).into_owned();
+    // Its reset is part of them only while it is still to come.
+    let summary = runtime.child_failure_words(&child, limit);
     assert!(summary.contains("weekly limit reached"), "{summary}");
     assert_eq!(
         runtime.timeline_activity(false, Some(&child)),
@@ -6704,6 +6707,28 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
                 .all(|(role, label)| *role != Role::Button && !label.contains("0s")),
             "a stop has nothing to disclose and no time of its own: {labels:?}"
         );
+    }
+}
+
+/// A turn cagents ended is never put on the person.
+#[test]
+fn a_stop_marker_says_when_cagents_ended_the_turn() {
+    let mut item = chat::stopped_notice("turn:stopped".into());
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    for (notice, earlier) in [
+        (
+            chat::STOPPED_BY_UPDATE_NOTICE,
+            "cagents stopped an earlier turn to update",
+        ),
+        (chat::CUT_OFF_NOTICE, "An earlier turn was cut off"),
+    ] {
+        assert!(chat::explain_stop(&mut item, notice));
+        for (compacting, caption) in [(false, notice), (true, earlier)] {
+            let snapshot = Arc::make_mut(&mut runtime.snapshot);
+            snapshot.busy = compacting;
+            snapshot.compacting = compacting;
+            assert_eq!(runtime.stopped_turn_caption(&item), Some(caption));
+        }
     }
 }
 
