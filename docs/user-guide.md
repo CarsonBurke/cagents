@@ -1949,9 +1949,10 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   **Page Down** move the caret, and select with **Shift**.
 - The changes listed in a chat, and a comparison of two copies of a file, can be
   selected and copied with the pointer in the same way.
-- **Ctrl+F** finds text in a diff, in removed and added lines alike. A line both
-  sides share counts once. A match among folded lines opens just enough of the
-  fold, and a fold says how many matches it still hides.
+- **Ctrl+F** finds text in a diff, a pull request's included, in removed and
+  added lines alike. A line both sides share counts once. A match among folded
+  lines opens just enough of the fold, and a fold says how many matches it still
+  hides.
 - Right-click a selection or a line of a diff for the rest. **Copy as patch**
   gives a patch of just those lines, which `git apply` takes on the old
   version. **Copy line reference** gives `path:12-18`, and says `(old)` for
