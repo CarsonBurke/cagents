@@ -3723,9 +3723,15 @@ struct Followup {
     /// Where the conversation stood when it was written, or, for one an
     /// earlier window saved, where it stood when that window held it.
     anchor: Option<crate::model::HeldPromptAnchor>,
-    /// For a prompt an earlier window saved for an update, whether this
-    /// window has looked for it in the conversation.
+    /// For a prompt an earlier window saved, whether this window has looked
+    /// for it in the conversation.
     restored: Option<update_held::Restored>,
+    /// Whether that window knew that none had sent it: see
+    /// [`crate::model::UpdateHeldPrompt::unsent`].
+    unsent: bool,
+    /// Whether an earlier window saved it for an update, which stopped the
+    /// turn before it by itself.
+    held_for_update: bool,
     /// Whether this is an update's message to resume the work it stopped.
     resumes_work: bool,
 }
@@ -3744,6 +3750,8 @@ impl Followup {
             attachments,
             anchor,
             restored: None,
+            unsent: false,
+            held_for_update: false,
             resumes_work: false,
         }
     }
@@ -4295,6 +4303,9 @@ pub(super) struct Runtime {
     /// The turn on screen as the last Stop said what it was for, and whether
     /// that Stop came late: see [`Self::name_seen_turn`].
     pub(super) stop_named: Option<(u64, bool)>,
+    /// Whether what is held here has started this conversation's parked
+    /// provider again, which it asks for once.
+    woken_for_followups: bool,
     /// The identity the daemon last reserved an account for, for this
     /// draft's conversation. A Send that didn't start it routes again under
     /// the same identity, which moves that reservation rather than adding

@@ -247,6 +247,12 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun aComputerSaysWhetherANewChatTakesFiles() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome start attachments")).welcome.supports(Feature.StartAttachments))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome history")).welcome.supports(Feature.StartAttachments))
+    }
+
+    @Test
     fun accountsSayWhatEachHasLeftAndLimitedSessionsWhenTheyGoOn() {
         val welcome = assertIs<ServerLine.WelcomeLine>(server("welcome usage")).welcome
         assertTrue(welcome.supports(Feature.Usage) && welcome.supports(Feature.LimitWaits))
@@ -524,6 +530,19 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun anAnswerSaysWhatItsPicturesAre() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome pictures")).welcome.supports(Feature.Pictures))
+        val (before, after) = event<Event.Conversation>("event conversation pictures").update.items.single().pictures
+        assertEquals("/tmp/before.png", before.address)
+        assertEquals(1080 to 2400, before.width to before.height)
+        assertTrue(before.changed)
+        assertNull(before.unavailable)
+        assertEquals("This picture isn’t on the computer.", after.unavailable)
+        assertEquals(0, after.width)
+        assertTrue(event<Event.Conversation>("event conversation").update.items.all { it.pictures.isEmpty() })
+    }
+
+    @Test
     fun severalPhotosNeedTheirOwnFeature() {
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome multiple images")).welcome.supports(Feature.MultipleImages))
         assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.MultipleImages))
@@ -702,6 +721,9 @@ class RecordedMessagesTest {
         assertEquals("src/sum.rs" to "src/totals.rs", renamed.from to renamed.path)
         assertEquals("notes.md", changes.uncommitted.single().path)
         assertEquals(40, changes.moreFiles)
+        assertNull(changes.moreUncommitted)
+        val many = assertNotNull(assertIs<ServerLine.Ok>(server("ok changes with more not committed")).changes)
+        assertEquals(243 to 203, many.moreFiles to many.moreUncommitted)
         assertEquals(WorkChanges(), assertIs<ServerLine.Ok>(server("ok changes with none")).changes)
 
         val note = assertNotNull(assertIs<ServerLine.Ok>(server("ok page note")).page)
@@ -731,6 +753,8 @@ class RecordedMessagesTest {
         val push = assertNotNull(next.push)
         assertEquals("Total invoices by currency", push.commits.single().subject)
         assertTrue(push.moreCommits && push.creates)
+        assertNull(push.earlierCommits)
+        assertEquals(12, assertIs<ServerLine.Ok>(server("ok work next with a long push")).next?.push?.earlierCommits)
         assertEquals(listOf("origin", "github.com/acme/shop", "invoice-totals"), listOf(push.remote, push.address, push.remoteBranch))
         assertEquals(
             PullRequestOffer("6b7e5a109d2a1f0c", "github.com/acme/shop", "main", "invoice-totals", "Total invoices by currency", "Adding them as one was wrong."),
@@ -808,6 +832,7 @@ class RecordedMessagesTest {
             "conversation.output" to Call.ReadDetail(session, "c", DetailKind.Output),
             "conversation.diff" to Call.ReadDetail(session, "edit", DetailKind.Diff, "src/lib.rs", "next"),
             "conversation.image" to Call.ReadDetail(session, "image", DetailKind.Image),
+            "conversation.image picture" to Call.ReadDetail(session, "answer", DetailKind.Image, picture = "3f1c9a7be0d24c58"),
             "conversation.send_image" to Call.SendImage(session, "Look here", SendMode.Send, ImageAttachment("image.png", "aW1hZ2U=")),
             "conversation.send_images" to Call.SendImages(
                 session,
@@ -870,6 +895,11 @@ class RecordedMessagesTest {
                 "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Chat, "codex", null,
                 "Fix the invoice totals.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95",
                 model = "gpt-5.5-mini", account = "codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46",
+            ),
+            "session.start_attached" to Call.StartAttached(
+                "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", "claude", "acceptEdits",
+                "Why does the build fail?", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e96",
+                listOf(ImageAttachment("screen.png", "c2NyZWVu")), listOf("5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10"),
             ),
             "work.watch" to Call.WatchWork,
             "work.unwatch" to Call.UnwatchWork,

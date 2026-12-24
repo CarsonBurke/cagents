@@ -703,9 +703,8 @@ impl Cagents {
             } else if !runtime.session.is_unstarted() {
                 chat_draft_models.remove(card);
             }
-            // Prompts a confirmed update holds are saved to send on their
-            // own once the conversation reopens, not folded into its draft,
-            // as are those an earlier window saved, until they are sent.
+            // Prompts waiting for the conversation's next turn are saved to
+            // wait there again once it reopens, not folded into its draft.
             let holds = self.update_holds_turns(runtime.session.id);
             let held = runtime.update_held_prompts(holds);
             if !held.is_empty() {
@@ -1507,6 +1506,7 @@ impl Cagents {
         runtime.draft_model_chosen = model_chosen;
         runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
         runtime.unlisted_preference = unlisted;
+        self.draft_saved_queue(card);
         self.restore_saved_draft(card, &mut runtime);
         // Nothing runs, so there is nothing for the lifecycle to hydrate or
         // hibernate: the card is whole as it stands.
@@ -1914,6 +1914,11 @@ impl Cagents {
         } else if let Some(delivery) = delivery {
             runtime.await_draft_echo(DraftEcho::Repeat(delivery));
         }
+        // They were written before anything this window can send here, so
+        // they are queued before anything can be.
+        if let Some(held) = self.chat_ui.held_for_update.remove(&card) {
+            runtime.hold_update_prompts(held);
+        }
     }
 
     pub(in crate::app) fn shared_chat_has_local_work(&self, card: CardId) -> bool {
@@ -1928,6 +1933,7 @@ impl Cagents {
             runtime.closed_elsewhere
                 || runtime.has_unsent_words_or_attachments()
                 || !runtime.commands.unconfirmed().is_empty()
+                || !runtime.followups.is_empty()
                 || runtime.transition_blocker().is_some()
         }) || self
             .chat_ui
@@ -1944,6 +1950,11 @@ impl Cagents {
                 .unconfirmed
                 .get(&card)
                 .is_some_and(|messages| !messages.is_empty())
+            || self
+                .chat_ui
+                .held_for_update
+                .get(&card)
+                .is_some_and(|held| !held.is_empty())
     }
 
     /// Gives `to` the model and effort picked in `from`'s draft, when a shared
@@ -2018,7 +2029,11 @@ impl Cagents {
         self.chat_ui.phases.contains_key(&card)
             || self.chat_ui.parked.contains_key(&card)
             || runtime.is_some_and(|runtime| {
-                runtime.closed_elsewhere || runtime.transition_blocker().is_some()
+                runtime.closed_elsewhere
+                    // A pane that has not connected sends nothing: its queue is
+                    // only saved text, which can move with the draft.
+                    || (!runtime.followups.is_empty() && !runtime.awaiting_admission())
+                    || runtime.transition_blocker().is_some()
             })
     }
 

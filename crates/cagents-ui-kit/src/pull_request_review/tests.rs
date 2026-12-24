@@ -433,7 +433,7 @@ async fn remote_head_change_between_viewed_chunks_keeps_progress_and_refuses_the
                     _ => panic!("unexpected viewed operation receipt: {action:?}"),
                 }
                 assert_eq!(state.context.as_ref(), Some(&original_context));
-                assert!(!state.viewed_cancellation.is_cancelled());
+                assert!(!state.viewed.is_cancelled());
             }
         }
         assert_eq!((completions, summaries), (4, 1));
@@ -2641,11 +2641,8 @@ fn a_file_toggle_is_optimistic_and_settles_on_success() {
     drop(state.update(Action::ToggleViewed(path("a.rs"))));
     assert!(state.files[0].viewed);
     assert_eq!(state.files[0].sync, ViewedSync::Pending);
-    drop(state.update(Action::ViewedApplied {
-        authority_revision: state.authority_revision,
-        generation: state.generation,
-        results: vec![(path("a.rs"), true, ViewedOutcome::Applied)],
-    }));
+    let answer = viewed_answer(&state, vec![(path("a.rs"), true, ViewedOutcome::Applied)]);
+    drop(state.update(answer));
     assert_eq!(state.files[0].sync, ViewedSync::Settled);
     assert!(state.notice.is_none());
     assert!(api.viewed.lock().unwrap().is_empty(), "the task never ran");
@@ -2675,17 +2672,16 @@ fn a_mark_changed_while_it_is_sent_ends_as_last_pressed() {
             assert_eq!(state.files[0].sync, ViewedSync::Pending);
         }
         let case = format!("{presses} presses, {outcome:?}");
-        let answer = |viewed, outcome| Action::ViewedApplied {
-            authority_revision: state.authority_revision,
-            generation: state.generation,
-            results: vec![(path("a.rs"), viewed, outcome)],
+        let answer = |state: &State, viewed, outcome| {
+            viewed_answer(state, vec![(path("a.rs"), viewed, outcome)])
         };
-        let (first, second) = (answer(true, outcome), answer(false, applied()));
+        let first = answer(&state, true, outcome);
         drop(state.update(first));
         assert_eq!(state.files[0].viewed, presses % 2 == 1, "{case}");
         assert_eq!(state.files[0].sync, sync, "{case}");
         assert!(state.notice.is_none(), "{case}");
         if sync == ViewedSync::Pending {
+            let second = answer(&state, false, applied());
             drop(state.update(second));
             assert!(!state.files[0].viewed, "{case}");
             assert_eq!(state.files[0].sync, ViewedSync::Settled, "{case}");
@@ -2701,9 +2697,9 @@ fn viewed_marks_and_queued_toggles_do_not_cross_a_refreshed_head() {
         loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
     );
     let queued = state.fenced(Action::ToggleViewed(path("a.rs")));
-    let previous_revision = state.authority_revision;
     drop(state.update(Action::ToggleViewed(path("a.rs"))));
     assert_eq!(state.files[0].sync, ViewedSync::Pending);
+    let answer = viewed_answer(&state, vec![(path("a.rs"), true, ViewedOutcome::Applied)]);
     let mut next = loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]);
     next.context.head_oid = "d".repeat(40);
     next.range.head = Oid::parse("d".repeat(40)).unwrap();
@@ -2711,11 +2707,7 @@ fn viewed_marks_and_queued_toggles_do_not_cross_a_refreshed_head() {
     assert!(!state.files[0].viewed);
     assert_eq!(state.files[0].sync, ViewedSync::Settled);
     drop(state.update(queued));
-    drop(state.update(Action::ViewedApplied {
-        generation: state.generation,
-        authority_revision: previous_revision,
-        results: vec![(path("a.rs"), true, ViewedOutcome::Applied)],
-    }));
+    drop(state.update(answer));
     assert!(!state.files[0].viewed);
     assert_eq!(state.files[0].sync, ViewedSync::Settled);
 }
@@ -2735,10 +2727,9 @@ fn a_refused_mark_reverts_and_an_unknown_one_stands_unverified() {
     );
     drop(state.update(Action::ToggleViewed(path("a.rs"))));
     drop(state.update(Action::ToggleViewed(path("b.rs"))));
-    drop(state.update(Action::ViewedApplied {
-        authority_revision: state.authority_revision,
-        generation: state.generation,
-        results: vec![
+    let answer = viewed_answer(
+        &state,
+        vec![
             (
                 path("a.rs"),
                 true,
@@ -2750,7 +2741,8 @@ fn a_refused_mark_reverts_and_an_unknown_one_stands_unverified() {
                 ViewedOutcome::Unknown("Connection lost.".into()),
             ),
         ],
-    }));
+    );
+    drop(state.update(answer));
     assert!(!state.files[0].viewed);
     assert_eq!(state.files[0].sync, ViewedSync::Settled);
     assert!(state.files[1].viewed);
@@ -2818,11 +2810,8 @@ fn refresh_started_before_a_viewed_ack_cannot_undo_that_outcome() {
         open_with(&mut state, snapshot.clone());
         drop(state.update(Action::Refresh));
         drop(state.update(Action::ToggleViewed(path("a.rs"))));
-        drop(state.update(Action::ViewedApplied {
-            generation: state.generation,
-            authority_revision: state.authority_revision,
-            results: vec![(path("a.rs"), requested, outcome)],
-        }));
+        let answer = viewed_answer(&state, vec![(path("a.rs"), requested, outcome)]);
+        drop(state.update(answer));
         finish_load(&mut state, snapshot.clone());
         assert_eq!(
             (state.files[0].viewed, state.files[0].sync),
@@ -2978,6 +2967,7 @@ fn a_stale_load_or_mark_for_another_target_is_dropped() {
     drop(state.update(Action::Open(target(1))));
     let generation = state.generation;
     let load = state.load_generation;
+    let answer = viewed_answer(&state, vec![(path("a.rs"), true, ViewedOutcome::Applied)]);
     drop(state.update(Action::Close));
     assert_eq!(
         state.take_effects().last(),
@@ -2994,12 +2984,81 @@ fn a_stale_load_or_mark_for_another_target_is_dropped() {
     assert!(state.files.is_empty());
     assert_eq!(state.load, LoadState::Idle);
     drop(state.update(Action::Open(target(2))));
-    drop(state.update(Action::ViewedApplied {
-        authority_revision: state.authority_revision,
-        generation,
-        results: vec![(path("a.rs"), true, ViewedOutcome::Applied)],
-    }));
+    drop(state.update(answer));
+    assert!(state.viewed_after_load.is_empty());
     assert_eq!(state.load, LoadState::Loading);
+}
+
+/// Neither opening another pull request nor closing the card keeps the last
+/// press from reaching GitHub.
+#[tokio::test]
+async fn the_last_viewed_press_is_sent_after_leaving() {
+    use cosmic::iced::futures::StreamExt;
+    for closed in [false, true] {
+        let (_dir, mut state, api) = viewed_folder_fixture(true);
+        let name = "folder/file-000.rs";
+        let sending = state.update(Action::ToggleViewed(path(name)));
+        drop(state.update(Action::ToggleViewed(path(name))));
+        if closed {
+            drop(state);
+        } else {
+            drop(state.update(Action::Open(target(2))));
+        }
+        let mut stream = iced::runtime::task::into_stream(sending).unwrap();
+        while stream.next().await.is_some() {}
+        assert_eq!(
+            *api.viewed.lock().unwrap(),
+            [(name.to_owned(), true), (name.to_owned(), false)],
+            "closed: {closed}"
+        );
+    }
+}
+
+/// A read that started before GitHub answered doesn't undo a mark made before
+/// leaving, and one still on its way shows as such.
+#[test]
+fn a_review_opened_again_shows_the_marks_still_on_their_way() {
+    let (mut state, _) = state();
+    let snapshot = loaded(
+        vec![
+            entry("a.rs", ChangeKind::Modified),
+            entry("b.rs", ChangeKind::Modified),
+        ],
+        vec![remote_file("a.rs", false), remote_file("b.rs", false)],
+    );
+    open_with(&mut state, snapshot.clone());
+    drop(state.update(Action::ToggleViewed(path("a.rs"))));
+    drop(state.update(Action::ToggleViewed(path("b.rs"))));
+    drop(state.update(Action::Open(target(2))));
+    drop(state.update(Action::Open(target(1))));
+    let answer = viewed_answer(&state, vec![(path("a.rs"), true, ViewedOutcome::Applied)]);
+    drop(state.update(answer));
+    finish_load(&mut state, snapshot);
+    let marks = |state: &State| {
+        state
+            .files
+            .iter()
+            .map(|file| (file.viewed, file.sync))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        marks(&state),
+        [(true, ViewedSync::Settled), (true, ViewedSync::Pending)]
+    );
+    let answer = viewed_answer(
+        &state,
+        vec![(
+            path("b.rs"),
+            true,
+            ViewedOutcome::NotApplied("GitHub refused.".into()),
+        )],
+    );
+    drop(state.update(answer));
+    assert_eq!(
+        marks(&state),
+        [(true, ViewedSync::Settled), (false, ViewedSync::Settled)]
+    );
+    assert!(state.notice.is_some());
 }
 
 #[test]

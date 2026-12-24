@@ -74,9 +74,7 @@ impl Cagents {
             .pull_request_url(target.pull_request.number);
         let message = format!("{about}\n\n{text}");
         let open = |card: &CardState| match &card.kind {
-            CardKind::Chat(session)
-                if card.existence.is_open() && self.takes_messages(card.id) =>
-            {
+            CardKind::Chat(session) if card.existence.is_open() && self.takes_messages(card.id) => {
                 Some((card.id, session.clone()))
             }
             _ => None,
@@ -174,6 +172,9 @@ mod tests {
     use super::*;
     use crate::app::tests::pull_request_test_app;
     use crate::pull_request_review::test_support as review;
+    use crate::work::{
+        ConversationPullRequest, ConversationPullRequests, Relation, TranscriptCoverage,
+    };
 
     const ABOUT: &str = "https://github.com/o/r/pull/7";
 
@@ -256,6 +257,49 @@ mod tests {
         drop(app.put_in_agents_chat(card, ask, &workers));
         let runtime = chat_runtime(&app, maker);
         assert_eq!(runtime.composer.text().trim_end(), asked);
+    }
+
+    /// The daemon records who wrote a pull request; this window also knows
+    /// whose folder has its branch checked out.
+    #[test]
+    fn a_question_waits_in_the_chat_that_has_the_branch_checked_out() {
+        let (mut app, card, ask) = asking("Why two reads?");
+        let folder = tempfile::tempdir().unwrap();
+        let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
+        let maker = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("maker"));
+        for (chat, current_branch) in [(other, false), (maker, true)] {
+            let listed = ConversationPullRequests {
+                issues: Vec::new(),
+                generated_at_unix_ms: crate::sidebar::now_ms(),
+                repository: Some(ask.target.repository.clone()),
+                pull_requests: vec![ConversationPullRequest {
+                    repository: ask.target.repository.clone(),
+                    number: 7,
+                    url: ABOUT.into(),
+                    relation: Relation::Mentioned,
+                    current_branch,
+                    pull_request: None,
+                    observed_at_unix_ms: None,
+                    diff: None,
+                    checks: Vec::new(),
+                    changed_files: None,
+                }],
+                transcript: TranscriptCoverage::Complete,
+                forge_error: None,
+                worktrees: Vec::new(),
+            };
+            let chat = session(&app, chat);
+            assert!(app.pull_request_memory.remember(chat, &listed));
+        }
+        drop(app.workspace.focus(card));
+        drop(app.put_in_agents_chat(card, ask, &[TerminalId::new()]));
+
+        assert_eq!(
+            chat_runtime(&app, maker).composer.text().trim_end(),
+            format!("{ABOUT}\n\nWhy two reads?")
+        );
+        assert_eq!(chat_runtime(&app, other).composer.text().trim(), "");
+        assert_eq!(chats(&app), 2);
     }
 
     /// Only the person's words and the address go in the chat: the title and

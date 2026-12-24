@@ -218,16 +218,16 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Unreadable => "Couldn't read this profile's cookies. Check that its folder is readable and the browser isn't mid-update, then retry.",
-            Self::Busy => "The browser kept changing its cookies while they were read. Wait a moment or close the browser, then retry.",
+            Self::Unreadable => "Couldn't read this profile's cookies. Check that its folder is readable and the browser isn't mid-update, then try again.",
+            Self::Busy => "The browser kept changing its cookies while they were read. Wait a moment or close the browser, then try again.",
             Self::UnsupportedSchema => "This profile stores cookies in a format this app doesn't recognize yet, possibly from a newer browser version. No cookies were imported from it.",
             Self::UnsupportedEncryption => "This browser encrypts its cookies in a way this app can't read yet. No cookies were imported from it.",
-            Self::Damaged => "This profile's cookie file is damaged or isn't a cookie database. Open the browser once so it can repair it, then retry.",
+            Self::Damaged => "This profile's cookie file is damaged or isn't a cookie database. Open the browser once so it can repair it, then try again.",
             Self::TooLarge => "This profile is too large to import.",
-            Self::TooManySelected => "Too many cookies are selected from this profile. Select fewer sites, then retry.",
-            Self::KeyringDenied => "Your desktop keyring didn't allow access to this browser's cookie key. Unlock the keyring and allow access when asked, then retry.",
-            Self::KeyMissing => "Couldn't find this browser's cookie key. Check that your desktop keyring is running and unlocked, and that the browser has been opened at least once, then retry.",
-            Self::Decryption => "This profile's cookies were saved with a key your desktop keyring no longer has, so none were imported. Sign in again in that browser to save new cookies, then retry.",
+            Self::TooManySelected => "Too many cookies are selected from this profile. Select fewer sites, then try again.",
+            Self::KeyringDenied => "Your desktop keyring didn't allow access to this browser's cookie key. Unlock the keyring and allow access when asked, then try again.",
+            Self::KeyMissing => "Couldn't find this browser's cookie key. Check that your desktop keyring is running and unlocked, and that the browser has been opened at least once, then try again.",
+            Self::Decryption => "This profile's cookies were saved with a key your desktop keyring no longer has, so none were imported. Sign in again in that browser to save new cookies, then try again.",
             Self::Cancelled => "The import was cancelled.",
         })
     }
