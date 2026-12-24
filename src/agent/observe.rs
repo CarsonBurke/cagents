@@ -984,12 +984,10 @@ mod tests {
 
     #[test]
     fn poisoned_account_refreshes_fresh_cached_state_and_preserves_its_gate() {
-        use std::os::unix::fs::PermissionsExt;
-
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("census-fixture");
         let marker = directory.path().join("queries");
-        std::fs::write(
+        crate::test_fixture::write_script(
             &script,
             r#"#!/bin/sh
 set -eu
@@ -1001,7 +999,6 @@ printf '%s\n' "$CAGENTS_OBSERVER_ROWS"
 "#,
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut process = process(directory.path(), script);
         process.launch.environment.extend([
             (
@@ -1098,8 +1095,6 @@ printf '%s\n' "$CAGENTS_OBSERVER_ROWS"
 
     #[test]
     fn unchanged_status_files_answer_without_listing_again() {
-        use std::os::unix::fs::PermissionsExt;
-
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("census-fixture");
         let marker = directory.path().join("queries");
@@ -1107,7 +1102,7 @@ printf '%s\n' "$CAGENTS_OBSERVER_ROWS"
         let arm = directory.path().join("rewrite-during-listing");
         // Lists the fixture row; while armed, also changes the process's
         // status file during the listing, as a CLI changing state would.
-        std::fs::write(
+        crate::test_fixture::write_script(
             &script,
             r#"#!/bin/sh
 set -eu
@@ -1120,7 +1115,6 @@ printf '%s\n' "$CAGENTS_OBSERVER_ROWS"
 "#,
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut process = process(directory.path(), script);
         let status = sessions.join(format!("{}.json", process.pid));
         process.launch.environment.extend([
@@ -1243,17 +1237,14 @@ printf '%s\n' "$CAGENTS_OBSERVER_ROWS"
 
     #[test]
     fn a_census_without_the_process_lists_again_at_the_next_check() {
-        use std::os::unix::fs::PermissionsExt;
-
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("census-fixture");
         let marker = directory.path().join("queries");
-        std::fs::write(
+        crate::test_fixture::write_script(
             &script,
             "#!/bin/sh\nprintf 'query\\n' >> \"$CAGENTS_OBSERVER_MARKER\"\nprintf '[]\\n'\n",
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut process = process(directory.path(), script);
         process.launch.environment.insert(
             "CAGENTS_OBSERVER_MARKER".into(),

@@ -4780,6 +4780,38 @@ fn agent_process_edges_wake_even_when_the_activity_scalar_is_unchanged() {
     worker.run();
 }
 
+/// Whoever hears that an agent arrived reads its process at once, to tell
+/// later whether it exited or only left the foreground.
+#[test]
+fn an_agents_process_is_published_before_its_activity() {
+    let (mut worker, _events) = capture_worker();
+    let published = Arc::clone(&worker.published);
+    let (held, holds) = crossbeam_channel::bounded(1);
+    let reader = std::thread::spawn(move || {
+        // No event leaves the worker while this is held.
+        let _observer = published.event_observer.lock().unwrap();
+        held.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while published.agent_process.lock().unwrap().is_none() {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    });
+    holds.recv().unwrap();
+    worker.adopt_agent_process(Some(AgentProcess {
+        pid: 1,
+        start: 2,
+        provider: crate::agent::Provider::Claude,
+        launch: worker.launch.clone(),
+        recovery: worker.launch.clone(),
+    }));
+    assert!(reader.join().unwrap());
+    worker.run();
+}
+
 #[test]
 fn foreground_sampling_discovers_shell_exec_without_a_process_group_change() {
     let directory = tempdir().unwrap();

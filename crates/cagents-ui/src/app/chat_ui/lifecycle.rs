@@ -1326,12 +1326,7 @@ impl Cagents {
         let update = self
             .workspace
             .add_card(
-                WorkspaceCard::new(
-                    card_id,
-                    initial_title,
-                    CardWidth::Fraction(card.width_fraction),
-                )
-                .expect("new chat card is valid"),
+                WorkspaceCard::from_saved(card_id, &initial_title, card.width_fraction),
                 index,
                 true,
             )
@@ -1877,6 +1872,7 @@ impl Cagents {
     /// conversation's first message, once.
     pub(in crate::app) fn restore_saved_draft(&mut self, card: CardId, runtime: &mut Runtime) {
         runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
+        self.restore_unsent_answers(runtime);
         if let Some(messages) = self.chat_ui.unconfirmed.remove(&card) {
             runtime.commands.restore_unconfirmed(messages);
         }
