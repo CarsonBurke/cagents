@@ -1831,7 +1831,8 @@ impl Registry {
                 SkipReason::MissedDeadline
             }),
             diagnostic: Some(format!(
-                "Every time it was due before {} ({}) was skipped.",
+                "Skipped every time it was due from {} until {} ({}), its next.",
+                expected.local.replacen('T', " ", 1),
                 next.local.replacen('T', " ", 1),
                 automation
                     .definition
@@ -1942,7 +1943,7 @@ impl Registry {
                 .when
                 .outlives_interruption();
         if interrupted_owned {
-            automation.blocked = Some("Its last run was cut off, and its agent may still be at work. End the run's chat, then enable the automation again.".into());
+            automation.blocked = Some("Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again.".into());
             automation.enabled = false;
             automation.next = None;
             // Keep the exact firing as the unresolved owner even though its

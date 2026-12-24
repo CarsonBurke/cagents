@@ -628,7 +628,10 @@ fn coalesced_skips_keep_one_history_identity_and_show_the_range_in_detail() {
                 crate::automations::HISTORY_RETAINED_ROWS,
                 crate::automations::REMOVED_HISTORY_RETENTION_DAYS,
             ));
-            assert!(buttons(&state, width).contains(&(row.clone(), true)));
+            assert!(buttons(&state, width).contains(&(
+                format!("{row}. {}", crate::automations::SkipReason::Capacity.why()),
+                true
+            )));
             assert!(buttons(&state, width).contains(&("Older runs".to_owned(), true)));
         }
         let Some(Effect::Request {
@@ -2250,7 +2253,7 @@ fn run_details_name_the_folder_the_agent_worked_in_and_how_long_it_took() {
     };
     let outline = Outline::of(&state, 900.0, 700.0);
     let facts = |part: &str| outline.texts.iter().any(|(text, _)| text.contains(part));
-    assert!(facts("Took 14 min") && facts("/work/item"));
+    assert!(facts(" after 14 min") && facts("/work/item"));
     outline.text("The agent finished without a final message.");
 }
 

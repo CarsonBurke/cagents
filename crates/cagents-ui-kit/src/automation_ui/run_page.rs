@@ -31,46 +31,61 @@ impl State {
         if let Err(Some(reason)) = run_agent_for_open(run) {
             page.push(crate::design::caption(reason).into());
         }
+        // One that moved to another account says so among its reasons.
+        if firing
+            .account
+            .as_ref()
+            .is_some_and(|on| on.instead_of.is_none())
+            && let Some(on) = firing.describe_account(|id| self.account_name(id))
+        {
+            page.push(crate::design::caption(on).into());
+        }
         page.extend(self.run_reasons(run));
         page.extend(self.run_answer(run));
         page
     }
 
-    /// What started the run, when it ran and for how long, on which account
-    /// and where.
+    /// What started the run, when it ran and for how long, and where.
     fn run_facts(&self, run: &RunDetail, calendar: &Calendar) -> String {
         let firing = &run.firing;
         let mut facts = vec![run_origin(firing, calendar)];
         if let Some(started) = firing.started_ms {
             facts.push(format!("Started {}", moment(calendar, started)));
             if let Some(finished) = firing.finished_ms {
-                facts.push(format!("Took {}", took(finished.saturating_sub(started))));
+                // One that was cut off or cancelled is dated by when cagents
+                // learned of it, which says nothing of how long it worked.
+                facts.push(match firing.state {
+                    FiringState::Succeeded | FiringState::Failed => format!(
+                        "Finished {} after {}",
+                        moment(calendar, finished),
+                        took(finished.saturating_sub(started))
+                    ),
+                    _ => format!("Ended {}", moment(calendar, finished)),
+                });
             }
         } else if firing.awaits_start() {
             facts.push(format!(
                 "Waiting since {}",
                 moment(calendar, firing.created_ms)
             ));
-        } else if firing.state != FiringState::Skipped {
+        } else {
+            // One on a schedule is known by the time it was due.
+            if !matches!(firing.trigger, Trigger::Scheduled { .. }) {
+                facts.push(format!("Requested {}", moment(calendar, firing.created_ms)));
+            }
             facts.extend(
                 firing
                     .finished_ms
+                    .filter(|_| firing.state != FiringState::Skipped)
                     .map(|finished| format!("Ended {}", moment(calendar, finished))),
             );
-        } else if !matches!(firing.trigger, Trigger::Scheduled { .. }) {
-            // One on a schedule is known by the time it was due.
-            facts.push(moment(calendar, firing.created_ms));
-        }
-        // One it moved to is told of in full, beneath.
-        if let Some(on) = firing.account.as_ref().filter(|on| on.instead_of.is_none()) {
-            facts.push(self.account_name(&on.account));
         }
         // An item of the steward queue is worked on in its own worktree.
         let target = run
             .agent
             .as_ref()
             .map_or(&run.definition.agent.target, |agent| &agent.spec.target);
-        facts.push(crate::ui_controls::display_path(&target.directory));
+        facts.push(crate::ui_controls::display_path(&target.directory).into_owned());
         facts.join(" · ")
     }
 
