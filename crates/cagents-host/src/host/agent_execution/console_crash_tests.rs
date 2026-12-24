@@ -548,8 +548,15 @@ fn an_agent_that_moved_after_a_failed_turn_goes_on_through_a_killed_daemon() {
     assert_eq!(ended.state, State::Failed, "{ended:?}");
     fixture.last = Some(ended);
     fixture.prompts += 1;
-    let (original, _) = daemon.chat(fixture.agent);
+    let (original, handle) = daemon.chat(fixture.agent);
+    let left = handle.actor_identity().unwrap().record;
+    drop(handle);
     fixture.moves(&daemon);
+    // Whichever helper the next daemon happens to find first, this one claims
+    // nothing.
+    let proof = daemon.host.lock().unwrap().proof().clone();
+    let left = Handle::inspect_remote(&left, proof).unwrap().state;
+    assert!(left.close.exited && !left.owns_work, "{:?}", left.close);
     let (successor, handle) = daemon.chat(fixture.agent);
     let actor = handle.actor_identity().unwrap();
     drop(handle);
