@@ -838,20 +838,25 @@ impl DaemonImpact {
             })
     }
 
-    /// An idle approval can outlive new warnings about interrupting a turn,
-    /// and new background tasks an interruption would stop.
-    /// A separate choice to interrupt still has to show those warnings.
+    /// An idle approval can outlive a turn that starts, new warnings about
+    /// interrupting one, and new background tasks an interruption would stop.
+    /// A separate choice to interrupt still has to show them.
     pub(super) fn expands_interruption_warning(&self, observed: &Self) -> bool {
+        let works = |session: &SessionImpact| {
+            session.kind == SessionKind::NativeChat
+                && session.wait_reason() == Some(WaitReason::FinishingTurn)
+        };
         observed.sessions.iter().any(|current| {
             let previous = self
                 .sessions
                 .iter()
                 .find(|previous| previous.id == current.id && previous.kind == current.kind);
             current.disposition == Disposition::WaitsForIdle
-                && (current.reason.unconfirmed_agent_run()
-                    && !previous.is_some_and(|previous| {
-                        previous.reason.permits_agent_run_warning(&current.reason)
-                    })
+                && (works(current) && !previous.is_some_and(works)
+                    || current.reason.unconfirmed_agent_run()
+                        && !previous.is_some_and(|previous| {
+                            previous.reason.permits_agent_run_warning(&current.reason)
+                        })
                     || current.interrupted_subagents.iter().any(|task| {
                         !previous
                             .is_some_and(|previous| previous.interrupted_subagents.contains(task))

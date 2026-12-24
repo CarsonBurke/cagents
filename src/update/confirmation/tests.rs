@@ -219,15 +219,24 @@ fn a_confirmed_idle_wait_goes_on_when_a_reviewed_idle_chat_works_again() {
             delivering.clone(),
             Approval::Granted,
         );
+        let nonce = review.nonce.clone();
         review.observe(working.clone());
         assert_eq!(review.approval, Approval::Granted);
-        for current in [working.clone(), delivering] {
+        assert_ne!(
+            review.nonce, nonce,
+            "interrupting was offered without the turn"
+        );
+        for (current, starts) in [(working.clone(), true), (delivering, false)] {
             for approval in [Approval::Granted, Approval::Required] {
                 let mut review = Review::new(impact::Policy::WhenIdle, reviewed.clone(), approval);
                 let nonce = review.nonce.clone();
                 review.observe(current.clone());
                 assert_eq!(review.approval, approval);
-                assert_eq!(review.nonce == nonce, approval == Approval::Granted);
+                assert_eq!(
+                    review.nonce == nonce,
+                    approval == Approval::Granted && !starts,
+                    "interrupting was offered without the turn"
+                );
                 assert!(!review.can_finish_review(&review.preview));
                 // Its turn ends, and the update goes on as confirmed.
                 review.observe(reviewed.clone());
