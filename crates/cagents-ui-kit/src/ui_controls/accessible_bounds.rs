@@ -58,7 +58,7 @@ mod tests {
 
     use crate::ui_controls::{accessibility_probe::headless_renderer, fade_text, split_line};
 
-    fn nodes(element: &mut Element<'_, ()>, scrolled: f32) -> Vec<(Role, Rect)> {
+    fn accessible(element: &mut Element<'_, ()>, scrolled: f32) -> Vec<Node> {
         let renderer = headless_renderer();
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
@@ -74,10 +74,40 @@ mod tests {
                 mouse::Cursor::Unavailable,
             )
             .into();
-        nodes
+        nodes.into_iter().map(|(_, node)| node).collect()
+    }
+
+    fn nodes(element: &mut Element<'_, ()>, scrolled: f32) -> Vec<(Role, Rect)> {
+        accessible(element, scrolled)
             .into_iter()
-            .filter_map(|(_, node)| Some((node.role(), node.bounds()?)))
+            .filter_map(|node| Some((node.role(), node.bounds()?)))
             .collect()
+    }
+
+    /// A chat opens at its newest message, and its scroll bar says it is at
+    /// the bottom, as one that starts at the top says it is at the top.
+    #[test]
+    fn a_scroll_bar_says_how_far_down_it_is() {
+        let bar = |anchored_to_bottom: bool| {
+            let area = widget::scrollable(widget::text("Inner").height(Length::Fixed(300.0)))
+                .height(Length::Fixed(60.0));
+            let area = if anchored_to_bottom {
+                area.anchor_bottom()
+            } else {
+                area
+            };
+            let bar = accessible(&mut area.into(), 0.0)
+                .into_iter()
+                .find(|node| node.role() == Role::ScrollBar)
+                .expect("a scroll bar");
+            (
+                bar.min_numeric_value(),
+                bar.numeric_value(),
+                bar.max_numeric_value(),
+            )
+        };
+        assert_eq!(bar(false), (Some(0.0), Some(0.0), Some(100.0)));
+        assert_eq!(bar(true), (Some(0.0), Some(100.0), Some(100.0)));
     }
 
     /// In something scrolled by 30, whatever is in it reports itself 30

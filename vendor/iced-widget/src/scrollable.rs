@@ -1786,10 +1786,10 @@ where
                 .x
                 .iter()
                 .map(|s| {
-                    (window.width, content_bounds.width, state.offset_x, s)
+                    (window.width, content_bounds.width, translation.x, s)
                 })
                 .chain(scrollbars.y.iter().map(|s| {
-                    (window.height, content_bounds.height, state.offset_y, s)
+                    (window.height, content_bounds.height, translation.y, s)
                 }))
             {
                 let scrollbar_bounds = scrollbar.total_bounds;
@@ -1813,9 +1813,10 @@ where
                 // }
                 scrollbar_node
                     .set_controls(vec![A11yId::Widget(self.id.clone()).into()]);
+                scrollbar_node.set_min_numeric_value(0.0);
+                scrollbar_node.set_max_numeric_value(100.0);
                 scrollbar_node.set_numeric_value(
-                    100.0 * offset.absolute(window, content) as f64
-                        / (content - window) as f64,
+                    100.0 * offset as f64 / (content - window) as f64,
                 );
             }
         }

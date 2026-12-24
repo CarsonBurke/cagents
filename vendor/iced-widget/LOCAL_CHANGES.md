@@ -206,8 +206,9 @@ Pictures, sliders, checkboxes, togglers and a scrollable itself take the virtual
 offset off the bounds they report, as buttons already did, and a stack passes
 its own on to its children. Without this a screen reader or magnifier is sent
 to where they would be if nothing were scrolled. A scrollable also reports its
-scroll bar when its content is taller or wider than it, and how far along it is
-in percent; upstream compares the content with itself and never does. `iced-core`'s text and
-libcosmic's flex row do the same. Coverage:
+scroll bar when its content is taller or wider than it, and how far from the top
+or left it is, from 0 to 100, wherever it is anchored; upstream compares the
+content with itself and never does. `iced-core`'s text and libcosmic's flex row
+do the same. Coverage:
 `ui_controls::accessible_bounds::tests` in `crates/cagents-ui-kit`. Remove this
 when the pinned dependency does it.
