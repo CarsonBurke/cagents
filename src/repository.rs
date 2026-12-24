@@ -977,6 +977,21 @@ pub struct FileTreeEntry {
     /// Number of ancestors, for indentation in a flat virtualized list.
     pub depth: usize,
     pub directory: bool,
+    /// How many names at the end of `path` this row stands for: more than one
+    /// for a run of folders that [`build_change_tree`] put on one row.
+    names: usize,
+}
+
+impl FileTreeEntry {
+    /// What the row says: its own name, or the run of folders it stands for.
+    pub fn label(&self) -> String {
+        let path = self.path.display();
+        let start = path
+            .rmatch_indices('/')
+            .nth(self.names - 1)
+            .map_or(0, |(slash, _)| slash + 1);
+        path[start..].to_owned()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -991,6 +1006,24 @@ pub fn build_file_tree(paths: &[RepoPath]) -> Vec<FileTreeEntry> {
     build_file_tree_with_directories(paths, &[])
 }
 
+/// The tree of a list of changes: [`build_file_tree`], but a folder that holds
+/// nothing except one other folder shares that folder's row. A change deep in
+/// a repository then takes one folder row rather than one for every level.
+///
+/// The row's path is the innermost folder's, so folding it hides exactly what
+/// is listed beneath it.
+pub fn build_change_tree(paths: &[RepoPath]) -> Vec<FileTreeEntry> {
+    let mut rows = Vec::with_capacity(paths.len());
+    emit_file_tree(
+        &file_tree(paths, &[]),
+        &mut Vec::new(),
+        0,
+        FolderRuns::Joined,
+        &mut rows,
+    );
+    rows
+}
+
 /// Same tree as [`build_file_tree`], plus directory-only leaves that have no
 /// files listed yet. Used by shallow folder listings so collapsed trees can
 /// show a folder before its children have been read.
@@ -998,6 +1031,18 @@ pub fn build_file_tree_with_directories(
     files: &[RepoPath],
     directories: &[RepoPath],
 ) -> Vec<FileTreeEntry> {
+    let mut rows = Vec::with_capacity(files.len() + directories.len());
+    emit_file_tree(
+        &file_tree(files, directories),
+        &mut Vec::new(),
+        0,
+        FolderRuns::Separate,
+        &mut rows,
+    );
+    rows
+}
+
+fn file_tree(files: &[RepoPath], directories: &[RepoPath]) -> FileTreeNode {
     let mut root = FileTreeNode::default();
     for path in files {
         let mut node = &mut root;
@@ -1015,9 +1060,7 @@ pub fn build_file_tree_with_directories(
             node = node.children.entry(component.to_vec()).or_default();
         }
     }
-    let mut rows = Vec::with_capacity(files.len() + directories.len());
-    emit_file_tree(&root, &mut Vec::new(), 0, &mut rows);
-    rows
+    root
 }
 
 /// How a file browser orders names: ASCII letters without regard to case, and
@@ -1060,24 +1103,49 @@ pub fn natural_name_order(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
     }
 }
 
+/// Whether folders that hold only one another each take a row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FolderRuns {
+    Separate,
+    Joined,
+}
+
 fn emit_file_tree(
     node: &FileTreeNode,
     prefix: &mut Vec<u8>,
     depth: usize,
+    runs: FolderRuns,
     rows: &mut Vec<FileTreeEntry>,
 ) {
     let mut children: Vec<_> = node.children.iter().collect();
     children.sort_unstable_by(|(left, _), (right, _)| natural_name_order(left, right));
     for directory in [true, false] {
-        for &(name, child) in children
-            .iter()
-            .filter(|(_, child)| if directory { !child.file } else { child.file })
-        {
+        // A file replaced by a folder of its name, both in one list of
+        // changes, is both: a row for the file and a folder for the rest.
+        for &(name, mut child) in children.iter().filter(|(_, child)| {
+            if directory {
+                !child.file || !child.children.is_empty()
+            } else {
+                child.file
+            }
+        }) {
             let restore = prefix.len();
             if !prefix.is_empty() {
                 prefix.push(b'/');
             }
             prefix.extend_from_slice(name);
+            let mut names = 1;
+            if directory && runs == FolderRuns::Joined {
+                while child.children.len() == 1
+                    && let Some((name, only)) = child.children.first_key_value()
+                    && !only.file
+                {
+                    prefix.push(b'/');
+                    prefix.extend_from_slice(name);
+                    names += 1;
+                    child = only;
+                }
+            }
             // Every component came from an already validated `RepoPath`, so a
             // rejection here is impossible; skipping rather than panicking
             // keeps a future validation change from taking the tree down.
@@ -1086,10 +1154,11 @@ fn emit_file_tree(
                     path,
                     depth,
                     directory,
+                    names,
                 });
             }
             if directory {
-                emit_file_tree(child, prefix, depth + 1, rows);
+                emit_file_tree(child, prefix, depth + 1, runs, rows);
             }
             prefix.truncate(restore);
         }

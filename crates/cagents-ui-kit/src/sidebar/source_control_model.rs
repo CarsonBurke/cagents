@@ -285,7 +285,7 @@ impl ChangeGroup {
             .iter()
             .map(|row| row.entry.path.clone())
             .collect::<Vec<_>>();
-        let tree = file_rows(&paths);
+        let tree = change_rows(&paths);
         let mut path_order: Vec<usize> = (0..paths.len()).collect();
         path_order.sort_unstable_by(|left, right| paths[*left].cmp(&paths[*right]));
         Self {
@@ -638,7 +638,7 @@ impl BranchChangesModel {
             head: comparison.head,
             merge_base: comparison.merge_base,
             rows,
-            tree: file_rows(&paths),
+            tree: change_rows(&paths),
         }
     }
 }
@@ -809,8 +809,14 @@ pub enum FileTree {
     Deferred,
 }
 
+#[cfg(test)]
 pub(super) fn file_rows(paths: &[RepoPath]) -> Vec<FileRow> {
-    file_rows_from_tree(build_file_tree(paths))
+    file_rows_from_tree(crate::repository::build_file_tree(paths))
+}
+
+/// The rows of a list of changes; see [`build_change_tree`].
+pub(super) fn change_rows(paths: &[RepoPath]) -> Vec<FileRow> {
+    file_rows_from_tree(build_change_tree(paths))
 }
 
 pub(super) fn file_rows_from_listing(
@@ -839,7 +845,7 @@ pub(super) fn file_rows_from_tree(entries: Vec<crate::repository::FileTreeEntry>
             let chrome = FileRowChrome {
                 folded: fold(&entry.path.display()),
                 accessible_name: format!("Open {kind} {}", entry.path.display()).into_boxed_str(),
-                label: entry.path.file_name().into_owned().into_boxed_str(),
+                label: entry.label().into_boxed_str(),
             };
             FileRow {
                 path: entry.path,

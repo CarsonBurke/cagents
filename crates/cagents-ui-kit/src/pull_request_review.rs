@@ -34,7 +34,7 @@ use crate::{
     repository::{
         CancellationToken, ChangeKind, DiffBasis, DiffEntry, Oid, PullRequestFetch,
         PullRequestRange, RepoPath, RepositoryError, RepositoryService, ValidatedBranchName,
-        build_file_tree, line_change_counts,
+        build_change_tree, line_change_counts,
     },
     sidebar::{CheckStatus, FileListMode, WorktreePullRequestState, sidebar_button_style},
     ui_controls::{CheckState, Holds, Icon, field, icon_button},
@@ -4752,10 +4752,10 @@ fn tree_rows(files: &[ReviewFile]) -> Vec<Row> {
         .enumerate()
         .map(|(index, path)| (path, index))
         .collect();
-    build_file_tree(&paths)
+    build_change_tree(&paths)
         .into_iter()
         .map(|entry| Row {
-            label: entry.path.file_name().into_owned().into_boxed_str(),
+            label: entry.label().into_boxed_str(),
             file: if entry.directory {
                 None
             } else {
