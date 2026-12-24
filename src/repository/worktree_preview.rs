@@ -12,6 +12,8 @@ pub struct WorktreeRefs {
     refs: RefListing,
     remotes: Vec<RemoteRecord>,
     default_base: Option<BaseRevision>,
+    /// The local branches some worktree has checked out.
+    in_use: HashSet<String>,
 }
 
 /// What a request would create.
@@ -56,16 +58,81 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let default_base = self
             .default_worktree_base(&directory, &refs, &remotes, cancellation)
             .ok();
+        let in_use = match self.list_worktrees(&directory, cancellation) {
+            Ok(worktrees) => worktrees
+                .into_iter()
+                .filter_map(|worktree| {
+                    Some(worktree.branch?.strip_prefix("refs/heads/")?.to_owned())
+                })
+                .collect(),
+            Err(error) if cancellation.is_cancelled() => return Err(error),
+            Err(error) => {
+                tracing::debug!(%error, "the branches in use could not be read");
+                HashSet::new()
+            }
+        };
         Ok(WorktreeRefs {
             directory,
             refs,
             remotes,
             default_base,
+            in_use,
         })
     }
 }
 
 impl WorktreeRefs {
+    /// Up to `limit` branches to check out that `typed` could mean, the best
+    /// match first, or none once it is one's whole name. One a worktree has
+    /// checked out isn't among them, as no second worktree can have it.
+    pub fn checkouts_like(&self, typed: &str, limit: usize) -> Vec<String> {
+        let here: HashSet<&str> = self.local_names().collect();
+        // The plain name of a remote branch makes a local one that tracks it.
+        let mut elsewhere: HashMap<&str, usize> = HashMap::new();
+        for reference in &self.refs.remote {
+            if let Some((_, name)) = configured_remote_branch(reference, &self.remotes)
+                && !here.contains(name)
+            {
+                *elsewhere.entry(name).or_default() += 1;
+            }
+        }
+        let remote = self.refs.remote.iter().filter_map(|reference| {
+            let (_, name) = configured_remote_branch(reference, &self.remotes)?;
+            match elsewhere.get(name)? {
+                1 => Some(name),
+                // It takes the remote's name to say which is meant.
+                _ => Some(reference.name.short_name()),
+            }
+        });
+        let local = self
+            .local_names()
+            .filter(|name| !self.in_use.contains(*name));
+        // A typed name that exists needs no completing, in use or not.
+        if here.contains(typed.trim()) {
+            return Vec::new();
+        }
+        like(typed, local.chain(remote), limit)
+    }
+
+    /// Up to `limit` branches to start from that `typed` could mean, the best
+    /// match first, or none once it is one's whole name.
+    pub fn bases_like(&self, typed: &str, limit: usize) -> Vec<String> {
+        let remote = self
+            .refs
+            .remote
+            .iter()
+            .filter(|reference| configured_remote_branch(reference, &self.remotes).is_some())
+            .map(|reference| reference.name.short_name());
+        like(typed, self.local_names().chain(remote), limit)
+    }
+
+    fn local_names(&self) -> impl Iterator<Item = &str> {
+        self.refs
+            .local
+            .iter()
+            .filter_map(|local| local.name.as_str().strip_prefix("refs/heads/"))
+    }
+
     /// What `input` and `base`, as typed, would create, or `None` where only
     /// the request itself can say or refuses.
     pub fn outcome(&self, input: &str, base: &str) -> Option<WorktreeOutcome> {
@@ -186,6 +253,36 @@ impl WorktreeRefs {
     }
 }
 
+/// The names that hold `typed`, as [`crate::search_match`] ranks them, and the
+/// shorter one first among equals.
+fn like<'a>(typed: &str, names: impl Iterator<Item = &'a str>, limit: usize) -> Vec<String> {
+    let typed = typed.trim().to_lowercase();
+    if typed.is_empty() {
+        return Vec::new();
+    }
+    let query = crate::search_match::PreparedQuery::new(&typed);
+    let mut found = Vec::new();
+    for name in names {
+        let folded = name.to_lowercase();
+        if folded == typed {
+            return Vec::new();
+        }
+        // Letters scattered over a long name are no match worth offering
+        // someone who is most likely typing a new one.
+        if query.contiguous_range(&folded).is_some()
+            && let Some(score) = query.score(&folded)
+        {
+            found.push((score, name.len(), name));
+        }
+    }
+    found.sort_unstable();
+    found.truncate(limit);
+    found
+        .into_iter()
+        .map(|(.., name)| name.to_owned())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -279,6 +376,43 @@ mod tests {
                 .unwrap(),
             (1, 2)
         );
+    }
+
+    #[test]
+    fn typing_finds_the_branches_it_could_mean() {
+        let root = tempfile::tempdir().unwrap();
+        let clone = clone(root.path());
+        let git = service();
+        let token = CancellationToken::new();
+        for branch in ["fix/login", "fix/login-form", "topic/login", "Login"] {
+            test_fixture::git::git(&clone, &["branch", branch]);
+        }
+        test_fixture::git::git(
+            &clone,
+            &["worktree", "add", "-q", "../taken", "fix/login-form"],
+        );
+        let refs = git.worktree_refs(&clone, &token).unwrap();
+
+        // `main` and `fix/login-form` are checked out already.
+        assert_eq!(refs.checkouts_like("ma", 9), [""; 0]);
+        assert_eq!(
+            refs.checkouts_like("logi", 9),
+            ["Login", "fix/login", "topic/login"]
+        );
+        assert_eq!(refs.checkouts_like("logi", 1), ["Login"]);
+        // Only on the remote, by the name it gets here.
+        assert_eq!(refs.checkouts_like("the", 9), ["theirs"]);
+        for whole in ["fix/login", "fix/login-form", "theirs", " ", "fxlg"] {
+            assert_eq!(refs.checkouts_like(whole, 9), [""; 0], "{whole:?}");
+        }
+
+        // Anything can be started from.
+        assert_eq!(refs.bases_like("mai", 9), ["main", "origin/main"]);
+        assert_eq!(
+            refs.bases_like("origin/", 9),
+            ["origin/main", "origin/theirs"]
+        );
+        assert_eq!(refs.bases_like("main", 9), [""; 0]);
     }
 
     #[test]

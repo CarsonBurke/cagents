@@ -2539,6 +2539,14 @@ impl Cagents {
                 }
                 self.compare_worktree_base()
             }
+            Message::PickWorktreeBranch(field, name) => {
+                let picked = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, |dialog| dialog.pick_branch(field, name));
+                Task::batch([picked, self.compare_worktree_base()])
+            }
             Message::WorktreeRefsLoaded {
                 project_id,
                 repository,
