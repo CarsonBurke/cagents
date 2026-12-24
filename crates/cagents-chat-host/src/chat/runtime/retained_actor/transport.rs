@@ -1816,8 +1816,8 @@ impl RemoteActor {
         // Keep this channel through installation. EOF before commit asks the
         // helper to clean its still-private actor and every descendant. One
         // that dies ends the wait by closing it; the time is for reading the
-        // longest transcript from a slow disk.
-        let timeout = Duration::from_secs(120);
+        // longest transcript from a slow disk, within what a window waits.
+        let timeout = Duration::from_secs(60);
         #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
         let timeout = owner
             .observed
