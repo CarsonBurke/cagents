@@ -71,10 +71,13 @@ fi
 printf 'open existing %s\\n' "$1" >>"$CALLS"
 ''')
 
-    def launch(self, version):
+    def prepare(self, version):
         (self.appdir / "VERSION").write_text(version + "\n")
         (self.appdir / f"cagents-{version}-x86_64-unknown-linux-gnu.tar.gz").touch()
         (self.appdir / "SHA256SUMS").touch()
+
+    def launch(self, version):
+        self.prepare(version)
         return subprocess.run(
             [self.appdir / "AppRun"], env=self.environment, capture_output=True, text=True, timeout=10,
         )
@@ -83,6 +86,63 @@ printf 'open existing %s\\n' "$1" >>"$CALLS"
         for _ in range(2):
             result = self.launch("9.10.0")
             self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), [
+            "stage 9.10.0 from -", "open installed ui", "open installed ui",
+        ])
+
+    def desktop(self, *tools):
+        """A session without a terminal whose dialog tools record their words."""
+        stubs = self.root / "stubs"
+        stubs.mkdir()
+        for tool in ("zenity", "kdialog", "notify-send", "gdbus"):
+            shown = f"printf '{tool} %s\\n' \"$*\" >>\"$CALLS\"" if tool in tools else "exit 5"
+            self.executable(stubs / tool, f"#!/bin/sh\n{shown}\n")
+        self.environment |= {"PATH": f"{stubs}:/usr/bin:/bin", "WAYLAND_DISPLAY": "wayland-test"}
+
+    def test_first_install_says_so_and_hides_the_words_for_an_update(self):
+        self.desktop("notify-send")
+        installer = self.appdir / "install.sh"
+        self.executable(installer, installer.read_text() + "echo 'Staged; existing windows were preserved'\n")
+        result = self.launch("9.10.0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "Installing cagents 9.10.0. It opens when that's done.\n")
+        calls = self.log.read_text().splitlines()
+        self.assertTrue(calls[0].startswith("notify-send "), calls)
+        self.assertIn("Installing cagents 9.10.0", calls[0])
+        self.assertEqual(calls[1:], ["stage 9.10.0 from -", "open installed ui"])
+
+    def test_a_failed_install_is_shown_where_nobody_sees_a_terminal(self):
+        self.desktop("zenity", "notify-send")
+        self.executable(
+            self.appdir / "install.sh",
+            "#!/bin/sh\necho 'a note' >&2\necho 'install.sh: not enough disk space' >&2\nexit 1\n",
+        )
+        result = self.launch("9.10.0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("a note\ncagents AppImage: install.sh: not enough disk space\n", result.stderr)
+        self.assertIn("zenity --error", self.log.read_text())
+        self.assertIn("not enough disk space", self.log.read_text())
+
+    def test_a_failure_without_a_dialog_becomes_a_notification(self):
+        self.desktop("notify-send")
+        self.installed("9.9.10")
+        self.prefix.chmod(0o775)
+        self.assertEqual(self.launch("9.10.0").returncode, 1)
+        self.assertRegex(self.log.read_text(), "^notify-send .*not privately owned")
+
+    def test_a_second_double_click_waits_and_opens_the_same_install(self):
+        installer = self.appdir / "install.sh"
+        self.executable(installer, installer.read_text().replace("mkdir -p", "sleep 1\nmkdir -p", 1))
+        self.prepare("9.10.0")
+        launches = [
+            subprocess.Popen([self.appdir / "AppRun"], env=self.environment,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for _ in range(2)
+        ]
+        for launch in launches:
+            _, stderr = launch.communicate(timeout=20)
+            self.assertEqual(launch.returncode, 0, stderr)
         self.assertEqual(self.log.read_text().splitlines(), [
             "stage 9.10.0 from -", "open installed ui", "open installed ui",
         ])
