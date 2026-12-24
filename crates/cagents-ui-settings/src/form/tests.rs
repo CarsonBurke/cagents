@@ -235,6 +235,31 @@ fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
             "Font must be at most 128 bytes.",
         ),
         (
+            SettingsField::EditorFontSize,
+            "100",
+            "Font size must be 8–40, or empty to follow the terminal.",
+        ),
+        (
+            SettingsField::EditorFontSize,
+            "big",
+            "Font size must be 8–40, or empty to follow the terminal.",
+        ),
+        (
+            SettingsField::EditorFontFamily,
+            long_family.as_str(),
+            "Font must be at most 128 bytes.",
+        ),
+        (
+            SettingsField::BrowserSearchUrl,
+            "https://example.com/search",
+            "Enter a web address with {query} where the search words go.",
+        ),
+        (
+            SettingsField::BrowserSearchUrl,
+            "file:///{query}",
+            "Enter a web address with {query} where the search words go.",
+        ),
+        (
             SettingsField::ManagedWorktreeDirectory,
             " ",
             "Enter a folder for worktrees.",
