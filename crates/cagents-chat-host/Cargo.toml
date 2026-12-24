@@ -36,6 +36,7 @@ image = { workspace = true, features = ["png", "jpeg", "gif", "webp"] }
 croner = { workspace = true, features = ["jiff"] }
 jiff.workspace = true
 libc.workspace = true
+memchr.workspace = true
 percent-encoding = "2.3"
 postcard = { workspace = true, features = ["use-std"] }
 rusqlite = { workspace = true, features = ["bundled"] }

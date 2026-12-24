@@ -3835,6 +3835,7 @@ mod blocked_calls;
 mod events;
 mod history;
 mod history_branches;
+mod history_scan;
 #[cfg(test)]
 mod history_tests;
 mod login;
