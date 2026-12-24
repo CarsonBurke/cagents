@@ -3269,7 +3269,7 @@ fn native_fixed_chords_refuse_conflicting_actions_by_name() {
         (copy.to_owned(), "Copy terminal selection"),
         (
             format!("{primary}+Shift+S"),
-            "Stage / unstage selected lines",
+            "Stage / unstage the open file",
         ),
     ] {
         let mut settings = AppSettings::default();

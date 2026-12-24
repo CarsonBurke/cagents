@@ -15250,10 +15250,10 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
     let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
     runtime.source_surface = SourceSurface::Diff;
     let renderer = headless_renderer();
-    for width in [320.0_f32, 400.0, 719.0, 720.0, 1200.0] {
+    for width in [320.0_f32, 400.0, 879.0, 880.0, 1200.0] {
         let review = DiffReview {
             stepper: Some(FileStepper {
-                position: "2 of 5 unstaged".into(),
+                position: "1024 of 2048 conflicts".into(),
                 description: "File 2 of 5 unstaged".into(),
                 previous: Some(RepositoryAction::RetryDiff { card }),
                 next: Some(RepositoryAction::RetryDiff { card }),
@@ -15262,7 +15262,12 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
             }),
             action: Some(ReviewAction {
                 label: "Stage file",
-                labels: &["Stage file"],
+                labels: &[
+                    "Stage file",
+                    "Save and stage",
+                    "Mark resolved",
+                    "Unstage file",
+                ],
                 message: Some(RepositoryAction::RetryDiff { card }),
                 disabled_reason: None,
                 chord: None,

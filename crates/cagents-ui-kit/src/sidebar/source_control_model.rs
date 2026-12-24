@@ -471,33 +471,43 @@ pub struct ReviewFile {
     pub old_path: Option<RepoPath>,
 }
 
-/// Where a pane's file sits in its [`ReviewScope`], in the panel's order.
+impl From<&crate::repository::DiffEntry> for ReviewFile {
+    fn from(entry: &crate::repository::DiffEntry) -> Self {
+        Self {
+            path: entry.path.clone(),
+            old_path: entry.old_path.clone(),
+        }
+    }
+}
+
+/// Where a pane's file sits in its [`ReviewScope`], in the panel's order. It
+/// borrows the list: a diff's header asks for it whenever it is drawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReviewPosition {
-    pub files: Vec<ReviewFile>,
+pub struct ReviewPosition<'a> {
+    pub files: Vec<&'a crate::repository::DiffEntry>,
     /// `Ok` with the file's index while the list holds it; once it has left,
     /// as a staged file leaves Unstaged, `Err` with where it would be, so
     /// the files on either side of it are still its neighbours.
     pub at: Result<usize, usize>,
 }
 
-impl ReviewPosition {
+impl<'a> ReviewPosition<'a> {
     /// The pane's file while the list holds it, or the one that took its
     /// place; the last one once it has left the end.
-    pub fn current(&self) -> Option<&ReviewFile> {
+    pub fn current(&self) -> Option<&'a crate::repository::DiffEntry> {
         let (Ok(index) | Err(index)) = self.at;
-        self.files.get(index).or_else(|| self.files.last())
+        self.files.get(index).or_else(|| self.files.last()).copied()
     }
 
     /// The file before or after this one. Neither end wraps around: the
     /// last file is where a review of the list ends.
-    pub fn neighbor(&self, forward: bool) -> Option<&ReviewFile> {
+    pub fn neighbor(&self, forward: bool) -> Option<&'a crate::repository::DiffEntry> {
         let index = match (self.at, forward) {
             (Ok(index), true) => index.checked_add(1)?,
             (Ok(index) | Err(index), false) => index.checked_sub(1)?,
             (Err(index), true) => index,
         };
-        self.files.get(index)
+        self.files.get(index).copied()
     }
 }
 

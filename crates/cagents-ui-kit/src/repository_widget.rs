@@ -3017,6 +3017,9 @@ pub struct RepositoryRuntime {
     /// here from. Once the file leaves that group, as staging it does, its
     /// review still steps through the group it was in.
     pub review_origin: Option<(PathBuf, crate::repository::ChangeArea)>,
+    /// The file whose comparison stays as chosen once staging has emptied it;
+    /// see [`RepositoryRuntime::keep_comparison`].
+    kept_comparison: Option<(PathBuf, DiffBasis)>,
     /// Whose disk and Git answer this pane's reads, listings and
     /// comparisons.
     host: FileHost,

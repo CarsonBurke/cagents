@@ -677,6 +677,7 @@ impl Cagents {
                 key,
                 physical_key,
                 modifiers,
+                repeat,
                 ..
             } = &event
             && settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo())
@@ -688,7 +689,11 @@ impl Cagents {
         {
             // A diff's header offers the file's staging, and the chord does
             // what that button does.
+            // Held down it would go on through files nobody has read.
             if runtime.shows_diff() && self.finishes_file(card) {
+                if *repeat {
+                    return (Task::none(), Projection::Unchanged);
+                }
                 return (self.finish_review_file(card), Projection::Full);
             }
             let stage = runtime.selected_staging_selection(true).is_some();

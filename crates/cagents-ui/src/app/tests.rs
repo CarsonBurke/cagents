@@ -10559,9 +10559,9 @@ mod repository_clone_navigation {
     }
 
     /// A diff's header says where its file is among its group's, and its
-    /// primary action stages the file and goes on to the next one, or the
-    /// one before at the end of the list. A file with unsaved edits is saved
-    /// first, then staged.
+    /// primary action stages the file and goes on to the next one. After the
+    /// last one the pane stays. A file with unsaved edits is saved first,
+    /// then staged.
     #[tokio::test]
     async fn the_diff_header_stages_a_file_and_goes_on_to_the_next() {
         let fixture = Fixture::new().await;
@@ -10660,8 +10660,14 @@ mod repository_clone_navigation {
             app.diff_review(card, &chords).stepper.unwrap().position,
             "2 of 3 unstaged"
         );
+        // The second press of a double click is not one for the next file.
+        app.review_advanced = Some(Instant::now());
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert_eq!(staged(), "current.txt\n");
 
-        // The last file goes back to the one before it.
+        // After the last file the pane stays on it, with nothing to unstage
+        // where the person has just pressed, and the skipped ones behind it.
         let task = app.update(Message::ReviewStepFile {
             card,
             forward: true,
@@ -10671,8 +10677,21 @@ mod repository_clone_navigation {
         let task = app.update(Message::ReviewFinishFile { card });
         finish(&mut app, task).await;
         assert_eq!(staged(), "current.txt\nz.txt\n");
-        assert_shows(&app, card, "other.txt", &unstaged);
         read(&mut app);
+        assert_shows(&app, card, "z.txt", &unstaged);
+        let review = app.diff_review(card, &chords);
+        let stepper = review.stepper.unwrap();
+        assert_eq!(stepper.position, "2 unstaged");
+        assert!(stepper.next.is_none() && stepper.previous.is_some());
+        let action = review.action.unwrap();
+        assert_eq!(action.label, "Stage file");
+        assert!(action.message.is_none());
+        let task = app.update(Message::ReviewStepFile {
+            card,
+            forward: false,
+        });
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &unstaged);
 
         // Unsaved edits are saved, then staged.
         edit_in_editor(&mut app, card).await;
@@ -10698,7 +10717,32 @@ mod repository_clone_navigation {
             std::fs::read_to_string(fixture.root.join("other.txt")).unwrap(),
             "the saved edits are what is staged"
         );
+        assert_shows(&app, card, "other.txt", &unstaged);
+
+        // Nothing is staged before its comparison is on screen.
+        read(&mut app);
+        let load = app.update(Message::ReviewStepFile {
+            card,
+            forward: false,
+        });
+        assert!(
+            app.diff_review(card, &chords)
+                .action
+                .unwrap()
+                .message
+                .is_none()
+        );
+        drop(app.update(Message::ReviewFinishFile { card }));
+        settle(&mut app, load).await;
         assert_shows(&app, card, "a.txt", &unstaged);
+        assert!(!staged().contains("a.txt"));
+        assert!(
+            app.diff_review(card, &chords)
+                .action
+                .unwrap()
+                .message
+                .is_some()
+        );
     }
 
     /// Four panes, none of them a repository browser, with the first focused

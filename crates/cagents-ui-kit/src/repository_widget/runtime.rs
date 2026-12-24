@@ -42,6 +42,7 @@ impl RepositoryRuntime {
             directory_only: descriptor.selected_file.is_some(),
             descriptor,
             review_origin: None,
+            kept_comparison: None,
             host: FileHost::for_this_window(),
             original_editor_root: None,
             original_read_attested: false,
@@ -1270,7 +1271,12 @@ impl RepositoryRuntime {
         let Some(subject) = self.subject_file() else {
             return Task::none();
         };
-        if !self.file_has_basis(&subject, &self.diff_basis) && self.basis_resolution.is_none() {
+        let emptied =
+            !self.file_has_basis(&subject, &self.diff_basis) && self.basis_resolution.is_none();
+        if emptied && self.keeps_comparison() {
+            // The rows it had aren't changes any more.
+            self.stale_diff = None;
+        } else if emptied {
             self.diff_basis = if subject.unstaged {
                 DiffBasis::IndexToWorktree
             } else {
@@ -3484,6 +3490,56 @@ impl RepositoryRuntime {
         self.subject_selection(stage)
     }
 
+    /// Whether a comparison of the open file is on screen, or why there is
+    /// none, rather than one on its way or one that has yet to be chosen.
+    pub fn shows_comparison(&self) -> bool {
+        self.shows_diff()
+            && self.basis_resolution.is_none()
+            && (self.working_diff_failure().is_some()
+                || matches!(self.displayed_diff_state(), Some(DiffState::Ready(..))))
+    }
+
+    /// Whether the person has yet to choose what to compare with, or that
+    /// comparison is not to be had.
+    pub fn resolves_comparison(&self) -> bool {
+        self.basis_resolution.is_some()
+    }
+
+    /// Keeps the open file on the comparison it shows once staging leaves
+    /// nothing in it. Going over to the other one would put the opposite
+    /// action where the person has just pressed.
+    pub fn keep_comparison(&mut self) {
+        self.kept_comparison = self
+            .selected
+            .as_ref()
+            .map(|file| (file.path.clone(), self.diff_basis.clone()));
+    }
+
+    /// Whether the comparison on screen is the one kept for this file, which
+    /// still has changes on the other side of the index.
+    fn keeps_comparison(&self) -> bool {
+        self.subject_file().is_some_and(|file| file.changed())
+            && self
+                .kept_comparison
+                .as_ref()
+                .zip(self.selected.as_ref())
+                .is_some_and(|((path, basis), file)| {
+                    *path == file.path && *basis == self.diff_basis
+                })
+    }
+
+    /// How many other files have changes that aren't staged.
+    pub(super) fn others_unstaged(&self) -> usize {
+        let FileListState::Ready(files) = &self.files else {
+            return 0;
+        };
+        let open = self.selected.as_ref().map(|file| &file.path);
+        files
+            .iter()
+            .filter(|file| file.unstaged && Some(&file.path) != open)
+            .count()
+    }
+
     /// Whether the file the buffer is has staged (`staged`) or unstaged
     /// changes, whatever is keeping them from being staged just now.
     pub fn subject_has_changes(&self, staged: bool) -> bool {
@@ -4285,7 +4341,9 @@ impl RepositoryRuntime {
         !self.is_saving()
             && !self.directory_only
             && self.subject_file().is_some_and(|file| {
-                self.file_has_basis(&file, &self.diff_basis) || self.basis_resolution.is_some()
+                self.file_has_basis(&file, &self.diff_basis)
+                    || self.basis_resolution.is_some()
+                    || self.keeps_comparison()
             })
     }
 
