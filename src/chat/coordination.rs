@@ -16,7 +16,7 @@
 //! one. The item itself is untouched, so the raw command and its output stay
 //! one click away.
 
-use super::{Item, ItemContent, ToolStatus, shell};
+use super::{Item, ItemContent, ToolStatus, antigravity_tool, shell};
 use crate::agent::Provider;
 use serde_json::Value;
 
@@ -1340,12 +1340,6 @@ fn native(
 const ANTIGRAVITY_SUBAGENT: &str = "invoke_subagent";
 const ANTIGRAVITY_MESSAGE: &str = "send_message";
 const ANTIGRAVITY_MANAGE: &str = "manage_subagents";
-
-/// The tool an Antigravity step ran. The ACP adapter shows its name, or the
-/// title Antigravity gives it, "Run send_message", where that came alone.
-pub fn antigravity_tool(name: &str) -> &str {
-    name.strip_prefix("Run ").unwrap_or(name)
-}
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()

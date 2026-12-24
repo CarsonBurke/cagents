@@ -1705,6 +1705,12 @@ pub struct AgentAddress {
     pub subagent: String,
 }
 
+/// The tool an Antigravity step ran. The ACP adapter shows its name, or the
+/// title Antigravity gives it, "Run send_message", where that came alone.
+pub fn antigravity_tool(name: &str) -> &str {
+    name.strip_prefix("Run ").unwrap_or(name)
+}
+
 /// The task a Codex agent was given, in words, as its agent path names it:
 /// `/root/descendants_design` reads as Descendants design. Codex's second
 /// multi-agent version gives each agent a path from the root agent, whose

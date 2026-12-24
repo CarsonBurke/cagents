@@ -22,8 +22,7 @@
 use super::subagent_records::{ChildState, Records, Stamp};
 use super::tool_item;
 use super::tools::{self, CallEnd, Calls};
-use crate::chat::coordination::antigravity_tool;
-use crate::chat::{Event, ItemContent, ToolStatus};
+use crate::chat::{Event, ItemContent, ToolStatus, antigravity_tool};
 use crate::notifications::Kind;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
