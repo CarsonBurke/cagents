@@ -852,6 +852,8 @@ impl Cagents {
                 "Retry the save to close it. To keep the file as it is instead, choose Cancel, then Reload in the editor."
             } else if matches!(close.intent, DirtyCloseIntent::Channel(_)) {
                 "This editor has unsaved changes. Save them before the channel is deleted, discard them, or cancel to keep the channel."
+            } else if close.intent == DirtyCloseIntent::SelectedChannels {
+                "This editor has unsaved changes. Save them before the channels are deleted, discard them, or cancel to keep the channels."
             } else {
                 "This editor has unsaved changes. Save them before closing, discard them, or keep the repository open."
             })
@@ -875,7 +877,7 @@ impl Cagents {
         }
         let save_message = runtime
             .can_save()
-            .then_some(if runtime.has_save_conflict() {
+            .then_some(if runtime.save_replaces_disk() {
                 Message::OverwriteAndCloseRepository(card)
             } else {
                 Message::SaveAndCloseRepository(card)
@@ -896,7 +898,7 @@ impl Cagents {
         }
         controls.push(
             crate::ui_controls::button::primary("Save and close")
-                .instead("Overwrite and close", runtime.has_save_conflict())
+                .instead("Overwrite and close", runtime.save_replaces_disk())
                 .instead("Retry save and close", runtime.has_durability_warning())
                 .id(dirty_close_control_id(card, DirtyCloseControl::Save))
                 .on_press_maybe(save_message)

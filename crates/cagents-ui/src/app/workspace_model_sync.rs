@@ -7,6 +7,7 @@
 
 use super::*;
 use super::{
+    channel_ui::Removal,
     shared_views::{CheckoutRefusal, SavedCheckoutWait},
     terminal_adoption::InventoryObservation,
 };
@@ -171,6 +172,9 @@ pub(super) struct ModelRequest {
     close_committed_at: Option<std::time::SystemTime>,
     may_have_been_sent: bool,
     peer_presentation_retry: bool,
+    /// This `CreateChannel` asks which channel takes panes the window holds
+    /// outside any channel. The daemon applies it only when it has none.
+    pub(super) strip_channel: bool,
     #[cfg(feature = "development")]
     fixture_unchanged_edge: bool,
 }
@@ -188,6 +192,7 @@ impl From<ModelEdit> for ModelRequest {
             close_committed_at: None,
             may_have_been_sent: false,
             peer_presentation_retry: false,
+            strip_channel: false,
             #[cfg(feature = "development")]
             fixture_unchanged_edge: false,
         }
@@ -449,6 +454,14 @@ pub enum ModelUpdate {
     ChannelCreationRefused {
         channel: ChannelId,
         error: String,
+    },
+    /// The daemon's answer to `request`, which asked for the channel that
+    /// takes a checkout's panes from outside any channel. The model that
+    /// holds it was sent just before. `None` when the daemon refused, or
+    /// predates the question; the window then makes one itself.
+    StripChannelAnswered {
+        request: ChannelId,
+        channel: Option<ChannelId>,
     },
     SavedCheckoutRefused {
         channel: ChannelId,
@@ -1727,6 +1740,10 @@ fn publish_with_mirror(
                     }
                     if let ModelEdit::CreateChannel { id, .. } = &request {
                         let update = match saved_checkout_attempt {
+                            _ if publication.strip_channel => ModelUpdate::StripChannelAnswered {
+                                request: *id,
+                                channel: None,
+                            },
                             Some(attempt) => ModelUpdate::SavedCheckoutRefused {
                                 channel: *id,
                                 attempt,
@@ -1821,6 +1838,9 @@ fn send_with_mirror(
 ) -> Result<(), ControlError> {
     use crate::workspace_model::views::{Change, Scope, View};
     let mut request = publication.edit.clone();
+    if publication.strip_channel {
+        return send_strip_channel(client, request, updates);
+    }
     let reopen = publication.reopen.as_ref();
     // A retained placement removal has no daemon-side source predicate.
     // Check the descriptor before the first write too: a cold conversion
@@ -2068,6 +2088,41 @@ fn send_with_mirror(
     if let Some(answer) = project_answer {
         let _ = updates.send_blocking(answer);
     }
+    Ok(())
+}
+
+/// Asks the daemon for the channel `edit` would create, and hands the window
+/// the model that holds it before the answer. Asking again after a lost
+/// connection finds the channel the first request made.
+fn send_strip_channel(
+    client: &mut ControlClient,
+    edit: ModelEdit,
+    updates: &async_channel::Sender<ModelUpdate>,
+) -> Result<(), ControlError> {
+    let ModelEdit::CreateChannel {
+        id,
+        repository,
+        title,
+        checkout,
+        ..
+    } = edit
+    else {
+        unreachable!("only a channel's creation asks for a checkout's channel");
+    };
+    let answer = client.checkout_channel(crate::terminal::ipc::named::CheckoutChannel {
+        id,
+        repository,
+        checkout,
+        title,
+    })?;
+    if answer.is_some() {
+        let model = client.read_workspace_model()?;
+        let _ = updates.send_blocking(ModelUpdate::Read(model));
+    }
+    let _ = updates.send_blocking(ModelUpdate::StripChannelAnswered {
+        request: id,
+        channel: answer.map(|answer| answer.channel),
+    });
     Ok(())
 }
 

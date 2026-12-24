@@ -2952,6 +2952,22 @@ impl Cagents {
         FirstSendAdmission::Admitted
     }
 
+    /// Whether the registry had listed `card` in `scope` when this window last
+    /// settled that view, rather than this window having only offered it.
+    pub(in crate::app) fn view_listed_pane(&self, scope: &Scope, card: CardId) -> bool {
+        self.shared_views.initialized.contains(scope)
+            && self
+                .shared_views
+                .baseline
+                .get(scope)
+                .is_some_and(|panes| panes.iter().any(|pane| pane.id == card))
+            && !self.shared_views.pending.iter().any(|(_, _, change)| {
+                matches!(change, Change::Insert { pane, .. } if pane.id == card)
+                    || matches!(change, Change::Transfer { id, destination, .. }
+                        if *id == card && destination == scope)
+            })
+    }
+
     /// Whether a new terminal's Insert went unqueued, which the next
     /// reconciliation derives again. One that can't be derived yet, as in a
     /// scope still seeding or held back, waits for the edge that changes

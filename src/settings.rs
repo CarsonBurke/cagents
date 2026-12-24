@@ -337,6 +337,10 @@ impl EditorWrap {
     }
 }
 
+const fn default_terminal_scroll_on_input() -> bool {
+    true
+}
+
 const fn default_confirm_terminal_close() -> bool {
     true
 }
@@ -1010,6 +1014,10 @@ pub struct AppSettings {
     pub terminal_line_height: f32,
     #[serde(default = "default_terminal_scroll_speed")]
     pub terminal_scroll_speed: f32,
+    /// Whether typing in a terminal scrolled into its history returns it to
+    /// the prompt.
+    #[serde(default = "default_terminal_scroll_on_input")]
+    pub terminal_scroll_on_input: bool,
     #[serde(default = "default_terminal_padding")]
     pub terminal_padding: f32,
     #[serde(default = "default_terminal_scroll_size")]
@@ -1451,6 +1459,7 @@ impl Default for AppSettings {
             focus_follows_mouse: default_focus_follows_mouse(),
             app_theme: AppTheme::default(),
             terminal_scroll_speed: default_terminal_scroll_speed(),
+            terminal_scroll_on_input: default_terminal_scroll_on_input(),
             ui_scale: default_ui_scale(),
             terminal_line_height: default_terminal_line_height(),
             terminal_padding: default_terminal_padding(),

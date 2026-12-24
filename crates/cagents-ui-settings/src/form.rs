@@ -96,6 +96,7 @@ pub enum SettingsField {
     TerminalPadding,
     TerminalScrollSize,
     TerminalScrollSpeed,
+    TerminalScrollOnInput,
     TerminalCursorStyle,
     TerminalTheme,
     TerminalMinimumContrast,
@@ -371,6 +372,7 @@ impl SettingsField {
             Self::EditorFontSize => "Font size",
             Self::BrowserSearchUrl => "Search with",
             Self::ConfirmMultilinePaste => "Ask before pasting several lines",
+            Self::TerminalScrollOnInput => "Return to the prompt when you type",
             Self::ShortcutToggleProjects => "Toggle Projects sidebar",
             Self::ShortcutRenamePane => "Rename focused pane",
             Self::ShortcutCommandPalette => "Command palette",
@@ -495,6 +497,7 @@ impl SettingsField {
             | Self::TerminalPadding
             | Self::TerminalScrollSize
             | Self::TerminalScrollSpeed
+            | Self::TerminalScrollOnInput
             | Self::TerminalCursorStyle
             | Self::TerminalTheme
             | Self::TerminalMinimumContrast
@@ -766,6 +769,7 @@ pub struct SettingsDraft {
     pub(crate) terminal_padding: String,
     pub(crate) terminal_scroll_size: String,
     pub(crate) terminal_scroll_speed: String,
+    pub(crate) terminal_scroll_on_input: bool,
     pub(crate) terminal_cursor_style: String,
     pub(crate) terminal_theme: String,
     pub(crate) terminal_minimum_contrast: String,
@@ -905,6 +909,7 @@ impl SettingsDraft {
             terminal_padding: settings.terminal_padding.to_string(),
             terminal_scroll_size: settings.terminal_scroll_size.to_string(),
             terminal_scroll_speed: settings.terminal_scroll_speed.to_string(),
+            terminal_scroll_on_input: settings.terminal_scroll_on_input,
             terminal_cursor_style: match settings.terminal_cursor_style {
                 TerminalCursorStyle::Application => "application",
                 TerminalCursorStyle::Block => "block",
@@ -993,6 +998,9 @@ impl SettingsDraft {
             SettingsField::TerminalPadding => self.terminal_padding = value,
             SettingsField::TerminalScrollSize => self.terminal_scroll_size = value,
             SettingsField::TerminalScrollSpeed => self.terminal_scroll_speed = value,
+            SettingsField::TerminalScrollOnInput => {
+                self.terminal_scroll_on_input = value == "true";
+            }
             SettingsField::TerminalTheme => self.terminal_theme = value,
             SettingsField::TerminalMinimumContrast => self.terminal_minimum_contrast = value,
             SettingsField::TerminalCursorStyle => self.terminal_cursor_style = value,
@@ -1456,6 +1464,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.set_experiment(experiment, enabled))
             .map_err(|_| "Choose whether this experiment is on.".to_owned()),
+        SettingsField::TerminalScrollOnInput => value
+            .parse::<bool>()
+            .map(|value| next.terminal_scroll_on_input = value)
+            .map_err(|_| "Choose whether typing returns to the prompt.".to_owned()),
         SettingsField::ConfirmMultilinePaste => value
             .parse::<bool>()
             .map(|value| next.confirm_multiline_paste = value)

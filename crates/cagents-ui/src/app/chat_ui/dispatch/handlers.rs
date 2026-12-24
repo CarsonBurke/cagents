@@ -890,7 +890,8 @@ impl Cagents {
                 return if close {
                     self.begin_chat_close(target.card)
                 } else {
-                    report
+                    // Its turn may have ended meanwhile.
+                    Task::batch([report, self.dispatch_queued(target)])
                 };
             }
         };
@@ -903,6 +904,11 @@ impl Cagents {
         {
             self.status = Some(TransientNotice::error(Raised::Asked, reason));
             return Task::none();
+        }
+        // The terminal has the next turn. What waited here for it is kept in
+        // the composer, and never goes by itself beside the terminal.
+        if !runtime.followups_sending() {
+            runtime.return_followups();
         }
         let Some(snapshot) = runtime.handle().map(|handle| handle.snapshot()) else {
             return Task::none();

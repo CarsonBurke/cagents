@@ -64,6 +64,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.android.Shared
 import dev.cagents.mobile.client.AgentsTree
 import dev.cagents.mobile.client.fileSize
+import dev.cagents.mobile.client.startAttachmentsHint
+import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
 import kotlinx.coroutines.CancellationException
@@ -95,7 +97,7 @@ private const val SEARCH_FROM = 9
 /**
  * Which chat what another app [shared] goes to, on the computer it names,
  * which the person can change here. It joins what they are writing there,
- * to read and send themselves. Words can start a new chat instead.
+ * to read and send themselves, or starts a new chat.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -170,6 +172,7 @@ private fun Targets(app: AppViewModel, vm: MainViewModel, shared: Shared, onNewC
     val agents by vm.agents.collectAsStateWithLifecycle()
     val link by vm.link.collectAsStateWithLifecycle()
     val name by vm.name.collectAsStateWithLifecycle()
+    val remote by vm.remote.collectAsStateWithLifecycle()
     val focus = LocalFocusManager.current
     var query by rememberSaveable { mutableStateOf("") }
     val targets = remember(agents?.tree) { agents?.tree?.let(::shareTargets) }
@@ -192,12 +195,12 @@ private fun Targets(app: AppViewModel, vm: MainViewModel, shared: Shared, onNewC
     LazyColumn(modifier) {
         if (link.canStartChat && query.isBlank()) {
             item(key = "new", contentType = "new") {
-                val takes = shared.files.isEmpty()
+                val takes = shared.files.isEmpty() || !remote.lacks(Feature.StartAttachments)
                 val tint = if (takes) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
                 ListItem(
                     headlineContent = { Text("New chat", color = tint) },
                     supportingContent = when {
-                        !takes -> ({ Text("Files go to a chat that has started") })
+                        !takes -> ({ Text(startAttachmentsHint(name)) })
                         refused -> ({ Text("The last new chat is still starting. Try again once it has.") })
                         else -> null
                     },

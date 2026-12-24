@@ -77,8 +77,20 @@ pub(crate) fn project_events_for_test(state: &mut Snapshot, events: Vec<Event>) 
     }
 }
 
+/// Notes that the current turn ended, where the provider confirmed that it
+/// had started. One it never confirmed may not have been a turn at all.
+pub(super) fn end_confirmed_turn(state: &mut Snapshot) {
+    if std::mem::take(&mut state.turn_confirmed) {
+        state.ended_turn = Some(crate::chat::EndedTurn {
+            turn: state.turn_generation,
+            generation: state.generation,
+        });
+    }
+}
+
 pub(super) fn begin_turn_outcome(state: &mut Snapshot) {
     state.parent_turn_active = true;
+    state.turn_confirmed = false;
     state.finished_at = None;
     state.turn_outcome = None;
     state.turn_awaits_outcome = true;
@@ -251,6 +263,7 @@ pub(super) fn apply_projected_event(
         }
         Event::TurnSettled => {
             state.parent_turn_active = false;
+            end_confirmed_turn(state);
         }
         Event::TurnFinished { outcome, .. } => {
             state.parent_turn_active = false;
@@ -272,7 +285,8 @@ pub(super) fn apply_projected_event(
                 say_turn_outcome(state);
             }
         }
-        Event::TurnStartConfirmed | Event::Execution { .. } | Event::ToolInputDelta { .. } => {}
+        Event::TurnStartConfirmed => state.turn_confirmed = true,
+        Event::Execution { .. } | Event::ToolInputDelta { .. } => {}
         Event::ItemsRemoved { ids } => {
             let removed: std::collections::BTreeSet<_> = ids.into_iter().collect();
             state.items.retain(|item| !removed.contains(&item.id));
@@ -304,6 +318,7 @@ pub(super) fn apply_projected_event(
         Event::Forked(id) => state.forked = Some(id),
         Event::Reset { reason } => {
             state.parent_turn_active = false;
+            state.turn_confirmed = false;
             state.finished_at = None;
             state.turn_outcome = None;
             state.turn_awaits_outcome = false;
