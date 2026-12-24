@@ -74,8 +74,8 @@ impl StartupTrouble {
                 "cagents could not start",
                 message.to_owned(),
                 vec![
-                    "This may be temporary. Retry starts cagents again; Close leaves no window open.",
-                    "Run `cagents diagnostics` to inspect retained private startup evidence.",
+                    "Retry starts cagents again. Close leaves no window open.",
+                    "If it keeps happening, run cagents diagnostics in a terminal and include what it prints when you report it.",
                 ],
             ),
             Self::StillStarting => (
