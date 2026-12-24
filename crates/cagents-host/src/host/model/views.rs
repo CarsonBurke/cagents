@@ -1459,11 +1459,41 @@ pub(super) fn learn_saved_chat_pane_identity(
         return Ok(false);
     }
     match chat_pane_session(db, saved.id)? {
-        Some(current) if crate::chat::is_first_stable_identity_update(&current, saved) => {
+        Some(current) if restores_identity(db, &current, saved)? => {
             learn_chat_pane_identity(db, &current, saved)
         }
         _ => Ok(false),
     }
+}
+
+/// Whether `shown` is `saved` without the conversation ID it can safely take
+/// from it. A running Claude conversation can be cleared under the same
+/// process, so its saved ID may name one the person left. An automation's run
+/// that nobody prompted, whose process has ended, is only read again, from the
+/// transcript of the conversation its agent holds.
+fn restores_identity(
+    db: &Connection,
+    shown: &crate::chat::Session,
+    saved: &crate::chat::Session,
+) -> Result<bool, String> {
+    if crate::chat::is_first_stable_identity_update(shown, saved) {
+        return Ok(true);
+    }
+    if shown.launch.session_id.is_some() || !crate::chat::is_confirmed_identity_update(shown, saved)
+    {
+        return Ok(false);
+    }
+    let Some(agent) = super::execution::agent_for_session_in(db, saved.id)? else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        agent.origin,
+        crate::agent_execution::Origin::Automation { .. }
+    ) && matches!(
+        &agent.session,
+        Some(crate::agent_execution::HostedSession::Chat(bound)) if bound == saved
+    ) && super::execution::process_ended(db, agent.id)?
+        && !super::execution::agent_is_interactive_in(db, agent.id)?)
 }
 
 /// Keeps the conversation ID a window's write would take from a chat pane.
@@ -1477,7 +1507,7 @@ pub(super) fn learn_saved_chat_pane_identity(
 /// the rest of the write still applies, and a refused seed or insert would
 /// leave the agent with no pane at all. Only panes `view` changes from
 /// `stored` are checked, and only the exact identity-learning shape is
-/// restored ([`crate::chat::is_first_stable_identity_update`]); a write that
+/// restored ([`restores_identity`]); a write that
 /// changes the chat, its proof or its launch is not this and stands. Returns
 /// whether any pane kept its ID.
 fn keep_confirmed_chat_identities(
@@ -1514,7 +1544,7 @@ fn keep_confirmed_chat_identities(
             }),
         };
         if let Some(saved) = saved
-            && crate::chat::is_first_stable_identity_update(next, &saved)
+            && restores_identity(db, next, &saved)?
         {
             pane.kind = CardKind::Chat(saved);
             kept = true;

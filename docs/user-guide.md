@@ -1391,9 +1391,10 @@ overlapping deadline is skipped rather than queued behind it.
 You get a notification on this computer when a scheduled run is skipped, whether
 cagents could not start it in time or the run before it hadn't finished. It opens
 the automation, whose history says which, and where **Run now** makes up for it.
-There is at most one a day for each automation; its history lists every skipped
-run. A precheck that says no is not a skipped run in this sense, and sends
-nothing.
+A scheduled run that fails before its agent starts, as when its first command
+times out, is told of the same way. There is at most one a day for each
+automation; its history lists every such run. A precheck that says no is not a
+skipped run in this sense, and sends nothing.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory with a bounded timeout.
@@ -1602,7 +1603,8 @@ conversation that asked for it, between its transcript and composer (above the
 terminal, for an agent in a terminal), and the sidebar marks that conversation,
 its channel and its project as waiting for your approval, whichever project the
 window shows. A request whose conversation isn't open appears at the top of
-the window while that project is shown. **Review request** opens **Approve scheduled work?** with the saved prompt,
+the window while that project is shown. You get one notification too, unless you
+turned off the ones for agents that need you or are looking at the conversation. **Review request** opens **Approve scheduled work?** with the saved prompt,
 schedule and timezone, directory, channel, account, model, permissions, and any
 shell precheck. **Approve and enable** atomically creates the schedule and its
 approval receipt; **Decline** creates no schedule. The waiting conversation
@@ -1679,11 +1681,17 @@ Each merge starts an automation once, and only a merge from after you turned it
 on counts, so turning one on doesn't start it on worktrees that merged before.
 A merge that arrives while its last run is still going waits for that run to
 finish. With no window open, cagents reads pull requests less often, so a run
-may start up to about ten minutes after the merge. A run that fails to launch,
-for example because its account was removed, still counts as the merge's run:
-its history shows the failure. Like one that answers prompts, it can't be run by hand, and only you can
-set one up. One that covers every project runs in an open project and reaches
-other projects' worktrees by their paths.
+may start up to about ten minutes after the merge. When it stops by itself, for
+example because its account was removed or a run was cut off, it catches up once
+you enable it again: with the merges since then, and with the one it stopped at
+if nothing had been sent for it, unless its first command was cut off, since
+what that did is unknown. Pause it yourself, or move one that counts only its
+own project's merges to another project, and it listens from when you next enable
+it. A merge whose run couldn't start and
+didn't stop the automation isn't tried again; its history says why. Like one that
+answers prompts, it can't be run by hand, and only you can set one up. One that
+covers every project runs in an open project and reaches other projects'
+worktrees by their paths.
 
 ### Automations that work through the steward queue
 
