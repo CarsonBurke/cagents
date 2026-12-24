@@ -525,10 +525,14 @@ fn editing_from_the_palette_reads_the_command_then_opens_its_editor() {
     type_name(&mut state, "Review PR");
     assert!(matches!(state.edit_saved(id), Some(Effect::Focus(_))));
     assert_eq!(state.draft.as_ref().unwrap().name, "Review PR");
-    // Another command waits for an answer about these changes.
+    // Another command waits for an answer about these changes, unless this
+    // one is asked for again.
     let other = Uuid::from_u128(8);
     state.edit_saved(other);
     assert!(state.discarding.is_some());
+    state.edit_saved(id);
+    assert!(state.discarding.is_none());
+    state.edit_saved(other);
     let read = state.update(Action::DiscardDraft);
     assert!(matches!(requested(&read), Some(Request::Show { id }) if *id == other));
     // The page behind an editor opened this way reads its runs when shown.
@@ -540,6 +544,17 @@ fn editing_from_the_palette_reads_the_command_then_opens_its_editor() {
     );
     let history = state.update(Action::CancelEdit);
     assert!(matches!(requested(&history), Some(Request::History { .. })));
+
+    // One that changed elsewhere meanwhile is read again instead.
+    let effect = state.edit_saved(id);
+    reply(
+        &mut state,
+        effect,
+        Response::Command(Box::new(command("Review", 3))),
+    );
+    state.set_catalog(&[summary(&command("Review", 4))], Catalog::Read);
+    let read = state.update(Action::CancelEdit);
+    assert!(matches!(requested(&read), Some(Request::Show { .. })));
 }
 
 /// A command keeps the permissions it was saved with until others are chosen.
@@ -583,7 +598,7 @@ fn a_past_run_says_what_it_ran_on_and_opens_its_agent() {
     };
     let runs = vec![
         run(Some(subject), Some("Only the tests")),
-        run(None, Some("Only the tests\nand nothing else")),
+        run(None, Some("\n Only the tests\nand nothing else")),
         run(None, None),
     ];
     assert_eq!(
@@ -608,6 +623,69 @@ fn a_past_run_says_what_it_ran_on_and_opens_its_agent() {
         state.update(Action::OpenRun(agent)),
         Some(Effect::OpenAgent(opened)) if opened == agent
     ));
+}
+
+/// The texts `state` draws in a pane `width` wide.
+fn texts(state: &State, width: f32) -> Vec<String> {
+    use cosmic::iced::advanced::{
+        Layout, layout,
+        widget::{Operation, Tree},
+    };
+    use cosmic::iced::{Rectangle, Size};
+
+    struct Texts(Vec<String>);
+    impl Operation for Texts {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, _: Rectangle, text: &str) {
+            self.0.push(text.to_owned());
+        }
+    }
+
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut element = state.view();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(width, 700.0)),
+    );
+    let mut texts = Texts(Vec::new());
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+    texts.0
+}
+
+/// With no command open, a narrow pane shows its list alone, which has to say
+/// why the one asked for isn't there.
+#[test]
+fn a_refused_read_is_told_above_the_list_of_a_narrow_pane() {
+    let mut state = State::default();
+    let effect = state.update(Action::Select(Uuid::from_u128(7)));
+    reply(
+        &mut state,
+        effect,
+        Response::Refused(crate::commands::RunError::CommandUnavailable {
+            command: Uuid::from_u128(7),
+        }),
+    );
+    for width in [400.0, 800.0] {
+        let texts = texts(&state, width);
+        assert!(
+            texts.iter().any(|text| text.contains("was removed")),
+            "{width}: {texts:?}"
+        );
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| *text == "Loading commands…")
+                .count(),
+            1,
+            "the list is drawn once at {width}: {texts:?}"
+        );
+    }
 }
 
 /// Nobody has to learn a placeholder to write a command.

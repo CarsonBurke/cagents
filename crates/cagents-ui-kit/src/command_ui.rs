@@ -652,6 +652,7 @@ impl State {
             Action::EditSaved(id) => {
                 let editing = self.draft.as_ref().and_then(|draft| draft.base);
                 if editing.is_some_and(|(open, _)| open == id) {
+                    self.discarding = None;
                     return Some(Effect::Focus(name_id()));
                 }
                 if let Some(ask) = self.ask_before_leaving(&action) {
@@ -687,14 +688,19 @@ impl State {
                     return ask;
                 }
                 self.draft = None;
-                match (&self.open, &self.history, self.pending) {
-                    // Its editor opened before its page was ever shown.
-                    (Open::Command(command), History::Unread, None) => {
-                        let id = command.id;
-                        self.read_history(id)
-                    }
-                    _ => None,
+                let Open::Command(command) = &self.open else {
+                    return None;
+                };
+                let (id, revision) = (command.id, command.revision);
+                let current = |row: &Summary| row.id == id && row.revision == revision;
+                if self.catalog == Catalog::Read && !self.rows.iter().any(current) {
+                    // It changed elsewhere while its editor was open.
+                    return self.read(id, false);
                 }
+                // Its editor can open before its page is ever shown.
+                (matches!(self.history, History::Unread) && self.pending.is_none())
+                    .then(|| self.read_history(id))
+                    .flatten()
             }
             Action::KeepDraft => {
                 self.discarding = None;
@@ -1062,8 +1068,9 @@ fn run_label(run: &RunSummary) -> String {
     if let Some(subject) = &run.subject {
         return subject_label(subject);
     }
-    if let Some(input) = run.input.as_deref().and_then(|input| input.lines().next()) {
-        return input.to_owned();
+    let typed = run.input.as_deref().unwrap_or_default();
+    if let Some(line) = typed.lines().map(str::trim).find(|line| !line.is_empty()) {
+        return line.to_owned();
     }
     run.project.file_name().map_or_else(
         || run.project.display().to_string(),
@@ -1168,7 +1175,7 @@ impl State {
         let side_by_side = size.width >= SIDE_BY_SIDE_WIDTH;
         let body: Element<'_, Action> = if self.draft.is_some() {
             // The editor takes the whole pane: it has two columns of its own.
-            self.detail(size.width)
+            self.detail(size.width, false)
         } else if side_by_side {
             widget::row::with_children(vec![
                 widget::container(self.list())
@@ -1176,16 +1183,22 @@ impl State {
                     .height(Length::Fill)
                     .into(),
                 crate::design::vertical_rule(),
-                widget::container(self.detail(size.width - LIST_WIDTH))
+                widget::container(self.detail(size.width - LIST_WIDTH, true))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into(),
             ])
             .into()
         } else if self.is_open() {
-            self.detail(size.width)
+            self.detail(size.width, false)
         } else {
-            self.list()
+            // What came of the last request has no page to be told on.
+            widget::column::with_capacity(2)
+                .push_maybe(self.told().map(|told| {
+                    widget::container(told).padding([space::L, space::L, 0.0, space::L])
+                }))
+                .push(self.list())
+                .into()
         };
         let mut column = widget::column::with_capacity(5)
             .push(self.header(size.width))
@@ -1292,8 +1305,12 @@ impl State {
             .into()
     }
 
-    fn detail(&self, width: f32) -> Element<'_, Action> {
-        let mut column = widget::column::with_capacity(4).spacing(space::L);
+    /// What came of the last request: that it worked, or why it didn't.
+    fn told(&self) -> Option<Element<'_, Action>> {
+        if self.notice.is_none() && self.error.is_none() {
+            return None;
+        }
+        let mut column = widget::column::with_capacity(2).spacing(space::L);
         if let Some(notice) = &self.notice {
             column = column.push(
                 crate::design::body(notice)
@@ -1303,11 +1320,18 @@ impl State {
         if let Some(error) = &self.error {
             column = column.push(crate::design::failure(error));
         }
+        Some(column.into())
+    }
+
+    /// The page of what is open, `beside` the list or in its place.
+    fn detail(&self, width: f32, beside: bool) -> Element<'_, Action> {
+        let column = widget::column::with_capacity(2)
+            .spacing(space::L)
+            .push_maybe(self.told());
         let content: Element<'_, Action> = if let Some(draft) = &self.draft {
             self.draft_view(draft, width)
         } else {
             match &self.open {
-                Open::Nothing if width < SIDE_BY_SIDE_WIDTH => return self.list(),
                 Open::Nothing => crate::design::caption(if self.rows.is_empty() {
                     "Commands you create appear here."
                 } else {
@@ -1319,7 +1343,7 @@ impl State {
             }
         };
         let mut page = column.push(content);
-        if width < SIDE_BY_SIDE_WIDTH && self.draft.is_none() {
+        if !beside && self.draft.is_none() {
             page = widget::column::with_children(vec![
                 crate::ui_controls::button::quiet("Commands")
                     .icon(crate::ui_controls::Icon::ChevronLeft)

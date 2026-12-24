@@ -8,6 +8,7 @@ use super::request_failure::{self, Activity};
 use super::*;
 use crate::command_ui::{Catalog, Effect};
 use crate::commands::{MAX_PAGE, Request, Response, Summary};
+use crate::model::AgentId;
 
 #[derive(Default)]
 pub(super) struct Commands {
@@ -221,8 +222,28 @@ impl Cagents {
         }
     }
 
-    /// Opens the agent of a past run.
-    fn open_command_agent(&mut self, id: crate::model::AgentId) -> Task<Message> {
+    /// The session of an agent whose pane was closed, as far as this window
+    /// remembers it.
+    fn closed_agent_session(&self, id: AgentId) -> Option<TerminalId> {
+        let card = CardId::from_uuid(id.as_uuid());
+        let closed = match self.card_state(card) {
+            Some(state) => (!state.existence.is_open()).then_some(state),
+            None => self
+                .recently_closed
+                .iter()
+                .rev()
+                .map(|(state, _)| state)
+                .find(|state| state.id == card),
+        };
+        closed.and_then(notification_ui::card_session)
+    }
+
+    /// Opens the agent of a past run, bringing back its chat if that was
+    /// closed since.
+    fn open_command_agent(&mut self, id: AgentId) -> Task<Message> {
+        if let Some(session) = self.closed_agent_session(id) {
+            return self.open_session_link(session.to_string());
+        }
         let agent = self
             .workspace_model
             .agents
@@ -232,7 +253,7 @@ impl Cagents {
         let Some(agent) = agent else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "This run's agent is no longer on this device.",
+                "This run's agent was closed, and this window has no record of its chat.",
             ));
             return Task::none();
         };
