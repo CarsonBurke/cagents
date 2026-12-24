@@ -1333,6 +1333,31 @@ fn a_session_that_recovers_keeps_its_connections() {
     round_trip(&mut first, b"after the stall");
 }
 
+/// The link died without a word, and nothing else asks for the device: the
+/// open connections still end soon, so their owners connect again.
+#[test]
+fn a_silent_session_ends_its_connections_once_another_reaches_the_device() {
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stalled = held.clone();
+    let bridge = Bridge::start(move |session| {
+        let link = device(Arc::new(echo_daemon), false);
+        if session == 0 {
+            stalling(link, stalled.clone())
+        } else {
+            link
+        }
+    });
+    let mut open = bridge.connect();
+    round_trip(&mut open, b"before the link died");
+    held.store(true, Ordering::SeqCst);
+    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
+    let mut again = bridge.connect();
+    round_trip(&mut again, b"after connecting again");
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
+    held.store(false, Ordering::SeqCst);
+}
+
 /// A device speaking another version of the protocol is not spoken to in
 /// it; the window keeps a stream per connection for that device.
 #[test]

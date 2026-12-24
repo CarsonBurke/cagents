@@ -37,6 +37,10 @@ const OUTBOUND_LIMIT: usize = 1024 * 1024;
 /// take before no new stream is given to it.
 const PING_INTERVAL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const PING_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// How long a silent session keeps its connections once another has reached
+/// the device: the link may only have paused, and be about to deliver what
+/// it held up.
+const REPLACED_GRACE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -765,6 +769,10 @@ struct Session {
     moved: HashSet<u32>,
     ping: Option<(u64, Instant)>,
     next_ping: Instant,
+    /// When the device accepted the greeting.
+    greeted: Option<Instant>,
+    /// When the device last sent anything.
+    heard: Instant,
     output_done: bool,
 }
 
@@ -810,6 +818,8 @@ impl Session {
             moved: HashSet::new(),
             ping: None,
             next_ping: Instant::now() + PING_INTERVAL,
+            greeted: None,
+            heard: Instant::now(),
             output_done: false,
         })
     }
@@ -835,6 +845,7 @@ impl Session {
         self.output_done = fill(&mut self.link.output, &mut self.decoder)?;
         let mut again = Vec::new();
         while let Some(frame) = self.decoder.next()? {
+            self.heard = Instant::now();
             if self.greeting != Greeting::Accepted {
                 if let Err(error) = check_hello(&frame) {
                     if error.kind() == io::ErrorKind::Unsupported {
@@ -843,6 +854,7 @@ impl Session {
                     return Err(error);
                 }
                 self.greeting = Greeting::Accepted;
+                self.greeted = Some(self.heard);
                 self.status.reach(Reached::BridgeStarted);
                 self.link.lifecycle.greeted();
                 continue;
@@ -990,7 +1002,8 @@ impl Session {
     }
 
     /// Retires a session that stopped answering, and returns the
-    /// connections it had yet to open.
+    /// connections it had yet to open. Those already open stay, in case the
+    /// link recovers, until [`Self::replaced_at`].
     fn abandon(&mut self) -> Vec<Waiting> {
         self.retiring = true;
         self.link.lifecycle.unanswered();
@@ -1004,6 +1017,30 @@ impl Session {
                 waiting
             })
             .collect()
+    }
+
+    /// When the device will have been silent for too long, while it has yet
+    /// to answer a ping.
+    fn silent_at(&self) -> Option<Instant> {
+        self.ping
+            .map(|(_, sent)| sent.max(self.heard) + PING_DEADLINE)
+    }
+
+    /// When this retired session lets go of its connections, so that their
+    /// owners connect again through one of the `newer` sessions: SSH takes
+    /// most of a minute to notice a link that died without a word, and until
+    /// then they would show an old state as if it were current.
+    fn replaced_at(&self, newer: &[Session], now: Instant) -> Option<Instant> {
+        if !self.retiring || self.connected.is_empty() {
+            return None;
+        }
+        let silent = self.silent_at()?;
+        let reached = newer
+            .iter()
+            .filter(|session| session.silent_at().is_none_or(|at| now < at))
+            .filter_map(|session| session.greeted)
+            .min()?;
+        Some(silent.max(reached + REPLACED_GRACE))
     }
 
     /// Close the stream before settling the carrier, without holding up
@@ -1133,6 +1170,9 @@ pub(super) fn run(
     // Since when the carrier has said to wait for another session's dial.
     let mut admitting_since: Option<std::time::SystemTime> = None;
     let mut queued: VecDeque<Waiting> = VecDeque::new();
+    // Whether connections on a session that stopped answering need another
+    // to find out if the device can still be reached.
+    let mut replace = false;
 
     let forward_legacy = |legacy: &mut Vec<thread::JoinHandle<()>>, stream: UnixStream| {
         let owned = transport.clone();
@@ -1189,14 +1229,19 @@ pub(super) fn run(
             }
         }
         for session in &mut sessions {
+            let answered = !session.retiring;
             queued.extend(session.keepalive(now, next_token));
+            replace |= answered && session.retiring && !session.connected.is_empty();
             next_token += 1;
         }
         // Connections waiting for a session go to the newest that takes
         // them, starting one if none does.
-        while !queued.is_empty() {
+        while !queued.is_empty() || replace {
             if unsupported_until.is_some() {
-                let waiting = queued.pop_front().unwrap();
+                replace = false;
+                let Some(waiting) = queued.pop_front() else {
+                    break;
+                };
                 forward_legacy(&mut legacy, waiting.socket);
                 continue;
             }
@@ -1222,6 +1267,7 @@ pub(super) fn run(
                         // Found down by a recent dial, here or in another
                         // process: say so at once rather than dial again.
                         admitting_since = None;
+                        replace = false;
                         let failure = StreamFailure {
                             unreachable: Some(reason),
                             ..StreamFailure::default()
@@ -1261,14 +1307,18 @@ pub(super) fn run(
                                 .store(false, std::sync::atomic::Ordering::Release);
                             let _ = waiting.socket.shutdown(std::net::Shutdown::Both);
                         }
+                        replace = false;
                         failures = failures.saturating_add(1);
                         start_after = Some(now + session_backoff(failures));
                         break;
                     }
                 }
             }
+            replace = false;
             let session = sessions.last_mut().unwrap();
-            let waiting = queued.pop_front().unwrap();
+            let Some(waiting) = queued.pop_front() else {
+                break;
+            };
             let id = next_id;
             next_id = next_id.wrapping_add(1).max(1);
             session.open(id, waiting);
@@ -1318,7 +1368,7 @@ pub(super) fn run(
         // this at once, over and over.
         let mut wake = accept_after
             .into_iter()
-            .chain(start_after.filter(|_| !queued.is_empty()))
+            .chain(start_after.filter(|_| !queued.is_empty() || replace))
             .chain(
                 sessions
                     .iter()
@@ -1340,6 +1390,12 @@ pub(super) fn run(
                     .filter(|session| !session.retiring)
                     .filter_map(Session::reach_by),
             )
+            // A replaced session, by when it lets its connections go.
+            .chain(sessions.iter().enumerate().filter_map(|(index, session)| {
+                session
+                    .replaced_at(&sessions[index + 1..], now)
+                    .map(|at| at.max(now))
+            }))
             // Recheck carriers that are still settling shortly.
             .chain(
                 ending
@@ -1347,7 +1403,7 @@ pub(super) fn run(
                     .map(|session| session.deadline.min(now + Duration::from_millis(20))),
             )
             .min();
-        if !queued.is_empty() && wake.is_none() {
+        if (!queued.is_empty() || replace) && wake.is_none() {
             wake = Some(now + Duration::from_millis(50));
         }
         if poll(
@@ -1443,9 +1499,20 @@ pub(super) fn run(
                 }
             }
         }
-        // A retiring session ends once nothing uses it.
+        // A retiring session ends once nothing uses it, or once another
+        // reaches the device that it no longer does.
+        let now = Instant::now();
         for (index, session) in sessions.iter().enumerate() {
             if session.retiring && session.idle() {
+                ended.insert(index);
+            } else if session
+                .replaced_at(&sessions[index + 1..], now)
+                .is_some_and(|at| now >= at)
+            {
+                tracing::info!(
+                    device = transport.device.name,
+                    "the device answers on another session; ending the connections of the silent one"
+                );
                 ended.insert(index);
             }
         }
