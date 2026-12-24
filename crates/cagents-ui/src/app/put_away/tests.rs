@@ -252,7 +252,10 @@ fn the_row_brings_a_chat_back_from_another_channel_and_alt_tab_does_not() {
     assert!(!has_tab(&app, working));
 
     press_row(&mut app, orders);
-    assert_eq!(back_in_turn(&mut app, tokens, 1), [working]);
+    press_row(&mut app, tokens);
+    assert_eq!(app.durable.active_channel, Some(tokens));
+    assert!(has_tab(&app, working));
+    assert_eq!(app.workspace.focused(), Some(working));
 }
 
 /// A shell in front, which the row leads from to the channel's conversation,
