@@ -65,7 +65,8 @@ impl Cagents {
         self.close_account_popover();
         self.account_ui.table.close_popups();
         if let Some(card) = self.account_ui.installing_in(provider) {
-            return cosmic::task::message(Message::FocusCard(card));
+            // It may be in another project than the one on screen.
+            return cosmic::task::message(Message::Sidebar(SidebarAction::OpenCard { card }));
         }
         // It may have been found since the button was drawn.
         if !self.account_ui.cli_missing(provider) {
