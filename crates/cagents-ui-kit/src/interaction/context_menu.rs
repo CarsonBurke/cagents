@@ -567,6 +567,14 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
     ) {
+        // The menu takes its presses before the window can note them.
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+                | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
+        ) {
+            super::note_pointer_press();
+        }
         // Touch coordinates belong to the finger, independently of the last
         // mouse position. Native menu buttons use this cursor for hit tests.
         let cursor = match event {

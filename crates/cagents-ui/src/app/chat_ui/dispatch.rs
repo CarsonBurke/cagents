@@ -3917,6 +3917,7 @@ impl Cagents {
             }
             Action::OpenImage(..)
             | Action::FocusImage(_)
+            | Action::ImageKeyboard(..)
             | Action::CloseImage(_)
             | Action::EscapeImageDialog
             | Action::ImageNext(..)
@@ -4248,7 +4249,11 @@ impl Cagents {
                     return Task::none();
                 };
                 let request = uuid::Uuid::new_v4();
-                runtime.opening_attachment = Some((request, attachment.clone()));
+                runtime.opening_attachment = Some(OpeningAttachment {
+                    request,
+                    attachment: attachment.clone(),
+                    opener: crate::interaction::key_pressed_control(),
+                });
                 return cosmic::task::future(async move {
                     let loaded =
                         images::worker(move || images::attachment_preview(&attachment)).await;
@@ -4264,9 +4269,11 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                let Some((_, attachment)) = runtime
+                let Some(OpeningAttachment {
+                    attachment, opener, ..
+                }) = runtime
                     .opening_attachment
-                    .take_if(|(active, _)| *active == request)
+                    .take_if(|opening| opening.request == request)
                 else {
                     return Task::none();
                 };
@@ -4277,11 +4284,12 @@ impl Cagents {
                     images::Loaded::Ready(handle) => {
                         // Over the pane's transcript, as its own images open,
                         // so the composer stays usable while it shows.
-                        runtime.show_image(images::Gallery::attachment(
+                        let gallery = images::Gallery::attachment(
                             runtime.selected_subagent.clone(),
                             attachment,
                             handle,
-                        ));
+                        );
+                        runtime.show_image(gallery, opener);
                         return self.focus_image_viewer(target);
                     }
                     images::Loaded::Failed(error) => runtime.error = Some(error),
