@@ -180,6 +180,12 @@ impl Checks {
     pub(super) fn answer(&self, worktree: WorktreeId) -> Option<&Answer> {
         self.checks.get(&worktree)?.1.as_ref()
     }
+
+    /// The number of the question about `worktree` that waits for its answer.
+    pub(super) fn pending(&self, worktree: WorktreeId) -> Option<u64> {
+        let (number, answer) = self.checks.get(&worktree)?;
+        answer.is_none().then_some(*number)
+    }
 }
 
 /// Why a confirmed deletion stopped, and whether its row may simply run it
@@ -456,6 +462,52 @@ pub(super) fn landed_branch(review: &Review) -> Option<&str> {
             .as_deref()
             .is_none_or(|landed| !crate::repository::is_ref_of_branch(landed, branch))
     })
+}
+
+/// Whether `answer` has nothing for the person to read or choose before the
+/// worktree goes: no work that isn't on a branch, no ignored files that may be
+/// theirs, no agent at work, no terminal, no refusal, and no branch that could
+/// go too. This names all that is fine, so whatever else a review may come to
+/// say has to be shown first.
+pub(super) fn nothing_to_show(answer: &Answer) -> bool {
+    let Answer::Reviewed(review) = answer else {
+        return false;
+    };
+    let Review {
+        content: Content::Inspected(inspection),
+        merged_pull_request: _,
+        // They stay on the branch.
+        unpushed: _,
+        sessions,
+    } = &**review
+    else {
+        return false;
+    };
+    let crate::worktree_content::Inspection {
+        path: _,
+        branch: _,
+        head: _,
+        verdict,
+        landed_in: _,
+        staged,
+        modified,
+        untracked,
+        untracked_bytes: _,
+        filtered,
+        nested,
+        ignored: _,
+        ignored_total: _,
+        token,
+    } = inspection;
+    *verdict == Verdict::CommitsKept
+        && [staged, modified, untracked].into_iter().all(|n| *n == 0)
+        && filtered.is_empty()
+        && nested.is_empty()
+        && notable_ignored(inspection).is_none()
+        && token.is_some()
+        && sessions
+            .iter()
+            .all(|session| session.kind == SessionKind::Chat && !session.working)
 }
 
 /// Whether the branch goes too unless the person says otherwise: its pull

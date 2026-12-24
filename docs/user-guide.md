@@ -167,10 +167,14 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   positions.
 - Right-click project or worktree rows for their actions. Icon tooltips appear
   after 300 milliseconds.
-- Deleting a worktree warns about uncommitted files and unsaved editor changes.
-  Confirming discards those changes and removes the worktree, while retaining
-  its branch. Primary and locked worktrees cannot be deleted; pending editor
-  saves must finish first.
+- Deleting a worktree first checks what would be lost, and says so. Uncommitted
+  changes are saved in a Git snapshot; ignored files such as `.env` and unsaved
+  editor changes are lost. The branch stays, unless its work has landed and you
+  tick the box to delete it too. The box starts ticked once its pull request has
+  merged. You can press **Delete worktree** while the check runs: the worktree is
+  then deleted only if there is nothing to tell you, and otherwise the dialog
+  shows what it found and waits for another press. Primary and locked worktrees
+  cannot be deleted; pending editor saves must finish first.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
