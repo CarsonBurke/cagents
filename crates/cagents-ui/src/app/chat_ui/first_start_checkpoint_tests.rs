@@ -307,10 +307,8 @@ fn check_device_account(app: &mut Cagents, target: Target) -> DeviceDraftStartPe
         .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
     let source = draft.session.clone();
     app.replace_chat_conversation(target.card, source.clone());
-    let (source_account, runtime_ref) = app
-        .automatic_device_draft_source(target, PromptMode::Send)
-        .unwrap();
-    assert!(runtime_ref.is_draft());
+    assert!(app.draft_routes_through_daemon(target));
+    let source_account = app.known_account(&current).unwrap();
     let account = app
         .available_routing_account(&source_account, None, None)
         .unwrap();
@@ -368,7 +366,7 @@ fn device_account_permission_check_records_why_the_first_send_stopped() {
         DuringCheck::ModeUnavailable,
     ] {
         let (mut app, _directory, card, target) = fixture();
-        let checked = check_device_account(&mut app, target);
+        let mut checked = check_device_account(&mut app, target);
         let source = checked.checkpoint.source.clone();
         let same_mode = DraftPermissionResolution {
             mode: Some(checked.shown.clone()),
@@ -386,7 +384,11 @@ fn device_account_permission_check_records_why_the_first_send_stopped() {
                 )
             }
             DuringCheck::AccountChanged => {
-                report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), true);
+                // As one linked to another home since the check began.
+                checked.account.home = account::AccountHome::Managed {
+                    key: uuid::Uuid::from_u128(105),
+                    path: "/relinked/other-home".into(),
+                };
                 (
                     SendRefusal::AccountUnavailable,
                     "The available account changed",
@@ -433,6 +435,61 @@ fn device_account_permission_check_records_why_the_first_send_stopped() {
         assert_eq!(draft.session, source);
         assert_eq!(draft.composer.text(), text);
         assert_eq!(draft.attachments, attachments);
+        assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+        no_starter(&app, card);
+    }
+}
+
+/// The account a device's daemon chose keeps the draft once its permissions
+/// are checked, though the one the draft shows has usage left too.
+#[test]
+fn a_device_draft_starts_on_the_checked_account_while_its_own_has_usage() {
+    let (mut app, _directory, card, target) = fixture();
+    let checked = check_device_account(&mut app, target);
+    let chosen = checked.account.id();
+    let candidate = checked.checkpoint.candidate.id;
+    let shown = checked.shown.clone();
+    report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), true);
+
+    drop(
+        app.handle_chat_ui(Action::DeviceDraftStartPermissionChecked(
+            Box::new(checked),
+            Ok(DraftPermissionResolution {
+                mode: Some(shown.clone()),
+                apply_remembered: true,
+            }),
+        )),
+    );
+    let pending = &app.chat_ui.draft_checkpoints[&card];
+    assert_eq!(pending.candidate.id, candidate);
+    assert_eq!(
+        app.chat_account(Provider::Codex, &pending.candidate.launch.recipe),
+        Some(chosen)
+    );
+    assert_eq!(pending.expected_permission, Some(shown));
+}
+
+/// A draft can't go to another of a device's accounts, whose default may
+/// allow more, before the device has said what this one's allows.
+#[test]
+fn a_device_draft_changes_accounts_only_once_its_permissions_are_known() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let (mut app, _directory, card, target) = fixture_for_provider(provider);
+        let alternate = app.account_ui.add_managed_fixture(provider, 105);
+        let alternate = app.known_account(&alternate).unwrap();
+        let draft = app.chat_card_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut draft.snapshot).permission_mode = None;
+        draft.draft_permission.pending = Some(1);
+        let backend = Some(("device".into(), "fixture-host".into(), "fixture-key".into()));
+
+        let text = runtime(&app, card).composer.text();
+        assert_send_refusal(
+            target,
+            SendRefusal::DevicePermissionUnconfirmed,
+            &text,
+            || drop(app.start_chat_draft_on(target, Some(alternate), backend)),
+        );
+        assert_eq!(runtime(&app, card).composer.text(), text);
         assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
         no_starter(&app, card);
     }

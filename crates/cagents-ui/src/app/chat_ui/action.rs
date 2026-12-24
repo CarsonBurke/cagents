@@ -1,15 +1,17 @@
 use super::*;
 
 /// Result of asking the daemon's `chat.account_route.v1` which account a new
-/// local draft should start on.
+/// draft should start on.
 #[derive(Clone, Debug)]
 pub enum CapacityRouteOutcome {
     /// The daemon selected and reserved an account for the draft.
     Routed(crate::terminal_ipc::named::ChatAccountRouteReply),
-    /// The daemon could not answer (offline, busy, or predates the route), so
-    /// the window may fall back to the draft's shown account when it is not
-    /// blocked.
+    /// The daemon could not answer (offline or busy), so the window may fall
+    /// back to the draft's shown account when it is not blocked.
     Fallback,
+    /// The daemon predates the route. A device can keep an older one, so
+    /// there the window moves the draft off a blocked account by itself.
+    Unsupported,
     /// The daemon selected another account, which doesn't have every skill
     /// the draft names as the shown account has it.
     LacksSkill,

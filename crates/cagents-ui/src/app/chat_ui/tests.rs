@@ -7821,6 +7821,85 @@ fn a_draft_naming_a_skill_starts_only_where_the_skill_is_the_same() {
     );
 }
 
+/// A draft in a device window starts on the account the device's daemon
+/// chooses, though the one it shows has usage left. A device whose daemon is
+/// too old to choose starts it where it shows, or on another account once
+/// that one is out, unless the draft names a skill only read from there.
+#[test]
+fn a_device_window_draft_starts_where_the_device_s_daemon_routes_it() {
+    if !on_fixture_device("a_device_window_draft_starts_where_the_device_s_daemon_routes_it") {
+        return;
+    }
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let storage = tempfile::tempdir().unwrap();
+    open_session_at(
+        &mut app,
+        storage.path().join("device-route-test.sqlite3"),
+        "chat-device-route-test",
+    );
+    let shown = Account::system(Provider::Codex).id();
+    let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let draft = |app: &mut Cagents, text: &str| {
+        let card = draft_chat(app);
+        let runtime = chat_runtime_mut(app, card);
+        // The device has said which mode the account it shows starts in.
+        runtime.draft_permission.pending = None;
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.permission_mode = Some("read-only".into());
+        snapshot.skills = vec![chat::Skill {
+            name: "review".into(),
+            description: String::new(),
+            invocation: "$review".into(),
+        }];
+        runtime.replace_draft(text_editor::Content::with_text(text));
+        (card, runtime.target)
+    };
+    let answer = |app: &mut Cagents, target: Target, outcome: CapacityRouteOutcome| {
+        assert!(app.draft_routes_through_daemon(target));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
+        drop(app.handle_chat_ui(Action::CapacityRouted(target, receipt, outcome)));
+    };
+    let started = |app: &Cagents, card: CardId| {
+        let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+        assert!(checkpoint.backend.is_some());
+        app.chat_account(Provider::Codex, &checkpoint.candidate.launch.recipe)
+    };
+
+    let (card, target) = draft(&mut app, "Routed by the device");
+    answer(&mut app, target, route_draft_reply(&alternate));
+    assert_eq!(started(&app, card), Some(alternate.clone()));
+
+    let (card, target) = draft(&mut app, "An older device");
+    answer(&mut app, target, CapacityRouteOutcome::Unsupported);
+    assert_eq!(started(&app, card), Some(shown.clone()));
+
+    let (plain, plain_target) = draft(&mut app, "An older device, its account out");
+    let (skilled, skilled_target) = draft(&mut app, "/review the layout");
+    report_codex_quota(&mut app, &shown, false);
+    report_codex_quota(&mut app, &alternate, true);
+    answer(&mut app, plain_target, CapacityRouteOutcome::Unsupported);
+    assert_eq!(started(&app, plain), Some(alternate));
+    answer(&mut app, skilled_target, CapacityRouteOutcome::Unsupported);
+    assert!(!app.chat_start_pending(skilled));
+    assert_eq!(
+        chat_runtime(&app, skilled).composer.text().trim(),
+        "/review the layout"
+    );
+}
+
+/// The daemon asked is the window's own, which can't choose among the
+/// accounts of another device a pane is on.
+#[test]
+fn a_draft_on_another_device_than_the_window_s_is_not_routed() {
+    let (mut app, card, target) = draft_app();
+    app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    write(&mut app, card, "Start on the other computer");
+    assert!(app.draft_routes_through_daemon(target));
+    crate::app::device_keys::place_card_on(&mut app, card, crate::app::device_keys::away());
+    assert!(!app.draft_routes_through_daemon(target));
+}
+
 /// An account whose home links the shown one's skills has the same ones; one
 /// with a copy of its own, or none, doesn't.
 #[test]

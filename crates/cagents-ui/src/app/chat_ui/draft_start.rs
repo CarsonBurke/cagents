@@ -737,6 +737,27 @@ impl Cagents {
                 clear_draft_permission_override(recipe, provider);
                 verify_local = Some((shown, requested, account));
             }
+        } else if backend.is_some()
+            && automatic_account
+            && matches!(
+                recipe_permission_mode(recipe, provider),
+                PermissionPreview::ReadConfig
+            )
+            && runtime.chosen_permission_mode().is_none()
+            && (provider == Provider::Claude
+                || provider == Provider::Codex && runtime.draft_permission.pending.is_some())
+        {
+            // The other account can have a different default, so the mode it
+            // starts with is checked against this one's, which the device
+            // hasn't said yet. Codex may have none to say.
+            let note = if runtime.draft_permission.pending.is_some() {
+                "Checking permission settings on the device. Your message is still in the composer."
+            } else {
+                "The device couldn't confirm this draft's permissions. Choose a mode before switching accounts."
+            };
+            let check = self.read_draft_permission(target, true);
+            let kept = self.decline_send(target, SendRefusal::DevicePermissionUnconfirmed, note);
+            return Task::batch([check, kept]);
         } else if backend.is_none()
             && automatic_account
             && provider == Provider::Claude
@@ -998,11 +1019,7 @@ impl Cagents {
         }
         // A fresher reading on another account cannot replace the one whose
         // permission mode was checked. Only this candidate must remain valid.
-        let can_route = self
-            .automatic_device_draft_source(target, PromptMode::Send)
-            .is_some_and(|(source, runtime)| source.id() != account.id() && runtime.is_draft())
-            && self.routing_account_available(&account);
-        if !can_route {
+        if !self.can_start_routed_draft_on(target, &account) {
             return self.decline_send(target, SendRefusal::AccountUnavailable, "The available account changed during the device's permission check. Send again to retry.");
         }
         let resolution = match resolution {

@@ -1145,26 +1145,6 @@ impl Cagents {
         target: Target,
         mode: PromptMode,
     ) -> Option<(Account, &Runtime)> {
-        let (current, runtime) = self.automatic_chat_source_inner(target, mode, false)?;
-        Some((current, runtime))
-    }
-
-    /// Window-side automatic-source eligibility for a remote/device draft
-    /// whose permission check is already in flight on a device.
-    pub(super) fn automatic_device_draft_source(
-        &self,
-        target: Target,
-        mode: PromptMode,
-    ) -> Option<(Account, &Runtime)> {
-        self.automatic_chat_source_inner(target, mode, true)
-    }
-
-    fn automatic_chat_source_inner(
-        &self,
-        target: Target,
-        mode: PromptMode,
-        device_draft: bool,
-    ) -> Option<(Account, &Runtime)> {
         if mode != PromptMode::Send || self.chat_start_pending(target.card) {
             return None;
         }
@@ -1180,7 +1160,7 @@ impl Cagents {
             || slash_invocation(&runtime.composer.text(), &runtime.snapshot).is_some()
             || resume_invocation(&runtime.composer.text()).is_some()
             || runtime.is_draft()
-                && ((!device_draft && self.draft_routes_through_daemon(target))
+                && (self.draft_routes_through_daemon(target)
                     || names_skill(&runtime.composer.text(), &runtime.snapshot.skills))
         {
             return None;
@@ -1667,9 +1647,9 @@ impl Cagents {
     /// account. The daemon reserves that account for the conversation until
     /// it is hosted, so drafts sent together spread out instead of all
     /// starting on the account that looked emptiest. One that names a skill
-    /// goes only where that skill is the same. Drafts pinned to an
-    /// account, on another device or with only one account to choose from
-    /// start as they are.
+    /// goes only where that skill is the same. Drafts pinned to an account,
+    /// in a pane on another device than the window's or with only one account
+    /// to choose from start as they are.
     pub(super) fn route_chat_draft(&mut self, target: Target) -> Task<Message> {
         if self.chat_ui.capacity_routes.contains_key(&target) {
             return Task::none();
@@ -1708,9 +1688,10 @@ impl Cagents {
                 if cancel.is_cancelled() {
                     return CapacityRouteOutcome::Fallback;
                 }
-                // Never start a daemon merely to route; starting the draft
-                // starts one, on the account it would have used anyway.
-                let socket = match crate::terminal::ipc::daemon_socket_path() {
+                // Never start a daemon merely to route, here or on the
+                // window's device; starting the draft starts one, on the
+                // account it would have used anyway.
+                let socket = match crate::terminal::existing_daemon_socket_path() {
                     Ok(socket) => socket,
                     Err(error) => {
                         tracing::warn!(%error, "couldn't route a new chat's account; starting on its own");
@@ -1742,7 +1723,7 @@ impl Cagents {
                             CapacityRouteOutcome::Routed(reply)
                         }
                     }
-                    Ok(None) => CapacityRouteOutcome::Fallback,
+                    Ok(None) => CapacityRouteOutcome::Unsupported,
                     Err(ControlError::Remote {
                         code: ProtocolErrorCode::NotAdmitted,
                         message,
@@ -1799,9 +1780,9 @@ impl Cagents {
         })
     }
 
-    /// Whether `target` is a local draft whose account choice and reservation
-    /// belong to the daemon (`chat.account_route.v1`) rather than window-side
-    /// routing.
+    /// Whether `target` is a draft whose account choice and reservation belong
+    /// to the window's daemon, its device's in a device window
+    /// (`chat.account_route.v1`), rather than window-side routing.
     pub(super) fn draft_routes_through_daemon(&self, target: Target) -> bool {
         let Some(runtime) = self.chat_runtime(target) else {
             return false;
@@ -1813,11 +1794,7 @@ impl Cagents {
         let provider = launch.provider;
         if runtime.starts_where_shown()
             || !self.routes_new_chat(provider, &launch.recipe)
-            || draft_start_backend().is_some()
             || self.card_device(target.card) != crate::device::DeviceKey::Primary
-            || self
-                .card_endpoint(target.card)
-                .is_ok_and(|endpoint| endpoint.is_remote())
         {
             return false;
         }
@@ -1989,14 +1966,34 @@ impl Cagents {
             }
             CapacityRouteOutcome::Fallback => {
                 if let Some(account) = shown_out {
-                    let model = self
-                        .chat_runtime(target)
-                        .and_then(|runtime| runtime.chosen_model().id);
-                    let note = self.no_alternate_note(&account, None, model);
-                    return self.decline_send(target, SendRefusal::AccountUnavailable, note);
+                    return self.decline_blocked_draft(target, &account);
                 }
                 None
             }
+            CapacityRouteOutcome::Unsupported => match shown_out {
+                Some(shown) => {
+                    // The window reads no other account's skills, so a draft
+                    // that names one stays where they were read.
+                    let alternate = self
+                        .chat_runtime(target)
+                        .filter(|runtime| {
+                            crate::device::is_remote()
+                                && !names_skill(&runtime.composer.text(), &runtime.snapshot.skills)
+                        })
+                        .and_then(|runtime| {
+                            self.available_routing_account(&shown, None, runtime.chosen_model().id)
+                        });
+                    if alternate.is_none() {
+                        // Another account may only lack a recent reading, so
+                        // read them for the next Send.
+                        let (_, refresh) = self.refresh_routing_accounts(&shown, None);
+                        let kept = self.decline_blocked_draft(target, &shown);
+                        return Task::batch([refresh, kept]);
+                    }
+                    alternate
+                }
+                None => None,
+            },
             CapacityRouteOutcome::Routed(routed) => {
                 if current.as_ref() == Some(&routed.account) {
                     None
@@ -2041,6 +2038,16 @@ impl Cagents {
             runtime.update_holds = held_for_update;
         }
         self.start_routed_draft(target, account, route.chat)
+    }
+
+    /// Keeps `target`'s message where the account it shows is out and no other
+    /// was found.
+    fn decline_blocked_draft(&mut self, target: Target, shown: &Account) -> Task<Message> {
+        let model = self
+            .chat_runtime(target)
+            .and_then(|runtime| runtime.chosen_model().id);
+        let note = self.no_alternate_note(shown, None, model);
+        self.decline_send(target, SendRefusal::AccountUnavailable, note)
     }
 
     /// Starts `target`'s draft as `chat`. Once a start has begun under that

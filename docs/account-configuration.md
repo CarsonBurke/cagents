@@ -227,8 +227,9 @@ hasn't listed its models lately is still considered. Choosing an account
 reserves it for that chat until the daemon hosts it, so chats sent
 together spread across accounts instead of all starting on the one that looked
 emptiest. A first message that names a skill goes to another account only when
-that account has the same skill. A chat sent in a device window, or to a daemon
-that predates this routing, starts on the account its draft shows.
+that account has the same skill. A device window's chats are placed the same
+way, among the device's accounts, by the device's daemon. A chat sent to a
+daemon that predates this routing starts on the account its draft shows.
 
 Agents and commands arrive many at a time and nobody watches them, so they also
 spread. An account whose agents, with the subagents they run, will use up its
