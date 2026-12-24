@@ -295,6 +295,11 @@ pub fn align_resume_identity(arguments: &mut [String], id: &str) -> Result<(), S
 /// Where an account's shared Codex daemon listens, relative to its home.
 const SHARED_CONTROL_SOCKET: &str = "app-server-control/app-server-control.sock";
 
+/// Why a new chat can't start on an account Codex has never run with. Worded
+/// so [`crate::chat::requires_sign_in`] offers the sign-in for it.
+const NEVER_SIGNED_IN: &str =
+    "Codex is not logged in on this account. Sign in to it, then send your message again.";
+
 /// The account home a Codex process launched from `spec` keeps its state in.
 fn account_home(spec: &ProcessSpec) -> Result<PathBuf, &'static str> {
     let home = spec
@@ -580,10 +585,19 @@ fn create_inner(
         identity.canonical_home.clone()
     } else {
         std::fs::canonicalize(&home).map_err(|e| {
-            super::SetupError::Unavailable(format!(
-                "Cannot verify Codex account directory {}: {e}",
-                home.display()
-            ))
+            // Codex makes its folder when somebody first signs in, so a new
+            // chat without one needs that. A saved chat had one, which is
+            // missing rather than never made.
+            super::SetupError::Unavailable(
+                if e.kind() == std::io::ErrorKind::NotFound && launch.session_id.is_none() {
+                    NEVER_SIGNED_IN.into()
+                } else {
+                    format!(
+                        "Cannot verify Codex account directory {}: {e}",
+                        home.display()
+                    )
+                },
+            )
         })?
     };
     // Joining a thread that already exists means joining whichever process
