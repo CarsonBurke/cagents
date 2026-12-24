@@ -951,8 +951,15 @@ class StartWorkTest {
             listOf("The permissions you chose aren't offered here now.", "The account you chose isn't offered here now."),
             StartChoices(permissionMode = ModePick("gone"), account = "gone").resolve(before).replaced,
         )
+        // The default is what starts, whatever an account without a list calls it.
+        assertEquals(emptyList(), StartChoices(model = ModelPick("default", null)).resolve(renewed).replaced)
+        val gone = StartChoices(provider = "codex", account = "gone", model = ModelPick(null, null))
+        val shown = gone.resolve(before)
+        assertEquals(listOf("The agent you chose isn't offered here now."), shown.replaced)
         // Choosing again settles it.
-        assertEquals(emptyList(), StartChoices().resolve(renewed).replaced)
+        val again = gone.withModel(shown.offer.modelRow("opus"), shown)
+        assertEquals(StartChoices(provider = "claude", model = ModelPick("opus", null)), again)
+        assertEquals(emptyList(), again.resolve(before).replaced)
     }
 
     @Test

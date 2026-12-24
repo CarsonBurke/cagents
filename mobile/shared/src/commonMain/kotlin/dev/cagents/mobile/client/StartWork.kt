@@ -647,10 +647,14 @@ data class StartChoices(
 
     /**
      * Chooses the model of [row], keeping the reasoning effort [shown] where
-     * that model offers it, as switching a conversation's model does.
+     * that model offers it, as switching a conversation's model does. What
+     * was chosen before and is gone since is let go of.
      */
-    fun withModel(row: ModelRow, shown: ResolvedStart): StartChoices =
-        copy(model = ModelPick(row.id, shown.reasoning?.takeIf { it in row.reasoning }))
+    fun withModel(row: ModelRow, shown: ResolvedStart): StartChoices = copy(
+        provider = provider?.let { shown.provider?.id },
+        account = account?.takeIf { it == shown.account?.id },
+        model = ModelPick(row.id, shown.reasoning?.takeIf { it in row.reasoning }),
+    )
 
     /** Chooses the reasoning effort [level] of the model [shown], or with null that model's own. */
     fun withReasoning(level: String?, shown: ResolvedStart): StartChoices = copy(model = ModelPick(shown.modelRow.id, level))
@@ -681,10 +685,11 @@ data class StartChoices(
             ?: offer.pick
         // Each says why a default isn't what was chosen for new chats, until the person chooses here,
         // or that what they chose here is gone, as once the computer has read its models again.
-        val replaced = listOfNotNull(
+        val agentGone = provider != null && agent != null && agent.id != provider
+        val replaced = if (agentGone) listOf("The agent you chose isn't offered here now.") else listOfNotNull(
             options.defaultProviderReplaced.takeIf { agent != named && agent?.id == options.defaultProvider },
             offer.modelReplaced.takeIf { chosenModel == null }
-                ?: "The model you chose isn't offered here now.".takeIf { model != null && chosenModel?.model != model.model },
+                ?: "The model you chose isn't offered here now.".takeIf { model != null && model.model != DEFAULT_ALIAS && chosenModel?.model != model.model },
             offer.permissionModeReplaced.takeIf { picked == null }
                 ?: "The permissions you chose aren't offered here now.".takeIf { permissionMode != null && picked == null },
             "The account you chose isn't offered here now.".takeIf { this.account != null && account?.id != this.account },
