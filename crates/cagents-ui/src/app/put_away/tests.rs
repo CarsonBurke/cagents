@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::chat_ui::tests::{chat_runtime_mut, live_chat, working_chat};
+use crate::app::chat_ui::tests::{chat_runtime_mut, live_chat, working_chat, write};
 use crate::app::tests::context_inspector_test_app;
 use workspace_widget::GlobalShortcut as Command;
 
@@ -199,7 +199,7 @@ fn each_press_on_the_row_brings_back_one_more_chat() {
     assert_eq!(app.durable.active_channel, Some(tokens));
     app.sidebar_state.set_card_activity(
         asking,
-        crate::agent::Activity::new(Provider::Claude, ActivityState::Question),
+        crate::agent::Activity::new(crate::agent::Provider::Claude, ActivityState::Question),
     );
     assert_eq!(
         back_in_turn(&mut app, tokens, 4),
@@ -265,13 +265,12 @@ fn a_chat_with_unsent_text_comes_back_with_it() {
     let working = working_chat(&mut app, "working");
     let kept = live_chat(&mut app, Some("kept"));
     let [tokens, _] = in_channels(&mut app, &[working, kept], &[]);
-    chat_runtime_mut(&mut app, working)
-        .replace_draft(text_editor::Content::with_text("and then the tests"));
+    write(&mut app, working, "and then the tests");
     drop(app.update(Message::CloseCard(working)));
     assert!(!has_tab(&app, working));
     assert_eq!(back_in_turn(&mut app, tokens, 1), [working]);
     let runtime = chat_runtime_mut(&mut app, working);
-    assert_eq!(runtime.composer.text().trim_end(), "and then the tests");
+    assert_eq!(runtime.unsent_text().trim_end(), "and then the tests");
 }
 
 /// A chat outside every channel comes back from its worktree's row, or from
