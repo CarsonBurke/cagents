@@ -856,6 +856,9 @@ pub struct SidebarProject {
     pub pull_requests: Vec<SidebarPullRequest>,
     pub github_status: String,
     pub github_ready: bool,
+    /// Why new pull requests can't be opened, where the project is on GitHub
+    /// and the person can fix it or wait it out.
+    pub github_refusal: Option<&'static str>,
     pub cached_display: Option<CachedDisplay>,
     pub operations: Vec<WorktreeOperationRow>,
     pub avatar: Option<cosmic::iced::advanced::image::Handle>,
@@ -902,6 +905,7 @@ impl SidebarProject {
             channels,
             panes,
             github_ready,
+            github_refusal,
             operations,
             avatar,
             unreachable,
@@ -923,6 +927,7 @@ impl SidebarProject {
             && *navigation_order == other.navigation_order
             && *device_primary == other.device_primary
             && *github_ready == other.github_ready
+            && *github_refusal == other.github_refusal
             && *reloading == other.reloading
             && *unreachable == other.unreachable
             && *awaiting == other.awaiting
@@ -936,6 +941,27 @@ impl SidebarProject {
                 .iter()
                 .zip(&other.worktrees)
                 .all(|(one, other)| one.draws_as(other, checkout_status))
+    }
+}
+
+/// What a project's menus make of its GitHub commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubOffer {
+    /// It isn't on GitHub, or nothing has said so yet.
+    Absent,
+    /// It is, but nothing can be opened there now, for this reason.
+    Refused(&'static str),
+    Ready,
+}
+
+impl GitHubOffer {
+    /// The reason for a refusal, naming the `device` it is to be fixed on.
+    pub(crate) fn refusal(self, device: Option<&str>) -> Option<String> {
+        match (self, device) {
+            (Self::Refused(reason), Some(device)) => Some(format!("On {device}: {reason}")),
+            (Self::Refused(reason), None) => Some(reason.to_owned()),
+            (Self::Absent | Self::Ready, _) => None,
+        }
     }
 }
 
@@ -1459,6 +1485,7 @@ impl SidebarProject {
             pull_requests,
             github_status: "GitHub has not been refreshed.".into(),
             github_ready: false,
+            github_refusal: None,
             cached_display: None,
             operations: Vec::new(),
             avatar: None,
@@ -1815,6 +1842,15 @@ impl SidebarProject {
     /// connected to GitHub whose folder can be read.
     pub fn lists_pull_requests(&self) -> bool {
         self.kind == ProjectKind::Git && self.github_ready && self.unreachable.is_none()
+    }
+
+    /// Whether its menus offer its GitHub commands, and why not.
+    pub fn github_offer(&self) -> GitHubOffer {
+        match self.github_refusal {
+            _ if self.github_ready => GitHubOffer::Ready,
+            Some(reason) => GitHubOffer::Refused(reason),
+            None => GitHubOffer::Absent,
+        }
     }
 
     /// How many of the pull requests it lists wait for the user's review;

@@ -373,6 +373,48 @@ fn repository_loaded_preserves_the_owner_avatar_and_project_count_on_reload() {
     });
 }
 
+/// A load lists the checkouts before GitHub answers, so a missing GitHub CLI
+/// is still what the menus say until it does.
+#[test]
+fn a_github_refusal_stands_until_github_answers_again() {
+    removal_callback_test(|| {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let project = ProjectId::new();
+        let loaded = load_project(
+            directory.path(),
+            Some(project),
+            CancellationToken::new(),
+            true,
+            Some(ProjectKind::Folder),
+            |_| None,
+        )
+        .unwrap();
+        let missing = GitHubAvailability::MissingCli.refusal();
+        assert!(missing.is_some());
+        for (generation, github, refusal) in [
+            (1, GitHubAvailability::MissingCli, missing),
+            (2, GitHubAvailability::Loading { confirmed: None }, missing),
+            (3, GitHubAvailability::NotAssociated, None),
+        ] {
+            let mut loaded = loaded.clone();
+            loaded.github = github;
+            app.repository_load.generations.insert(project, generation);
+            drop(app.update(Message::RepositoryLoaded {
+                open_cards: false,
+                project_id: project,
+                generation,
+                result: Ok(Box::new(loaded)),
+            }));
+            assert_eq!(
+                app.sidebar_model.project(project).unwrap().github_refusal,
+                refusal,
+                "load {generation}"
+            );
+        }
+    });
+}
+
 fn removal_receipt_app() -> (
     Cagents,
     PathBuf,

@@ -4060,7 +4060,7 @@ fn a_row_offers_to_settle_and_read_what_it_shows() {
             false,
             true,
             true,
-            false,
+            GitHubOffer::Absent,
             ProjectMenus::default(),
             Some(1),
             RowOffers { unread, unfinished },
@@ -4402,7 +4402,7 @@ fn row_quick_delete_centers_its_glyph_in_the_whole_hit_area() {
             false,
             None,
             false,
-            true,
+            GitHubOffer::Ready,
             ProjectMenus::default(),
             WorktreeRowState::default(),
             false,
@@ -4438,7 +4438,7 @@ fn worktree_changes_icons_can_be_hidden_without_hiding_activity() {
                 false,
                 None,
                 false,
-                false,
+                GitHubOffer::Absent,
                 ProjectMenus::default(),
                 WorktreeRowState::default(),
                 compact,
@@ -4498,7 +4498,7 @@ fn only_merged_nonprimary_worktree_rows_expose_delete_quick_action() {
             primary,
             None,
             false,
-            true,
+            GitHubOffer::Ready,
             ProjectMenus::default(),
             WorktreeRowState::default(),
             false,
@@ -5442,7 +5442,7 @@ fn long_worktree_labels_cannot_paint_over_status_or_badges() {
             true,
             None,
             false,
-            false,
+            GitHubOffer::Absent,
             ProjectMenus::default(),
             WorktreeRowState {
                 has_panes: true,
@@ -6485,7 +6485,7 @@ fn a_merged_worktrees_wide_status_hides_under_its_delete() {
             false,
             None,
             false,
-            true,
+            GitHubOffer::Ready,
             ProjectMenus::default(),
             row_state.clone(),
             false,
@@ -8541,7 +8541,7 @@ fn the_main_checkout_offers_no_deletion() {
             project_id(1),
             Some(WorktreeId::from_uuid(Uuid::from_u128(2))),
             true,
-            true,
+            GitHubOffer::Ready,
             ProjectMenus {
                 primary,
                 ..ProjectMenus::default()
@@ -8565,7 +8565,7 @@ fn a_worktrees_menu_offers_to_steward_its_work_where_there_is_a_queue() {
             project_id(1),
             worktree,
             git,
-            true,
+            GitHubOffer::Ready,
             ProjectMenus {
                 primary,
                 steward,
@@ -8614,12 +8614,12 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
         icon: "code".into(),
     }];
     let worktree = Some(WorktreeId::from_uuid(Uuid::from_u128(2)));
-    let labels = |worktree_id, github_ready, device| {
+    let labels = |worktree_id, github, device| {
         project_menu_commands(
             project_id(1),
             worktree_id,
             true,
-            github_ready,
+            github,
             ProjectMenus {
                 editors: &editors,
                 device,
@@ -8632,7 +8632,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
         .map(|(label, _, command)| (label, command))
         .collect::<Vec<_>>()
     };
-    let local = labels(worktree, true, None);
+    let local = labels(worktree, GitHubOffer::Ready, None);
     for command in [
         ProjectCommand::NewWorktreeFromBranch,
         ProjectCommand::PullRequest,
@@ -8649,9 +8649,13 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
         "Open in Code".into(),
         ProjectCommand::OpenEditor("code".into())
     )));
-    for github_ready in [false, true] {
+    for github in [
+        GitHubOffer::Absent,
+        GitHubOffer::Refused("Sign in with gh auth login"),
+        GitHubOffer::Ready,
+    ] {
         for row in [worktree, None] {
-            let device = labels(row, github_ready, Some("amd"));
+            let device = labels(row, github, Some("amd"));
             let offers = |command| device.iter().any(|(_, listed)| *listed == command);
             assert!(
                 device.contains(&("Browse files on amd".into(), ProjectCommand::Reveal)),
@@ -8660,12 +8664,12 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
             assert_eq!(offers(ProjectCommand::NewWorktreeFromBranch), row.is_some());
             assert_eq!(
                 offers(ProjectCommand::PullRequest),
-                github_ready && row.is_some(),
+                github != GitHubOffer::Absent && row.is_some(),
                 "{device:?}"
             );
             assert_eq!(
                 offers(ProjectCommand::RepositoryUrl),
-                github_ready,
+                github == GitHubOffer::Ready,
                 "{device:?}"
             );
             assert!(
@@ -8758,6 +8762,59 @@ fn chosen_in_menu(
     Some(messages)
 }
 
+/// A project on GitHub keeps its pull request entry while GitHub's tool is
+/// missing or signed out: greyed, with what to do about it, on which device.
+#[test]
+fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
+    const PULL_REQUEST: &str = "Open or create pull request…";
+    const REASON: &str = "Sign in with gh auth login";
+    let (project, worktree) = (project_id(17), worktree(1, "feature", false).id);
+    let checkout = |has_branch, github, device| {
+        context_controls(
+            widget::Space::new().width(900).height(900),
+            project,
+            Some(worktree),
+            false,
+            true,
+            has_branch,
+            github,
+            ProjectMenus {
+                device,
+                ..ProjectMenus::default()
+            },
+            Some(1),
+            RowOffers::default(),
+        )
+    };
+    let refused = GitHubOffer::Refused(REASON);
+    for (device, reason) in [
+        (None, REASON.to_owned()),
+        (Some("amd"), format!("On amd: {REASON}")),
+    ] {
+        for text in [PULL_REQUEST, &reason] {
+            assert_eq!(
+                chosen_in_menu(checkout(true, refused, device), text),
+                Some(Vec::new()),
+                "{text}"
+            );
+        }
+    }
+    // A checkout without a branch has its own reason.
+    assert_eq!(chosen_in_menu(checkout(false, refused, None), REASON), None);
+    assert_eq!(
+        chosen_in_menu(checkout(true, GitHubOffer::Absent, None), PULL_REQUEST),
+        None
+    );
+    assert_eq!(
+        chosen_in_menu(checkout(true, GitHubOffer::Ready, None), PULL_REQUEST),
+        Some(vec![SidebarAction::ProjectCommand {
+            project_id: project,
+            worktree_id: Some(worktree),
+            command: ProjectCommand::PullRequest,
+        }])
+    );
+}
+
 #[test]
 fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
     let element = context_controls(
@@ -8767,7 +8824,7 @@ fn project_menu_renders_copy_path_and_dispatches_its_original_project() {
         false,
         true,
         true,
-        false,
+        GitHubOffer::Absent,
         ProjectMenus::default(),
         Some(1),
         RowOffers::default(),
@@ -8812,7 +8869,7 @@ fn context_menu_preserves_child_cursors_and_primary_clicks() {
         false,
         true,
         true,
-        false,
+        GitHubOffer::Absent,
         ProjectMenus::default(),
         Some(1),
         RowOffers::default(),
@@ -10997,7 +11054,7 @@ fn context_rows_survive_opening_and_closing_a_modal() {
             modal,
             true,
             true,
-            true,
+            GitHubOffer::Ready,
             ProjectMenus::default(),
             Some(1),
             RowOffers::default(),
@@ -15985,7 +16042,7 @@ fn terminal_pull_request_rows_hide_retained_review_and_check_badges() {
             false,
             None,
             false,
-            true,
+            GitHubOffer::Ready,
             ProjectMenus::default(),
             WorktreeRowState {
                 has_panes: true,
