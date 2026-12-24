@@ -4598,6 +4598,17 @@ fn a_dialog_is_named_by_its_title() {
             .collect();
         assert_eq!(dialogs.len(), 1);
         assert!(dialogs[0].node().is_modal());
+        // Only the title is said, not everything else that changes in it.
+        for inside in tree.root().iter().chain(tree.children()) {
+            if dialogs[0]
+                .node()
+                .children()
+                .contains(&NodeId::from(inside.id().clone()))
+            {
+                let quiet = dialogs[0].node().live().map(|_| Live::Off);
+                assert_eq!(inside.node().live(), quiet);
+            }
+        }
         let found = (
             NodeId::from(dialogs[0].id().clone()),
             dialogs[0].node().label().map(str::to_owned),

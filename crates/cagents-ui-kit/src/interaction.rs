@@ -58,7 +58,7 @@ pub use focus_fallback::{
     Watch, focus_fallbacks, region_focus_fallback, region_focus_fallback_beside,
 };
 mod attended;
-pub use attended::{Announcement, attended};
+pub use attended::{Announcement, attended, said};
 mod focus_report;
 pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
@@ -4889,6 +4889,12 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             // As it opens, the keyboard coming in has its title said.
             if shown.renamed.get() {
                 node.set_live(Live::Polite);
+                // What is in a live node is live unless it says otherwise.
+                for inside in accessible.root_mut() {
+                    if inside.node().live().is_none() {
+                        inside.node_mut().set_live(Live::Off);
+                    }
+                }
             }
             return iced_accessibility::A11yTree::node_with_child_tree(
                 iced_accessibility::A11yNode::new(node, shown.id.clone()),
