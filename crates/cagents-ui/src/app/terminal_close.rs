@@ -653,9 +653,13 @@ impl Cagents {
     pub(super) fn queue_card_close_behind_question(&mut self, card: CardId, unasked: bool) {
         self.queue_card_close(card, unasked);
         let me = self.pane_name(card);
+        let asked = self
+            .chat_close_asking()
+            .and_then(|chat| self.notice_pane_name(chat))
+            .unwrap_or_else(|| "the chat that is closing".to_owned());
         self.report_close_waiting(
             card,
-            format!("{me} closes once you answer the question about the chat that is closing."),
+            format!("{me} closes once you answer the question about {asked}."),
         );
     }
 
@@ -683,13 +687,10 @@ impl Cagents {
         self.report_close_kept(card, notice.while_close_kept(condition));
     }
 
-    /// A pane's title in quotes for a notice, which is read away from the
-    /// pane, or "another pane" when it has none.
+    /// [`Self::notice_pane_name`], or "another pane" for one without a name.
     pub(super) fn pane_name(&self, card: CardId) -> String {
-        self.card_state(card)
-            .map(|state| self.card_display_title(state).to_owned())
-            .filter(|name| !name.is_empty())
-            .map_or_else(|| "another pane".to_owned(), |name| format!("“{name}”"))
+        self.notice_pane_name(card)
+            .unwrap_or_else(|| "another pane".to_owned())
     }
 
     /// Whether `card`'s close only waits its turn behind another pane's, with

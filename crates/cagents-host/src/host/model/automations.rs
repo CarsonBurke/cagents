@@ -319,7 +319,19 @@ pub(super) fn firing_waits(
     firing.finished_ms = run.finished_ms;
     firing.diagnostic = Some(wait.why.clone());
     write_firing(tx, &firing)?;
+    settle_item(tx, &firing)?;
     Ok(true)
+}
+
+/// Has the steward queue's item that `firing` works on, if any, say how it
+/// stands, for a change that leaves the automation itself as it was.
+fn settle_item(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String> {
+    match find_automation(tx, firing.automation)? {
+        Some(automation) if automation.definition.when.stewards() => {
+            steward_queue::settle(tx, &automation)
+        }
+        _ => Ok(()),
+    }
 }
 
 impl Registry {
@@ -2876,11 +2888,14 @@ impl Registry {
                 capacity_full = true;
             }
         }
+        let has_room = if attempt.is_some() {
+            steward_queue::has_room(&tx, &automation)?
+        } else {
+            automation.has_room()
+        };
         // As with prompts and merges, the caller waits for an earlier run to
         // finish rather than skipping a merge or an item of the steward queue.
-        if merge && automation.active_firing.is_some()
-            || attempt.is_some() && !automation.has_room()
-        {
+        if merge && automation.active_firing.is_some() || attempt.is_some() && !has_room {
             return Err("An earlier run is still active".into());
         }
         if attempt.is_some() && !project_open {
@@ -2919,7 +2934,7 @@ impl Registry {
             firing.diagnostic = Some(
                 "All precheck slots are occupied by running or cleanup-unconfirmed checks".into(),
             );
-        } else if !automation.has_room() {
+        } else if !has_room {
             firing.state = FiringState::Skipped;
             firing.skip = Some(SkipReason::Overlap);
             firing.finished_ms = Some(now_ms);
@@ -3292,7 +3307,7 @@ pub(crate) struct AccountWait {
 
 /// What a firing that waited for an agent slot keeps once it starts, unless
 /// its run ends with a diagnostic of its own.
-const SLOT_WAITED: &str = "Waited for an agent slot before starting.";
+pub(super) const SLOT_WAITED: &str = "Waited for an agent slot before starting.";
 
 /// An active firing with no run that holds a precheck slot: in its precheck
 /// or awaiting that precheck's cleanup, not waiting for an agent slot.

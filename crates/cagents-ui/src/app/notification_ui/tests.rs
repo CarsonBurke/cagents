@@ -2124,9 +2124,9 @@ fn model_only_attention_reprojection_clears_failed_news_without_an_unread_target
     alias.id = CardId::new();
     let alias_id = alias.id;
     Arc::make_mut(&mut app.durable).cards.push(alias);
-    let (unread, failed) = app.notification_attention_updates(&snapshot);
-    assert!(unread.is_empty());
-    assert!(failed.is_empty());
+    let updates = app.notification_attention_updates(&snapshot);
+    assert!(updates.unread.is_empty());
+    assert!(updates.concerns.is_empty());
     app.reproject_notification_unread();
     assert_eq!(app.sidebar_state.card_attention(card.id).failed, 0);
     assert_eq!(app.sidebar_state.card_attention(alias_id).failed, 0);
