@@ -3280,6 +3280,7 @@ impl Cagents {
                 // rather than at the probe's next turn.
                 if answered_again {
                     self.device_ui.probe.returned(Instant::now());
+                    self.device_transcripts_returned();
                 }
                 // A project that lost its connection waits on the outage the
                 // banner now names, rather than offering Try again.
