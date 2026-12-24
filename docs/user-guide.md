@@ -2499,18 +2499,16 @@ the window.
 
 Closing a tab never stops a chat. One that is working, waiting for you,
 scheduled, or has something you haven't seen only loses its tab: it stays in
-the sidebar and carries on, and nothing of it is deleted. While its channel has
-other tabs, the button after them, such as **2 more chats**, lists the chats
-without one and opens them again. When it has none, click its row in the
-sidebar. From wherever you are, **Ctrl+Shift+Z** brings the tab back, as does
-going to the chat from a notification or search. A chat that is done and that
-you have seen closes with its
-tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
+the sidebar and carries on, and nothing of it is deleted. Click its row there to
+bring the tab back; when you closed several tabs of one channel, each click
+brings back one, first a chat that waits for you. From wherever you are,
+**Ctrl+Shift+Z** brings the tab back, as does going to the chat from a
+notification or search. A chat that is done and that you have seen closes with
+its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
 
-**End chat**, in a tab's menu, the command palette and that list, stops a chat
-that is still working. It asks first; **Stop it** in the notice after closing
-a tab doesn't. A terminal that runs an agent follows the same rule while the
-agent is known to be working or waiting for you.
+**End chat**, in a tab's menu and the command palette, stops a chat that is
+still working. It asks first. A terminal that runs an agent follows the same
+rule while the agent is known to be working or waiting for you.
 
 A chat that loses its connection, as when the
 daemon restarts, keeps its draft and reconnects by itself: the chats on screen
@@ -2628,7 +2626,9 @@ preserving the original line wrapping and column coordinates.
 - `Alt+Shift+A` goes through every agent to look at, in any project: those
   waiting for you first, then the failed ones, then the finished ones you
   haven't read, and around again. `Alt+Shift+Z` goes back. The command palette
-  has both, as **Next agent to look at** and **Previous agent to look at**.
+  has both, as **Next agent to look at** and **Previous agent to look at**. To
+  return to where you were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same
+  channel.
 - **Mark as read** in a channel's or worktree's menu clears what is unread
   there, and **Mark all as read** in the command palette clears all of it. A
   failure stays until you deal with it.

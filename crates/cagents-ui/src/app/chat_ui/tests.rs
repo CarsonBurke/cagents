@@ -10179,7 +10179,7 @@ pub(super) fn chat_runtime(app: &Cagents, card: CardId) -> &Runtime {
 }
 
 /// [`chat_runtime`], mutably.
-pub(super) fn chat_runtime_mut(app: &mut Cagents, card: CardId) -> &mut Runtime {
+pub(in crate::app) fn chat_runtime_mut(app: &mut Cagents, card: CardId) -> &mut Runtime {
     match app.cards.get_mut(&card) {
         Some(CardRuntime::Chat(runtime)) => runtime,
         _ => panic!("the card holds a chat"),
