@@ -270,6 +270,9 @@ class RemoteController(
     private val workWanted = MutableStateFlow(0)
     private val wake = Channel<Unit>(Channel.CONFLATED)
 
+    /** The attempt to connect under way, until the computer has answered it. Guarded by [locked]. */
+    private var attempt: Job? = null
+
     /** Wakes the current socket's keepalive when the person returns. Guarded by [locked]. */
     private var resumeChecks: Channel<Unit>? = null
 
@@ -451,6 +454,17 @@ class RemoteController(
      * network changed under it, rather than waiting for the next keepalive.
      */
     fun checkConnection() = locked { resumeChecks?.trySend(Unit) }
+
+    /**
+     * Starts the attempt to connect under way over, as when the phone's
+     * network changed: it would wait out its deadline on the old one. False,
+     * doing nothing, when none is.
+     */
+    fun restartAttempt(): Boolean {
+        val under = locked { attempt.also { attempt = null } } ?: return false
+        under.cancel()
+        return true
+    }
 
     /** Follows a conversation, now and after every reconnect. */
     fun open(session: String) {
@@ -921,7 +935,7 @@ class RemoteController(
             _state.update { it.copy(connection = ConnectionState.Connecting(lastFailure)) }
             var connectedAt: TimeMark? = null
             val failure: ConnectFailure = try {
-                ConnectFailure.Network(connectOnce { connectedAt = timeSource.markNow() })
+                ConnectFailure.Network(connectUnlessRestarted { connectedAt = timeSource.markNow() } ?: continue)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ConnectFailure) {
@@ -955,18 +969,45 @@ class RemoteController(
         }
     }
 
+    /** [connectOnce], or null at once when [restartAttempt] ended the attempt. */
+    private suspend fun connectUnlessRestarted(onConnected: () -> Unit): String? = coroutineScope {
+        val trying = async(start = CoroutineStart.LAZY) {
+            try {
+                connectOnce(onConnected)
+            } catch (e: ConnectFailure) {
+                // SSH reports a read that a restart cut short as a failure of its own.
+                ensureActive()
+                throw e
+            }
+        }
+        locked { attempt = trying }
+        try {
+            trying.await()
+        } catch (_: CancellationException) {
+            // Unless it is the whole loop that ends.
+            ensureActive()
+            null
+        } finally {
+            locked { if (attempt === trying) attempt = null }
+        }
+    }
+
     /** Connects, serves the connection until it ends and returns why it ended. */
     private suspend fun connectOnce(onConnected: () -> Unit): String {
-        // Kept as it opens: a timeout landing just as open() returns would otherwise drop it unclosed.
+        // Kept as it opens: a timeout or a restart landing just as open() returns would otherwise drop it unclosed.
         var opened: LineChannel? = null
-        val channel = withTimeoutOrNull(config.connectTimeout) { transport.open().also { opened = it } }
-            ?: run {
-                opened?.close()
-                throw ConnectFailure.Network(
-                    "The computer didn't answer within ${config.connectTimeout.inWholeSeconds} seconds. " +
-                        "Is it awake, and is this phone on its network or on Tailscale?",
-                )
-            }
+        val channel = try {
+            withTimeoutOrNull(config.connectTimeout) { transport.open().also { opened = it } }
+        } catch (e: CancellationException) {
+            opened?.close()
+            throw e
+        } ?: run {
+            opened?.close()
+            throw ConnectFailure.Network(
+                "The computer didn't answer within ${config.connectTimeout.inWholeSeconds} seconds. " +
+                    "Is it awake, and is this phone on its network or on Tailscale?",
+            )
+        }
         val bridge = BridgeSession(channel, config.clientName, config.clientVersion, timeSource)
         var queue: Channel<Sync>? = null
         try {
@@ -990,6 +1031,8 @@ class RemoteController(
                     // made; and those closed with a message still on its way.
                     (_state.value.conversations.keys + inFlight.keys).forEach { syncQueue.trySend(Sync(it, SyncKind.Watch)) }
                     current = bridge
+                    // From here a changed network is for the keepalive to look into.
+                    attempt = null
                     resumeChecks = resumes
                 }
                 _state.update { it.copy(connection = ConnectionState.Connected, welcome = welcome, clockAhead = clockAhead(welcome.now, it.clockAhead)) }
@@ -1223,15 +1266,30 @@ class RemoteController(
         resumes: ReceiveChannel<Unit>,
         checkingOnReturn: Boolean,
     ): Boolean = coroutineScope {
-        val sent = timeSource.markNow()
+        val asked = timeSource.markNow()
+        val written = MutableStateFlow<TimeMark?>(null)
+
+        /**
+         * How long ago the check left. Until it has, how long ago the last
+         * bytes did of what it waits behind, such as a photo: while those
+         * move, the connection is alive.
+         */
+        fun sinceSent(): Duration = (written.value ?: bridge.lastWritten)?.elapsedNow() ?: Duration.INFINITE
+
         /** How long nothing has moved since [since]. */
-        fun quiet(since: TimeMark = sent) = minOf(since.elapsedNow(), bridge.quietFor())
+        fun quiet(since: TimeMark = asked) = minOf(since.elapsedNow(), bridge.quietFor(), sinceSent())
+
+        /**
+         * [limit], or the whole deadline where something slow to leave goes
+         * ahead of the check: a slow link takes it in steps seconds apart.
+         */
+        fun patience(limit: Duration) = if (bridge.heldUp(config.pingTimeout)) config.pingTimeout else limit
 
         // Silence while the check waits says, before its deadline, that the
         // computer may be gone; anything heard meanwhile says it isn't.
         val silence = launch {
             while (true) {
-                val wait = config.unresponsiveAfter - quiet()
+                val wait = patience(config.unresponsiveAfter) - quiet()
                 if (wait.isPositive()) {
                     answering(bridge)
                     delay(wait)
@@ -1244,7 +1302,7 @@ class RemoteController(
         // Time the reply independently so we can close the channel even if writing the ping stalls.
         val reply = async {
             try {
-                bridge.call(Call.Ping)
+                bridge.ping { written.value = timeSource.markNow() }
                 true
             } catch (_: RequestFailed) {
                 true // Even a negative reply proves the connection works.
@@ -1259,11 +1317,12 @@ class RemoteController(
          * since [since]: a reply queued behind a long update on a slow link
          * is still coming.
          */
-        suspend fun replyWithin(limit: Duration, since: TimeMark = sent, wait: suspend () -> Boolean?): Boolean? {
+        suspend fun replyWithin(limit: Duration, since: TimeMark = asked, wait: suspend () -> Boolean?): Boolean? {
             while (true) {
                 // However busy the connection, an answer stuck behind it this
                 // long is one that isn't coming: a fresh connection is.
-                val left = minOf(limit - quiet(since), config.pingTimeout * PING_GIVE_UP - sent.elapsedNow())
+                val latest = config.pingTimeout * PING_GIVE_UP - minOf(asked.elapsedNow(), sinceSent())
+                val left = minOf(patience(limit) - quiet(since), latest)
                 if (!left.isPositive()) return null
                 withTimeoutOrNull(left) { wait() }?.let { return it }
             }

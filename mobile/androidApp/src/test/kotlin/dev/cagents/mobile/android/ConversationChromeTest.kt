@@ -49,13 +49,18 @@ class ConversationChromeTest {
     @Test
     fun theMessageBoxSaysTheModelTheChatIsOn() {
         val catalog = Catalog(models = listOf(ModelChoice("opus", "Opus 4", listOf("low", "high"), defaultReasoning = "low")))
-        assertEquals("Opus 4", chatModelLabel(catalog, ConversationState(model = "opus"), "Claude Code"))
-        assertEquals("Opus 4 · High", chatModelLabel(catalog, ConversationState(model = "opus", reasoning = "high"), "Claude Code"))
+        assertEquals("Opus 4", chatModelLabel(catalog, ConversationState(model = "opus")))
+        assertEquals("Opus 4 · High", chatModelLabel(catalog, ConversationState(model = "opus", reasoning = "high")))
         // One the computer doesn't list goes by its ID.
-        assertEquals("sonnet", chatModelLabel(catalog, ConversationState(model = "sonnet"), "Claude Code"))
-        // On the default, the agent says what runs.
-        assertEquals("Claude Code", chatModelLabel(catalog, ConversationState(), "Claude Code"))
-        assertNull(chatModelLabel(Catalog(), ConversationState(), "Claude Code"))
+        assertEquals("sonnet", chatModelLabel(catalog, ConversationState(model = "sonnet")))
+        // The default goes by the model it stands for, chosen or not, and never by the agent.
+        val named = catalog.copy(models = catalog.models + ModelChoice("default", "Default (Opus 5.6)"))
+        assertEquals("Opus 5.6", chatModelLabel(named, ConversationState()))
+        assertEquals("Opus 5.6", chatModelLabel(named, ConversationState(model = "default")))
+        assertEquals("Default model", chatModelLabel(catalog, ConversationState()))
+        val unsaid = catalog.copy(models = listOf(ModelChoice("default", "Default (recommended)")))
+        assertEquals("Default model", chatModelLabel(unsaid, ConversationState()))
+        assertNull(chatModelLabel(Catalog(), ConversationState()))
     }
 
     @Test
