@@ -780,7 +780,14 @@ impl Renderer {
         columns: &[markdown::Column],
         rows: &[markdown::Row],
     ) -> Element<'static, Message> {
-        if holds_pictures(columns, rows) {
+        // One whose pictures all stay on the web is links, and stays compact.
+        let shows = |item: &markdown::Item| {
+            matches!(item, markdown::Item::Image { url, .. }
+                if self.figures.look(url) != images::figure::Look::Absent)
+        };
+        if holds_pictures(columns, rows)
+            && rows.iter().flat_map(|row| &row.cells).flatten().any(shows)
+        {
             return self.picture_table(settings, columns, rows);
         }
         // Columns are sized from their text, measured with the document, so
@@ -2694,6 +2701,7 @@ mod tests {
         use cosmic::iced::{Size, mouse};
         let pair = "![Before](/b.png)\n\n![After](/a.png)";
         let table = "| Before | After |\n| --- | --- |\n| ![Old](/b.png) | ![New](/a.png) |";
+        let web = table.replace("(/", "(https://example.test/");
         let long = "A paragraph before the pictures.\n\n".repeat(6);
         let phone = Some((390, 844));
         for (source, size, width, beside) in [
@@ -2732,6 +2740,8 @@ mod tests {
             (format!("Done.\n\n{table}"), Some((1440, 900)), 700.0, false),
             (format!("{long}{table}"), None, 700.0, false),
             (format!("Done.\n\n{table}"), phone, 700.0, true),
+            // Nothing is downloaded, so these are links in a table.
+            (format!("Done.\n\n{web}"), None, 400.0, true),
             (
                 "![Before](/b.png)\n\nThen:\n\n![After](/a.png)".to_owned(),
                 None,
@@ -2782,8 +2792,9 @@ mod tests {
                     .unwrap_or_else(|| panic!("{name} in {source:?}"))
             };
             let (before, after) = (place("Before"), place("After"));
+            let apart = if source.contains(&web) { 50.0 } else { 300.0 };
             assert_eq!(
-                (before.y0 - after.y0).abs() < 1.0 && after.x0 > before.x0 + 300.0,
+                (before.y0 - after.y0).abs() < 1.0 && after.x0 > before.x0 + apart,
                 beside,
                 "{source:?} at {width}: {before:?}, {after:?}"
             );
