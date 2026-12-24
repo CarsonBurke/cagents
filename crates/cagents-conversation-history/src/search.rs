@@ -121,6 +121,12 @@ impl Query {
         }
     }
 
+    /// Its words, lowercase.
+    #[cfg(feature = "host")]
+    pub(crate) fn words(&self) -> &[String] {
+        &self.words
+    }
+
     /// How `keys` fit, or `None` when some word is nowhere in them.
     pub fn fit(&self, keys: &Keys) -> Option<Fit> {
         if self.words.is_empty() {
@@ -211,7 +217,7 @@ pub fn said(summary: &Summary) -> impl Iterator<Item = &str> {
 
 /// The line of words around `found`, which is lowercase, in `text`: the first
 /// that starts a word, which is the one a reader sees marked, or the first.
-fn around(text: &str, found: &str, lead: usize) -> Option<String> {
+pub(crate) fn around(text: &str, found: &str, lead: usize) -> Option<String> {
     let line = one_line(text);
     // Lowercasing can change a character's length, so the match is placed by
     // counting characters rather than bytes.

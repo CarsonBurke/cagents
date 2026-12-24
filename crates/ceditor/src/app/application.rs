@@ -1291,6 +1291,47 @@ impl Application for Editor {
                     if self.modal_open() && !action.answers_confirmation() {
                         return Task::none();
                     }
+                    let action = match action {
+                        SidebarAction::SelectChanges {
+                            key,
+                            area,
+                            path,
+                            gesture,
+                            open,
+                        } => {
+                            if let Some(tab) = self.active.and_then(|id| self.tab_mut(id))
+                                && let Some(source) = tab.sidebar.source_control.as_ref()
+                                && source.key == key
+                                && let Some(picked) = tab.navigation.select_changes(
+                                    source,
+                                    area,
+                                    &path,
+                                    gesture,
+                                    open.as_ref(),
+                                )
+                            {
+                                tab.navigation.pick_changes(picked);
+                            }
+                            return sidebar::focus_picked_row(None, &key, area, &path, gesture)
+                                .map(cosmic::Action::App);
+                        }
+                        action @ (SidebarAction::ChangeGroup { .. }
+                        | SidebarAction::ChangePicked { .. }) => {
+                            let resolved =
+                                self.active.and_then(|id| self.tab(id)).and_then(|tab| {
+                                    sidebar::resolve_group_command(
+                                        &tab.navigation,
+                                        tab.sidebar.source_control.as_ref()?,
+                                        &action,
+                                    )
+                                });
+                            let Some(resolved) = resolved else {
+                                return Task::none();
+                            };
+                            resolved
+                        }
+                        action => action,
+                    };
                     if let Some(id) = self.active {
                         match &action {
                             SidebarAction::OpenChange { key, path, area }
@@ -1817,6 +1858,7 @@ impl Application for Editor {
                                     let mut source = SourceControlModel::ready(key, &snapshot);
                                     source.set_mutation(tab.mutation);
                                     tab.navigation.adopt_operation_message(&source);
+                                    tab.navigation.retain_picked_changes(&source);
                                     tab.sidebar.source_control = Some(source);
                                 }
                                 // A remote added or retargeted since the last

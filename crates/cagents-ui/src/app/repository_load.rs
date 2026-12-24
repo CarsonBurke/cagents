@@ -275,6 +275,17 @@ fn unread_repository(shown: &str) -> String {
     )
 }
 
+/// Why `repository`, the path a project is registered by, is not there.
+/// `None` while it is, and when that cannot be told, as for a folder nobody
+/// may look into or a disk that fails. Asks the filesystem, so never on the
+/// interface's thread.
+pub(super) fn missing_root(repository: &Path) -> Option<std::io::Error> {
+    repository
+        .metadata()
+        .err()
+        .filter(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
 pub(super) fn project_path_error(
     path: &Path,
     kind: Option<ProjectKind>,

@@ -135,6 +135,21 @@ pub fn focused_key<'a, Message: 'a>(
     .into()
 }
 
+/// Whether a popup, such as a context menu, is open in `content`, which a key
+/// such as Escape is for then.
+pub(crate) fn any_raised<Message>(
+    content: &mut Element<'_, Message>,
+    tree: &mut Tree,
+    layout: Layout<'_>,
+    renderer: &cosmic::Renderer,
+) -> bool {
+    let mut open = raised::AnyRaised::default();
+    content
+        .as_widget_mut()
+        .operate(tree, layout, renderer, &mut open);
+    open.0
+}
+
 /// Whether `modifiers` make a key press a chord rather than typing: Ctrl, Alt
 /// or Super on Linux, and Ctrl or Cmd on macOS, where Option types characters,
 /// such as `@` or `[` on a German keyboard.
@@ -1242,6 +1257,8 @@ thread_local! {
     static POINTER_PRESSED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether Tab came last, with no pointer motion since: see [`focus_stepped_last`].
     static FOCUS_STEPPED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HELD_MODIFIERS: std::cell::Cell<cosmic::iced::keyboard::Modifiers> =
+        const { std::cell::Cell::new(cosmic::iced::keyboard::Modifiers::empty()) };
     /// The control the next Tab or Shift+Tab continues from while nothing
     /// holds keyboard focus: see [`continue_tab_from`].
     static TAB_START: RefCell<Option<Id>> = const { RefCell::new(None) };
@@ -1404,6 +1421,12 @@ pub(crate) fn press_position(event: &Event, cursor: mouse::Cursor) -> Option<Poi
 /// or a finger's, rather than a key's.
 pub fn pointer_pressed_last() -> bool {
     POINTER_PRESSED_LAST.get()
+}
+
+/// The modifiers held as a [`notes_input`] surface last heard, for a widget
+/// drawn while one is: only a change to them is announced.
+pub(crate) fn held_modifiers() -> cosmic::iced::keyboard::Modifiers {
+    HELD_MODIFIERS.get()
 }
 
 /// Whether the last thing a [`notes_input`] surface saw the reader do was
@@ -3862,7 +3885,13 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 // Focus follows the pointer into a pane.
                 Event::Mouse(mouse::Event::CursorMoved { .. }) => FOCUS_STEPPED_LAST.set(false),
                 // A reader back from another window starts afresh.
-                Event::Window(window::Event::Unfocused) => TAB_START.set(None),
+                Event::Window(window::Event::Unfocused) => {
+                    TAB_START.set(None);
+                    HELD_MODIFIERS.set(cosmic::iced::keyboard::Modifiers::empty());
+                }
+                Event::Keyboard(cosmic::iced::keyboard::Event::ModifiersChanged(modifiers)) => {
+                    HELD_MODIFIERS.set(*modifiers);
+                }
                 // An assistive technology's action is no pointer's either:
                 // its reader keeps their place as one on the keyboard does.
                 Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed { .. })
@@ -3930,16 +3959,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     renderer,
                     &mut focus,
                 );
-                let mut open = raised::AnyRaised::default();
-                if focus.0 && crate::ui_controls::is_escape(event) {
-                    self.content.as_widget_mut().operate(
-                        &mut tree.children[0],
-                        layout,
-                        renderer,
-                        &mut open,
-                    );
-                }
-                if focus.0 && !open.0 {
+                let menu = focus.0
+                    && crate::ui_controls::is_escape(event)
+                    && any_raised(&mut self.content, &mut tree.children[0], layout, renderer);
+                if focus.0 && !menu {
                     shell.publish(message);
                     shell.capture_event();
                     return;

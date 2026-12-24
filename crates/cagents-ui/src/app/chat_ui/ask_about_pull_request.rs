@@ -11,15 +11,15 @@ use crate::{
     work::show::{Asked, Subject},
 };
 
-/// How long the page waits to hear whose work a pull request is before the
-/// question goes in a new chat instead.
+/// How long a question waits to hear whose work it is about before it goes
+/// where it would with no one known.
 const LOOKUP: Duration = Duration::from_secs(3);
 
 impl Cagents {
     /// Looks up, off the UI thread, whose work the pull request is, for
     /// [`Self::put_in_agents_chat`].
     pub(in crate::app) fn ask_agent_about(&self, card: CardId, ask: AgentAsk) -> Task<Message> {
-        let workers = workers_on(&ask.target);
+        let workers = workers_on(pull_request(&ask.target));
         cosmic::task::future(async move {
             Message::AgentAsked {
                 card,
@@ -44,7 +44,7 @@ impl Cagents {
             return Task::none();
         }
         pane.asking_about.push(quote.clone());
-        let workers = workers_on(&target);
+        let workers = workers_on(pull_request(&target));
         cosmic::task::future(async move {
             Message::LinesAsked {
                 card,
@@ -81,9 +81,7 @@ impl Cagents {
             .as_ref()
             .map(|(chat, _)| *chat)
             .or_else(|| self.chat_beside(card, &target.worktree));
-        let now = self.workspace.focused();
-        let went_on = now != focused && (now.is_none() || now != to);
-        if !still_there || went_on {
+        if !still_there || self.went_on(focused, to) {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 format!(
@@ -96,13 +94,7 @@ impl Cagents {
         let Some((chat, session)) = working else {
             return self.quote_beside(card, to, target.worktree, quote);
         };
-        let (revealed, shown) = self.reveal_conversation_card(chat, &session);
-        if !revealed {
-            self.report_conversation_scope_refusal();
-            return shown;
-        }
-        let quoted = self.quote_beside(card, Some(chat), target.worktree, quote);
-        Task::batch([shown, quoted])
+        self.quote_in_open_chat(chat, &session, quote)
     }
 
     /// The first chat of `workers` that is open in this window and can take a
@@ -112,37 +104,21 @@ impl Cagents {
         target: &ReviewTarget,
         workers: &[TerminalId],
     ) -> Option<(CardId, chat::Session)> {
-        let open = |card: &CardState| match &card.kind {
-            CardKind::Chat(session) if card.existence.is_open() && self.takes_messages(card.id) => {
-                Some((card.id, session.clone()))
-            }
-            _ => None,
-        };
-        let named = workers.iter().find_map(|worker| {
-            self.durable
-                .cards
-                .iter()
-                .filter_map(open)
-                .find(|(_, session)| session.id == *worker)
-        });
         // One it has no record of may have the branch checked out.
-        named.or_else(|| {
+        self.open_chat_of(workers).or_else(|| {
             let now = crate::live_read::now_ms();
-            self.durable
-                .cards
-                .iter()
-                .filter_map(open)
-                .filter_map(|chat| {
+            self.open_chats()
+                .filter_map(|(chat, session)| {
                     let relation = self.pull_request_memory.works_on(
-                        chat.1.id,
+                        session.id,
                         &target.repository,
                         target.pull_request.number,
                         now,
                     )?;
-                    Some((relation, chat))
+                    Some((relation, chat, session))
                 })
-                .min_by_key(|(relation, _)| *relation)
-                .map(|(_, chat)| chat)
+                .min_by_key(|(relation, ..)| *relation)
+                .map(|(_, chat, session)| (chat, session.clone()))
         })
     }
 
@@ -220,15 +196,19 @@ impl Cagents {
     }
 }
 
-/// [`workers`] on `target`, or none if that isn't known soon.
-fn workers_on(target: &ReviewTarget) -> impl Future<Output = Vec<TerminalId>> + Send + use<> {
+fn pull_request(target: &ReviewTarget) -> Subject {
+    Subject::PullRequest {
+        repository: Some(target.repository.clone()),
+        number: target.pull_request.number,
+    }
+}
+
+/// [`workers`] on `subject`, or none if that isn't known soon.
+pub(super) fn workers_on(subject: Subject) -> impl Future<Output = Vec<TerminalId>> + Send {
     let context = Context::capture();
     let asked = Asked {
         scope: crate::work::Scope::All,
-        subject: Subject::PullRequest {
-            repository: Some(target.repository.clone()),
-            number: target.pull_request.number,
-        },
+        subject,
     };
     async move {
         let lookup = tokio::task::spawn_blocking(move || workers(&context, asked));
@@ -237,15 +217,15 @@ fn workers_on(target: &ReviewTarget) -> impl Future<Output = Vec<TerminalId>> + 
             .map_err(|elapsed| elapsed.to_string())
             .and_then(|joined| joined.unwrap_or_else(|error| Err(error.to_string())))
             .unwrap_or_else(|error| {
-                // A new chat can answer just as well.
-                tracing::debug!(%error, "could not look up who worked on a pull request");
+                // Another chat can answer just as well.
+                tracing::debug!(%error, "could not look up whose work a question is about");
                 Vec::new()
             })
     }
 }
 
-/// The sessions that made the pull request's changes and still remember it,
-/// the one that has it now first.
+/// The sessions that made the changes asked about and still remember them,
+/// the one that has the work now first.
 fn workers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
     // With no daemon running there is no agent to ask either.
     let mut client = context.connect_for(false, Purpose::Read, Activity::ViewWork)?;

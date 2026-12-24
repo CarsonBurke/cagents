@@ -7,6 +7,13 @@ impl Runtime {
         self.prepare_local_prompt();
         self.refresh_session();
         self.refresh_snapshot();
+        // They see all of it now, so what comes next comes in sight.
+        if self.is_visible()
+            && self.reader().is_some_and(|handle| !handle.is_behind())
+            && self.shows_publication()
+        {
+            self.scroll_memory.look_away(None);
+        }
         self.release_refused_send();
         self.settle_draft_echo();
     }
@@ -306,6 +313,28 @@ impl Runtime {
                     }))
         {
             self.unseen_activity = true;
+        }
+        // One the end left at the first line of a long message reads on from
+        // there as one who scrolled away does, so what comes after it must not
+        // push it out of the window. Out of their sight the chat moves on.
+        if let Some(rest) = self.scroll_memory.resting() {
+            let went_on = view::went_on_since(&snapshot, &rest.message);
+            if let Some(seen) = &rest.away {
+                if went_on != Some(false) && view::arrived_since(&snapshot, seen) {
+                    self.scroll_memory.catch_up();
+                    // Held for them to read in, the window stayed behind.
+                    if self.window_held || snapshot.has_later {
+                        self.deferred_page = Some(HistoryNavigation::CatchUp);
+                    }
+                }
+            } else if went_on == Some(true)
+                && self.is_visible()
+                && !self.window_held
+                && !snapshot.has_later
+                && !self.disconnected
+            {
+                self.defer_history_hold();
+            }
         }
         self.history
             .refresh(self.session.launch.provider, &snapshot.items);

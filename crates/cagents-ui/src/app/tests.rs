@@ -299,7 +299,7 @@ fn attached_pr_overrides_reused_branch_without_hiding_unpushed_open_work() {
             "repo".into(),
             "/repo".into(),
             vec![row],
-            vec![SidebarPullRequest::from_github(project_id, &open, &[])],
+            vec![SidebarPullRequest::from_github(project_id, &open)],
         );
         project.github_ready = true;
         project
@@ -11639,6 +11639,63 @@ mod repository_clone_navigation {
         assert!(app.return_to_review_row().is_none(), "opened from a chat");
     }
 
+    /// Lines of a comparison opened from a chat go back to that chat, also
+    /// after stepping to the next file, and only while that is what the pane
+    /// shows.
+    #[tokio::test]
+    async fn lines_of_a_comparison_go_to_the_chat_it_was_opened_from() {
+        use crate::agent::Provider;
+        use crate::app::chat_ui::tests::{chat_runtime_mut, live_chat_in};
+
+        const LINES: &str = "About other.txt:1, in the unstaged changes:\n\n```\nchanged\n```\n\n";
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let [opener, other] = ["opener", "other"]
+            .map(|id| live_chat_in(&mut app, Provider::Claude, &fixture.root, Some(id)));
+        let key = bind_sidebar(&mut app, &fixture, card);
+        let snapshot = RepositoryService::system("git")
+            .snapshot_with_options(
+                &fixture.root,
+                crate::repository::SnapshotOptions::default(),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key.clone(), &snapshot));
+        let path = |name: &str| RepoPath::parse(name).unwrap();
+        let area = ChangeArea::Unstaged;
+
+        let task = app.open_working_change(key.clone(), path("current.txt"), area, Some(opener));
+        let diff = app.workspace.focused().unwrap();
+        settle(&mut app, task).await;
+        assert_shows(&app, diff, "current.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(
+            runtime(&app, diff).opened_from,
+            Some(("current.txt".into(), opener))
+        );
+        let task = app.step_review_file(diff, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, diff, "other.txt", &DiffBasis::IndexToWorktree);
+        drop(app.ask_about_lines(diff, LINES.into()));
+        let mut draft = |chat| chat_runtime_mut(&mut app, chat).unsent_text();
+        assert_eq!(draft(opener).trim_end(), LINES.trim_end());
+        assert_eq!(draft(other).trim(), "");
+        assert!(runtime(&app, diff).asking_about.is_empty());
+
+        // Another file shown here since says nothing of who to ask.
+        super::repository_runtime_mut(&mut app, diff).opened_from =
+            Some(("current.txt".into(), opener));
+        let more = LINES.replace(":1", ":2");
+        drop(app.ask_about_lines(diff, more.clone()));
+        assert_eq!(runtime(&app, diff).asking_about, [more]);
+
+        let task = app.open_working_change(key, path("other.txt"), area, None);
+        settle(&mut app, task).await;
+        assert_eq!(runtime(&app, diff).opened_from, None);
+    }
+
     /// A diff's header says where its file is among its group's, and its
     /// primary action stages the file and goes on to the next one. After the
     /// last one the pane stays. A file with unsaved edits is saved first,
@@ -22364,7 +22421,7 @@ fn a_worktrees_menu_opens_its_pull_request_for_review() {
         let GitHubAvailability::Ready { pull_requests, .. } = availability else {
             unreachable!()
         };
-        let row = sidebar::SidebarPullRequest::from_github(project, &pull_requests[0].0, &[]);
+        let row = sidebar::SidebarPullRequest::from_github(project, &pull_requests[0].0);
         let worktree = &mut app.sidebar_model.projects[0].worktrees[0];
         worktree.set_pull_request(row);
         let worktree_id = Some(worktree.id);

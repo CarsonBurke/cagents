@@ -515,7 +515,7 @@ pub(super) fn apply_attached_worktree_prs(
         } else if let Some(association) = first_archived.or_else(|| valid_archived().next()) {
             let pr = &association.pull_request;
             row.set_archived_pull_request(
-                SidebarPullRequest::from_github(project.id, pr, &[]).read_by(association.read),
+                SidebarPullRequest::from_github(project.id, pr).read_by(association.read),
             );
         } else if row.archived_pull_request().is_some_and(|shown| {
             candidates().any(|association| association.pull_request.url == shown.url)
