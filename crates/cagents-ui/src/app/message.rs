@@ -689,23 +689,31 @@ pub enum Message {
     /// Ask Linear again about the issue it had no answer about.
     RetryWorktreeIssue,
     WorktreeRefsLoaded {
-        project_id: ProjectId,
-        repository: PathBuf,
+        dialog: uuid::Uuid,
         result: Result<Box<crate::repository::WorktreeRefs>, String>,
     },
     WorktreeBaseCompared {
         copy: Box<crate::repository::LocalCopy>,
         counts: Option<(u64, u64)>,
     },
-    WorktreeSetupLoaded {
-        project_id: ProjectId,
-        repository: PathBuf,
-        result: Result<Option<Box<worktree_dialog::LoadedWorktreeSetup>>, String>,
+    /// The device running a creation stopped answering.
+    DeviceWorktreeLost {
+        operation: crate::model::OperationId,
+        generation: u64,
+        reason: String,
+    },
+    DeviceWorktreesListed {
+        settled: bool,
+        result: Result<Vec<crate::worktree_creation::Operation>, crate::device_service::Unanswered>,
+    },
+    WorktreeProjectLoaded {
+        dialog: uuid::Uuid,
+        result: Result<Box<crate::worktree_creation::Project>, crate::device_service::Unanswered>,
     },
     ToggleWorktreeSetupSkip,
     TrustWorktreeSetup,
     WorktreeSetupTrusted {
-        project_id: ProjectId,
+        dialog: uuid::Uuid,
         fingerprint: String,
         result: Result<(), String>,
     },
