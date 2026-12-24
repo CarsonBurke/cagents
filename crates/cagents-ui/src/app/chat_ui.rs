@@ -165,6 +165,7 @@ use commands::ChosenModel;
 mod completion;
 mod composer_history;
 mod composer_note;
+mod configured_model;
 mod coordination;
 #[cfg(test)]
 mod diagnostic_chronology_tests;
@@ -173,6 +174,7 @@ mod draft_permissions;
 mod pull_request_labels;
 #[cfg(test)]
 mod test_helpers;
+use configured_model::ConfiguredModel;
 pub use draft_permissions::DraftPermissionReading;
 use draft_permissions::*;
 use pull_request_labels::LabelSources;
@@ -4266,6 +4268,8 @@ pub(super) struct Runtime {
     draft_plan: Option<u64>,
     /// The permission mode this draft's launch recipe previews.
     draft_permission: DraftPermissionPreview,
+    /// The model the provider's settings start this draft on.
+    configured_model: ConfiguredModel,
     /// The project this draft asks to trust before its first message is sent.
     project_trust: Option<project_trust::Question>,
     /// A chosen or restored model/effort makes even an empty draft worth keeping.

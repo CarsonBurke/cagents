@@ -379,6 +379,11 @@ fn create_inner(
     if launch.session_id.is_none() {
         spec.arguments.push(format!("--session-id={session_id}"));
     }
+    // Until a turn reports what runs, what the launch asked for is what the
+    // conversation is on.
+    let launch_option = |flag| {
+        cagents::chat::fresh::claude_option(&launch.recipe.arguments, flag).map(str::to_owned)
+    };
     Ok((
         spec,
         Box::new(Claude {
@@ -400,7 +405,8 @@ fn create_inner(
             saved_root,
             saved_source,
             titles: super::claude_titles::ClaudeTitles::new(launch),
-            selected: launch_model(&launch.recipe.arguments),
+            selected: launch_option("--model"),
+            reasoning: launch_option("--effort"),
             plans: config_dir(launch, &launch.recipe.working_directory)
                 .map(|config| plan::directory(&config)),
             ..Claude::default()
@@ -474,22 +480,6 @@ pub(super) fn config_dir(launch: &Launch, cwd: &Path) -> Option<PathBuf> {
         Some(config) => Some(cwd.join(config)),
         None => value("HOME").map(|home| cwd.join(home).join(".claude")),
     }
-}
-
-/// The model a launch asks for with `--model`, the last one where it repeats,
-/// as Claude Code reads it: until a turn reports what runs, this is the
-/// conversation's model.
-fn launch_model(arguments: &[String]) -> Option<String> {
-    let mut model = None;
-    let mut args = arguments.iter();
-    while let Some(arg) = args.next() {
-        if let Some(value) = arg.strip_prefix("--model=") {
-            model = Some(value);
-        } else if arg == "--model" {
-            model = args.next().map(String::as_str);
-        }
-    }
-    model.filter(|model| !model.is_empty()).map(str::to_owned)
 }
 
 /// Record a provider-confirmed rotation in the recipe: after an
