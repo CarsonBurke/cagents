@@ -622,11 +622,13 @@ fn an_svg_reference_is_measured_where_it_leads() {
         ),
         // `xlink:href` is followed rather than `href`.
         ("", r##"<use href="#none" xlink:href="#b0"/>"##),
+        // The id ends at the first space.
+        ("", r##"<use href="#b0 "/>"##),
     ] {
         let svg = |links: usize| {
             let links = link.repeat(links);
             format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:x="urn:x" width="4" height="4"><defs>{bomb}<rect id="b8" width="1" height="1"/></defs>{holder}{links}</svg>"#
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:x="urn:x" width="4" height="4"><defs>{bomb}<rect id="b8" width="1" height="1"/>{holder}</defs>{links}</svg>"#
             )
         };
         assert!(decode_svg(svg(0).as_bytes()).is_ok(), "{holder}{link}");

@@ -1079,6 +1079,11 @@ fn svg_link<'a>(node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
         .or_else(|| svg_attribute(node, None, "href"))
 }
 
+/// The id a link within the file names, which ends at its first space.
+fn svg_target(link: &str) -> Option<&str> {
+    link.strip_prefix('#')?.split(' ').next()
+}
+
 fn check_svg_expansion<'a, 'input>(
     node: roxmltree::Node<'a, 'input>,
     ids: &std::collections::HashMap<&'a str, roxmltree::Node<'a, 'input>>,
@@ -1097,7 +1102,7 @@ fn check_svg_expansion<'a, 'input>(
         .ok_or_else(|| "SVG references exceed the safe preview expansion limit.".to_string())?;
     if node.has_tag_name("use") {
         let href = svg_link(node).unwrap_or("");
-        if let Some(id) = href.strip_prefix('#') {
+        if let Some(id) = svg_target(href) {
             if let Some(target) = ids.get(id) {
                 check_svg_expansion(*target, ids, depth + 1, remaining, remaining_bytes)?;
             }
@@ -1132,7 +1137,7 @@ fn check_svg_clip_paths<'a, 'input>(
     // A `use` can bring in a clipped shape from outside the clip path.
     let brings_clipped = |node: roxmltree::Node<'_, '_>| {
         svg_link(node)
-            .and_then(|link| ids.get(link.strip_prefix('#')?))
+            .and_then(|link| ids.get(svg_target(link)?))
             .is_some_and(|target| {
                 target
                     .descendants()
