@@ -20,6 +20,15 @@ pub(super) fn sidecar_meta(path: &Path) -> Option<Value> {
     serde_json::from_slice(&metadata).ok()
 }
 
+/// What the indexed end of a transcript has whole.
+pub(super) struct Ending {
+    /// The tool calls made in it.
+    pub(super) calls: HashSet<String>,
+    /// Its first message from Claude, which can have begun before it: each
+    /// block has a record of its own.
+    pub(super) first_message: Option<String>,
+}
+
 // Port of the official SDK's _build_conversation_chain, with a bounded offset
 // index rather than retaining the full transcript. Never scan other sessions.
 pub(super) struct History {
@@ -34,6 +43,9 @@ pub(super) struct History {
     pub(super) subagent_dir: Option<PathBuf>,
     /// Calls the permission check blocked, as cagents saved them.
     pub(super) blocked_calls: HashSet<ScopedId>,
+    /// Set when a reader asked for only the end of a transcript and something
+    /// precedes it.
+    pub(super) ending: Option<Ending>,
     /// Each Agent tool call, with the order it was made in.
     pub(super) agent_tools: HashMap<String, usize>,
     /// Provider IDs for historical call occurrences that needed a scope.
