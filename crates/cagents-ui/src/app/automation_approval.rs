@@ -867,7 +867,7 @@ pub(super) fn automation_request_heads_view<'a>(
             .height(Length::Shrink),
             design::base,
         ))
-        // One alone shows whole, so its button is never below the edge.
+        // One alone shows whole, button included, where the pane has room.
         .max_height(if requests.len() == 1 {
             f32::INFINITY
         } else {
@@ -3637,8 +3637,6 @@ mod tests {
         );
     }
 
-    /// The review says when what is shown can't be saved, or can't be
-    /// compared, rather than let an unmarked change read as none.
     /// In a narrow pane a request's text wraps, and its button still shows.
     #[test]
     fn a_terminals_only_request_shows_whole_however_narrow_its_pane() {
@@ -3676,6 +3674,8 @@ mod tests {
         assert!(height(two, width) <= TERMINAL_REQUESTS_CEILING);
     }
 
+    /// The review says when what is shown can't be saved, or can't be
+    /// compared, rather than let an unmarked change read as none.
     #[test]
     fn a_change_that_cannot_be_compared_says_so() {
         let command = uuid::Uuid::from_u128(7);
