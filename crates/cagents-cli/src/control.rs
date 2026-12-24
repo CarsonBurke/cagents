@@ -486,14 +486,14 @@ where
         };
     }
 
-    // A device chosen for the whole command says where its handles are.
-    if cli.global.device.is_none() && !cagents::device::is_remote() {
-        match device_handles::take(&mut cli.command, |name| {
+    if !cagents::device::is_remote() {
+        match device_handles::take(&mut cli.command, cli.global.device.as_deref(), |name| {
             cagents::device::saved(name)
                 .map(|device| device.is_some())
                 .map_err(|error| AppError::new("device", error))
         }) {
-            Ok(device) => cli.global.device = device,
+            Ok(Some(device)) => cli.global.device = Some(device),
+            Ok(None) => {}
             Err(error) => {
                 emit_error(cli.global.json, &error);
                 return ExitCode::FAILURE;
@@ -1120,11 +1120,7 @@ where
             code
         }
         Err(mut error) => {
-            if !cagents::device::is_remote() {
-                let devices = cagents::device::list().unwrap_or_default();
-                let names = devices.into_iter().map(|device| device.name);
-                error = device_handles::elsewhere(error, &names.collect::<Vec<_>>());
-            }
+            device_handles::elsewhere(&mut error.message, &device_handles::others());
             emit_error(cli.global.json, &error);
             ExitCode::from(if error.kind == "timeout" { 3 } else { 1 })
         }

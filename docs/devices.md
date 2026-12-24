@@ -343,8 +343,8 @@ cagents agent close build-host:AGENT
 ```
 
 `build-host:AGENT` is short for `--device build-host` with `AGENT`, wherever
-`send`, `ask`, `transcript`, `compact` or `agent` names a session, agent or run.
-Without either, a name is looked up on this computer only.
+`send`, `ask`, `transcript`, `compact`, `resume` or `agent` takes a session, agent
+or run. Without either, it is looked up on this computer only.
 
 On the device, the session has a session's scope: it may start, message, wait
 for and close its own agents and terminals there, and message other sessions.
