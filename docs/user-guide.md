@@ -1434,8 +1434,8 @@ conversation stays in run history, and in the window while its pane is open.
 **Never** keeps it for as long as it stays open. Changing it keeps the
 automation on. A ready provider still finishing ordinary work retains the run’s
 slot until verified idle. The schedule stays enabled, overlapping occurrences
-are skipped, and the finished prompt is never resent. History shows “session
-release pending” during cleanup. Explicitly pausing the schedule stays effective
+are skipped, and the finished prompt is never resent. History shows
+“Session still closing” during cleanup. Explicitly pausing the schedule stays effective
 after cleanup. Permission requests and uncertain ownership still require attention.
 If you take over the conversation, automatic cleanup and reuse
 stop until ownership is resolved. Closing the automation's conversation does not
