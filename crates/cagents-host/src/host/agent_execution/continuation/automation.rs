@@ -285,7 +285,15 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
         name: accounts.label(&account),
         every: !others.is_empty() && barred.is_empty(),
         until: until(
-            first_back(&accounts, others.iter().chain([&account]), model, effort),
+            first_back(
+                &accounts,
+                accounts
+                    .could_take(&others, Some(&account), model, effort)
+                    .into_iter()
+                    .chain([&account]),
+                model,
+                effort,
+            ),
             &Calendar::now(),
         ),
     };

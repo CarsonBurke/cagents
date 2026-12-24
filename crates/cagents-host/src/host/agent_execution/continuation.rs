@@ -1564,7 +1564,7 @@ impl<'a> Attempt<'a> {
             }
             let mut first = own_back.map(|at| (at, current.as_ref().map(Account::id)));
             if !own {
-                for other in &others {
+                for other in accounts.could_take(&others, current.as_ref(), model, effort) {
                     if let Some(at) = accounts.back(other, model, effort)
                         && at > accounts.now()
                         && first.as_ref().is_none_or(|(first, _)| at < *first)

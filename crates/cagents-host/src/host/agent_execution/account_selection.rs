@@ -10,7 +10,7 @@ use crate::{
         cache::{Cache, RoutingEntry},
         capacity, forecasts,
         home::Homes,
-        observations::CatalogObservation,
+        observations::{CatalogObservation, passed_over},
         probe,
         registry::{Registry, Store, released_sign_in},
         reported_limits::ReportedLimits,
@@ -1112,6 +1112,33 @@ impl AccountSelection {
         })
     }
 
+    /// Those of `others` that could take the work of `current` once they have
+    /// usage again: not one that is signed out, nor one known not to offer
+    /// `model` where another is known to.
+    pub(in crate::host) fn could_take<'a>(
+        &self,
+        others: &'a [Account],
+        current: Option<&Account>,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Vec<&'a Account> {
+        let offers: Vec<_> = others
+            .iter()
+            .chain(current)
+            .map(|account| self.reading(account)?.offers(model?, self.now))
+            .collect();
+        others
+            .iter()
+            .zip(passed_over(&offers))
+            .filter(|(account, passed_over)| {
+                !passed_over
+                    && self.block_for(account, model, reasoning_effort)
+                        != Some(AdmissionBlock::LoginNeeded)
+            })
+            .map(|(account, _)| account)
+            .collect()
+    }
+
     /// Provider reads that could show `account` itself to have room again.
     pub(in crate::host) fn prepare_refresh_of(
         &self,
@@ -1739,6 +1766,35 @@ pub(in crate::host) mod tests {
             self.reported(account, status, used, 0.0, self.now);
         }
 
+        /// `account` offers `models`, as its provider said just now.
+        fn lists(&self, account: &Account, models: &[&str]) {
+            let catalog = crate::account::cache::Catalog {
+                models: models
+                    .iter()
+                    .map(|id| crate::chat::Model {
+                        id: (*id).into(),
+                        label: (*id).into(),
+                        reasoning: Vec::new(),
+                    })
+                    .collect(),
+                observed_at: self.now,
+                default_model: None,
+                reasoning_defaults: Default::default(),
+            };
+            Cache::installation()
+                .unwrap()
+                .store_account_catalog(
+                    &account.cache_key().unwrap(),
+                    account.provider,
+                    None,
+                    CatalogObservation {
+                        probed: true,
+                        ..catalog.into()
+                    },
+                )
+                .unwrap();
+        }
+
         fn spec(request: Submit) -> Spec {
             let Destination::New(spec) = request.destination else {
                 unreachable!()
@@ -1988,33 +2044,6 @@ pub(in crate::host) mod tests {
         let spec = Accounts::spec(request);
         let accounts = Accounts::new();
         let Accounts { default, other, .. } = &accounts;
-        let lists = |account: &Account, models: &[&str]| {
-            let catalog = crate::account::cache::Catalog {
-                models: models
-                    .iter()
-                    .map(|id| crate::chat::Model {
-                        id: (*id).into(),
-                        label: (*id).into(),
-                        reasoning: Vec::new(),
-                    })
-                    .collect(),
-                observed_at: accounts.now,
-                default_model: None,
-                reasoning_defaults: Default::default(),
-            };
-            Cache::installation()
-                .unwrap()
-                .store_account_catalog(
-                    &account.cache_key().unwrap(),
-                    account.provider,
-                    None,
-                    crate::account::cache::CatalogObservation {
-                        probed: true,
-                        ..catalog.into()
-                    },
-                )
-                .unwrap();
-        };
         let started = || {
             let spec = Spec {
                 model: Some("new".into()),
@@ -2039,8 +2068,8 @@ pub(in crate::host) mod tests {
         };
         accounts.keep(other, UsageStatus::Ok, 0.0);
         accounts.keep(default, UsageStatus::Ok, 0.9);
-        lists(default, &["old"]);
-        lists(other, &["old", "new"]);
+        accounts.lists(default, &["old"]);
+        accounts.lists(other, &["old", "new"]);
         let (agent, chat) = started();
         assert_eq!((agent, chat.unwrap()), (default.id(), default.id()));
 
@@ -2048,10 +2077,43 @@ pub(in crate::host) mod tests {
         let (agent, chat) = started();
         assert_eq!((agent, chat.unwrap()), (other.id(), other.id()));
 
-        lists(default, &["old", "new"]);
-        lists(other, &["old"]);
+        accounts.lists(default, &["old", "new"]);
+        accounts.lists(other, &["old"]);
         let refused = started().1.unwrap_err();
         assert_eq!(refused.message, routing::NO_ALTERNATE_LISTS_MODEL);
+    }
+
+    /// The reset of an account that is signed out, or lacks a model another
+    /// has, brings back no work, so nothing waits for it.
+    #[test]
+    fn work_waits_only_for_an_account_that_could_take_it() {
+        if isolated("work_waits_only_for_an_account_that_could_take_it").is_none() {
+            return;
+        }
+        let (host, _, _) = fixture();
+        let accounts = Accounts::new();
+        let default = &accounts.default;
+        let (lacking, signed_out) = (accounts.another(), accounts.another());
+        let others = [lacking.clone(), signed_out.clone(), accounts.other.clone()];
+        for account in [default, &lacking, &accounts.other] {
+            accounts.keep(account, UsageStatus::Limited, 1.0);
+        }
+        accounts.keep(&signed_out, UsageStatus::NeedsLogin, 0.0);
+        accounts.lists(default, &["new"]);
+        accounts.lists(&lacking, &["old"]);
+        let could_take = |model| {
+            let selection = AccountSelection::current(&host).unwrap();
+            let could = selection.could_take(&others, Some(default), model, None);
+            could.into_iter().map(Account::id).collect::<Vec<_>>()
+        };
+        let (lacking, other) = (lacking.id(), accounts.other.id());
+        assert_eq!(could_take(Some("new")), std::slice::from_ref(&other));
+        // No list decides where nobody lists the model, or none is named.
+        assert_eq!(
+            could_take(Some("full-name")),
+            [lacking.clone(), other.clone()]
+        );
+        assert_eq!(could_take(None), [lacking, other]);
     }
 
     /// A default that was out when it was last read, too long ago to go by,
