@@ -246,8 +246,7 @@ fn checked_record(request: &RemovalRequest) -> Result<crate::repository::Worktre
 #[cfg(feature = "host")]
 fn cleanup_ref_storage_command(repository: &Path) -> crate::process::CommandSpec {
     crate::repository::RepositoryService::system("git")
-        .git_base(repository, false)
-        .args(["config", "--get", "extensions.refStorage"])
+        .git_read(repository, ["config", "--get", "extensions.refStorage"])
 }
 
 #[cfg(feature = "host")]
@@ -259,6 +258,9 @@ fn cleanup_removal_command(
 ) -> crate::process::CommandSpec {
     let mut command = crate::repository::RepositoryService::system("git")
         .git_base(repository, false)
+        // Unless forced, Git refuses a worktree with untracked files, but not
+        // where its configuration hides them.
+        .args(["-c", "status.showUntrackedFiles=all"])
         .args(["worktree", "remove"]);
     if force {
         command = command.arg("--force");
@@ -1270,6 +1272,59 @@ mod tests {
             );
             assert!(repository.join(".git/worktrees/linked/gitdir").is_file());
         }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn unforced_removal_sees_untracked_files_a_repository_hides() {
+        use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::unforced_removal_sees_untracked_files_a_repository_hides"
+        )) else {
+            return;
+        };
+        let fixture = crate::repository::retained_managed_fixture_directory();
+        let repository = fixture.path().canonicalize().unwrap();
+        let checkout = repository.join("linked");
+        for arguments in [
+            &["init", "-b", "main"][..],
+            &["config", "status.showUntrackedFiles", "no"],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+            &["worktree", "add", "-b", "feature", "linked"],
+        ] {
+            let output = fixture_git(&repository).args(arguments).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let remove = || {
+            let timeout = std::time::Duration::from_secs(30);
+            let command = cleanup_removal_command(&repository, &checkout, false, timeout);
+            SystemProcessExecutor
+                .execute(&command, &CancellationToken::new())
+                .unwrap()
+                .success
+        };
+        let notes = checkout.join("notes.txt");
+        std::fs::write(&notes, "new work").unwrap();
+        assert!(!remove());
+        assert_eq!(std::fs::read(&notes).unwrap(), b"new work");
+        std::fs::remove_file(&notes).unwrap();
+        assert!(remove());
+        assert!(!checkout.exists());
     }
 
     #[cfg(feature = "host")]

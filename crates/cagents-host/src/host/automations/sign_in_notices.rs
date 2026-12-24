@@ -1,9 +1,11 @@
 //! Tells the reader, once, of a signed-out account that automations wait
-//! for, of what keeps an automation from starting its run, or of a run its
-//! schedule skipped. As with the other automation attention, nothing waits for the notification journal
-//! under the registry's lock, and what the journal hasn't confirmed is sent
-//! again after a restart.
+//! for, of what keeps an automation from starting its run, or of a scheduled
+//! run that was skipped or failed before it had an agent. As with the other
+//! automation attention, nothing waits for the notification journal under the
+//! registry's lock, and what the journal hasn't confirmed is sent again after
+//! a restart.
 use std::{
+    borrow::Cow,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -12,7 +14,9 @@ use super::notifications::{RECEIPT_POLL, RETRY};
 use crate::{
     automations::SkipReason,
     host::{
-        agent_execution::SharedRegistry, model::automation_sign_ins::Untold, notifications::Handle,
+        agent_execution::SharedRegistry,
+        model::automation_sign_ins::{Missed, Untold},
+        notifications::Handle,
     },
     notifications::{Content, Event, Evidence, Kind, Target, presentation},
 };
@@ -24,17 +28,14 @@ const SIGNED_OUT: &str =
 const REFUSED: &str =
     "Its run can't start. Open the run to see what stops it; it starts by itself once it can.";
 
+const FAILED: &str = "Its run failed before its agent started. Its history says why.";
+
 /// What a notice says of a run that was skipped for `reason`.
-fn skipped(reason: &SkipReason) -> &'static str {
+fn skipped(reason: &SkipReason) -> Cow<'static, str> {
+    let why = reason.why();
     match reason {
-        SkipReason::MissedDeadline => {
-            "cagents couldn't start it in time, as when this computer is asleep or off. You can run it now."
-        }
-        SkipReason::Overlap => "The run before it hadn't finished.",
-        SkipReason::Capacity => "Too many automations were running their first command at once.",
-        SkipReason::PrecheckExit | SkipReason::DefinitionChanged | SkipReason::Disabled => {
-            "Its history says why."
-        }
+        SkipReason::MissedDeadline => format!("{why} You can run it now.").into(),
+        _ => why.into(),
     }
 }
 
@@ -150,7 +151,7 @@ fn event(untold: &Untold, name: &str) -> Event {
         destination: None,
         evidence: Evidence {
             key: untold.evidence_key(),
-            kind: if untold.skipped.is_some() {
+            kind: if untold.missed.is_some() {
                 Kind::Failed
             } else {
                 Kind::Waiting
@@ -158,10 +159,11 @@ fn event(untold: &Untold, name: &str) -> Event {
         },
         content: (!conversation.is_empty()).then(|| Content {
             conversation,
-            preview: presentation::plain_preview(match &untold.skipped {
-                Some(reason) => skipped(reason),
-                None if untold.is_refused_start() => REFUSED,
-                None => SIGNED_OUT,
+            preview: presentation::plain_preview(&match &untold.missed {
+                Some(Missed::Skipped(reason)) => skipped(reason),
+                Some(Missed::Failed) => FAILED.into(),
+                None if untold.is_refused_start() => REFUSED.into(),
+                None => SIGNED_OUT.into(),
             }),
             request: None,
         }),

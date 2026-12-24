@@ -2,23 +2,23 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AccountModels, AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow,
-    AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane,
-    AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
-    AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
-    CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
+    AccountModels, AccountsHistory, AgentSchedule, AgentSettings, AgentsLost, AgentsLostReply,
+    ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson,
+    AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup,
+    AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply,
+    CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
     ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply, ChatLatest,
     ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
     ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
-    CheckoutChannel, InterruptAgent, LimitWaits, MergePullRequest, MergePullRequestReply,
-    MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine,
-    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal,
-    RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
-    RoutingUsage, SessionListing, SessionListingV2, StartAgent, StartAgentReply, StartAttached,
-    StartAttachedReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
-    UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders, WorkHoldersReply,
-    WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
+    CheckoutChannel, HostedChat, InterruptAgent, LimitWaits, MergePullRequest,
+    MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
+    Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    Recorded, RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SessionListing, SessionListingV2, StartAgent,
+    StartAgentReply, StartAttached, StartAttachedReply, StewardQueue, StewardQueueReply,
+    TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders,
+    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
     WorkspaceSequenceReply,
 };
 
@@ -103,6 +103,7 @@ pub(super) fn serve(
     let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY)
         || capability == Some(crate::device_service::worktree_removal::Request::CAPABILITY)
         || capability == Some(crate::worktree_deletion::Request::CAPABILITY)
+        || capability == Some(crate::work::Restore::CAPABILITY)
     {
         match CustodyReply::new(host, client_id) {
             Ok(reply) => Some(reply),
@@ -195,6 +196,7 @@ fn dispatch(
         }
         Some(ChatSent::CAPABILITY) => chats::sent(host, client_id, frame, proof),
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
+        Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
         Some(ChatStop::CAPABILITY) => chats::stop(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)
@@ -208,6 +210,7 @@ fn dispatch(
         Some(AgentSchedule::CAPABILITY) => agents::schedule(host, client_id, frame, proof),
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
         Some(InterruptAgent::CAPABILITY) => agents::interrupt(host, client_id, frame, proof),
+        Some(AgentsLost::CAPABILITY) => agents::lost(host, client_id, frame, proof),
         Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),
         Some(StartAttached::CAPABILITY) => {
             agents::start_attached(host, client_id, stream, frame, proof)
@@ -266,6 +269,7 @@ fn dispatch(
         Some(crate::worktree_deletion::Request::CAPABILITY) => {
             worktrees::delete(host, client_id, frame, proof)
         }
+        Some(crate::work::Restore::CAPABILITY) => worktrees::restore(host, client_id, frame, proof),
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
         }

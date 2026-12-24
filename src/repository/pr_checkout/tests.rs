@@ -524,6 +524,46 @@ fn repeated_current_checkout_is_verified_without_fetch_or_losing_local_edits() {
     );
 }
 
+/// Reads use the monitor built into Git when the person turned it on, and the
+/// transaction never does, but both must list the same configuration.
+#[test]
+fn a_running_file_monitor_does_not_refuse_the_checkout() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(a_running_file_monitor_does_not_refuse_the_checkout)
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    let global = fixture.temporary.path().join("gitconfig");
+    fs::write(&global, "[core]\n\tfsmonitor = true\n").unwrap();
+    // SAFETY: this process runs only this test, which has started no thread
+    // that reads the environment.
+    unsafe { std::env::set_var("GIT_CONFIG_GLOBAL", &global) };
+    let monitor = fixture.root.join(".git/fsmonitor--daemon.ipc");
+    let monitor = std::os::unix::net::UnixListener::bind(&monitor).unwrap();
+    // It answers every question as Git's own does when it can't tell what
+    // changed: a token, then `/` for everything, in one packet.
+    std::thread::spawn(move || {
+        let changed = "builtin:fixture:0\0/\0";
+        let answer = format!("{:04x}{changed}0000", changed.len() + 4);
+        for mut asked in monitor.incoming().flatten() {
+            let mut question = Vec::new();
+            let mut part = [0; 256];
+            while !question.ends_with(b"0000") {
+                match std::io::Read::read(&mut asked, &mut part) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => question.extend_from_slice(&part[..read]),
+                }
+            }
+            let _ = std::io::Write::write_all(&mut asked, answer.as_bytes());
+        }
+    });
+    let plan = fixture.prepare(&fixture.request(fixture.original.clone()));
+    fixture.apply(&plan).unwrap();
+}
+
 #[test]
 fn readonly_pr_branch_updates_exact_head_without_configuring_upstream() {
     if isolated_fixture_case(concat!(

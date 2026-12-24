@@ -1821,7 +1821,7 @@ fn files_section_parts<'a>(
         .opacity(if row.ignored { 0.5 } else { 1.0 });
         let selected = matches!(
             state.panel_selection.as_ref(),
-            Some(PanelSelection { path, basis: None }) if *path == row.path
+            Some(PanelSelection { path, basis: None }) if !row.directory && *path == row.path
         );
         let row_button = panel_row(
             &*chrome.accessible_name,
@@ -2253,6 +2253,38 @@ pub(super) fn file_row_page<'a>(
     (visible, count)
 }
 
+/// Whether a row of folders from `outermost` to `innermost` is folded: any of
+/// them may be the one that was, while each had a row of its own.
+pub(crate) fn is_folded(
+    folded: &BTreeSet<RepoPath>,
+    outermost: &RepoPath,
+    innermost: &RepoPath,
+) -> bool {
+    // A path sorts after those it begins with, so the run lies between its ends.
+    folded
+        .range::<RepoPath, _>(outermost..=innermost)
+        .any(|folder| in_run(folder, outermost, innermost))
+}
+
+/// Unfolds the row, or folds its innermost folder: should the others get more
+/// changes, those show.
+pub(crate) fn toggle_folded(
+    folded: &mut BTreeSet<RepoPath>,
+    outermost: &RepoPath,
+    innermost: &RepoPath,
+) {
+    let before = folded.len();
+    folded.retain(|folder| !in_run(folder, outermost, innermost));
+    if folded.len() == before {
+        folded.insert(innermost.clone());
+    }
+}
+
+fn in_run(folder: &RepoPath, outermost: &RepoPath, innermost: &RepoPath) -> bool {
+    folder.as_path().starts_with(outermost.as_path())
+        && innermost.as_path().starts_with(folder.as_path())
+}
+
 /// Change trees start expanded. A folded directory hides its descendants
 /// without walking a second copy of the tree or allocating hidden rows.
 #[cfg(test)]
@@ -2290,7 +2322,10 @@ pub(super) fn change_row_page<'a>(
             visible.push(row);
         }
         count += 1;
-        if !flat && row.directory && collapsed.is_some_and(|paths| paths.contains(&row.path)) {
+        if !flat
+            && row.directory
+            && collapsed.is_some_and(|paths| is_folded(paths, &row.path, &row.innermost))
+        {
             skip_below = Some(row.depth);
         }
     }
@@ -2517,14 +2552,14 @@ fn changes_section<'a>(
         })));
     if source.groups().iter().all(ChangeGroup::is_empty) {
         column = column.push(design::caption(
-            // Under a banner that asks for a commit, "clean" would read as
-            // nothing left to do.
-            if source.operation.is_some() {
-                "No changes in the working tree."
-            } else if state.section_expanded(PanelSection::Untracked) {
-                "Working tree clean."
-            } else {
+            if source.untracked_overflow || !state.section_expanded(PanelSection::Untracked) {
                 "No tracked changes."
+            } else if source.operation.is_some() {
+                // Under a banner that asks for a commit, "clean" would read
+                // as nothing left to do.
+                "No changes in the working tree."
+            } else {
+                "Working tree clean."
             },
         ));
         // With nothing to commit the commit box is gone, but the last commit
@@ -2553,7 +2588,9 @@ fn changes_section<'a>(
         // A collapsed untracked group remains discoverable because its
         // snapshot omits the walk. Hide a measured empty group instead of
         // spending two rows announcing that there are no files.
+        let overflow = group.area == ChangeArea::Untracked && source.untracked_overflow;
         if group.is_empty()
+            && !overflow
             && (group.area != ChangeArea::Untracked
                 || state.section_expanded(PanelSection::Untracked))
         {
@@ -2561,7 +2598,7 @@ fn changes_section<'a>(
         }
         let section = PanelSection::for_area(group.area);
         let expanded = state.section_expanded(section);
-        let actions = expanded.then(|| {
+        let actions = (expanded && !overflow).then(|| {
             // Bulk commands materialize the complete group when activated.
             widget::container(widget::row::with_children(
                 group_commands_scoped(source, group, modal_open, scope)
@@ -2584,13 +2621,18 @@ fn changes_section<'a>(
             // A count matters most while the rows are not drawn: a bare
             // "Unstaged" does not say it is folding forty files away. A
             // folded Untracked group was not walked, so it has no count.
-            (group.area != ChangeArea::Untracked || expanded)
+            (group.area != ChangeArea::Untracked || expanded && !overflow)
                 .then(|| RowCount::exact(group.rows().len())),
             expanded,
             modal_open,
             actions,
             || {
-                if group.is_empty() {
+                if overflow {
+                    design::caption(
+                        "Too many files to list. If they don't belong in the repository, add their folder to .gitignore.",
+                    )
+                    .into()
+                } else if group.is_empty() {
                     let noun = match group.area {
                         ChangeArea::Conflict => "conflicted files",
                         ChangeArea::Staged => "staged changes",
@@ -2652,16 +2694,17 @@ fn branch_changes_section<'a>(
             };
         }
     };
+    if branch.rows.is_empty() {
+        return column
+            .push(design::caption(format!(
+                "No committed changes since branching from {}.",
+                branch.base_ref.short_name()
+            )))
+            .into();
+    }
     // The tab above already names the view and counts its rows; the body
     // says only what the rows were measured against.
     column = column.push(design::caption(&*branch.base_label));
-    if branch.rows.is_empty() {
-        return column
-            .push(design::caption(
-                "No committed changes relative to this base.",
-            ))
-            .into();
-    }
     let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Branch;
     let collapsed = state.collapsed_change_directories.get(&scope);
@@ -2674,7 +2717,8 @@ fn branch_changes_section<'a>(
     let mut rows = Vec::with_capacity(tree.len());
     for file in tree {
         if file.directory {
-            let folded = collapsed.is_some_and(|paths| paths.contains(&file.path));
+            let folded =
+                collapsed.is_some_and(|paths| is_folded(paths, &file.path, &file.innermost));
             rows.push(crate::sticky_tree::Row {
                 depth: file.depth,
                 directory: true,
@@ -2683,7 +2727,7 @@ fn branch_changes_section<'a>(
                         format!(
                             "{} folder {}",
                             if folded { "Expand" } else { "Collapse" },
-                            file.path.display()
+                            file.innermost.display()
                         ),
                         file.depth,
                         widget::row::with_children(vec![
@@ -2698,6 +2742,7 @@ fn branch_changes_section<'a>(
                             key: source.key.clone(),
                             scope,
                             path: file.path.clone(),
+                            innermost: file.innermost.clone(),
                         }),
                         false,
                         modal_open,
@@ -2804,7 +2849,8 @@ fn change_group_view<'a>(
     let mut rows = Vec::with_capacity(tree.len());
     for file in tree {
         if file.directory {
-            let folded = collapsed.is_some_and(|paths| paths.contains(&file.path));
+            let folded =
+                collapsed.is_some_and(|paths| is_folded(paths, &file.path, &file.innermost));
             rows.push(crate::sticky_tree::Row {
                 depth: file.depth,
                 directory: true,
@@ -2813,7 +2859,7 @@ fn change_group_view<'a>(
                         format!(
                             "{} folder {}",
                             if folded { "Expand" } else { "Collapse" },
-                            file.path.display()
+                            file.innermost.display()
                         ),
                         file.depth,
                         widget::row::with_children(vec![
@@ -2828,6 +2874,7 @@ fn change_group_view<'a>(
                             key: source.key.clone(),
                             scope,
                             path: file.path.clone(),
+                            innermost: file.innermost.clone(),
                         }),
                         false,
                         modal_open,
@@ -3912,6 +3959,9 @@ fn changes_footer<'a>(
     // With nothing staged, Continue commits nothing for the step and the
     // message is not used, so it needs none.
     let continues_without_commit = continuing && source.staged_count == 0;
+    // With nothing chosen, the commit takes everything the view lists.
+    let commits_all = !amending && source.commits_all();
+    let (commit_all_files, leaves_out_repository) = source.commit_all_extent();
     let can_commit = !modal_open
         && !source.busy()
         && (continues_without_commit || !draft.subject.trim().is_empty())
@@ -3920,12 +3970,17 @@ fn changes_footer<'a>(
         } else if amending {
             source.head_oid.is_some() && source.conflict_count() == 0 && !amends_another
         } else {
-            source.has_commit_content()
+            source.has_commit_content() || commits_all
         });
     let commit_action = if continuing {
         SidebarAction::ContinueOperation {
             key: key.clone(),
             kind: OperationKind::Rebase,
+        }
+    } else if commits_all {
+        SidebarAction::CommitAll {
+            key: key.clone(),
+            message: message.to_owned(),
         }
     } else {
         SidebarAction::Commit {
@@ -3951,12 +4006,6 @@ fn changes_footer<'a>(
             .padding([space::S, 10.0])
             .style(commit_description_style)
             .key_binding(move |press| {
-                if !matches!(
-                    press.status,
-                    cosmic::iced::widget::text_editor::Status::Focused { .. }
-                ) {
-                    return None;
-                }
                 if matches!(
                     press.key,
                     cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Enter)
@@ -4006,12 +4055,6 @@ fn changes_footer<'a>(
             .size(design::TEXT_BODY)
             .padding([space::XS, space::S])
             .key_binding(move |press| {
-                if !matches!(
-                    press.status,
-                    cosmic::iced::widget::text_editor::Status::Focused { .. }
-                ) {
-                    return None;
-                }
                 if press.modifiers.command()
                     && matches!(
                         press.key,
@@ -4039,12 +4082,18 @@ fn changes_footer<'a>(
             });
     }
 
-    let commit_label = if continuing {
-        "Continue rebase"
+    let commit_all_label = match commit_all_files {
+        1 => "Commit 1 file".to_owned(),
+        files => format!("Commit {files} files"),
+    };
+    let commit_label: Cow<'static, str> = if continuing {
+        "Continue rebase".into()
     } else if amending {
-        "Amend commit"
+        "Amend commit".into()
+    } else if commits_all {
+        commit_all_label.clone().into()
     } else {
-        "Commit"
+        "Commit".into()
     };
     let kind = source.operation.as_ref().map(|operation| operation.kind);
     let commit_hint = if !has_subject && !continues_without_commit {
@@ -4066,6 +4115,12 @@ fn changes_footer<'a>(
             Some(OperationKind::Revert) => "Nothing to commit; skip this revert",
             _ => "Nothing to commit; skip this cherry-pick",
         }
+    } else if commits_all {
+        if leaves_out_repository {
+            "Nothing is staged; commit every changed file except the repositories inside this one"
+        } else {
+            "Nothing is staged; commit every changed file"
+        }
     } else if !source.has_commit_content() && !amending {
         "Stage changes to commit"
     } else if !amending
@@ -4083,8 +4138,10 @@ fn changes_footer<'a>(
         "The last commit has changed"
     } else if !can_commit && amending && source.head_oid.is_none() {
         "No commit to amend"
+    } else if amending {
+        "Amend commit"
     } else {
-        commit_label
+        "Commit"
     };
     // The subject and description fields commit on the platform's command
     // modifier with Enter.
@@ -4100,8 +4157,9 @@ fn changes_footer<'a>(
             "Commit"
         })
         .instead("Amend commit", amending)
+        .instead(commit_all_label, commits_all)
         .icon(Icon::Commit)
-        .name(commit_label)
+        .name(commit_label.clone())
         .description(format!("Shortcut: {commit_chord}"))
         .id(scope.id(&chrome.commit_id, "panel.commit", key.worktree_id))
         .on_press_maybe(can_commit.then_some(commit_action)),

@@ -9,13 +9,8 @@ impl Cagents {
             return Task::none();
         };
         let repository = project.repository.clone();
-        let existing = self.durable.cards.iter().find(|card| {
-            card.existence.is_open()
-                && self.workspace.card(card.id).is_some()
-                && matches!(&card.kind, CardKind::PullRequests(view) if view.repository == repository)
-        });
-        let (card, created) = match existing {
-            Some(card) => (card.id, Task::none()),
+        let (card, created) = match self.pull_requests_card(&repository) {
+            Some(card) => (card, Task::none()),
             None => self.add_pull_requests_card(repository),
         };
         let source = self.ensure_pull_request_source(card);
@@ -227,6 +222,53 @@ impl Cagents {
         )
     }
 
+    /// Opens the pull request after the one `card` shows, or the one before,
+    /// in the list it was opened from: the candidates or the pane's own. The
+    /// pane's is covered meanwhile, so what keeps a step from going anywhere
+    /// is said here.
+    pub(super) fn step_pull_request(&mut self, card: CardId, forward: bool) -> Task<Message> {
+        use pull_request_review::{Action, Step};
+        if let Some(stepped) = self.step_candidate(card, forward) {
+            return stepped;
+        }
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+            return Task::none();
+        };
+        let step = pane.review.step(forward);
+        let opened = match step {
+            Step::Open(number) if pane.review.listed_target(number).is_some() => {
+                self.handle_pull_request_review(card, Action::Select(number))
+            }
+            Step::Open(number) => self.handle_pull_request_review(card, Action::OpenNumber(number)),
+            Step::More | Step::End | Step::Empty => Task::none(),
+        };
+        let width = self.pull_request_card_width(card);
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
+            return opened;
+        };
+        if let Step::Open(number) = step
+            && !pane.review.is_on(number)
+        {
+            // The pane says why above its files, unless they are hidden.
+            if review_files_collapsed(pane, width)
+                && let Some(notice) = pane.review.notice_text()
+            {
+                self.status = Some(TransientNotice::warning(Raised::Asked, notice));
+            }
+            return opened;
+        }
+        let ahead = pane
+            .review
+            .read_ahead()
+            .map(move |action| Message::PullRequestReview { card, action })
+            .map(cosmic::Action::App);
+        if !matches!(step, Step::Open(_)) {
+            let said = pane.review.stopped(step, forward);
+            self.status = Some(TransientNotice::success(Raised::Asked, said));
+        }
+        Task::batch([opened, ahead])
+    }
+
     /// Routes one review action to a pull request card and carries out what
     /// the review asks of the shell: which file its runtime shows, which link
     /// to open, and which pull request the card remembers.
@@ -343,6 +385,7 @@ impl Cagents {
             _ => None,
         };
         let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
+        pane.keep_origin();
         // A draft can keep the pane from opening another. The person asked
         // for that one, not for what is new in this.
         let refused = wanted.is_some_and(|wanted| {
@@ -388,6 +431,9 @@ impl Cagents {
         }
         if let Some(ask) = applied.ask_agent {
             tasks.push(self.ask_agent_about(card, ask));
+        }
+        if let Some(said) = applied.marks_refused {
+            self.status = Some(TransientNotice::warning(Raised::Asked, said));
         }
         if !observed_reads.is_empty() {
             self.observe_pull_requests(|seen| {
@@ -470,6 +516,7 @@ impl Cagents {
             )));
         }
         runtime.set_auto_save(self.settings.editor_auto_save);
+        runtime.set_auto_close(self.settings.editor_auto_close);
         runtime.set_editor_font(
             cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
@@ -887,9 +934,172 @@ mod tests {
         loaded.pull_request = review::pull_request(7);
         loaded.range.number = 7;
         review::finish_load(&mut pane.review, loaded);
-        pane.review
-            .describe_now("Reads it once.\n\n## Testing\n\nRan it. Twice.");
+        pane.review.describe_now(
+            "Reads it once.\n\n## Testing\n\nRan it. Twice.\n\n```sh\nmise run test\n```",
+        );
         card
+    }
+
+    /// The pull requests around the open one open from the keyboard.
+    #[test]
+    fn a_step_opens_the_pull_request_beside_the_open_one() {
+        use workspace_widget::GlobalShortcut::{ReviewNextPullRequest, ReviewPreviousPullRequest};
+        let (mut app, _) = pull_request_test_app(&[9, 7, 5]);
+        let card = open_review(&mut app);
+        let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
+        };
+        review::list(&mut open.review, &[9, 7, 5]);
+        let step = |app: &mut Cagents, command| {
+            drop(app.run_workspace_command(command, keyboard::Modifiers::empty()));
+            let target = pane(app, card).review.target();
+            target.map(|target| target.pull_request.number)
+        };
+        assert_eq!(step(&mut app, ReviewNextPullRequest), Some(5));
+        assert_eq!(step(&mut app, ReviewPreviousPullRequest), Some(7));
+        assert_eq!(step(&mut app, ReviewPreviousPullRequest), Some(9));
+        assert!(app.status.is_none());
+        assert_eq!(step(&mut app, ReviewPreviousPullRequest), Some(9));
+        let said = app.status.as_ref().expect("the list's start says so");
+        assert_eq!(said.message, "That’s the first pull request in the list.");
+    }
+
+    /// Opened from the candidates, a pull request goes on to the next one
+    /// there, until the pane's own list is gone back to.
+    #[test]
+    fn a_step_goes_through_the_candidates_a_pull_request_was_opened_from() {
+        use crate::work::{Board, Column, Item, ItemKey, PullRequestState};
+        // GitHub's last answer didn't have 9, which is listed all the same.
+        let (mut app, _) = pull_request_test_app(&[8, 7, 5]);
+        app.settings.candidates_enabled = true;
+        drop(app.open_candidates(None));
+        // Listed by when each was touched last, which isn't by number, and
+        // one branch has no pull request.
+        let items = [Some(5), None, Some(9), Some(7)].into_iter().zip(1..);
+        let items = items.map(|(number, place)| Item {
+            project: "/repo".into(),
+            project_name: "project".into(),
+            key: ItemKey::Branch(format!("topic-{place}")),
+            branch: Some(format!("topic-{place}")),
+            worktree: None,
+            head: None,
+            comparison: Some(crate::work::Comparison {
+                base: "origin/main".into(),
+                ahead: 1,
+                behind: 0,
+            }),
+            dirty: None,
+            pull_request: number.map(|number| crate::work::PullRequest {
+                number,
+                title: format!("Change {number}"),
+                url: format!("https://github.com/o/r/pull/{number}"),
+                state: PullRequestState::Open,
+                draft: false,
+                head_oid: "a".repeat(40),
+                contains_local_head: true,
+                checks: None,
+                review: None,
+                updated_at: format!("2026-12-01T00:00:0{}Z", 9 - place),
+                read: None,
+                size: None,
+                created_at: None,
+                mergeable: None,
+            }),
+            linear: None,
+            sessions: Vec::new(),
+            last_activity: None,
+            error: None,
+            column: Column::InReview,
+            derived: Column::InReview,
+            pinned: false,
+            head_comparison: None,
+            subject: None,
+            summary: None,
+            size: None,
+        });
+        let board = Board {
+            generated_at_unix_ms: 1_000,
+            stale_after_days: 7,
+            projects: vec![crate::work::Project {
+                repository: "/repo".into(),
+                name: "project".into(),
+                root: Some("/repo".into()),
+                base: Some("origin/main".into()),
+                scanned_at_unix_ms: Some(1_000),
+                scan_error: None,
+                forge: crate::work::Forge::NotGitHub,
+            }],
+            items: items.collect(),
+            linear_unavailable: None,
+        };
+        let generation = app.work_ui.watch_generation();
+        drop(app.update_work_ui(crate::work_ui::Action::Watched(
+            generation,
+            crate::work_ui::Watch::Board {
+                version: crate::work_ui::BoardVersion {
+                    daemon: Arc::new(crate::model::HostSessionProof {
+                        host_session_id: crate::model::HostSessionId::new("host"),
+                        boot_id: crate::model::BootId::new("boot"),
+                        host_incarnation: crate::model::HostIncarnation::new("one"),
+                    }),
+                    revision: 1,
+                },
+                board: Arc::new(board),
+                first: true,
+            },
+        )));
+        let ticket = app.candidates_ui.reading_ticket().expect("a read");
+        drop(
+            app.update_candidates_ui(crate::candidates_ui::Action::Listed(
+                ticket,
+                Ok(Some(crate::candidates_ui::Listed::new(
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                ))),
+            )),
+        );
+
+        let first = crate::work_ui::CardRef {
+            project: "/repo".into(),
+            key: ItemKey::Branch("topic-1".into()),
+        };
+        let open_first = crate::candidates_ui::Action::Click(first);
+        drop(app.update_candidates_ui(open_first.clone()));
+        let card = app.pull_requests_card(Path::new("/repo")).unwrap();
+        let shown = |app: &Cagents| {
+            let review = &pane(app, card).review;
+            [5, 7, 8, 9]
+                .into_iter()
+                .find(|number| review.is_on(*number))
+        };
+        assert_eq!(shown(&app), Some(5));
+        let step = |app: &mut Cagents, forward| {
+            app.status = None;
+            drop(app.step_pull_request(card, forward));
+            let said = app.status.as_ref().map(|notice| notice.message.clone());
+            (shown(app), said)
+        };
+        assert_eq!(step(&mut app, true), (Some(9), None));
+        assert_eq!(step(&mut app, true), (Some(7), None));
+        let last = "That’s the last pull request in Candidates.";
+        assert_eq!(step(&mut app, true), (Some(7), Some(last.into())));
+        assert_eq!(step(&mut app, false), (Some(9), None));
+
+        // Back in the pane's own list, the next is that list's.
+        let mut send = |action| drop(app.update(Message::PullRequestReview { card, action }));
+        send(Action::Close);
+        send(Action::Select(7));
+        let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
+        };
+        review::list(&mut open.review, &[9, 8, 7, 5]);
+        assert_eq!(step(&mut app, true), (Some(5), None));
+
+        // So it is once the candidates are closed.
+        drop(app.update_candidates_ui(open_first));
+        app.candidates_ui.reset();
+        assert_eq!(step(&mut app, false), (Some(7), None));
     }
 
     /// What is chosen on one description holds for them all, the ones opened

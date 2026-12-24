@@ -20,18 +20,28 @@
         checkout, which must be a throwaway one. scripts/land-pr and the main
         sentinel say a change to those cannot affect the lane, so it must not
         come to need one unseen
+  scripts/rust-ci warm LANE
+        start from the build output main's last run of LANE left, if there is any;
+        see scripts/warm_target.py. A run of main starts from nothing once a day
+  scripts/rust-ci keep LANE DIRECTORY
+        pack this run's build output into DIRECTORY for later ones
   scripts/rust-ci build LANE
   scripts/rust-ci test LANE
         what `mise run test:LANE` runs, in two steps and with this machine's
         Cargo in place of the build gate: compile every target through Clippy,
         then run the tests. A warning from the workspace's crates fails the
-        second step, once the tests have run. The program that takes most of the
-        `host` lane's time runs beside the others, which run one after another
+        second step, once the tests have run. The program that takes the most
+        of the `ui` or `host` lane's time runs beside the lane's others, which
+        run one after another
+  scripts/rust-ci shipped LANE
+        check the lane's executable as a release builds it. Test targets turn on
+        their dev-dependencies' features for everything in their build, so what
+        `build` compiled can use code the executable lacks. A warning fails it
   scripts/rust-ci program longest|others NAME PROGRAM...
         what Cargo runs in place of each test program, for `test`: PROGRAM, if it
         belongs to that part
   scripts/rust-ci verdict LANE
-        write verdict.json from what the two steps left, and the same as the
+        write verdict.json from what these steps left, and the same as the
         job's summary. Exits 0 whatever the verdict
 
 Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
@@ -44,7 +54,8 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  to fail: run it again, and blame no change unless `stopped`
                  names the same test twice
   step           the step that decided it: null, `setup`, `build`, `tests`,
-                 or `lint` when only warnings failed the lane
+                 `lint` when only warnings failed the lane, or `shipped` when
+                 only the check of the executable as it ships did
   diagnostics    [{level, message, path, line}] from the compiler
   failed_tests   [{target, test}]; `target` is Cargo's selection of the
                  harness, or null when the log does not settle which it was
@@ -80,12 +91,13 @@ if SCRIPTS not in sys.path:
 sys.dont_write_bytecode = True
 import lane_manifest
 import script_reads
+import warm_target
 
 # Every push to main runs them all; a request names some.
 LANES = ("cli", "editor", "ui", "host")
 REQUESTED_LANES = ("ui", "host")
 # The steps that judge a lane.
-RUST_STEPS = {"Build and lint", "Test"}
+RUST_STEPS = {"Build and lint", "Test", "Check the executable as it ships"}
 # What a lane's mise task adds to its selection when it tests every target.
 FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture", "host": "cagents-host/qualification"}
 # Compilers at once, for a lane whose largest crates would not fit in the
@@ -103,9 +115,12 @@ TEMPORARY = Path("/var/tmp/ct/t")
 # The daemon the `host` lane's tests start, which the build gate builds for them
 # before it runs any, and names to them in this variable.
 HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
-# The test program that takes more than half of a lane's time, most of it waiting.
-# It runs beside the lane's others.
-LONGEST = {"host": "cagents_host"}
+# The test program that takes the most of a lane's time. It runs beside the
+# lane's others, as together they leave cores idle.
+LONGEST = {"ui": "cagents_ui", "host": "cagents_host"}
+# How many of its tests run at once where that is more than there are cores,
+# since most of their time goes to waiting for processes.
+LONGEST_THREADS = {"cagents_host": 8}
 # What makes Cargo start a test program through another.
 RUNNER = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
 # What stands in a part's log for a test program the other part runs.
@@ -159,7 +174,7 @@ def hide_scripts(root, lane):
     readers = script_reads.readers(root, "HEAD")
     tracked = git(root, "ls-files", "-z", "--", "scripts/").split("\0")
     # What this needs itself once the lane is planned is among the lanes' own.
-    own = {"scripts/rust-ci", "scripts/script_reads.py", *script_reads.LANE_SCRIPTS}
+    own = {"scripts/rust-ci", "scripts/script_reads.py", "scripts/warm_target.py", *script_reads.LANE_SCRIPTS}
     hidden = sorted(script for script in tracked if script and script not in own
                     and not land.affected(packages, script, readers) & reached)
     git(root, "sparse-checkout", "set", "--no-cone", "/*", *(f"!/{script}" for script in hidden))
@@ -294,20 +309,37 @@ def lane_command(root, lane, *options):
     return [*gate, "--no-fail-fast", *selection, "--all-targets", *features]
 
 
+# A release compiles without debug assertions, and so without the items only they
+# keep. Other packages' stay on, so that the build scripts and macros the tests built are reused.
+RELEASE_CODE = ("--config", "profile.dev.debug-assertions=false", "--config", 'profile.dev.package."*".debug-assertions=true')
+
+
+def shipped_command(root, lane):
+    """Checks the lane's executable as a release selects it: without tests, whose
+    dev-dependencies turn on features in the packages it is made of, with the
+    product's own identity, and with this workspace's code as a release has it."""
+    package, executable = lane_manifest.PRODUCTS[lane]
+    return [str(root / "scripts/cargo-lane"), "--gate", "cargo", "check", "--locked", *RELEASE_CODE,
+            "--package", package, "--bin", executable]
+
+
 def lane_environment(lane):
     """What the build gate gives a lane's tests: Clippy as the workspace's
     compiler, every core that memory allows, and nothing incremental, which a
     fresh machine could never reuse. Nothing here reads debug information, which
-    takes memory to compile and link. The crates are downloaded by now, so a
-    network fault cannot look like a build failure."""
+    takes memory to compile and link, and room in what a later run starts from.
+    Nothing built here ships, so its version doesn't name the commit: a build
+    script that read the commit would make each one compile the executables, and
+    all that depends on their packages, again. The crates are downloaded by now,
+    so a network fault cannot look like a build failure."""
     sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True).stdout.strip()
     driver = Path(sysroot, "bin/clippy-driver")
     if not os.access(driver, os.X_OK):
         raise Refused(f"{driver} is missing, so nothing would be linted")
     return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "CARGO_INCREMENTAL": "0", "CARGO_NET_OFFLINE": "true",
             "CARGO_BUILD_JOBS": str(min(len(os.sched_getaffinity(0)), JOBS.get(lane, os.cpu_count()))),
-            **({"CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0"} if lane in REQUESTED_LANES else {}),
-            "TMPDIR": str(TEMPORARY)}
+            "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",
+            "CAGENTS_BUILD_METADATA": "", "CAGENTS_BUILD_METADATA_SUPPLIED": "1", "TMPDIR": str(TEMPORARY)}
 
 
 def open_files():
@@ -348,7 +380,8 @@ def run_in_two(command, out, environment, longest):
     and for the others. Each has its own log and exit status, and the job's
     output has the others' once both have ended."""
     def part(name):
-        return {**environment, RUNNER: f"{sys.executable} -I -B {ROOT / 'scripts/rust-ci'} program {name} {longest}"}
+        threads = {"RUST_TEST_THREADS": str(LONGEST_THREADS[longest])} if name == "longest" and longest in LONGEST_THREADS else {}
+        return {**environment, **threads, RUNNER: f"{sys.executable} -I -B {ROOT / 'scripts/rust-ci'} program {name} {longest}"}
 
     log = out / "test-others.log"
     with open(log, "wb") as copy, subprocess.Popen(
@@ -452,8 +485,7 @@ def judge(build, test, build_log, test_log):
     if build is None:
         return "none", "build" if build_log else "setup"
     if build:
-        rejected = build == CARGO_FAILED and not EXHAUSTED.search(build_log)
-        return ("failed" if rejected else "none"), "build"
+        return ("failed" if rejected(build, build_log) else "none"), "build"
     if test == 0:
         return "passed", None
     if test == 1 and WARNED.search(test_log):
@@ -490,6 +522,11 @@ def missed_scripts(hidden, log):
             if re.search(rf"{re.escape(script)}(?![\w-])|No module named '{re.escape(Path(script).stem)}'", log)]
 
 
+def rejected(status, log):
+    """Whether a compile that ended with STATUS and left LOG failed for code that does not compile."""
+    return status == CARGO_FAILED and not EXHAUSTED.search(log)
+
+
 def verdict(sha, lane, out):
     parts = ["test", "test-others"] if lane in LONGEST else ["test"]
     build_log, test_logs = read(out / "build.log"), [read(out / f"{part}.log") for part in parts]
@@ -508,10 +545,19 @@ def verdict(sha, lane, out):
             result = "failed"
         elif ("failed", "lint") in judged:
             result, step = "failed", "lint"
-    return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log),
+    shipped, shipped_log = ended(out, "shipped"), read(out / "shipped.log")
+    if build == 0 and shipped != 0:
+        # An error outranks the tests' warnings, and nothing outranks a failed test.
+        if rejected(shipped, shipped_log) and (result != "failed" or step == "lint"):
+            result, step = "failed", "shipped"
+        elif shipped == 1 and WARNED.search(shipped_log) and result != "failed":
+            result, step = "failed", "shipped"
+        elif result == "passed":
+            result, step = "none", "shipped"
+    return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log + shipped_log),
             "failed_tests": tests, "failed_targets": targets, "skipped_tests": skips(test_log),
             "stopped": [{"part": part, "says": stopped(status, log), "running": interrupted(log)[2]} for part, status, log in unanswered],
-            "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log)
+            "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log + shipped_log)
             if result == "failed" else []}
 
 
@@ -536,13 +582,15 @@ def summary(found):
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "hide-scripts", "build", "test", "verdict"):
+    for name in ("plan", "hide-scripts", "warm", "keep", "build", "test", "shipped", "verdict"):
         command = commands.add_parser(name)
         command.add_argument("lane", choices=LANES)
         if name == "plan":
             command.add_argument("--event", required=True)
             command.add_argument("--lanes", default="")
             command.add_argument("--sha", default="")
+        if name == "keep":
+            command.add_argument("directory", type=Path)
     command = commands.add_parser("request")
     command.add_argument("target")
     command.add_argument("--lanes", default=",".join(REQUESTED_LANES))
@@ -568,6 +616,13 @@ def main(arguments=None):
             (out / "hidden-scripts").write_text("".join(f"{script}\n" for script in hidden))
             print(f"took {len(hidden)} scripts this lane is not known to use out of the checkout")
             return 0
+        if options.command == "warm":
+            print(warm_target.start(ROOT, ROOT / "target", out / "warm.json", options.lane, warm_target.GitHub(REPOSITORY),
+                                    renews=os.environ["GITHUB_EVENT_NAME"] == "push"))
+            return 0
+        if options.command == "keep":
+            print(warm_target.keep(ROOT / "target", out / "warm.json", options.directory, git(ROOT, "rev-parse", "HEAD").strip()))
+            return 0
         if options.command == "build":
             # Warnings show here and fail the test step, so the tests still run.
             command = [*lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
@@ -577,6 +632,8 @@ def main(arguments=None):
                 return status
             helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"), *lane_command(ROOT, "host")[2:]]
             return run(helper, out / "build.log", environment, answer=out / "host-helper")
+        if options.command == "shipped":
+            return run(shipped_command(ROOT, options.lane), out / "shipped.log", lane_environment(options.lane))
         if options.command == "test":
             environment = lane_environment(options.lane)
             if options.lane == "host":

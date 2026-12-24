@@ -297,13 +297,34 @@ enum Motion {
 
 impl Motion {
     fn from_key(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Self> {
-        if modifiers.alt() || modifiers.logo() {
-            return None;
-        }
+        Self::from_key_on(key, modifiers, cfg!(target_os = "macos"))
+    }
+
+    fn from_key_on(
+        key: &keyboard::Key,
+        modifiers: keyboard::Modifiers,
+        macos: bool,
+    ) -> Option<Self> {
         let keyboard::Key::Named(key) = key else {
             return None;
         };
-        let word = modifiers.command();
+        if macos && (modifiers.alt() || modifiers.logo()) {
+            // Option moves by words and Cmd to the ends, as in other Mac text.
+            return match (modifiers.alt(), modifiers.logo(), key) {
+                _ if modifiers.control() => None,
+                (true, false, Named::ArrowLeft) => Some(Self::WordLeft),
+                (true, false, Named::ArrowRight) => Some(Self::WordRight),
+                (false, true, Named::ArrowLeft) => Some(Self::LineStart),
+                (false, true, Named::ArrowRight) => Some(Self::LineEnd),
+                (false, true, Named::ArrowUp | Named::Home) => Some(Self::First),
+                (false, true, Named::ArrowDown | Named::End) => Some(Self::Last),
+                _ => None,
+            };
+        }
+        if modifiers.alt() || modifiers.logo() || (macos && modifiers.control()) {
+            return None;
+        }
+        let word = modifiers.control();
         Some(match key {
             Named::ArrowLeft if word => Self::WordLeft,
             Named::ArrowRight if word => Self::WordRight,

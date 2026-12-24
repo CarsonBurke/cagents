@@ -22,6 +22,9 @@ const ACCOUNT_MODELS_TIMEOUT: Duration = Duration::from_secs(60);
 /// The daemon answers this from what it already knows.
 const SENT_BACK_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Longer than the daemon waits for a paused conversation's provider to start.
+const RESUME_CHAT_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// How long a conversation may take to go on under another account.
 const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
@@ -59,6 +62,15 @@ impl ControlClient {
         timeout: Duration,
     ) -> Result<Option<crate::work::ClearingPlan>, ControlError> {
         self.request_named_until(request, Instant::now() + timeout)
+    }
+
+    /// Makes a removed worktree again. `Ok(None)` from a daemon that predates
+    /// it.
+    pub fn restore_worktree(
+        &mut self,
+        request: crate::work::Restore,
+    ) -> Result<Option<crate::work::Restored>, ControlError> {
+        self.request_named_until(request, Instant::now() + crate::worktree_deletion::DEADLINE)
     }
 
     /// Reads the models each of `accounts` can choose from now; see
@@ -209,6 +221,26 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + CONTINUE_TIMEOUT)
     }
 
+    /// Finds a conversation the daemon hosts, also one whose provider it let
+    /// go while idle, and resumes that one first where `resume` says so; see
+    /// [`crate::terminal_ipc::named::HostedChat`]. `Ok(None)` from a daemon
+    /// that predates it.
+    pub fn hosted_chat(
+        &mut self,
+        chat: crate::model::TerminalId,
+        resume: bool,
+    ) -> Result<Option<crate::chat::Session>, ControlError> {
+        let timeout = if resume {
+            RESUME_CHAT_TIMEOUT
+        } else {
+            super::io_timeout()
+        };
+        self.request_named_until(
+            crate::terminal_ipc::named::HostedChat { chat, resume },
+            Instant::now() + timeout,
+        )
+    }
+
     /// Changes the model, reasoning effort or fast mode of an agent the
     /// caller owns; see [`crate::terminal_ipc::named::AgentSettings`].
     /// `Ok(None)` from a daemon that predates the change, which a caller
@@ -254,6 +286,23 @@ impl ControlClient {
             agent,
             including_subagents,
         })
+    }
+
+    /// What each open agent the caller may read lost when it stopped, answered by
+    /// `deadline`; see [`crate::terminal_ipc::named::AgentsLost`]. `Ok(None)`
+    /// from a daemon that predates it.
+    pub fn agents_lost(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        deadline: Instant,
+    ) -> Result<Option<Vec<crate::terminal_ipc::named::AgentLost>>, ControlError> {
+        use crate::terminal_ipc::named::AgentsLost;
+        if !self.supports(AgentsLost::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named_until(AgentsLost { authority }, deadline)
+            .map(|reply| reply.map(|lost| lost.0))
     }
 
     /// Starts a new agent on the defaults the person set for new chats

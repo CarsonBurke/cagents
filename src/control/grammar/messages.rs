@@ -14,17 +14,17 @@ pub struct MessageArgs {
     /// The message, which may begin with `-`; a lone `-` reads standard input.
     #[arg(value_name = "MESSAGE", allow_hyphen_values = true)]
     pub text: Option<String>,
-    /// Read the message from this file.
+    /// Read the message from this file, or from standard input for `-`.
     #[arg(long, value_name = "FILE", conflicts_with = "text")]
     pub file: Option<PathBuf>,
 }
 
 impl MessageArgs {
-    /// Whether the message is read from standard input. `--file -` names a
-    /// file called `-`, as the CLI opens it.
+    /// Whether the message is read from standard input.
     #[cfg(any(test, feature = "ui", feature = "test-support"))]
     pub fn reads_stdin(&self) -> bool {
         self.text.as_deref().is_some_and(standard_input)
+            || self.file.as_deref().is_some_and(standard_input)
     }
 }
 
@@ -33,7 +33,8 @@ pub struct SendArgs {
     /// An open agent's name, a session, lineage or agent ID (or at least four
     /// characters of one), or `parent` for the one that started you.
     /// For a shared name, your own agent wins. Use a full ID if a name and ID
-    /// prefix point to different recipients.
+    /// prefix point to different recipients. `DEVICE:NAME` is one on a saved
+    /// device, as with `--device DEVICE`.
     #[arg(value_name = "SESSION")]
     pub to: String,
     #[command(flatten)]

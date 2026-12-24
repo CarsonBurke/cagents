@@ -618,6 +618,7 @@ impl Cagents {
         let Ok(url) = Url::from_file_path(path) else {
             return Task::none();
         };
+        let name = super::file_ui::file_name(path);
         let opened = self.system_url_opener.open_tracked(url);
         cosmic::task::future(async move {
             let lease = cached.map(ReceivedFile::begin_external_open);
@@ -630,7 +631,10 @@ impl Cagents {
                         .is_none_or(|error| error.may_have_opened()),
                 );
             }
-            Message::BrowserDocumentOpened(result.map(drop).map_err(|error| error.into_message()))
+            Message::BrowserDocumentOpened {
+                name,
+                result: result.map_err(|error| error.into_message()),
+            }
         })
     }
 
@@ -904,6 +908,7 @@ mod tests {
                 address_error: false,
                 cursor: None,
                 load_state: None,
+                title: None,
                 document: None,
                 find: None,
                 zoom: cagents_browser::zoom::FULL,
@@ -933,7 +938,8 @@ mod tests {
         ));
         assert!(matches!(
             task_app_message(open),
-            Message::BrowserDocumentOpened(Ok(()))
+            Message::BrowserDocumentOpened { name, result: Ok(file_manager::Opened::WithApplication) }
+                if name == "paper.pdf"
         ));
         drop(runtime);
         assert_eq!(
@@ -1049,6 +1055,7 @@ mod tests {
                 address_error: false,
                 cursor: None,
                 load_state: None,
+                title: None,
                 document: None,
                 find: None,
                 zoom: cagents_browser::zoom::FULL,

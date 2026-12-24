@@ -468,14 +468,25 @@ struct Dialog {
 }
 
 impl Dialog {
-    fn deletes_branch(&self, review: &crate::worktree_deletion::Review) -> bool {
+    /// `project` knows the pull requests that would lose the branch they merge
+    /// into here, so such a branch goes only when the person says so.
+    fn deletes_branch(
+        &self,
+        review: &crate::worktree_deletion::Review,
+        project: Option<&SidebarProject>,
+    ) -> bool {
         match &self.delete_branch {
             Some((branch, delete))
                 if worktree_deletion::landed_branch(review) == Some(branch.as_str()) =>
             {
                 *delete
             }
-            _ => worktree_deletion::deletes_branch_by_default(review),
+            _ => {
+                worktree_deletion::deletes_branch_by_default(review)
+                    && !worktree_deletion::landed_branch(review)
+                        .zip(project)
+                        .is_some_and(|(branch, project)| project.pull_requests_target(branch))
+            }
         }
     }
 }
@@ -714,10 +725,9 @@ impl Cagents {
         Task::none()
     }
 
-    pub(super) fn acknowledge_merged_worktree_notices(
-        &mut self,
-        entry_id: Option<u64>,
-    ) -> Task<Message> {
+    /// Records that the person saw or dismissed the notice, or all of them, so
+    /// that those said once aren't said again after a restart.
+    pub(super) fn acknowledge_notices(&mut self, entry_id: Option<u64>) -> Task<Message> {
         let daemon_ids: Vec<uuid::Uuid> = self
             .notices
             .recent()
@@ -739,6 +749,14 @@ impl Cagents {
                 acknowledged.insert(worktree, fingerprint.to_owned());
                 changed = true;
             }
+        }
+        if self
+            .notices
+            .recent()
+            .filter(|entry| entry_id.is_none_or(|id| entry.id == id))
+            .any(|entry| entry.notice.key == Some(NoticeKey::DiskFull))
+        {
+            changed |= !std::mem::replace(&mut self.device_ui.disk_notice.seen, true);
         }
         if changed && self.session.is_some() && !self.settings_write_blocked {
             return self.save_settings_task(false);
@@ -1474,6 +1492,12 @@ impl Cagents {
         })
     }
 
+    /// Opens a folder of this computer in the file manager.
+    pub(super) fn open_folder(&self, path: PathBuf) -> Task<Message> {
+        let opened = self.system_url_opener.open_folder(path);
+        cosmic::task::future(async move { Message::ProjectUi(Action::Finished(opened.await)) })
+    }
+
     fn project_target(&self, project: ProjectId, worktree: Option<WorktreeId>) -> Option<Target> {
         let row = self
             .sidebar_model
@@ -1759,6 +1783,14 @@ impl Cagents {
                     ProjectCommand::OpenEditor(editor_id) => {
                         return self.launch_editor(target.path, None, &editor_id);
                     }
+                    ProjectCommand::Steward(mode) => {
+                        return self.steward_worktree(
+                            target.repository,
+                            target.path,
+                            target.label,
+                            mode,
+                        );
+                    }
                     ProjectCommand::Delete => {
                         return self.ask_worktree_deletion(target);
                     }
@@ -1767,11 +1799,7 @@ impl Cagents {
                     }
                     ProjectCommand::Reveal => {
                         self.project_ui.dialog = None;
-                        return launch_task(
-                            PathBuf::from(file_manager::FOLDER_OPENER),
-                            target.path,
-                            false,
-                        );
+                        return self.open_folder(target.path);
                     }
                     ProjectCommand::NewTerminal => {
                         self.project_ui.dialog = None;
@@ -2085,9 +2113,10 @@ impl Cagents {
                 let consent = self.project_ui.dialog.as_ref().and_then(|dialog| {
                     let checks = &self.project_ui.deletion_checks;
                     let answer = checks.answer(target.worktree?)?;
-                    let delete_branch = answer
-                        .review()
-                        .is_some_and(|review| dialog.deletes_branch(review));
+                    let delete_branch = answer.review().is_some_and(|review| {
+                        let project = self.sidebar_model.project(target.project);
+                        dialog.deletes_branch(review, project)
+                    });
                     answer.consent(delete_branch)
                 });
                 let Some(consent) = consent else {
@@ -3248,7 +3277,11 @@ impl Cagents {
                 self.worktree_deletion_rows((worktree, target.path.as_path()), offered.is_some()),
             );
             if let Some((branch, review)) = offered {
-                rows.push(delete_branch_control(branch, dialog.deletes_branch(review)));
+                let project = self.sidebar_model.project(target.project);
+                rows.push(delete_branch_control(
+                    branch,
+                    dialog.deletes_branch(review, project),
+                ));
             }
         }
         if let Some(reason) = workspace_hold {
@@ -3291,41 +3324,6 @@ pub(super) fn check_again_control<'a>(message: Message) -> Element<'a, Message> 
         .id(widget::Id::new("dialog.deletion.check-again"))
         .on_press(message)
         .into()
-}
-
-pub(super) fn launch_task(executable: PathBuf, path: PathBuf, editor: bool) -> Task<Message> {
-    cosmic::task::future(async move {
-        let result = tokio::task::spawn_blocking(move || {
-            let mut command = std::process::Command::new(executable);
-            if editor {
-                command.arg("--");
-            }
-            let child = command
-                .arg(&path)
-                .current_dir(if path.is_file() {
-                    path.parent().unwrap_or(&path)
-                } else {
-                    &path
-                })
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
-            // Reap the launcher without waiting for a long-lived editor on the UI thread.
-            std::thread::spawn(move || {
-                let _ = {
-                    let mut child = child;
-                    child.wait()
-                };
-            });
-            Ok(())
-        })
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|result| result);
-        Message::ProjectUi(Action::Finished(result))
-    })
 }
 
 pub(super) const WORKTREE_REMOVED: &str = "worktree removed";

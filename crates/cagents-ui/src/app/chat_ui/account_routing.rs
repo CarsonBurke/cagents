@@ -813,7 +813,7 @@ impl Cagents {
         if account.provider != runtime.session.launch.provider {
             return Err((
                 SendRefusal::AccountProviderMismatch,
-                "That account belongs to a different provider. Choose an account for this draft’s provider and try again.".into(),
+                "That account is for another agent. Choose one of this chat’s accounts and try again.".into(),
             ));
         }
         let mut session = runtime.session.clone();
@@ -1094,7 +1094,7 @@ impl Cagents {
     }
 
     pub(super) fn recover_chat_account(&mut self, card: CardId, id: AccountId) -> Task<Message> {
-        self.change_chat_account(card, id, None, None)
+        self.change_chat_account(card, id, None)
     }
 
     // For an existing Antigravity chat this finds the account a new chat
@@ -1355,16 +1355,12 @@ impl Cagents {
         &self,
         target: Target,
         mode: PromptMode,
-    ) -> Option<(Account, Option<u64>, u64)> {
+    ) -> Option<(Account, u64)> {
         let (current, runtime) = self.automatic_chat_source(target, mode)?;
         let only = self.chat_account_limited_to(runtime);
         let alternate =
             self.available_routing_account(&current, only.as_ref(), runtime.chosen_model().id)?;
-        Some((
-            alternate,
-            (!runtime.is_draft()).then_some(runtime.snapshot.generation),
-            runtime.revision,
-        ))
+        Some((alternate, runtime.revision))
     }
 
     pub(super) fn wait_for_routing_usage(
@@ -1585,19 +1581,17 @@ impl Cagents {
                 self.no_alternate_note(&send.source, only.as_ref(), send.settings.model.as_deref());
             return self.decline_send(target, SendRefusal::AccountUnavailable, note);
         };
-        let generation = (!runtime.is_draft()).then_some(runtime.snapshot.generation);
-        self.send_on_automatic_account(target, account, generation, runtime.revision, mode)
+        self.send_on_automatic_account(target, account, runtime.revision, mode)
     }
 
     pub(super) fn send_on_automatic_account(
         &mut self,
         target: Target,
         account: Account,
-        generation: Option<u64>,
         revision: u64,
         mode: PromptMode,
     ) -> Task<Message> {
-        if generation.is_none() {
+        if self.chat_runtime(target).is_some_and(Runtime::is_draft) {
             let held_for_update = self.chat_held_for_update(target);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.update_holds = held_for_update;
@@ -1626,7 +1620,7 @@ impl Cagents {
             cancel: SwitchCancel::default(),
             cancelled: None,
         };
-        self.change_chat_account(target.card, account.id(), generation, Some(send))
+        self.change_chat_account(target.card, account.id(), Some(send))
     }
 
     /// Starts a draft's conversation on the account the daemon chooses for
@@ -1989,7 +1983,9 @@ impl Cagents {
         if runtime.target != target || runtime.composer_note() != Some(ANTIGRAVITY_NEW_CHAT_NOTE) {
             return Task::none();
         }
-        let Some((account, Some(_), _)) = self.automatic_chat_account(target, PromptMode::Send)
+        let Some((account, _)) = self
+            .automatic_chat_account(target, PromptMode::Send)
+            .filter(|_| !runtime.is_draft())
         else {
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.note_attempt(
@@ -2066,11 +2062,10 @@ impl Cagents {
         &mut self,
         card: CardId,
         id: AccountId,
-        generation: Option<u64>,
         submit: Option<AutomaticSend>,
     ) -> Task<Message> {
         if self.chat_retry_blocked(card)
-            || (generation.is_none() && !self.chat_ui.removed_accounts.contains(&card))
+            || (submit.is_none() && !self.chat_ui.removed_accounts.contains(&card))
             || self.chat_start_pending(card)
             || self
                 .chat_ui
@@ -2093,6 +2088,17 @@ impl Cagents {
             return Task::none();
         };
         let source = source.clone();
+        // A send moves the conversation it was typed in, as it showed there.
+        let automatic = match (&submit, self.cards.get(&card)) {
+            (None, _) => None,
+            (Some(send), Some(CardRuntime::Chat(runtime))) => {
+                let Some(original) = runtime.handle().cloned() else {
+                    return Task::none();
+                };
+                Some((original, runtime.snapshot.clone(), send.cancel.clone()))
+            }
+            (Some(_), _) => return Task::none(),
+        };
         let mut replacement = source.account_successor();
         if let Err(error) = bind_chat_account(&mut replacement.launch.recipe, &account) {
             self.say_in_chat(
@@ -2129,7 +2135,6 @@ impl Cagents {
             runtime.error = None;
         }
         let target = self.chat_ui.next_target(card);
-        let automatic = generation.zip(submit.as_ref().map(|send| send.cancel.clone()));
         self.chat_ui.phases.insert(
             card,
             Phase::Starting(Box::new(Attempt {
@@ -2159,11 +2164,11 @@ impl Cagents {
                             let _ = sender.try_send((target, wake));
                         };
                         match automatic {
-                            Some((generation, cancel)) => ClientHandle::switch_account(
+                            Some((original, shown, cancel)) => original.switch_account(
                                 endpoint?,
                                 source,
                                 replacement,
-                                generation,
+                                &shown,
                                 cancel,
                                 wake,
                             ),

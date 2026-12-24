@@ -870,7 +870,7 @@ fn navigation(directory: PathBuf, kind: crate::model::ProjectKind) -> Result<Nav
         .execute(&command, &cancellation)
         .map_err(|error| error.to_string())?;
     if !output.success {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        return Err(crate::repository::git_failure(&command, output).to_string());
     }
     let mut worktrees = parse_navigation(&output.stdout)?;
     if let Some(primary) = worktrees.first_mut().filter(|row| !row.bare)
@@ -950,11 +950,12 @@ fn read(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<String,
 /// The text the device's editor reads `bytes` as, or why it can't edit them.
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn decode_editor_text(bytes: Vec<u8>) -> Result<String, String> {
-    if bytes.len() as u64 > MAX_TEXT_BYTES {
-        return Err(ReadRefusal::TooLarge.message().into());
-    }
+    // First, since no size would make it text.
     if bytes.contains(&0) {
         return Err(ReadRefusal::Binary.message().into());
+    }
+    if bytes.len() as u64 > MAX_TEXT_BYTES {
+        return Err(ReadRefusal::TooLarge.message().into());
     }
     String::from_utf8(bytes).map_err(|_| ReadRefusal::NotUtf8.message().into())
 }
@@ -1005,12 +1006,11 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
     let lock = mutation_lock(root.clone());
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut command = git_command(&root);
-    command.stdout_limit = MAX_TEXT_BYTES as usize;
     let staging = matches!(&operation, GitOperation::Stage { .. });
     let mut created = None;
     command = match operation {
-        GitOperation::Status => command.args(["status", "--short", "--branch"]),
-        GitOperation::Worktrees => command.args(["worktree", "list"]),
+        GitOperation::Status => git_read_command(&root).args(["status", "--short", "--branch"]),
+        GitOperation::Worktrees => git_read_command(&root).args(["worktree", "list"]),
         GitOperation::CreateWorktree { name, branch } => {
             create_worktree_command(command, &name, &branch, None)?
         }
@@ -1065,7 +1065,12 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             ));
         }
         GitOperation::Diff { staged } => {
-            let command = command.args(["diff", "--no-ext-diff", "--no-textconv"]);
+            let command = git_read_command(&root)
+                .arg("diff")
+                .args(cagents_repository::git_read::PLAIN_DIFF)
+                // `diff.submodule` can ask for a submodule's own patch, which
+                // Git makes without the options above.
+                .arg("--submodule=short");
             if staged {
                 command.arg("--cached")
             } else {
@@ -1100,6 +1105,7 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             command.args(["commit", "-m"]).arg(message)
         }
     };
+    command.stdout_limit = MAX_TEXT_BYTES as usize;
     let output = SystemProcessExecutor
         .execute(&command, &CancellationToken::new())
         .map_err(|error| error.to_string())?;
@@ -1192,7 +1198,7 @@ fn recreate_worktree_command(
         .execute(&list, &CancellationToken::new())
         .map_err(|error| error.to_string())?;
     if !output.success {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        return Err(crate::repository::git_failure(&list, output).to_string());
     }
     let listed = parse_navigation(&output.stdout)?;
     let recorded = listed.iter().find(|worktree| worktree.path == path);
@@ -1297,9 +1303,8 @@ fn ref_format(
     root: &std::path::Path,
     args: &[&str],
 ) -> Result<bool, String> {
-    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
-    let mut check = CommandSpec::new("git")
-        .cwd(root)
+    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+    let mut check = git_read_command(root)
         .args(["check-ref-format"])
         .args(args.iter().copied());
     check.timeout = command.timeout;
@@ -1317,9 +1322,8 @@ fn branch_oid(
     root: &std::path::Path,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
-    let mut find = CommandSpec::new("git")
-        .cwd(root)
+    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+    let mut find = git_read_command(root)
         .args(["show-ref", "--hash", "--verify", "--"])
         .arg(format!("refs/heads/{branch}"));
     find.timeout = command.timeout;
@@ -1364,6 +1368,14 @@ fn git_command(root: &std::path::Path) -> crate::process::CommandSpec {
     crate::process::CommandSpec::new("git")
         .cwd(root)
         .args(["--no-pager", "-c", "color.ui=false"])
+        .timeout(DEVICE_GIT_TIMEOUT)
+}
+
+/// [`git_command`] for one that only reads the repository.
+#[cfg(feature = "host")]
+fn git_read_command(root: &std::path::Path) -> crate::process::CommandSpec {
+    crate::repository::RepositoryService::system("git")
+        .git_read(root, ["--no-pager", "-c", "color.ui=false"])
         .timeout(DEVICE_GIT_TIMEOUT)
 }
 
@@ -2725,6 +2737,15 @@ pub fn request_unless_busy(operation: Operation) -> Result<Reply, crate::control
 /// whose handshake proved it ready.
 fn ready_client() -> Result<crate::control::ControlClient, ReadyError> {
     crate::terminal::connect_ready_daemon()
+        .map(|ready| ready.client)
+        .map_err(|error| ready_error(error, crate::device::is_remote()))
+}
+
+/// [`ready_client`] for an action a person asked for, on the selected
+/// device's explicit-action transport.
+#[cfg(feature = "ui")]
+fn ready_client_for_explicit_action() -> Result<crate::control::ControlClient, ReadyError> {
+    crate::terminal::connect_ready_daemon_for_explicit_action()
         .map(|ready| ready.client)
         .map_err(|error| ready_error(error, crate::device::is_remote()))
 }

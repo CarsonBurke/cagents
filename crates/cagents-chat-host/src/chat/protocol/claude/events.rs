@@ -420,6 +420,8 @@ impl Claude {
                 cache_write_tokens,
                 compaction_summary_due,
                 compaction_failed,
+                trying_again,
+                compacted,
                 turn_unsupported_content,
                 turn_visible_content,
                 login,
@@ -608,6 +610,9 @@ impl Claude {
             && self.matches_turn_command(&frame)
         {
             RunActivity::Scope.publish(run, &mut step.events);
+        }
+        if !child && matches!(kind, "assistant" | "stream_event" | "result") {
+            self.answered(&mut step);
         }
         if let Some(id) = session {
             if self.session_id.is_none() {

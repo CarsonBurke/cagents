@@ -2958,7 +2958,7 @@ fn codex_cost_estimate_keeps_active_turn_tariff_through_model_and_fast_changes()
     );
 }
 
-fn adapter() -> Codex {
+pub(super) fn adapter() -> Codex {
     Codex {
         idle_retirement: IdleRetirement::default(),
         permission_mode: None,
@@ -2970,6 +2970,7 @@ fn adapter() -> Codex {
         thread: Some("thread-exact".into()),
         name_revision: 0,
         start: json!({}),
+        projects: None,
         alias: None,
         cwd: PathBuf::from("/tmp"),
         expected_home: std::fs::canonicalize("/tmp").unwrap(),
@@ -2979,6 +2980,8 @@ fn adapter() -> Codex {
         unknown_kinds: BTreeMap::new(),
         requests: BTreeMap::new(),
         request_limit_notified: false,
+        submissions: Default::default(),
+        queue_inputs: Vec::new(),
         terminals: Default::default(),
         active_items: BTreeMap::new(),
         output_streams: BTreeMap::new(),
@@ -3546,6 +3549,50 @@ fn child_disconnect_diagnostics_remain_unmarked_and_do_not_fail_the_parent() {
         assert!(matches!(&notice.content, ItemContent::Text {text,..} if text == expected));
         assert!(chat::failure::provider_error_text(Provider::Codex, notice).is_none());
     }
+}
+
+#[test]
+fn a_deleted_child_leaves_no_command_running() {
+    let command = |method: &str, id: &str, status: &str| {
+        json!({"method":method,"params":{
+            "threadId":"child-thread","turnId":"child-turn","item":{
+                "type":"commandExecution","id":id,"command":"make","cwd":"/tmp",
+                "status":status,"commandActions":[],"aggregatedOutput":"so far",
+        }}})
+    };
+    let (parent, mut frames) = child_error_runtime_fixture();
+    frames.extend([
+        command("item/completed", "done", "completed"),
+        command("item/started", "cut", "inProgress"),
+        json!({"method":"thread/deleted","params":{"threadId":"child-thread"}}),
+        parent_question_after_child_error(),
+    ]);
+    let (_, state) = crate::chat::runtime::notification_frames_with_snapshot_for_test(
+        Box::new(parent),
+        frames,
+        false,
+    );
+    let child = state
+        .subagents
+        .iter()
+        .find(|child| child.id == "child-thread")
+        .unwrap();
+    assert_eq!(child.detail, "Removed by Codex");
+    let commands: Vec<_> = child
+        .items
+        .iter()
+        .filter_map(|item| match &item.content {
+            ItemContent::Command { status, output, .. } => Some((*status, output.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            (ToolStatus::Succeeded, "so far"),
+            (ToolStatus::Stopped, "so far")
+        ]
+    );
 }
 
 #[test]
@@ -7229,7 +7276,7 @@ fn codex_caps_pending_requests_across_the_parent_and_its_children() {
         };
         assert_eq!(item.role, Role::System);
         assert!(
-            matches!(&item.content, ItemContent::Text { text, .. } if text.contains("too many are pending"))
+            matches!(&item.content, ItemContent::Text { text, .. } if text.contains("were declined"))
         );
         assert!(chat::failure::provider_error_text(Provider::Codex, item).is_none());
     };
@@ -7258,7 +7305,12 @@ fn codex_caps_pending_requests_across_the_parent_and_its_children() {
     let refilled = parent
         .receive(command_approval(MAX_PENDING + 1, "child"))
         .unwrap();
-    assert_notice(&refilled);
+    // Said once while requests keep waiting, not on every one near the limit.
+    assert!(refilled.events.is_empty());
+    assert_eq!(
+        refilled.writes[0]["error"]["code"], SERVER_OVERLOADED,
+        "still declined"
+    );
 }
 
 #[test]
@@ -9995,9 +10047,12 @@ fn changing_model_never_sends_control_to_a_running_turn() {
             mode: PromptMode::Steer,
         })
         .unwrap();
+    let client = &steer.writes[0]["params"]["clientUserMessageId"];
+    assert!(client.is_string());
     assert_eq!(
         steer.writes[0]["params"],
-        json!({"threadId":"thread-exact","expectedTurnId":"active","input":[{"type":"text","text":"follow up"}]})
+        json!({"threadId":"thread-exact","expectedTurnId":"active","clientUserMessageId":client,
+            "input":[{"type":"text","text":"follow up"}]})
     );
     assert!(
         adapter
@@ -10030,9 +10085,12 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
     assert!(adapter.courier_steers());
     let sent = steer(&mut adapter);
     assert_eq!(sent.writes[0]["method"], "turn/steer");
+    let client = &sent.writes[0]["params"]["clientUserMessageId"];
+    assert!(client.is_string());
     assert_eq!(
         sent.writes[0]["params"],
-        json!({"threadId":"thread-exact","expectedTurnId":"active","input":[{"type":"text","text":"from a peer"}]})
+        json!({"threadId":"thread-exact","expectedTurnId":"active","clientUserMessageId":client,
+            "input":[{"type":"text","text":"from a peer"}]})
     );
     // Undecided until Codex answers, and one at a time.
     assert!(adapter.courier_steer_pending());
@@ -12745,4 +12803,120 @@ fn a_lost_thread_leaves_no_command_running() {
     assert!(codex.snapshot.left_running.is_empty());
     assert!(codex.snapshot.background_commands.is_empty());
     assert_eq!(codex.row("one", "build"), Some(ToolStatus::Stopped));
+}
+
+#[test]
+fn whether_the_project_is_trusted_goes_with_the_thread_it_starts_or_resumes() {
+    let directory = tempfile::tempdir().unwrap();
+    for session_id in [None, Some("thread".to_owned())] {
+        let method = if session_id.is_some() {
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        for projects in [None, Some(json!({"/work": {"trust_level": "untrusted"}}))] {
+            let launch = Launch {
+                provider: crate::agent::Provider::Codex,
+                session_id: session_id.clone(),
+                recipe: crate::model::LaunchRecipe {
+                    unset_environment: Default::default(),
+                    program: "codex".into(),
+                    arguments: vec!["--sandbox".into(), "workspace-write".into()],
+                    working_directory: directory.path().into(),
+                    environment: BTreeMap::from([(
+                        "CODEX_HOME".into(),
+                        directory.path().to_str().unwrap().into(),
+                    )]),
+                },
+                draft_model: None,
+            };
+            let (_, mut adapter) =
+                create_with_listener_for_start(&launch, directory.path().join("own.sock")).unwrap();
+            if let Some(projects) = &projects {
+                adapter.trust_project(crate::project_trust::CodexTrust {
+                    projects: projects.clone(),
+                    modes: BTreeMap::from([
+                        ("sandbox", "read-only"),
+                        ("approvalPolicy", "on-request"),
+                    ]),
+                });
+            }
+            let initialize = adapter.initialize().unwrap();
+            let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":directory.path()}})).unwrap();
+            let sent = step
+                .writes
+                .iter()
+                .find(|frame| frame["method"] == method)
+                .unwrap();
+            assert_eq!(
+                sent["params"]["config"],
+                projects
+                    .as_ref()
+                    .map_or(Value::Null, |projects| json!({ "projects": projects })),
+                "{method}"
+            );
+            // The launch chose the sandbox, and a resumed thread keeps both.
+            let starts = method == "thread/start";
+            let chosen = if starts {
+                json!("workspace-write")
+            } else {
+                Value::Null
+            };
+            assert_eq!(sent["params"]["sandbox"], chosen);
+            let left = if starts && projects.is_some() {
+                json!("on-request")
+            } else {
+                Value::Null
+            };
+            assert_eq!(sent["params"]["approvalPolicy"], left);
+        }
+    }
+}
+
+#[test]
+fn a_new_chat_before_the_first_codex_sign_in_asks_for_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join(".codex");
+    let mut launch = Launch {
+        provider: crate::agent::Provider::Codex,
+        session_id: None,
+        recipe: crate::model::LaunchRecipe {
+            unset_environment: Default::default(),
+            program: "codex".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::from([
+                ("HOME".into(), directory.path().to_str().unwrap().into()),
+                ("CODEX_HOME".into(), home.to_str().unwrap().into()),
+            ]),
+        },
+        draft_model: None,
+    };
+    let refused = create(&launch).err().unwrap();
+    assert!(crate::chat::requires_sign_in(
+        crate::agent::Provider::Codex,
+        &refused
+    ));
+    assert!(!refused.contains(home.to_str().unwrap()), "{refused}");
+
+    // A linked account's folder may be on a disk that isn't mounted.
+    let linked = directory.path().join("disk/codex");
+    let mut elsewhere = launch.clone();
+    elsewhere
+        .recipe
+        .environment
+        .insert("CODEX_HOME".into(), linked.to_str().unwrap().into());
+    let missing = create(&elsewhere).err().unwrap();
+    assert!(missing.contains(linked.to_str().unwrap()), "{missing}");
+
+    // So may the default folder, through a link: signing in can't make it.
+    std::os::unix::fs::symlink(&linked, &home).unwrap();
+    let missing = create(&launch).err().unwrap();
+    assert!(missing.contains(home.to_str().unwrap()), "{missing}");
+    std::fs::remove_file(&home).unwrap();
+
+    // A saved chat's folder went missing, which signing in may not bring back.
+    launch.session_id = Some("019c0000-0000-7000-8000-000000000001".into());
+    let missing = create(&launch).err().unwrap();
+    assert!(missing.contains(home.to_str().unwrap()), "{missing}");
 }

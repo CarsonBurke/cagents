@@ -154,7 +154,11 @@ nothing without **Allow** on the computer.
 
 The app tries the addresses in the code's order, Tailscale first, giving
 each a moment before trying the next as well, so it reaches the computer
-from home or away.
+from home or away. Next time it begins with the one that worked.
+
+A computer paired by its code can introduce your others, which then appear
+beside it, each trusted only by the host key it was introduced with. One you
+remove from the phone stays away until you pair it by its own code.
 
 If the system camera app reads the code, it can open it in cagents, which
 asks before pairing. **Paste a pairing code** takes one copied as text.
@@ -191,7 +195,7 @@ by hand instead**:
    fingerprint and the command that prints it on the computer, such as
    `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` for an Ed25519 key.
    Compare the two before trusting it. A later change of key is refused until
-   you forget the old one in Settings. For a paired computer, pair again from
+   you forget the old one under **Address and key** in its settings. For a paired computer, pair again from
    the computer instead.
 
 The phone and the computer must reach each other: on the same network, or

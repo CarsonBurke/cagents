@@ -2,9 +2,10 @@
 
 use cagents::{
     repository::{
-        CancellationToken, CommandSpec, CommitOutcome, CommitRequest, MutationFailure,
+        CancellationToken, CommandSpec, CommitOutcome, CommitRequest, HeadState, MutationFailure,
         MutationOutcome, MutationScope, Oid, OperationKind, ProcessExecutor, RepositoryError,
-        RepositoryService, ValidationError, git_failure, repository_warning,
+        RepositoryService, ShownCheckout, ShownStep, ValidationError, git_failure,
+        repository_warning,
     },
     worktree_cleanup,
 };
@@ -89,10 +90,14 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
     /// A step that commits and then stops at the next conflict exits
     /// non-zero, yet HEAD has moved on: that is progress, and is reported as
     /// applied rather than as a failure.
+    ///
+    /// `shown`, if given, is the step the person saw and wrote `message` for.
+    /// An operation that has gone on to another since is left alone.
     pub fn continue_operation(
         &self,
         worktree: &Path,
         expected: OperationKind,
+        shown: Option<&ShownStep>,
         message: Option<&str>,
         cancellation: &CancellationToken,
     ) -> Result<MutationOutcome, RepositoryError> {
@@ -100,6 +105,22 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
             .map_err(|error| ValidationError::Io(error.to_string()))?;
         if let Some(refusal) = self.operation_refusal(worktree, expected, cancellation)? {
             return Ok(refusal);
+        }
+        if let Some(shown) = shown {
+            let progress = self.repository.operation_progress(worktree, cancellation)?;
+            let head = self.repository.resolve_head(worktree, cancellation)?;
+            if shown.progress != progress
+                || (shown.head.is_some() && shown.head.as_deref() != head.as_ref().map(Oid::as_str))
+            {
+                return Ok(MutationOutcome::NotApplied {
+                    failure: MutationFailure::Rejected {
+                        reason: format!(
+                            "The {} has moved on since. Look at the step it is at now, then continue.",
+                            expected.noun()
+                        ),
+                    },
+                });
+            }
         }
         // The message goes to the first commit Git opens an editor for,
         // which is this step's only when something is staged for it. With
@@ -146,6 +167,10 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
     /// with the rest: `git <operation> --skip`. This is how a pick whose
     /// changes are already present, so that nothing is left to commit, is
     /// concluded; Git refuses to commit it empty.
+    ///
+    /// Git resets the index and, in a rebase, the files with it. Skipping is
+    /// for a step with nothing left in it, so one that has something by now,
+    /// from an edit or as another step stopped at its conflicts, is refused.
     pub fn skip_operation(
         &self,
         worktree: &Path,
@@ -164,12 +189,55 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         if let Some(refusal) = self.operation_refusal(worktree, expected, cancellation)? {
             return Ok(refusal);
         }
+        if self.skipping_loses_changes(worktree, expected, cancellation)? {
+            return Ok(MutationOutcome::NotApplied {
+                failure: MutationFailure::Rejected {
+                    reason: "There are changes here now, and skipping would throw them away. \
+                             Resolve and commit them, or discard them first."
+                        .into(),
+                },
+            });
+        }
         let command = self
             .repository
             .git_mutation(worktree, [expected.command(), "--skip"])
             .env("GIT_EDITOR", "true")
             .env("GIT_SEQUENCE_EDITOR", "true");
         self.run_step(worktree, command, cancellation)
+    }
+
+    /// Whether a `--skip` would reset changes to tracked files: any at all in
+    /// a rebase, else those staged or in conflict.
+    fn skipping_loses_changes(
+        &self,
+        worktree: &Path,
+        operation: OperationKind,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        if self.repository.has_staged_changes(worktree, cancellation)? {
+            return Ok(true);
+        }
+        if operation != OperationKind::Rebase {
+            return Ok(false);
+        }
+        let [no_ext_diff, no_textconv] = cagents::repository::git_read::PLAIN_DIFF;
+        let command = self.repository.git_read(
+            worktree,
+            [
+                "diff",
+                no_ext_diff,
+                no_textconv,
+                "--quiet",
+                // A reset leaves what a submodule has checked out.
+                "--ignore-submodules=all",
+            ],
+        );
+        let output = self.repository.run(&command, cancellation)?;
+        match output.exit_code {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(git_failure(&command, output).into()),
+        }
     }
 
     /// Runs a command that advances a stopped operation. One that exits
@@ -254,23 +322,31 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         request: &CommitRequest,
         cancellation: &CancellationToken,
     ) -> Result<CommitOutcome, RepositoryError> {
-        self.commit_with_amend(request, false, None, cancellation)
+        self.commit_shown(request, false, None, None, cancellation)
     }
 
-    /// [`Self::commit`], or with `amend` a replacement of the last commit.
-    /// One other than `amends`, if given, is left alone: `request`'s message
-    /// was written for that commit.
-    pub fn commit_with_amend(
+    /// [`Self::commit`], or with `amend` a replacement of the last commit, for
+    /// a person who saw `amends` as the last commit and the checkout as
+    /// `shown`. Where either is another by now, nothing is committed.
+    pub fn commit_shown(
         &self,
         request: &CommitRequest,
         amend: bool,
         amends: Option<&Oid>,
+        shown: Option<&ShownCheckout>,
         cancellation: &CancellationToken,
     ) -> Result<CommitOutcome, RepositoryError> {
         // Keep the actual mutation protected even if its UI task is dropped.
         let _protection = worktree_cleanup::protect(&request.worktree)
             .map_err(|error| ValidationError::Io(error.to_string()))?;
         let mut command = self.commit_command(request)?;
+        if let Some(shown) = shown
+            && let Some(reason) = self.switched_since(&request.worktree, shown, cancellation)?
+        {
+            return Ok(CommitOutcome::NotCreated {
+                failure: MutationFailure::Rejected { reason },
+            });
+        }
         if amend {
             command = command.arg("--amend");
         }
@@ -384,6 +460,79 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         Ok(CommitOutcome::OutcomeUnknown { failure })
     }
 
+    /// Why a commit for a person who saw `shown` would be another than they
+    /// meant: it would conclude an operation begun since, or go to another
+    /// branch, or to none. Commits made there since don't matter.
+    fn switched_since(
+        &self,
+        worktree: &Path,
+        shown: &ShownCheckout,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError> {
+        let operation = self.repository.operation_kind(worktree, cancellation)?;
+        if operation != shown.operation {
+            return Ok(Some(match (operation, shown.operation) {
+                (Some(now), _) => format!(
+                    "A {} is in progress now, which this commit would become part of. Look at the changes again first.",
+                    now.noun()
+                ),
+                (None, was) => format!(
+                    "The {} is over. Look at the changes again, then commit.",
+                    was.map_or("operation", OperationKind::noun)
+                ),
+            }));
+        }
+        let was = match &shown.head {
+            HeadState::Branch { name, .. } | HeadState::Unborn { branch: Some(name) } => Some(name),
+            HeadState::Detached { .. } => None,
+            HeadState::Unborn { branch: None } | HeadState::Unknown => return Ok(None),
+        };
+        // Compared as the status read it, lossily where it isn't UTF-8.
+        let command = self
+            .repository
+            .git_read(worktree, ["symbolic-ref", "--quiet", "HEAD"]);
+        let output = self.repository.run(&command, cancellation)?;
+        let now = match output.exit_code {
+            Some(0) => {
+                let head = String::from_utf8_lossy(&output.stdout);
+                let head = head.trim_end_matches('\n');
+                Some(head.strip_prefix("refs/heads/").unwrap_or(head).to_owned())
+            }
+            Some(1) => None,
+            _ => return Err(git_failure(&command, output).into()),
+        };
+        Ok(match (was, now) {
+            (Some(was), Some(now)) if *was == now => None,
+            (Some(was), Some(now)) => Some(format!(
+                "{was} is no longer checked out; {now} is. Commit again if it belongs there."
+            )),
+            (Some(was), None) => Some(format!(
+                "{was} is no longer checked out, and no other branch is. Check out a branch first."
+            )),
+            (None, Some(now)) => Some(format!(
+                "{now} is checked out now. Commit again if it belongs there."
+            )),
+            (None, None) => {
+                let HeadState::Detached { oid } = &shown.head else {
+                    return Ok(None);
+                };
+                let command = self.repository.git_read(
+                    worktree,
+                    ["merge-base", "--is-ancestor", oid.as_str(), "HEAD"],
+                );
+                let output = self.repository.run(&command, cancellation)?;
+                match output.exit_code {
+                    Some(0) => None,
+                    Some(1) => Some(
+                        "Another commit is checked out now. Commit again if it belongs there."
+                            .to_owned(),
+                    ),
+                    _ => return Err(git_failure(&command, output).into()),
+                }
+            }
+        })
+    }
+
     /// The whole message of the commit at `oid`. Its subject and body aren't
     /// it: Git joins the lines of a wrapped subject.
     pub fn message(
@@ -396,6 +545,7 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
             worktree,
             [
                 OsString::from("log"),
+                OsString::from(cagents::repository::git_read::NO_SIGNATURES),
                 OsString::from("-z"),
                 OsString::from("--max-count=1"),
                 OsString::from("--format=%B"),

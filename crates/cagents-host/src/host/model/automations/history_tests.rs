@@ -262,7 +262,12 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
         let untold = registry.untold_wait(occurrence.due_ms).unwrap();
         assert_eq!(untold.is_some(), index == 1);
         if let Some(told) = untold {
-            assert_eq!(told.skipped, Some(crate::automations::SkipReason::Overlap));
+            assert_eq!(
+                told.missed,
+                Some(crate::host::model::automation_sign_ins::Missed::Skipped(
+                    crate::automations::SkipReason::Overlap
+                ))
+            );
             registry.told_of_wait(&told).unwrap();
         }
         assert_eq!(
@@ -297,6 +302,11 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
     assert_eq!(
         registry.automation(enabled.id).unwrap().active_firing,
         Some(owner.firing.id)
+    );
+    // The list tells of the run under way, not of the times skipped for it.
+    assert_eq!(
+        registry.automations(None, 10).unwrap()[0].last_state,
+        Some(FiringState::Waiting)
     );
     let latest = history_occurrence(100);
     let replay = registry

@@ -20,11 +20,8 @@ impl State {
         self.steward = queue;
     }
 
-    pub fn report_steward_error(&mut self, error: &str) {
-        self.notice = Some(format!(
-            "The steward queue couldn’t be changed. {}",
-            design::failure_cause(error)
-        ));
+    pub fn report_steward_error(&mut self, what: &str, error: &str) {
+        self.notice = Some(format!("{what} {}", design::failure_cause(error)));
     }
 
     fn queue_item(&self) -> Option<ItemRef> {
@@ -47,7 +44,7 @@ impl State {
 
     /// Whether there is something to do with it in the queue: while it is
     /// open, or still there.
-    fn offers_stewarding(&self) -> bool {
+    pub(super) fn offers_stewarding(&self) -> bool {
         self.steward.is_some()
             && self.target.as_ref().is_some_and(|target| {
                 target.pull_request.state.0 == "OPEN" || self.stewarded().is_some()
