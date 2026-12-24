@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use super::{Registry, decode, encode, read_automation, read_firing, still_current, write_firing};
 use crate::{
     agent_execution::{Accepted, Agent, Origin, Run, State},
-    automations::{AWAITING_RETRY, Firing},
+    automations::{AWAITING_RETRY, Firing, RunAccount},
 };
 
 /// The run of an active firing that waits for its scheduler to send it.
@@ -105,6 +105,43 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())
     }
 
+    /// Has the unsent run of `firing` start `on` another account than its
+    /// agent was made for, whose process has ended if it had one. `None` where
+    /// the agent did anything there already.
+    pub(in crate::host) fn unsent_run_starts_on(
+        &mut self,
+        firing: uuid::Uuid,
+        accepted: &Accepted,
+        on: &RunAccount,
+    ) -> Result<Option<Accepted>, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let Some(mut agent) = unused_agent(&tx, accepted)? else {
+            return Ok(None);
+        };
+        let mut firing = read_firing(&tx, firing)?;
+        if firing.run != Some(accepted.run.id) {
+            return Ok(None);
+        }
+        agent.spec.account = Some(on.account.clone());
+        tx.execute(
+            "UPDATE agents SET record=?2 WHERE id=?1",
+            params![agent.id.to_string(), encode(&agent)?],
+        )
+        .map_err(|error| error.to_string())?;
+        firing.account = Some(on.clone());
+        write_firing(&tx, &firing)?;
+        tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+            .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(Some(Accepted {
+            agent,
+            ..accepted.clone()
+        }))
+    }
+
     /// Lets go of the conversation of an automation's agent that ended before
     /// anything was sent to it, so the agent's first run can start in a new
     /// one: there is nothing in the old one to reopen. `None` where the agent
@@ -117,36 +154,15 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let id = accepted.agent.id.to_string();
-        let mut agent: Agent = decode(
-            &tx.query_row("SELECT record FROM agents WHERE id=?1", [&id], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(|error| error.to_string())?,
-        )?;
-        let unused: bool = tx
-            .query_row(
-                "SELECT count(*)=1 AND NOT EXISTS(SELECT 1 FROM agent_policies
-                     WHERE agent=?1 AND interactive=1)
-                 FROM agent_runs WHERE agent=?1",
-                [&id],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
-        if !unused
-            || accepted.run.started_ms.is_some()
-            || !matches!(agent.origin, Origin::Automation { .. })
-            || agent.closed
-            || agent.session != accepted.agent.session
-        {
+        let Some(mut agent) = unused_agent(&tx, accepted)? else {
             return Ok(None);
-        }
+        };
         super::super::views::hide_automation_pane(&tx, &agent)?;
         agent.session = None;
         agent.console = None;
         tx.execute(
             "UPDATE agents SET record=?2,session_id=NULL WHERE id=?1",
-            params![id, encode(&agent)?],
+            params![agent.id.to_string(), encode(&agent)?],
         )
         .map_err(|error| error.to_string())?;
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
@@ -154,6 +170,34 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())?;
         Ok(Some(agent))
     }
+}
+
+/// The agent of `accepted` as it is saved, where that is its only run and
+/// never started, nobody took it over, and its conversation is still the one
+/// `accepted` was read with.
+fn unused_agent(db: &Connection, accepted: &Accepted) -> Result<Option<Agent>, String> {
+    let id = accepted.agent.id.to_string();
+    let agent: Agent = decode(
+        &db.query_row("SELECT record FROM agents WHERE id=?1", [&id], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|error| error.to_string())?,
+    )?;
+    let unused: bool = db
+        .query_row(
+            "SELECT count(*)=1 AND NOT EXISTS(SELECT 1 FROM agent_policies
+                 WHERE agent=?1 AND interactive=1)
+             FROM agent_runs WHERE agent=?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok((unused
+        && accepted.run.started_ms.is_none()
+        && matches!(agent.origin, Origin::Automation { .. })
+        && !agent.closed
+        && agent.session == accepted.agent.session)
+        .then_some(agent))
 }
 
 fn firing_of(db: &Connection, run: &Run) -> Result<Option<Firing>, String> {

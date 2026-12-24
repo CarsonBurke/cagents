@@ -592,6 +592,7 @@ mod tests {
                 visibility: None,
                 session_mode: SessionMode::Reuse,
                 reuse_minutes: None,
+                account_chosen: false,
                 precheck: None,
             },
             100,

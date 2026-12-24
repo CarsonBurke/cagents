@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    account::{AccountId, routing::Hold},
     agent_execution,
     model::{AgentId, ChannelId, RunId},
 };
@@ -151,7 +152,7 @@ impl Request {
 pub enum Response {
     Listed(Vec<Summary>),
     Automation(Box<Automation>),
-    Firing(Firing),
+    Firing(Box<Firing>),
     History(HistoryPage),
     Detail(Box<RunDetail>),
     Removed,
@@ -650,6 +651,16 @@ pub struct Definition {
     /// place for it, and a peer from before it drops it when saving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuse_minutes: Option<u32>,
+    /// Someone chose [`agent.account`](agent_execution::Spec::account) for
+    /// its runs, which then stay on it. One saved before this was kept may
+    /// name an account only because every definition did, so without it the
+    /// runs hold to that account as they did then; see [`Self::hold`]. A
+    /// writer needn't say it: the daemon [settles it](Self::settle_account)
+    /// as it saves.
+    ///
+    /// Carried only as JSON, as [`Self::reuse_minutes`] is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_chosen: bool,
     pub precheck: Option<Precheck>,
     /// None on a write from a client that did not specify a mode.
     /// Saved definitions without a mode appear in the workspace by default.
@@ -670,10 +681,40 @@ impl Definition {
     /// consent and the automation's schedule.
     pub fn same_execution_as(&self, other: &Self) -> bool {
         self.prompt == other.prompt
-            && self.agent == other.agent
+            && self.same_launch_as(other)
             && self.when == other.when
-            && self.session_mode == other.session_mode
             && self.precheck == other.precheck
+    }
+
+    /// Whether an agent started for `other` could take this one's runs.
+    pub fn same_launch_as(&self, other: &Self) -> bool {
+        self.agent == other.agent
+            && self.account_chosen == other.account_chosen
+            && self.session_mode == other.session_mode
+    }
+
+    /// Settles, as this is saved in place of `saved`, whether its account was
+    /// chosen for it. Naming one is a choice, but for the one `saved` names:
+    /// an edit of something else sends that along.
+    pub fn settle_account(&mut self, saved: Option<&Self>) {
+        self.account_chosen = match (&self.agent.account, saved) {
+            (None, _) => false,
+            (account, Some(saved)) if *account == saved.agent.account => {
+                self.account_chosen || saved.account_chosen
+            }
+            _ => true,
+        };
+    }
+
+    /// How firmly its runs hold to their account. `None` for one saved before
+    /// that was kept: only the reader's default can be told from an account
+    /// someone chose, as [`Registry::hold`](crate::account::registry::Registry::hold)
+    /// does.
+    pub fn hold(&self) -> Option<Hold> {
+        match self.agent.account {
+            None => Some(Hold::Preferred),
+            Some(_) => self.account_chosen.then_some(Hold::Pinned),
+        }
     }
 
     /// Refuses a saved definition that can no longer start, saying how to
@@ -1105,6 +1146,7 @@ pub const HISTORY_RETAINED_ROWS: usize = 500;
 pub const REMOVED_HISTORY_RETENTION_DAYS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Firing {
     pub id: Uuid,
     pub automation: Uuid,
@@ -1132,6 +1174,97 @@ pub struct Firing {
     /// most recent exact occurrence. Legacy and unenumerated downtime rows use None.
     #[serde(default)]
     pub skipped_occurrences: Option<SkippedOccurrences>,
+    /// The account its run went to last, and why. None before it has a run,
+    /// and for one from before this was recorded.
+    ///
+    /// Carried only as JSON: the positional layout older peers read has no
+    /// place for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<RunAccount>,
+}
+
+/// The account a run went to, and why it was that one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunAccount {
+    pub account: AccountId,
+    pub reason: AccountReason,
+    /// The account it would have used, or was using, which could take no more
+    /// work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_of: Option<LeftAccount>,
+}
+
+/// An account a run left, or did not start on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftAccount {
+    pub account: AccountId,
+    /// What kept the work from it, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub because: Option<LeftBecause>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftBecause {
+    Usage,
+    SignIn,
+    Capacity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountReason {
+    /// The automation names it.
+    Chosen,
+    /// New work in its project starts on it.
+    Default,
+    /// The run went on in the automation's agent, which was on it.
+    SameAgent,
+    /// It was compared with the provider's other accounts.
+    Routed(crate::commands::RoutingReason),
+}
+
+impl RunAccount {
+    /// The account as `name` has it, with why the run went there: what follows
+    /// "Ran on".
+    fn describe(&self, name: impl Fn(&AccountId) -> String) -> String {
+        use crate::commands::RoutingReason;
+        let mut says = name(&self.account);
+        let capacity = match &self.reason {
+            AccountReason::Routed(RoutingReason::Capacity {
+                remaining_basis_points,
+                safe,
+                ..
+            }) => {
+                says.push_str(&format!(
+                    " with {}% left",
+                    (remaining_basis_points + 50) / 100
+                ));
+                Some(*safe)
+            }
+            _ => None,
+        };
+        if let Some(left) = &self.instead_of {
+            let why = match left.because {
+                Some(LeftBecause::Usage) => "was out of usage",
+                Some(LeftBecause::SignIn) => "was signed out",
+                Some(LeftBecause::Capacity) => "had no capacity for the model",
+                None => "could take no more work",
+            };
+            return format!("{says}, because {} {why}.", name(&left.account));
+        }
+        let why = match (&self.reason, capacity) {
+            (_, Some(true)) => ", which would most likely have gone unused".into(),
+            (_, Some(false)) => {
+                ". Every account may run out, and this one holds up the least work".into()
+            }
+            (AccountReason::Chosen, _) => ", the account this automation names".into(),
+            (AccountReason::Default, _) => ", the default account for its project".into(),
+            (AccountReason::SameAgent, _) => ", the account its agent was already on".into(),
+            (AccountReason::Routed(reason), _) => format!(": {}", reason.describe()),
+        };
+        format!("{says}{why}.")
+    }
 }
 
 /// What a firing reads as while it waits for an agent slot.
@@ -1174,6 +1307,16 @@ impl Firing {
         [AWAITING_USAGE, AWAITING_SIGN_IN, AWAITING_CAPACITY]
             .into_iter()
             .find(|label| self.state == FiringState::Accepted && self.says(label))
+    }
+
+    /// Which account its run went to, named as `name` has it, and why.
+    pub fn describe_account(&self, name: impl Fn(&AccountId) -> String) -> Option<String> {
+        let verb = match self.state {
+            FiringState::Running => "Running on",
+            state if state.is_active() => "On",
+            _ => "Ran on",
+        };
+        Some(format!("{verb} {}", self.account.as_ref()?.describe(name)))
     }
 
     /// Why its run could not start, where it is tried again.
@@ -1281,6 +1424,67 @@ mod tests {
         assert_eq!(read, without);
     }
 
+    /// Whether an account was chosen is kept only where it was, so that one
+    /// saved before reads as it was written, and an older cagents reads what
+    /// this one writes.
+    #[test]
+    fn an_account_is_chosen_once_someone_names_another() {
+        let target = agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        };
+        let auto = builtin::default(builtin::MERGED_WORKTREES, target).unwrap();
+        let named = |key: &str, chosen| {
+            let mut definition = auto.clone();
+            definition.agent.account = Some(key.parse().unwrap());
+            definition.account_chosen = chosen;
+            definition
+        };
+        let (older, chosen) = (named("codex/system", false), named("codex/system", true));
+        let other = named("codex/5f0f3c1e-6d0f-4c3b-9d25-2f0f6f9b1a11", false);
+        assert_eq!(auto.hold(), Some(Hold::Preferred));
+        assert_eq!(older.hold(), None);
+        assert_eq!(chosen.hold(), Some(Hold::Pinned));
+        for (sent, saved, expected) in [
+            (&older, None, true),
+            (&older, Some(&older), false),
+            (&chosen, Some(&older), true),
+            // A peer from before this drops it from what it saves.
+            (&older, Some(&chosen), true),
+            (&other, Some(&older), true),
+            (&older, Some(&auto), true),
+            (&auto, Some(&chosen), false),
+            (&auto, None, false),
+        ] {
+            let mut settled = sent.clone();
+            settled.settle_account(saved);
+            assert_eq!(settled.account_chosen, expected, "{sent:?} over {saved:?}");
+        }
+        assert!(!chosen.same_execution_as(&older));
+
+        let saved = serde_json::to_value(&older).unwrap();
+        assert!(saved.get("account_chosen").is_none());
+        assert_eq!(serde_json::from_value::<Definition>(saved).unwrap(), older);
+        let mut saved = serde_json::to_value(&chosen).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Definition>(saved.clone()).unwrap(),
+            chosen
+        );
+        // A key this cagents doesn't know, as this one is to an older.
+        saved["kept_later"] = true.into();
+        assert_eq!(serde_json::from_value::<Definition>(saved).unwrap(), chosen);
+        let positional = |definition: &Definition| {
+            let mut definition = definition.clone();
+            definition.when = When::Schedule(Schedule {
+                pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+                timezone: "UTC".into(),
+            });
+            postcard::to_allocvec(&definition).unwrap()
+        };
+        assert_eq!(positional(&chosen), positional(&older));
+    }
+
     #[test]
     fn schedule_and_firing_identity_roundtrip_on_the_shared_wire() {
         let schedule = Schedule {
@@ -1369,6 +1573,7 @@ mod tests {
                 }),
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
+                account_chosen: false,
                 precheck: None,
                 visibility: Some(Visibility::Headless),
                 builtin: None,
@@ -1472,6 +1677,10 @@ pub struct Summary {
     pub next: Option<Occurrence>,
     pub active_firing: Option<Uuid>,
     pub last_state: Option<FiringState>,
+    /// What its active run waits for, as [`Firing::waits_for`] has it. Read
+    /// from that run for each list rather than saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
     pub blocked: Option<String>,
     #[serde(default)]
     pub visibility: Visibility,
@@ -1495,6 +1704,7 @@ impl Automation {
             next: self.next.clone(),
             active_firing: self.active_firing,
             last_state,
+            waiting: None,
             blocked: self.blocked.clone(),
             visibility: self.definition.visibility.unwrap_or_default(),
             event: self

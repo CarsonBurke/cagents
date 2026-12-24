@@ -12,7 +12,7 @@
 //! `HostState` can still clear terminal entries atomically.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, PoisonError, Weak},
 };
 
@@ -40,10 +40,6 @@ struct Inner {
     reopened_runs: VecDeque<RunId>,
     /// Last run output acknowledged by each live automation console.
     console_run_reads: BTreeMap<TerminalId, (RunId, u64)>,
-    /// Agents whose pane shows their conversation only until they have a
-    /// console again. Lost with the daemon, which leaves the conversation
-    /// there.
-    panes_without_console: BTreeSet<AgentId>,
 }
 
 impl ExecutionCoordination {
@@ -94,23 +90,6 @@ impl ExecutionCoordination {
             .unwrap_or_else(PoisonError::into_inner)
             .console_run_reads
             .insert(terminal_id, run);
-    }
-
-    pub(in crate::host) fn set_pane_lacks_console(&self, id: AgentId, lacks: bool) {
-        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if lacks {
-            inner.panes_without_console.insert(id);
-        } else {
-            inner.panes_without_console.remove(&id);
-        }
-    }
-
-    pub(in crate::host) fn pane_lacks_console(&self, id: AgentId) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .panes_without_console
-            .contains(&id)
     }
 
     pub(in crate::host) fn remove_console_run_read(&self, terminal_id: TerminalId) {

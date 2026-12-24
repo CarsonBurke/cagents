@@ -129,7 +129,7 @@ class FindAgentsTest {
     }
 
     @Test
-    fun tellsAgentsApartAsTheDesktopsAgentsPageDoes() {
+    fun tellsAgentsApartByWhatTheyNeed() {
         val failed = session("failed", failure = "Out of memory")
         val cleared = session("cleared", failure = "Usage limit reached")
         val tree = AgentsTree.of(

@@ -223,13 +223,29 @@ impl Cagents {
         self.apply_pull_request_review(card, action)
     }
 
+    /// [`Self::focused_pane`] as `event`, the latest key press, meets it, which
+    /// may have gone to the sidebar or an inspector.
+    pub(super) fn pressed_pane(&self, event: &keyboard::Event) -> workspace_widget::FocusedPane {
+        self.focused_pane()
+            .with_keyboard(self.input_focus.input_trace.keyboard(event))
+    }
+
+    /// Whether the find field of `card`'s terminal has the keyboard.
+    pub(super) fn finding_in_terminal(&self, card: CardId) -> bool {
+        self.terminal_ui
+            .find
+            .get(&card)
+            .is_some_and(|find| find.focused)
+    }
+
     /// The kind of the focused pane, which decides which shortcut scopes
     /// apply. A terminal counts as focused exactly when it is the one its own
     /// widget forwards keys from, so a chord its scope leaves to the terminal
     /// always reaches one.
     ///
     /// A terminal that has ended, or is closing, is read-only and forwards
-    /// nothing, so it counts as any other pane.
+    /// nothing, so it counts as any other pane. One whose find field has the
+    /// keyboard keeps no key from the shortcuts.
     pub(super) fn focused_pane(&self) -> workspace_widget::FocusedPane {
         let Some(card) = self.workspace.focused() else {
             return workspace_widget::FocusedPane::None;
@@ -238,7 +254,10 @@ impl Cagents {
             Some(CardRuntime::Terminal(_))
                 if self.ended_terminal(card).is_none() && !self.terminal_close_pending(card) =>
             {
-                workspace_widget::FocusedPane::Terminal
+                workspace_widget::FocusedPane::Terminal {
+                    keeps_shell_keys: self.settings.terminal_keeps_shell_keys
+                        && !self.finding_in_terminal(card),
+                }
             }
             Some(CardRuntime::Chat(_)) => workspace_widget::FocusedPane::Chat,
             Some(CardRuntime::PullRequests(_)) => workspace_widget::FocusedPane::Review,

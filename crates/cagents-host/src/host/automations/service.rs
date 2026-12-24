@@ -247,7 +247,12 @@ fn process_user(
             execution_revision,
             request,
             confirmed,
-        } => Response::Firing(handle()?.run_now(id, execution_revision, request, confirmed)?),
+        } => Response::Firing(Box::new(handle()?.run_now(
+            id,
+            execution_revision,
+            request,
+            confirmed,
+        )?)),
         Request::Cancel { id, firing } => {
             handle()?.cancel(id, firing)?;
             Response::CancellationRequested
@@ -425,11 +430,11 @@ pub(super) fn edit(
         .automation_for_start(id)?;
     let target_changed = !previous_target.matches(&identity);
     definition.visibility = definition.visibility.or(previous.definition.visibility);
+    definition.settle_account(Some(&previous.definition));
     let material = !definition.same_execution_as(&previous.definition)
         || (definition == previous.definition && target_changed);
-    let new_agent = definition.agent != previous.definition.agent
-        || definition.session_mode != previous.definition.session_mode
-        || (material && target_changed);
+    let new_agent =
+        !definition.same_launch_as(&previous.definition) || (material && target_changed);
     if new_agent {
         retire_reuse_under_control(host, &previous, revision)?;
     }
@@ -465,10 +470,16 @@ fn retire_reuse_under_control(
         );
     }
     if automation.active_firing.is_some() || automation.blocked.is_some() {
-        return Err(
+        let waits = agent_execution::registry(host)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation_run_waits(automation)?;
+        return Err(if waits {
+            crate::host::model::CANCEL_WAITING.into()
+        } else {
             "Resolve the active or interrupted run before changing or removing this automation"
-                .into(),
-        );
+                .into()
+        });
     }
     let Some(agent) = automation.reuse_agent else {
         return Ok(());
@@ -680,9 +691,7 @@ pub(super) fn move_stranded(host: &SharedHost) -> Result<Moves, String> {
             retire_reuse_under_control(host, &automation, automation.revision).and_then(|()| {
                 let mut definition = automation.definition.clone();
                 definition.agent.target = project_target(project.repository.clone());
-                let (mut definition, identity) = prepare_builtin(host, definition)?;
-                // Only where it runs changes, never the account it runs on.
-                definition.agent.account = automation.definition.agent.account.clone();
+                let (definition, identity) = prepare_builtin(host, definition)?;
                 registry
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -726,22 +735,17 @@ fn prepare(
     host: &SharedHost,
     definition: Definition,
 ) -> Result<(Definition, target::Identity), String> {
-    prepare_in(host, definition, true)
+    let prepared = prepare_builtin(host, definition)?;
+    // Names none where each of its runs is to be routed as it starts.
+    agent_execution::selected_account(&prepared.0.agent)?;
+    Ok(prepared)
 }
 
-/// As [`prepare`], for a built-in added off: one whose provider has no
-/// account yet is still added, and takes the default account when turned on.
+/// As [`prepare`], for a built-in added off or moved: one whose account was
+/// removed is refused only once it is to start.
 pub(super) fn prepare_builtin(
     host: &SharedHost,
-    definition: Definition,
-) -> Result<(Definition, target::Identity), String> {
-    prepare_in(host, definition, false)
-}
-
-fn prepare_in(
-    host: &SharedHost,
     mut definition: Definition,
-    account_required: bool,
 ) -> Result<(Definition, target::Identity), String> {
     definition.validate()?;
     next_after(&definition.when, now()?)?;
@@ -757,11 +761,6 @@ fn prepare_in(
     let directory = target::open(&definition.agent.target.directory).map_err(|e| e.to_string())?;
     let identity = target::Identity::capture(&directory).map_err(|e| e.to_string())?;
     validate_open_target(host, &definition, &directory, &identity)?;
-    match agent_execution::account_selection::lasting_account(&definition.agent) {
-        Ok(account) => definition.agent.account = Some(account.id()),
-        Err(error) if account_required => return Err(error),
-        Err(_) => {}
-    }
     Ok((definition, identity))
 }
 
@@ -972,6 +971,7 @@ mod tests {
                 visibility: None,
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
+                account_chosen: false,
                 precheck: None,
             };
             let own = registry
@@ -1167,6 +1167,7 @@ mod tests {
                 visibility: None,
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
+                account_chosen: false,
                 precheck: Some(Precheck {
                     command: "exit 1".into(),
                     timeout_seconds: 1,
@@ -1354,6 +1355,7 @@ mod tests {
                     visibility: None,
                     session_mode: SessionMode::Fresh,
                     reuse_minutes: None,
+                    account_chosen: false,
                     precheck: None,
                 },
             },

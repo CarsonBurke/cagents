@@ -89,6 +89,9 @@ them, waits for both to report, then answers. The thread listing names each
 child, with its agent path, once its turn has started.
 With CODEX_HOME/fixture-running-child-past-window present, thread/list exposes
 33 active children, with the oldest on the second page. Their turns stay open.
+With CODEX_HOME/fixture-exit.json present, the socket server ends once a
+turn has begun, as Codex does when it crashes: it prints the file's "stderr"
+text and exits with its "status".
 With CODEX_HOME/fixture-command-pid present, the socket server starts one
 sleeping command and writes its PID there for the native memory-stop fixture.
 With CODEX_HOME/fixture-many-settled-children present, the conversation opens
@@ -1290,6 +1293,13 @@ class Scenario:
                           "displayName": "Fixture Codex"}], "nextCursor": None}
 
 
+def crash(ending):
+    """Ends this server the way a crash does: its last words, then its status."""
+    sys.stderr.write(ending["stderr"])
+    sys.stderr.flush()
+    os._exit(ending["status"])
+
+
 def serve(connection, codex_home, scenario, request_lock, notifications=None):
     header = bytearray()
     while b"\r\n\r\n" not in header:
@@ -1323,6 +1333,11 @@ def serve(connection, codex_home, scenario, request_lock, notifications=None):
             with request_lock:
                 responses = scenario.request(request, codex_home)
                 generations = scenario.playback(responses)
+            ending = Path(codex_home) / "fixture-exit.json"
+            if request.get("method") == "turn/start" and ending.is_file():
+                begun = next((index for index, frame in enumerate(responses) if "_sleep" in frame), len(responses))
+                scenario.play(responses[:begun], send_response, request_lock, generations)
+                crash(json.loads(ending.read_text()))
             # A turn's later frames follow its pause on their own thread, so the
             # client's requests in the meantime are still answered.
             def play(responses=responses, generations=generations):

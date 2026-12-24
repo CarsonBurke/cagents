@@ -107,8 +107,8 @@ impl Seen {
 /// person.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Halt {
-    /// Its account has no usage left, as [`crate::agents_ui::out_of_usage`]
-    /// says it.
+    /// Its account has no usage left, as
+    /// [`crate::usage_limit::out_of_usage`] says it.
     OutOfUsage(String),
     /// It stopped before it was done, and nobody asked it to.
     Stopped(Fact),

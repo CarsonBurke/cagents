@@ -786,6 +786,12 @@ impl ProcessFailure {
     }
 }
 
+/// The lines of `printed` that say something, without escape sequences or
+/// credentials, each bounded.
+pub fn readable_lines(printed: &[u8]) -> impl Iterator<Item = String> + '_ {
+    output::readable(printed)
+}
+
 /// The last line of `printed` that says something, fit to be shown: bounded,
 /// and without escape sequences or credentials.
 pub fn last_readable_line(printed: &[u8]) -> Option<String> {

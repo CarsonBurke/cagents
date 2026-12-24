@@ -18,7 +18,6 @@
 //! conversation did to pull requests and branches, so a card can say who holds
 //! it. Where the person handed the work over, one more tells that session's
 //! agent of conflicts, failed checks and reviews that ask for changes.
-mod agents_done;
 mod board;
 mod census;
 mod conversations;
@@ -995,8 +994,6 @@ struct Inner {
     holders: holders::Holders,
     /// Sends problems of pull requests back to the agents that hold them.
     send_back: send_back::Shared,
-    /// Tells conversations what became of the agents they started.
-    agents_done: agents_done::Shared,
     cancellation: CancellationToken,
 }
 
@@ -1065,13 +1062,6 @@ impl Service {
                 .spawn(move || send_back.send_back_loop())
                 .map_err(|error| error.to_string())?,
         );
-        let agents_done = handle.clone();
-        service.threads.push(
-            std::thread::Builder::new()
-                .name("work-agents-done".into())
-                .spawn(move || agents_done.agents_done_loop())
-                .map_err(|error| error.to_string())?,
-        );
         let lookups = handle.clone();
         service.threads.push(
             std::thread::Builder::new()
@@ -1128,7 +1118,6 @@ impl Drop for Service {
         self.handle.0.conversations.signal.stop();
         self.handle.0.holders.signal.stop();
         self.handle.0.send_back.signal.stop();
-        self.handle.0.agents_done.signal.stop();
         self.handle.0.conversations.lookups.stop();
         self.handle.0.jobs.stop();
         self.handle.0.unmeasured.stop();
@@ -1460,7 +1449,6 @@ impl Handle {
             unmeasured: Jobs::default(),
             holders: holders::Holders::new(store.is_some()),
             send_back: send_back::Shared::default(),
-            agents_done: agents_done::Shared::default(),
             store: Mutex::new(store),
             conversations: conversations::Conversations::default(),
             cancellation: CancellationToken::new(),

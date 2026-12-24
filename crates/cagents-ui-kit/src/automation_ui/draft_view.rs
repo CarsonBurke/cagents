@@ -277,12 +277,7 @@ impl Draft {
         turned_off: &BTreeSet<Provider>,
     ) -> Element<'a, Action> {
         let offered = self.offered_providers(turned_off);
-        let provider_accounts = self
-            .accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, account)| account.provider == provider(self.provider))
-            .collect::<Vec<_>>();
+        let accounts = self.account_choices();
         let mut settings = widget::column::with_children(vec![
             crate::design::caption("Agent").into(),
             crate::ui_controls::field::select(
@@ -297,16 +292,30 @@ impl Draft {
             .into(),
             crate::design::caption("Account").into(),
             crate::ui_controls::field::select(
-                provider_accounts
+                accounts
                     .iter()
-                    .map(|(_, account)| account.label.clone())
+                    .map(|account| match account {
+                        DraftAccount::Listed(index) => self.accounts[*index].label.clone(),
+                        DraftAccount::Auto | DraftAccount::Gone => AUTO.to_owned(),
+                    })
                     .collect::<Vec<_>>(),
-                provider_accounts
-                    .iter()
-                    .position(|(index, _)| Some(*index) == self.account),
+                accounts.iter().position(|account| *account == self.account),
                 Action::Account,
             )
             .name("Account")
+            .into(),
+            crate::design::caption(match self.account {
+                DraftAccount::Auto => {
+                    "cagents picks each run's account by the usage each has left. Your default account, if you set one, comes first while it has usage. An account set for the project is always used."
+                }
+                DraftAccount::Listed(_) if self.may_leave_account() => {
+                    "Runs may move to another account when this one is out of usage. Choose it again to keep them on it."
+                }
+                DraftAccount::Listed(_) => {
+                    "Every run stays on this account, and waits while it is out or signed out."
+                }
+                DraftAccount::Gone => "The account it was saved with is no longer listed.",
+            })
             .into(),
             self.model_picker(models),
             self.effort_picker(models),

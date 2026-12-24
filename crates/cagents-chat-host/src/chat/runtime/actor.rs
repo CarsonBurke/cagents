@@ -363,7 +363,7 @@ impl Actor {
                         (false, _) => format!(" ({interrupt_error})"),
                     };
                     return Err(format!(
-                        "Provider interruption was not confirmed within 30 seconds{reason}; backend work may still be active. Inspect exact provider session before recovery"
+                        "The agent didn't confirm that it stopped within 30 seconds, so it may still be working. Check what it did before you continue.{reason}"
                     ));
                 }
             }
@@ -3052,14 +3052,11 @@ impl Actor {
             self.published_schedule = state.schedule.clone();
             state.schedule.outline()
         });
-        let commands = (state.background_commands != self.published_commands
-            || state.background_ends != self.published_ends)
-            .then(|| {
-                self.published_commands
-                    .clone_from(&state.background_commands);
-                self.published_ends.clone_from(&state.background_ends);
-                state.background_commands.clone()
-            });
+        let commands = (state.background_commands != self.published_commands).then(|| {
+            self.published_commands
+                .clone_from(&state.background_commands);
+            state.background_commands.clone()
+        });
         let latest = state
             .observe_latest(observed_at())
             .then(|| state.latest.clone());

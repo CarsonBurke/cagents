@@ -34,10 +34,14 @@ pub(super) fn launch_description<'a>(
     mut accounts: impl Iterator<Item = &'a AccountChoice>,
 ) -> Element<'a, Action> {
     let definition = &automation.definition;
-    let account = accounts
-        .find(|account| Some(&account.id) == definition.agent.account.as_ref())
-        .map(|account| account.label.as_str())
-        .unwrap_or("Saved account is unavailable");
+    let account = match &definition.agent.account {
+        None => AUTO,
+        Some(saved) => accounts
+            .find(|account| account.id == *saved)
+            .map_or("Saved account is unavailable", |account| {
+                account.label.as_str()
+            }),
+    };
     let description = format!(
         "Provider: {}\nAccount: {}\nProject: {}\nDirectory: {}\nModel: {}\nReasoning effort: {}\nPermissions: {}\nSession: {}\n{}\nRevision: {}",
         provider_index(definition.agent.provider)

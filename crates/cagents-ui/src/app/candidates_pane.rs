@@ -40,7 +40,6 @@ impl Cagents {
         }
         self.work_ui.offer_candidates(enabled);
         self.worktrees_ui.offer_candidates(enabled);
-        self.agents_ui.offer_candidates(enabled);
         if enabled {
             return if (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
                 && self.work_pane_visible()
@@ -326,7 +325,7 @@ impl Cagents {
     }
 
     /// Whether an open Work pane is on screen, the only place that lists
-    /// candidates or links worktrees to them, or shows the agents.
+    /// candidates or links worktrees to them.
     pub(super) fn work_pane_visible(&self) -> bool {
         self.durable.cards.iter().any(|card| {
             card.kind == CardKind::Work

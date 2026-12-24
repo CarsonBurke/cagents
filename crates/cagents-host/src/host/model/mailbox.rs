@@ -122,8 +122,6 @@ pub(crate) struct Withdrawn {
     pub(crate) messages: usize,
     /// The runs that waited to be sent.
     pub(crate) runs: usize,
-    /// The messages that surely reached no provider.
-    pub(crate) unsaid: Vec<MessageId>,
 }
 
 /// The messages actually claimed by one conversation hand-over.
@@ -1253,19 +1251,6 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         let recipient = recipient.0.to_string();
         let cagents = Party::cagents().title;
-        // One handed over may have arrived.
-        let mut unsaid = tx
-            .prepare_cached(
-                "SELECT id FROM messages
-                 WHERE recipient_lineage = ?1 AND state = 'pending'
-                   AND sender_lineage IS NULL AND sender_session IS NULL AND sender_title = ?2",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_map(params![recipient, cagents], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .map_err(|error| error.to_string())?;
         let messages = tx
             .execute(
                 "UPDATE messages SET state = 'read', delivery_claim = NULL,
@@ -1279,7 +1264,7 @@ impl Registry {
         // `RETURNED`.
         let runs = tx
             .prepare_cached(
-                "SELECT r.id, m.id FROM messages m JOIN agent_runs r
+                "SELECT r.id FROM messages m JOIN agent_runs r
                      ON r.idempotency_key GLOB 'cagents-message:*'
                     AND r.idempotency_key = 'cagents-message:' || m.id
                  WHERE m.recipient_lineage = ?1 AND m.sender_lineage IS NULL
@@ -1287,27 +1272,21 @@ impl Registry {
             )
             .and_then(|mut statement| {
                 statement
-                    .query_map(params![recipient, cagents], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })?
+                    .query_map(params![recipient, cagents], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(|error| error.to_string())?;
         let mut ended = 0;
-        for (run, message) in runs {
+        for run in runs {
             let run = run
                 .parse::<crate::model::RunId>()
                 .map_err(|_| "A stored run ID is invalid")?;
-            if super::execution::withdraw_unsent_in(&tx, run, why, now)? {
-                ended += 1;
-                unsaid.push(message);
-            }
+            ended += usize::from(super::execution::withdraw_unsent_in(&tx, run, why, now)?);
         }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(Withdrawn {
             messages,
             runs: ended,
-            unsaid: unsaid.iter().filter_map(|id| id.parse().ok()).collect(),
         })
     }
 
@@ -1663,8 +1642,6 @@ mod tests {
             .withdraw_cagents_messages(recipient, "Stopped", 6)
             .unwrap();
         assert_eq!((withdrawn.messages, withdrawn.runs), (2, 0));
-        // The other may have reached a provider.
-        assert_eq!(withdrawn.unsaid, [waiting.id]);
         let states = [&waiting, &given, &theirs, &elsewhere]
             .map(|message| store.message(message.id).unwrap().unwrap().state);
         assert_eq!(
@@ -1675,7 +1652,6 @@ mod tests {
             .withdraw_cagents_messages(recipient, "Stopped", 7)
             .unwrap();
         assert_eq!((again.messages, again.runs), (0, 0));
-        assert!(again.unsaid.is_empty());
     }
 
     #[test]

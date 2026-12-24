@@ -9,13 +9,18 @@
 //! [`observe`] wraps the window's content so that an [`InputTrace`] records
 //! both whichever way they went: ahead of the content when they reach it, and
 //! from within the overlays when those take them first.
+//!
+//! For a chord it also records where the keyboard was, since the sidebar or an
+//! inspector can have it while the workspace still has a focused pane: a
+//! [`sidebar`] and an [`inspector`] are marked as such where they are drawn.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, sync::LazyLock};
 
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, input_method, layout, overlay, renderer,
-    widget::{Operation, Tree},
+    widget::{Id, Operation, Tree, operation},
 };
+use cosmic::iced::core::id::IdEq;
 use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, keyboard, mouse, time::Instant};
 use cosmic::{Element, Renderer, Theme};
 
@@ -54,6 +59,155 @@ pub fn was_on_resize_handle() -> bool {
     ON_RESIZE_HANDLE.with(|cell| cell.get().0)
 }
 
+/// Where the keyboard is, as far as shortcuts care.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeyboardPlace {
+    /// The focused pane, or a control elsewhere that leaves it the keys.
+    #[default]
+    Pane,
+    /// A text field in the sidebar.
+    SidebarField,
+    /// A text field in a pane's inspector.
+    InspectorField,
+    /// Any other control in a pane's inspector.
+    InspectorControl,
+}
+
+impl KeyboardPlace {
+    /// Whether a text field outside the pane has the keyboard.
+    #[must_use]
+    pub fn in_field(self) -> bool {
+        matches!(self, Self::SidebarField | Self::InspectorField)
+    }
+}
+
+static SIDEBAR: LazyLock<Id> = LazyLock::new(|| Id::new("keyboard-place.sidebar"));
+static INSPECTOR: LazyLock<Id> = LazyLock::new(|| Id::new("keyboard-place.inspector"));
+
+/// Marks `content` as the sidebar, for [`InputTrace::keyboard`].
+pub fn sidebar<'a, Message: 'static>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    cosmic::widget::id_container(content, SIDEBAR.clone()).into()
+}
+
+/// Marks `content` as a pane's inspector, for [`InputTrace::keyboard`].
+pub fn inspector<'a, Message: 'static>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    cosmic::widget::id_container(content, INSPECTOR.clone()).into()
+}
+
+/// Handed to an operation by a text editor right after it reports itself as a
+/// control, as a single-line field reports itself as a text input.
+pub(crate) struct EditorMarker;
+
+/// Finds which marked part of the window has the keyboard, and whether in a
+/// text field.
+#[derive(Default)]
+struct FindKeyboard {
+    /// The part the next traversal enters, and the one being walked, as the
+    /// place a text field in it is.
+    entering: Option<KeyboardPlace>,
+    within: Option<KeyboardPlace>,
+    /// Whether the control walked last has the keyboard. A text field reports
+    /// itself as a control first.
+    focused: bool,
+    place: KeyboardPlace,
+}
+
+impl FindKeyboard {
+    /// The control walked last is a text field.
+    fn field(&mut self) {
+        if std::mem::take(&mut self.focused)
+            && let Some(field) = self.within
+        {
+            self.place = field;
+        }
+    }
+}
+
+impl Operation for FindKeyboard {
+    fn container(&mut self, id: Option<&Id>, _bounds: Rectangle) {
+        self.entering = id.filter(|_| self.within.is_none()).and_then(|id| {
+            [
+                (&*SIDEBAR, KeyboardPlace::SidebarField),
+                (&*INSPECTOR, KeyboardPlace::InspectorField),
+            ]
+            .into_iter()
+            .find_map(|(part, place)| IdEq::eq(&id.0, &part.0).then_some(place))
+        });
+    }
+
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        let entered = self.entering.take();
+        if entered.is_some() {
+            self.within = entered;
+        }
+        operate(self);
+        if entered.is_some() {
+            self.within = None;
+        }
+    }
+
+    fn focusable(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        self.focused = state.is_focused();
+        if self.focused && self.within == Some(KeyboardPlace::InspectorField) {
+            self.place = KeyboardPlace::InspectorControl;
+        }
+    }
+
+    fn text_input(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        _state: &mut dyn operation::TextInput,
+    ) {
+        self.field();
+    }
+
+    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if state.is::<EditorMarker>() {
+            self.field();
+        }
+    }
+}
+
+/// Whether `event` presses a key a shortcut may be on, which plain typing is
+/// not.
+fn may_be_shortcut(event: &keyboard::Event) -> bool {
+    use keyboard::{Key, key::Named};
+    matches!(
+        event,
+        keyboard::Event::KeyPressed { key, modifiers, .. }
+            if modifiers.control()
+                || modifiers.alt()
+                || modifiers.logo()
+                || matches!(
+                    key,
+                    Key::Named(
+                        Named::F1
+                            | Named::F2
+                            | Named::F3
+                            | Named::F4
+                            | Named::F5
+                            | Named::F6
+                            | Named::F7
+                            | Named::F8
+                            | Named::F9
+                            | Named::F10
+                            | Named::F11
+                            | Named::F12
+                    )
+                )
+    )
+}
+
 /// A shared record of the window's latest input, kept by [`observe`].
 ///
 /// Cloning shares the record. It is cheap to hand to every widget that reads
@@ -72,6 +226,8 @@ struct Sample {
     /// Whether an input method holds uncommitted text, which moving keyboard
     /// focus would take out from under the person writing it.
     composing: bool,
+    /// Where the keyboard was at the latest press a shortcut may be on.
+    keyboard: KeyboardPlace,
 }
 
 impl InputTrace {
@@ -95,9 +251,14 @@ impl InputTrace {
                 sample.previous = None;
                 sample.current = None;
             }
-            Event::Mouse(mouse::Event::ButtonPressed(_))
-            | Event::Keyboard(keyboard::Event::KeyPressed { .. }) => {
+            Event::Mouse(mouse::Event::ButtonPressed(_)) => {
                 sample.pressed = Some(Instant::now());
+            }
+            Event::Keyboard(press @ keyboard::Event::KeyPressed { .. }) => {
+                sample.pressed = Some(Instant::now());
+                if may_be_shortcut(press) {
+                    sample.keyboard = KeyboardPlace::Pane;
+                }
             }
             // An input method may consume the keys it composes from, so its
             // own events count as typing too.
@@ -127,6 +288,29 @@ impl InputTrace {
     #[must_use]
     pub fn composing(&self) -> bool {
         self.0.get().composing
+    }
+
+    /// Where the keyboard was when `event`, the latest press a shortcut may be
+    /// on, arrived, before the press moved it. It is looked up only when no
+    /// overlay took the press; that, and any other event, is
+    /// [`KeyboardPlace::Pane`].
+    ///
+    /// The application may read this once a few more keys have arrived. What
+    /// is typed after the chord leaves its place as it was.
+    #[must_use]
+    pub fn keyboard(&self, event: &keyboard::Event) -> KeyboardPlace {
+        if may_be_shortcut(event) {
+            self.0.get().keyboard
+        } else {
+            KeyboardPlace::Pane
+        }
+    }
+
+    pub(crate) fn set_keyboard(&self, keyboard: KeyboardPlace) {
+        self.0.set(Sample {
+            keyboard,
+            ..self.0.get()
+        });
     }
 
     /// Whether a key or a mouse button was pressed, or an input method
@@ -215,6 +399,18 @@ impl<Message> Widget<Message, Theme, Renderer> for Observed<'_, Message> {
         // Before the content, so everything inside reads this event's sample
         // as the latest and the one before it as where the motion began.
         self.trace.record(event);
+        if let Event::Keyboard(press) = event
+            && may_be_shortcut(press)
+        {
+            let mut find = FindKeyboard::default();
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut find,
+            );
+            self.trace.set_keyboard(find.place);
+        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -421,6 +617,108 @@ mod tests {
         trace.record(&Event::Mouse(mouse::Event::CursorLeft));
         trace.record(&moved(3.0));
         assert_eq!(trace.previous_position(), None, "a return is no motion");
+    }
+
+    fn pressed(key: &str, modifiers: keyboard::Modifiers) -> keyboard::Event {
+        let key = keyboard::Key::Character(key.into());
+        keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        }
+    }
+
+    #[test]
+    fn a_chord_is_placed_where_the_keyboard_was() {
+        use cosmic::iced::advanced::{clipboard, widget::operation::focusable::focus};
+        use cosmic::widget::{button, column, text_input};
+
+        let ids: [Id; 6] = std::array::from_fn(|_| Id::unique());
+        let [
+            side_field,
+            side_button,
+            inspector_field,
+            inspector_editor,
+            inspector_button,
+            pane_field,
+        ] = &ids;
+        let content = cosmic::iced::widget::text_editor::Content::new();
+        let editor = crate::ui_controls::field::editor("Message", &content)
+            .id(inspector_editor.clone())
+            .on_action(|_| ());
+        let field = |id: &Id| text_input("", "text").id(id.clone()).on_input(|_| ());
+        let press = |id: &Id| button::text("Press").id(id.clone()).on_press(());
+        let trace = InputTrace::default();
+        let mut window = observe(
+            column::with_children(vec![
+                sidebar(column::with_children(vec![
+                    field(side_field).into(),
+                    press(side_button).into(),
+                ])),
+                field(pane_field).into(),
+                inspector(column::with_children(vec![
+                    field(inspector_field).into(),
+                    editor.into(),
+                    press(inspector_button).into(),
+                ])),
+            ]),
+            &trace,
+        );
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(400.0, 400.0));
+        let mut tree = Tree::new(&window);
+        let node = window.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut send = |id: &Id, event: &keyboard::Event| {
+            window.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut focus::<()>(id.clone()),
+            );
+            window.as_widget_mut().update(
+                &mut tree,
+                &Event::Keyboard(event.clone()),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+            trace.keyboard(event)
+        };
+        let chord = pressed("f", keyboard::Modifiers::CTRL);
+        for (id, place) in [
+            (side_field, KeyboardPlace::SidebarField),
+            // The pane still reads the keys while a row beside it has focus.
+            (side_button, KeyboardPlace::Pane),
+            (inspector_field, KeyboardPlace::InspectorField),
+            (inspector_editor, KeyboardPlace::InspectorField),
+            (inspector_button, KeyboardPlace::InspectorControl),
+            (pane_field, KeyboardPlace::Pane),
+        ] {
+            assert_eq!(send(id, &chord), place);
+        }
+        // Typing has no place, and leaves the chord before it where it was.
+        assert_eq!(send(side_field, &chord), KeyboardPlace::SidebarField);
+        assert_eq!(
+            send(side_field, &pressed("f", keyboard::Modifiers::empty())),
+            KeyboardPlace::Pane
+        );
+        assert_eq!(trace.keyboard(&chord), KeyboardPlace::SidebarField);
+        // An overlay took this one.
+        trace.record(&Event::Keyboard(chord.clone()));
+        assert_eq!(trace.keyboard(&chord), KeyboardPlace::Pane);
     }
 
     #[test]

@@ -489,7 +489,6 @@ impl LocalHandle {
                     waiting_fingerprint: None,
                     published_schedule: Default::default(),
                     published_commands: Vec::new(),
-                    published_ends: Vec::new(),
                     published_error: None,
                     last_present: Instant::now(),
                     first_frame: false,
@@ -571,7 +570,7 @@ impl LocalHandle {
                     }))
                 }
                 .unwrap_or_else(|_| {
-                    Err("Native chat worker panicked; exact provider state is unconfirmed".into())
+                    Err("cagents lost track of this chat's agent, which may still be working. Check what it did before you continue.".into())
                 });
                 // The actor has stopped answering commands, yet teardown below can
                 // take seconds. Reject commands now so a caller is told the provider
@@ -583,9 +582,30 @@ impl LocalHandle {
                     state.worked_at_exit = Some(worked);
                 }
                 draining.store(true, Ordering::Release);
-                let result = if !cancelled
-                    && actor.native_holder.as_ref().is_some_and(Holder::memory_exit)
-                {
+                let held = actor.native_holder.as_ref().filter(|_| !cancelled);
+                let memory = held.is_some_and(Holder::memory_exit);
+                let exit = held.and_then(Holder::provider_exit);
+                // How a server ended changes what is said, not what becomes
+                // of its holder: that follows from the connection alone.
+                let unexpected_loss = !cancelled && (result.is_err() || memory);
+                let result = match exit {
+                    // One that ended in order with nothing left to do.
+                    Some(exit)
+                        if result.is_ok()
+                            && exit.status.is_none_or(|status| status.success()) =>
+                    {
+                        result
+                    }
+                    Some(exit) => {
+                        actor.stderr = exit.stderr.into();
+                        Err(native_exit_report(
+                            exit.status,
+                            result.as_ref().err().map(String::as_str),
+                        ))
+                    }
+                    None => result,
+                };
+                let result = if memory {
                     let detail = result
                         .as_ref()
                         .err()
@@ -598,7 +618,6 @@ impl LocalHandle {
                 } else {
                     result
                 };
-                let unexpected_loss = result.is_err() && !cancelled;
                 // Only a run that ended in order left its output consistent,
                 // and only a courier still waiting needs what followed it.
                 // Anything else lets go of the pipe, so a provider that keeps
@@ -646,10 +665,10 @@ impl LocalHandle {
                         error
                     };
                     *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
-                    let message = if unsupported || stderr.is_empty() {
+                    let message = if unsupported {
                         error
                     } else {
-                        format!("{error}\nProvider stderr (last 16 KiB): {stderr}")
+                        with_printed_errors(error, actor.stderr.make_contiguous())
                     };
                     actor.apply(Event::Error {
                         message,
@@ -2208,16 +2227,6 @@ impl LocalHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .background_commands
-            .clone()
-    }
-
-    /// See [`super::super::Snapshot::background_ends`].
-    pub(crate) fn background_ends(&self) -> Vec<crate::agent::background::End> {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .background_ends
             .clone()
     }
 

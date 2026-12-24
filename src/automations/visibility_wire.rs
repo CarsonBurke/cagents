@@ -42,6 +42,8 @@ struct BaselineSummary {
     next: Option<Occurrence>,
     active_firing: Option<Uuid>,
     last_state: Option<FiringState>,
+    #[serde(skip)]
+    waiting: Option<String>,
     blocked: Option<String>,
     #[serde(skip, default = "baseline_visibility")]
     visibility: Visibility,
@@ -60,6 +62,29 @@ struct BaselineRunDetail {
     run: Option<agent_execution::Run>,
     #[serde(skip)]
     chat_detached: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Firing", rename = "Firing")]
+struct BaselineFiring {
+    id: Uuid,
+    automation: Uuid,
+    name: String,
+    revision: u64,
+    trigger: Trigger,
+    state: FiringState,
+    release_pending: bool,
+    cancel_requested: bool,
+    created_ms: u64,
+    started_ms: Option<u64>,
+    finished_ms: Option<u64>,
+    agent: Option<crate::model::AgentId>,
+    run: Option<crate::model::RunId>,
+    skip: Option<SkipReason>,
+    diagnostic: Option<String>,
+    skipped_occurrences: Option<SkippedOccurrences>,
+    #[serde(skip)]
+    account: Option<RunAccount>,
 }
 
 fn baseline_visibility() -> Visibility {
@@ -141,6 +166,7 @@ impl<'de> Deserialize<'de> for Definition {
             when: When::Schedule(baseline.schedule),
             session_mode: baseline.session_mode,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: baseline.precheck,
             visibility: None,
             builtin: None,
@@ -164,6 +190,26 @@ impl<'de> Deserialize<'de> for Summary {
             Summary::deserialize(deserializer)
         } else {
             BaselineSummary::deserialize(deserializer)
+        }
+    }
+}
+
+impl Serialize for Firing {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            Firing::serialize(self, serializer)
+        } else {
+            BaselineFiring::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Firing {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            Firing::deserialize(deserializer)
+        } else {
+            BaselineFiring::deserialize(deserializer)
         }
     }
 }

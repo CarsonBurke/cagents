@@ -82,7 +82,6 @@ CASES = (
     Case("provider-stdout-noise.py", "HOME", "omp-pipe", name="stdout_noise_omp_home"),
     Case("provider-stdout-noise.py", "CODEX_HOME", "codex-pipe", name="stdout_noise_codex_config"),
     Case("factory-day.py", "CLAUDE_CONFIG_DIR", "day-work"),
-    Case("agents-done.py", "CLAUDE_CONFIG_DIR", "day-work"),
     Case("browser-import-profiles.py", "HOME"),
     Case("claude-long-history.py", "HOME", "long-history"),
     Case("claude-damaged-history.py", "HOME", "damaged-history"),
@@ -100,7 +99,7 @@ CASES = (
 )
 
 SCENES = (
-    "account-continue-scene.sh", "agents-view-scene.sh",
+    "account-continue-scene.sh",
     "account-forecast-scene.sh", "account-route-scene.sh", "accounts-pane-scene.sh",
     "activity-timeline-scene.sh", "agent-arrange-scene.sh", "agent-file-open-scene.sh",
     "account-switch-busy-scene.sh",
@@ -116,13 +115,13 @@ SCENES = (
     "spawn-placement-scene.sh", "stranded-agent-scene.sh", "streaming-chats-scene.sh",
     "transcript-rhythm-scene.sh",
     "unnamed-agent-thread-scene.sh",
-    "update-resume-scene.sh", "waiting-agent-scene.sh", "worked-fold-scene.sh",
+    "update-resume-scene.sh", "waiting-agent-scene.sh", "waiting-automation-scene.sh",
+    "worked-fold-scene.sh",
 )
 
 NOT_APPLICABLE = {
     "ambition-forge.py": "reads and writes only under AMBITION_ROOT, which it refuses without the marker",
     "ambition-run.py": "writes only in the new, empty root it makes; the Claude folder is only handed to the programs it runs",
-    "agents-done-scene.sh": "all writes go through native-evidence env/cli",
     "agent-browser-scene.sh": "all writes go through native-evidence env, behind the shared guard",
     "agent-browser-pages.py": "loopback page server; writes only in the directory the guarded scene gives it",
     "agent-browser-drive.py": "CDP client an agent runs; writes only the output path the guarded scene gives it",

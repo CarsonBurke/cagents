@@ -20,8 +20,6 @@ pub struct Script {
     /// What goes on for the agent while it does nothing itself.
     pub background: Option<crate::agent::background::Background>,
     pub background_commands: Vec<String>,
-    /// What ended in the background that its agent has not heard of.
-    pub background_ends: Vec<crate::agent::background::End>,
     /// The provider's process ended by itself.
     pub exited: bool,
     /// What a helper that records it says of that end, from when it begins
@@ -184,7 +182,6 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
             }
             resident.background = script.background.clone();
             resident.background_commands = script.background_commands.clone();
-            resident.background_ends = script.background_ends.clone();
             resident.worked_at_exit = script.worked_at_exit;
             if script.exited {
                 resident.activity = crate::agent::ActivityState::Unknown;
