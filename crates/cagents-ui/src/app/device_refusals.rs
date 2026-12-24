@@ -86,6 +86,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::AmendChanged { key, .. }
         | A::AmendedMessageRead { key, .. }
         | A::Commit { key, .. }
+        | A::CommitAll { key, .. }
         | A::Push { key, .. }
         | A::Fetch { key, .. }
         | A::TogglePullChoice { key }
