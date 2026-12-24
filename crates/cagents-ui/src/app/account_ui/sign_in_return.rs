@@ -76,6 +76,19 @@ impl Cagents {
                         Message::AccountUi(Action::CheckLogin(*login)),
                     )
                 }),
+            NoticeKey::AccountSignIn(account) => {
+                let state = self.account_ui.account(account)?;
+                (self.account_ui.sign_in_lapsed(state).is_some()
+                    && !self.account_sign_in_running(&state.account))
+                .then(|| {
+                    NoticeAction::new(
+                        "Sign in again",
+                        format!("Sign in again to {}", self.account_ui.display_name(state)),
+                        id,
+                        Message::AccountUi(Action::SignIn(account.clone())),
+                    )
+                })
+            }
             _ => None,
         }
     }
@@ -92,6 +105,7 @@ impl Cagents {
         };
         let title = format!("Sign in to {}", sign_in_name(state.account.provider));
         state.begin_sign_in(now_ms());
+        self.resolve_notice(NoticeKey::AccountSignIn(id.clone()));
         let from = self
             .sign_ins
             .asked_in

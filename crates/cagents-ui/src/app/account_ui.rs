@@ -771,6 +771,23 @@ impl State {
         several.then_some(position + 1)
     }
 
+    /// What keeps `account` from being used until it is signed in again.
+    fn sign_in_lapsed(&self, account: &AccountState) -> Option<SignInLapsed> {
+        if account
+            .usage()
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.status == UsageStatus::NeedsLogin)
+        {
+            return Some(SignInLapsed::SignedOut);
+        }
+        matches!(
+            self.login_conflict(account),
+            Some(LoginConflict::Changed { .. })
+        )
+        .then_some(SignInLapsed::OtherLogin)
+    }
+
     /// Why `account` cannot be trusted to be the login it is listed as, if
     /// it cannot: each account is a home of its own holding a login of its
     /// own, and two rows that are one home, or one login, count one
@@ -1681,6 +1698,14 @@ enum LoginConflict {
         with: String,
         because: Contradiction,
     },
+}
+
+/// Why a listed account can't be used until it is signed in again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignInLapsed {
+    SignedOut,
+    /// Its home is signed in to another login than the one it was added with.
+    OtherLogin,
 }
 
 /// What contradicts two rows reporting one login.

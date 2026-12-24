@@ -530,7 +530,7 @@ impl Cagents {
                 .worktree_restore_action(*offer, chrome_ui::notice_restore_id(entry.id))
                 .into_iter()
                 .collect(),
-            Some(key @ NoticeKey::SignIn(_)) => self
+            Some(key @ (NoticeKey::SignIn(_) | NoticeKey::AccountSignIn(_))) => self
                 .sign_in_notice_action(key, chrome_ui::notice_sign_in_id(entry.id))
                 .into_iter()
                 .collect(),

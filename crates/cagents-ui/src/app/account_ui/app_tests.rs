@@ -6899,19 +6899,33 @@ fn a_duplicate_sign_in_is_reported_and_not_listed() {
     let _ = app.update(Message::AccountUi(Action::LoginSettled {
         key,
         result: Ok(Box::new(Settled::Duplicate {
-            existing: system,
+            existing: system.clone(),
             registry: None,
         })),
     }));
     assert!(app.account_ui.logins.is_empty());
     assert!(app.account_ui.registry.registered().is_empty());
+    // The new sign-in went to a home of its own, so the account it
+    // duplicates is as signed out as it was.
+    let told = app.notices.recent().next().cloned().unwrap();
     assert!(
-        app.notices
-            .entries
-            .iter()
-            .any(|entry| entry.notice.message.contains("already added")),
-        "the reader is told which account it duplicates"
+        told.notice
+            .message
+            .ends_with(" is already in cagents, but signed out. Choose Sign in again to use it."),
+        "{}",
+        told.notice.message
     );
+    let [again] = &app.logged_actions(&told)[..] else {
+        panic!("one way on");
+    };
+    assert_eq!(again.label, "Sign in again");
+    assert!(matches!(
+        &again.message,
+        Message::AccountUi(Action::SignIn(id)) if *id == system
+    ));
+    let owner = app.account_ui.probe_owner(&system).unwrap();
+    app.account_ui.preparing_logins.insert(owner);
+    assert!(app.logged_actions(&told).is_empty(), "it is being opened");
 }
 
 /// What Omp would have recorded for one login's five-hour window.

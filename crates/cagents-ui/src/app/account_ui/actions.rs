@@ -4489,17 +4489,35 @@ impl Cagents {
                 if let Some(registry) = registry {
                     self.account_ui.set_registry(registry);
                 }
-                let name = self
-                    .account_ui
-                    .account(&existing)
-                    .map(|state| self.account_ui.display_name(state))
-                    .unwrap_or_else(|| "an account you already have".into());
-                self.status = Some(
-                    TransientNotice::warning(
-                        Raised::asked_if(!login.recovered),
+                // Whatever is said here replaces what was said while saving.
+                self.resolve_notice(NoticeKey::SignIn(key));
+                let state = self.account_ui.account(&existing);
+                let name = state.map_or_else(
+                    || "an account you already have".into(),
+                    |state| self.account_ui.display_name(state),
+                );
+                // This sign-in doesn't reach the listed account's own home,
+                // so one that needs it still does.
+                let lapsed = state.and_then(|state| self.account_ui.sign_in_lapsed(state));
+                let (message, notice_key) = match lapsed {
+                    Some(lapsed) => (
+                        format!(
+                            "{name} is already in cagents, but {}. Choose Sign in again to use it.",
+                            match lapsed {
+                                SignInLapsed::SignedOut => "signed out",
+                                SignInLapsed::OtherLogin => "now signed in to a different login",
+                            }
+                        ),
+                        NoticeKey::AccountSignIn(existing),
+                    ),
+                    None => (
                         format!("That login is already added as {name}."),
-                    )
-                    .with_key(NoticeKey::SignIn(key)),
+                        NoticeKey::SignIn(key),
+                    ),
+                };
+                self.status = Some(
+                    TransientNotice::warning(Raised::asked_if(!login.recovered), message)
+                        .with_key(notice_key),
                 );
                 self.close_settled_sign_in(login.provider, &login.home)
             }
