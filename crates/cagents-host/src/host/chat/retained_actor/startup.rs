@@ -413,25 +413,31 @@ pub(in crate::host) fn release_abandoned_startups(
     host: &SharedHost,
     within: impl Fn(&std::path::Path) -> bool,
 ) -> Result<(), String> {
-    let failed: Vec<_> = {
+    let mut failed: Vec<_> = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         state
             .native_actor_startups
             .values()
             .filter(|pending| {
                 !pending.local
-                    && within(pending.working_directory())
                     && !state.chat_spawning.contains_key(&pending.source.id)
                     && !state.chats.contains_key(&pending.source.id)
             })
-            .map(|pending| pending.source.clone())
+            .map(|pending| {
+                (
+                    pending.source.clone(),
+                    pending.working_directory().to_owned(),
+                )
+            })
             .collect()
     };
+    // Outside the lock: `within` may read the disk.
+    failed.retain(|(_, directory)| within(directory));
     if failed.is_empty() {
         return Ok(());
     }
     let registry = crate::host::agent_execution::registry(host)?;
-    for source in failed {
+    for (source, _) in failed {
         let named = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             registry.agent_for_session(source.id)?.is_some()
