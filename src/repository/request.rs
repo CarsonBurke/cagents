@@ -780,7 +780,9 @@ mod tests {
         let requests = [
             (
                 commit(Some(ShownCheckout {
-                    head: HeadState::Detached { oid: oid.clone() },
+                    head: HeadState::Detached {
+                        oid: oid.as_str().to_owned(),
+                    },
                     operation: Some(OperationKind::Merge),
                 })),
                 commit(None),

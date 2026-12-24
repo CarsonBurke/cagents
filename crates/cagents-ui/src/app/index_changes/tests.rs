@@ -1,7 +1,7 @@
 use super::super::tests::{context_inspector_test_app, install_panel, source_control};
 use super::*;
 use crate::repository::{
-    HeadState, InProgressOperation, Oid, OperationKind, RepoPath, ShownCheckout, ShownStep,
+    HeadState, InProgressOperation, OperationKind, RepoPath, ShownCheckout, ShownStep,
 };
 
 fn selection(path: &str) -> Vec<PathSelection> {
@@ -175,9 +175,7 @@ fn an_amend_keeps_to_the_commit_its_message_was_written_for() {
 fn a_commit_and_a_continue_say_what_the_panel_showed() {
     let (mut app, key) = panel();
     let oid = "1111111111111111111111111111111111111111";
-    let detached = HeadState::Detached {
-        oid: Oid::parse_object(oid).unwrap(),
-    };
+    let detached = HeadState::Detached { oid: oid.into() };
     let source = app.sidebar_model.source_control.as_mut().unwrap();
     source.head = detached.clone();
     source.head_oid = Some(oid.into());

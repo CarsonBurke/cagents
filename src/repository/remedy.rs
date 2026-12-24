@@ -43,9 +43,12 @@ fn locked(lines: &[String]) -> Option<String> {
 }
 
 /// Whether Git prints `line` after saying what is locked: its advice, which
-/// ran to five lines before Git 2.54, or the refs a fetch or push went over.
+/// ran to five lines before Git 2.54, or its table of the refs a fetch or push
+/// went over.
 fn follows_lock(line: &str) -> bool {
-    let line = line.trim_start();
+    if line.contains(" -> ") && line.starts_with(' ') {
+        return true;
+    }
     [
         "Another git process seems to be running in this repository",
         "Lock may be held by process ",
@@ -182,6 +185,15 @@ mod tests {
                  Another git process seems to be running in this repository, or the lock file may be stale\n\
                  From /srv/demo\n \
                  ! a704f72..5a5c091  main       -> origin/main  (unable to update local ref)",
+                "/srv/demo/.git/refs/remotes/origin/main.lock",
+            ),
+            (
+                "error: cannot lock ref 'refs/remotes/origin/main': Unable to create \
+                 '/srv/demo/.git/refs/remotes/origin/main.lock': File exists.\n\
+                 From /srv/demo\n \
+                 ! b930408..8f0f455  main       -> origin/main  (unable to update local ref)\n   \
+                 b930408..8f0f455  other      -> origin/other\n \
+                 * [new branch]      zed        -> origin/zed",
                 "/srv/demo/.git/refs/remotes/origin/main.lock",
             ),
             (
