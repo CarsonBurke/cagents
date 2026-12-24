@@ -2913,7 +2913,7 @@ mod tests {
             dialog(&app)
                 .error
                 .as_ref()
-                .is_some_and(|error| error.message.contains("offline"))
+                .is_some_and(|error| error.message.contains("Offline"))
         );
         drop(app.update(Message::SubmitWorktree));
         drop(app.update(loaded(
