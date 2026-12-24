@@ -6365,9 +6365,13 @@ fn a_full_transcript_still_says_how_wide_its_terminal_was() {
             cell_height_px: 1,
         })
         .unwrap();
-    for line in 0..1000 {
-        writer.send(numbered_lines(line..line + 1)).unwrap();
+    // Recorded first, so what the writer skips below doesn't hold it.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fs::read(&path).unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the size was never recorded");
+        thread::sleep(Duration::from_millis(5));
     }
+    writer.send(numbered_lines(0..1000)).unwrap();
     writer.finish();
     let content = fs::read(&path).unwrap();
     let kept = content.strip_prefix(TRANSCRIPT_TRUNCATED_MARKER).unwrap();
