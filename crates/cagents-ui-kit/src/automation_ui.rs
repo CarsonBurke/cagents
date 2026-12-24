@@ -1467,9 +1467,10 @@ fn held_reason(
 ) -> Option<&'static str> {
     if automation.blocked.is_some() {
         Some(match cause {
-            // There is no session to close: the daemon settles this itself.
+            // It has no session to close, and only a restart proves that a
+            // command nobody heard from again has ended.
             Some(crate::automations::LifecycleCause::PrecheckInterrupted) => {
-                "cagents is still cleaning up after its first command"
+                "cagents can't tell whether its first command has ended. Restarting the computer clears this"
             }
             _ => "See to the run it is stopped at first",
         })
@@ -4485,7 +4486,10 @@ impl State {
                         if let Some(blocked) = &selected.blocked {
                             content = content.push(crate::design::body(blocked));
                             // It may be far down the history.
-                            if let Some(run) = blocking_run(selected) {
+                            if let Some(run) = blocking_run(selected).filter(|_| {
+                                cause
+                                    != Some(crate::automations::LifecycleCause::PrecheckInterrupted)
+                            }) {
                                 content =
                                     content.push(button("See the run", Action::Run(run), !busy));
                             }

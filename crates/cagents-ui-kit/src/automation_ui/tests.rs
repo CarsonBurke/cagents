@@ -5980,7 +5980,7 @@ fn an_automation_says_why_it_cannot_be_removed_and_how_it_goes_on_after_cleanup(
     held.blocked = Some("Its session could not be closed".into());
     assert!(held_reason(&held, None).unwrap().contains("stopped at"));
     let cleaning = held_reason(&held, Some(LifecycleCause::PrecheckInterrupted));
-    assert!(cleaning.unwrap().contains("cleaning up"));
+    assert!(cleaning.unwrap().contains("Restarting the computer"));
 
     let resumes = |blocked: bool, cause| {
         let mut paused = automation();
