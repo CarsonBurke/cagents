@@ -105,9 +105,104 @@ fn a_removed_worktree_comes_back_as_it_was() {
         fixture
             .restore(&snapshot)
             .unwrap_err()
-            .contains("exists already")
+            .contains("is a worktree already")
     );
     assert_eq!(text("kept"), "four\n");
+}
+
+/// Repositories set up new worktrees from this hook, and what it makes would
+/// be in the way of the person's own files.
+#[test]
+fn a_checkout_hook_and_whitespace_settings_change_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    std::fs::write(fixture.worktree.join("kept"), "trailing  \n\n\n").unwrap();
+    git(&fixture.worktree, &["add", "kept"]);
+    std::fs::write(fixture.worktree.join("kept"), "three\n").unwrap();
+    let before = fixture.status();
+    let snapshot = fixture.remove();
+    let hook = fixture.repository.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nmkdir -p new; echo hook >new/file; echo hook >kept; exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(&fixture.repository, &["config", "apply.whitespace", "fix"]);
+    fixture.restore(&snapshot).unwrap();
+    assert_eq!(fixture.status(), before);
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.join("new/file")).unwrap(),
+        "new\n"
+    );
+}
+
+/// The snapshot's commits stay whole, but its new files can't be read, so
+/// the worktree can be made and its unsaved work can't.
+#[test]
+fn a_failed_restore_leaves_nothing_in_the_way_of_the_next() {
+    let fixture = Fixture::new();
+    let snapshot = fixture.remove();
+    let resolve = |name: &str| {
+        read(
+            &fixture.repository,
+            &["rev-parse", name],
+            &CancellationToken::new(),
+        )
+        .unwrap()
+    };
+    let blob = resolve(&format!("{snapshot}^3:new/file"));
+    let object = fixture
+        .repository
+        .join(".git/objects")
+        .join(&blob[..2])
+        .join(&blob[2..]);
+    let aside = fixture.repository.join("aside");
+    std::fs::rename(&object, &aside).unwrap();
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(error.contains(&snapshot), "{error}");
+    std::fs::rename(&aside, &object).unwrap();
+    if fixture.worktree.exists() {
+        // Something of the person's was back already, so it stays, with the
+        // way to finish.
+        assert!(error.contains("stash apply --index"), "{error}");
+    } else {
+        fixture.restore(&snapshot).unwrap();
+        assert!(fixture.worktree.join("new/file").exists());
+    }
+}
+
+#[test]
+fn a_worktree_is_made_only_where_it_was() {
+    let fixture = Fixture::new();
+    let free = |path: &Path| {
+        ensure_free(
+            &fixture.repository,
+            path,
+            "refs/cagents/snapshots/1-abc",
+            &CancellationToken::new(),
+        )
+    };
+    let root = fixture.repository.parent().unwrap();
+    assert_eq!(free(&root.join("gone/below")), Ok(()));
+    let refused = |path: &Path, reason: &str| {
+        let error = free(path).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    };
+    refused(
+        &fixture.repository.join(".git/hooks/x"),
+        "no worktree belongs",
+    );
+    refused(&root.join("a\u{1b}[2J"), "no worktree belongs");
+    std::os::unix::fs::symlink(&fixture.repository, root.join("link")).unwrap();
+    refused(&root.join("link/x"), "now leads to");
+    refused(&root.join("project/../x"), "now leads to");
+    std::fs::create_dir(root.join("other")).unwrap();
+    refused(&root.join("other"), "exists already");
+    refused(&fixture.worktree, "is a worktree already");
+    std::fs::rename(&fixture.worktree, root.join("moved")).unwrap();
+    refused(&fixture.worktree, "worktree prune");
 }
 
 #[test]

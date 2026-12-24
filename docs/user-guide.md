@@ -1254,6 +1254,10 @@ cagents work snapshots                       # what earlier removals kept
 cagents work restore 1767225600000-0123456789ab  # bring one back
 ```
 
+The plan is bound to the content it judged. `--dry-run --json` returns its
+token, and `--token` makes the removal refuse if anything changed since that
+plan.
+
 ### Remove every landed worktree
 
 `cagents work rm --landed` clears a project's landed worktrees together:
@@ -1289,14 +1293,13 @@ path, with its staged, changed and new files; `cagents work snapshots` lists the
 names. It is on its branch again, which is made anew if it went too. If the branch
 has moved on or is checked out elsewhere, the worktree is on the commit it was on
 and on no branch. Nothing happens if something is at the path now. Ignored files,
-such as `.env`, aren't in a snapshot, and the snapshot stays. Only you can restore
-a worktree, not an agent.
+such as `.env`, aren't in a snapshot, and the snapshot stays. The repository's
+`post-checkout` hook doesn't run, since it could get in the way of your files.
+Only you can restore a worktree, not an agent.
 
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
 work into another worktree of the project, run `git stash apply --index REF` there,
-on the device it was taken on. The plan is bound to the content it judged.
-`--dry-run --json` returns its token, and `--token` makes the removal refuse if
-anything changed since that plan.
+on the device it was taken on.
 
 While a removal runs, no session can start inside the worktree. It is refused
 when a terminal, chat or agent works there, an automation run is in progress
