@@ -2244,8 +2244,9 @@ impl State {
                     Some(opener) => {
                         Some(Action::Page(page::Action::Dismiss(widget::Id::new(opener))))
                     }
-                    None if !page.busy_with_input() => Some(Action::Back),
-                    None => None,
+                    // Then the comment being written on a line, which is kept.
+                    None if page.comment_open() => Some(Action::Page(page::Action::CloseDraft)),
+                    None => Some(Action::Back),
                 },
                 Key::Character("c") => Some(Action::Page(page::Action::FocusComposer)),
                 _ => None,

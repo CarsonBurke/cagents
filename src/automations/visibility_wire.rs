@@ -85,6 +85,8 @@ struct BaselineFiring {
     skipped_occurrences: Option<SkippedOccurrences>,
     #[serde(skip)]
     account: Option<RunAccount>,
+    #[serde(skip)]
+    said: Option<String>,
 }
 
 fn baseline_visibility() -> Visibility {

@@ -32876,6 +32876,7 @@ fn a_switch_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
     let health = State::Unresponsive {
         since: std::time::SystemTime::UNIX_EPOCH,
         timeout: Duration::from_secs(30),
+        disk: false,
     };
     let (mut app, id) = live_codex_terminal_app();
     let _ = app.update(Message::ChatUi(Action::Switch(id)));

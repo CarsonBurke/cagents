@@ -246,8 +246,7 @@ fn checked_record(request: &RemovalRequest) -> Result<crate::repository::Worktre
 #[cfg(feature = "host")]
 fn cleanup_ref_storage_command(repository: &Path) -> crate::process::CommandSpec {
     crate::repository::RepositoryService::system("git")
-        .git_base(repository, false)
-        .args(["config", "--get", "extensions.refStorage"])
+        .git_read(repository, ["config", "--get", "extensions.refStorage"])
 }
 
 #[cfg(feature = "host")]

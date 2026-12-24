@@ -20,6 +20,11 @@
         checkout, which must be a throwaway one. scripts/land-pr and the main
         sentinel say a change to those cannot affect the lane, so it must not
         come to need one unseen
+  scripts/rust-ci warm LANE
+        start from the build output main's last run of LANE left, if there is any;
+        see scripts/warm_target.py. A run of main starts from nothing once a day
+  scripts/rust-ci keep LANE DIRECTORY
+        pack this run's build output into DIRECTORY for later ones
   scripts/rust-ci build LANE
   scripts/rust-ci test LANE
         what `mise run test:LANE` runs, in two steps and with this machine's
@@ -38,9 +43,11 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
 
   sha, lane      the commit checked out, and the lane
   result         `passed`, `failed` or `none`. `none` means the lane was not
-                 judged, as when setup failed, the job was cancelled, or the
+                 judged, as when setup failed, the job was cancelled, the
                  machine killed the compiler or linker or filled its disk
-                 while building: run it again, and blame no change
+                 while building, or the tests were stopped before any was seen
+                 to fail: run it again, and blame no change unless `stopped`
+                 names the same test twice
   step           the step that decided it: null, `setup`, `build`, `tests`,
                  or `lint` when only warnings failed the lane
   diagnostics    [{level, message, path, line}] from the compiler
@@ -51,6 +58,9 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
   skipped_tests  [{test, says}]: each test that passed without checking what it is
                  for, by what it printed, as when a tool it needs is missing.
                  The lane still passes, but a run of main fails on one
+  stopped        [{part, says, running}]: each part of the test step, by its
+                 log's name, that gave no answer: how it ended and in which
+                 harness, and the tests that had run there for over a minute
   hidden_scripts what `hide-scripts` took away and a failed lane's log names
 
 Only the lanes in LANES run here, and on main nowhere else. The rest need the
@@ -75,6 +85,7 @@ if SCRIPTS not in sys.path:
 sys.dont_write_bytecode = True
 import lane_manifest
 import script_reads
+import warm_target
 
 # Every push to main runs them all; a request names some.
 LANES = ("cli", "editor", "ui", "host")
@@ -103,6 +114,8 @@ HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
 LONGEST = {"host": "cagents_host"}
 # What makes Cargo start a test program through another.
 RUNNER = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
+# What stands in a part's log for a test program the other part runs.
+OTHER_PART = "rust-ci: runs in the other part of this lane"
 # The tests run in a unit of the user's own systemd manager, as the build gate
 # runs them. One moves a process between cgroups, which its user may do only
 # below a cgroup it holds.
@@ -152,7 +165,7 @@ def hide_scripts(root, lane):
     readers = script_reads.readers(root, "HEAD")
     tracked = git(root, "ls-files", "-z", "--", "scripts/").split("\0")
     # What this needs itself once the lane is planned is among the lanes' own.
-    own = {"scripts/rust-ci", "scripts/script_reads.py", *script_reads.LANE_SCRIPTS}
+    own = {"scripts/rust-ci", "scripts/script_reads.py", "scripts/warm_target.py", *script_reads.LANE_SCRIPTS}
     hidden = sorted(script for script in tracked if script and script not in own
                     and not land.affected(packages, script, readers) & reached)
     git(root, "sparse-checkout", "set", "--no-cone", "/*", *(f"!/{script}" for script in hidden))
@@ -291,16 +304,19 @@ def lane_environment(lane):
     """What the build gate gives a lane's tests: Clippy as the workspace's
     compiler, every core that memory allows, and nothing incremental, which a
     fresh machine could never reuse. Nothing here reads debug information, which
-    takes memory to compile and link. The crates are downloaded by now, so a
-    network fault cannot look like a build failure."""
+    takes memory to compile and link, and room in what a later run starts from.
+    Nothing built here ships, so its version doesn't name the commit: a build
+    script that read the commit would make each one compile the executables, and
+    all that depends on their packages, again. The crates are downloaded by now,
+    so a network fault cannot look like a build failure."""
     sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True).stdout.strip()
     driver = Path(sysroot, "bin/clippy-driver")
     if not os.access(driver, os.X_OK):
         raise Refused(f"{driver} is missing, so nothing would be linted")
     return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "CARGO_INCREMENTAL": "0", "CARGO_NET_OFFLINE": "true",
             "CARGO_BUILD_JOBS": str(min(len(os.sched_getaffinity(0)), JOBS.get(lane, os.cpu_count()))),
-            **({"CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0"} if lane in REQUESTED_LANES else {}),
-            "TMPDIR": str(TEMPORARY)}
+            "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",
+            "CAGENTS_BUILD_METADATA": "", "CAGENTS_BUILD_METADATA_SUPPLIED": "1", "TMPDIR": str(TEMPORARY)}
 
 
 def open_files():
@@ -328,7 +344,7 @@ def program(part, longest, command):
     """Becomes COMMAND, a test program as Cargo starts it, if PART of the lane
     has it: `longest` has the program LONGEST, and `others` every other."""
     if (Path(command[0]).name.rpartition("-")[0] == longest) != (part == "longest"):
-        print("rust-ci: runs in the other part of this lane", flush=True)
+        print(OTHER_PART, flush=True)
         return 0
     # Python ignores these, and Cargo's programs start with them as usual.
     for ignored in (signal.SIGPIPE, signal.SIGXFSZ):
@@ -376,6 +392,15 @@ WARNED = re.compile(r"^cargo-lane: \d+ warnings? from the workspace's crates", r
 # a compiler or linker killed for its memory, and a full disk. A line of source
 # the compiler quotes or suggests, after its number and a sign, may say the same.
 EXHAUSTED = re.compile(r"^(?!\s*\d*\s*[|~+-]).*(?:signal:? 9\b|No space left on device)", re.MULTILINE)
+
+
+# Cargo names each harness as it starts it, and a harness its slow tests.
+STARTED = re.compile(r"^ +Running .*\((?:\S*/)?(\S+?)(?:-[0-9a-f]{16})?\)$", re.MULTILINE)
+SLOW = re.compile(r"^test (\S.*) has been running for over \d+ seconds$", re.MULTILINE)
+ENDED = re.compile(r"^test (\S.*?)(?: - should panic)? \.\.\. (ok|FAILED|ignored)\b", re.MULTILINE)
+RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;", re.MULTILINE)
+# How much of the log of a part that was stopped the job's own log ends with.
+TAIL_LINES = 40
 
 
 # What a test prints when it passes without checking what it is for.
@@ -445,6 +470,29 @@ def judge(build, test, build_log, test_log):
     return ("failed" if test == CARGO_FAILED else "none"), "tests"
 
 
+def interrupted(log):
+    """The harness that was running when LOG ends, if one was, with its tests that
+    had failed and those that had run for over a minute without ending."""
+    started = STARTED.split(log)
+    # A test may run its own harness again for one test, and that prints a result too.
+    count = re.search(r"^running (\d+) tests?$", started[-1], re.MULTILINE)
+    if len(started) == 1 or OTHER_PART in started[-1] or count and any(
+            sum(map(int, result)) == int(count[1]) for result in RESULT.findall(started[-1])):
+        return None, [], []
+    results = dict(ENDED.findall(started[-1]))
+    return (started[-2], [test for test, result in results.items() if result == "FAILED"],
+            [test for test in SLOW.findall(started[-1]) if test not in results])
+
+
+def stopped(status, log):
+    """What to say of a part of the test step that left LOG and no answer from its tests."""
+    if not log.strip():
+        return "never started its tests"
+    harness = interrupted(log)[0]
+    says = ("was stopped before it ended, as at the step's time limit" if status is None else f"ended with status {status}")
+    return says + (f", in `{harness}`" if harness else "")
+
+
 def missed_scripts(hidden, log):
     """The scripts taken out of the checkout that LOG names or could not import."""
     return [script for script in hidden
@@ -455,11 +503,23 @@ def verdict(sha, lane, out):
     parts = ["test", "test-others"] if lane in LONGEST else ["test"]
     build_log, test_logs = read(out / "build.log"), [read(out / f"{part}.log") for part in parts]
     test_log = "\n".join(test_logs)
-    result, step = judge(ended(out, "build"), worst([ended(out, part) for part in parts]), build_log, test_log)
+    build, statuses = ended(out, "build"), [ended(out, part) for part in parts]
+    result, step = judge(build, worst(statuses), build_log, test_log)
     # Cargo's closing list pairs only with the results in its own log.
     tests, targets = (sum(found, []) for found in zip(*map(failures, test_logs)))
+    judged = [judge(build, status, build_log, log) for status, log in zip(statuses, test_logs)]
+    unanswered = [(part, status, log) for part, status, log, found in zip(parts, statuses, test_logs, judged)
+                  if found == ("none", "tests")]
+    tests += [{"target": None, "test": test} for _, _, log in unanswered for test in interrupted(log)[1]]
+    # What failed in one part is the code's failure, whatever stopped the rest.
+    if (result, step) == ("none", "tests"):
+        if tests or targets:
+            result = "failed"
+        elif ("failed", "lint") in judged:
+            result, step = "failed", "lint"
     return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log),
             "failed_tests": tests, "failed_targets": targets, "skipped_tests": skips(test_log),
+            "stopped": [{"part": part, "says": stopped(status, log), "running": interrupted(log)[2]} for part, status, log in unanswered],
             "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log)
             if result == "failed" else []}
 
@@ -472,6 +532,9 @@ def summary(found):
               for entry in found["failed_tests"]]
     named = {entry["target"] for entry in found["failed_tests"]}
     lines += [f"- harness `{target}`" for target in found["failed_targets"] if target not in named]
+    for entry in found["stopped"]:
+        lines += [f"- `{entry['part']}` {entry['says']}",
+                  *(f"  - `{test}` had been running for over a minute" for test in entry["running"])]
     lines += [f"- skipped `{entry['test']}`, which nothing else runs, so main's run fails: {entry['says']}"
               for entry in found["skipped_tests"]]
     lines += [f"- the log names `{script}`, which this checkout lacks because the lane was not known to use it; if a "
@@ -482,13 +545,15 @@ def summary(found):
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "hide-scripts", "build", "test", "verdict"):
+    for name in ("plan", "hide-scripts", "warm", "keep", "build", "test", "verdict"):
         command = commands.add_parser(name)
         command.add_argument("lane", choices=LANES)
         if name == "plan":
             command.add_argument("--event", required=True)
             command.add_argument("--lanes", default="")
             command.add_argument("--sha", default="")
+        if name == "keep":
+            command.add_argument("directory", type=Path)
     command = commands.add_parser("request")
     command.add_argument("target")
     command.add_argument("--lanes", default=",".join(REQUESTED_LANES))
@@ -514,6 +579,13 @@ def main(arguments=None):
             (out / "hidden-scripts").write_text("".join(f"{script}\n" for script in hidden))
             print(f"took {len(hidden)} scripts this lane is not known to use out of the checkout")
             return 0
+        if options.command == "warm":
+            print(warm_target.start(ROOT, ROOT / "target", out / "warm.json", options.lane, warm_target.GitHub(REPOSITORY),
+                                    renews=os.environ["GITHUB_EVENT_NAME"] == "push"))
+            return 0
+        if options.command == "keep":
+            print(warm_target.keep(ROOT / "target", out / "warm.json", options.directory, git(ROOT, "rev-parse", "HEAD").strip()))
+            return 0
         if options.command == "build":
             # Warnings show here and fail the test step, so the tests still run.
             command = [*lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
@@ -536,6 +608,10 @@ def main(arguments=None):
             return run(command, out / "test.log", environment)
         found = verdict(git(ROOT, "rev-parse", "HEAD").strip(), options.lane, out)
         (out / "verdict.json").write_text(json.dumps(found, indent=2) + "\n")
+        # Only its artifact may have these: the job's log gets a part's output once it ends.
+        for entry in found["stopped"]:
+            print(f"The end of {entry['part']}.log:")
+            print("\n".join(read(out / f"{entry['part']}.log").splitlines()[-TAIL_LINES:]))
         print(json.dumps(found))
         if os.environ.get("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as page:

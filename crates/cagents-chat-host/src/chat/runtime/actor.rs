@@ -2920,28 +2920,20 @@ impl Actor {
     }
 
     pub(super) fn account_projection(&mut self, state: &mut Snapshot) -> bool {
-        // Only metadata is resident independently of the disk-backed window.
-        let items = std::mem::take(&mut state.items);
-        let child_items: Vec<_> = state
-            .subagents
-            .iter_mut()
-            .map(|agent| std::mem::take(&mut agent.items))
-            .collect();
-        // Owned edit summaries have their own item/byte budgets; they do not
-        // count toward the provider's request/model identity budget.
-        let file_changes = std::mem::take(&mut state.file_changes);
-        let mut counter = ByteCounter(0);
-        let _ = serde_json::to_writer(&mut counter, state);
-        state.file_changes = file_changes;
-        state.items = items;
-        for (agent, items) in state.subagents.iter_mut().zip(child_items) {
-            agent.items = items;
+        self.retained = presentation_bytes(state);
+        if self.retained > STATE_LIMIT && trim_presentation(state, self.retained - TRIMMED_STATE) {
+            let trimmed = presentation_bytes(state);
+            tracing::warn!(
+                bytes = self.retained,
+                trimmed,
+                "Shortened a chat's refused calls and queue preview"
+            );
+            self.retained = trimmed;
         }
         let error_changed = self.published_error != state.error;
         if error_changed {
             self.published_error.clone_from(&state.error);
         }
-        self.retained = counter.0;
         state.generation = state.generation.saturating_add(1);
         self.dirty = true;
         error_changed
@@ -3145,5 +3137,108 @@ impl Actor {
             self.idle_frame_buffer_capacity
                 .store(self.output.capacity(), Ordering::Release);
         }
+    }
+}
+
+/// What trimming aims for. It counts text before encoding, which can come to a
+/// little more, and leaves room for what follows.
+const TRIMMED_STATE: usize = STATE_LIMIT - 64 * 1024;
+
+/// How much a chat keeps in memory besides its transcript, which is on disk.
+fn presentation_bytes(state: &mut Snapshot) -> usize {
+    let items = std::mem::take(&mut state.items);
+    let child_items: Vec<_> = state
+        .subagents
+        .iter_mut()
+        .map(|agent| std::mem::take(&mut agent.items))
+        .collect();
+    // Owned edit summaries have their own item/byte budgets; they do not
+    // count toward the provider's request/model identity budget.
+    let file_changes = std::mem::take(&mut state.file_changes);
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, &*state);
+    state.file_changes = file_changes;
+    state.items = items;
+    for (agent, items) in state.subagents.iter_mut().zip(child_items) {
+        agent.items = items;
+    }
+    counter.0
+}
+
+/// Drops at least `excess` bytes of what a chat can do without, if it has that
+/// much, and says whether it dropped any: first the inputs of refused calls,
+/// oldest first, then the ends of long queued messages. The adapter keeps the
+/// messages themselves.
+fn trim_presentation(state: &mut Snapshot, excess: usize) -> bool {
+    const QUEUED_BYTES: usize = 1024;
+    let mut dropped = 0;
+    for denial in &mut state.permission_denials {
+        if dropped >= excess {
+            return true;
+        }
+        dropped += denial.tool_input.take().map_or(0, |input| input.len());
+    }
+    for message in state.queued_messages.iter_mut().rev() {
+        if dropped >= excess {
+            break;
+        }
+        if message.text.len() > QUEUED_BYTES {
+            let end = message.text.floor_char_boundary(QUEUED_BYTES);
+            let before = message.text.len();
+            message.text.truncate(end);
+            message.text.push_str("\n[Queue preview truncated]");
+            dropped += before.saturating_sub(message.text.len());
+            message.editable = false;
+        }
+    }
+    dropped > 0
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+    use crate::chat::{PermissionDenial, QueuedMessage};
+
+    #[test]
+    fn a_chat_with_many_refused_calls_and_queued_messages_stays_within_its_limit() {
+        let input = |byte: &str| Some(byte.repeat(PermissionDenial::INPUT_LIMIT));
+        let mut state = Snapshot {
+            permission_denials: (0..PermissionDenial::LIMIT)
+                .map(|index| PermissionDenial {
+                    tool_use_id: format!("call-{index}"),
+                    tool_name: "Write".into(),
+                    tool_input: input("x"),
+                    reason: "Not allowed".into(),
+                    reason_type: None,
+                    agent_id: None,
+                })
+                .collect(),
+            ..Snapshot::default()
+        };
+        let excess = presentation_bytes(&mut state) - TRIMMED_STATE;
+        assert!(trim_presentation(&mut state, excess));
+        assert!(presentation_bytes(&mut state) <= STATE_LIMIT);
+        // Every refusal is still listed, and the newest can be tried again.
+        assert_eq!(state.permission_denials.len(), PermissionDenial::LIMIT);
+        assert!(state.permission_denials[0].tool_input.is_none());
+        assert_eq!(
+            state.permission_denials.last().unwrap().tool_input,
+            input("x")
+        );
+
+        state.queued_messages = (0..QueuedMessage::LIMIT)
+            .map(|index| {
+                QueuedMessage::new(format!("{index}"), "y".repeat(QueuedMessage::PREVIEW_BYTES))
+            })
+            .collect();
+        let excess = presentation_bytes(&mut state) - TRIMMED_STATE;
+        assert!(trim_presentation(&mut state, excess));
+        assert!(presentation_bytes(&mut state) <= STATE_LIMIT);
+        assert_eq!(state.queued_messages.len(), QueuedMessage::LIMIT);
+        // What runs next is still whole; a shortened one can't be edited.
+        assert!(state.queued_messages[0].editable);
+        assert!(!state.queued_messages.last().unwrap().editable);
+
+        assert!(!trim_presentation(&mut Snapshot::default(), 1));
     }
 }
