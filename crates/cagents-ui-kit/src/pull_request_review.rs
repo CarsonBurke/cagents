@@ -379,10 +379,13 @@ pub enum Action {
     ToggleViewedAndAdvance,
     ViewedApplied {
         sending: u64,
+        /// The pull request the marks are on, which may have been left.
+        number: u64,
         results: Vec<(RepoPath, bool, ViewedOutcome)>,
     },
     ViewedBatchSummary {
         sending: u64,
+        number: u64,
         shortfall: ViewedShortfall,
         total: usize,
     },
@@ -460,6 +463,9 @@ pub enum Effect {
     Steward(crate::steward_ui::Command),
     /// Put what the person wrote about it in an agent's chat.
     AskAgent(AgentAsk),
+    /// Say that viewed marks on a pull request the person has left were
+    /// refused.
+    MarksRefused(String),
 }
 
 /// What a person has to say to an agent about a pull request.
@@ -1573,6 +1579,9 @@ pub struct AppliedRepositoryEffects {
     pub steward: Option<crate::steward_ui::Command>,
     /// What the person wants to ask an agent, if anything (last wins).
     pub ask_agent: Option<AgentAsk>,
+    /// Which viewed marks were refused after the person left, if any (last
+    /// wins).
+    pub marks_refused: Option<String>,
 }
 
 impl State {
@@ -1600,6 +1609,7 @@ impl State {
             merge: None,
             steward: None,
             ask_agent: None,
+            marks_refused: None,
         };
         for effect in self.take_effects() {
             match effect {
@@ -1635,6 +1645,7 @@ impl State {
                 Effect::Merge(asked) => applied.merge = Some(asked),
                 Effect::Steward(command) => applied.steward = Some(command),
                 Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
+                Effect::MarksRefused(said) => applied.marks_refused = Some(said),
             }
         }
         applied
@@ -2118,16 +2129,25 @@ impl State {
                 }
                 task
             }
-            Action::ViewedApplied { sending, results } => {
-                self.viewed_applied(sending, results);
+            Action::ViewedApplied {
+                sending,
+                number,
+                results,
+            } => {
+                self.viewed_applied(sending, number, results);
                 ActionTask::none()
             }
             Action::ViewedBatchSummary {
                 sending,
+                number,
                 shortfall,
                 total,
             } => {
-                if sending == self.viewed.id() && !shortfall.is_empty() {
+                if sending != self.viewed.id() {
+                    if shortfall.refused > 0 {
+                        self.refused_after_leaving(number, &shortfall.summary(total));
+                    }
+                } else if !shortfall.is_empty() {
                     // One summary for the whole operation, replacing the
                     // notices of its batches.
                     self.notice = Some(shortfall.summary(total));
@@ -5617,6 +5637,10 @@ pub mod test_support {
         state.viewed.settle(&results);
         Action::ViewedApplied {
             sending: state.viewed.id(),
+            number: state
+                .target
+                .as_ref()
+                .map_or(1, |target| target.pull_request.number),
             results,
         }
     }

@@ -1251,7 +1251,8 @@ judges what removal would lose:
 
 - **Landed**: the commits and any uncommitted changes are already in the
   default branch, or the branch's merged pull request is at this exact commit.
-  Squash and rebase merges count. The branch may be deleted too.
+  Squash and rebase merges count. The branch may be deleted too, unless it is
+  the default branch, which always stays.
 - **Commits kept**: nothing uncommitted would be lost, and a branch or tag
   still holds the commits.
 - **Unsaved**: changes that are in no landing target, or commits that no

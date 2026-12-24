@@ -274,3 +274,11 @@ the focused control to it.
 Cmd+Left and Cmd+Right moved by one character and Cmd+Backspace deleted one.
 Command and a sideways arrow now go to the ends of the text, and Command with
 Backspace or Delete deletes up to them, as iced's own `text_input` does.
+
+# A button with no content layout raises no overlay
+
+`Button::overlay` unwrapped its content's layout, although `Button::draw`
+already returns when there is none. A layout made for another widget now costs
+the overlay for that frame instead of the application. The known cause is
+fixed in `vendor/iced-runtime/README.cagents.md`, "An overlay is drawn with its
+own layout".

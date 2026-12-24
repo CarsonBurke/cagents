@@ -21226,3 +21226,18 @@ fn attention_decisions_bar_shows_count_refresh_and_holds_height_under_hover() {
         names(&state)
     );
 }
+
+#[test]
+fn paths_told_apart_by_their_ends_compare_as_paths_do() {
+    let paths = [
+        "/", "/..", "a", "/a", "/a/", "/a/.", "/a//.//", "/a/..", "/a/b", "/a//b", "/a/./b",
+        "/a/b/", "/a/b/.", "/a/ab", "/a/b.", "/a/b/..", "/ab", "/a/.b", "b", "",
+    ]
+    .map(std::path::Path::new);
+    for path in paths {
+        let is_path = super::same_path_as(path);
+        for other in paths {
+            assert_eq!(is_path(other), other == path, "{other:?} and {path:?}");
+        }
+    }
+}
