@@ -81,7 +81,7 @@ wayland-client and wayland-backend:
 
 ```sh
 cp Cargo.lock vendor/smithay-clipboard/Cargo.lock
-scripts/cargo-gate test --manifest-path vendor/smithay-clipboard/Cargo.toml
+CAGENTS_LINT_TESTS=0 scripts/cargo-gate test --manifest-path vendor/smithay-clipboard/Cargo.toml
 ```
 
 Cargo cannot run them with `-p smithay-clipboard` from the parent workspace,
