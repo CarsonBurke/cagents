@@ -21,7 +21,7 @@ use cosmic::{
 
 use crate::{
     agent::Provider,
-    candidates::{Candidate, CandidateId},
+    candidates::{Candidate, CandidateId, steward::Mode},
     design::{self, Tone, space},
     model::{CardId, ChannelId, ProjectId, ProjectKind, WorktreeId},
     settings::PullRequestFilter,
@@ -426,6 +426,8 @@ pub struct State {
     /// Whether the window does not offer candidates, so the view neither
     /// switches to them nor mentions them.
     hides_candidates: bool,
+    /// Whether the daemon keeps a steward queue to put a checkout's work on.
+    steward_queue: bool,
     entries: Vec<Entry>,
     /// The projects revision, query and pull request filter the entries
     /// were listed from.
@@ -469,6 +471,12 @@ impl State {
     /// Whether the window offers candidates, which the view switches to.
     pub fn offer_candidates(&mut self, offered: bool) {
         self.hides_candidates = !offered;
+    }
+
+    /// Whether the daemon keeps a steward queue, which a worktree's menu then
+    /// offers to put its work on.
+    pub fn offer_steward_queue(&mut self, offered: bool) {
+        self.steward_queue = offered;
     }
 
     /// Forgets the view when the pane closes, its filter with it, as the
@@ -2073,6 +2081,21 @@ impl<'a> View<'a> {
             }
             items.push(self.reveal_item(command(ProjectCommand::Reveal)));
             items.extend(self.editor_items(command));
+            // The main checkout is where work lands, not work to take further.
+            if git && !primary && self.state.steward_queue {
+                items.push(design::horizontal_rule());
+                for mode in [Mode::Soft, Mode::Merge] {
+                    items.push(
+                        popover_item(
+                            crate::steward_ui::mode_icon(mode).handle(),
+                            mode.label(),
+                            crate::steward_ui::mode_detail(mode),
+                            command(ProjectCommand::Steward(mode)),
+                        )
+                        .into(),
+                    );
+                }
+            }
             if git {
                 items.push(design::horizontal_rule());
                 let refusal = if primary {

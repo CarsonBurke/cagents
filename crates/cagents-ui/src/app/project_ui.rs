@@ -1776,6 +1776,14 @@ impl Cagents {
                     ProjectCommand::OpenEditor(editor_id) => {
                         return self.launch_editor(target.path, None, &editor_id);
                     }
+                    ProjectCommand::Steward(mode) => {
+                        return self.steward_worktree(
+                            target.repository,
+                            target.path,
+                            target.label,
+                            mode,
+                        );
+                    }
                     ProjectCommand::Delete => {
                         return self.ask_worktree_deletion(target);
                     }
