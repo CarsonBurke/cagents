@@ -2452,6 +2452,7 @@ mod tests {
             assert_eq!(runtime.rejoin, Rejoin::Rejoining);
             let stopped = runtime.stopped(false, false);
             assert_eq!(stopped.primary, None, "nothing to press");
+            assert!(runtime.says_reconnecting(), "nothing else repeats it");
             assert!(
                 stopped.guidance.starts_with("Reconnecting to this chat."),
                 "{}",
@@ -2480,6 +2481,7 @@ mod tests {
         refuse(&mut app, still_lost, chat::Recovery::Retry);
         let runtime = chat_runtime(&app, still_lost);
         assert_eq!(runtime.rejoin, Rejoin::Following);
+        assert!(!runtime.says_reconnecting());
         assert_eq!(
             runtime.stopped(false, false).primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
