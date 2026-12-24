@@ -5067,7 +5067,26 @@ fn a_same_boot_claude_actor_killed_without_retirement_closes_once_nothing_surviv
         assert!(!retained_actor::settle_lost_helpers(&host));
         assert!(host.lock().unwrap().chats.is_empty());
         assert!(window.is_closed());
-        // The conversation starts again where it was.
+        // The conversation starts again where it was, from what the provider
+        // saved of it.
+        let saved = root.join("home/.claude/projects").join(
+            confirmed
+                .launch
+                .recipe
+                .working_directory
+                .to_str()
+                .unwrap()
+                .replace(|character: char| !character.is_ascii_alphanumeric(), "-"),
+        );
+        fs::create_dir_all(&saved).unwrap();
+        fs::write(
+            saved.join(format!(
+                "{}.jsonl",
+                confirmed.launch.session_id.as_deref().unwrap()
+            )),
+            "{}\n",
+        )
+        .unwrap();
         let ServerResponse::ChatResumePrepared { session } = process(
             &host,
             0,
