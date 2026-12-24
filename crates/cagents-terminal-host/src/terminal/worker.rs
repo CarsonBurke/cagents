@@ -3275,8 +3275,9 @@ fn map_mouse_button(button: MouseButton) -> mouse::Button {
         MouseButton::Left => mouse::Button::Left,
         MouseButton::Right => mouse::Button::Right,
         MouseButton::Middle => mouse::Button::Middle,
-        MouseButton::Back => mouse::Button::Four,
-        MouseButton::Forward => mouse::Button::Five,
+        // X11 numbers the side buttons after the four wheel directions.
+        MouseButton::Back => mouse::Button::Eight,
+        MouseButton::Forward => mouse::Button::Nine,
         MouseButton::WheelUp => mouse::Button::Four,
         MouseButton::WheelDown => mouse::Button::Five,
         MouseButton::Other(number) => match number {

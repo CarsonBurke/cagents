@@ -6082,6 +6082,65 @@ fn a_held_mouse_button_is_released_where_it_was_pressed_before_a_handoff() {
     worker.run();
 }
 
+/// The bytes a program reads for each report, in the mode that follows drags
+/// (1002) and the one that also follows a pointer with no button held (1003).
+#[test]
+fn a_drag_and_the_side_buttons_reach_the_program_as_what_they_are() {
+    let report = |mode: &[u8], action, button, held| {
+        let (mut worker, _) = capture_worker();
+        worker.test_write_budget = Some(0);
+        worker.terminal.vt_write(mode);
+        worker.handle_command(Command::Mouse(MouseInput {
+            action,
+            button,
+            modifiers: KeyModifiers::default(),
+            x: 25.0,
+            y: 45.0,
+            screen_width: 800,
+            screen_height: 600,
+            cell_width: 10,
+            cell_height: 20,
+            any_button_pressed: held,
+        }));
+        let bytes = worker.pending_input.front().to_vec();
+        if !bytes.is_empty() {
+            worker.pending_input.consume(bytes.len());
+        }
+        worker.run();
+        String::from_utf8(bytes).unwrap()
+    };
+    let drags = b"\x1b[?1002h\x1b[?1006h";
+    let motion = b"\x1b[?1003h\x1b[?1006h";
+    for mode in [drags, motion] {
+        for (button, expected) in [
+            (MouseButton::Left, "\x1b[<32;3;3M"),
+            (MouseButton::Middle, "\x1b[<33;3;3M"),
+            (MouseButton::Right, "\x1b[<34;3;3M"),
+        ] {
+            assert_eq!(
+                report(mode, MouseAction::Motion, Some(button), true),
+                expected
+            );
+        }
+    }
+    assert_eq!(report(drags, MouseAction::Motion, None, false), "");
+    assert_eq!(
+        report(motion, MouseAction::Motion, None, false),
+        "\x1b[<35;3;3M"
+    );
+    for (button, expected) in [
+        (MouseButton::Back, "\x1b[<128;3;3M"),
+        (MouseButton::Forward, "\x1b[<129;3;3M"),
+        (MouseButton::WheelUp, "\x1b[<64;3;3M"),
+        (MouseButton::WheelDown, "\x1b[<65;3;3M"),
+    ] {
+        assert_eq!(
+            report(motion, MouseAction::Press, Some(button), true),
+            expected
+        );
+    }
+}
+
 #[test]
 fn a_press_still_queued_keeps_its_hold_and_the_refusal_names_the_terminal() {
     let (mut worker, _) = capture_worker();
