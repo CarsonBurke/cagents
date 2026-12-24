@@ -783,7 +783,8 @@ mod tests {
         let late = presenters.settle(&snapshot, |_| true, now + CONFIRMATION);
         assert_eq!(late.reclaimed, std::slice::from_ref(&lost));
         assert_eq!(presenters.elected(), None);
-        assert_eq!(presenters.deadline(), None);
+        // Nothing waits for it any more but the end of its grace.
+        assert_eq!(presenters.deadline(), Some(now + CONFIRMATION + DROPPED));
 
         // This desktop can't show it either, and then the window answers.
         offer(&mut presenters, LAPTOP, now);
