@@ -616,7 +616,7 @@ pub enum Message {
     ReviewRequests(pull_request_review::request_ui::monitor::Action),
     Notification(notification_ui::Action),
     StartupWindowOpened,
-    Snapshot(CardId, Result<RepositorySnapshot, String>),
+    Snapshot(CardId, Box<Result<RepositorySnapshot, String>>),
     Mutation(CardId, Result<MutationOutcome, String>),
     /// A Continue or Skip, with the draft it was submitted with.
     Stepped(CardId, String, Result<MutationOutcome, String>),
