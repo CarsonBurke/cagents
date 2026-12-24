@@ -583,14 +583,14 @@ impl State {
     }
 
     /// Follows `event` in the selected patch, whose file a copy names from
-    /// `folder`.
+    /// `place`.
     pub(super) fn update_patch(
         &mut self,
         event: patch_view::Event,
-        folder: &Path,
+        place: &patch_view::Place,
     ) -> Task<Message> {
         match self.models.get(self.patch_index) {
-            Some(model) => model.update(&mut self.patch_view, event, folder),
+            Some(model) => model.update(&mut self.patch_view, event, place),
             None => Task::none(),
         }
     }
@@ -598,8 +598,7 @@ impl State {
     /// The lines selected in the shown patch as the beginning of a message
     /// about them.
     pub(super) fn quote(&self, folder: &Path) -> Option<String> {
-        self.model()?
-            .quote(&self.patch_view, folder, "a reported edit")
+        self.model()?.quote(&self.patch_view, folder)
     }
 
     /// The selected patch, read as rows.
@@ -637,6 +636,12 @@ fn prepare_page(
                 (patch.diff.len() <= CachedItem::HIGHLIGHT_LIMIT).then_some(theme),
             )
             .of_kind(patch.kind.clone())
+            .cut(patch.offset.saturating_add(patch.diff.len()) < patch.total_bytes)
+            .unpatchable(
+                (patch.kind == chat::ChangeKind::Added
+                    && patch.status != chat::ToolStatus::Succeeded)
+                    .then_some(request_card::MAY_EXIST),
+            )
         })
         .collect()
 }
@@ -1162,7 +1167,8 @@ impl Runtime {
                                         wrap: false,
                                         theme: self.syntax_theme,
                                         sides: patch_view::Sides::Change,
-                                        asks: true,
+                                        asks: self.quotable.get(),
+                                        place: self.patch_place(),
                                     },
                                     move |event| action(Action::ChangePatchView(target, event)),
                                 )

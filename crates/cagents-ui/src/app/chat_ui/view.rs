@@ -3545,6 +3545,12 @@ impl Cagents {
                     }]
                 };
                 runtime.show_agents_beside(self.inspector_lists_agents(card));
+                if runtime.may_show_patches() {
+                    runtime.show_patches_of(
+                        self.worktree_scope_for(runtime.working_directory()),
+                        self.takes_messages(card),
+                    );
+                }
                 let view = runtime.view_with_resets(
                     self.chat_auth_recovery(runtime),
                     self.chat_pane_transition(card),

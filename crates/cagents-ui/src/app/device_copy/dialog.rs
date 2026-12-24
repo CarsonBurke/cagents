@@ -138,12 +138,13 @@ impl Cagents {
         event: patch_view::Event,
     ) -> Task<Message> {
         match self.device_ui.comparison.as_mut() {
-            // Named in full, as the dialog names it.
+            // Named in full, as the dialog names it. The file is in no
+            // worktree here.
             Some(Comparison {
                 prepared: Some(Prepared::Patch { model, .. }),
                 view,
                 ..
-            }) => model.update(view, event, Path::new("")),
+            }) => model.update(view, event, &patch_view::Place::default()),
             _ => Task::none(),
         }
     }

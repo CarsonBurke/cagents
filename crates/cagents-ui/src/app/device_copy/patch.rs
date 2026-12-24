@@ -141,6 +141,7 @@ impl Prepared {
                         theme,
                         sides,
                         asks: false,
+                        place: patch_view::Place::default(),
                     },
                     on_event,
                 )

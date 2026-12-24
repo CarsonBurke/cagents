@@ -1293,7 +1293,13 @@ impl<'a, Message: 'a> Body<'a, Message> {
             // opened on when that isn't in it.
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                 let by_key = std::mem::take(&mut state.menu_by_key);
-                let selection = self.document.selection().filter(|_| by_key);
+                // Without a caret, nobody sees where a click left it.
+                let has_caret = self.document.has_caret();
+                let unseen = |selection: &Selection| selection.is_empty() && !has_caret;
+                let selection = self
+                    .document
+                    .selection()
+                    .filter(|selection| by_key && !unseen(selection));
                 let place = if let Some(selection) = selection {
                     // Opened by a key, it is for the selection or the caret's
                     // line, wherever the menu found room.
@@ -1311,6 +1317,9 @@ impl<'a, Message: 'a> Body<'a, Message> {
                         .filter(|place| place.level)
                 };
                 let Some(place) = place else {
+                    if self.document.selection().as_ref().is_some_and(unseen) {
+                        self.document.select(None);
+                    }
                     return;
                 };
                 let at = At {

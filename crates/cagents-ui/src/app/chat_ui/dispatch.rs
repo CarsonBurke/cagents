@@ -2397,16 +2397,16 @@ impl Cagents {
             }
             Action::ChangePatchView(target, event) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    let folder = runtime.working_directory().to_owned();
+                    let place = runtime.patch_place();
                     if event
                         == patch_view::Event::Text(repository_widget::DiffTextCommand::AskAgent)
                     {
-                        return match runtime.changes.quote(&folder) {
+                        return match runtime.changes.quote(&place.folder) {
                             Some(quote) => self.quote_in_chat(target, quote),
                             None => Task::none(),
                         };
                     }
-                    return runtime.changes.update_patch(event, &folder);
+                    return runtime.changes.update_patch(event, &place);
                 }
             }
             Action::ChangesRecoloured(target, id, models, theme) => {
@@ -4377,10 +4377,10 @@ impl Cagents {
             }
             Action::RequestFile(target, serial, file, event) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    let folder = runtime.working_directory().to_owned();
+                    let place = runtime.patch_place();
                     return runtime
                         .request_cards
-                        .change_file(serial, file, event, &folder);
+                        .change_file(serial, file, event, &place);
                 }
             }
             Action::RequestEndSeen(target, serial) => {
