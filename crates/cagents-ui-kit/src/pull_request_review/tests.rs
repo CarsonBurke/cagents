@@ -2644,7 +2644,10 @@ fn a_file_changed_since_it_was_viewed_says_so_until_marked_again() {
 
     // Refused, it is still to be looked at again.
     for (outcome, notice) in [
-        (ViewedOutcome::NotApplied("GitHub refused.".into()), one),
+        (
+            ViewedOutcome::NotApplied("GitHub refused.".into()),
+            one.clone(),
+        ),
         (ViewedOutcome::Applied, None),
     ] {
         drop(state.update(Action::ToggleViewed(path("b.rs"))));
@@ -2655,7 +2658,7 @@ fn a_file_changed_since_it_was_viewed_says_so_until_marked_again() {
         assert_eq!(state.updated_notice(), notice);
     }
     drop(state.update(Action::ToggleViewed(path("b.rs"))));
-    assert_eq!(state.updated_notice(), None, "taken back by hand");
+    assert_eq!(state.updated_notice(), one, "taken back by hand");
 
     let range = state.range.clone().unwrap();
     state.read_marks(&[changed("b.rs"), changed("c.rs")], &range);

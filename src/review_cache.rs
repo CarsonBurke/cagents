@@ -154,6 +154,9 @@ pub struct Snapshot {
     /// What `viewer` saw of each file marked viewed, for a later comparison.
     #[serde(default)]
     pub viewed_at: Vec<ViewedAt>,
+    /// Files that changed since `viewer` marked them viewed.
+    #[serde(default)]
+    pub updated: BTreeSet<RepoPath>,
     pub selected: Option<RepoPath>,
     #[serde(default)]
     pub drafts: Option<Drafts>,
@@ -228,7 +231,11 @@ impl Snapshot {
             return Err("Invalid cached pull request identity or range".into());
         }
         let paths: BTreeSet<_> = self.files.iter().map(|file| &file.entry.path).collect();
-        if self.unknown_paths.iter().any(|path| !paths.contains(path))
+        if self
+            .unknown_paths
+            .iter()
+            .chain(&self.updated)
+            .any(|path| !paths.contains(path))
             || paths.len() != self.files.len()
             || self
                 .selected
@@ -278,6 +285,7 @@ pub fn fixture() -> Snapshot {
         },
         unknown_paths: BTreeSet::new(),
         viewed_at: Vec::new(),
+        updated: BTreeSet::new(),
         drafts: None,
         drafts_changed: false,
         drafts_owner: None,

@@ -1323,7 +1323,7 @@ fn commit_only_paths_open_read_only_and_keep_rename_identity_for_retry() {
 /// comparison every device's cagents knows.
 #[test]
 fn a_comparison_since_viewed_takes_comments_on_new_lines_only() {
-    use pull_request_review::{Action, test_support as review_support};
+    use crate::pull_request_review::{Action, test_support as review_support};
     let card = CardId::new();
     let (mut runtime, _) = diff_runtime(card);
     let (mut review, _) = review_support::state();
@@ -1358,6 +1358,29 @@ fn a_comparison_since_viewed_takes_comments_on_new_lines_only() {
         [false, false],
         "an earlier version's lines aren't the pull request's any more"
     );
+
+    // So a comment being written on one stands above an earlier version.
+    drop(review.update(Action::SelectFile(RepoPath::parse("a.rs").unwrap())));
+    let begin = review.review_action(crate::pull_request_review::discussion_ui::Action::Begin(
+        crate::pull_request_review::discussion::Anchor {
+            path: "a.rs".into(),
+            side: crate::github::ReviewDiffSide::Right,
+            start_line: 1,
+            line: 1,
+        },
+    ));
+    drop(review.update(begin));
+    for (basis, above) in [(range.basis(), false), (since(&fixture_oid(3)), true)] {
+        drop(runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: RepoPath::parse("a.rs").unwrap(),
+            old_path: None,
+            basis,
+        }));
+        let context = DiffReviewContext::new(card, &runtime, &review, "a.rs", &model);
+        assert_eq!(context.has_annotation(None, Some(1)), !above);
+        assert_eq!(context.has_leading_annotation(), above);
+    }
 
     let request = crate::diff_view::diff_request(
         Path::new("/repo"),

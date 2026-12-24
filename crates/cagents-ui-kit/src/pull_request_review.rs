@@ -339,12 +339,11 @@ pub enum Action {
         load: u64,
         result: Result<Arc<Loaded>, String>,
     },
-    /// How the head under review, `now`, compares with one `seen` before, if
-    /// Git could tell.
+    /// How the version under review compares with one `seen` before, if Git
+    /// could tell.
     Compared {
-        generation: u64,
+        comparisons: u64,
         seen: viewed::Version,
-        now: viewed::Version,
         compared: Option<Arc<viewed::Compared>>,
     },
     Refresh,
@@ -961,6 +960,8 @@ pub struct State {
     updated: BTreeSet<RepoPath>,
     /// What was seen of each file marked viewed.
     seen: viewed::Seen,
+    /// What the marks made here on this version replaced.
+    before_mark: BTreeMap<RepoPath, viewed::Before>,
     comparisons: viewed::Comparisons,
     /// The selected file opens once it is compared with what was seen of it.
     opening_waits: bool,
@@ -1068,6 +1069,8 @@ impl State {
             "Cached review for {} · read only until GitHub answers",
             snapshot.viewer
         ));
+        self.updated = snapshot.updated;
+        self.plan_comparisons(&snapshot.range);
         self.range = Some(snapshot.range);
         self.files = snapshot
             .files
@@ -1109,6 +1112,12 @@ impl State {
         Some(cache::Snapshot {
             key,
             viewed_at: self.seen.of_viewer(&viewer),
+            updated: self
+                .files
+                .iter()
+                .filter(|file| self.updated_since_viewed(file))
+                .map(|file| file.entry.path.clone())
+                .collect(),
             viewer,
             pull_request,
             range: range.clone(),
@@ -1254,6 +1263,7 @@ impl State {
             viewed_after_load: BTreeMap::new(),
             updated: BTreeSet::new(),
             seen: viewed::Seen::default(),
+            before_mark: BTreeMap::new(),
             comparisons: viewed::Comparisons::default(),
             opening_waits: false,
             show_whole: BTreeSet::new(),
@@ -1766,15 +1776,19 @@ impl State {
                     return ActionTask::none();
                 }
                 self.cache_loading = false;
+                let mut comparing = ActionTask::none();
                 match result {
-                    Ok(Some(snapshot)) => self.adopt_cache(Arc::unwrap_or_clone(snapshot)),
+                    Ok(Some(snapshot)) => {
+                        self.adopt_cache(Arc::unwrap_or_clone(snapshot));
+                        comparing = self.start_comparisons();
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         self.notice = Some(format!("Could not read review cache: {error}"))
                     }
                 }
                 self.refreshing = self.load == LoadState::Ready;
-                self.start_load()
+                ActionTask::batch([comparing, self.start_load()])
             }
             Action::CacheSaved {
                 generation,
@@ -2021,12 +2035,11 @@ impl State {
                 ActionTask::none()
             }
             Action::Compared {
-                generation,
+                comparisons,
                 seen,
-                now,
                 compared,
             } => {
-                self.compared(generation, seen, &now, compared);
+                self.compared(comparisons, seen, compared);
                 ActionTask::none()
             }
             Action::Refresh => self.refresh(),
@@ -2167,6 +2180,13 @@ impl State {
             }
             Action::MarkViewedAndAdvance => {
                 if self.context.is_none() {
+                    return ActionTask::none();
+                }
+                if self.opening_waits {
+                    // What is on the screen isn't what would be marked.
+                    self.notice = Some(
+                        "This file changed, and what is new in it is still being read.".into(),
+                    );
                     return ActionTask::none();
                 }
                 let Some(index) = self
@@ -2770,6 +2790,7 @@ impl State {
         self.files.clear();
         self.updated.clear();
         self.seen = viewed::Seen::default();
+        self.before_mark.clear();
         self.comparisons = viewed::Comparisons::default();
         self.opening_waits = false;
         self.show_whole.clear();
@@ -3016,8 +3037,6 @@ impl State {
         });
         if authority_changed {
             self.keep_viewed_of(&loaded.context);
-            self.updated.clear();
-            self.comparisons = viewed::Comparisons::default();
             self.pages = file_pages::Pages {
                 cursor: loaded.next_file_cursor.clone(),
                 offset: self.pages.offset,
@@ -3035,6 +3054,16 @@ impl State {
             self.pages.loading = false;
             self.pages.revalidate.clear();
             self.pages.error = None;
+        }
+        // The base branch moving on by itself changes neither what is compared
+        // nor what was seen.
+        let version = viewed::Version::of(&loaded.range);
+        if self.range.as_ref().map(viewed::Version::of) != Some(version)
+            || !self.seen.is_of(&loaded.context.viewer)
+        {
+            self.updated.clear();
+            self.before_mark.clear();
+            self.comparisons = viewed::Comparisons::default();
         }
         self.files = join_files(&loaded.entries, &loaded.files);
         self.keep_seen_of(&loaded.context.viewer);
@@ -3115,7 +3144,9 @@ impl State {
         }
         if let Some(selected) = self.selected.clone() {
             match self.file_index(&selected) {
-                Some(index) if basis_changed => self.open_when_compared(index),
+                Some(index) if basis_changed || self.opening_waits => {
+                    self.open_when_compared(index)
+                }
                 Some(_) => {}
                 None => {
                     self.selected = None;

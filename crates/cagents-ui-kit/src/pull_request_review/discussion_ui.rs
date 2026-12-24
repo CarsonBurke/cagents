@@ -1028,9 +1028,16 @@ impl State {
                 let authority = self.authority().expect("loaded review authority");
                 if let Some(composer) = &mut self.discussion.composer {
                     // What is written about one file can't become a comment
-                    // on another, where it would be out of sight.
+                    // on another, unless a push took its file away.
+                    let gone = |path: &str| {
+                        self.files
+                            .iter()
+                            .all(|file| file.entry.path.display() != path)
+                    };
                     if matches!(&composer.destination, Destination::Line(open)
-                        if open.path == anchor.path || composer.content.text().trim().is_empty())
+                        if open.path == anchor.path
+                            || composer.content.text().trim().is_empty()
+                            || gone(&open.path))
                         && discussion::same_identity(
                             &composer.authority.context,
                             &authority.context,
@@ -2167,15 +2174,13 @@ impl State {
                 if self.composer_stale(composer) {
                     return leading;
                 }
-                !leading
-                    && anchor.path == path
-                    && match anchor.side {
-                        crate::github::ReviewDiffSide::Left => {
-                            old.map(u64::from) == Some(anchor.line)
-                        }
-                        crate::github::ReviewDiffSide::Right => {
-                            new.map(u64::from) == Some(anchor.line)
-                        }
+                let side = usize::from(anchor.side == crate::github::ReviewDiffSide::Right);
+                anchor.path == path
+                    && if leading {
+                        // Above a diff without its line, as threads are.
+                        bounds.is_some_and(|counts| anchor.line > counts[side] as u64)
+                    } else {
+                        [old, new][side].map(u64::from) == Some(anchor.line)
                     }
             }
             Destination::File(file) => leading && (file == path || self.composer_stale(composer)),

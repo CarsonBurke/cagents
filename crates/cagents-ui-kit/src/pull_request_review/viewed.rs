@@ -111,7 +111,7 @@ pub struct Version {
 }
 
 impl Version {
-    fn of(range: &PullRequestRange) -> Self {
+    pub(super) fn of(range: &PullRequestRange) -> Self {
         Self {
             head: range.head.clone(),
             merge_base: range.merge_base.clone(),
@@ -122,6 +122,8 @@ impl Version {
 /// Which part of a file's changes its diff shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShownPart {
+    /// An earlier version, until what is new in this one is known.
+    Comparing,
     SinceViewed,
     Whole,
     /// All of a file that changed since, as what is new can't be shown by
@@ -199,6 +201,10 @@ impl Seen {
         self.files.is_empty()
     }
 
+    pub(super) fn is_of(&self, viewer: &str) -> bool {
+        self.viewer == viewer
+    }
+
     fn belong_to(&mut self, viewer: &str) {
         if self.viewer != viewer {
             self.files.clear();
@@ -223,15 +229,36 @@ impl Seen {
     }
 }
 
-/// How the head under review compares with the versions its files were seen at.
-#[derive(Default)]
+/// What was known of a file before the last mark made here on it.
+pub(super) struct Before {
+    viewed: bool,
+    seen: Option<Arc<Version>>,
+    updated: bool,
+}
+
+/// How the version under review compares with those its files were seen at.
 pub(super) struct Comparisons {
+    /// Which version's an answer is, whatever is under review by then.
+    id: u64,
     known: BTreeMap<Version, Arc<Compared>>,
     running: BTreeMap<Version, CancellationToken>,
     /// Those of `running` with no task yet.
     planned: Vec<Version>,
     /// How often a version couldn't be compared.
     failed: BTreeMap<Version, u8>,
+}
+
+impl Default for Comparisons {
+    fn default() -> Self {
+        static ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: ID.fetch_add(1, Ordering::Relaxed),
+            known: BTreeMap::new(),
+            running: BTreeMap::new(),
+            planned: Vec::new(),
+            failed: BTreeMap::new(),
+        }
+    }
 }
 
 /// The files that differ between two versions.
@@ -433,12 +460,20 @@ impl State {
         let (Some(target), Some(context)) = (&self.target, &self.context) else {
             return ActionTask::none();
         };
+        let (target, context) = (target.clone(), context.clone());
+        let now = self
+            .range
+            .as_ref()
+            .map(|range| Arc::new(Version::of(range)));
         let mut paths = Vec::new();
         for index in indices {
-            let file = &mut self.files[index];
-            if file.viewed == viewed {
+            if self.files[index].viewed == viewed {
                 continue;
             }
+            // Noted now, as the answer can come after the review was left.
+            let path = self.files[index].entry.path.clone();
+            self.note_mark(&path, now.as_ref().filter(|_| viewed));
+            let file = &mut self.files[index];
             file.viewed = viewed;
             file.sync = ViewedSync::Pending;
             self.cache_dirty = true;
@@ -454,18 +489,18 @@ impl State {
         if paths.is_empty() {
             return ActionTask::none();
         }
+        let number = target.pull_request.number;
         let sender = Arc::new(Sender {
             api: Arc::clone(&self.api),
             git: self.git.clone(),
             authority: discussion::Authority {
-                target: target.clone(),
-                context: context.clone(),
+                target,
+                context,
                 merge_base: self.range.as_ref().map(|range| range.merge_base.clone()),
             },
             sending: self.viewed.clone(),
         });
         let id = self.viewed.id();
-        let number = target.pull_request.number;
         let total = paths.len();
         let progress = Progress {
             queue: paths
@@ -533,6 +568,40 @@ impl State {
         ActionTask::run(stream, |action| action)
     }
 
+    /// Notes that `path` was marked viewed at `now`, or as not viewed, which
+    /// after a mark made here puts back what was known before that one.
+    fn note_mark(&mut self, path: &RepoPath, now: Option<&Arc<Version>>) {
+        let viewed = now.is_some();
+        let known = Before {
+            viewed: !viewed,
+            seen: self.seen.of(path).cloned(),
+            updated: self.updated.contains(path),
+        };
+        let before = self.before_mark.insert(path.clone(), known);
+        self.know(
+            path,
+            before
+                .filter(|before| !viewed && !before.viewed)
+                .unwrap_or(Before {
+                    viewed,
+                    seen: now.cloned(),
+                    updated: false,
+                }),
+        );
+    }
+
+    fn know(&mut self, path: &RepoPath, Before { seen, updated, .. }: Before) {
+        match &seen {
+            Some(version) => self.seen.insert(path.clone(), version),
+            None => self.seen.remove(path),
+        };
+        if updated {
+            self.updated.insert(path.clone());
+        } else {
+            self.updated.remove(path);
+        }
+    }
+
     /// Shows GitHub's answers for the open review's marks. The task that
     /// brought them has already seen to marks changed since.
     pub(super) fn viewed_applied(
@@ -559,24 +628,15 @@ impl State {
             } else {
                 shortfall.record(&outcome);
                 match outcome {
-                    ViewedOutcome::Applied => {
-                        self.updated.remove(&path);
-                        match &self.range {
-                            Some(range) if sent => {
-                                let now = Arc::new(Version::of(range));
-                                self.seen.insert(path.clone(), &now);
-                            }
-                            _ => {
-                                self.seen.remove(&path);
-                            }
-                        }
-                        (sent, ViewedSync::Settled)
-                    }
+                    ViewedOutcome::Applied => (sent, ViewedSync::Settled),
                     // The message may be a local refusal sent before GitHub
                     // was asked, so the notice names no actor.
                     ViewedOutcome::NotApplied(message) => {
                         if index.is_some_and(|index| self.files[index].viewed == sent) {
                             self.notice = Some(refused_mark(&path, sent, &message));
+                            if let Some(before) = self.before_mark.remove(&path) {
+                                self.know(&path, before);
+                            }
                         }
                         (!sent, ViewedSync::Settled)
                     }
@@ -643,8 +703,11 @@ impl State {
                     self.updated.remove(&path);
                 }
                 FileViewedState::Unviewed => {
-                    self.updated.remove(&path);
-                    self.cache_dirty |= self.seen.remove(&path);
+                    // One marked again and then taken back here still changed
+                    // since it was viewed.
+                    if !self.updated.contains(&path) {
+                        self.cache_dirty |= self.seen.remove(&path);
+                    }
                 }
             }
         }
@@ -684,7 +747,7 @@ impl State {
         let (Some(target), Some(range)) = (&self.target, &self.range) else {
             return ActionTask::none();
         };
-        let generation = self.generation;
+        let comparisons = self.comparisons.id;
         let tasks: Vec<_> = planned
             .into_iter()
             .filter_map(|seen| {
@@ -695,7 +758,7 @@ impl State {
                 Some(ActionTask::perform(
                     async move {
                         let read = tokio::task::spawn_blocking({
-                            let (seen, now) = (seen.clone(), now.clone());
+                            let seen = seen.clone();
                             let cancellation = cancellation.clone();
                             move || compare(git.as_ref(), &worktree, &seen, &now, &cancellation)
                         });
@@ -705,9 +768,8 @@ impl State {
                         }
                         let compared = read.ok().and_then(Result::ok).and_then(Result::ok);
                         Action::Compared {
-                            generation,
+                            comparisons,
                             seen,
-                            now,
                             compared: compared.map(Arc::new),
                         }
                     },
@@ -720,17 +782,16 @@ impl State {
 
     pub(super) fn compared(
         &mut self,
-        generation: u64,
+        comparisons: u64,
         seen: Version,
-        now: &Version,
         compared: Option<Arc<Compared>>,
     ) {
-        if generation != self.generation
-            || self.range.as_ref().map(Version::of).as_ref() != Some(now)
-            || self.comparisons.running.remove(&seen).is_none()
-        {
+        if comparisons != self.comparisons.id || self.comparisons.running.remove(&seen).is_none() {
             return;
         }
+        let Some(range) = &self.range else {
+            return;
+        };
         if let Some(compared) = compared {
             // A file that is as it was then has been seen as it is now.
             let same: Vec<RepoPath> = self
@@ -744,7 +805,7 @@ impl State {
                 })
                 .map(|(path, _)| path.clone())
                 .collect();
-            let now = Arc::new(now.clone());
+            let now = Arc::new(Version::of(range));
             for path in same {
                 self.cache_dirty |= self.seen.insert(path, &now);
             }
@@ -822,7 +883,13 @@ impl State {
             .iter()
             .find(|file| file.entry.path.as_path() == path)?;
         if !self.is_current(basis) {
-            return (!self.opening_waits).then_some(ShownPart::Earlier);
+            return if !self.opening_waits {
+                Some(ShownPart::Earlier)
+            } else if self.selected.as_ref() == Some(&file.entry.path) {
+                Some(ShownPart::Comparing)
+            } else {
+                None
+            };
         }
         if matches!(basis, DiffBasis::PullRequestSince { .. }) {
             return Some(ShownPart::SinceViewed);
@@ -998,9 +1065,8 @@ mod tests {
             .collect::<Vec<_>>()
         {
             drop(state.update(Action::Compared {
-                generation: state.generation,
+                comparisons: state.comparisons.id,
                 seen,
-                now: Version::of(state.range.as_ref().unwrap()),
                 compared: compared.map(|(head, base)| {
                     Arc::new(Compared {
                         head: paths(head),
@@ -1119,6 +1185,15 @@ mod tests {
             select(&mut state, "a.rs");
             finish_load(&mut state, at("d", &files));
             assert!(state.take_effects().is_empty(), "it opens once, not twice");
+            // Until then the version on the screen isn't the one to mark.
+            let earlier = at("a", &[]).range.basis();
+            assert_eq!(
+                state.shown_part(Path::new("a.rs"), &earlier),
+                Some(ShownPart::Comparing)
+            );
+            drop(state.update(Action::MarkViewedAndAdvance));
+            assert_eq!(state.selected, Some(path("a.rs")));
+            assert!(state.viewed.is_idle());
             state
         };
         let mut state = opened();
@@ -1189,6 +1264,63 @@ mod tests {
         open_with(&mut state, at("a", &[("a.rs", Viewed)]));
         mark(&mut state, false);
         assert_eq!(push(&mut state), None, "taken back");
+    }
+
+    /// GitHub's answer can come after the review was left.
+    #[test]
+    fn a_mark_is_kept_from_the_press_and_put_back_when_refused_or_undone() {
+        let (mut state, _) = state();
+        open_with(&mut state, at("a", &[("a.rs", Viewed)]));
+        push(&mut state, &[("a.rs", Dismissed)], &["a.rs"], &[]);
+        let toggle = |state: &mut State| drop(state.update(Action::ToggleViewed(path("a.rs"))));
+        let seen = |state: &State| state.snapshot().unwrap().viewed_at[0].head.clone();
+
+        toggle(&mut state);
+        assert_eq!(seen(&state), oid("d"));
+        toggle(&mut state);
+        assert_eq!(seen(&state), oid("a"), "marked by mistake");
+        assert_eq!(select(&mut state, "a.rs"), Some(oid("a")));
+
+        toggle(&mut state);
+        let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
+        let answer = viewed_answer(&state, vec![(path("a.rs"), true, refused)]);
+        drop(state.update(answer));
+        assert_eq!(seen(&state), oid("a"));
+        assert_eq!(select(&mut state, "a.rs"), Some(oid("a")));
+
+        // GitHub says of one marked again and taken back only that it isn't
+        // viewed.
+        let range = state.range.clone().unwrap();
+        state.read_marks(&[marked("a.rs", Unviewed)], &range);
+        assert_eq!(select(&mut state, "a.rs"), Some(oid("a")));
+    }
+
+    #[test]
+    fn an_updated_file_opens_on_what_changed_from_the_cache_too() {
+        let (mut state, _) = state();
+        open_with(&mut state, at("a", &[("a.rs", Viewed)]));
+        push(&mut state, &[("a.rs", Dismissed)], &["a.rs"], &[]);
+        select(&mut state, "a.rs");
+        let kept = state.snapshot().unwrap();
+        kept.validate().unwrap();
+
+        let (mut state, _) = super::super::test_support::state();
+        let mut target = target(1);
+        Arc::make_mut(&mut target.pull_request).head_ref_oid = "d".repeat(40);
+        drop(state.update(Action::Open(target)));
+        drop(state.take_effects());
+        let generation = state.generation;
+        state.cache_loading = true;
+        drop(state.update(Action::Cached {
+            generation,
+            result: Ok(Some(Arc::new(kept))),
+        }));
+        answer(&mut state, Some((&["a.rs"][..], &[][..])));
+        assert_eq!(opened_since(&mut state), Some(oid("a")));
+        // GitHub's answer for the same version asks Git nothing again.
+        finish_load(&mut state, at("d", &[("a.rs", Dismissed)]));
+        assert!(state.comparisons.running.is_empty());
+        assert!(state.take_effects().is_empty(), "it stays as it opened");
     }
 
     #[test]
@@ -1268,6 +1400,12 @@ mod tests {
             state.notice.as_deref(),
             Some("Save or cancel the open comment first.")
         );
+
+        // Unless a push took its file away, which leaves it no line there.
+        finish_load(&mut state, at("e", &[("b.rs", Unviewed)]));
+        let begin = state.review_action(line("b.rs", crate::github::ReviewDiffSide::Right));
+        drop(state.update(begin));
+        assert_eq!(state.draft_path(), Some("b.rs"));
     }
 
     #[test]

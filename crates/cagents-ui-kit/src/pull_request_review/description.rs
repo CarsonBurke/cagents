@@ -143,6 +143,7 @@ impl State {
         self.restore_selection = None;
         self.pages.wanted = None;
         self.pages.seek_unviewed = false;
+        self.opening_waits = false;
         if self.selected.take().is_some() {
             self.effects.push(Effect::CloseFile);
             self.cache_dirty = true;

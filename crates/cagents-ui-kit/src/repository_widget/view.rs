@@ -1279,6 +1279,7 @@ fn shown_part_strip<'a>(
     let shown = review.shown_part(path, &runtime.diff_basis)?;
     let path = RepoPath::parse(path).ok()?;
     let (said, offer) = match shown {
+        ShownPart::Comparing => ("The pull request changed. Reading what’s new…", None),
         ShownPart::SinceViewed => (
             "Showing only what changed since you viewed this file.",
             Some(("Show all changes", Action::ShowWhole { path, whole: true })),
@@ -3228,9 +3229,7 @@ pub(super) fn diff_model_view<'a>(
                 .collect();
             let mut children = Vec::with_capacity(visible.end - visible.start + 3);
             let mut slots = Vec::new();
-            if let Some(ctx) =
-                context.filter(|ctx| ctx.review.has_leading_annotation(ctx.path, ctx.line_counts))
-            {
+            if let Some(ctx) = context.filter(|ctx| ctx.has_leading_annotation()) {
                 slots.push((children.len(), None));
                 children.push(ctx.annotation(None, None, true));
             }
@@ -3246,11 +3245,12 @@ pub(super) fn diff_model_view<'a>(
                                 diff_row_lines(model, runtime.diff_mode, hidden.start),
                                 diff_row_lines(model, runtime.diff_mode, hidden.end - 1),
                             );
+                            let [first_old, first_new] = ctx.lines(first.0, first.1);
+                            let [last_old, last_new] = ctx.lines(last.0, last.1);
                             ctx.review.discussions_within(
                                 ctx.path,
-                                ctx.old_line(first.0).unwrap_or(0)
-                                    ..=ctx.old_line(last.0).unwrap_or(0),
-                                first.1.unwrap_or(0)..=last.1.unwrap_or(0),
+                                first_old.unwrap_or(0)..=last_old.unwrap_or(0),
+                                first_new.unwrap_or(0)..=last_new.unwrap_or(0),
                             )
                         });
                         let wash = crate::text_selection::document::wash(
@@ -3538,7 +3538,7 @@ impl<'a> DiffReviewContext<'a> {
             runtime,
             review,
             path,
-            line_counts: Self::line_counts(runtime, model),
+            line_counts: Self::line_counts(runtime, review, model),
             takes_comments: review.has_discussion_authority()
                 && review.is_current(&runtime.diff_basis),
         }
@@ -3546,23 +3546,37 @@ impl<'a> DiffReviewContext<'a> {
 
     /// How many lines of each side can hold a comment. GitHub knows a file's
     /// old lines as the base has them, which a comparison with the version
-    /// viewed before doesn't show: their discussions go above the diff.
-    pub(super) fn line_counts(runtime: &RepositoryRuntime, model: &DiffModel) -> [usize; 2] {
+    /// viewed before doesn't show, and an earlier version has other lines
+    /// altogether: their discussions go above the diff.
+    fn line_counts(
+        runtime: &RepositoryRuntime,
+        review: &crate::pull_request_review::State,
+        model: &DiffModel,
+    ) -> [usize; 2] {
         let [old, new] = model.line_counts;
+        if !review.is_current(&runtime.diff_basis) {
+            return [0, 0];
+        }
         match runtime.diff_basis {
             DiffBasis::PullRequestSince { .. } => [0, new],
             _ => [old, new],
         }
     }
 
-    /// `line` of the old side, if it can hold a comment.
-    fn old_line(self, line: Option<u32>) -> Option<u32> {
-        line.filter(|_| self.line_counts[0] > 0)
+    /// The lines of a row, old and new, that can hold a comment.
+    fn lines(self, old: Option<u32>, new: Option<u32>) -> [Option<u32>; 2] {
+        let [olds, news] = self.line_counts;
+        [old.filter(|_| olds > 0), new.filter(|_| news > 0)]
     }
 
-    fn has_annotation(self, old: Option<u32>, new: Option<u32>) -> bool {
+    pub(super) fn has_annotation(self, old: Option<u32>, new: Option<u32>) -> bool {
+        let [old, new] = self.lines(old, new);
+        self.review.has_annotation(self.path, old, new, false)
+    }
+
+    pub(super) fn has_leading_annotation(self) -> bool {
         self.review
-            .has_annotation(self.path, self.old_line(old), new, false)
+            .has_leading_annotation(self.path, self.line_counts)
     }
 
     pub(super) fn annotation(
@@ -3574,8 +3588,8 @@ impl<'a> DiffReviewContext<'a> {
         let annotation = if leading {
             self.review.leading_annotation(self.path, self.line_counts)
         } else {
-            self.review
-                .annotation(self.path, self.old_line(old), new, false)
+            let [old, new] = self.lines(old, new);
+            self.review.annotation(self.path, old, new, false)
         };
         annotation.map(move |action| RepositoryAction::Review {
             card: self.card,
@@ -3592,10 +3606,9 @@ impl<'a> DiffReviewContext<'a> {
         if !self.takes_comments {
             return None;
         }
-        let (side, line) = if let Some(line) = new {
-            (ReviewDiffSide::Right, line)
-        } else {
-            (ReviewDiffSide::Left, self.old_line(old)?)
+        let (side, line) = match self.lines(old, new) {
+            [_, Some(line)] => (ReviewDiffSide::Right, line),
+            [old, None] => (ReviewDiffSide::Left, old?),
         };
         let anchor = crate::pull_request_review::discussion::Anchor {
             path: self.path.to_owned(),
