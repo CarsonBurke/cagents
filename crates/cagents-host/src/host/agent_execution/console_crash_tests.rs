@@ -556,7 +556,8 @@ fn an_agent_that_moved_after_a_failed_turn_goes_on_through_a_killed_daemon() {
     // nothing.
     let proof = daemon.host.lock().unwrap().proof().clone();
     let left = Handle::inspect_remote(&left, proof).unwrap().state;
-    assert!(left.close.exited && !left.owns_work, "{:?}", left.close);
+    assert!(left.close.exited);
+    assert!(!left.owns_work);
     let (successor, handle) = daemon.chat(fixture.agent);
     let actor = handle.actor_identity().unwrap();
     drop(handle);
