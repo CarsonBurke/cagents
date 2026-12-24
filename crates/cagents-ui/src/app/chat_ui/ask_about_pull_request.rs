@@ -252,9 +252,18 @@ mod tests {
             _ => panic!("a pull request pane"),
         };
         let answer = review(&app).1.expect("the box takes text");
+        assert!(
+            app.type_into_answer(&key(" ", keyboard::Modifiers::empty()))
+                .is_none(),
+            "a space alone begins nothing"
+        );
         let typed = app.type_into_answer(&key("N", keyboard::Modifiers::SHIFT));
         assert!(task_focuses(typed.expect("it is typed"), &answer).0);
         assert_eq!(review(&app).0.trim_end(), "N");
+        for text in [" ", "o"] {
+            drop(app.type_into_answer(&key(text, keyboard::Modifiers::empty())));
+        }
+        assert_eq!(review(&app).0.trim_end(), "N o", "a space in it stays");
         assert!(
             app.type_into_answer(&key("c", keyboard::Modifiers::CTRL))
                 .is_none(),
@@ -262,7 +271,7 @@ mod tests {
         );
         press(&mut app, card, discussion_ui::Action::ToggleReview);
         assert!(
-            app.type_into_answer(&key("o", keyboard::Modifiers::empty()))
+            app.type_into_answer(&key("t", keyboard::Modifiers::empty()))
                 .is_none(),
             "the popover has the keyboard"
         );
