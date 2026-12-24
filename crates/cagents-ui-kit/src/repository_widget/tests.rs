@@ -6238,7 +6238,7 @@ fn actual_widget_trees_stay_bounded_at_top_middle_and_end_of_100k_rows() {
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
         DiffState::ready(staged_text_diff(DiffModel {
-            line_counts: [0; 2],
+            line_counts: [100_000; 2],
             before: Arc::from(""),
             after: Arc::from(""),
             hunks: Vec::new(),
@@ -10316,7 +10316,7 @@ fn an_empty_file_under_discussion_still_says_it_was_added() {
         basis,
     }));
     show_sides(&mut runtime, DiffSide::Absent, text_side("", false));
-    let says_added = |review| {
+    let says_added = |review: &crate::pull_request_review::State| {
         element_labels(diff_surface(card, &runtime, Some(review)))
             .iter()
             .any(|label| label == "Empty file added")
