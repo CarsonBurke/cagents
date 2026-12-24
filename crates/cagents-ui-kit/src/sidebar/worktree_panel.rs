@@ -556,14 +556,20 @@ fn source_control_header_parts_scoped<'a>(
         // diffs, not for browsing. An empty list has nothing to arrange.
         PanelView::Git(tab) if lists_changed_files(source, tab) => {
             if tab == ChangesTab::Changes && state.stashes(key).is_some() {
+                // It would take files along that nobody was shown.
+                let unlisted = source.untracked_overflow;
                 controls.push(
                     scale(crate::ui_controls::icon_button(
                         Icon::Inbox,
-                        "Stash changes",
+                        if unlisted {
+                            "Too many untracked files to stash. Add their folder to .gitignore."
+                        } else {
+                            "Stash changes"
+                        },
                     ))
                     .on_press_maybe(gated(
                         SidebarAction::Stash { key: key.clone() },
-                        modal_open || !source.can_stash(),
+                        modal_open || unlisted || !source.can_stash(),
                     ))
                     .id(scope.entity("panel.stash", key.worktree_id))
                     .into(),
