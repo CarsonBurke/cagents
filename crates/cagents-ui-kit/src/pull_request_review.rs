@@ -373,10 +373,13 @@ pub enum Action {
     ToggleViewedAndAdvance,
     ViewedApplied {
         sending: u64,
+        /// The pull request the marks are on, which may have been left.
+        number: u64,
         results: Vec<(RepoPath, bool, ViewedOutcome)>,
     },
     ViewedBatchSummary {
         sending: u64,
+        number: u64,
         shortfall: ViewedShortfall,
         total: usize,
     },
@@ -2082,18 +2085,23 @@ impl State {
                 }
                 task
             }
-            Action::ViewedApplied { sending, results } => {
-                self.viewed_applied(sending, results);
+            Action::ViewedApplied {
+                sending,
+                number,
+                results,
+            } => {
+                self.viewed_applied(sending, number, results);
                 ActionTask::none()
             }
             Action::ViewedBatchSummary {
                 sending,
+                number,
                 shortfall,
                 total,
             } => {
                 if sending != self.viewed.id() {
                     if shortfall.refused > 0 {
-                        self.refused_after_leaving(sending, &shortfall.summary(total));
+                        self.refused_after_leaving(number, &shortfall.summary(total));
                     }
                 } else if !shortfall.is_empty() {
                     // One summary for the whole operation, replacing the
@@ -5455,6 +5463,10 @@ pub mod test_support {
         state.viewed.settle(&results);
         Action::ViewedApplied {
             sending: state.viewed.id(),
+            number: state
+                .target
+                .as_ref()
+                .map_or(1, |target| target.pull_request.number),
             results,
         }
     }

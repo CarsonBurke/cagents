@@ -244,6 +244,7 @@ impl State {
             sending: self.viewed.clone(),
         });
         let id = self.viewed.id();
+        let number = target.pull_request.number;
         let total = paths.len();
         let progress = Progress {
             queue: paths
@@ -264,6 +265,7 @@ impl State {
                     return Some((
                         Action::ViewedBatchSummary {
                             sending: id,
+                            number,
                             shortfall: progress.shortfall.clone(),
                             total,
                         },
@@ -300,6 +302,7 @@ impl State {
                 Some((
                     Action::ViewedApplied {
                         sending: id,
+                        number,
                         results,
                     },
                     progress,
@@ -314,12 +317,13 @@ impl State {
     pub(super) fn viewed_applied(
         &mut self,
         sending: u64,
+        number: u64,
         results: Vec<(RepoPath, bool, ViewedOutcome)>,
     ) {
         if sending != self.viewed.id() {
             // Several are summed up once all of them are answered.
             if let [(path, sent, ViewedOutcome::NotApplied(message))] = &results[..] {
-                self.refused_after_leaving(sending, &refused_mark(path, *sent, message));
+                self.refused_after_leaving(number, &refused_mark(path, *sent, message));
             }
             return;
         }
@@ -388,12 +392,9 @@ impl State {
     /// Has the shell say that marks of a review since left were refused, as
     /// nothing shows them any more. One that may have landed is read again
     /// when that review is opened.
-    pub(super) fn refused_after_leaving(&mut self, sending: u64, said: &str) {
-        let left = self
-            .left_viewed
-            .iter()
-            .find(|(_, _, left)| left.id() == sending);
-        if let Some((_, number, _)) = left {
+    pub(super) fn refused_after_leaving(&mut self, number: u64, said: &str) {
+        let open = self.target.as_ref();
+        if open.is_none_or(|target| target.pull_request.number != number) {
             let said = format!("Pull request #{number}: {said}");
             self.effects.push(Effect::MarksRefused(said));
         }
@@ -422,7 +423,7 @@ impl State {
     }
 }
 
-fn refused_mark(path: &Path, viewed: bool, message: &str) -> String {
+fn refused_mark(path: &RepoPath, viewed: bool, message: &str) -> String {
     format!(
         "Could not mark {} as {}. {message}",
         path.display(),

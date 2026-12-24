@@ -3075,11 +3075,15 @@ fn marks_refused_after_leaving_are_said() {
     drop(state.take_effects());
     let answered = |name: &str, outcome| Action::ViewedApplied {
         sending,
+        number: 1,
         results: vec![(path(name), true, outcome)],
     };
     drop(state.update(answered("a.rs", ViewedOutcome::Applied)));
     assert!(state.take_effects().is_empty());
     let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
+    // Going on again meanwhile doesn't lose it.
+    drop(state.update(Action::Open(target(3))));
+    drop(state.take_effects());
     drop(state.update(answered("b.rs", refused.clone())));
     let said = "Pull request #1: Could not mark b.rs as viewed. GitHub refused.";
     assert_eq!(state.take_effects(), [Effect::MarksRefused(said.into())]);
@@ -3091,6 +3095,7 @@ fn marks_refused_after_leaving_are_said() {
     let total = 2;
     drop(state.update(Action::ViewedBatchSummary {
         sending,
+        number: 1,
         shortfall,
         total,
     }));
