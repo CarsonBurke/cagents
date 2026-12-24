@@ -622,7 +622,10 @@ pub(super) fn apply_projected_event(
                 let item = Arc::make_mut(item);
                 if let ItemContent::Command { output, .. } | ItemContent::Tool { output, .. } =
                     &mut item.content
-                    && output.len() == offset
+                    // An excerpt still ends where the output does, while the
+                    // provider counts all of it.
+                    && (output.len() == offset
+                        || (offset > output.len() && super::super::is_excerpt(output)))
                 {
                     output.push_str(&delta);
                     let at = observed_at();
@@ -954,16 +957,15 @@ pub(super) const MAX_SUBAGENT_HISTORY_BYTES: usize = 64 * 1024;
 
 pub(super) fn trim_subagent(agent: &mut Subagent) {
     const MAX_ITEMS: usize = 64;
-    if let Some(last) = agent.items.last_mut()
-        && last.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES
-        && child_diagnostics::marked(last)
-    {
-        child_diagnostics::project(Arc::make_mut(last));
-    }
-    if let Some(last) = agent.items.last_mut()
-        && last.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES
-    {
-        child_excerpt::shorten(Arc::make_mut(last));
+    // Not only the last: of several steps running at once, any can end with
+    // more than the transcript holds, and would take those before it along.
+    for item in &mut agent.items {
+        if item.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES && child_diagnostics::marked(item) {
+            child_diagnostics::project(Arc::make_mut(item));
+        }
+        if item.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES {
+            child_excerpt::shorten(Arc::make_mut(item));
+        }
     }
     let mut bytes = agent
         .items

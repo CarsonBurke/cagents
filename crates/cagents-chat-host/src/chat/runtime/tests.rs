@@ -1757,6 +1757,102 @@ fn a_child_output_delta_without_an_item_does_not_create_work() {
     assert!(!state.holds_work());
 }
 
+/// A step of the subagent "child" that is still running.
+fn child_step(id: &str, output: &str) -> Event {
+    Event::SubagentItem {
+        id: "child".into(),
+        item: Item {
+            content: ItemContent::Tool {
+                name: "exec".into(),
+                input: "build".into(),
+                output: output.into(),
+                status: ToolStatus::Running,
+            },
+            ..text(id, "")
+        },
+    }
+}
+
+/// Steps a subagent runs at once each settle in their own row, in any order.
+#[test]
+fn a_long_step_that_ends_among_others_keeps_every_row_of_the_subagent() {
+    let mut state = Snapshot::default();
+    project_events_for_test(
+        &mut state,
+        vec![
+            child_step("first", ""),
+            child_step("second", ""),
+            child_step("third", ""),
+            Event::ToolSettlement {
+                parent: Some("child".into()),
+                id: "second".into(),
+                status: ToolStatus::Succeeded,
+                exit_code: None,
+                detail: Some(super::super::ToolSettlementDetail::Output(
+                    "a line of the build\n".repeat(5 * 1024),
+                )),
+            },
+        ],
+    );
+    let items = &state.subagents[0].items;
+    let ids = items.iter().map(|item| item.id.as_str());
+    assert_eq!(ids.collect::<Vec<_>>(), ["first", "second", "third"]);
+    assert!(matches!(
+        &items[1].content,
+        ItemContent::Tool { output, status: ToolStatus::Succeeded, .. }
+            if super::super::is_excerpt(output)
+    ));
+}
+
+/// The provider counts all of a step's output, of which its row keeps the two
+/// ends.
+#[test]
+fn a_subagents_running_step_goes_on_showing_output_past_what_its_row_keeps() {
+    let mut state = Snapshot::default();
+    let mut events = vec![child_step("long", "")];
+    let mut offset = 0;
+    let mut print = |id: &str, offset, delta: String| {
+        events.push(Event::SubagentOutputDelta {
+            id: "child".into(),
+            item_id: id.into(),
+            offset,
+            delta,
+        });
+    };
+    for line in 0..200 {
+        let delta = format!("{line} {}\n", "of the build ".repeat(80));
+        let length = delta.len();
+        print("long", offset, delta);
+        offset += length;
+    }
+    print("long", offset, "the last line\n".into());
+    // What isn't an excerpt has to be followed exactly.
+    events.push(child_step("short", "early"));
+    events.push(Event::SubagentOutputDelta {
+        id: "child".into(),
+        item_id: "short".into(),
+        offset: 100,
+        delta: "later".into(),
+    });
+    project_events_for_test(&mut state, events);
+    let outputs = state.subagents[0]
+        .items
+        .iter()
+        .map(|item| match &item.content {
+            ItemContent::Tool { output, .. } => output.as_str(),
+            other => panic!("the step's row was replaced: {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    let [long, short] = outputs[..] else {
+        panic!("{} rows", outputs.len());
+    };
+    assert!(long.starts_with("0 of the build"));
+    assert!(super::super::is_excerpt(long) && long.len() < offset);
+    let end = long.rfind("\n199 of the build").unwrap();
+    assert!(end > long.len() - 2 * 1024 && long.ends_with("\nthe last line\n"));
+    assert_eq!(short, "early");
+}
+
 #[test]
 fn unloaded_catalog_rows_do_not_take_followed_history_slots() {
     let mut state = Snapshot::default();
