@@ -499,6 +499,8 @@ starts and reaches a second daemon, with its own state and image store, over
 the same `cagents daemon bridge` a real device uses. OpenSSH multiplexing
 options are accepted and every SSH stream runs on its own; a window carries
 its daemon connections over one such stream, as it does with a real device.
+`ssh -W localhost:PORT` reaches that port on the build host, so a link to
+`localhost` in a device window opens a server you run beside the fixture.
 
 Save a profile whose host is `fixture-device` and whose command is the default
 `cagents`, through **Connect to a device…** or in the fixture's
@@ -797,9 +799,11 @@ copy what it needs from the host's disk instead.
 
 Web links the app hands to the desktop, such as a Work card's pull request,
 reach the fixture's `xdg-open` through the desktop portal or the app's
-fallback. A local file or folder skips the portal, which refuses `file:`
-links, and reaches it directly; a program or another item that could run is
-only selected in the file manager instead. The recorder appends the link to
+fallback. A local item skips the portal, which refuses `file:` links: a folder
+reaches the recorder directly, and a document as the default application for
+its type, which the fixture's `config/mimeapps.list` sets for common types. A
+program, or a file that isn't a document the app recognizes, is only selected
+in the file manager instead. The recorder appends the link to
 `$CAGENTS_EVIDENCE_FIXTURE/state/opened-urls`, where a step can check it.
 
 Avatars never come from the network. Put an

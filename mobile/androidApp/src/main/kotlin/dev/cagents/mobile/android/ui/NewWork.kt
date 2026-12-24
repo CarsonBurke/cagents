@@ -222,7 +222,7 @@ internal data class OptionsState(
 /** What an agent can start with where it will work, loaded as a sheet asks. */
 internal class StartOptions(
     private val scope: CoroutineScope,
-    private val loadOptions: suspend (project: String, worktree: String?) -> WorkOptions,
+    private val loadOptions: suspend (project: String, worktree: String?, fresh: Boolean) -> WorkOptions,
     private val describe: (Exception) -> String,
 ) {
     private val _state = MutableStateFlow(OptionsState())
@@ -243,7 +243,7 @@ internal class StartOptions(
         _state.update { OptionsState(place, it.options.takeIf { _ -> it.place?.project == project }, loading = true) }
         loading = scope.launch {
             val loaded = try {
-                loadOptions(project, worktree)
+                loadOptions(project, worktree, false)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -251,6 +251,15 @@ internal class StartOptions(
                 return@launch
             }
             _state.value = OptionsState(place, loaded)
+            // The computer may have read its models long ago, and reading them takes a while: what it offers stands meanwhile.
+            val renewed = try {
+                loadOptions(project, worktree, true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@launch
+            }
+            _state.value = OptionsState(place, renewed)
         }
     }
 

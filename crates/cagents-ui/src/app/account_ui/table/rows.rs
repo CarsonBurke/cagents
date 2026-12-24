@@ -1060,7 +1060,11 @@ pub(super) fn pool_summary<'a>(
             .into(),
     ];
     let mut words: Vec<String> = Vec::new();
-    if let Some(pace) = outlook.as_ref().and_then(|outlook| outlook.pace.clone()) {
+    // Where there is no chart, its place says that the history has yet to
+    // fill in, so the pace isn't said to wait for it as well.
+    if let Some(pace) = outlook.as_ref().and_then(|outlook| outlook.pace.clone())
+        && (forecast.chart.is_some() || forecast.pace.is_some())
+    {
         words.push(pace);
     }
     if pool.unmeasured > 0 {

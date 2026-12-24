@@ -2078,7 +2078,8 @@ chat from disk. Missing ownership evidence within the same boot keeps
 the chat available and explains the refusal without starting a writer.
 
 A Claude or Codex chat that isn't connected, as after the computer restarts,
-still shows its saved messages. Send a message to continue it: the chat
+still shows its saved messages, as does one you open once its agent has ended,
+such as a finished automation run. Send a message to continue it: the chat
 connects first, then the message goes, once. If it can't connect, the message
 stays in the composer and a card says why. Chats with other agents
 appear once they connect.

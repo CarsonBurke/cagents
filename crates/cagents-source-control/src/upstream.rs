@@ -324,6 +324,7 @@ fn ignored_in_the_way<E: ProcessExecutor>(
                 worktree,
                 [
                     "log",
+                    cagents::repository::git_read::NO_SIGNATURES,
                     "-z",
                     "--format=",
                     "--name-only",
