@@ -18,6 +18,8 @@ const PROC: &str = "/proc";
 struct Owner {
     namespace: u64,
     process: Process,
+    /// When the directory was made, on the clock that dates processes.
+    created: u64,
 }
 
 pub struct PrivateDir {
@@ -179,8 +181,8 @@ fn owner(path: &Path) -> Option<Owner> {
     if pid <= 0 {
         return None;
     }
-    u64::from_str_radix(created, 16).ok()?;
     Some(Owner {
+        created: u64::from_str_radix(created, 16).ok()?,
         namespace: u64::from_str_radix(namespace, 16).ok()?,
         process: Process {
             pid,
@@ -227,10 +229,11 @@ fn sweep_base(base: &Path, namespace: u64, proc: &Path) -> io::Result<()> {
             stale.insert(path);
         }
     }
-    for path in unused(proc, &stale)? {
-        remove(path)?;
-    }
-    Ok(())
+    // One that cannot be removed must not keep the others.
+    unused(proc, &stale)?
+        .into_iter()
+        .map(remove)
+        .fold(Ok(()), Result::and)
 }
 
 fn reclaim(path: PathBuf) -> io::Result<()> {
@@ -321,6 +324,13 @@ fn unused(proc: &Path, candidates: &HashSet<PathBuf>) -> io::Result<HashSet<Path
     unused_with_census(proc, candidates, || process_census(proc))
 }
 
+/// How often every process is inspected while others come and go.
+#[cfg(target_os = "linux")]
+const FULL_SCANS: usize = 2;
+/// How often the processes that started since are, which takes a moment each.
+#[cfg(target_os = "linux")]
+const CATCH_UP_SCANS: usize = 16;
+
 #[cfg(target_os = "linux")]
 fn unused_with_census(
     proc: &Path,
@@ -332,18 +342,28 @@ fn unused_with_census(
     }
     let mut unused = candidates.clone();
     let mut processes = census()?;
-    for _ in 0..3 {
-        for (&(pid, _), _) in processes.identities.iter().filter(|&(_, live)| *live) {
+    let mut inspected = HashSet::new();
+    for scan in 1..=FULL_SCANS + CATCH_UP_SCANS {
+        for (&(pid, started), _) in processes.identities.iter().filter(|&(_, live)| *live) {
+            if !inspected.insert((pid, started)) && scan > FULL_SCANS {
+                continue;
+            }
             let process = proc.join(pid.to_string());
             match inspect_process(&process, &mut unused) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                    if unreadable_process_may_hold_references(&process)? {
+                    // Every login has some, such as `(sd-pam)`. One started
+                    // before a directory was made cannot have inherited it.
+                    if unreadable_process_may_hold_references(proc, &process)? {
+                        let before = unused.len();
+                        unused.retain(|path| {
+                            owner(path).is_some_and(|directory| started < directory.created)
+                        });
                         tracing::debug!(
                             pid,
-                            "Deferring Codex temporary cleanup for unreadable process"
+                            kept = before - unused.len(),
+                            "Keeping Codex temporary directories an unreadable process may use"
                         );
-                        return Ok(HashSet::new());
                     }
                 }
                 Err(error) => return Err(error),
@@ -353,7 +373,17 @@ fn unused_with_census(
             }
         }
         let after = census()?;
-        if census_is_stable(&processes, &after) {
+        // Processes come and go throughout a scan on a busy machine. To escape
+        // every full scan a reference would have had to move from a process yet
+        // to be inspected to one already done in each of them, so then only a
+        // process that started since can still have one.
+        let caught_up = scan >= FULL_SCANS
+            && !after.vanished_during_read
+            && after
+                .identities
+                .iter()
+                .all(|(identity, live)| !live || inspected.contains(identity));
+        if caught_up || census_is_stable(&processes, &after) {
             return Ok(unused);
         }
         processes = after;
@@ -520,13 +550,30 @@ fn may_share_uid(status: &[u8]) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn unreadable_process_may_hold_references(process: &Path) -> io::Result<bool> {
+fn unreadable_process_may_hold_references(proc: &Path, process: &Path) -> io::Result<bool> {
     let Some(status) = proc_entry(fs::read(process.join("status")))? else {
         // An unreadable resource can race with process exit, but a missing
         // status alone does not establish that its process is gone.
         return process.try_exists();
     };
-    Ok(!is_exited(&status) && may_share_uid(&status))
+    Ok(!is_exited(&status) && may_share_uid(&status) && !started_by_another_user(proc, &status)?)
+}
+
+/// Whether the process still has the parent that started it, and that one runs
+/// as somebody else, as sshd's does for each connection. Nothing a provider
+/// starts has such a parent, except once init adopts it.
+#[cfg(target_os = "linux")]
+fn started_by_another_user(proc: &Path, status: &[u8]) -> io::Result<bool> {
+    let Some(parent) = status_value(status, b"PPid:")
+        .and_then(|pid| std::str::from_utf8(pid).ok()?.parse::<i32>().ok())
+        .filter(|pid| *pid > 1)
+    else {
+        return Ok(false);
+    };
+    Ok(
+        proc_entry(fs::read(proc.join(parent.to_string()).join("status")))?
+            .is_some_and(|status| !may_share_uid(&status)),
+    )
 }
 
 #[cfg(all(
@@ -746,6 +793,37 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn processes_that_keep_starting_do_not_defer_cleanup_or_hide_a_reference() {
+        for (holder, kept) in [(None, false), (Some(5), true)] {
+            let fixture = tempfile::tempdir().unwrap();
+            let proc = fixture.path();
+            fake_process(proc, 1);
+            let candidate = PathBuf::from("/base/candidate");
+            let candidates = HashSet::from([candidate.clone()]);
+            let mut pid = 1;
+            let unused = unused_with_census(proc, &candidates, || {
+                // Each census finds the last newcomer gone and another there,
+                // until the machine is quiet for a moment.
+                if pid > 1 {
+                    fs::remove_dir_all(proc.join(pid.to_string())).ok();
+                }
+                pid += 1;
+                if pid < 7 {
+                    let process = fake_process(proc, pid);
+                    if holder == Some(pid) {
+                        fs::create_dir(process.join("fd"))?;
+                        symlink(candidate.join("file"), process.join("fd/3"))?;
+                    }
+                }
+                process_census(proc)
+            })
+            .unwrap();
+            assert_eq!(unused.is_empty(), kept, "{holder:?}");
+        }
+    }
+
+    #[test]
     fn relative_tmpdir_uses_launch_cwd_and_managed_paths_do_not_nest() {
         let fixture = tempfile::tempdir().unwrap();
         let base = fixture.path().join("temp");
@@ -867,6 +945,43 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn an_unreadable_process_keeps_only_what_it_can_have_inherited() {
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if uid == 0 {
+            return; // Nothing is unreadable to root.
+        }
+        let directory =
+            |created: u64| PathBuf::from(format!("/base/{PREFIX}1-1-1-{created:x}-AbCd12"));
+        let (older, same, newer) = (directory(99), directory(100), directory(101));
+        let candidates = HashSet::from([older.clone(), same.clone(), newer.clone()]);
+        // Started by init, or by a daemon that runs as somebody else.
+        for (parent, unused_ones) in [(1, HashSet::from([newer.clone()])), (7, candidates.clone())]
+        {
+            let fixture = tempfile::tempdir().unwrap();
+            let proc = fixture.path();
+            let status = |pid, parent, uid| {
+                fs::write(
+                    proc.join(format!("{pid}/status")),
+                    format!("PPid:\t{parent}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+                )
+                .unwrap();
+            };
+            for pid in [1, 7, 8] {
+                write_process_stat(&fake_process(proc, pid), "S", 1, 100);
+            }
+            status(1, 0, uid + 1);
+            status(7, 1, uid + 1);
+            status(8, parent, uid);
+            let environ = proc.join("8/environ");
+            fs::write(&environ, b"").unwrap();
+            fs::set_permissions(&environ, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(unused(proc, &candidates).unwrap(), unused_ones, "{parent}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn an_unreadable_zombie_can_only_keep_references_through_live_threads() {
         let fixture = tempfile::tempdir().unwrap();
         let process = fixture.path();
@@ -881,7 +996,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                unreadable_process_may_hold_references(process).unwrap(),
+                unreadable_process_may_hold_references(fixture.path(), process).unwrap(),
                 can_hold_references
             );
         }
