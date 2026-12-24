@@ -1564,6 +1564,8 @@ struct Context {
     history_layout: Option<view::HistoryLayout>,
     pending_wheel: Option<(view::HistoryLayout, view::Page)>,
     rows: Vec<Row>,
+    /// The layout pass that last put one of `rows` somewhere else.
+    moved: u64,
     /// Whether messages were ever shown here. The rows don't say: moving
     /// while some are prepared clears them.
     read: bool,
@@ -1760,19 +1762,24 @@ impl Context {
         })
     }
 
+    /// Takes where the reader and the rows are, and says whether any row is
+    /// another one than before or begins elsewhere.
     fn remember(
         &mut self,
         next: Geometry,
         rows: &[(&str, Rectangle)],
         placeholders: &Names<'_>,
         top: f32,
-    ) {
+    ) -> bool {
+        let mut moved = self.rows.len() != rows.len();
         for (index, (id, bounds)) in rows.iter().enumerate() {
             let placeholder = placeholders.contains(*id);
             if let Some(row) = self.rows.get_mut(index) {
                 if row.id != *id {
                     row.id = (*id).to_owned();
+                    moved = true;
                 }
+                moved |= row.bounds.y != bounds.y;
                 row.bounds = *bounds;
                 row.placeholder = placeholder;
             } else {
@@ -1786,6 +1793,7 @@ impl Context {
         self.rows.truncate(rows.len());
         self.geometry = Some(next);
         self.top = Some(top);
+        moved
     }
 }
 
@@ -2024,6 +2032,7 @@ impl Anchor {
             context.geometry = Some(reading.geometry);
             context.top = Some(reading.top);
             context.rows = reading.rows;
+            context.moved = self.clock;
             context.spaced = reading.spaced;
             context.covered = reading.covered;
             context.follow_end = false;
@@ -2090,7 +2099,9 @@ impl Anchor {
         let bottom = next.travel() - top;
         context.used = self.clock;
         context.history_layout = None;
-        context.remember(next, rows, placeholders, top);
+        if context.remember(next, rows, placeholders, top) {
+            context.moved = self.clock;
+        }
         if let Some(preserve) = &mut context.preserve
             && preserve.arrived
         {

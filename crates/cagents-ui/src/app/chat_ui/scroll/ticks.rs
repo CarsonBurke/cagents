@@ -9,6 +9,10 @@ const HEIGHT: f32 = 2.0;
 const CURRENT_HEIGHT: f32 = 4.0;
 /// The others recede behind it.
 const ALPHA: f32 = 0.55;
+/// How finely the unloaded history on either side is told apart: more so
+/// than any scrollbar is tall, so that what is kept of its matches is
+/// bounded and no less is seen.
+const PARTS: f32 = 4096.0;
 
 /// Where a match is.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,6 +24,17 @@ pub(in crate::app::chat_ui) enum Place {
     Loaded(String, f32),
     /// This part of the way through the history after the window.
     After(f32),
+}
+impl Place {
+    /// Whether no scrollbar would show the two apart, wherever the rows are.
+    fn meets(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Before(one), Self::Before(two)) | (Self::After(one), Self::After(two)) => {
+                (one * PARTS) as u32 == (two * PARTS) as u32
+            }
+            _ => false,
+        }
+    }
 }
 
 /// What the ticks are made from, which says when they are to be made anew.
@@ -38,21 +53,30 @@ pub(in crate::app::chat_ui) struct Source {
 #[derive(Default)]
 pub(super) struct Ticks {
     source: Source,
+    current: Option<Place>,
+    /// From the newest, without those that meet the one before.
     places: Vec<Place>,
 }
 
 impl Memory {
-    /// Shows the matches of `source`, which are at `places`.
+    /// Shows the matches of `source`, which are at `places` from the newest,
+    /// and the one the reader is at, which is at `current`.
     pub(in crate::app::chat_ui) fn mark_ticks(
         &self,
         source: Source,
+        current: impl FnOnce() -> Option<Place>,
         places: impl FnOnce() -> Vec<Place>,
     ) {
         let mut ticks = self.2.borrow_mut();
-        let current = source.current;
         let was = std::mem::replace(&mut ticks.source, source);
+        if was == source {
+            return;
+        }
+        ticks.current = current();
+        let current = source.current;
         if (Source { current, ..was }) != source {
             ticks.places = places();
+            ticks.places.dedup_by(|place, before| place.meets(before));
         }
     }
     /// How many matches have a tick, and which of them the reader is at.
@@ -74,19 +98,21 @@ pub(super) struct Drawn {
 #[derive(Clone, Copy, PartialEq)]
 struct Of {
     source: Source,
-    /// The layout pass that measured the rows.
-    clock: u64,
+    /// The layout pass that last moved a row.
+    moved: u64,
+    content: f32,
     unloaded: view::Unloaded,
     rail: f32,
 }
 
 impl Drawn {
-    fn new(of: Of, places: &[Place], rows: &[Row], content: f32) -> Self {
+    fn new(of: Of, ticks: &Ticks, rows: &[Row]) -> Self {
         let mut tops: HashMap<&str, f32, foldhash::fast::RandomState> = HashMap::default();
         for row in rows {
             tops.entry(find_navigation::canonical(&row.id))
                 .or_insert(row.bounds.y);
         }
+        let content = of.content;
         let view::Unloaded { before, after } = of.unloaded;
         let loaded = (content - before - after).max(0.0);
         let down = |place: &Place| {
@@ -102,14 +128,17 @@ impl Drawn {
                 .round()
                 .clamp(0.0, (of.rail - HEIGHT).max(0.0))
         };
-        let mut at: Vec<f32> = places.iter().map(down).collect();
-        let current = of.source.current.and_then(|index| at.get(index).copied());
-        at.sort_unstable_by(f32::total_cmp);
-        at.dedup();
+        let mut track = vec![false; of.rail.max(0.0) as usize + 1];
+        for place in &ticks.places {
+            if let Some(marked) = track.get_mut(down(place) as usize) {
+                *marked = true;
+            }
+        }
+        let marked = track.iter().enumerate().filter(|(_, marked)| **marked);
         Self {
             of: Some(of),
-            at,
-            current,
+            at: marked.map(|(y, _)| y as f32).collect(),
+            current: ticks.current.as_ref().map(down),
         }
     }
 }
@@ -145,13 +174,14 @@ pub(super) fn draw(
     }
     let of = Of {
         source: ticks.source,
-        clock: anchor.clock,
+        moved: context.moved,
+        content: geometry.content.height,
         unloaded,
         rail: bounds.height,
     };
     let mut drawn = drawn.borrow_mut();
     if drawn.of != Some(of) {
-        *drawn = Drawn::new(of, &ticks.places, &context.rows, geometry.content.height);
+        *drawn = Drawn::new(of, &ticks, &context.rows);
     }
     let accent = design::accent_color(theme);
     let tick = |renderer: &mut cosmic::Renderer, y: f32, size: Size, color: iced::Color| {
@@ -201,12 +231,10 @@ mod tests {
             bounds: Rectangle::new(iced::Point::new(0.0, y), Size::new(400.0, 100.0)),
             placeholder: false,
         };
-        let of = |current| Of {
-            source: Source {
-                current,
-                ..Source::default()
-            },
-            clock: 0,
+        let of = Of {
+            source: Source::default(),
+            moved: 0,
+            content: 10_000.0,
             unloaded: view::Unloaded {
                 before: 4_000.0,
                 after: 2_000.0,
@@ -222,10 +250,16 @@ mod tests {
             Place::Before(0.2501),
         ];
         let rows = [row("a", 4_100.0), row("b", 5_000.0)];
-        let drawn = Drawn::new(of(Some(2)), &places, &rows, 10_000.0);
+        let mut ticks = Ticks {
+            source: of.source,
+            current: Some(places[2].clone()),
+            places: places.into(),
+        };
+        let drawn = Drawn::new(of, &ticks, &rows);
         assert_eq!(drawn.at, [50.0, 205.0, 250.0, 300.0, 450.0]);
         assert_eq!(drawn.current, Some(250.0));
-        assert_eq!(Drawn::new(of(None), &places, &rows, 10_000.0).current, None);
+        ticks.current = None;
+        assert_eq!(Drawn::new(of, &ticks, &rows).current, None);
     }
 
     #[test]
@@ -237,14 +271,40 @@ mod tests {
             window: (0, 9),
             around: (0, 0),
         };
-        memory.mark_ticks(source, || vec![Place::Before(0.5), Place::Before(0.2)]);
+        let at = |place| move || Some(Place::Before(place));
+        memory.mark_ticks(source, at(0.5), || {
+            vec![Place::Before(0.5), Place::Before(0.2)]
+        });
         assert_eq!(memory.ticks(), (2, Some(0)));
         let current = Some(1);
-        memory.mark_ticks(Source { current, ..source }, || {
+        memory.mark_ticks(Source { current, ..source }, at(0.2), || {
             unreachable!("only the reader moved")
         });
         assert_eq!(memory.ticks(), (2, Some(1)));
-        memory.mark_ticks(Source::default(), Vec::new);
+        memory.mark_ticks(Source::default(), || None, Vec::new);
         assert_eq!(memory.ticks(), (0, None));
+    }
+
+    /// However many matches there are, what is kept to draw them is bounded
+    /// by how finely a scrollbar can show them.
+    #[test]
+    fn matches_nobody_could_tell_apart_share_a_tick() {
+        let memory = Memory::default();
+        let source = Source {
+            listing: 1,
+            ..Source::default()
+        };
+        let through = |at: u32| (at as f32 + 0.5) / 50_000.0;
+        memory.mark_ticks(
+            source,
+            || None,
+            || {
+                let after = (0..50_000).rev().map(|at| Place::After(through(at)));
+                let loaded = (0..3).map(|at| Place::Loaded(format!("item-{at}"), 0.5));
+                let before = (0..50_000).rev().map(|at| Place::Before(through(at)));
+                after.chain(loaded).chain(before).collect()
+            },
+        );
+        assert_eq!(memory.ticks().0, 2 * PARTS as usize + 3);
     }
 }

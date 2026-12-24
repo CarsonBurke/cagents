@@ -1692,8 +1692,11 @@ impl Runtime {
                 view::later_history(&self.snapshot),
             )
         };
-        self.scroll_memory
-            .mark_ticks(whole.tick_source(around), || whole.ticks(around));
+        self.scroll_memory.mark_ticks(
+            whole.tick_source(around),
+            || whole.tick(around),
+            || whole.ticks(around),
+        );
     }
     /// Ends the search, and keeps its text for when Find is opened again.
     pub(super) fn close_find(&mut self) {

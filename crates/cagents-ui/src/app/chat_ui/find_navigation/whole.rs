@@ -1114,23 +1114,30 @@ impl Whole {
             around,
         }
     }
+    /// Where the current match is in the conversation, if it is listed.
+    pub(super) fn tick(&self, around: (u64, u64)) -> Option<ticks::Place> {
+        self.index()?;
+        self.current.map(|at| self.tick_at(at, around))
+    }
     /// Where each listed match is in the conversation, from the newest.
-    pub(super) fn ticks(&self, (before, after): (u64, u64)) -> Vec<ticks::Place> {
+    pub(super) fn ticks(&self, around: (u64, u64)) -> Vec<ticks::Place> {
+        (self.listed.iter())
+            .map(|at| self.tick_at(*at, around))
+            .collect()
+    }
+    fn tick_at(&self, at: u64, (before, after): (u64, u64)) -> ticks::Place {
         let Range { start, end } = self.window.items;
         // What the provider hasn't handed over comes before the first place.
         let unread = before.saturating_sub(start);
         let through = |at: u64, of: u64| ((at as f32 + 0.5) / of.max(1) as f32).min(1.0);
-        let place = |at: &u64| {
-            if *at < start {
-                ticks::Place::Before(through(unread + at, unread + start))
-            } else if *at >= end {
-                ticks::Place::After(through(at - end, after))
-            } else {
-                let item = self.hits.get(at).map(|hit| hit.item.clone());
-                ticks::Place::Loaded(item.unwrap_or_default(), through(at - start, end - start))
-            }
-        };
-        self.listed.iter().map(place).collect()
+        if at < start {
+            ticks::Place::Before(through(unread + at, unread + start))
+        } else if at >= end {
+            ticks::Place::After(through(at - end, after))
+        } else {
+            let item = self.hits.get(&at).map(|hit| hit.item.clone());
+            ticks::Place::Loaded(item.unwrap_or_default(), through(at - start, end - start))
+        }
     }
 
     /// What this search leaves out, if anything.
