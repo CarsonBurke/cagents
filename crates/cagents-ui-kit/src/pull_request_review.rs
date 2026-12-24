@@ -1337,7 +1337,7 @@ impl State {
                     cached_host == host && *cached_at == ready_at && *deadline > now
                 });
         if !reuse {
-            let deadline = now + Duration::from_secs(ready_at - wall_now);
+            let deadline = now + crate::github::polling::wait_for(ready_at, wall_now);
             self.host_ready_cache = Some((host.to_owned(), ready_at, deadline));
         }
         self.host_ready_cache.as_ref().map(|(_, _, at)| *at)

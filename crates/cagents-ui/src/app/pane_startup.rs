@@ -1202,14 +1202,13 @@ impl Cagents {
         let (index, durable_index) = self.pane_insertion_indices_after(source_id);
         let id = card.id;
         let update = match self.workspace.add_card(
-            WorkspaceCard::new(
+            WorkspaceCard::from_saved(
                 id,
                 user_title
                     .as_deref()
                     .unwrap_or_else(|| browser_host::presentation_title(&card.kind, &card.title)),
-                CardWidth::Fraction(card.width_fraction),
-            )
-            .expect("cloned pane has valid width"),
+                card.width_fraction,
+            ),
             index,
             true,
         ) {

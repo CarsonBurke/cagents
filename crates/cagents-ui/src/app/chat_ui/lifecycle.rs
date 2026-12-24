@@ -1326,12 +1326,7 @@ impl Cagents {
         let update = self
             .workspace
             .add_card(
-                WorkspaceCard::new(
-                    card_id,
-                    initial_title,
-                    CardWidth::Fraction(card.width_fraction),
-                )
-                .expect("new chat card is valid"),
+                WorkspaceCard::from_saved(card_id, &initial_title, card.width_fraction),
                 index,
                 true,
             )
