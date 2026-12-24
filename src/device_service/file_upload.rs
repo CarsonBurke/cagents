@@ -835,10 +835,20 @@ pub fn send_terminal(
 #[cfg(feature = "ui")]
 pub(super) fn send_saved(
     path: &std::path::Path,
+    sha256: &str,
     mut sent: impl FnMut(u64, u64),
 ) -> Result<std::path::PathBuf, String> {
-    send_file(
-        path,
+    send_source(
+        || {
+            let source = Source::snapshot(path, Rule::Terminal, &|| Ok(()))?;
+            if source.sha256 == sha256 {
+                Ok(source)
+            } else {
+                Err(SendError::Refused(
+                    "this computer's copy changed before it was sent".into(),
+                ))
+            }
+        },
         Rule::Terminal,
         |received, total| {
             sent(received, total);
@@ -861,13 +871,30 @@ pub(super) fn send_saved(
 fn send_file(
     path: &std::path::Path,
     rule: Rule,
+    sent: impl FnMut(u64, u64) -> Result<(), String>,
+    active: &dyn Fn() -> Result<(), String>,
+    cancellation: Option<&Cancellation>,
+) -> Result<std::path::PathBuf, SendError> {
+    send_source(
+        || Source::open(path, rule, active),
+        rule,
+        sent,
+        active,
+        cancellation,
+    )
+}
+
+#[cfg(feature = "ui")]
+fn send_source(
+    open: impl FnOnce() -> Result<Source, SendError>,
+    rule: Rule,
     mut sent: impl FnMut(u64, u64) -> Result<(), String>,
     active: &dyn Fn() -> Result<(), String>,
     cancellation: &Cancellation,
 ) -> Result<std::path::PathBuf, SendError> {
     use crate::terminal_ipc::named::Operation as _;
     let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
-    let mut source = Source::open(path, rule, active)?;
+    let mut source = open()?;
     active().map_err(SendError::Refused)?;
     let mut client = super::image_upload::connect_for_transfer(device, |failure, device| {
         failure_message(failure, device, rule)
@@ -961,6 +988,26 @@ impl Source {
         rule: Rule,
         active: &dyn Fn() -> Result<(), String>,
     ) -> Result<Self, SendError> {
+        Self::of(path, rule, active, false)
+    }
+
+    /// What `path` holds now, kept apart from what is written to it while it
+    /// is sent, where this computer has room for that.
+    #[cfg(feature = "ui")]
+    fn snapshot(
+        path: &std::path::Path,
+        rule: Rule,
+        active: &dyn Fn() -> Result<(), String>,
+    ) -> Result<Self, SendError> {
+        Self::of(path, rule, active, true)
+    }
+
+    fn of(
+        path: &std::path::Path,
+        rule: Rule,
+        active: &dyn Fn() -> Result<(), String>,
+        apart: bool,
+    ) -> Result<Self, SendError> {
         use crate::digest::hex;
         use sha2::Digest;
         use std::{io::Read, os::unix::fs::OpenOptionsExt};
@@ -986,6 +1033,21 @@ impl Source {
         let total = metadata.len();
         if total == 0 {
             return Err(SendError::Refused(format!("{name} is empty.")));
+        }
+        if apart {
+            // Beside it, where a filesystem that can shares its blocks.
+            let taken = path
+                .parent()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+                .and_then(tempfile::tempfile_in)
+                .and_then(|mut taken| std::io::copy(&mut file, &mut taken).map(|_| taken));
+            match taken {
+                Ok(taken) => file = taken,
+                Err(error) => {
+                    tracing::debug!(%error, "a file is sent as it changes, not from a snapshot");
+                }
+            }
+            std::io::Seek::rewind(&mut file).map_err(cannot)?;
         }
         let mut hasher = sha2::Sha256::new();
         let mut buffer = vec![0; PART_BYTES];

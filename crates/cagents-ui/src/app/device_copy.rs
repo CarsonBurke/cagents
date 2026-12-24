@@ -51,6 +51,8 @@ pub(super) struct EditedCopy {
     /// The copy settled while a save or a replacement was under way: read
     /// it again once that ends, since only then is what it holds next.
     dirty: bool,
+    /// How many times a save went again by itself since one was saved or the
+    /// person last acted: see [`MAX_RESENDS`].
     resends: u8,
     /// How far the notice of a large save under way last said it had come,
     /// in tenths.
@@ -524,6 +526,9 @@ fn fetch_device_version(record: &Record) -> Result<(PathBuf, Base), String> {
             }),
         ) if content == held => Ok(Base { content, revision }),
         (Err(error), _) => Err(error.to_string()),
+        (_, Err(copy_edits::ReadOnly::Unreadable(error) | copy_edits::ReadOnly::Local(error))) => {
+            Err(error)
+        }
         _ => Err(format!(
             "{} changed while its version was fetched",
             record.device
@@ -595,6 +600,9 @@ impl Cagents {
                 let text = notice.into_text();
                 copy.dialog_said = Some(text.clone());
                 self.device_ui.notice = Some(text);
+                // What the window's notices said of it before the dialog
+                // opened, such as how far the save had come, is over.
+                self.resolve_notice(NoticeKey::DeviceCopy(id));
                 return;
             }
             // The banner says what the copy waits on, which what the dialog
@@ -961,6 +969,14 @@ impl Cagents {
             );
             return Task::none();
         }
+        // A new save, rather than what is read again after one failed. One
+        // after a failure the person was told of goes with a single retry, so
+        // an app that keeps saving doesn't keep the failure from them.
+        copy.resends = match copy.state {
+            State::Idle => 0,
+            State::Failed { .. } => copy.resends.min(MAX_RESENDS - 1),
+            _ => copy.resends,
+        };
         if std::mem::take(&mut copy.unwatched) {
             self.resolve_notice(NoticeKey::DeviceCopyWatch(id));
         }
@@ -1007,6 +1023,7 @@ impl Cagents {
                 if content == copy.record.base.content =>
             {
                 copy.state = State::Idle;
+                copy.resends = 0;
                 if matches!(state, State::Failed { .. }) {
                     self.resolve_notice(NoticeKey::DeviceCopy(id));
                 }
@@ -1027,7 +1044,6 @@ impl Cagents {
                 Task::none()
             }
             (state @ (State::Idle | State::Failed { .. }), Change::Holds(content)) => {
-                copy.resends = 0;
                 if matches!(state, State::Failed { .. }) {
                     // Its choices, and a question about discarding, are
                     // moot while this save goes, as with Try again.
@@ -1188,13 +1204,17 @@ impl Cagents {
                     self.device_copy_not_sending(id);
                     self.settle_device_copy(id)
                 } else {
+                    self.device_copy_not_sending(id);
                     self.send_device_copy(id, content)
                 }
             }
+            // Past the limit the person is told, and what the copy holds
+            // waits for its next save or Try again: read again now, it would
+            // go again and take the failure back.
             Sent::Resend(_) => {
+                copy.dirty = false;
                 let reason = format!("{device} kept changing the file while it was saved");
-                let failed = self.device_copy_failed(id, Failure::Refused(reason));
-                Task::batch([failed, self.settle_device_copy(id)])
+                self.device_copy_failed(id, Failure::Refused(reason))
             }
             // The app saved again meanwhile, so what was sent is no longer
             // what the copy holds, which the device refuses: that goes next.
@@ -1209,8 +1229,8 @@ impl Cagents {
                 Task::batch([failed, self.settle_device_copy(id)])
             }
             Sent::Failed(reason) => {
-                let failed = self.device_copy_failed(id, Failure::Refused(reason));
-                Task::batch([failed, self.settle_device_copy(id)])
+                copy.dirty = false;
+                self.device_copy_failed(id, Failure::Refused(reason))
             }
             Sent::Gone(gone) => {
                 let failed = self.device_copy_failed(id, Failure::Gone(gone));
@@ -2121,6 +2141,44 @@ pub(super) mod tests {
         drop(app.update(sending(total * 9 / 10)));
         assert!(matches!(state(&app, id), State::Failed { .. }));
         assert!(!in_window(&app, id).unwrap().message.contains("90%"));
+    }
+
+    /// An app that saves again faster than each save fails can't keep the
+    /// failure from the person, nor have it go round forever.
+    #[tokio::test]
+    async fn a_save_the_app_keeps_overtaking_is_said_to_fail() {
+        let test = writable("/remote/project", "first", "original");
+        let mut app = app();
+        let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+        changed(&mut app, id, "draft 0");
+        for draft in 1..=MAX_RESENDS + 1 {
+            assert_eq!(state(&app, id), State::Sending, "draft {draft}");
+            let text = format!("draft {draft}");
+            std::fs::write(&test.copy, &text).unwrap();
+            changed(&mut app, id, &text);
+            round(
+                &mut app,
+                Message::DeviceCopy(Event::Sent {
+                    id,
+                    content: "earlier".into(),
+                    sent: Sent::Failed("Lost the connection to the device".into()),
+                }),
+            )
+            .await;
+        }
+        assert!(matches!(state(&app, id), State::Failed { .. }));
+        assert!(
+            in_window(&app, id)
+                .unwrap()
+                .message
+                .contains("Couldn't save")
+        );
+
+        // Its next save goes again, and is told of too.
+        changed(&mut app, id, "later");
+        assert_eq!(state(&app, id), State::Sending);
+        sent(&mut app, id, "later", Sent::Failed("still".into()));
+        assert!(matches!(state(&app, id), State::Failed { .. }));
     }
 
     /// The device's version, written over the copy, really replaces it only

@@ -50,15 +50,25 @@ pub struct Looked {
     pub revision: FileRevision,
 }
 
+/// Looks, or replaces. Reading, copying and hashing a large file takes a
+/// while, so `admit` is asked, with no lock held, only for the moment the new
+/// content takes the file's place, and what it answers is held until then.
 #[cfg(feature = "host")]
-pub fn execute(request: Request) -> Result<Reply, String> {
+pub fn execute<G>(
+    request: Request,
+    admit: impl FnOnce() -> Result<G, String>,
+) -> Result<Reply, String> {
     let store = super::file_upload::store_directory()
         .ok_or("This device has no application data folder for files sent to it.")?;
-    execute_in(&store, request)
+    execute_in(&store, request, admit)
 }
 
 #[cfg(feature = "host")]
-fn execute_in(store: &std::path::Path, request: Request) -> Result<Reply, String> {
+fn execute_in<G>(
+    store: &std::path::Path,
+    request: Request,
+    admit: impl FnOnce() -> Result<G, String>,
+) -> Result<Reply, String> {
     match request {
         Request::Look { root, path } => {
             let root = crate::fs_safety::Root::open(&root).map_err(|error| error.to_string())?;
@@ -76,7 +86,15 @@ fn execute_in(store: &std::path::Path, request: Request) -> Result<Reply, String
                 sha256: expected,
                 revision,
             };
-            let replaced = replace(store, &root, &path, &expected, staged.as_deref(), &sha256);
+            let replaced = replace(
+                store,
+                &root,
+                &path,
+                &expected,
+                staged.as_deref(),
+                &sha256,
+                admit,
+            );
             // Nothing else names it, whatever came of the save.
             if let Some(staged) = &staged
                 && let Err(error) = super::file_upload::remove(store, staged)
@@ -135,14 +153,32 @@ impl<R: std::io::Read> std::io::Read for Checked<'_, R> {
     }
 }
 
+/// What a SQLite database starts with.
 #[cfg(feature = "host")]
-fn replace(
+const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
+
+/// The file's revision and first bytes, read without opening it in this
+/// process, where closing it could release a database's locks.
+#[cfg(feature = "host")]
+fn glance(
+    root: &crate::fs_safety::Root,
+    path: &std::path::Path,
+) -> Result<(Vec<u8>, FileRevision), String> {
+    crate::file_read::Reader::open_beneath(root, path)
+        .map_err(|error| error.to_string())?
+        .read_versioned(SQLITE_HEADER.len() as u64)
+        .map_err(changed_while_read)
+}
+
+#[cfg(feature = "host")]
+fn replace<G>(
     store: &std::path::Path,
     root: &std::path::Path,
     path: &std::path::Path,
     expected: &Looked,
     staged: Option<&std::path::Path>,
     sha256: &str,
+    admit: impl FnOnce() -> Result<G, String>,
 ) -> Result<Saved, String> {
     let staged = staged
         .map(|staged| super::file_upload::open_stored(store, staged))
@@ -151,17 +187,19 @@ fn replace(
     let (root, canonical) = super::editor_write_root(root).map_err(|error| error.to_string())?;
     let target = canonical.join(path);
     let lock = super::mutation_lock(target.clone());
-    let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut held = None;
     let changed = || "file changed on the device; reload before saving".to_owned();
     super::verify_editor_write_root(&root, &canonical).map_err(|error| error.to_string())?;
     // Its revision alone refuses early, before the content is copied; the
     // whole version is compared just before the new one takes its place.
-    let (_, revision) = crate::file_read::Reader::open_beneath(&root, path)
-        .map_err(|error| error.to_string())?
-        .read_versioned(0)
-        .map_err(changed_while_read)?;
+    let (start, revision) = glance(&root, path)?;
     if revision != expected.revision {
         return Err(changed());
+    }
+    if start == SQLITE_HEADER {
+        return Err(
+            "it's a database, which something may be using, so it isn't replaced whole".into(),
+        );
     }
     if let Some(staged) = &staged {
         let needed = staged.metadata().map_err(|error| error.to_string())?.len();
@@ -190,14 +228,29 @@ fn replace(
             if look(&root, path)? != *expected {
                 return Err(changed());
             }
+            // Admission first, as the editor's saves take them: waiting for
+            // it under the lock would hold those saves, and what waits for
+            // them, up.
+            let admitted = admit()?;
+            held = Some((
+                lock.lock().unwrap_or_else(|poison| poison.into_inner()),
+                admitted,
+            ));
+            // Any change since the look above, even to the same content,
+            // is another revision.
+            if glance(&root, path)?.1 != expected.revision {
+                return Err(changed());
+            }
             super::verify_editor_write_root(&root, &canonical).map_err(|error| error.to_string())
         },
         crate::fs_safety::sync_directory,
     )?;
+    // Rename can change ctime, so this is read after publication, while the
+    // lock still orders cagents' saves.
+    let revision = FileRevision::of(&published.file).ok();
+    drop(held);
     Ok(Saved {
-        // Rename can change ctime, so this is read after publication, while
-        // the lock still orders cagents' saves.
-        revision: FileRevision::of(&published.file).ok(),
+        revision,
         durability_error: published.durability_error,
     })
 }
@@ -257,8 +310,27 @@ pub fn request_replace(
     sha256: String,
     sent: impl FnMut(u64, u64),
 ) -> Result<Saved, Failure> {
-    // Asked before a large file is sent to a device that can't publish it.
-    drop(client()?);
+    // Asked before a large file is sent to a device that can't publish it,
+    // that changed its version, or that holds this one since a save whose
+    // answer was lost.
+    let look = Request::Look {
+        root: root.clone(),
+        path: path.clone(),
+    };
+    let Reply::Looked(looked) = request(&mut client()?, look)? else {
+        return Err(unexpected());
+    };
+    if looked.sha256 == sha256 {
+        return Ok(Saved {
+            revision: Some(looked.revision),
+            durability_error: None,
+        });
+    }
+    if looked != expected {
+        return Err(Failure::Failed(
+            "file changed on the device; reload before saving".into(),
+        ));
+    }
     let empty = std::fs::metadata(copy)
         .map_err(|error| Failure::Failed(format!("Cannot read {}: {error}", copy.display())))?
         .len()
@@ -266,7 +338,7 @@ pub fn request_replace(
     let staged = if empty {
         None
     } else {
-        Some(super::file_upload::send_saved(copy, sent).map_err(Failure::Failed)?)
+        Some(super::file_upload::send_saved(copy, &sha256, sent).map_err(Failure::Failed)?)
     };
     // On a connection of its own: the transfer can outlast an idle one.
     let replaced = request(
@@ -329,6 +401,7 @@ mod tests {
                     root: self.root.clone(),
                     path: "logo.png".into(),
                 },
+                || Ok(()),
             ) else {
                 panic!("the device names the version it holds");
             };
@@ -341,6 +414,16 @@ mod tests {
             staged: Option<PathBuf>,
             sha256: String,
         ) -> Result<Saved, String> {
+            self.replace_admitted(expected, staged, sha256, || Ok(()))
+        }
+
+        fn replace_admitted(
+            &self,
+            expected: Looked,
+            staged: Option<PathBuf>,
+            sha256: String,
+            admit: impl FnOnce() -> Result<(), String>,
+        ) -> Result<Saved, String> {
             match execute_in(
                 &self.store,
                 Request::Replace {
@@ -351,6 +434,7 @@ mod tests {
                     staged,
                     sha256,
                 },
+                admit,
             )? {
                 Reply::Replaced(saved) => Ok(saved),
                 Reply::Looked(_) => panic!("a save's reply"),
@@ -443,5 +527,52 @@ mod tests {
             assert_eq!(std::fs::read(device.file()).unwrap(), b"\0old");
         }
         assert_eq!(std::fs::read(&outside).unwrap(), b"\0private");
+    }
+
+    /// Admission is asked last, with the save lock free, and what changed
+    /// while it was waited for is still refused.
+    #[test]
+    fn a_save_is_admitted_only_as_it_takes_the_files_place() {
+        let device = Device::holding(b"\0old");
+        let refused = device
+            .replace_admitted(
+                device.look(),
+                Some(device.stage(b"\0mine")),
+                sha256_hex(b"\0mine"),
+                || Err("shutting down".into()),
+            )
+            .unwrap_err();
+        assert_eq!(refused, "shutting down");
+        assert_eq!(std::fs::read(device.file()).unwrap(), b"\0old");
+        assert_eq!(device.names(&device.root), 1, "no temporary file stays");
+
+        let refused = device
+            .replace_admitted(
+                device.look(),
+                Some(device.stage(b"\0mine")),
+                sha256_hex(b"\0mine"),
+                || {
+                    let lock = super::super::mutation_lock(device.file());
+                    assert!(lock.try_lock().is_ok(), "an editor's save isn't held up");
+                    std::fs::write(device.root.join("theirs"), b"\0old").unwrap();
+                    std::fs::rename(device.root.join("theirs"), device.file()).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(refused.contains("file changed on the device"), "{refused}");
+    }
+
+    #[test]
+    fn a_database_is_not_replaced() {
+        let device = Device::holding(b"SQLite format 3\0pages");
+        let refused = device
+            .replace(
+                device.look(),
+                Some(device.stage(b"\0mine")),
+                sha256_hex(b"\0mine"),
+            )
+            .unwrap_err();
+        assert!(refused.contains("a database"), "{refused}");
     }
 }

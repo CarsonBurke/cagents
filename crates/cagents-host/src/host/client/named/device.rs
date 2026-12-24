@@ -98,7 +98,7 @@ fn admit_file<'a>(
 }
 
 /// Looks at, or saves over, a device file by its digest, admitted as the
-/// editor's saves are.
+/// editor's saves are, again as the save is published.
 pub(super) fn replace_file(
     host: &SharedHost,
     client_id: ClientId,
@@ -108,10 +108,23 @@ pub(super) fn replace_file(
     use device_service::file_replace::Request;
     let request = payload::<Request>(frame)?;
     let (Request::Look { root, path } | Request::Replace { root, path, .. }) = &request;
+    let (root, path) = (root.clone(), path.clone());
     let gate = control_gate(host);
-    let _shared = admit_file(host, client_id, &gate, root, path)?;
-    let replaced = device_service::file_replace::execute(request)
-        .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    // A large file takes a while to read and copy, which must not hold back
+    // shutdown or an upgrade: only publishing it is done under admission.
+    drop(admit_file(host, client_id, &gate, &root, &path)?);
+    let mut refused = None;
+    let replaced = device_service::file_replace::execute(request, || {
+        admit_file(host, client_id, &gate, &root, &path).map_err(|error| {
+            let message = error.message.clone();
+            refused = Some(error);
+            message
+        })
+    });
+    let replaced = replaced.map_err(|error| {
+        refused
+            .unwrap_or_else(|| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))
+    })?;
     reply::<Request>(frame, proof, replaced, Vec::new())
 }
 
