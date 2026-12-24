@@ -254,7 +254,12 @@ impl Cagents {
             let mut directories: Vec<_> = automation_directories(project).collect();
             // An automation usually runs in the project itself.
             directories.sort_by_key(|(directory, _)| *directory != main);
-            let names: Vec<_> = directories.iter().map(|(_, name)| *name).collect();
+            // The main checkout goes by what it is, so its name is free.
+            let names: Vec<_> = directories
+                .iter()
+                .filter(|(directory, _)| *directory != main)
+                .map(|(_, name)| *name)
+                .collect();
             targets.extend(directories.iter().map(|(directory, name)| TargetChoice {
                 project: project.name.clone(),
                 label: if *directory == main {
