@@ -611,7 +611,8 @@ if Path('warning-' + lane).exists():
         def named():
             with patch.object(sentinel, "github", return_value=""):
                 sentinel.report(self.repo, self.state, state)
-            return re.findall(r"^Likely: \w+ (.+)$", (self.state / "issue.md").read_text(), re.MULTILINE)
+            found = re.search(r"^Likely \(.*\):((?:\n  .*)+)", (self.state / "issue.md").read_text(), re.MULTILINE)
+            return re.findall(r"^  \w+ (.+)$", found[1], re.MULTILINE) if found else []
 
         # Without a lane's own pass, the last commit every lane passed at.
         self.assertEqual(named(), ["change host.rs", "add ui.rs"])
@@ -627,7 +628,7 @@ if Path('warning-' + lane).exists():
         self.now += sentinel.TEST_PASS_COOLDOWN
         self.tick()
         body = (self.state / "test-issue.md").read_text()
-        self.assertRegex(body, r"(?m)^Likely: \w+ add the test that breaks$")
+        self.assertRegex(body, r"(?m)^Likely \(.*\):\n  \w+ add the test that breaks$")
         # Its lanes are read up to the first code block.
         self.assertIn("- host: exit 101", body.partition("```")[0])
         passed = json.loads((self.state / "state.json").read_text())["tests_lane_passed"]
@@ -2087,9 +2088,9 @@ cat {answer}
     def test_an_open_issue_gets_one_comment_on_each_new_failure(self):
         rust, state = ".github/workflows/rust.yml", self.state / "github-run-rust.json"
 
-        def issues(number, *failing, known=True, **more):
+        def issues(number, *failing, known=True, at=self.first, **more):
             """The calls once run NUMBER failed with the tests FAILING, whether or not what is `known` says which."""
-            found = {f"test {test}": {"says": f"test {test}", "search": ["-G", test, "--"], "passed": None, "sha": self.first,
+            found = {f"test {test}": {"says": f"test {test}", "search": ["-G", test, "--"], "passed": None, "sha": at,
                                       "run": f"Rust run {number}"} for test in failing}
             self.github_runs = {rust: {"opening": "Failed.", "detail": f"Run {number}"} | ({"found": found} if known else {}) | more}
             before = len(self.recorded()) if self.calls.exists() else 0
@@ -2125,6 +2126,12 @@ cat {answer}
         self.assertEqual(issues(8, "a", known=False), [])
         self.assertEqual(issues(8, "a"), [])
         self.assertEqual(said(issues(9, "a", "f")), ["edit", "reopen", "comment"])
+        # One that is back after its lane passed, while another lane kept the issue open, is told again, once.
+        with patch.object(sentinel.github_runs, "returned", side_effect=lambda _, seen_at, entry: seen_at != entry["sha"]) as returned:
+            self.assertEqual(said(issues(10, "a", at="b" * 40)), ["edit", "reopen", "comment"])
+            self.assertEqual(issues(10, "a", at="b" * 40), [])
+            self.assertEqual(json.loads(state.read_text())["seen"], {"test a": "b" * 40, "test f": self.first})
+        self.assertEqual(returned.call_args.args[0], self.repo)
 
     def test_a_long_tick_reads_github_again_after_each_lane(self):
         failed = {".github/workflows/rust.yml": {"opening": "Failed.", "detail": "Run 9"}}

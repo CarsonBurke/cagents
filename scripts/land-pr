@@ -29,7 +29,8 @@ history, or delete a file main recently added, is refused unless
 --allow-restore says the revert is intended. While main's test sentinel
 reports a lane failing, on fw16 or in GitHub's own runs, a PR that changes what
 that lane builds is refused unless it says it repairs that issue ("Repairs #N"),
-reverts a commit since the lane last passed ("This reverts commit SHA"), or
+reverts a commit the issue names as Likely ("This reverts commit SHA" or
+"Reverts OWNER/REPO#N"), or
 --allow-red-main says it cannot make that lane worse. Only the sentinel's own
 pass closes a main sentinel's issue: "Fixes #N" for one becomes "Repairs #N" in
 the squash message and the PR's description. A PR that closes an issue with a
@@ -862,17 +863,21 @@ def read_sentinel(root, repository):
     return report
 
 
-def suspected(root, passed, failing):
-    """The commits that may have broken what passed at PASSED and fails at FAILING."""
-    listed = git(root, "rev-list", f"{passed}..{failing}", "--", check=False) if passed and failing else None
-    return listed.stdout.split() if listed and not listed.returncode else []
+def suspected(root, likely, failing):
+    """Those of the LIKELY commits that main had at FAILING, in full, each with its subject."""
+    found = []
+    for commit in likely if failing else []:
+        shown = git(root, "log", "-1", "--format=%H%x00%s", commit, "--", check=False)
+        if not shown.returncode and not git(root, "merge-base", "--is-ancestor", commit, failing, check=False).returncode:
+            found.append(tuple(shown.stdout.strip().split("\0")))
+    return found
 
 
 def says_it_repairs(text, repository, issues, suspects):
     """Whether TEXT says it repairs one of ISSUES, or reverts one of the SUSPECTS."""
-    undone = landing_checks.reverted(text)
+    undone = landing_checks.reverted(text, repository)
     return (any(landing_checks.links_fix(text, repository, issue) for issue in issues)
-            or bool(undone) and any(commit.startswith(undone) for commit in suspects))
+            or any(landing_checks.is_reverted(*suspect, undone) for suspect in suspects))
 
 
 def landed_fixes(root, repository, issues, failing, suspects, lanes):
@@ -884,9 +889,9 @@ def landed_fixes(root, repository, issues, failing, suspects, lanes):
     for entry in log.stdout.split("\1") if not log.returncode else []:
         commit, _, message = entry.strip("\n").partition("\0")
         # Newest first, so what a later commit took back is known by now.
-        if not commit or commit.startswith(undone):
+        if not commit or landing_checks.is_reverted(commit, message.partition("\n")[0], undone):
             continue
-        undone += landing_checks.reverted(message)
+        undone += landing_checks.reverted(message, repository)
         if says_it_repairs(message, repository, issues, suspects):
             parent = git(root, "rev-parse", "--verify", "--quiet", f"{commit}^", check=False)
             if not parent.returncode:
@@ -924,24 +929,26 @@ def check_test_sentinel(root, repository, number, description, head):
                             (ran, "main's Rust run on GitHub", "main's Rust run on GitHub fails", compiled.get("issue")),
                             (compiled, "main's Rust compile run on GitHub", "main does not compile on GitHub"))]
     # All at once: an author told of one would meet the next on the next try.
-    if refused := [(issue, says, red) for issue, says, red, _ in found if red]:
-        many = len(set().union(*(red for _, _, red in refused))) > 1
-        repairs = lane_list([f'"Repairs #{issue}"' for issue, _, _ in refused])
-        raise Stop(REFUSED, f"{lane_list([says for _, says, _ in refused])}, and #{number} changes what "
-                   f"{'they build' if many else 'it builds'}. Land the fix first; if this PR is "
+    if refused := [entry for entry in found if entry[2]]:
+        many = len(set().union(*(red for _, _, red, *_ in refused))) > 1
+        repairs = lane_list([f'"Repairs #{issue}"' for issue, *_ in refused])
+        named = list(dict.fromkeys(commit[:12] for *_, suspects in refused for commit in suspects))
+        revert = f" (a revert of {', '.join(named)}, named there as Likely, counts too)" if named else ""
+        raise Stop(REFUSED, f"{lane_list([says for _, says, *_ in refused])}, and #{number} changes what "
+                   f"{'they build' if many else 'it builds'}. Land the fix first{revert}; if this PR is "
                    f"the fix, add {repairs} to its description; if it cannot make those "
                    "failures worse, pass --allow-red-main")
-    return list(dict.fromkeys(issue for *_, linked in found for issue in linked))
+    return list(dict.fromkeys(issue for *_, linked, _ in found for issue in linked))
 
 
 def check_red_lanes(root, repository, number, messages, description, lanes, report, source, fails, compiled=None):
     """`check_test_sentinel` for one issue's REPORT, on SOURCE. What repairs the
     issue COMPILED also repairs a lane that only did not compile here.
 
-    Returns the issue, what it says fails, the lanes that hold the PR, and the
-    issues that only the description says it repairs."""
+    Returns the issue, what it says fails, the lanes that hold the PR, the
+    issues that only the description says it repairs, and the commits whose revert would do."""
     snapshot, issue = report.get("snapshot"), report.get("issue")
-    green = issue, "", [], []
+    green = issue, "", [], [], []
     if not snapshot:
         if issue is not None or report.get("error"):
             say(f"{source} could not be read ({report.get('error') or 'no report yet'}); "
@@ -966,7 +973,7 @@ def check_red_lanes(root, repository, number, messages, description, lanes, repo
     for lane in red:
         issues = (issue, compiled) if compiled and lane in snapshot.get("unbuilt", []) else (issue,)
         alike[(snapshot.get("failed_at") or {}).get(lane, failing), issues].add(lane)
-    suspects = {commit: suspected(root, snapshot.get("passed"), commit) for commit, _ in alike}
+    suspects = {commit: suspected(root, snapshot.get("likely", []), commit) for commit, _ in alike}
     if awaiting := set().union(*(landed_fixes(root, repository, issues, commit, suspects[commit], group)
                                  for (commit, issues), group in alike.items() if commit)):
         say(f"a fix for the {lanes_named(awaiting)} (#{issue}) is on main, awaiting the sentinel's retest")
@@ -980,8 +987,14 @@ def check_red_lanes(root, repository, number, messages, description, lanes, repo
                 if text is description:
                     # A revert named only there is a repair of this issue.
                     linked.add(next((said for said in issues if landing_checks.links_fix(text, repository, said)), issue))
-    says = f"{fails} in the {lanes_named(red)}{f' at {failing[:12]}' if failing else ''} (#{issue})" if red else ""
-    return issue, says, sorted(red), sorted(linked)
+    held = collections.defaultdict(set)
+    for (commit, _), group in alike.items():
+        if red & group:
+            held[commit] |= red & group
+    where = lane_list([f"in the {lanes_named(group)}" + (f" at {commit[:12]}" if commit else "")
+                       for commit, group in sorted(held.items(), key=lambda entry: sorted(entry[1]))] or [""])
+    return (issue, f"{fails} {where} (#{issue})", sorted(red), sorted(linked),
+            list(dict.fromkeys(suspect for commit in held for suspect, _ in suspects[commit])))
 
 
 # ---- Issues the PR closes ----------------------------------------------------

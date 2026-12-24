@@ -1535,39 +1535,63 @@ unittest.main()
         self.land_on_main("crates/host/src/fix.rs", f'Reapply "fix: the host lane"\n\nThis reverts commit {undone}.')
         self.assertEqual(self.run_land("--dry-run"), 0, self.output)
 
-    def test_a_revert_of_a_suspect_is_a_fix(self):
+    def test_a_revert_of_a_likely_commit_is_a_fix(self):
         self.cargo_feature("crates/host/src/lib.rs")
-        older = self.land_fix_on_main("crates/host/src/other.rs", "feat: older", merged=False)
+        self.land_fix_on_main("crates/host/src/other.rs", "feat: older", merged=False)
         passed = self.git(self.origin, "rev-parse", "main")
-        suspect = self.land_on_main("crates/host/src/new.rs", "feat: breaks it")
-        failing = self.land_on_main("crates/host/src/new.rs", "feat: on top")
+        beside = self.land_on_main("crates/host/src/beside.rs", "feat: in the range, and not named")
+        suspect = self.land_on_main("crates/host/src/new.rs", "feat: breaks it (#40)")
+        failing = self.land_on_main("crates/host/src/top.rs", "feat: on top")
 
-        def red(**more):
-            self.sentinel(snapshot={"state": "open", "sha": failing, "red_lanes": ["host"], "passed": passed} | more)
+        def red(*likely, **more):
+            self.sentinel(snapshot={"state": "open", "sha": failing, "red_lanes": ["host"], "passed": passed, "likely": likely} | more)
             return self.run_land("--dry-run")
 
+        self.land_on_main("crates/host/src/beside.rs", f"revert: beside\n\nThis reverts commit {beside}.")
+        self.assertEqual(red(suspect[:10]), land.REFUSED, self.output)
+        self.assertIn(f"Land the fix first (a revert of {suspect[:12]}, named there as Likely, counts too)", self.output)
         self.assertEqual(red(), land.REFUSED, self.output)
-        # One from before the last pass broke nothing since.
-        self.land_on_main("crates/host/src/other.rs", f"revert: older\n\nThis reverts commit {older}.")
-        self.assertEqual(red(), land.REFUSED, self.output)
-        self.land_on_main("crates/host/src/new.rs", f"revert: what broke it\n\nThis reverts commit {suspect[:10]}.")
-        self.assertEqual(red(), 0, self.output)
+        self.assertIn("Land the fix first; if", self.output)
+        undone = self.land_on_main("crates/host/src/new.rs", f"revert: what broke it\n\nThis reverts commit {suspect[:10]}.")
+        self.assertEqual(red(suspect[:10]), 0, self.output)
         self.assertIn("a fix for the host lane (#3839) is on main", self.output)
-        # Without a last pass, nobody knows whom to suspect.
-        self.assertEqual(red(passed=None), land.REFUSED, self.output)
+        # It could not break a lane that failed before it landed, and an issue that names nobody accepts no revert.
+        self.assertEqual(red(suspect[:10], failed_at={"host": beside}), land.REFUSED, self.output)
+        self.assertEqual(red(), land.REFUSED, self.output)
+        # GitHub's Revert button names the pull request.
+        self.land_on_main("crates/host/src/new.rs", f"feat: again\n\nThis reverts commit {undone}.")
+        self.assertEqual(red(suspect[:10]), land.REFUSED, self.output)
+        self.land_on_main("crates/host/src/new.rs", 'Revert "feat: breaks it" (#41)\n\nReverts o/r#40')
+        self.assertEqual(red(suspect[:10]), 0, self.output)
+        self.land_on_main("crates/host/src/new.rs", "feat: and again\n\nReverts o/r#41")
+        self.assertEqual(red(suspect[:10]), land.REFUSED, self.output)
 
-    def test_a_pr_that_reverts_a_suspect_lands(self):
+    def test_a_revert_names_commits_and_this_repositorys_pull_requests(self):
+        for text, said in (("This reverts commit ABCDEF1234.", ("abcdef1234",)), ("Reverts o/r#12", ("#12",)), ("* Reverts #12\r\n", ("#12",)),
+                           ("Reverts x/y#12", ()), ("It reverts o/r#12", ()), ("```\nReverts o/r#12\n```", ())):
+            with self.subTest(text=text):
+                self.assertEqual(land.landing_checks.reverted(text, "o/r"), said)
+
+    def test_a_refusal_names_the_commit_each_lane_failed_at(self):
+        self.cargo_feature("crates/host/src/lib.rs", "crates/dictate/src/lib.rs")
+        self.sentinel(snapshot={"state": "open", "sha": "c" * 40, "red_lanes": ["dictate", "host"], "failed_at": {"host": "e" * 40}})
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("main's tests fail in the dictate lane at cccccccccccc and in the host lane at eeeeeeeeeeee (#3839)", self.output)
+
+    def test_a_pr_that_reverts_a_likely_commit_lands(self):
         self.cargo_feature("crates/host/src/lib.rs")
-        passed = self.git(self.origin, "rev-parse", "main")
-        self.land_fix_on_main("crates/host/src/new.rs", "feat: breaks it", merged=False)
+        beside = self.git(self.origin, "rev-parse", "main")
+        self.land_fix_on_main("crates/host/src/new.rs", "feat: breaks it (#40)", merged=False)
         failing = self.git(self.origin, "rev-parse", "main")
-        self.sentinel(snapshot={"state": "open", "sha": failing, "red_lanes": ["host"], "passed": passed})
-        self.pr(body=f"This reverts commit {passed}.")
+        self.sentinel(snapshot={"state": "open", "sha": failing, "red_lanes": ["host"], "likely": [failing[:10]]})
+        self.pr(body=f"This reverts commit {beside}.")
         self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
-        self.pr(body=f"This reverts commit {failing}.")
-        self.assertEqual(self.run_land(), 0, self.output)
-        self.assertIn("which #7 says it repairs", self.output)
-        self.assertTrue(self.merged()["commit_message"].endswith("\n\nRepairs #3839"), self.merged())
+        for body in (f"This reverts commit {failing}.", "Reverts o/r#40"):
+            with self.subTest(body=body):
+                self.pr(body=body)
+                self.assertEqual(self.run_land(), 0, self.output)
+                self.assertIn("which #7 says it repairs", self.output)
+                self.assertTrue(self.merged()["commit_message"].endswith("\n\nRepairs #3839"), self.merged())
 
     def test_what_repairs_the_compile_issue_repairs_the_lanes_that_did_not_compile(self):
         self.cargo_feature("crates/host/src/lib.rs")

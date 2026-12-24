@@ -396,14 +396,24 @@ def found_by(checkout, passed, failed, search):
 
 
 def suspects(checkout, failed, searches):
-    """A line for each commit most likely to have broken main at FAILED: SEARCHES
+    """A heading and a line for each commit most likely to have broken main at FAILED: SEARCHES
     has, for each thing that failed, the last commit it passed at and its search.
     One that accounts for more of them comes first."""
     counted = collections.Counter()
     for passed, search in [entry for entry in dict.fromkeys(searches) if all(entry)][:SEARCHES]:
         counted.update(found_by(checkout, passed, failed, search))
-    more = [f"and {len(counted) - SUSPECTS_SHOWN} more that changed what failed"] if len(counted) > SUSPECTS_SHOWN else []
-    return [*(f"Likely: {commit[:LINE_CHARACTERS]}" for commit, _ in counted.most_common(SUSPECTS_SHOWN)), *more]
+    more = [f"  and {len(counted) - SUSPECTS_SHOWN} more"] if len(counted) > SUSPECTS_SHOWN else []
+    commits = [f"  {commit[:LINE_CHARACTERS]}" for commit, _ in counted.most_common(SUSPECTS_SHOWN)]
+    # scripts/gh-test-sentinel reads these: reverting one repairs the issue.
+    return ["Likely (changed a file or test named below):", *commits, *more] if commits else []
+
+
+def returned(checkout, seen_at, entry):
+    """Whether what ENTRY says failed had been seen failing at SEEN_AT, and its lane passed on a later commit since."""
+    if not entry["passed"] or seen_at in (entry["sha"], entry["passed"]):
+        return False
+    return not subprocess.run(["git", "-C", str(checkout), "merge-base", "--is-ancestor", seen_at, entry["passed"]],
+                              capture_output=True).returncode
 
 
 def remark(checkout, found):
@@ -411,10 +421,10 @@ def remark(checkout, found):
     said = []
     for run in dict.fromkeys(entry["run"] for entry in found.values()):
         entries = [entry for entry in found.values() if entry["run"] == run]
-        lines = [entry["says"][:LINE_CHARACTERS] for entry in entries[:LINES_SHOWN]]
+        likely = suspects(checkout, entries[0]["sha"], [(entry["passed"], tuple(entry["search"])) for entry in entries])
+        lines = [*likely, *([""] if likely else []), *(entry["says"][:LINE_CHARACTERS] for entry in entries[:LINES_SHOWN])]
         if len(entries) > LINES_SHOWN:
             lines.append(f"and {len(entries) - LINES_SHOWN} more")
-        lines += suspects(checkout, entries[0]["sha"], [(entry["passed"], tuple(entry["search"])) for entry in entries])
         text = "\n".join(lines).replace("```", "'''")
         said.append(f"New in GitHub's {run}:\n\n```text\n{text}\n```")
     return "\n\n".join(said)

@@ -36,13 +36,18 @@ def links_fix(text, repository, issue):
     return any(match["issue"] for match in link(f"{CLOSES}|{REPAIRS}", repository, issue).finditer(text))
 
 
-# As `git revert` writes it.
-REVERTS = re.compile(r"^\W*This reverts commit ([0-9a-f]{7,64})\b", re.IGNORECASE | re.MULTILINE)
+def reverted(text, repository):
+    """What TEXT says it reverts: commits, perhaps abbreviated, as `git revert` writes
+    them, and pull requests of REPOSITORY as "#N", as GitHub's Revert button does."""
+    said = re.compile(rf"^\W*(?:This reverts commit ([0-9a-f]{{7,64}})\b|Reverts (?:{re.escape(repository)})?(#\d+)\b)",
+                      re.IGNORECASE | re.MULTILINE)
+    return tuple((commit or pull).lower() for commit, pull in said.findall(prose(text)))
 
 
-def reverted(text):
-    """The commits, perhaps abbreviated, that TEXT says it reverts."""
-    return tuple(commit.lower() for commit in REVERTS.findall(prose(text)))
+def is_reverted(commit, subject, undone):
+    """Whether COMMIT, or the pull request main's SUBJECT for it ends with, is in UNDONE."""
+    pull = re.search(r"\((#\d+)\)$", subject.strip())
+    return commit.startswith(undone) or bool(pull) and pull[1] in undone
 
 
 ITEM = re.compile(r"^(?P<indent> {0,3})(?:[-*+]|\d+[.)])\s+(?P<text>\S.*)")

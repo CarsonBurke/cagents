@@ -543,6 +543,9 @@ Post job cleanup."""))
         self.assertIn("no network", self.said.getvalue())
 
 
+HEADING = "Likely (changed a file or test named below):"
+
+
 class Suspects(GitHub):
     """Which of the commits since the last pass an issue names first."""
 
@@ -561,7 +564,11 @@ class Suspects(GitHub):
             "failed_tests": [{"target": None, "test": test} for test in tests]}))
 
     def likely(self, path=RUST):
-        return [line.split(" ", 2)[2] for line in self.read()[0][path]["detail"].splitlines() if line.startswith("Likely: ")]
+        lines = self.read()[0][path]["detail"].splitlines()
+        if HEADING not in lines:
+            return []
+        start = lines.index(HEADING) + 1
+        return [line.split(" ", 3)[3] for line in lines[start:lines.index("", start)]]
 
     def test_the_commits_that_changed_what_failed_come_first(self):
         self.run_at(0, "success")
@@ -570,8 +577,8 @@ class Suspects(GitHub):
         self.job(4, name="Rust host", log=self.verdict(errors=["src/a.rs"], tests=["app::tests::it_breaks"]))
         detail = self.read()[0][RUST]["detail"].splitlines()
         short = [self.git("-C", str(self.repo), "rev-parse", "--short", commit) for commit in self.commits]
-        self.assertEqual(detail[2:12], [
-            f"Likely: {short[3]} both", f"Likely: {short[1]} rename a field", f"Likely: {short[2]} add a test", "",
+        self.assertEqual(detail[2:13], [
+            HEADING, f"  {short[3]} both", f"  {short[1]} rename a field", f"  {short[2]} add a test", "",
             f"Commits since {self.commits[0][:12]}, which passed:",
             *(f"  {short[index]} {said}" for index, said in ((4, "something else"), (3, "both"), (2, "add a test"), (1, "rename a field"))), ""])
 
@@ -628,14 +635,14 @@ class Suspects(GitHub):
         self.git("-C", str(self.repo), "merge", "-q", "--no-ff", "-m", "merge it", "topic")
         merge = self.git("-C", str(self.repo), "rev-parse", "--short", "HEAD")
         for search in (github_runs.on_path("src/c.rs"), github_runs.on_test("a::deep")):
-            self.assertEqual(github_runs.suspects(self.repo, "HEAD", [(self.commits[0], search)]), [f"Likely: {merge} merge it"])
+            self.assertEqual(github_runs.suspects(self.repo, "HEAD", [(self.commits[0], search)]), [HEADING, f"  {merge} merge it"])
 
     def test_only_the_likeliest_are_named(self):
         self.commits[4:] = [self.commit(f"edit {index}", "src/b.rs", f"{index}\n") for index in range(github_runs.SUSPECTS_SHOWN + 2)]
         searches = [(self.commits[0], github_runs.on_path("src/b.rs"))]
         found = github_runs.suspects(self.repo, self.commits[-1], searches)
-        self.assertEqual(len(found), github_runs.SUSPECTS_SHOWN + 1)
-        self.assertEqual(found[-1], "and 2 more that changed what failed")
+        self.assertEqual(len(found), github_runs.SUSPECTS_SHOWN + 2)
+        self.assertEqual(found[-1], "  and 2 more")
 
     def test_a_log_names_the_files_and_tests_that_failed(self):
         log = """warning: unused
@@ -672,12 +679,24 @@ test a::two ... ok
         short = self.git("-C", str(self.repo), "rev-parse", "--short", self.commits[2])
         run = f"New in GitHub's [Rust run 4](https://github.example/runs/104) at `{self.commits[4]}`:"
         self.assertEqual(github_runs.remark(self.repo, found),
-                         f"{run}\n\n```text\nsrc/tests.rs:1: error: said\ntest never_there\nLikely: {short} add a test\n```")
+                         f"{run}\n\n```text\n{HEADING}\n  {short} add a test\n\nsrc/tests.rs:1: error: said\ntest never_there\n```")
         # No list is too long for a comment, and none ends its block.
         many = {str(index): found["test never_there"] | {"says": f"test ```{index}"} for index in range(github_runs.LINES_SHOWN + 2)}
         said = github_runs.remark(self.repo, many)
         self.assertTrue(said.endswith("\nand 2 more\n```"), said[-60:])
         self.assertEqual(said.count("```"), 2)
+
+
+    def test_a_failure_returned_when_its_lane_passed_after_it_was_seen(self):
+        def returned(seen_at, passed, failed=4):
+            return github_runs.returned(self.repo, self.commits[seen_at], {
+                "passed": passed if passed is None else self.commits[passed], "sha": self.commits[failed]})
+
+        self.assertTrue(returned(1, 2))
+        # It passed before it was seen, as in an older run that ends later, or on the same commit, as a rerun can.
+        self.assertFalse(returned(2, 1))
+        self.assertFalse(returned(2, 2))
+        self.assertFalse(returned(2, None))
 
 
 class UnderWay(GitHub):
