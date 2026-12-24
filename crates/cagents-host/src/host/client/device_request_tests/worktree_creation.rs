@@ -8,7 +8,7 @@ use crate::{
         CreateWorktreeRequest, WorktreeCreationOutcome, WorktreeInput, WorktreeOperationReport,
         WorktreeOperationState,
     },
-    worktree_creation::{Operation, Progress, Refusal, Reply, Request},
+    worktree_creation::{Issue, Operation, Progress, Refusal, Reply, Request},
 };
 use std::os::unix::net::UnixStream;
 
@@ -97,9 +97,18 @@ impl Window {
     }
 
     fn create(&mut self, request: &CreateWorktreeRequest) -> WorktreeOperationReport {
+        self.create_for(request, None)
+    }
+
+    fn create_for(
+        &mut self,
+        request: &CreateWorktreeRequest,
+        issue: Option<Issue>,
+    ) -> WorktreeOperationReport {
         let Reply::Progress(mut progress) = self.ask(&Request::Start {
             request: Box::new(request.clone()),
             consent: None,
+            issue,
         }) else {
             panic!("expected progress");
         };
@@ -132,6 +141,23 @@ fn created(report: &WorktreeOperationReport) -> PathBuf {
         Some(WorktreeCreationOutcome::Created { worktree, .. }) => worktree.path.clone(),
         outcome => panic!("expected a worktree, got {outcome:?}"),
     }
+}
+
+#[test]
+fn a_worktree_made_for_a_linear_issue_is_linked_to_it_here() {
+    isolated(|window| {
+        let request = window.resolve("sam/eng-123", "").unwrap();
+        let id = "2b498c52-7dc7-4c76-ad59-dfc488c40111";
+        let report = window.create_for(
+            &request,
+            Some(Issue {
+                id: id.into(),
+                identifier: "ENG-123".into(),
+            }),
+        );
+        let linked = crate::linear::context::resolve_at(&created(&report)).unwrap();
+        assert_eq!(linked.issue_id, id);
+    });
 }
 
 #[test]
@@ -321,6 +347,7 @@ fn an_agent_cannot_create_a_worktree_for_a_window() {
             Request::Start {
                 request: request.clone(),
                 consent: None,
+                issue: None,
             },
             Request::Operations { settled: true },
         ] {

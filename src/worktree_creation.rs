@@ -13,13 +13,15 @@
 //! optional fields, which the frames' own encoding cannot.
 
 use crate::{
+    linear::IssuePreview,
     model::OperationId,
+    process::{ProcessFailure, ProcessFailureKind},
     pull_request_checkout::{self as pull_request, CheckoutTarget, PreparedCheckout},
     repository::{
         CancellationToken, CreateWorktreeRequest, ExistingPrCheckoutPlan, Oid,
         PrWorktreeCreationConsent, RepositoryError, RepositoryService, ValidationError,
-        VerifiedPrCheckout, WorktreeInput, WorktreeOperationReport, WorktreeProgressStage,
-        WorktreeRefs,
+        VerifiedPrCheckout, WorktreeCreationOutcome, WorktreeInput, WorktreeOperationReport,
+        WorktreeProgressStage, WorktreeRefs,
     },
     worktree_setup::{self, SetupPlan, SetupPreparation},
 };
@@ -65,6 +67,9 @@ pub enum Request {
     Start {
         request: Box<CreateWorktreeRequest>,
         consent: Option<PrWorktreeCreationConsent>,
+        /// The Linear issue to link the worktree to once it exists.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue: Option<Issue>,
     },
     /// Answers once the creation gets past `seen` or finishes, or after
     /// [`FOLLOW`] without either.
@@ -109,6 +114,24 @@ pub enum Reply {
     SetupPrepared(Box<SetupPreparation>),
     PullRequest(Box<PreparedCheckout>),
     Reconciled(Box<VerifiedPrCheckout>),
+}
+
+/// The Linear issue a worktree is made for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Issue {
+    /// Linear's own ID, which outlasts a move to another team.
+    pub id: String,
+    /// What a person calls it, such as `ENG-123`.
+    pub identifier: String,
+}
+
+impl From<&IssuePreview> for Issue {
+    fn from(issue: &IssuePreview) -> Self {
+        Self {
+            id: issue.id.clone(),
+            identifier: issue.identifier.clone(),
+        }
+    }
 }
 
 /// How long the daemon holds a [`Request::Follow`] with nothing to say. One
@@ -237,6 +260,27 @@ impl Reply {
 /// JSON is text, so the one thing it can't carry is a path that isn't.
 fn unencodable(error: serde_json::Error) -> String {
     format!("A path here isn't valid UTF-8, which cagents can't send to another computer: {error}")
+}
+
+/// Links the worktree `report` says was created to `issue`, before anything
+/// starts in it. One that can't be linked exists all the same, so that is a
+/// warning beside it.
+pub fn link(report: &mut WorktreeOperationReport, issue: &Issue) {
+    let Some(WorktreeCreationOutcome::Created { worktree, warnings }) = &mut report.outcome else {
+        return;
+    };
+    if let Err(error) = crate::linear::context::link_at(&worktree.path, &issue.id, None) {
+        warnings.push(ProcessFailure {
+            kind: ProcessFailureKind::Io,
+            program: "cagents".into(),
+            exit_code: None,
+            signal: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            message: format!("It isn't linked to {}: {error}", issue.identifier),
+            started: false,
+        });
+    }
 }
 
 /// The dialog's facts about `repository` on this computer.

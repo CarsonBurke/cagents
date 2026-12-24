@@ -674,8 +674,12 @@ Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choo
 ### Names and locations for new worktrees
 
 Enter a branch name, a Linear issue ID such as
-`APP-42`, or an `https://linear.app/.../issue/APP-42/title-slug` URL. URLs use
-the issue ID and title slug without fetching Linear metadata.
+`APP-42`, or an `https://linear.app/.../issue/APP-42/title-slug` URL. With a
+[Linear key saved](#linear-tickets-from-the-cli), the dialog shows the issue's
+title, uses the branch name Linear suggests and links the new worktree to the
+issue, so `cagents linear issue --current` works there. **Name it APP-42** keeps
+what you typed as the branch instead. Without a key, or when Linear can't be
+reached, the dialog says so and the branch is the ID, with the title from a URL.
 
 The dialog says what it will create: a new branch and what that starts from, or
 a branch that exists already, here or on a remote. A base such as `main` means
@@ -1621,10 +1625,12 @@ The definition is saved separately from schedules. The request appears in the
 chat that asked for it, between its transcript and composer (above the
 terminal, for an agent in a terminal), and the sidebar marks that chat,
 its channel and its project as waiting for your approval, whichever project the
-window shows. A request whose chat isn't open appears at the top of
-the window while that project is shown. You get one notification too, unless you
-turned off the ones for agents that need you or are looking at the chat. **Review request** opens **Approve scheduled work?** with the saved prompt,
-schedule and timezone, directory, channel, account, model, permissions, and any
+window shows. A request whose chat isn't open has its own row under its
+project in the sidebar, which opens the review from any project, and appears at
+the top of the window while its project is shown. You get one notification too,
+unless you turned off the ones for agents that need you or are looking at the
+chat. **Review request** opens **Approve scheduled work?** with the saved
+prompt, schedule and timezone, directory, channel, account, model, permissions, and any
 shell precheck. **Approve and enable** atomically creates the schedule and its
 approval receipt; **Decline** creates no schedule. The waiting chat
 receives that decision without asking you to copy a terminal command.

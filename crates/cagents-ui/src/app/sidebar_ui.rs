@@ -554,6 +554,9 @@ impl Cagents {
             SidebarAction::WindowMenu => Task::done(cosmic::Action::Cosmic(cosmic::app::Action::ShowWindowMenu)),
             SidebarAction::ReorderMember { project, source, before } => self.reorder_sidebar_member(project, source, before),
             SidebarAction::ReorderProject { project, before } => self.reorder_sidebar_project(project, before),
+            SidebarAction::ReviewRequest { id, revision } => {
+                self.update_automation_approval(automation_approval::Action::Open { id, revision })
+            }
             SidebarAction::CancelWorktreeOperation(id) => self.cancel_worktree_operation(id),
             SidebarAction::DismissWorktreeOperation(id) => self.dismiss_worktree_operation(id),
             SidebarAction::EditWorktreeOperation(id) => self.reopen_worktree_operation(id, false),

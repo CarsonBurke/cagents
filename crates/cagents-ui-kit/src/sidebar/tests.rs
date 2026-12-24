@@ -21267,6 +21267,68 @@ fn attention_decisions_bar_shows_count_refresh_and_holds_height_under_hover() {
     );
 }
 
+/// A request that no open pane shows has a row under its project, folded or
+/// open, that opens its review, and the Attention list names the project.
+#[test]
+fn a_project_offers_its_requests_that_no_pane_shows() {
+    let renderer = headless_renderer();
+    let entry = project();
+    let id = entry.id;
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    let mut state = SidebarState::default();
+    let quiet = sidebar_props(&model, &state);
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    assert!(filtered_projects(&model, &state, false).is_empty());
+
+    let request = ProjectRequest {
+        id: uuid::Uuid::new_v4(),
+        revision: 3,
+        name: "Morning triage".into(),
+        origin: "Asked by “Tidy the backlog”, which isn't open here.".into(),
+    };
+    let review = SidebarAction::ReviewRequest {
+        id: request.id,
+        revision: 3,
+    };
+    let requests = BTreeMap::from([(id, vec![request])]);
+    assert!(state.set_project_requests(requests.clone()));
+    assert!(!state.set_project_requests(requests));
+    assert_eq!(filtered_projects(&model, &state, false).len(), 1);
+    let offered = |state: &SidebarState, compact, modal_open| {
+        frame_enter_presses(&renderer, body(&model, state, compact, modal_open)).contains(&review)
+    };
+    for compact in [false, true] {
+        assert!(
+            offered(&state, compact, false),
+            "attention, compact {compact}"
+        );
+    }
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::All));
+    for _ in 0..2 {
+        for compact in [false, true] {
+            assert!(offered(&state, compact, false), "all, compact {compact}");
+        }
+        assert!(!offered(&state, false, true), "offered behind a dialog");
+        state.apply(&SidebarAction::ToggleProject(id));
+    }
+    // A search finds it by its name.
+    for (query, found) in [("triage", 1), ("nothing like it", 0)] {
+        state.apply(&SidebarAction::SearchChanged(query.into()));
+        assert_eq!(
+            filtered_projects(&model, &state, false).len(),
+            found,
+            "{query}"
+        );
+    }
+    state.apply(&SidebarAction::SearchChanged(String::new()));
+    // The row tells of it, so the heading does not repeat it.
+    assert_eq!(state.project_attention(id).state(), None);
+    assert_ne!(quiet, sidebar_props(&model, &state));
+
+    assert!(state.set_project_requests(BTreeMap::new()));
+    assert_eq!(quiet, sidebar_props(&model, &state));
+}
+
 #[test]
 fn paths_told_apart_by_their_ends_compare_as_paths_do() {
     let paths = [

@@ -1420,7 +1420,7 @@ impl Cagents {
         });
         let opened = self.open_device_worktrees(project_id, from);
         if let Some(source) = &mut self.device_ui.worktree_source {
-            source.branch.clone_from(&draft.branch);
+            draft.requested_branch().clone_into(&mut source.branch);
         }
         self.device_ui.notice = Some(notice);
         opened

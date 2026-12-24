@@ -166,6 +166,8 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::DragWindow
         | A::MaximizeWindow
         | A::WindowMenu
+        // The review is this window's own dialog.
+        | A::ReviewRequest { .. }
         // Worktree operations and unavailable projects are the primary's:
         // nothing on another device starts one or lists one.
         | A::CancelWorktreeOperation(_)
