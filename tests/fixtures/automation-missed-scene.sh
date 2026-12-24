@@ -46,6 +46,19 @@ with sqlite3.connect(model, timeout=30) as db:
     done
 }
 
+# The app reads whether to notify while it is focused, and whether the text is
+# shown, as it starts.
+width=$("$ne" drive --json observe | jq .output.logical.width)
+"$ne" drive click "$((width - 33)),21" >/dev/null
+"$ne" drive wait --gone Projects >/dev/null
+"$ne" env sh -c 'f="$CAGENTS_EVIDENCE_FIXTURE/config/cagents-development/settings.toml"
+    sed -i "/^while_focused *=/d; /^message_previews *=/d" "$f"
+    if grep -q "^\[notifications\]" "$f"; then
+        sed -i "/^\[notifications\]/a while_focused = true\nmessage_previews = true" "$f"
+    else printf "\n[notifications]\nwhile_focused = true\nmessage_previews = true\n" >>"$f"; fi'
+"$ne" relaunch &
+"$ne" drive wait Projects --timeout 60 >/dev/null
+
 "$ne" cli project open "$project" >/dev/null
 jq -n --arg project "$project" '{
     name: "Nightly review",
@@ -64,8 +77,8 @@ id=$(jq -r .id <<<"$automation")
 "$ne" cli automation enable "$id" --revision "$(jq -r .revision <<<"$automation")" --confirm \
     >"$notes/enable.txt" 2>&1 || { cat "$notes/enable.txt" >&2; exit 1; }
 "$ne" drive click Automations >/dev/null
-"$ne" drive click 'Select automation Nightly review' --timeout 30 >/dev/null 2>&1 ||
-    "$ne" drive click 'Select automation Nightly review' >/dev/null
+"$ne" drive wait 'Nightly review' --timeout 30 >/dev/null
+"$ne" drive click 'Select automation Nightly review' >/dev/null
 miss "$id" 0
 sleep 2
 if "$ne" notification wait --timeout 15 >"$notes/notification.txt" 2>&1; then

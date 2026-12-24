@@ -2,7 +2,7 @@
 
 use rusqlite::Transaction;
 
-use super::{decode, encode, fail_unsent_run, read_automation, write_automation, write_firing};
+use super::{decode, fail_unsent_run, read_automation, write_automation, write_firing};
 use crate::automations::{Firing, FiringState};
 
 /// Fails each automation's run that is accepted and not dispatched: never
@@ -18,7 +18,7 @@ pub(in crate::host::model) fn settle_unsent(tx: &Transaction<'_>) -> Result<(), 
              JOIN automation_firings f ON f.id = a.active_firing
              JOIN agent_runs r ON r.id = f.run_id
              LEFT JOIN agent_run_limits l ON l.run = r.id
-             WHERE r.state = 'accepted' AND f.state = ?1
+             WHERE r.state = 'accepted'
                AND COALESCE(l.cut, 0) = 0
                AND NOT EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id)
                AND (l.run IS NOT NULL OR NOT EXISTS(
@@ -26,10 +26,9 @@ pub(in crate::host::model) fn settle_unsent(tx: &Transaction<'_>) -> Result<(), 
         )
         .and_then(|mut query| {
             query
-                .query_map(
-                    [encode(&FiringState::Accepted).unwrap_or_default()],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-                )?
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()
         })
         .map_err(|error| error.to_string())?;

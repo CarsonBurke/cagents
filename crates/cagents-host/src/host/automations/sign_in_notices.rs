@@ -25,12 +25,12 @@ const REFUSED: &str =
     "Its run can't start. Open the run to see what stops it; it starts by itself once it can.";
 
 /// What a notice says of a run that was skipped for `reason`.
-fn skipped(reason: SkipReason) -> &'static str {
+fn skipped(reason: &SkipReason) -> &'static str {
     match reason {
         SkipReason::MissedDeadline => {
             "cagents couldn't start it in time, as when this computer is asleep or off. You can run it now."
         }
-        SkipReason::Overlap => "The run before it was still going.",
+        SkipReason::Overlap => "The run before it hadn't finished.",
         SkipReason::Capacity => "Too many checks before runs were going at once.",
         SkipReason::PrecheckExit | SkipReason::DefinitionChanged | SkipReason::Disabled => {
             "Its history says why."
@@ -158,7 +158,7 @@ fn event(untold: &Untold, name: &str) -> Event {
         },
         content: (!conversation.is_empty()).then(|| Content {
             conversation,
-            preview: presentation::plain_preview(match untold.skipped {
+            preview: presentation::plain_preview(match &untold.skipped {
                 Some(reason) => skipped(reason),
                 None if untold.is_refused_start() => REFUSED,
                 None => SIGNED_OUT,

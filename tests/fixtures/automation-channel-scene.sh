@@ -90,7 +90,7 @@ reaches() { # automation, jq condition on its newest run, seconds
         fi
         sleep 1
     done
-    fail "$(jq -r .name <<<"$1") never reached: $2; it is: $run"
+    fail "$(jq -r .definition.name <<<"$1") never reached: $2; it is: $run"
 }
 channel_of() { # automation: the channel its agent is in now
     "$ne" cli --json automation show "$(jq -r .id <<<"$1")" |
@@ -107,7 +107,7 @@ shot() {
     touch "$HOME/.codex/fixture-rollouts" "$HOME/.codex/fixture-enforce-usage"
     echo 3 >"$HOME/.codex/fixture-turn-pause"
     echo first@invalid >"$HOME/.codex/fixture-account-email"
-    printf "%s\n" "{\"items\": [], \"answer\": \"The notes are ready.\"}" >"$HOME/.codex/fixture-turn.json"'
+    printf "%s\n" "{\"name\": \"Notes\", \"items\": [], \"answer\": \"The notes are ready.\"}" >"$HOME/.codex/fixture-turn.json"'
 "$ne" cli project open "$project" >/dev/null
 "$ne" drive click Automations >/dev/null
 
@@ -137,7 +137,7 @@ for cause in usage sign-in; do
     shot "$cause-waits"
 
     for automation in "$stopped" "$unstarted"; do
-        name=$(jq -r .name <<<"$automation")
+        name=$(jq -r .definition.name <<<"$automation")
         channel=$(channel_of "$automation")
         echo "$name: channel ${channel:-none}" >&2
         [ -n "$channel" ] || { fail "$name has no channel"; continue; }

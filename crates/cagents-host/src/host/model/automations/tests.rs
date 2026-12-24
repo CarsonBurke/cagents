@@ -1206,7 +1206,7 @@ fn a_missed_run_makes_one_notice_a_day() {
     let enabled = registry
         .set_automation_enabled(id, 1, Some(at(1)), true, 200)
         .unwrap();
-    let mut miss = |registry: &mut Registry, due, next, now| {
+    let miss = |registry: &mut Registry, due, next, now| {
         registry
             .skip_automation_deadlines(id, enabled.execution_revision, &at(due), at(next), now)
             .unwrap()
@@ -1245,6 +1245,48 @@ fn a_missed_run_makes_one_notice_a_day() {
 /// outcome was lost, and stop its automation.
 #[test]
 fn going_back_a_release_settles_a_run_that_was_never_sent() {
+    let run = went_back(|_, _| {});
+    assert_eq!(run.result.text, "");
+}
+
+/// So would it one its account stopped, which had started. What that run said
+/// is kept.
+#[test]
+fn going_back_a_release_settles_a_run_that_waits_for_its_account() {
+    let run = went_back(|registry, claimed| {
+        let mut firing = claimed.firing.clone();
+        firing.state = FiringState::Running;
+        let result = crate::agent_execution::ResultSummary {
+            text: "Half of the notes.".into(),
+            ..Default::default()
+        };
+        let db = &registry.db;
+        db.execute(
+            "UPDATE automation_firings SET state = ?2, record = ?3 WHERE id = ?1",
+            params![
+                firing.id.to_string(),
+                encode(&firing.state).unwrap(),
+                encode(&firing).unwrap()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_run_limits(run, session, stopped_ms, stops, result, prompt)
+             VALUES (?1, ?2, 300, 1, ?3, NULL)",
+            params![
+                firing.run.unwrap().to_string(),
+                Uuid::new_v4().to_string(),
+                encode(&result).unwrap()
+            ],
+        )
+        .unwrap();
+    });
+    assert_eq!(run.result.text, "Half of the notes.");
+}
+
+/// The run an automation accepted, as `arrange` left it, once the registry
+/// went back a release: it failed, and the automation is free to go on.
+fn went_back(arrange: impl FnOnce(&Registry, &super::Claimed)) -> crate::agent_execution::Run {
     let (mut registry, directory, definition) = fixture();
     let id = registry
         .create_automation(definition, 100, test_identity())
@@ -1264,7 +1306,8 @@ fn going_back_a_release_settles_a_run_that_was_never_sent() {
             200,
         )
         .unwrap();
-    let run = claimed.accepted.expect("a run").run.id;
+    let run = claimed.accepted.as_ref().expect("a run").run.id;
+    arrange(&registry, &claimed);
     drop(registry);
 
     let path = directory.path().join("model.sqlite3");
@@ -1276,13 +1319,12 @@ fn going_back_a_release_settles_a_run_that_was_never_sent() {
         .firing;
     assert_eq!(firing.state, FiringState::Failed);
     assert!(firing.finished_ms.is_some());
-    assert_eq!(
-        registry.agent_run(run).unwrap().state,
-        crate::agent_execution::State::Failed
-    );
+    let run = registry.agent_run(run).unwrap();
+    assert_eq!(run.state, crate::agent_execution::State::Failed);
     let automation = registry.automation(id).unwrap();
     assert_eq!(automation.active_firing, None);
     assert_eq!(automation.blocked, None);
+    run
 }
 
 #[test]
