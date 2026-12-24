@@ -698,7 +698,7 @@ where
                                     self.adapters.get_mut(&id)
                                 {
                                     let claims =
-                                        crate::a11y::modal_holds_focus(&update);
+                                        crate::a11y::shows_modal(&update);
                                     adapter.update_if_active(|| update);
                                     self.host_focus.claims(id, claims);
                                     self.tell_host_focus();

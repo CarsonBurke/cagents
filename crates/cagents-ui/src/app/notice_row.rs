@@ -598,10 +598,17 @@ impl Cagents {
     }
 
     /// The status bar's answer, in what room its other contents leave. Always
-    /// in place, so that a screen reader hears what comes to it.
+    /// in place, so that a screen reader hears what comes to it, and what a
+    /// popover that opened by itself over the status bar asks.
     pub(super) fn notice_row(&self) -> Element<'_, Message> {
         let answer = self.answer();
-        let announcement = answer.as_ref().map(announcement);
+        let announcement = self
+            .phone_question_that_came()
+            .map(|question| crate::interaction::Announcement {
+                words: question.into(),
+                urgent: false,
+            })
+            .or_else(|| answer.as_ref().map(announcement));
         let content: Element<'_, Message> = match answer {
             Some(answer) => {
                 let mut row: Vec<Element<'_, Message>> = vec![

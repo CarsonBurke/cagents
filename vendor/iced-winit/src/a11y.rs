@@ -216,7 +216,7 @@ fn modal_focus(widgets: &iced_accessibility::A11yTree, focus: NodeId) -> Option<
 /// - one its window's keys are routed to (see
 ///   [`KeyboardGrabs`](crate::platform_specific)), such as a dialog or a
 ///   command palette, whose own control is the one being typed into;
-/// - one whose tree holds the reader's focus on a modal (see
+/// - one that shows a modal, which holds the reader's focus (see
 ///   [`modal_focus`]), such as a menu whose keys its window steers.
 ///
 /// Where there are several, it is the one that became so last, as a list
@@ -229,7 +229,7 @@ pub(crate) struct HostFocus {
     owners: std::collections::HashMap<core::window::Id, core::window::Id>,
     /// The surfaces the platform says have the keyboard.
     keyboard: std::collections::HashSet<core::window::Id>,
-    /// The popups whose tree holds the reader's focus on a modal.
+    /// The popups that show a modal.
     claims: std::collections::HashSet<core::window::Id>,
     /// The popups their windows' keys are routed to.
     routed: std::collections::HashSet<core::window::Id>,
@@ -333,12 +333,14 @@ impl HostFocus {
     }
 }
 
-/// Whether `update` publishes a modal as its focus: see [`modal_focus`].
-pub(crate) fn modal_holds_focus(update: &TreeUpdate) -> bool {
+/// Whether `update` shows a modal, on which or in which the reader's focus is:
+/// see [`modal_focus`]. As the focus goes from a dialog to a control in it,
+/// the dialog's surface keeps the reader.
+pub(crate) fn shows_modal(update: &TreeUpdate) -> bool {
     update
         .nodes
         .iter()
-        .any(|(id, node)| *id == update.focus && node.is_modal())
+        .any(|(_, node)| node.is_modal() && !node.is_hidden())
 }
 
 #[cfg(test)]
@@ -457,7 +459,7 @@ mod tests {
             1.0,
         );
         assert_eq!(update.focus, node(&list));
-        assert!(modal_holds_focus(&update));
+        assert!(shows_modal(&update));
 
         // A control inside the modal keeps its own focus.
         let update = tree_update(
@@ -468,7 +470,7 @@ mod tests {
             1.0,
         );
         assert_eq!(update.focus, node(&option));
-        assert!(!modal_holds_focus(&update));
+        assert!(shows_modal(&update));
 
         // A list open in a dialog holds it rather than the dialog, which has
         // it again once the list lets go.
@@ -503,7 +505,7 @@ mod tests {
             1.0,
         );
         assert_eq!(update.focus, node(&field));
-        assert!(!modal_holds_focus(&update));
+        assert!(!shows_modal(&update));
     }
 
     #[test]

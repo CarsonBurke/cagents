@@ -4558,13 +4558,13 @@ fn option_types_on_macos_and_alt_is_a_chord_elsewhere() {
     }
 }
 
-/// A dialog says what it is by its title, however its header is built, and
-/// stays the same node while it is shown.
+/// A dialog says what it is by its title, however its header is built. One that
+/// takes its place is the same node, whose new title is said.
 #[test]
 fn a_dialog_is_named_by_its_title() {
     use cosmic::iced::mouse;
     use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-    use iced_accessibility::accesskit::{NodeId, Role};
+    use iced_accessibility::accesskit::{Live, NodeId, Role};
     let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
     let mut cache = Cache::new();
     let mut read = |title: &'static str, cache: &mut Cache| {
@@ -4601,13 +4601,18 @@ fn a_dialog_is_named_by_its_title() {
         let found = (
             NodeId::from(dialogs[0].id().clone()),
             dialogs[0].node().label().map(str::to_owned),
+            dialogs[0].node().live(),
         );
         *cache = ui.into_cache();
         found
     };
-    let (first, name) = read("Delete it?", &mut cache);
+    let (first, name, live) = read("Delete it?", &mut cache);
     assert_eq!(name.as_deref(), Some("Delete it?"));
-    let (second, name) = read("Delete them all?", &mut cache);
-    assert_eq!(name.as_deref(), Some("Delete them all?"));
-    assert_eq!(first, second);
+    assert_eq!(live, None);
+    for title in ["Delete them all?", "Delete it?"] {
+        let (next, name, live) = read(title, &mut cache);
+        assert_eq!(name.as_deref(), Some(title));
+        assert_eq!(live, Some(Live::Polite));
+        assert_eq!(first, next);
+    }
 }

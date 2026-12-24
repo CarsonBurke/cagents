@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     sync::Arc,
     time::Duration,
 };
@@ -1594,7 +1594,9 @@ pub fn focus_scope<'a, Message: 'a>(
 
 /// Tells a screen reader that `content` is a dialog, named by its title, the
 /// first words in it. The reader hears the title as the keyboard comes in, and
-/// is kept in the dialog while the keyboard is on none of its controls.
+/// again when another dialog takes this one's place, whose controls may be the
+/// ones the keyboard was on. It is kept in the dialog while the keyboard is on
+/// none of its controls.
 pub fn dialog<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     Effect {
         content: content.into(),
@@ -3299,6 +3301,15 @@ struct AnimationDriverTag;
 struct OpaqueTag;
 struct PressedTag;
 struct DialogTag;
+
+/// A dialog's node, the same for as long as one is shown, and the title it
+/// opened with.
+struct DialogNode {
+    id: Id,
+    opened_as: Option<String>,
+    /// Whether it has shown another title since.
+    renamed: Cell<bool>,
+}
 struct KeyboardModalTag;
 struct FocusScopeTag;
 struct SpacePressesTag;
@@ -3565,9 +3576,8 @@ struct State {
     focused: bool,
     now: Instant,
     faded: RefCell<Option<FadedTheme>>,
-    /// The node a [`Kind::Dialog`] is to a screen reader, the same for as long
-    /// as it is shown.
-    dialog: OnceCell<Box<Id>>,
+    /// What a [`Kind::Dialog`] is to a screen reader.
+    dialog: OnceCell<Box<DialogNode>>,
 }
 
 impl Default for State {
@@ -4852,7 +4862,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             }
         }
         if matches!(self.kind, Kind::Dialog) {
-            use iced_accessibility::accesskit::{Node, Rect, Role};
+            use iced_accessibility::accesskit::{Live, Node, Rect, Role};
             let bounds = layout.bounds() - layout.virtual_offset();
             let mut node = Node::new(Role::Dialog);
             node.set_modal();
@@ -4862,16 +4872,26 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 f64::from(bounds.x + bounds.width),
                 f64::from(bounds.y + bounds.height),
             ));
-            if let Some(title) = first_words(&accessible) {
+            let title = first_words(&accessible);
+            let shown = tree.state.downcast_ref::<State>().dialog.get_or_init(|| {
+                Box::new(DialogNode {
+                    id: Id::unique(),
+                    opened_as: title.map(str::to_owned),
+                    renamed: Cell::new(false),
+                })
+            });
+            if let Some(title) = title {
                 node.set_label(title);
             }
-            let id = tree
-                .state
-                .downcast_ref::<State>()
-                .dialog
-                .get_or_init(|| Box::new(Id::unique()));
+            if title != shown.opened_as.as_deref() {
+                shown.renamed.set(true);
+            }
+            // As it opens, the keyboard coming in has its title said.
+            if shown.renamed.get() {
+                node.set_live(Live::Polite);
+            }
             return iced_accessibility::A11yTree::node_with_child_tree(
-                iced_accessibility::A11yNode::new(node, (**id).clone()),
+                iced_accessibility::A11yNode::new(node, shown.id.clone()),
                 accessible,
             );
         }
