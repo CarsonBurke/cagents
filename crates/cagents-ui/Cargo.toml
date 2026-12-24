@@ -70,8 +70,6 @@ directories.workspace = true
 # Fast fixed-seed hashing of what the views draw (see `crates/cagents-ui-kit/src/fingerprint.rs`);
 # already in the resolved graph through hashbrown.
 foldhash.workspace = true
-# Follows sshd_config `Include` patterns to find the SSH port a phone uses.
-glob.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
 iced_accessibility.workspace = true
 # Exact same package/source as libcosmic's iced; only its hot feature is added.

@@ -1501,6 +1501,25 @@ fn a_profile_for_another_carrier_is_kept_and_listed_but_never_dialled_over_ssh()
 }
 
 #[test]
+fn a_device_is_known_once_it_has_connected_and_can_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let id = |n: u128| uuid::Uuid::from_u128(n).to_string();
+    let devices = serde_json::json!([
+        {"name": "zed", "host": "fw16", "executable": "cagents", "device_id": id(1)},
+        {"name": "again", "host": "fw16.lan", "executable": "cagents", "device_id": id(1)},
+        {"name": "never", "host": "never", "executable": "cagents"},
+        {"name": "link", "host": "far", "executable": "cagents", "device_id": id(2),
+            "carrier": {"kind": "link"}},
+    ]);
+    fs::write(&path, serde_json::json!({ "devices": devices }).to_string()).unwrap();
+    assert_eq!(
+        known_from_path(&path).unwrap(),
+        [(id(1).parse().unwrap(), profile("zed", "fw16", "cagents"))]
+    );
+}
+
+#[test]
 fn only_another_carrier_can_leave_out_the_host() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("devices.json");
