@@ -1998,6 +1998,12 @@ impl State {
             return;
         }
         if let Some(row) = self.rows.iter_mut().find(|row| row.id == firing.automation) {
+            // Nor does one that is over tell of an automation still at another.
+            if !firing.state.is_active()
+                && row.active_firing.is_some_and(|active| active != firing.id)
+            {
+                return;
+            }
             row.last_state = Some(firing.state);
             self.last_firings.insert(firing.automation, key);
             row.waiting = firing.waits_for().map(str::to_owned);

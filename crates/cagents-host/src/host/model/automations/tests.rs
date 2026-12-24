@@ -1210,12 +1210,12 @@ fn a_scheduled_precheck_that_fails_makes_one_notice_a_day() {
     let enabled = registry
         .set_automation_enabled(id, 1, Some(at(1)), true, 200)
         .unwrap();
-    let mut run = |hour: u64, state, skip| {
+    let run = |registry: &mut Registry, hour: u64, state, skip| {
         let claim = registry
             .claim_automation(
                 id,
                 enabled.execution_revision,
-                Some(&at(hour)),
+                registry.automation(id).unwrap().next.as_ref(),
                 crate::automations::Trigger::Scheduled {
                     occurrence: at(hour),
                 },
@@ -1244,12 +1244,34 @@ fn a_scheduled_precheck_that_fails_makes_one_notice_a_day() {
     };
     // One that says no was asked, and answered.
     let no = Some(crate::automations::SkipReason::PrecheckExit);
-    assert_eq!(run(1, FiringState::Skipped, no), None);
+    assert_eq!(run(&mut registry, 1, FiringState::Skipped, no), None);
     assert_eq!(
-        run(2, FiringState::Failed, None),
+        run(&mut registry, 2, FiringState::Failed, None),
         Some(Some(Missed::Failed))
     );
-    assert_eq!(run(3, FiringState::Failed, None), None);
+    assert_eq!(run(&mut registry, 3, FiringState::Failed, None), None);
+    // Nor do the many of a short interval push out that the reader was told.
+    let tx = registry.db.transaction().unwrap();
+    tx.execute(
+        "INSERT OR IGNORE INTO automation_precheck_history_cleanup(firing, revision, evidence)
+         SELECT id, revision, 'retired' FROM automation_firings",
+        [],
+    )
+    .unwrap();
+    history::prune(&tx, Some(id), 4 * HOUR, 1).unwrap();
+    let left: usize = tx
+        .query_row("SELECT count(*) FROM automation_firings", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(left, 2, "the one told of, and the newest");
+    tx.commit().unwrap();
+    assert_eq!(run(&mut registry, 4, FiringState::Failed, None), None);
+    // The next night's fails a little sooner than that of the night before.
+    assert_eq!(
+        run(&mut registry, 25, FiringState::Failed, None),
+        Some(Some(Missed::Failed))
+    );
 }
 
 /// The reader hears of an automation's missed runs once a day, unless the

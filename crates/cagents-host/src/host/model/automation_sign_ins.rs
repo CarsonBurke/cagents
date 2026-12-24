@@ -30,8 +30,9 @@ const START: &str = "start:";
 const MISSED: &str = "skipped:";
 
 /// How long after the reader is told of an automation's missed run they
-/// aren't told of its next.
-const MISSED_AGAIN_MS: u64 = 24 * 60 * 60 * 1_000;
+/// aren't told of its next. Short of a day, so that a nightly one that fails
+/// a little sooner than the night before is told of, also as clocks change.
+const MISSED_AGAIN_MS: u64 = 20 * 60 * 60 * 1_000;
 
 /// How long a start is refused before the reader is told: what passes by
 /// itself, as a chat finishing other work does, needs nobody.

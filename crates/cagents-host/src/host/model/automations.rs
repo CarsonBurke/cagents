@@ -1802,6 +1802,8 @@ impl Registry {
         let key = occurrence_key(revision, &trigger);
         // It waited for a precheck slot until it was too late to start.
         let no_slot = automation.definition.precheck.is_some() && precheck_slots_full(&tx)?;
+        // It could not have started in time either.
+        let overlaps = automation.active_firing.is_some();
         let firing = Firing {
             id: Uuid::new_v4(),
             automation: id,
@@ -1816,14 +1818,18 @@ impl Registry {
             finished_ms: Some(now_ms),
             agent: None,
             run: None,
-            skip: Some(if no_slot {
+            skip: Some(if overlaps {
+                SkipReason::Overlap
+            } else if no_slot {
                 SkipReason::Capacity
             } else {
                 SkipReason::MissedDeadline
             }),
             diagnostic: Some(format!(
                 "{}Older scheduled occurrences were skipped. Next eligible occurrence: {} ({})",
-                if no_slot {
+                if overlaps {
+                    "An earlier run was still active. "
+                } else if no_slot {
                     "All precheck slots were occupied. "
                 } else {
                     ""
