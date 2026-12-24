@@ -319,7 +319,19 @@ pub(super) fn firing_waits(
     firing.finished_ms = run.finished_ms;
     firing.diagnostic = Some(wait.why.clone());
     write_firing(tx, &firing)?;
+    settle_item(tx, &firing)?;
     Ok(true)
+}
+
+/// Has the steward queue's item that `firing` works on, if any, say how it
+/// stands, for a change that leaves the automation itself as it was.
+fn settle_item(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String> {
+    match find_automation(tx, firing.automation)? {
+        Some(automation) if automation.definition.when.stewards() => {
+            steward_queue::settle(tx, &automation)
+        }
+        _ => Ok(()),
+    }
 }
 
 impl Registry {
@@ -3295,7 +3307,7 @@ pub(crate) struct AccountWait {
 
 /// What a firing that waited for an agent slot keeps once it starts, unless
 /// its run ends with a diagnostic of its own.
-const SLOT_WAITED: &str = "Waited for an agent slot before starting.";
+pub(super) const SLOT_WAITED: &str = "Waited for an agent slot before starting.";
 
 /// An active firing with no run that holds a precheck slot: in its precheck
 /// or awaiting that precheck's cleanup, not waiting for an agent slot.

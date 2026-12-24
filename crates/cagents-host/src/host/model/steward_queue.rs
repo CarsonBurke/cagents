@@ -340,7 +340,10 @@ impl Standing {
         match firing.state {
             FiringState::Prechecking | FiringState::Accepted | FiringState::Running => Self::Held {
                 state: State::Running,
-                note,
+                // What keeps it from going on, not that something once did.
+                note: note.filter(|note| {
+                    firing.state != FiringState::Running && note != super::automations::SLOT_WAITED
+                }),
             },
             FiringState::Waiting => Self::Held {
                 state: State::NeedsMe,

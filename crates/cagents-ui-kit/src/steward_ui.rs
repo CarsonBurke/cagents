@@ -220,7 +220,12 @@ pub fn choices_for_all(queue: &Queue, items: &[ItemRef]) -> Vec<Choice> {
 pub fn words(queue: &Queue, entry: &Entry) -> Cow<'static, str> {
     let label = entry.state.label();
     if entry.state != State::Queued {
-        return label.into();
+        // Its run has something to say only while it can't go on.
+        return if entry.state == State::Running && entry.note.is_some() {
+            format!("{label} · held up").into()
+        } else {
+            label.into()
+        };
     }
     let held_up = if entry.automation.is_none() {
         " · no automation on"
@@ -254,6 +259,9 @@ pub fn tip(entry: &Entry) -> RichTip<'static> {
         (State::Running, Some(name)) if entry.agent.is_none() => Some(format!(
             "“{name}” has taken it. Its agent hasn’t started yet"
         )),
+        (State::Running, Some(name)) if entry.note.is_some() => {
+            Some(format!("“{name}” has taken it and can’t go on yet"))
+        }
         (State::Running, Some(name)) => Some(format!("“{name}” is working on it")),
         (State::NeedsMe, Some(name)) if entry.is_held() => {
             Some(format!("“{name}” is working on it and waits for you"))
@@ -512,6 +520,13 @@ mod tests {
         };
         queue.entries[0].note = Some("Its project is closed".into());
         assert_eq!(words(&queue, &queue.entries[0]), "Queued 1 · held up");
+        let mut limited = entry(branch("two"), State::Running);
+        limited.note = Some("Waits for its account’s usage limit".into());
+        assert_eq!(words(&queue, &limited), "Running · held up");
+        assert_eq!(
+            tip(&limited).plain(),
+            "Steward\n“Nightly” has taken it and can’t go on yet\nWaits for its account’s usage limit"
+        );
         queue.entries[0].automation = None;
         assert_eq!(
             words(&queue, &queue.entries[0]),

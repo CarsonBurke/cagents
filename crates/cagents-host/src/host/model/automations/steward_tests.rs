@@ -358,6 +358,21 @@ mod steward {
     }
 
     #[test]
+    fn an_item_says_what_its_run_waits_for() {
+        let mut queue = Queue::new(1);
+        queue.mark(&["a"], Mode::Soft);
+        let firing = queue.take().firing.id;
+        assert_eq!(queue.entry("a").note, None);
+        queue
+            .registry
+            .unsent_firing_says(firing, "its account is signed out")
+            .unwrap();
+        let entry = queue.entry("a");
+        assert_eq!(entry.state, State::Running);
+        assert!(entry.note.unwrap().contains("signed out"));
+    }
+
+    #[test]
     fn marking_moving_and_removing_change_only_what_waits() {
         let mut queue = Queue::new(1);
         queue.mark(&["a", "b", "c"], Mode::Soft);
