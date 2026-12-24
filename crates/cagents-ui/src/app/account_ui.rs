@@ -2554,6 +2554,22 @@ fn window_is_stale(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) 
         || snapshot.window_has_reset(window, now)
 }
 
+/// When the figure of `window` is from, once it is too old to pass for
+/// current: `updated 40 minutes ago`.
+fn updated(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) -> Option<String> {
+    window_is_stale(snapshot, window, now)
+        .then(|| crate::ui_controls::recorded_ms(snapshot.window_observed_at(window)))
+        .flatten()
+        .map(|observed| {
+            format!(
+                "updated {}",
+                crate::ui_controls::Calendar::at_unix_ms(now)
+                    .recent(observed)
+                    .in_sentence()
+            )
+        })
+}
+
 /// One account usage figure: its label and gauge always describe the same
 /// whole percentage, regardless of which display mode the reader chose.
 #[derive(Debug, Clone, PartialEq)]
@@ -3138,7 +3154,6 @@ fn chip_with_window(
                     }
                 };
             };
-            let stale = window_is_stale(snapshot, window, now);
             let figure = usage_figure(window.used, mode);
             let now_seconds = unix_seconds(now);
             let remaining = window
@@ -3150,17 +3165,7 @@ fn chip_with_window(
                         account::format_remaining(reset - now_seconds)
                     )
                 });
-            let as_of = stale
-                .then(|| crate::ui_controls::recorded_ms(snapshot.window_observed_at(window)))
-                .flatten()
-                .map(|observed| {
-                    format!(
-                        "updated {}",
-                        crate::ui_controls::Calendar::at_unix_ms(now)
-                            .recent(observed)
-                            .in_sentence()
-                    )
-                });
+            let as_of = updated(snapshot, window, now);
             // Out of usage already says until when.
             let (text, when) = if is_out(snapshot, Some(window), now) {
                 (out_of_usage(snapshot, Some(window), now), as_of.clone())
@@ -3958,6 +3963,12 @@ impl ProviderChoices {
                 }
                 _ => {}
             }
+            // An old figure says its age, as the status bar's list does.
+            detail.extend(
+                snapshot
+                    .zip(window)
+                    .and_then(|(snapshot, window)| updated(snapshot, window, state.now_ms)),
+            );
             choices.accounts.push(Choice {
                 id: account.id.clone(),
                 label: state.display_name(account),

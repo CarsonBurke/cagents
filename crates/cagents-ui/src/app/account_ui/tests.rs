@@ -1020,6 +1020,31 @@ fn composer_account_rings_match_both_usage_modes_and_tones() {
 }
 
 #[test]
+fn an_account_to_choose_says_how_old_its_figure_is_once_it_is_old() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 5);
+    let detail = |app: &mut Cagents, observed_at| {
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(snapshot(vec![window(0.43, None)], observed_at));
+        app.account_ui.choices(AccountUsageDisplay::Left).0[&Provider::Codex]
+            .accounts
+            .iter()
+            .find(|choice| choice.id == id)
+            .unwrap()
+            .detail
+            .clone()
+    };
+    let fresh = detail(&mut app, NOW);
+    assert!(fresh.ends_with("Session: 57% left"), "{fresh}");
+    let old = detail(&mut app, NOW - schedule::DISPLAY_STALE_AFTER - 1);
+    assert!(old.contains("Session: 57% left · updated "), "{old}");
+}
+
+#[test]
 fn composer_account_tones_do_not_warn_on_stale_failed_or_unknown_usage() {
     let mut app = context_inspector_test_app(false);
     app.account_ui.now_ms = NOW;
