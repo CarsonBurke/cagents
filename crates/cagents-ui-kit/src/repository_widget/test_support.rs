@@ -76,6 +76,45 @@ pub fn finish_comparison(runtime: &mut RepositoryRuntime, before: &str, after: &
     runtime.set_diff_state(runtime.diff_basis.clone(), DiffState::ready(comparison));
 }
 
+/// Scrolls the comparison so that new-side `line` is the first row, as the
+/// reader would.
+pub fn read_line(runtime: &mut RepositoryRuntime, card: CardId, line: u32) {
+    let row = runtime
+        .diff_model()
+        .unwrap()
+        .inline_rows
+        .iter()
+        .position(|row| row.new_line == Some(line))
+        .unwrap();
+    runtime.reveal_diff_row(row);
+    let layout = runtime.diff_layout().unwrap();
+    let offset = layout
+        .rows(DiffMode::Inline)
+        .offset(layout.folded(DiffMode::Inline).display(row));
+    drop(runtime.update(RepositoryAction::DiffViewport {
+        card,
+        offset,
+        height: 100.0,
+        horizontal: 0.0,
+        user_initiated: true,
+    }));
+}
+
+/// The new-side line of the first row on screen that has one.
+pub fn top_line(runtime: &RepositoryRuntime) -> Option<u32> {
+    let Some(diff_layout::Anchor::Row { row, .. }) = runtime.current_diff_viewport().row else {
+        return None;
+    };
+    runtime.diff_model()?.inline_rows[row..]
+        .iter()
+        .find_map(|row| row.new_line)
+}
+
+/// Which of the comparison's changes the reader is at, from zero.
+pub fn current_change(runtime: &RepositoryRuntime) -> usize {
+    runtime.diff_change
+}
+
 #[derive(Debug)]
 pub struct LoadCompletion {
     pub action: &'static str,

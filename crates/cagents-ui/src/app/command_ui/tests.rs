@@ -114,6 +114,40 @@ fn the_commands_view_shows_until_the_pane_goes_back_to_automations() {
     assert!(!app.automation_ui.shows_commands());
 }
 
+/// Its chat is found by the session it had, wherever the window keeps it.
+#[test]
+fn a_past_run_finds_the_chat_of_an_agent_closed_since() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let state = app.durable.cards[0].clone();
+    let session = notification_ui::card_session(&state);
+    assert!(session.is_some());
+    let agent = AgentId::from_uuid(state.id.as_uuid());
+    assert_eq!(app.closed_agent_session(agent), None, "it is still open");
+
+    app.card_state_mut(state.id).unwrap().existence = Existence::Closed {
+        tombstone: crate::model::Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: None,
+        },
+    };
+    assert_eq!(app.closed_agent_session(agent), session);
+
+    let mut other = state.clone();
+    other.id = CardId::new();
+    let agent = AgentId::from_uuid(other.id.as_uuid());
+    assert_eq!(app.closed_agent_session(agent), None);
+    app.recently_closed.push((other, None));
+    assert_eq!(app.closed_agent_session(agent), session);
+}
+
+#[test]
+fn a_past_run_whose_agent_is_gone_says_so() {
+    let mut app = app();
+    drop(app.command_pane_effect(Some(Effect::OpenAgent(AgentId::new()))));
+    assert!(app.status.is_some());
+}
+
 /// New command, chosen while the pane is already in front, leaves the keyboard
 /// on the command's name rather than on the pane it is in.
 #[test]
