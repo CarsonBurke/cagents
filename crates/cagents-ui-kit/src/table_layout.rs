@@ -97,8 +97,12 @@ pub fn column_widths(
     let lines = padding + text(16);
     let mut widths = least.clone();
     let mut spare = available - needed;
-    let kept = |column: usize| lines.min(natural[column]).max(least[column]) - least[column];
-    let mut others: f32 = (0..least.len()).map(kept).sum();
+    let readable: Vec<f32> = natural
+        .iter()
+        .zip(&least)
+        .map(|(natural, least)| lines.min(*natural).max(*least))
+        .collect();
+    let kept = readable.iter().sum::<f32>() - needed;
     let mut broken: Vec<(f32, usize)> = measures
         .iter()
         .enumerate()
@@ -109,12 +113,19 @@ pub fn column_widths(
         })
         .collect();
     broken.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (short, column) in broken {
-        let rest = others - kept(column);
-        if short + rest <= spare {
+    broken.retain(|&(short, column)| {
+        let fits = short + kept <= spare;
+        if fits {
             widths[column] += short;
             spare -= short;
-            others = rest;
+        }
+        fits
+    });
+    if !broken.is_empty() {
+        for (width, readable) in widths.iter_mut().zip(readable) {
+            let given = (readable - *width).max(0.0);
+            *width += given;
+            spare -= given;
         }
     }
     // Then every column still wanting more takes an equal share, and no more
@@ -546,6 +557,12 @@ mod tests {
         assert_eq!(
             column_widths(&beside, 10.0, 20.0, 400.0),
             [text(40.0), 134.0]
+        );
+        // The narrowest gets its lines before the rest is shared.
+        let both = [measure(40, 40), measure(200, 4), measure(200, 16)];
+        assert_eq!(
+            column_widths(&both, 10.0, 20.0, 520.0),
+            [text(40.0), 127.0, 127.0]
         );
         // A URL, broken anyway, gets no more of the room than the text beside
         // it.
