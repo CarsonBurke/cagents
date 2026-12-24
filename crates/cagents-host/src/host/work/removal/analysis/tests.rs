@@ -369,24 +369,6 @@ fn ignored_files_are_listed_and_bound_by_the_token() {
     assert_ne!(first.token, second.token);
 }
 
-/// `--landed` skips a folder by a build folder's name, so a file that a
-/// pattern picked out in one must be listed by itself.
-#[test]
-fn an_ignored_file_alone_in_an_unignored_build_folder_is_listed() {
-    let fixture = Fixture::new();
-    write(&fixture.repository, ".gitignore", ".env\n");
-    commit(&fixture.repository, "ignore");
-    git(&fixture.worktree, &["merge", "-q", "--ff-only", "main"]);
-    write(&fixture.worktree, "build/.env", "secret");
-
-    let found = fixture.inspect();
-    let disposable = ["build".to_owned()];
-    let (made, unlisted) =
-        crate::repository::ignored_beyond(&disposable, &found.ignored, found.ignored_total);
-    assert_eq!(made, ["build/.env"]);
-    assert_eq!(unlisted, 0);
-}
-
 #[test]
 fn a_checked_out_submodule_is_beyond_a_snapshot() {
     let fixture = Fixture::new();

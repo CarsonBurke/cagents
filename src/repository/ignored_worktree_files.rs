@@ -4,6 +4,10 @@ use super::*;
 
 const DISPOSABLE_CONFIG: &str = "cagents.cleanupDisposableDirectories";
 
+/// Git prints a hint when it expands a sparse index, and an inventory that
+/// prints anything counts as incomplete.
+const NO_SPARSE_HINT: &str = "advice.sparseIndexExpanded=false";
+
 pub fn default_disposable_ignored_directories() -> Vec<String> {
     [
         "node_modules",
@@ -27,27 +31,6 @@ pub fn default_disposable_ignored_directories() -> Vec<String> {
     .into_iter()
     .map(str::to_owned)
     .collect()
-}
-
-/// The ignored entries of a removal's inspection that a person may have made,
-/// and how many of the `total` the inspection counted without listing. Only a
-/// directory by a `disposable` name is left out. Git lists the files in one by
-/// themselves, such as `build/.env`, unless it ignores that directory.
-pub fn ignored_beyond<'a>(
-    disposable: &[String],
-    ignored: &'a [crate::worktree_content::IgnoredEntry],
-    total: u32,
-) -> (Vec<&'a str>, usize) {
-    let made = ignored
-        .iter()
-        .filter(|entry| {
-            let name = Path::new(&entry.path).file_name();
-            !(entry.directory
-                && name.is_some_and(|name| disposable.iter().any(|other| name == other.as_str())))
-        })
-        .map(|entry| entry.path.as_str())
-        .collect();
-    (made, (total as usize).saturating_sub(ignored.len()))
 }
 
 /// Names refer only to directories, at any nesting depth; an ignored file with
@@ -126,6 +109,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let command = self.git_read(
             worktree,
             [
+                "-c",
+                NO_SPARSE_HINT,
                 "ls-files",
                 "--others",
                 "--ignored",
@@ -139,12 +124,28 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .without_disposable(worktree, listed, &names, cancellation)?
             .into_iter()
             .partition(|(_, directory)| *directory);
+        // Git lists the folders inside an ignored one as well. Expanding the
+        // outermost names everything in them.
+        let listed: HashSet<&Path> = directories.iter().map(|(path, _)| path.as_path()).collect();
+        let directories: Vec<_> = directories
+            .iter()
+            .map(|(path, _)| path)
+            .filter(|path| {
+                !path
+                    .as_path()
+                    .ancestors()
+                    .skip(1)
+                    .any(|parent| listed.contains(parent))
+            })
+            .collect();
         // Expand only non-disposable directories, keeping exact file counts
         // and fingerprints rather than treating a whole folder as one file.
         // Small batches also keep ignored-prefix queries below argv limits.
         let mut expanded = Vec::new();
         for batch in directories.chunks(64) {
             let mut arguments: Vec<OsString> = [
+                "-c",
+                NO_SPARSE_HINT,
                 "ls-files",
                 "--others",
                 "--ignored",
@@ -155,7 +156,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .into_iter()
             .map(OsString::from)
             .collect();
-            arguments.extend(batch.iter().map(|(path, _)| path.as_os_str().to_owned()));
+            arguments.extend(batch.iter().map(|path| path.as_os_str().to_owned()));
             expanded.extend(
                 self.ignored_records(&self.git_literal_read(worktree, arguments), cancellation)?,
             );
@@ -477,6 +478,12 @@ mod tests {
         );
         assert!(!root.join("outside").exists());
         assert_eq!(notable(), made);
+        // An ignored folder outside the sparse cone makes listing expand it.
+        write("outside/.kept.local/deep/plan", "secret");
+        write("outside/target/output", "generated");
+        let mut outside = notable();
+        outside.retain(|path| path.starts_with("outside/"));
+        assert_eq!(outside, ["outside/.kept.local/deep/plan"]);
     }
 
     #[test]
