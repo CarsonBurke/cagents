@@ -1651,6 +1651,51 @@ fn a_device_transcript_is_found_where_its_saved_path_names_it() {
     ));
 }
 
+/// A transcript among more than one listing holds is asked for by its own
+/// place in the folder, and an older device for the listing it knows.
+#[test]
+fn a_transcript_in_a_long_folder_is_asked_for_by_its_place() {
+    use crate::device_service::{Entry, Operation, Reply};
+    let folder = PathBuf::from("/device/data/cagents/transcripts");
+    let name = "7c1a3c52-6f1e-4a53-9d67-0c7a4d1b2e90.log";
+    let Operation::ListPage {
+        path,
+        after: Some(after),
+    } = transcript_listing(folder.clone(), name, true)
+    else {
+        panic!("a page")
+    };
+    assert_eq!(path, folder);
+    let mut saved = [
+        "00000000-0000-4000-8000-000000000000.log",
+        "7c1a3c52-6f1e-4a53-9d67-0c7a4d1b2e8f.log",
+        name,
+        "7c1a3c52-6f1e-4a53-9d67-0c7a4d1b2e91.log",
+    ];
+    saved.sort_unstable();
+    assert_eq!(
+        saved.into_iter().find(|saved| *saved > after.as_str()),
+        Some(name),
+        "it leads the page"
+    );
+    assert!(lists_transcript(
+        Ok(Reply::DirectoryPage {
+            path: folder.clone(),
+            entries: vec![Entry {
+                name: name.into(),
+                directory: false,
+                symlink: false,
+            }],
+            more: true,
+        }),
+        name
+    ));
+    assert_eq!(
+        transcript_listing(folder.clone(), name, false),
+        Operation::List { path: folder }
+    );
+}
+
 /// A device's transcript folder opens in Device files, which stand in for
 /// this computer's file manager in a device window.
 #[test]
