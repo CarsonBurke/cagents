@@ -57,6 +57,42 @@ const ROW_ESTIMATE: f32 = 58.0;
 /// edge to the project's glyph above them.
 const ROW_INSET: f32 = design::list::INSET;
 
+/// How far the setup commands of a new worktree got, in the terminal they
+/// run in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Setup {
+    Running,
+    Finished,
+    Failed,
+    /// Its terminal didn't start, so nothing ran.
+    NotStarted,
+    /// Its terminal was lost while the commands ran, or before.
+    Interrupted,
+}
+
+impl Setup {
+    fn words(self) -> &'static str {
+        match self {
+            Self::Running => "Setting up",
+            Self::Finished => "Setup finished",
+            Self::Failed => "Setup failed",
+            Self::NotStarted => "Setup didn't start",
+            Self::Interrupted => "Setup was interrupted",
+        }
+    }
+
+    fn mark<'a>(self) -> Element<'a, Action> {
+        let (icon, color): (_, fn(&cosmic::Theme) -> iced::Color) = match self {
+            Self::Running => return crate::sidebar::attention_mark(AttentionState::Working, 12),
+            Self::Finished => (Icon::Check, design::success_color),
+            Self::Failed | Self::NotStarted | Self::Interrupted => {
+                (Icon::Warning, design::destructive_color)
+            }
+        };
+        crate::work_ui::sized_glyph(icon, color, design::COMPACT_ICON_SIZE)
+    }
+}
+
 /// What an agent or terminal working in a checkout is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {
@@ -71,6 +107,8 @@ pub enum AgentState {
     Starting,
     /// A shell running no agent.
     Shell,
+    /// The terminal that runs the checkout's setup commands.
+    Setup(Setup),
 }
 
 impl AgentState {
@@ -85,6 +123,7 @@ impl AgentState {
             Self::Idle => "idle",
             Self::Starting => "starting",
             Self::Shell => "terminal",
+            Self::Setup(setup) => setup.words(),
         }
     }
 }
@@ -93,17 +132,22 @@ impl AgentState {
     /// Where a session sorts: what needs the user, then what is running.
     fn rank(self) -> u8 {
         match self {
-            Self::Waiting(_) => 0,
-            Self::Working => 1,
+            Self::Waiting(_)
+            | Self::Setup(Setup::Failed | Setup::NotStarted | Setup::Interrupted) => 0,
+            Self::Working | Self::Setup(Setup::Running) => 1,
             Self::Starting => 2,
             Self::Background => 3,
             Self::Idle => 4,
-            Self::Shell => 5,
+            Self::Shell | Self::Setup(Setup::Finished) => 5,
         }
     }
 
     fn active(self) -> bool {
-        matches!(self, Self::Waiting(_) | Self::Working | Self::Starting)
+        match self {
+            Self::Waiting(_) | Self::Working | Self::Starting => true,
+            Self::Setup(setup) => setup != Setup::Finished,
+            Self::Background | Self::Idle | Self::Shell => false,
+        }
     }
 }
 
@@ -186,14 +230,16 @@ fn agent_order(agent: &Agent) -> impl Ord {
 /// one of them that sorts first: a chat opened to go on with a channel takes
 /// the channel's name, as the first one did, and is not listed twice. A pane
 /// with a title of its own is listed under it, so a session reads as the tab
-/// it goes to.
+/// it goes to. A setup terminal is always apart, for its state to show.
 fn sessions(agents: &[Agent]) -> Vec<Session> {
     let mut sorted: Vec<&Agent> = agents.iter().collect();
     sorted.sort_by_cached_key(|agent| agent_order(agent));
     let mut sessions: Vec<Session> = Vec::new();
     let mut alike: HashMap<(ChannelId, &str), usize> = HashMap::new();
     for agent in sorted {
-        if let Some(channel) = agent.channel {
+        if let Some(channel) = agent.channel
+            && !matches!(agent.state, AgentState::Setup(_))
+        {
             match alike.entry((channel.id, agent.title.as_str())) {
                 hash_map::Entry::Occupied(index) => {
                     sessions[*index.get()].panes += 1;
@@ -1848,6 +1894,7 @@ impl<'a> View<'a> {
                 AttentionState::Background,
                 design::COMPACT_ICON_SIZE,
             ),
+            (AgentState::Setup(setup), _) => setup.mark(),
             (_, Some(provider)) => widget::icon(crate::ui_controls::provider_icon(provider))
                 .size(design::COMPACT_ICON_SIZE)
                 .into(),
@@ -1863,9 +1910,12 @@ impl<'a> View<'a> {
             glyph,
             // Every session is as wide as the others, so a long title fades
             // at the same length as its neighbours'.
-            crate::ui_controls::FadeText::caption(session.title.as_str())
-                .width(Length::Fill)
-                .into(),
+            crate::ui_controls::FadeText::caption(match session.state {
+                AgentState::Setup(setup) => setup.words(),
+                _ => session.title.as_str(),
+            })
+            .width(Length::Fill)
+            .into(),
         ];
         if session.panes > 1 {
             content.push(

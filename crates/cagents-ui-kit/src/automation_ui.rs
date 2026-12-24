@@ -657,6 +657,7 @@ impl Draft {
             value.base = Some((automation.id, automation.revision));
             value.fill(&automation.definition);
         }
+        value.reveal_hidden_settings();
         value.refresh_timezone_matches();
         value.baseline = Some(value.values());
         value
@@ -671,8 +672,6 @@ impl Draft {
             definition.agent.reasoning_effort.as_deref(),
         );
         self.permission = definition.agent.permission_mode.clone().unwrap_or_default();
-        self.advanced = (!self.permission.is_empty() && !definition.when.answers_prompts())
-            || definition.precheck.is_some();
         self.provider = provider_index(definition.agent.provider).unwrap_or_default();
         self.account = match &definition.agent.account {
             None => DraftAccount::Auto,
@@ -765,6 +764,7 @@ impl Draft {
     fn start_on(&mut self, index: usize, models: &Models) {
         self.provider = index;
         self.choose_model(ModelChoice::Default, models);
+        self.reveal_hidden_settings();
         self.baseline = Some(self.values());
     }
 
@@ -856,6 +856,7 @@ impl Draft {
         let mut draft = Self::new(targets, accounts, None);
         let target = targets.first()?.target.clone();
         draft.fill(&builtin::default(key, target)?);
+        draft.reveal_hidden_settings();
         draft.baseline = Some(draft.values());
         Some(draft)
     }
@@ -890,6 +891,7 @@ impl Draft {
         {
             self.reuse_minutes = minutes;
         }
+        self.reveal_hidden_settings();
         true
     }
 
@@ -955,6 +957,38 @@ impl Draft {
             .filter(|(_, account)| account.provider == provider(self.provider))
             .map(|(index, _)| DraftAccount::Listed(index));
         std::iter::once(DraftAccount::Auto).chain(listed).collect()
+    }
+
+    /// Whether it can't be saved until something under "Show more settings"
+    /// is chosen.
+    fn needs_hidden_choice(&self) -> bool {
+        self.account == DraftAccount::Gone
+            || (self.answers_prompts()
+                && crate::automations::prompts::read_only_mode(provider(self.provider)).is_none())
+    }
+
+    /// Opens "Show more settings" when something there was chosen, so that it
+    /// is seen, or has to be. A saved automation's name is above it.
+    fn reveal_hidden_settings(&mut self) {
+        self.advanced = self.needs_hidden_choice()
+            || self.provider != 0
+            || self.account != DraftAccount::Auto
+            || !self.launch.model.is_empty()
+            || self.launch.effort.is_some()
+            || (!self.permission.is_empty() && !self.answers_prompts())
+            || self.precheck
+            || self.reuse
+            || self.visibility != Visibility::default();
+    }
+
+    /// Whether a refusal to save is about something under "Show more
+    /// settings": a model's effort, or anything once what, when and where are
+    /// filled in.
+    fn refused_for_hidden_setting(&self, models: &Models) -> bool {
+        self.launch.check(provider(self.provider), models).is_err()
+            || (!self.prompt.text().trim().is_empty()
+                && self.target.is_some()
+                && (self.trigger != 0 || self.schedule().is_ok()))
     }
 
     #[cfg(test)]
@@ -2809,6 +2843,13 @@ impl State {
                     // open, so a poll's success must not erase why it did not.
                     let opening_run = matches!(pending, Pending::ViewRun) && self.run.is_none();
                     self.set_error(error, pending.command() || opening_run);
+                    // The daemon doesn't say which field it refused, and the
+                    // visible ones passed here: show the rest beside it.
+                    if matches!(pending, Pending::Save)
+                        && let Some(draft) = &mut self.draft
+                    {
+                        draft.advanced = true;
+                    }
                     // An open automation that can't be read may have been
                     // removed elsewhere, which the list beside it shows.
                     // Its error stays until the list says it was removed.
@@ -3314,7 +3355,10 @@ impl State {
                         draft.provider = index;
                         draft.choose_account(DraftAccount::Auto);
                         draft.choose_model(ModelChoice::Default, &self.models);
+                        // Its agent was changed for it, which is to be seen.
+                        draft.advanced = true;
                     }
+                    draft.advanced |= draft.needs_hidden_choice();
                 }
             }
             Action::Scope(index) => {
@@ -3378,7 +3422,14 @@ impl State {
                             };
                             return self.request(Pending::Save, request);
                         }
-                        Err(error) => self.set_error(error, true),
+                        Err(error) => {
+                            if draft.refused_for_hidden_setting(&self.models)
+                                && let Some(draft) = &mut self.draft
+                            {
+                                draft.advanced = true;
+                            }
+                            self.set_error(error, true);
+                        }
                     }
                 }
             }

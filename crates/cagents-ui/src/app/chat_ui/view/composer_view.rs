@@ -369,7 +369,10 @@ impl Runtime {
                 self.attachments
                     .iter()
                     .enumerate()
-                    .filter(|(_, attachment)| self.inline_occurrences(attachment).is_none())
+                    .filter(|(_, attachment)| {
+                        self.inline_occurrences(attachment).is_none()
+                            && !(self.pictures_above && is_image_attachment(attachment))
+                    })
                     .map(|(index, attachment)| {
                         self.attachment_tile(target, index, attachment, transitioning)
                     }),
@@ -386,13 +389,120 @@ impl Runtime {
             .into();
         let lines = self.composer.open_quote().map(|(index, quote)| {
             let id = card_control_id(target.card, &format!("chat-quote-lines-{index}"));
-            quoted_lines(id, quote)
+            quoted_lines(id, target, quote, None)
         });
         Some(
             widget::column::with_children(std::iter::once(tiles).chain(lines).collect::<Vec<_>>())
                 .spacing(step::GAP_S)
                 .padding([step::GAP_XS, step::GAP_M])
                 .into(),
+        )
+    }
+
+    /// The most rows of pictures shown at once above the message in a box
+    /// `height` tall, past which they scroll.
+    fn picture_rows(height: f32) -> f32 {
+        if height < BOX_WITH_TWO_PICTURE_ROWS {
+            1.0
+        } else {
+            2.0
+        }
+    }
+
+    /// The tallest the text grows in the new-chat box, `height` tall at most,
+    /// so that the box keeps its pictures and controls inside the window.
+    pub(super) fn boxed_text_ceiling(&self, height: f32) -> f32 {
+        let pictures = if self.shows_pictures() {
+            Self::picture_rows(height) * (PICTURE_HEIGHT + step::GAP_S)
+        } else {
+            0.0
+        };
+        (height - BOX_CONTROLS - pictures).max(COMPOSER_LINE_HEIGHT + 2.0 * COMPOSER_INSET_Y)
+    }
+
+    fn shows_pictures(&self) -> bool {
+        self.pictures_above
+            && (self.attachment_inserts.image_saves() != 0
+                || self.attachments.iter().any(is_image_attachment))
+    }
+
+    /// Whether all that is loading has its place among the pictures, so no
+    /// caption says it too.
+    pub(super) fn loads_pictures_only(&self) -> bool {
+        self.pictures_above
+            && self.attachment_inserts.image_saves() == self.attachment_inserts.count()
+            && self.attachment_inserts.transfers.percent().is_none()
+    }
+
+    /// The draft's images side by side, large enough to be recognized before
+    /// they are sent, with room for those still being read. Those that don't
+    /// fit beside each other wrap, and scroll once they are many.
+    pub(super) fn pictures_above(
+        &self,
+        target: Target,
+        transitioning: bool,
+        height: f32,
+    ) -> Option<Element<'_, Message>> {
+        if !self.shows_pictures() {
+            return None;
+        }
+        let fixed = self.composer_read_only(transitioning);
+        let history = |redo| {
+            (!fixed)
+                .then(|| self.composer_history(target, redo))
+                .flatten()
+        };
+        let pictures = self
+            .attachments
+            .iter()
+            .enumerate()
+            .filter(|(_, attachment)| is_image_attachment(attachment))
+            .zip(1..)
+            .map(|((index, attachment), number)| {
+                let removal =
+                    |how| (!fixed).then(|| action(Action::RemoveAttachment(target, index, how)));
+                let label = format!("Image {number}");
+                let name = match attachment_source(attachment)
+                    .filter(|source| *source != attachment_title(attachment))
+                {
+                    Some(source) => format!("{label}, {source}"),
+                    None => label,
+                };
+                attachment_tile::tile(
+                    attachment_tile_id(target.card, index),
+                    picture_face(self.thumbnails.handle(&attachment.path)),
+                    attachment_close(removal(Removal::Pointer)),
+                    name,
+                    removal(Removal::Key),
+                )
+                .close_shown()
+                .on_open((!transitioning).then(|| action(Action::OpenAttachment(target, index))))
+                .on_history(history(false), history(true))
+                .into()
+            });
+        let loading = (0..self.attachment_inserts.image_saves()).map(|_| picture_face(None));
+        let row = widget::row::with_children(pictures.chain(loading).collect::<Vec<_>>())
+            .spacing(step::GAP_S)
+            .wrap()
+            .vertical_spacing(step::GAP_S);
+        // Room for a focused picture's ring, which stands outside it.
+        const RING_ROOM: f32 = 2.0;
+        let row = widget::container(row).padding(design::with_vertical_rail([RING_ROOM; 2].into()));
+        let rows = Self::picture_rows(height);
+        Some(
+            widget::container(crate::interaction::overflow_fade_y(
+                widget::scrollable(row)
+                    .id(pictures_id(target.card))
+                    // The newest comes last, and is the one to recognize.
+                    .anchor_bottom()
+                    .height(Length::Shrink),
+                design::raised,
+            ))
+            .max_height(
+                step::GAP_XS + rows * PICTURE_HEIGHT + (rows - 1.0) * step::GAP_S + 2.0 * RING_ROOM,
+            )
+            .padding(iced::Padding::from([0.0, step::GAP_M]).top(step::GAP_XS))
+            .into(),
         )
     }
 

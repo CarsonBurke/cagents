@@ -96,6 +96,11 @@ impl Followed {
             ..Self::default()
         }
     }
+
+    /// Whether it was last seen in the process the limit stopped.
+    pub(super) fn original(&self) -> bool {
+        self.original
+    }
 }
 
 /// What to begin, and what was known when that was decided.
@@ -112,6 +117,11 @@ pub(super) struct Begin {
     pub reread: bool,
     /// The account it has isn't asked for more before this.
     pub not_before: u64,
+    /// The person chose where it goes on.
+    pub pick: Option<super::Pick>,
+    /// Whether [`Self::wait`] is one that is saved. The person's own choice
+    /// needs none: a daemon that ends meanwhile leaves the rest to them.
+    pub saved: bool,
 }
 
 /// What an attempt leaves of the wait.
@@ -441,6 +451,8 @@ impl Continuations {
             pressed: followed.pressed,
             reread,
             not_before,
+            pick: None,
+            saved: true,
             wait,
         })))
     }
@@ -545,7 +557,7 @@ impl Continuations {
     }
 
     /// The conversation waits no more.
-    fn over(
+    pub(super) fn over(
         &self,
         courier: &mailbox::Handle,
         host: &SharedHost,
@@ -1262,8 +1274,15 @@ fn decide(
     let stops = unfinished::stops(host);
     let lineage = lineage_of(host, chat)?;
     let continuations = courier.continuations();
-    let wait = with_registry(host, |registry| registry.limit_wait(lineage))?
-        .ok_or("This conversation no longer waits for usage.")?;
+    // Also where the person asked for it to go on elsewhere, which can have
+    // ended the wait already.
+    let withdrew = change == LimitWaitChange::Stop && continuations.state().withdraw(chat);
+    let Some(wait) = with_registry(host, |registry| registry.limit_wait(lineage))? else {
+        if withdrew {
+            return Ok(());
+        }
+        return Err("This conversation no longer waits for usage.".into());
+    };
     if change == LimitWaitChange::Stop {
         if wait.run.is_some() {
             return continuations.over(courier, host, lineage, None);

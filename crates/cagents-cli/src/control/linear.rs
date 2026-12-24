@@ -8,6 +8,9 @@ use std::{collections::BTreeSet, io::Read, path::PathBuf};
 
 #[path = "linear_output.rs"]
 mod human;
+#[path = "linear_key.rs"]
+mod key;
+pub(super) use key::hosted_refusal;
 
 const ISSUE: &str = "id identifier title description url priority estimate dueDate team { id key name } state { id name type } assignee { id name email } project { id name } parent { id identifier title } labels(first:100) { nodes { id name } pageInfo { hasNextPage endCursor } }";
 const PAGE_INFO: &str = "pageInfo { hasNextPage endCursor }";
@@ -694,8 +697,12 @@ fn listing(command: &Operation, workspace: Option<&str>) -> Option<(human::List,
 
 pub(super) fn execute(args: LinearCommand) -> Result<CommandOutput, AppError> {
     let workspace = args.workspace;
+    if let Operation::Key { command } = &args.command {
+        return key::execute(command, workspace.as_deref());
+    }
     let list = listing(&args.command, workspace.as_deref());
     let (name, data) = match args.command {
+        Operation::Key { .. } => unreachable!("answered above"),
         Operation::Unlink => {
             linear::context::unlink().map_err(convert)?;
             ("linear.unlink", json!({"unlinked":true}))

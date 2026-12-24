@@ -1215,6 +1215,7 @@ impl Cagents {
         reason.record(target.card, target.generation);
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.note_attempt(note);
+            runtime.composer_notes.declined = true;
             runtime.keep_refused_send();
         } else {
             let pane = self.pane_name(target.card);
@@ -3657,6 +3658,9 @@ impl Cagents {
     }
 
     pub(in crate::app) fn handle_chat_ui(&mut self, action: Action) -> Task<Message> {
+        if let Some(sent) = self.send_quick_chat(&action) {
+            return sent;
+        }
         if let Some(target) = action
             .mutation_target()
             .or_else(|| action.submission_target())
@@ -3669,6 +3673,7 @@ impl Cagents {
         }
         let changed = action.mutation_target();
         let task = self.apply_chat_ui_action(action);
+        self.return_kept_messages();
         self.unfold_emptied_queues();
         // Its account may be pinned now, or what it says keep it there.
         if let Some(target) = changed {

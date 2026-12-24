@@ -40,6 +40,7 @@ pub mod step_title;
 pub mod subject;
 pub mod tool_title;
 pub mod turn_outcome;
+pub mod unanswered;
 pub mod unfinished;
 pub use read_only::ReadOnlyReason;
 pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
@@ -3109,6 +3110,10 @@ pub const CONTINUED_AFTER_UPDATE_NOTICE: &str = "Carried on after the cagents up
 /// without an answer, which only the conversation itself can tell.
 pub const CONTINUE_ON_ACCOUNT: &str = "cagents moved this conversation to another account because the one it was using ran out of usage, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it may have stopped at the same limit: have it continue, or start it again. If a message above has no answer yet, answer it.";
 
+/// The same, where the account it was on has to sign in again. The person asked
+/// for that move: no conversation leaves such an account by itself.
+pub const CONTINUE_SIGNED_OUT: &str = "The user moved this conversation to another account because the one it was using was signed out, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it stopped for the same reason: have it continue, or start it again. If a message above has no answer yet, answer it.";
+
 /// What the daemon asks an automation's agent it moved to another account
 /// because the one it was on was signed out or had no capacity for its model.
 pub const CONTINUE_ELSEWHERE: &str = "cagents moved this conversation to another account because the one it was using could take no more work, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it may have stopped for the same reason: have it continue, or start it again. If a message above has no answer yet, answer it.";
@@ -3158,8 +3163,8 @@ pub const CARRY_ON: &str =
 
 /// The prompt that carries a conversation on after a move to another
 /// account. `notice` is one line and says what happened to a reader, `why` is
-/// [`CONTINUE_ON_ACCOUNT`] or [`CONTINUE_ELSEWHERE`], and `ended` is how many
-/// background commands ended with the account's process.
+/// [`CONTINUE_ON_ACCOUNT`], [`CONTINUE_SIGNED_OUT`] or [`CONTINUE_ELSEWHERE`],
+/// and `ended` is how many background commands ended with the account's process.
 #[cfg(feature = "host")]
 pub fn continue_on_account(notice: &str, why: &str, ended: usize) -> String {
     let ended = match ended {
@@ -3189,7 +3194,7 @@ fn internal_notice(text: &str) -> Option<(&str, &str)> {
         return Some((CONTINUED_PAST_LIMIT_NOTICE, text));
     }
     let (notice, words) = text.split_once("\n\n")?;
-    let moved = [CONTINUE_ON_ACCOUNT, CONTINUE_ELSEWHERE]
+    let moved = [CONTINUE_ON_ACCOUNT, CONTINUE_SIGNED_OUT, CONTINUE_ELSEWHERE]
         .iter()
         .any(|why| words.starts_with(why));
     (!notice.contains('\n') && moved).then_some((notice, words))

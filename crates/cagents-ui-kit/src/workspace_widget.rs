@@ -87,6 +87,8 @@ pub enum GlobalShortcut {
     /// Opens the palette on the saved commands, to run one.
     RunSavedCommand,
     NewThread,
+    /// Opens a new chat's message box over whatever the window shows.
+    QuickChat,
     ChatAccount,
     ChatModel,
     ChatPermissions,
@@ -345,6 +347,12 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     ShortcutDescriptor {
         action: GlobalShortcut::NewThread,
         label: "New chat",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::QuickChat,
+        label: "Quick chat",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },
@@ -721,6 +729,7 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::CommandPalette => &shortcuts.command_palette,
         GlobalShortcut::RunSavedCommand => &shortcuts.run_command,
         GlobalShortcut::NewThread => &shortcuts.new_native_thread,
+        GlobalShortcut::QuickChat => &shortcuts.quick_chat,
         GlobalShortcut::ChatPermissions => &shortcuts.chat_permissions,
         GlobalShortcut::ChatModel => &shortcuts.chat_model,
         GlobalShortcut::ChatAccount => &shortcuts.chat_account,
@@ -1452,6 +1461,16 @@ pub fn global_shortcut(
     };
     let descriptor = global_shortcut_event_descriptor(event, shortcuts, focused)?;
     (!*repeat || descriptor.repeatable).then_some(descriptor.action)
+}
+
+/// The workspace command `event` presses in the focused pane, a repeat
+/// included.
+pub fn pressed_shortcut(
+    event: &keyboard::Event,
+    shortcuts: &KeyboardShortcuts,
+    focused: FocusedPane,
+) -> Option<GlobalShortcut> {
+    global_shortcut_event_descriptor(event, shortcuts, focused).map(|descriptor| descriptor.action)
 }
 
 fn global_shortcut_event_descriptor(

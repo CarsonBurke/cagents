@@ -3016,10 +3016,106 @@ fn the_form_asks_what_then_when_then_where() {
     let (state, _) = editing(None, None);
     for width in [560.0, 1200.0] {
         let outline = Outline::of(&state, width, 2400.0);
-        let [what, when, place] = ["What", "When", "Where"].map(|title| outline.text(title));
+        let [what, when, place] =
+            ["What the agent should do", "When", "Where"].map(|title| outline.text(title));
         assert!(what.y < when.y && what.x == when.x, "{width}");
         assert!(when.y < place.y || when.x < place.x, "{width}");
     }
+}
+
+/// A new automation asks for what, when and where; the rest has its defaults
+/// and waits under "Show more settings".
+#[test]
+fn a_new_automation_shows_what_when_and_where_first() {
+    let mut state = State::default();
+    state.set_choices(
+        vec![TargetChoice {
+            label: "Fixture".into(),
+            target: automation().definition.agent.target,
+            may_leave: Arc::default(),
+        }],
+        vec![AccountChoice {
+            label: "Claude".into(),
+            provider: Provider::Claude,
+            id: crate::account::Account::system(Provider::Claude).id(),
+        }],
+        Models::default(),
+    );
+    state.update(Action::New);
+    let hidden = ["Agent", "Account", "Name", "Continue in the same chat"];
+    // All of it, down to saving, fits a pane without scrolling.
+    let save = Outline::of(&state, 1130.0, 2400.0).text("Save automation");
+    assert!(save.y + save.height < 780.0, "{save:?}");
+    let shown = |state: &State, label: &str| {
+        Outline::of(state, 1200.0, 2400.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text == label)
+    };
+    for label in hidden {
+        assert!(!shown(&state, label), "{label}");
+    }
+
+    state.update(Action::ToggleAdvanced);
+    for label in hidden {
+        assert!(shown(&state, label), "{label}");
+    }
+
+    // The daemon may refuse what is under it, such as the account.
+    state.update(Action::ToggleAdvanced);
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Insert('x'),
+    )));
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Save) else {
+        panic!("the draft should save: {:?}", state.error);
+    };
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Err("The account is signed out".into())),
+    });
+    assert!(state.draft.as_ref().unwrap().advanced);
+}
+
+/// A choice under "Show more settings" is open when the automation is edited,
+/// and so is one that has to be made before it can be saved.
+#[test]
+fn more_settings_open_for_what_was_chosen_or_is_missing() {
+    let open = |state: &State| state.draft.as_ref().unwrap().advanced;
+    let (mut state, _) = editing(Some("luna"), None);
+    assert!(open(&state));
+
+    // A saved automation's name can be changed without opening it.
+    state.update(Action::ToggleAdvanced);
+    assert!(
+        Outline::of(&state, 1200.0, 2400.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text == "Name")
+    );
+
+    // The account it was saved with is gone: another has to be chosen.
+    let mut gone = automation();
+    gone.definition.agent.account = Some(account("Gone", Provider::Claude).id);
+    let mut state = State {
+        selected: Some(gone),
+        ..State::default()
+    };
+    state.update(Action::Edit);
+    assert!(open(&state));
+
+    // A new one has nothing that must be chosen: its account is left to cagents.
+    let (mut state, _) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.update(Action::New);
+    assert!(!open(&state));
+
+    // What is refused is under it.
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Insert('x'),
+    )));
+    state.update(Action::Field(Field::Name, "x".repeat(4096)));
+    assert!(state.update(Action::Save).is_none());
+    assert!(open(&state));
 }
 
 #[test]

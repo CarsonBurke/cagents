@@ -79,6 +79,21 @@ for home in .codex "$alternate"; do
         touch "$HOME/$1/fixture-rollouts" "$HOME/$1/fixture-enforce-usage"
         echo 2 >"$HOME/$1/fixture-turn-pause"' sh "$home"
 done
+show_account() { # scrolls the editor to the account, which is below the fold
+    for _ in $(seq 20); do
+        "$ne" drive scroll --at 700,500 v -- 2 >/dev/null
+        sleep 0.5
+        # The field after it, on the screen rather than only in the tree.
+        if "$ne" drive --json --observer ocr observe 2>/dev/null | python3 -I -c '
+import json, sys
+text = " ".join(run["text"] for run in json.load(sys.stdin)["runs"])
+sys.exit("Reasoning effort" not in text)'; then
+            return
+        fi
+    done
+    echo "the editor doesn't show its account" >&2
+    exit 1
+}
 limits .codex 100 2
 limits "$alternate" 40 1
 "$ne" env sh -c 'echo first@invalid >"$HOME/.codex/fixture-account-email"
@@ -135,7 +150,11 @@ shot auto
 sleep 2
 "$ne" drive click Edit >/dev/null
 sleep 2
+show_account
 shot edit
+"$ne" drive scroll --at 700,500 v -- 60 >/dev/null
+sleep 1
+# Below the form.
 "$ne" drive click Cancel >/dev/null
 sleep 1
 "$ne" drive click 'Back to Automations' >/dev/null
@@ -152,4 +171,5 @@ with sqlite3.connect(model, timeout=30) as db:
 sleep 3
 "$ne" drive click Edit >/dev/null
 sleep 2
+show_account
 shot older

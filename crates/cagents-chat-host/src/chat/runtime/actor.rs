@@ -1309,10 +1309,15 @@ impl Actor {
                         }
                         ActorCommand::InterruptTurn { generation } => {
                             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                            if active_parent_turn(&state) != Some(generation)
-                                || self.execution.active().is_some()
-                            {
-                                let _ = reply.send(Ok(()));
+                            let turn = active_parent_turn(&state);
+                            if turn != Some(generation) || self.execution.active().is_some() {
+                                // With no turn under way there is nothing left
+                                // to stop. Another one isn't the caller's.
+                                let _ = if turn.is_none() {
+                                    reply.send(Ok(()))
+                                } else {
+                                    refuse(ANOTHER_TURN.into())
+                                };
                                 continue;
                             }
                             false
@@ -1599,6 +1604,10 @@ impl Actor {
                             .unwrap_or_else(|p| p.into_inner())
                             .history_failed();
                         self.apply(Event::HistoryError(message.clone()));
+                    } else if scoped_interrupt {
+                        // Whoever asked is told that nothing was stopped; the
+                        // conversation goes on as it was.
+                        tracing::debug!(%message, "the provider stopped no turn for a follow-up");
                     } else if courier_steer {
                         // The courier delivers the messages after the turn
                         // instead; the conversation has nothing to show.

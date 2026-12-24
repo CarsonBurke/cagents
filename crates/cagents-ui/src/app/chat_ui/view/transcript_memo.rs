@@ -870,7 +870,7 @@ impl Runtime {
         let unanswered = self.unanswered().map(|unanswered| {
             (
                 unanswered,
-                self.composer_is_untouched(),
+                self.can_repeat_unanswered(),
                 self.signed_in_turn == Some(self.snapshot.turn_generation),
             )
         });

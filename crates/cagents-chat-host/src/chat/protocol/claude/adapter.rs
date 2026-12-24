@@ -532,6 +532,22 @@ impl Adapter for Claude {
         }
     }
 
+    fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
+        if self.history_only {
+            return Err(READ_ONLY.into());
+        }
+        // Claude Code's stop reaches whichever turn it runs when it reads it.
+        // What the person queued starts by itself once this turn ends, so a
+        // stop that comes late could end that instead.
+        if !self.queued.is_empty() {
+            return Err(crate::chat::protocol::PERSON_QUEUED.into());
+        }
+        if !self.turn_start.is_started() {
+            return Err("Claude Code has no turn under way to stop".into());
+        }
+        self.interrupt(StopBy::Daemon)
+    }
+
     fn interrupt_by_owner(
         &mut self,
         _run: Option<crate::model::RunId>,

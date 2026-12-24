@@ -232,6 +232,16 @@ const COMPOSER_INSET_Y: f32 =
 const COMPOSER_TEXT_REACH: f32 = COMPOSER_INSET_Y - design::BORDER_WIDTH;
 /// The height of an attachment's chip, an image's or a file's.
 const ATTACHMENT_CHIP: f32 = 40.0;
+/// How tall a picture above the message is, and the widest and narrowest it
+/// is drawn. One of other proportions is whole within that.
+pub(super) const PICTURE_HEIGHT: f32 = 96.0;
+pub(super) const PICTURE_WIDTH: f32 = 240.0;
+const PICTURE_LEAST_WIDTH: f32 = 48.0;
+/// What the new-chat box holds besides its message: its project, its
+/// controls and the room around them.
+const BOX_CONTROLS: f32 = 140.0;
+/// How tall the box can be when it shows a second row of pictures.
+const BOX_WITH_TWO_PICTURE_ROWS: f32 = 480.0;
 /// The side of an image chip's thumbnail, inset in the chip.
 const ATTACHMENT_THUMBNAIL: f32 = ATTACHMENT_CHIP - 2.0 * ATTACHMENT_THUMBNAIL_INSET;
 const ATTACHMENT_THUMBNAIL_INSET: f32 = 4.0;
@@ -243,6 +253,11 @@ const ATTACHMENT_CLOSE: f32 = 18.0;
 /// The keyboard's stop on the tray's `index`th attachment.
 pub(super) fn attachment_tile_id(card: CardId, index: usize) -> iced::widget::Id {
     card_control_id(card, &format!("chat-attachment-{index}"))
+}
+
+/// What scrolls the pictures above the new-chat box's message.
+pub(super) fn pictures_id(card: CardId) -> iced::widget::Id {
+    card_control_id(card, "chat-pictures")
 }
 
 /// The keyboard's stop on the draft's `index`th quote.
@@ -378,33 +393,36 @@ fn quote_chip_face<'a>(
 const QUOTE_LINES_SHOWN: f32 = 10.0;
 
 /// The lines of an opened quote, as its comparison colours them. `id` names
-/// their scroll position.
+/// their scroll position. Those of a sent message are the transcript's block
+/// `sent`, where Find looks in them too; a draft's stand on their own.
 fn quoted_lines(
     id: iced::advanced::widget::Id,
+    target: Target,
     quote: &quotes::Quote,
+    sent: Option<(u64, Option<&str>)>,
 ) -> Element<'static, Message> {
-    let line_height = design::TEXT_BODY * 1.4;
     let theme = cosmic::theme::active();
-    let spans: Vec<iced::widget::text::Span<'static, ()>> = quote
-        .code()
-        .split_inclusive('\n')
-        .map(|line| {
-            let span = iced::widget::text::Span::new(line.to_owned());
-            let tone = match line.as_bytes().first().filter(|_| quote.signs()) {
-                Some(b'+') => design::added_text(&theme).color,
-                Some(b'-') => design::removed_text(&theme).color,
-                _ => None,
-            };
-            span.color_maybe(tone)
-        })
-        .collect();
-    let code = iced::widget::rich_text(spans)
-        .font(iced::Font::MONOSPACE)
-        .size(design::TEXT_BODY)
-        .line_height(iced::Pixels(line_height))
-        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-        .width(Length::Fill);
-    let mut lines: Vec<Element<'static, Message>> = vec![code.into()];
+    let highlight = quote.highlight(
+        design::added_text(&theme).color,
+        design::removed_text(&theme).color,
+    );
+    let size = iced::Pixels(design::TEXT_BODY);
+    let font = syntax_fences::CodeBlock::FONT;
+    let code = match sent {
+        Some((identity, find)) => prose::code_text(
+            quote.code().clone(),
+            Some(highlight),
+            size,
+            font,
+            target,
+            find,
+            Some(selectable_prose::Logical::new(identity, 0)),
+            None,
+            None,
+        ),
+        None => selectable_prose::text(highlight.all(quote.code()), size, font, target, None),
+    };
+    let mut lines = vec![code];
     if let Some(note) = quote.note() {
         lines.push(
             design::caption(note.to_owned())
@@ -412,34 +430,44 @@ fn quoted_lines(
                 .into(),
         );
     }
-    widget::container(
-        widget::scrollable(
-            widget::column::with_children(lines)
-                .spacing(step::GAP_S)
-                .padding(design::with_vertical_rail(iced::Padding::from([
-                    step::GAP_S,
-                    step::GAP_M,
-                ]))),
-        )
-        .id(id),
-    )
-    .max_height(QUOTE_LINES_SHOWN * line_height + 2.0 * step::GAP_S)
-    .width(Length::Fill)
-    .class(design::surface(
-        Some(design::sunken),
-        [design::RADIUS_S; 4],
-        true,
-    ))
-    .into()
+    let lines = widget::column::with_children(lines)
+        .spacing(step::GAP_S)
+        .padding(design::with_vertical_rail(iced::Padding::from([
+            step::GAP_S,
+            step::GAP_M,
+        ])));
+    // Like a tool's output, lines Find marks something in are all in view.
+    let found = sent.is_some_and(|(identity, find)| {
+        find.is_some() && find_navigation::tool_uncapped(target, identity, quote.code())
+    });
+    let lines = if found {
+        widget::container(lines)
+    } else {
+        let line = iced::widget::text::LineHeight::default()
+            .to_absolute(size)
+            .0;
+        widget::container(scroll::viewport(widget::scrollable(lines).id(id)))
+            .max_height(QUOTE_LINES_SHOWN * line + 2.0 * step::GAP_S)
+    };
+    lines
+        .width(Length::Fill)
+        .class(design::surface(
+            Some(design::sunken),
+            [design::RADIUS_S; 4],
+            true,
+        ))
+        .into()
 }
 
 /// The quotes of a message that was written, each a chip that shows its
 /// lines beneath, or folds them again. `message` tells this message's lines
-/// from another's.
+/// from another's; to selection and Find they are blocks of `item`.
 fn sent_quotes(
-    card: CardId,
+    target: Target,
     message: &str,
+    item: &str,
     quotes: &[quotes::Quote],
+    find: Option<&str>,
     open: Option<usize>,
     toggle: impl Fn(usize) -> Action,
 ) -> Element<'static, Message> {
@@ -467,8 +495,9 @@ fn sent_quotes(
         .into();
     let lines = open.and_then(|index| Some((index, quotes.get(index)?)));
     let lines = lines.map(|(index, quote)| {
-        let id = card_control_id(card, &format!("chat-sent-lines-{message}-{index}"));
-        quoted_lines(id, quote)
+        let id = card_control_id(target.card, &format!("chat-sent-lines-{message}-{index}"));
+        let identity = selection::logical_identity(item, &prompt::quote_path(index));
+        quoted_lines(id, target, quote, Some((identity, find)))
     });
     widget::container(
         widget::column::with_children(std::iter::once(chips).chain(lines).collect::<Vec<_>>())
@@ -544,6 +573,42 @@ fn image_chip(
         true,
     ))
     .into()
+}
+
+/// An image as a picture above the message, in its own proportions, or the
+/// room for one with an image glyph until it is loaded.
+fn picture_face(thumbnail: Option<&iced::widget::image::Handle>) -> Element<'static, Message> {
+    let width = match thumbnail {
+        Some(iced::widget::image::Handle::Rgba { width, height, .. }) if *height > 0 => {
+            (PICTURE_HEIGHT * *width as f32 / *height as f32)
+                .clamp(PICTURE_LEAST_WIDTH, PICTURE_WIDTH)
+        }
+        _ => PICTURE_HEIGHT,
+    };
+    let picture: Element<'static, Message> = match thumbnail {
+        Some(handle) => iced::widget::image(handle.clone())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .content_fit(iced::ContentFit::Contain)
+            .border_radius([design::RADIUS_S - design::BORDER_WIDTH; 4])
+            .into(),
+        None => widget::container(crate::ui_controls::passive_icon(
+            Icon::Image,
+            design::COMPACT_ICON_SIZE,
+        ))
+        .center(Length::Fill)
+        .into(),
+    };
+    widget::container(picture)
+        .width(Length::Fixed(width))
+        .height(Length::Fixed(PICTURE_HEIGHT))
+        .padding(design::BORDER_WIDTH)
+        .class(design::surface(
+            Some(design::sunken),
+            [design::RADIUS_S; 4],
+            true,
+        ))
+        .into()
 }
 
 /// An image chip in the draft's text: as tall as fits a line of the
@@ -678,8 +743,6 @@ fn attachment_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
                         a: if hovered { 0.9 } else { 0.7 },
                         ..iced::Color::BLACK
                     })),
-                    icon_color: Some(iced::Color::WHITE),
-                    text_color: Some(iced::Color::WHITE),
                     border_radius: (ATTACHMENT_CLOSE / 2.0).into(),
                     ..design::button_style()
                 },
@@ -689,8 +752,18 @@ fn attachment_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
         }
     };
     let control = widget::button::custom(
-        widget::container(widget::icon(Icon::Close.handle()).size(10))
-            .center(Length::Fixed(ATTACHMENT_CLOSE)),
+        widget::container(
+            widget::icon(Icon::Close.handle())
+                .size(10)
+                // White on its dark disc in every theme. The container would
+                // give the × the theme's own color over the button's.
+                .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|_| {
+                    iced::widget::svg::Style {
+                        color: Some(iced::Color::WHITE),
+                    }
+                }))),
+        )
+        .center(Length::Fixed(ATTACHMENT_CLOSE)),
     )
     .name("Remove attachment")
     .padding(0)
@@ -3476,6 +3549,7 @@ impl Cagents {
         let directory = &runtime.session.launch.recipe.working_directory;
         Place {
             scope: self.new_chat_scope(runtime),
+            fitted: self.quick_chat.card(card).is_some(),
             works_in: self
                 .card_chrome
                 .get(&card)
@@ -3515,7 +3589,8 @@ impl Cagents {
     }
 
     pub(in crate::app) fn chat_view(&self, card: CardId) -> Element<'_, Message> {
-        let trailing_clearance = if self.pane_shows_inspector_toggle(card) {
+        let in_box = self.quick_chat.card(card).is_some();
+        let trailing_clearance = if !in_box && self.pane_shows_inspector_toggle(card) {
             crate::app::pane_inspector::TOGGLE_CLEARANCE
         } else {
             0.0
@@ -3563,6 +3638,9 @@ impl Cagents {
                 };
                 runtime.show_agents_beside(self.inspector_lists_agents(card));
                 runtime.limit_ways.replace(self.limit_ways(runtime));
+                runtime
+                    .continuing
+                    .set(self.chat_ui.continuing_on.contains_key(&card));
                 let reset_controls = self.chat_reset_controls(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,
@@ -3581,15 +3659,23 @@ impl Cagents {
                     self.settings.context_usage_display,
                     self.settings.composer_status_bar,
                     &self.settings.keyboard_shortcuts,
-                    self.workspace
-                        .presentation_geometry()
-                        .card(card)
-                        .map_or(self.workspace.viewport_width(), |card| card.width())
-                        .min(super::layout::READING_COLUMN),
-                    self.body_height(),
+                    if in_box {
+                        self.quick_chat_width()
+                    } else {
+                        self.workspace
+                            .presentation_geometry()
+                            .card(card)
+                            .map_or(self.workspace.viewport_width(), |card| card.width())
+                            .min(super::layout::READING_COLUMN)
+                    },
+                    if in_box {
+                        self.quick_chat_height()
+                    } else {
+                        self.body_height()
+                    },
                     trailing_clearance,
                     place,
-                    !self.workspace_inputs_blocked(),
+                    !self.composer_covered(card),
                     accounts,
                     offers,
                     self.default_footer(runtime),
@@ -3730,6 +3816,9 @@ struct Place {
     branch: Option<String>,
     /// The project and device a new chat can still change.
     scope: Option<super::new_chat_scope::NewChatScope>,
+    /// Whether a new chat takes only the room its composer needs, shown over
+    /// something else rather than in a pane.
+    fitted: bool,
 }
 
 /// How much of a command an agent waits on its caption names. The caption
@@ -4055,6 +4144,11 @@ pub(super) struct SelectionKey {
     tool_groups_expanded: bool,
     failures: (u64, revised::Stamp, revised::Stamp),
     queued: Option<(u64, u64)>,
+    /// The parts unfolded within items, such as a message's quotes.
+    unfolded: Option<revised::Stamp>,
+    /// The same disclosures, of rows whose items share an ID.
+    rows: [revised::Stamp; 4],
+    open_local_quote: Option<(u64, usize)>,
 }
 
 pub(super) struct ScrollAliases {

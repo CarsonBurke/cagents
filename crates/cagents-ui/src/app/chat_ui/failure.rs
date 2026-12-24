@@ -2253,6 +2253,7 @@ impl Runtime {
         }
         if current_limit && let Some(offer) = &self.limit_ways.borrow().offer {
             controls.push(offer.button(self.target));
+            controls.extend(offer.cancel(self.target));
             body.extend(offer.list(self.target));
         }
         if incident.kind == Some(FailureKind::AccountLimit)

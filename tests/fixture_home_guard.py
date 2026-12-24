@@ -131,6 +131,7 @@ NOT_APPLICABLE = {
     "declined-send-scene.sh": "all writes go through native-evidence env/cli",
     "delivery-notices-scene.sh": "all writes go through native-evidence env/cli",
     "inspector-summary-scene.sh": "all writes go through native-evidence env/cli",
+    "worktree-base-scene.sh": "all writes go through native-evidence env/cli",
     "pending-terminal-save-scene.sh": "all writes go through native-evidence env/cli",
     "usage-reset-scene.sh": "all writes go through native-evidence env/cli",
     "saved-commands-scene.sh": "all writes go through native-evidence env",

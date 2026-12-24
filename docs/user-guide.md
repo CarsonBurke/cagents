@@ -95,6 +95,10 @@ are listed there too, if there are any.
   to a channel there with its message, model and permissions; **Open
   folder…** adds a project and moves the chat to it. Choosing a device opens the
   chat in [that device's window](devices.md#starting-a-chat-on-another-device).
+- **Quick chat** (`Ctrl+Shift+A`) opens the composer of a new chat over what
+  you are doing, with the picture on the clipboard already in it. **Enter**
+  starts the chat in the sidebar and puts you back where you were; **Escape**
+  closes it and keeps what you wrote.
 
 ### Move and reorder panes
 
@@ -152,6 +156,7 @@ last column.
 | --- | --- | --- |
 | Open a project folder | `Ctrl+Shift+O` | `Cmd+O` |
 | New chat | `Ctrl+T` or `Ctrl+Shift+N` | `Cmd+T` or `Cmd+Shift+N` |
+| Quick chat: write to a new agent from anywhere | `Ctrl+Shift+A` | `Cmd+Shift+A` |
 | New terminal | `Ctrl+Shift+T` | `Cmd+Shift+T` |
 | New channel | `Ctrl+Shift+G` | `Cmd+Shift+G` |
 | New editor | Unbound | Unbound |
@@ -629,9 +634,15 @@ Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choo
 
 Enter a branch name, a Linear issue ID such as
 `APP-42`, or an `https://linear.app/.../issue/APP-42/title-slug` URL. URLs use
-the issue ID and title slug without fetching Linear metadata. New worktrees go
-under `.worktrees/` in the repository by default; Settings accepts an absolute
-or repository-relative parent, and the creation dialog accepts an explicit
+the issue ID and title slug without fetching Linear metadata.
+
+The dialog says what it will create: a new branch and what that starts from, or
+a branch that exists already, here or on a remote. A base such as `main` means
+your local branch. If it is behind its remote copy, as last fetched, the dialog
+says by how many commits and offers the remote one.
+
+New worktrees go under `.worktrees/` in the repository by default; Settings
+accepts an absolute or repository-relative parent, and the creation dialog accepts an explicit
 destination. Creation adds a clone-local Git exclude rule when needed, leaving
 tracked `.gitignore` unchanged. Existing worktrees under `worktrees/` stay in
 place and are excluded on the next creation. An explicitly configured parent
@@ -653,14 +664,21 @@ Created commit, and a failure to release it is reported rather than hidden.
 
 `cagents linear` reads and updates tickets directly through Linear's GraphQL
 API, independently of the UI and daemon. It requires `curl` and a personal API
-key in `LINEAR_API_KEY`; create a key in Linear's **Security & access** settings
-with the permissions your workflow needs. Cagents never persists this key or
-puts it in command arguments. OAuth sign-in is not currently supported.
+key, which you create in Linear's **Security & access** settings with the
+permissions your workflow needs. OAuth sign-in is not currently supported.
 
-For multiple workspaces, provide `CAGENTS_LINEAR_API_KEY_WORK` and select it
-with `--workspace WORK`. Aliases contain ASCII letters, digits, and underscores,
-and are case insensitive. Each invocation selects one key; it does not search
-across all workspaces. Commands operate on the local machine's environment and
+`cagents linear key set` asks for the key, checks it with Linear and saves it in
+your desktop keyring, where every session finds it, also agents that the app
+starts without your shell's environment. It needs `secret-tool`
+(libsecret-tools). `cagents linear key remove` removes it. A key in
+`LINEAR_API_KEY` is used before a saved one. Cagents keeps the key nowhere else
+and never puts it in command arguments.
+
+For multiple workspaces, save each key under a name, with
+`cagents linear --workspace WORK key set` or in `CAGENTS_LINEAR_API_KEY_WORK`,
+and select it with `--workspace WORK`. Names contain ASCII letters, digits, and
+underscores, and are case insensitive. Each invocation selects one key; it does
+not search across all workspaces. Commands operate on the local machine's environment and
 checkout; `--device` is not supported for Linear.
 
 ### Read and search tickets
@@ -1145,11 +1163,11 @@ branch; hover its marks to see how much is not committed yet, or that GitHub is
 still checking for merge conflicts. Work nobody touched for as long as makes a
 card **Stale** waits behind one line at the end of the list.
 
-The same place says when the agent stopped partway through, such as "Cut off
-5 min ago", or is out of usage, and until when if the provider says. Press the
-mark at the row's agent to open its chat and carry on. If there is nothing left
-to do, select the row and press **Mark as done**, and it stops saying so. Usage
-limits show only for chats this window has loaded.
+The same place says when the agent stopped partway through, such as "Cut off 5
+min ago", or is out of usage, and until when if the provider says. Press the
+mark at the row's agent, or `C` on the row, to open its chat and carry on. If
+there is nothing left to do, select the row and press **Mark as done**, and it
+stops saying so. Usage limits show only for chats this window has loaded.
 
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
 its worktree when it has none. `Space` selects the row, holding `Shift` selects
@@ -1316,26 +1334,31 @@ showing that session. Closing a window leaves its processes running.
 ## Scheduled automations
 
 Open **Automations** from the clock button in the sidebar footer. Say what the
-agent should do, then when: every hour, day, weekday or week, or a cron
-expression. A time can be typed as `9`, `9:30`, `21:30` or `9:30 pm`. The
-timezone starts as the system's, and typing a city or region searches the known
-ones. The form shows when the schedule as entered runs next, in its timezone
-and, if that differs, in yours. Left empty, the name is made from how the
-instructions begin.
+agent should do, when, and in which project or worktree. It can start every
+hour, day, weekday or week, or on a cron expression. A time can be typed as `9`,
+`9:30`, `21:30` or `9:30 pm`. The timezone starts as the system's, and typing a
+city or region searches the known ones. The form shows when the schedule as
+entered runs next, in its timezone and, if that differs, in yours.
 
-Under **Where**, choose the project or worktree, the agent, its account, model
-and effort. The account starts as **Auto**: cagents picks each run's account by
-the usage each has left. Your default account, if you set one, comes first until
-it is out of usage or signed out, and an account set for the project is always
-used. Choose an account to keep every run on it. An automation saved before
-Auto was offered works as it did: on your default account, a run may move to
-another while that one can't take it, and on any other account it waits. The
-form says so where runs may move; choose Auto, or choose the account again to
-keep every run on it. **Show more
-settings** has the permissions and a command to run first. New automations are paused. **Enable…** and **Run now…** show the
-exact saved launch settings before confirmation; changing those settings or the
-schedule pauses future runs until you confirm again. Renaming preserves the
-existing execution settings.
+**Show more settings** has the agent, its account, model, effort and
+permissions, the name, how runs are started and shown, and a command to run
+first. A saved automation's name is at the top of its form instead. Left empty,
+the name is made from how the instructions begin. These settings open by
+themselves when one of them was chosen or still has to be.
+
+The account starts as **Auto**: cagents picks each run's account by the usage
+each has left. Your default account, if you set one, comes first until it is out
+of usage or signed out, and an account set for the project is always used.
+Choose an account to keep every run on it. An automation saved before Auto was
+offered works as it did: on your default account, a run may move to another
+while that one can't take it, and on any other account it waits. The form says
+so where runs may move; choose Auto, or choose the account again to keep every
+run on it.
+
+New automations are paused. **Enable…** and **Run now…** show the exact saved
+launch settings before confirmation; changing those settings or the schedule
+pauses future runs until you confirm again. Renaming preserves the existing
+execution settings.
 
 ### Where an automation's runs appear
 
@@ -1910,7 +1933,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   lines, and its **×** or Delete to take it off. Several can go in one message,
   and so can lines without a question. Nothing is sent until you send it, and
   the agent gets the lines in full. The sent message shows the same chips, which
-  open the same way.
+  open the same way. An opened quote's lines can be selected and copied, and
+  **Find in chat** opens the quote a match is in.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.

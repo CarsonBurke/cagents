@@ -24,6 +24,8 @@ pub(super) struct Notes {
     /// Why the last thing tried here didn't happen, and the draft it
     /// answered.
     attempt: Option<(String, Answers)>,
+    /// Whether that thing was sending the draft.
+    pub(super) declined: bool,
     /// The attachment insert the try started, which the note outlasts:
     /// what lands answers the same try (see [`Runtime::completing`]).
     insert: Option<draft_input::InputId>,
@@ -223,11 +225,17 @@ impl Runtime {
             .map(|(note, _)| note.as_str())
     }
 
+    /// Whether the draft as it stands was sent and turned away.
+    pub(super) fn send_was_declined(&self) -> bool {
+        self.composer_notes.declined && self.attempt_note().is_some()
+    }
+
     /// Says why something just tried at the composer didn't happen. It
     /// answers the draft as the update under way leaves it, so a later
     /// change to the draft puts it away.
     pub(super) fn note_attempt(&mut self, note: impl Into<String>) {
         self.composer_notes.attempt = Some((note.into(), Answers::Settling));
+        self.composer_notes.declined = false;
         self.composer_notes.insert = None;
     }
 

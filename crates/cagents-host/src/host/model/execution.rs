@@ -2476,8 +2476,10 @@ impl Registry {
         Ok(Authority::session(token))
     }
 
-    /// The earliest unfinished run of the agent that was accepted before
-    /// `run`, which `run` waits behind.
+    /// The earliest unfinished run of the agent ahead of `run`, which `run`
+    /// waits behind: one accepted before it, unless `run` interrupted the
+    /// agent's work and so went ahead of what still waited unsent
+    /// ([`Self::submit_agent_next`]).
     pub(crate) fn run_ahead_of(&self, run: RunId) -> Result<Option<RunId>, String> {
         self.db
             .query_row(

@@ -559,6 +559,34 @@ fn a_checkout_lists_what_needs_the_user_then_what_they_used_last() {
     );
 }
 
+/// A setup that needs a look leads and one still running follows, each apart
+/// from its channel's other panes under the same name; one that finished
+/// folds with the quiet ones.
+#[test]
+fn a_setup_is_listed_apart_by_how_it_went() {
+    let new = channel(0);
+    let setup =
+        |state, position| in_channel(pane("fix-login", AgentState::Setup(state), position), new);
+    let listed = sessions(&[
+        setup(Setup::Finished, 0),
+        in_channel(pane("fix-login", AgentState::Shell, 1), new),
+        setup(Setup::Running, 2),
+        setup(Setup::Failed, 3),
+    ]);
+    let states: Vec<_> = listed.iter().map(|s| (s.state, s.panes)).collect();
+    assert_eq!(
+        states,
+        [
+            (AgentState::Setup(Setup::Failed), 1),
+            (AgentState::Setup(Setup::Running), 1),
+            (AgentState::Setup(Setup::Finished), 1),
+            (AgentState::Shell, 1),
+        ]
+    );
+    assert!(AgentState::Setup(Setup::NotStarted).active());
+    assert!(!AgentState::Setup(Setup::Finished).active());
+}
+
 /// A channel's panes whose tabs read the same are one session, so a chat
 /// that goes on with a channel under its name is not listed twice; the
 /// session goes to the one that most needs the user. A pane titled apart

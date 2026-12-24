@@ -152,6 +152,7 @@ toggle_tab_focus = ["Ctrl+Shift+M"]
 next_decision = ["Alt+Shift+A"]
 end_chat = []
 previous_decision = ["Alt+Shift+Z"]
+quick_chat = ["Ctrl+Shift+A"]
 
 [notifications]
 enabled = true
@@ -529,9 +530,10 @@ them back as version 3 the next time it saves.
   `review_previous_file` (Alt+Up), `review_next_unviewed` (Alt+Shift+Down),
   `review_next_change` (Alt+J), `review_previous_change` (Alt+K),
   `fit_panes` (Alt+Shift+W), `toggle_tab_focus` (Ctrl+Shift+M),
-  `next_decision` (Alt+Shift+A), and `previous_decision` (Alt+Shift+Z). If
-  another action already uses that chord, the existing binding is kept and the
-  new action stays unbound (`[]`) until you give it a free chord.
+  `next_decision` (Alt+Shift+A), `previous_decision` (Alt+Shift+Z), and
+  `quick_chat` (Ctrl+Shift+A). If another action already uses that chord, the
+  existing binding is kept and the new action stays unbound (`[]`) until you
+  give it a free chord.
 - **Your bindings:** any binding you set yourself is kept, including an empty
   list. A conflicting binding that you set yourself is still an error.
 

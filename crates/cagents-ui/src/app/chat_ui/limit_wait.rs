@@ -387,6 +387,14 @@ impl Runtime {
             .map(|offer| offer.button(self.target))
             .into_iter()
             .collect();
+        // The line's own way to stop it does the same.
+        if said
+            .presses
+            .iter()
+            .all(|(_, change)| *change != LimitWaitChange::Stop)
+        {
+            buttons.extend(offer.and_then(|offer| offer.cancel(self.target)));
+        }
         for (label, change) in said.presses {
             let button = if buttons.is_empty() {
                 crate::ui_controls::button::secondary(label)
@@ -469,6 +477,11 @@ impl Cagents {
         target: Target,
         change: LimitWaitChange,
     ) -> Task<Message> {
+        if change == LimitWaitChange::Stop
+            && let Some(continuing) = self.chat_ui.continuing_on.get_mut(&target.card)
+        {
+            continuing.cancelling = true;
+        }
         self.request_limit_wait(target, Some(change))
     }
 
@@ -517,6 +530,12 @@ impl Cagents {
         asked: &Arc<()>,
         answer: Result<Option<LimitWaitsReply>, String>,
     ) -> Task<Message> {
+        // It can be taken back again where that didn't reach the daemon.
+        if answer.is_err()
+            && let Some(continuing) = self.chat_ui.continuing_on.get_mut(&target.card)
+        {
+            continuing.cancelling = false;
+        }
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
