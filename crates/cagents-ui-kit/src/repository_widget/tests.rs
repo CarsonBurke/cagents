@@ -15243,6 +15243,79 @@ fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<String> {
         .collect()
 }
 
+/// The narrowest pane is narrower than a diff header's controls in one
+/// line. They wrap rather than run past the pane's edge.
+#[test]
+fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.source_surface = SourceSurface::Diff;
+    let renderer = headless_renderer();
+    for width in [320.0_f32, 400.0, 719.0, 720.0, 1200.0] {
+        let review = DiffReview {
+            stepper: Some(FileStepper {
+                position: "2 of 5 unstaged".into(),
+                description: "File 2 of 5 unstaged".into(),
+                previous: Some(RepositoryAction::RetryDiff { card }),
+                next: Some(RepositoryAction::RetryDiff { card }),
+                previous_chord: None,
+                next_chord: None,
+            }),
+            action: Some(ReviewAction {
+                label: "Stage file",
+                labels: &["Stage file"],
+                message: Some(RepositoryAction::RetryDiff { card }),
+                disabled_reason: None,
+                chord: None,
+            }),
+        };
+        let mut header = diff_header(
+            card,
+            &runtime,
+            review,
+            &crate::shortcut_hints::EditorChords::default(),
+            std::convert::identity,
+        );
+        let mut tree = Tree::new(header.as_widget());
+        let node = header.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(width, 400.0)),
+        );
+        let nodes =
+            header
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let mut names = Vec::new();
+        for control in nodes.root().iter().chain(nodes.children()) {
+            let (Some(name), Some(bounds)) = (control.node().label(), control.node().bounds())
+            else {
+                continue;
+            };
+            assert!(
+                bounds.x0 >= 0.0
+                    && bounds.x1 <= f64::from(width)
+                    && bounds.y1 <= f64::from(node.bounds().height),
+                "{name} at {bounds:?} leaves a header {width} wide"
+            );
+            names.push(name.to_owned());
+        }
+        for expected in [
+            "Previous changed file",
+            "Next changed file",
+            "Stage file",
+            "Unstaged changes",
+            "Last commit changes",
+            "Side-by-side diff",
+            "Next change",
+        ] {
+            assert!(names.iter().any(|name| name == expected), "{names:?}");
+        }
+    }
+}
+
 /// #7795: a folder or scratch note without Git has no comparison to open
 /// and no index to stage into, so its toolbar offers neither.
 #[test]

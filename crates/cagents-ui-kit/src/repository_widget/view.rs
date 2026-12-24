@@ -581,7 +581,12 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
             controls.push(diff_basis_controls(card, runtime));
         }
         if runtime.source_surface == SourceSurface::Diff {
-            controls.push(diff_review_controls(card, runtime, chords));
+            controls.push(
+                widget::row::with_children(diff_review_controls(card, runtime, chords))
+                    .spacing(crate::design::TOOLBAR_GROUP_SPACING)
+                    .align_y(Alignment::Center)
+                    .into(),
+            );
         }
     }
     if editing && runtime.lsp_document.is_some() {
@@ -746,7 +751,7 @@ const DIFF_HEADER_ONE_LINE: f32 = 720.0;
 /// The header of a pane's diff: where the file is among its changes and the
 /// way to the others, what it is compared against, its size, the way
 /// through its hunks, and what finishes with it.
-fn diff_header<'a, M: Clone + 'a>(
+pub(super) fn diff_header<'a, M: Clone + 'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     review: DiffReview<M>,
@@ -793,12 +798,10 @@ fn diff_header<'a, M: Clone + 'a>(
         if !runtime.directory_only && !runtime.reviews_pull_request() {
             comparison.push(diff_basis_controls(card, runtime));
         }
-        comparison.push(diff_review_controls(card, runtime, &chords));
-        let comparison: Element<'a, RepositoryAction> = widget::row::with_children(comparison)
+        comparison.extend(diff_review_controls(card, runtime, &chords));
+        let comparison = widget::row::with_children(comparison)
             .spacing(crate::design::TOOLBAR_GROUP_SPACING)
-            .align_y(Alignment::Center)
-            .into();
-        let comparison = comparison.map(map.clone());
+            .align_y(Alignment::Center);
         let spacer = || -> Element<'a, M> { iced::widget::Space::new().width(Length::Fill).into() };
         let line = |children: Vec<Element<'a, M>>| -> Element<'a, M> {
             widget::container(
@@ -814,7 +817,8 @@ fn diff_header<'a, M: Clone + 'a>(
         };
         if size.width >= DIFF_HEADER_ONE_LINE {
             let mut children: Vec<Element<'a, M>> = stepper.into_iter().collect();
-            children.push(comparison);
+            let comparison: Element<'a, RepositoryAction> = comparison.into();
+            children.push(comparison.map(map.clone()));
             children.push(spacer());
             children.extend(action);
             line(children)
@@ -822,7 +826,21 @@ fn diff_header<'a, M: Clone + 'a>(
             let mut first: Vec<Element<'a, M>> = stepper.into_iter().collect();
             first.push(spacer());
             first.extend(action);
-            widget::column::with_children(vec![line(first), line(vec![comparison])])
+            // The narrowest pane is narrower than these controls together, so
+            // a group that does not fit goes to the next line whole.
+            let comparison: Element<'a, RepositoryAction> = comparison
+                .wrap()
+                .vertical_spacing(crate::design::space::S)
+                .into();
+            let comparison = widget::container(comparison.map(map.clone()))
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: crate::design::TOOLBAR_INSET,
+                    bottom: crate::design::space::S,
+                    left: crate::design::TOOLBAR_INSET,
+                })
+                .width(Length::Fill);
+            widget::column::with_children(vec![line(first), comparison.into()])
                 .width(Length::Fill)
                 .into()
         }
@@ -2634,7 +2652,7 @@ fn diff_review_controls<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     chords: &crate::shortcut_hints::EditorChords,
-) -> Element<'a, RepositoryAction> {
+) -> Vec<Element<'a, RepositoryAction>> {
     let model = match runtime.displayed_diff_state() {
         Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)) => Some(model),
         _ => None,
@@ -2747,10 +2765,7 @@ fn diff_review_controls<'a>(
             },
         ));
     }
-    widget::row::with_children(controls)
-        .spacing(crate::design::TOOLBAR_GROUP_SPACING)
-        .align_y(Alignment::Center)
-        .into()
+    controls
 }
 
 pub(super) fn diff_surface<'a>(

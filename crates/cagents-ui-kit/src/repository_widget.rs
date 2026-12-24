@@ -33,7 +33,7 @@ pub use file_host::{DeviceFiles, FileHost};
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
     DiffReviewContext, DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy,
-    DiffViewportReport, completion_row, diff_fold_row, diff_model_view, diff_surface,
+    DiffViewportReport, completion_row, diff_fold_row, diff_header, diff_model_view, diff_surface,
     editable_document_view, editor_surface, find_strip, inline_diff_row,
     inline_diff_row_with_review, pdf_document_view, replace_field_key, split_diff_row,
     split_diff_row_with_review, staging_choices,
