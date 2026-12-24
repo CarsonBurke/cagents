@@ -110,7 +110,7 @@ fn a_deletion_that_saved_work_can_be_undone_from_its_notice() {
             .details
             .as_deref()
             .unwrap()
-            .contains("git stash apply --index refs/cagents/snapshots/feature")
+            .contains("cagents work restore feature")
     );
     assert_eq!(offered(&app), ["Restore"]);
 
@@ -161,7 +161,7 @@ fn the_report_says_what_came_back_and_what_did_not() {
         details.starts_with("b: Something is there.\na: a has moved on.\n"),
         "{details}"
     );
-    assert!(!details.contains("snapshots/a"), "{details}");
+    assert!(!details.contains("work restore a"), "{details}");
 
     let moved = report(&[(deleted("a"), Ok(restored(Some("a has moved on"))))]);
     assert_eq!(moved.details.as_deref(), Some("a: a has moved on."));
