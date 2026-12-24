@@ -19,6 +19,15 @@ pub(super) enum LspRequestKind {
     References,
 }
 
+/// What an event leaves for the application to do.
+#[derive(Debug)]
+pub(super) enum LspEffect {
+    /// Go to where a symbol is defined.
+    Definition(CardId, Vec<crate::lsp::LspLocation>),
+    /// Send on the edits made to the card's buffer.
+    Edited(CardId),
+}
+
 /// A caret jump waiting for its target file to be the card's open buffer.
 #[derive(Debug, Clone)]
 pub(super) struct PendingLspJump {
@@ -582,10 +591,7 @@ impl Cagents {
     }
 
     /// Routes one language-server event onto the card whose document it names.
-    pub(super) fn apply_lsp_event(
-        &mut self,
-        event: LspEvent,
-    ) -> Option<(CardId, Vec<crate::lsp::LspLocation>)> {
+    pub(super) fn apply_lsp_event(&mut self, event: LspEvent) -> Option<LspEffect> {
         let event = match editor_assistance::route_event(&mut self.lsp_ui.manager, event)? {
             RoutedEvent::Document(event) => event,
             RoutedEvent::Discovery { document, status } => {
@@ -646,7 +652,8 @@ impl Cagents {
             | RuntimeEventOutcome::Ignored => None,
             RuntimeEventOutcome::Locations {
                 definition_jump, ..
-            } => definition_jump.map(|items| (card, items)),
+            } => definition_jump.map(|items| LspEffect::Definition(card, items)),
+            RuntimeEventOutcome::Formatted => Some(LspEffect::Edited(card)),
             RuntimeEventOutcome::Status(status) => {
                 state.context.set_status(status);
                 None
@@ -656,6 +663,11 @@ impl Cagents {
                 // notice slot the surface already has and cleared on `done`
                 // rather than accumulating a log nobody dismisses.
                 state.progress = label;
+                state.refresh_notice();
+                None
+            }
+            RuntimeEventOutcome::ServerMessage(text) => {
+                state.failure = Some(text);
                 state.refresh_notice();
                 None
             }
@@ -999,6 +1011,19 @@ impl Cagents {
                         .context
                         .attachment
                         .request_definition_for(&mut self.lsp_ui.manager, doc, at);
+                }
+                Task::none()
+            }
+            Action::Format => {
+                self.reconcile_completion_intent(card);
+                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
+                    && let Some(state) = self.lsp_ui.contexts.get_mut(&card)
+                {
+                    runtime.clear_context_menu_at();
+                    state
+                        .context
+                        .attachment
+                        .request_formatting_for(&mut self.lsp_ui.manager, runtime);
                 }
                 Task::none()
             }

@@ -2,7 +2,7 @@ name: Rust
 
 # Builds, lints and tests the Rust lanes scripts/rust-ci covers, on main and for
 # a branch when asked. The other lanes, and every measurement, run on the build
-# host.
+# host. rust-compile.yml says sooner whether main compiles.
 on:
   # Everything that lands is tested here, several landings in one run when they
   # come faster than the lanes finish. tests/lane_reads.py holds the paths left

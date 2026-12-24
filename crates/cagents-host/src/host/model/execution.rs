@@ -2027,6 +2027,78 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
+    /// The agent whose conversation is, or is starting as, the session `id`,
+    /// closed or not. A resumed conversation has a session of its own before
+    /// its agent moves there, so its lineage counts too.
+    pub(in crate::host) fn agent_of_session(
+        &self,
+        id: TerminalId,
+    ) -> Result<Option<Agent>, String> {
+        if let Some(agent) = agent_for_session_in(&self.db, id)? {
+            return Ok(Some(agent));
+        }
+        let starting = self
+            .db
+            .query_row(
+                "SELECT agents.record FROM agents JOIN agent_launches ON agent_launches.agent = agents.id
+                 WHERE agent_launches.session_id = ?1",
+                [id.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        match starting {
+            Some(record) => decode(&record).map(Some),
+            None => self.agent_of_lineage(self.session_lineage(id)?.unwrap_or(Lineage(id))),
+        }
+    }
+
+    /// An agent that another agent started in the provider's `conversation`,
+    /// closed or not. Reopened from the provider's history, a conversation has
+    /// a session no agent is in. A chat's record names its conversation. A
+    /// terminal's names one it was started to resume; one seen in it later is
+    /// known to its pane alone.
+    pub(in crate::host) fn agent_started_with(
+        &self,
+        conversation: &str,
+    ) -> Result<Option<Agent>, String> {
+        let conversation = conversation.to_lowercase();
+        if conversation.is_empty() {
+            return Ok(None);
+        }
+        let candidates = self
+            .db
+            .prepare_cached(
+                "WITH seen(session) AS MATERIALIZED (
+                     SELECT resource FROM panes
+                     WHERE kind = 'terminal' AND instr(lower(descriptor), ?1) > 0
+                 )
+                 SELECT record, session_id IS NOT NULL AND session_id IN seen AS shown
+                 FROM agents WHERE shown OR instr(lower(record), ?1) > 0",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map([&conversation], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|error| error.to_string())?;
+        for (record, shown) in candidates {
+            let agent: Agent = decode(&record)?;
+            // A prompt may name a conversation too, so only the session counts.
+            if matches!(agent.origin, Origin::Child { .. })
+                && (shown
+                    || encode(&agent.session)?
+                        .to_lowercase()
+                        .contains(&conversation))
+            {
+                return Ok(Some(agent));
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn pending_agent_launch(
         &self,
         id: AgentId,

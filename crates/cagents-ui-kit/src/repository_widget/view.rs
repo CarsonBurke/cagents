@@ -112,6 +112,8 @@ enum EditorMenuCommand {
     Clipboard(CardId, ClipboardOp),
     Definition(CardId, Option<LspPosition>),
     References(CardId, Option<LspPosition>),
+    ToggleComment(CardId),
+    Format(CardId),
 }
 
 impl widget::menu::Action for EditorMenuCommand {
@@ -129,6 +131,14 @@ impl widget::menu::Action for EditorMenuCommand {
             Self::References(card, at) => RepositoryAction::Language {
                 card,
                 action: EditorLspAction::References(at),
+            },
+            Self::Format(card) => RepositoryAction::Language {
+                card,
+                action: EditorLspAction::Format,
+            },
+            Self::ToggleComment(card) => RepositoryAction::EditLines {
+                card,
+                edit: LineEdit::ToggleComment,
             },
         }
     }
@@ -194,6 +204,14 @@ pub(super) fn editor_context_menu(
             true,
         ),
     ];
+    if document.indent_syntax().has_comments() {
+        entries.push((
+            "Toggle comment",
+            EditorMenuCommand::ToggleComment(card),
+            chord(&ctrl, "/"),
+            !reading,
+        ));
+    }
     if has_lsp {
         entries.push((
             "Go to definition",
@@ -205,6 +223,12 @@ pub(super) fn editor_context_menu(
             "Find references",
             EditorMenuCommand::References(card, lsp_target),
             named(&[Modifier::Shift], iced::keyboard::key::Named::F12),
+            !reading,
+        ));
+        entries.push((
+            "Format file",
+            EditorMenuCommand::Format(card),
+            chord(&[Modifier::Alt, Modifier::Shift], "f"),
             !reading,
         ));
     }
@@ -2480,6 +2504,7 @@ pub(super) fn editable_document_view<'a>(
                 &[]
             })
             .diagnostics(&runtime.language.marks)
+            .matched_brackets(document.matched_brackets())
             .popup(
                 popup,
                 if runtime.language.completions.is_empty() {
@@ -2539,15 +2564,33 @@ pub(super) fn editable_document_view<'a>(
                 ) {
                     return text_editor::default_bindings(press);
                 }
+                if let Some(edit) = LineEdit::from_press(&press) {
+                    return Some(text_editor::Binding::Custom(RepositoryAction::EditLines {
+                        card,
+                        edit,
+                    }));
+                }
                 let action = match &press.key {
-                    // Control on a Mac too, as in Xcode: Spotlight takes
-                    // Command+Space. Option+Escape below is for whoever
-                    // switches input sources with Control+Space.
-                    Key::Character(character)
-                        if character.as_str() == " " && press.modifiers.control() =>
+                    _ if crate::interaction::completion_chord(
+                        &press.key,
+                        press.physical_key,
+                        press.modifiers,
+                    ) =>
                     {
                         Some(EditorLspAction::Complete)
                     }
+                    _ if press.modifiers.alt()
+                        && press.modifiers.shift()
+                        && !press.modifiers.control()
+                        && !press.modifiers.logo()
+                        && press.physical_key
+                            == iced::keyboard::key::Physical::Code(
+                                iced::keyboard::key::Code::KeyF,
+                            ) =>
+                    {
+                        Some(EditorLspAction::Format)
+                    }
+                    // For whoever switches input sources with Control+Space.
                     Key::Named(Named::Escape)
                         if cfg!(target_os = "macos")
                             && press.modifiers.alt()

@@ -178,8 +178,12 @@ pub(super) enum NoticeKey {
     StoredImageOpen(String),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
+    /// The device's home disk is almost full, said once until it has room.
+    DiskFull,
     /// Preparing to check out the pull request reviewed in this card.
     PrCheckout(CardId),
+    /// Queuing the work of the worktree at this path for stewarding.
+    StewardWorktree(PathBuf),
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,

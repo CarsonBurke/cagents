@@ -199,6 +199,10 @@ pub enum Action {
         Box<LocalDraftStartPermission>,
         LocalDraftPermissionResolution,
     ),
+    /// What the project a draft is about to start in brings was read.
+    ProjectTrustChecked(Box<project_trust::Checked>),
+    /// The person chose whether to trust the project a draft asks about.
+    AnswerProjectTrust(Target, bool),
     /// Explicitly continue a settled saved-history reader in this same pane.
     /// Restoring a pane never acquires this launch permission.
     ResumeSaved(Target),
@@ -259,6 +263,12 @@ pub enum Action {
     /// How much of an attachment being sent to a device window's device has
     /// arrived there: bytes received, of how many.
     AttachmentProgress(draft_input::InputId, u64, u64),
+    /// Stops the attachments still loading and the Send waiting for them.
+    CancelAttachmentTransfers(Target),
+    /// Sends again what a device didn't receive.
+    RetryUnsentAttachments(Target),
+    /// Forgets what a device didn't receive.
+    DiscardUnsentAttachments(Target),
     Submit(Target, PromptMode),
     RoutingUsageReady(Target, Arc<()>),
     RoutingUsageTimedOut(Target, Arc<()>),
@@ -996,6 +1006,8 @@ impl Action {
             Self::DraftStartCheckpointed(..) => "DraftStartCheckpointed",
             Self::DeviceDraftStartPermissionChecked(..) => "DeviceDraftStartPermissionChecked",
             Self::LocalDraftStartPermissionChecked(..) => "LocalDraftStartPermissionChecked",
+            Self::ProjectTrustChecked(..) => "ProjectTrustChecked",
+            Self::AnswerProjectTrust(..) => "AnswerProjectTrust",
             Self::ResumeSaved(..) => "ResumeSaved",
             Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
             Self::CopyClosedDraft(..) => "CopyClosedDraft",
@@ -1023,6 +1035,9 @@ impl Action {
             Self::AttachmentsPrepared(..) => "AttachmentsPrepared",
             Self::DropPrepared(..) => "DropPrepared",
             Self::AttachmentProgress(..) => "AttachmentProgress",
+            Self::CancelAttachmentTransfers(..) => "CancelAttachmentTransfers",
+            Self::RetryUnsentAttachments(..) => "RetryUnsentAttachments",
+            Self::DiscardUnsentAttachments(..) => "DiscardUnsentAttachments",
             Self::Submit(..) => "Submit",
             Self::RoutingUsageReady(..) => "RoutingUsageReady",
             Self::RoutingUsageTimedOut(..) => "RoutingUsageTimedOut",
@@ -1277,6 +1292,7 @@ impl Action {
                 | Self::HistoryResumeCheckpointed(..)
                 | Self::DeviceDraftStartPermissionChecked(..)
                 | Self::LocalDraftStartPermissionChecked(..)
+                | Self::ProjectTrustChecked(..)
                 | Self::DraftPermissionResolved(..)
                 | Self::RefreshDraftPermissions
                 | Self::FindAvailable

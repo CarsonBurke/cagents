@@ -355,12 +355,8 @@ fn disabling_an_automation_skips_its_firing_waiting_for_a_slot() {
         Some(crate::automations::SkipReason::DefinitionChanged)
     );
     assert_eq!(skipped.finished_ms, Some(300));
-    assert_eq!(
-        skipped.diagnostic.as_deref(),
-        Some(
-            "The automation was paused or resumed, or its project was closed, while this run waited to start"
-        )
-    );
+    // The reason says it all, rather than what the run last waited for.
+    assert_eq!(skipped.diagnostic, None);
     assert_eq!(
         registry.automation(automation.id).unwrap().active_firing,
         None

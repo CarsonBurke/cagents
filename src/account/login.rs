@@ -69,7 +69,7 @@ pub fn check_callback_port() -> Result<(), String> {
 }
 
 fn check_port(port: u16) -> Result<(), String> {
-    std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+    cagents_os::loopback::listen((std::net::Ipv4Addr::LOCALHOST, port).into())
         .map(drop)
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::AddrInUse {
@@ -97,16 +97,21 @@ mod tests {
 
     #[test]
     fn occupied_callback_is_checked_without_contacting_its_owner() {
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert_eq!(check_port(port), Err(PORT_BUSY.into()));
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
+        for address in [
+            std::net::Ipv4Addr::LOCALHOST,
+            std::net::Ipv4Addr::UNSPECIFIED,
+        ] {
+            let listener = std::net::TcpListener::bind((address, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            assert_eq!(check_port(port), Err(PORT_BUSY.into()));
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
         // A free port probes clear. Port 0 asks for any free port: after
-        // closing `listener`, its port may already belong to another socket.
+        // closing a listener, its port may already belong to another socket.
         assert_eq!(check_port(0), Ok(()));
     }
 

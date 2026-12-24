@@ -20,9 +20,10 @@
         checkout, which must be a throwaway one. scripts/land-pr and the main
         sentinel say a change to those cannot affect the lane, so it must not
         come to need one unseen
-  scripts/rust-ci warm LANE
+  scripts/rust-ci warm [--compile] LANE
         start from the build output main's last run of LANE left, if there is any;
-        see scripts/warm_target.py. A run of main starts from nothing once a day
+        see scripts/warm_target.py. A run of main starts from nothing once a day.
+        With --compile, from what main's last `check` and `shipped` of it left
   scripts/rust-ci keep LANE DIRECTORY
         pack this run's build output into DIRECTORY for later ones
   scripts/rust-ci build LANE
@@ -33,12 +34,21 @@
         second step, once the tests have run. The program that takes the most
         of the `ui` or `host` lane's time runs beside the lane's others, which
         run one after another
+  scripts/rust-ci check LANE
+        compile and lint every target `build` does, but link and run nothing.
+        A warning fails it
+  scripts/rust-ci shipped LANE
+        check the lane's executable as a release builds it. Test targets turn on
+        their dev-dependencies' features for everything in their build, so what
+        `build` and `check` compiled can use code the executable lacks. A warning
+        fails it
   scripts/rust-ci program longest|others NAME PROGRAM...
         what Cargo runs in place of each test program, for `test`: PROGRAM, if it
         belongs to that part
-  scripts/rust-ci verdict LANE
-        write verdict.json from what the two steps left, and the same as the
-        job's summary. Exits 0 whatever the verdict
+  scripts/rust-ci verdict [--compile] LANE
+        write verdict.json from what these steps left, and the same as the
+        job's summary. Exits 0 whatever the verdict. With --compile, the steps
+        are `check` and `shipped` instead of `build` and `test`
 
 Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
 
@@ -50,7 +60,8 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  to fail: run it again, and blame no change unless `stopped`
                  names the same test twice
   step           the step that decided it: null, `setup`, `build`, `tests`,
-                 or `lint` when only warnings failed the lane
+                 `check`, `lint` when only warnings failed the lane, or `shipped`
+                 when only the check of the executable as it ships did
   diagnostics    [{level, message, path, line}] from the compiler
   failed_tests   [{target, test}]; `target` is Cargo's selection of the
                  harness, or null when the log does not settle which it was
@@ -295,13 +306,27 @@ def request(root, target, names):
         ask.wait_until_listed(sha, run)
 
 
-def lane_command(root, lane, *options):
+def lane_command(root, lane, *options, does=("test", "--no-fail-fast")):
     if lane not in LANES:
         raise Refused(f"{lane} is not covered here; it needs the build host")
     selection = lane_manifest.load_lanes(root)[lane].raw_args
-    gate = [str(root / "scripts/cargo-lane"), *options, "--gate", "cargo", "test"]
+    gate = [str(root / "scripts/cargo-lane"), *options, "--gate", "cargo", does[0]]
     features = ["--features", FEATURES[lane]] if lane in FEATURES else []
-    return [*gate, "--no-fail-fast", *selection, "--all-targets", *features]
+    return [*gate, *does[1:], *selection, "--all-targets", *features]
+
+
+# A release compiles without debug assertions, and so without the items only they
+# keep. Other packages' stay on, so that the build scripts and macros the tests built are reused.
+RELEASE_CODE = ("--config", "profile.dev.debug-assertions=false", "--config", 'profile.dev.package."*".debug-assertions=true')
+
+
+def shipped_command(root, lane):
+    """Checks the lane's executable as a release selects it: without tests, whose
+    dev-dependencies turn on features in the packages it is made of, with the
+    product's own identity, and with this workspace's code as a release has it."""
+    package, executable = lane_manifest.PRODUCTS[lane]
+    return [str(root / "scripts/cargo-lane"), "--gate", "cargo", "check", "--locked", *RELEASE_CODE,
+            "--package", package, "--bin", executable]
 
 
 def lane_environment(lane):
@@ -466,8 +491,7 @@ def judge(build, test, build_log, test_log):
     if build is None:
         return "none", "build" if build_log else "setup"
     if build:
-        rejected = build == CARGO_FAILED and not EXHAUSTED.search(build_log)
-        return ("failed" if rejected else "none"), "build"
+        return ("failed" if rejected(build, build_log) else "none"), "build"
     if test == 0:
         return "passed", None
     if test == 1 and WARNED.search(test_log):
@@ -504,6 +528,11 @@ def missed_scripts(hidden, log):
             if re.search(rf"{re.escape(script)}(?![\w-])|No module named '{re.escape(Path(script).stem)}'", log)]
 
 
+def rejected(status, log):
+    """Whether a compile that ended with STATUS and left LOG failed for code that does not compile."""
+    return status == CARGO_FAILED and not EXHAUSTED.search(log)
+
+
 def verdict(sha, lane, out):
     parts = ["test", "test-others"] if lane in LONGEST else ["test"]
     build_log, test_logs = read(out / "build.log"), [read(out / f"{part}.log") for part in parts]
@@ -529,6 +558,27 @@ def verdict(sha, lane, out):
             if result == "failed" else []}
 
 
+def compile_verdict(sha, lane, out):
+    """The verdict of `check` and `shipped`, in the shape of the tests'."""
+    logs = {step: read(out / f"{step}.log") for step in ("check", "shipped")}
+    judged = {}
+    for step, log in logs.items():
+        status = ended(out, step)
+        judged[step] = ("passed" if status == 0 else "failed" if rejected(status, log) else
+                        "warned" if status == 1 and WARNED.search(log) else "none")
+    # What does not compile outranks what only warns, and either a step that gave no answer.
+    if step := next((step for step in logs if judged[step] == "failed"), None):
+        result = "failed"
+    elif step := next((step for step in logs if judged[step] == "warned"), None):
+        result, step = "failed", "lint" if step == "check" else step
+    elif step := next((step for step in logs if judged[step] == "none"), None):
+        result, step = "none", step if any(logs.values()) else "setup"
+    else:
+        result = "passed"
+    return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics("".join(logs.values())),
+            "failed_tests": [], "failed_targets": [], "skipped_tests": [], "stopped": [], "hidden_scripts": []}
+
+
 def summary(found):
     lines = [f"### {found['lane']}: {found['result']}" + (f" ({found['step']})" if found["step"] else ""), "",
              f"Tested {found['sha']}", ""]
@@ -550,13 +600,15 @@ def summary(found):
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "hide-scripts", "warm", "keep", "build", "test", "verdict"):
+    for name in ("plan", "hide-scripts", "warm", "keep", "build", "test", "check", "shipped", "verdict"):
         command = commands.add_parser(name)
         command.add_argument("lane", choices=LANES)
         if name == "plan":
             command.add_argument("--event", required=True)
             command.add_argument("--lanes", default="")
             command.add_argument("--sha", default="")
+        if name in ("warm", "verdict"):
+            command.add_argument("--compile", action="store_true")
         if name == "keep":
             command.add_argument("directory", type=Path)
     command = commands.add_parser("request")
@@ -585,7 +637,8 @@ def main(arguments=None):
             print(f"took {len(hidden)} scripts this lane is not known to use out of the checkout")
             return 0
         if options.command == "warm":
-            print(warm_target.start(ROOT, ROOT / "target", out / "warm.json", options.lane, warm_target.GitHub(REPOSITORY),
+            print(warm_target.start(ROOT, ROOT / "target", out / "warm.json", options.lane,
+                                    warm_target.GitHub(REPOSITORY, *([warm_target.COMPILE_WORKFLOW] if options.compile else [])),
                                     renews=os.environ["GITHUB_EVENT_NAME"] == "push"))
             return 0
         if options.command == "keep":
@@ -600,6 +653,10 @@ def main(arguments=None):
                 return status
             helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"), *lane_command(ROOT, "host")[2:]]
             return run(helper, out / "build.log", environment, answer=out / "host-helper")
+        if options.command == "check":
+            return run(lane_command(ROOT, options.lane, does=("check",)), out / "check.log", lane_environment(options.lane))
+        if options.command == "shipped":
+            return run(shipped_command(ROOT, options.lane), out / "shipped.log", lane_environment(options.lane))
         if options.command == "test":
             environment = lane_environment(options.lane)
             if options.lane == "host":
@@ -611,7 +668,7 @@ def main(arguments=None):
             if options.lane in LONGEST:
                 return run_in_two(command, out, environment, LONGEST[options.lane])
             return run(command, out / "test.log", environment)
-        found = verdict(git(ROOT, "rev-parse", "HEAD").strip(), options.lane, out)
+        found = (compile_verdict if options.compile else verdict)(git(ROOT, "rev-parse", "HEAD").strip(), options.lane, out)
         (out / "verdict.json").write_text(json.dumps(found, indent=2) + "\n")
         # Only its artifact may have these: the job's log gets a part's output once it ends.
         for entry in found["stopped"]:

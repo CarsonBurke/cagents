@@ -660,6 +660,7 @@ pub enum Message {
         result: Result<quick_open::Listing, String>,
     },
     AutoSave(bool),
+    AutoClose(bool),
     WrapLines(bool),
     WrapProse(bool),
     LineHeightChanged(String),
@@ -1369,24 +1370,6 @@ fn preference_task(save: PreferenceSave) -> Task<Message> {
     })
 }
 
-/// Whether an event is the fixed Ctrl+Space completion request.
-///
-/// The space bar has no `Named` variant in this toolkit, and a modifier-held
-/// press usually carries no text, so the logical `Character(" ")` arm this
-/// used to rely on alone could never fire. The physical code is the reliable
-/// signal; the character form stays for backends that do report the text.
-fn is_completion_chord(
-    key: &keyboard::Key,
-    physical_key: keyboard::key::Physical,
-    modifiers: keyboard::Modifiers,
-) -> bool {
-    modifiers.control()
-        && (matches!(
-            physical_key,
-            keyboard::key::Physical::Code(keyboard::key::Code::Space)
-        ) || matches!(key, keyboard::Key::Character(value) if value == " "))
-}
-
 #[derive(Debug, Clone, Copy)]
 struct SidebarTransition {
     started_at: Instant,
@@ -1798,6 +1781,8 @@ impl Editor {
                         self.settings.editor_wrap(),
                         self.settings.editor_syntax_theme,
                         Message::AutoSave,
+                        self.settings.editor_auto_close,
+                        Message::AutoClose,
                         Message::WrapLines,
                         Message::WrapProse,
                         Message::SyntaxTheme,

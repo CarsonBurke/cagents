@@ -3640,7 +3640,7 @@ fn replay_legacy_extension_recovery(late_failure: bool) {
     assert_eq!(
         result.diagnostic.as_deref(),
         Some(
-            "Oh My Pi went idle without reporting this slash command's result, so its reply and usage weren't recorded. The command may still be running."
+            "Oh My Pi went idle without reporting this slash command's result, so its reply and usage weren't recorded. The command may still be running. This agent takes no more work from other agents until the result shows in its chat; start a new Oh My Pi agent to go on meanwhile."
         )
     );
     assert_eq!((*followup, *followup_state), (next_run, State::Succeeded));
