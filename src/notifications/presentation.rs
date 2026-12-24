@@ -107,11 +107,20 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
     }
 }
 
-/// A bounded excerpt for a system surface. Prefer prose over fenced code and
-/// tables, whose cells say little without their columns; retain a short
-/// excerpt of them when the response has nothing else.
+/// A bounded excerpt for a system surface. Prefer prose over fenced code;
+/// retain a short code excerpt when the response consists entirely of code.
 /// Never inspect more than 8 KiB, even for an adversarial long provider item.
 pub fn preview(text: &str) -> String {
+    excerpt(text, true)
+}
+
+/// [`preview`] for a list of results, where a table's cells say little without
+/// their columns: they are read only when the response has nothing else.
+pub fn result_line(text: &str) -> String {
+    excerpt(text, false)
+}
+
+fn excerpt(text: &str, tables: bool) -> String {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
     let clean = without_controls(text);
     let mut prose = String::new();
@@ -121,7 +130,8 @@ pub fn preview(text: &str) -> String {
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     for event in Parser::new_ext(&clean, options) {
         match event {
-            Event::Start(Tag::CodeBlock(_) | Tag::Table(_)) => in_aside = true,
+            Event::Start(Tag::CodeBlock(_)) => in_aside = true,
+            Event::Start(Tag::Table(_)) if !tables => in_aside = true,
             Event::End(TagEnd::CodeBlock | TagEnd::Table) => {
                 in_aside = false;
                 aside.push(' ');
@@ -453,15 +463,19 @@ mod tests {
     }
 
     #[test]
-    fn prose_wins_over_a_table_which_is_read_only_when_it_is_all_there_is() {
+    fn prose_wins_over_a_table_in_a_list_of_results() {
         let table = "| Issue | What I did |\n| --- | --- |\n| [#311](https://private.example) Tiles flicker | Labelled `bug` |\n";
         assert_eq!(
-            preview(&format!("## New issues: 1\n\n{table}\n**#311 needs you.**")),
+            result_line(&format!("## New issues: 1\n\n{table}\n**#311 needs you.**")),
             "New issues: 1 #311 needs you."
         );
         assert_eq!(
-            preview(table),
+            result_line(table),
             "Issue What I did #311 Tiles flicker Labelled bug"
+        );
+        assert_eq!(
+            preview(&format!("Delete these?\n\n{table}")),
+            "Delete these? Issue What I did #311 Tiles flicker Labelled bug"
         );
     }
 
