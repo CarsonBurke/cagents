@@ -84,7 +84,7 @@ pub use confirmation::{
 pub mod impact;
 mod review;
 pub mod source_inspection;
-pub use review::render_review;
+pub use review::{Recovery, render_review};
 mod file_io;
 mod signature;
 mod terminal_review;

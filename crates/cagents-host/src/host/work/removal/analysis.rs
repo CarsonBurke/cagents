@@ -6,6 +6,7 @@ use crate::{
     process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
     },
+    repository::git_read,
     worktree_content::{
         Blocker, IgnoredEntry, Inspection, Operation, Request, SNAPSHOT_REFS, Snapshot, Verdict,
     },
@@ -176,6 +177,8 @@ impl Git<'_> {
             .timeout(TIMEOUT)
             .args([
                 "-c",
+                git_read::NO_FOUND_BARE_REPOSITORY,
+                "-c",
                 "core.splitIndex=false",
                 "-c",
                 "index.sparse=false",
@@ -279,6 +282,7 @@ impl Git<'_> {
         filter: Option<&str>,
     ) -> Result<Vec<Vec<u8>>, ContentError> {
         let mut arguments = vec!["diff-tree", "-r", "-z", "--name-only", "--no-renames"];
+        arguments.extend(git_read::PLAIN_DIFF);
         arguments.extend(filter);
         arguments.extend([from, to]);
         let output = self.read(arguments)?;
@@ -1112,11 +1116,14 @@ pub(super) fn record_loss(
         ])?;
         return Ok((!staged.is_empty()).then(|| "staged changes".into()));
     }
+    let [no_ext_diff, no_textconv] = git_read::PLAIN_DIFF;
     if index
         && git
             .answer([
                 directory.as_os_str(),
                 OsStr::new("diff-index"),
+                OsStr::new(no_ext_diff),
+                OsStr::new(no_textconv),
                 OsStr::new("--cached"),
                 OsStr::new("--quiet"),
                 OsStr::new("HEAD"),
