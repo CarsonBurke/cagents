@@ -452,6 +452,15 @@ fn a_search_goes_along_to_the_next_file_of_a_review() {
     step(&mut pane, true);
     assert_eq!(position(&pane), (1, 3));
 
+    // A file without text to search hides the strip and keeps the search.
+    pane.runtime.set_diff_state(
+        basis.clone(),
+        DiffState::ready(RenderedDiff::Error("binary".into())),
+    );
+    assert!(pane.runtime.find_is_open() && !pane.runtime.find_is_shown());
+    assert!(open(&mut pane, "third.rs", BEFORE, AFTER));
+    assert_eq!(position(&pane), (0, 2));
+
     send(&mut pane, RepositoryAction::CloseFind { card });
-    assert!(!open(&mut pane, "third.rs", BEFORE, AFTER));
+    assert!(!open(&mut pane, "fourth.rs", BEFORE, AFTER));
 }

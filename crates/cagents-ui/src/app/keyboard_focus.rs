@@ -1148,7 +1148,7 @@ impl Cagents {
                     .unwrap_or_else(|| self.card_header_widget_id(card)),
             },
             Some(CardRuntime::PullRequests(pane))
-                if pane.review.selected().is_some() && pane.runtime.find_is_open() =>
+                if pane.review.selected().is_some() && pane.runtime.find_is_shown() =>
             {
                 repository_widget::find_focus_id(card)
             }

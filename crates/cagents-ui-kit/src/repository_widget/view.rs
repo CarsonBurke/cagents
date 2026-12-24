@@ -748,10 +748,10 @@ pub(super) fn find_strip<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
 ) -> Option<Element<'a, RepositoryAction>> {
-    let loading = runtime.committed_diff_loading();
-    if !runtime.find_open || !(loading || runtime.find_available()) {
+    if !runtime.find_is_shown() {
         return None;
     }
+    let loading = runtime.committed_diff_loading();
     // Over the preview or a comparison there is nothing to replace, and no
     // buffer selection to search within.
     let diff = loading || runtime.diff_text_visible();

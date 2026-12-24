@@ -505,7 +505,8 @@ impl Cagents {
     /// "find in this file" rather than "find a project".
     pub(super) fn focused_findable_repository_card(&self) -> Option<CardId> {
         let card = self.workspace.focused()?;
-        self.file_on_screen(card)?.find_available().then_some(card)
+        let file = self.file_on_screen(card)?;
+        (file.find_available() || file.find_is_shown()).then_some(card)
     }
 
     /// The file `card` shows, if it isn't a pull request's description or
@@ -527,7 +528,7 @@ impl Cagents {
         if self.pane_content_inputs_blocked(card) {
             return None;
         }
-        self.file_on_screen(card)?.find_is_open().then_some(card)
+        self.file_on_screen(card)?.find_is_shown().then_some(card)
     }
 
     pub(super) fn projects_sidebar_mode(&self) -> SidebarMode {
