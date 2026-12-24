@@ -2128,6 +2128,8 @@ impl Handle {
             let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
             state.delivery_retry_at.take_if(|at| *at <= super::now());
         }
+        // From the first pass on, something starts what was cut off.
+        crate::host::unfinished::runs_changed(host);
         let (queued_failed, deferred) = self.start_queued(host);
         let compaction_due = self.deliver_compactions(host, &limits);
         let continuation_due = self.0.continuations.step(self, host, &limits, super::now());

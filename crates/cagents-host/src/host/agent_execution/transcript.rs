@@ -15,7 +15,7 @@ use crate::{
             Delegation, Entry as DirectoryEntry, Member, Owner, Relation, Scope,
             Surface as DirectorySurface,
         },
-        transcript::{Builder, Entry, MAX_LIMIT, Page, Query, matches_cursor},
+        transcript::{Builder, Entry, MAX_LIMIT, NO_SESSION, Page, Query, matches_cursor},
     },
     chat::{
         self, Item, ItemContent, Launch, Phase, Role,
@@ -361,7 +361,7 @@ fn resolve(
             Ok((**only).clone())
         }
         ([], _, _) => Err(format!(
-            "No session with a conversation matches {handle}; list them with `cagents ls --channel` or `cagents ls --all`"
+            "{NO_SESSION} {handle}; list them with `cagents ls --channel` or `cagents ls --all`"
         )),
         (many, _, _) => Err(format!(
             "{} sessions match {handle}; give more of the ID",

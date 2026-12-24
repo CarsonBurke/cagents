@@ -281,6 +281,7 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
+        let reviewing = pane.review.is_open();
         let described = pane.review.shows_description();
         let asked = matches!(&action, pull_request_review::Action::ShowDescription(_));
         // Explicit selection or dismissal supersedes deferred restoration.
@@ -303,7 +304,11 @@ impl Cagents {
             && pane.review.is_open()
             && (asked || described != pane.review.shows_description())
             && pane.file_panel_collapsed == Some(false);
-        if chosen {
+        // Hiding a review's files says nothing of the pull requests the panel
+        // goes back to when that review closes.
+        let closed = (reviewing || dismissed_pending) && !pane.review.is_open();
+        let forget_panel = chosen || (closed && pane.file_panel_collapsed.is_some());
+        if forget_panel {
             pane.file_panel_collapsed = None;
         }
         let mut tasks = vec![
@@ -344,7 +349,7 @@ impl Cagents {
             // deferred save would put the previous pull request back.
             self.persist();
         }
-        if chosen
+        if forget_panel
             && let Some(state) = self.card_state_mut(card)
             && let CardKind::PullRequests(view) = &mut state.kind
         {

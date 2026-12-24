@@ -70,7 +70,7 @@ pub fn changes_between_turns(provider: Provider) -> bool {
 /// [`changes_between_turns`].
 pub fn between_turns_refusal(provider: Provider) -> String {
     format!(
-        "{} takes a permission change between turns. Choose it once this turn ends.",
+        "{} takes a permission change between turns. Choose it once this turn ends, or stop the turn first.",
         provider.label()
     )
 }

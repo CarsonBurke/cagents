@@ -210,3 +210,62 @@ fn a_phone_that_may_only_read_is_shown_no_files() {
     assert!(find(&image, None, root, true).is_some());
     assert_eq!(find(&image, None, root, false), None);
 }
+
+/// A pull request's pictures are named by their address at a commit, which
+/// the conversation's own repository holds.
+#[test]
+fn a_picture_committed_to_the_repository_is_read_from_there() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let git = |arguments: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(arguments)
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{arguments:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    std::fs::write(root.join("after.gif"), gif(40, 30)).unwrap();
+    std::fs::write(root.join("words.gif"), "not a picture").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "--message", "shots"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    std::fs::remove_file(root.join("after.gif")).unwrap();
+
+    let at =
+        |commit: &str, name: &str| format!("https://github.com/o/r/blob/{commit}/{name}?raw=true");
+    let elsewhere = "0123456789abcdef0123456789abcdef01234567";
+    let answer = text(
+        chat::Role::Assistant,
+        &format!(
+            "| Before | After |\n| --- | --- |\n| ![Before]({}) | ![After]({}) |\n\n![Words]({})",
+            at(elsewhere, "after.gif"),
+            at(&commit, "after.gif"),
+            at(&commit, "words.gif"),
+        ),
+        None,
+    );
+    let mut known = Known::new(true);
+    let shown = known.of(&answer, root);
+    // One the repository lacks stays a link.
+    assert_eq!(shown.len(), 2);
+    assert_eq!(shown[0].address, at(&commit, "after.gif"));
+    assert_eq!((shown[0].width, shown[0].height), (40, 30));
+    assert!(shown[0].unavailable.is_none() && !shown[0].changed);
+    assert!(shown[1].unavailable.is_some());
+    assert_eq!(known.with(&answer, root, &[]), shown);
+
+    let Some(Source::Committed(picture)) = find(&answer, Some(&shown[0].id), root, true) else {
+        panic!("a committed picture");
+    };
+    assert_eq!(picture.read(root, 100), Ok(gif(40, 30)));
+    // It is shown to the same phones as a file.
+    assert!(Known::new(false).of(&answer, root).is_empty());
+    assert_eq!(find(&answer, Some(&shown[0].id), root, false), None);
+}

@@ -1622,8 +1622,11 @@ fn channel_spawn_opens_the_project_then_creates_the_channel_it_minted() {
     assert_eq!(output.data["sequence"], json!(2));
     assert_eq!(
         output.human,
-        format!("{id}\t{}\tprobe", expected.display()),
-        "one tab-separated line: id, repository, title"
+        format!(
+            "{id}\t{}\tprobe",
+            cagents::workspace_model::primary_checkout(&expected).display()
+        ),
+        "one tab-separated line: id, checkout, title"
     );
 }
 
@@ -1933,8 +1936,11 @@ fn project_open_publishes_the_upsert_a_window_would_and_reports_the_row() {
     assert_eq!(output.data["sequence"], json!(4));
     assert_eq!(
         output.human,
-        format!("{}\t{name}", expected.display()),
-        "one tab-separated line: repository, name"
+        format!(
+            "{}\t{name}",
+            cagents::workspace_model::primary_checkout(&expected).display()
+        ),
+        "one tab-separated line: checkout, name"
     );
 }
 
@@ -1988,9 +1994,8 @@ fn project_list_answers_in_sidebar_order_and_tells_no_source_apart() {
     server.join().unwrap();
     assert_eq!(output.command, "project.list");
     assert_eq!(
-        output.human, "/window/.git\twindow\n/alpha/.git\talpha\n/shell/.git\tshell",
-        "the arranged project, then the rest by path, one tab-separated line each, whoever \
-             opened them"
+        output.human, "PROJECT  NAME\n/window  window\n/alpha   alpha\n/shell   shell",
+        "the arranged project, then the rest by path, whoever opened them"
     );
     assert_eq!(
         output.data["projects"],
@@ -2127,7 +2132,7 @@ fn a_confirmed_project_close_reports_the_channels_it_took() {
     assert_eq!(output.data["closed"], json!(true));
     assert_eq!(
         output.human,
-        format!("/repo/.git\trepo\n{newer}\t/repo/.git\tnewer\n{older}\t/repo/.git\tolder"),
+        format!("/repo\trepo\n{newer}\t/repo\tnewer\n{older}\t/repo\tolder"),
         "the project's line, then every channel it took, newest first"
     );
     let channels = output.data["channels"].as_array().unwrap();
@@ -2235,7 +2240,7 @@ fn a_channel_created_during_project_close_is_never_taken_unreported() {
             let output = result.unwrap();
             assert_eq!(
                 output.human,
-                format!("/repo/.git\trepo\n{late}\t/repo/.git\tlate"),
+                format!("/repo\trepo\n{late}\t/repo\tlate"),
                 "the report names the channel the close actually took"
             );
         } else {
@@ -2694,4 +2699,36 @@ fn launch_recipe_fields_identify_a_serialized_recipe() {
     let mut expected = super::LAUNCH_RECIPE_FIELDS.to_vec();
     expected.sort_unstable();
     assert_eq!(fields, expected.iter().collect::<Vec<_>>());
+}
+
+#[test]
+fn a_definition_takes_the_names_listings_print() {
+    use cagents::automations::{Definition, builtin};
+    use serde_json::{Value, json};
+    let saved = builtin::default(
+        builtin::PERMISSION_REVIEWER,
+        cagents::agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        },
+    )
+    .unwrap();
+    let mut written = serde_json::to_value(&saved).unwrap();
+    assert_eq!(written["agent"]["provider"], "Codex");
+    written["agent"]["provider"] = json!("codex");
+    written["agent"]["surface"] = json!("chat");
+    let read = |written: &Value| {
+        super::parse_definition::<Definition>(&serde_json::to_vec(written).unwrap())
+    };
+    assert_eq!(read(&written).unwrap(), saved);
+    for name in ["agy", "antigravity", "Antigravity"] {
+        written["agent"]["provider"] = json!(name);
+        assert_eq!(
+            read(&written).unwrap().agent.provider,
+            cagents::agent::Provider::Antigravity
+        );
+    }
+    written["agent"]["provider"] = json!("codexx");
+    assert!(read(&written).is_err());
 }

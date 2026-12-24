@@ -4257,9 +4257,14 @@ fn a_barrier_passes_once_the_window_saves_after_a_refused_focus() {
     let refusal = runtime.flush(timeout).unwrap_err();
     assert!(
         refusal.contains(
-            "(saved state is invalid): the window's layout and panes (refused by rule: \
+            "(storage refused the change): the window's layout and panes (refused by rule: \
                  workspace … focuses missing or closed card …)."
         ),
+        "{refusal}"
+    );
+    assert!(refusal.contains(WINDOW_QUARANTINE_GUIDANCE), "{refusal}");
+    assert!(
+        !refusal.contains("everything else keeps saving"),
         "{refusal}"
     );
     // Asking again changes nothing: the same window is still unsaved.

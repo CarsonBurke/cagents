@@ -1140,7 +1140,7 @@ fn an_open_pull_request_marks_its_checks_and_review() {
     assert_eq!(
         said,
         [
-            "Commits not pushed to the pull request",
+            "Commits here that aren't in the pull request",
             "Pull request has commits not pulled here",
             "Checks: 1 failing, 2 passed",
             "Changes requested"
@@ -1229,7 +1229,7 @@ fn a_rows_name_says_its_state_number_marks_and_changes() {
         Some("4 files changed\n+120 −30 lines in the pull request")
     );
     assert!(parts.uncommitted_mark, "its worktree's changes are a mark");
-    const DRAWN: &str = "4 files changed, Commits not pushed to the pull request, \
+    const DRAWN: &str = "4 files changed, Commits here that aren't in the pull request, \
          Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, \
          +120 −30 lines in the pull request";
     assert_eq!(

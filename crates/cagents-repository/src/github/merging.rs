@@ -69,6 +69,8 @@ pub enum Against {
     RunningCheck(String),
     /// GitHub says not every check passed, and not which.
     Checks,
+    /// GitHub lists no checks, and it changed so lately that some may start.
+    ChecksMayStart,
     /// Not every check passed, and this many beside the ones named were not
     /// read.
     UnlistedChecks(u64),
@@ -141,6 +143,9 @@ pub fn said(against: &[Against]) -> Vec<String> {
     }
     if against.contains(&Against::Checks) {
         lines.push("Not every check has passed".into());
+    }
+    if against.contains(&Against::ChecksMayStart) {
+        lines.push("It changed a few minutes ago, so checks may still start".into());
     }
     for against in against {
         match against {
@@ -238,6 +243,10 @@ pub struct Standing {
     pub methods: Vec<MergeMethod>,
     pub against: Vec<Against>,
     pub held: Option<Held>,
+    /// Whether nothing checks it: GitHub lists no checks, and none are to be
+    /// expected any more.
+    #[serde(default)]
+    pub without_checks: bool,
 }
 
 /// The fragments [`Standing::read`] needs: `MergesWith` on the repository, and
@@ -252,11 +261,13 @@ pub(super) fn fragments() -> String {
 impl Standing {
     /// Reads it from a `repository` whose `pullRequest` was asked for its
     /// state, head and base too, with the reviews that ask for changes, `None`
-    /// where they couldn't all be read. `None` when the answer lacks any of it.
+    /// where they couldn't all be read, at `now_unix_ms`. `None` when the
+    /// answer lacks any of it.
     pub(super) fn read(
         repository: &serde_json::Value,
         key: &GitHubRepoKey,
         objections: Option<&[Objection]>,
+        now_unix_ms: u64,
     ) -> Option<Self> {
         let pull_request = repository.get("pullRequest")?;
         let text = |name: &str| pull_request.get(name)?.as_str();
@@ -288,7 +299,14 @@ impl Standing {
         let checks = unpassed(pull_request);
         let checks_unread = checks.is_none();
         let checks = checks.unwrap_or_default();
-        if checks.is_empty() && status == "UNSTABLE" {
+        let lists_none = pull_request
+            .pointer("/commits/nodes/0/commit/statusCheckRollup")
+            .is_some_and(serde_json::Value::is_null);
+        let updated = text("updatedAt").and_then(crate::work::github_time_unix_ms);
+        let may_start = lists_none && crate::work::checks_may_start(updated, now_unix_ms);
+        if may_start {
+            against.push(Against::ChecksMayStart);
+        } else if checks.is_empty() && status == "UNSTABLE" {
             against.push(Against::Checks);
         }
         against.extend(checks);
@@ -325,6 +343,7 @@ impl Standing {
             methods,
             against,
             held,
+            without_checks: lists_none && !may_start && status != "UNSTABLE",
         })
     }
 }

@@ -3,6 +3,15 @@
 use super::*;
 
 const RECENT: usize = 8;
+/// The most pixels a chip's preview has.
+const CHIP: (u32, u32) = (128, 128);
+/// How many pictures shown above their message are kept, and the most pixels
+/// each has: its room there at twice the size.
+const RECENT_PICTURES: usize = 32;
+const PICTURE: (u32, u32) = (
+    2 * view::PICTURE_WIDTH as u32,
+    2 * view::PICTURE_HEIGHT as u32,
+);
 
 struct Entry {
     source: Arc<PathBuf>,
@@ -13,13 +22,15 @@ struct Entry {
 pub(super) struct Cache {
     entries: HashMap<PathBuf, Entry>,
     version: u64,
+    /// Whether they are shown as pictures rather than in chips.
+    pictures: bool,
 }
 impl Cache {
     pub(super) fn version(&self) -> u64 {
         self.version
     }
     /// Keeps previews for `attachments`, the most recent last, up to
-    /// [`RECENT`] of them.
+    /// [`RECENT`] of them, or [`RECENT_PICTURES`].
     pub(super) fn sync<'a, I>(&mut self, attachments: I)
     where
         I: IntoIterator<Item = &'a Attachment>,
@@ -40,7 +51,11 @@ impl Cache {
                                 .any(|known| extension.eq_ignore_ascii_case(known))
                         })
             })
-            .take(RECENT)
+            .take(if self.pictures {
+                RECENT_PICTURES
+            } else {
+                RECENT
+            })
             .collect();
         self.entries
             .retain(|path, _| paths.iter().any(|a| a.path == *path));
@@ -59,6 +74,14 @@ impl Cache {
                 loaded: None,
             });
         }
+    }
+    /// Reads previews large enough for pictures above the message, or for
+    /// chips. Larger ones already read serve chips too.
+    pub(super) fn show_pictures(&mut self, pictures: bool) {
+        if pictures && !self.pictures {
+            self.forget();
+        }
+        self.pictures = pictures;
     }
     pub(super) fn handle(&self, path: &Path) -> Option<&iced::widget::image::Handle> {
         match self.entries.get(path)?.loaded.as_ref()? {
@@ -110,6 +133,7 @@ impl Cache {
                         path: entry.source.clone(),
                         attachment: entry.attachment.clone(),
                         wait,
+                        bound: if self.pictures { PICTURE } else { CHIP },
                         elsewhere: elsewhere.map(str::to_owned),
                     },
                     stream,
@@ -124,6 +148,7 @@ struct Source {
     path: Arc<PathBuf>,
     attachment: Attachment,
     wait: Option<images::Pressure>,
+    bound: (u32, u32),
     /// The computer the pane is on, when that isn't the window's primary,
     /// whose files and store are the only ones this window reads.
     elsewhere: Option<String>,
@@ -161,7 +186,7 @@ fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = Message> 
         let attachment = source.attachment;
         let loaded = images::worker(move || {
             if let Some(reference) = &attachment.reference {
-                return images::managed_thumbnail(reference);
+                return images::managed_thumbnail(reference, source.bound);
             }
             if crate::device::is_remote() {
                 return images::Loaded::Failed(super::IMAGE_ON_DEVICE.into());
@@ -169,7 +194,7 @@ fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = Message> 
             if let Err(error) = chat::attachment_assets::validate(&attachment) {
                 return images::Loaded::Failed(error);
             }
-            images::thumbnail(&path)
+            images::thumbnail(&path, source.bound)
         })
         .await;
         action(Action::ThumbnailLoaded(source.target, source.path, loaded))
@@ -290,6 +315,7 @@ mod tests {
             path: Arc::new(attachment.path.clone()),
             attachment,
             wait: Some(images::Pressure::for_test(semaphore, 1)),
+            bound: CHIP,
             elsewhere: Some("studio".into()),
         };
         let Some(Some(Message::ChatUi(Action::ThumbnailLoaded(answered, _, loaded)))) =
@@ -320,6 +346,7 @@ mod tests {
             path: Arc::new(attachment.path.clone()),
             attachment,
             wait: Some(pressure),
+            bound: CHIP,
             elsewhere: None,
         };
         let mut subscription = stream(&source);

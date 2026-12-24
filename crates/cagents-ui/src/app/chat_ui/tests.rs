@@ -4909,6 +4909,44 @@ fn a_match_that_earlier_messages_keep_moving_is_still_reached() {
     assert_eq!(runtime.sought, None);
 }
 
+/// A message that was not loaded when it was found opens the quote the match
+/// is in once it arrives, as one on screen does.
+#[test]
+fn a_match_in_a_quote_still_to_be_loaded_opens_that_quote() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "needle".into(),
+    ));
+    drop(found_before_the_window(&mut app, target));
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    settle(&mut app, card, Ok(()));
+    let quoted = "About src/a.rs:3, in the staged changes:\n\n```rs\nlet hay = 1;\n```\n\n\
+                  About src/b.rs:9, in the staged changes:\n\n```rs\nlet needle = 2;\n```\n\n\
+                  Why two?";
+    let sent = item("old-100", chat::Role::User, text(quoted));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history.before = 36;
+        snapshot.history.after = 164;
+        snapshot.items = (36..164)
+            .map(|index| match index {
+                100 => sent.clone(),
+                _ => presentation_text(&format!("old-{index}"), "hay"),
+            })
+            .collect();
+    });
+    preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+    drop(find_navigation::settle_current_find_for_test(
+        &mut app, target,
+    ));
+    let runtime = chat_runtime(&app, card);
+    assert!(find_navigation::lands_on_for_test(runtime, "old-100"));
+    assert_eq!(runtime.open_quote(&sent), Some(1));
+    assert!(!runtime.row_expanded(&sent), "its question stays as it was");
+}
+
 #[test]
 fn a_match_that_is_not_reached_says_so_until_it_is_tried_again() {
     let (mut app, card, target, handle) = history_app();
@@ -7877,6 +7915,91 @@ fn codex_limit() -> crate::agent_execution::directory::UsageLimit {
         reset: None,
         resets_at: i64::try_from(crate::chat::now_ms().unwrap() / 1000 + 3600).ok(),
     }
+}
+
+/// A candidate's row stops saying that its agent has no usage left as soon as
+/// that agent's chat is closed, not when something else is read.
+#[test]
+fn closing_a_chat_takes_its_usage_limit_off_its_candidate() {
+    use crate::{candidates as wire, candidates_ui as ui, work_ui as board};
+    let (mut app, card, target) = live_app(Some("limited"));
+    let session = chat_runtime(&app, card).session.id;
+    app.settings.candidates_enabled = true;
+    app.settings.candidates_pull_request_filter = crate::settings::PullRequestFilter::Any;
+    drop(app.open_candidates(None));
+    let generation = app.work_ui.watch_generation();
+    drop(app.update_work_ui(board::Action::Watched(
+        generation,
+        board::Watch::Board {
+            version: board::BoardVersion {
+                daemon: Arc::new(crate::model::HostSessionProof {
+                    host_session_id: crate::model::HostSessionId::new("host"),
+                    boot_id: crate::model::BootId::new("boot"),
+                    host_incarnation: crate::model::HostIncarnation::new("one"),
+                }),
+                revision: 1,
+            },
+            board: Arc::new(crate::work::Board {
+                generated_at_unix_ms: 1_000,
+                stale_after_days: 7,
+                projects: Vec::new(),
+                items: Vec::new(),
+                linear_unavailable: None,
+            }),
+            first: true,
+        },
+    )));
+    let filed = wire::Candidate {
+        id: wire::CandidateId::from(uuid::Uuid::from_u128(7)),
+        title: "Close the seam".into(),
+        description: String::new(),
+        project: "/src/atlas/.git".into(),
+        worktree: "/trees/atlas-seam".into(),
+        branch: "fix/seam".into(),
+        base_branch: "refs/heads/main".into(),
+        author: Some(wire::Author {
+            session,
+            lineage: crate::agent_execution::Lineage(session),
+            channel: None,
+            transcript_item: None,
+            identity: None,
+        }),
+        created_ms: 100,
+        updated_ms: 100,
+        state: wire::State::Open,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    let ticket = app.candidates_ui.reading_ticket().expect("a read");
+    drop(app.update_candidates_ui(ui::Action::Listed(
+        ticket,
+        Ok(Some(ui::Listed::new(vec![filed], Vec::new(), None))),
+    )));
+    // C opens the chat of an agent that can't go on, and nothing otherwise.
+    let halted = |app: &Cagents| {
+        app.candidates_ui.key(&keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("c".into()),
+            modified_key: keyboard::Key::Character("c".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    assert!(halted(&app).is_none());
+
+    app.chat_runtime_mut(target).unwrap().usage_limit = Some(codex_limit());
+    app.refresh_limit_rows();
+    assert!(matches!(
+        halted(&app),
+        Some(ui::Action::OpenChat(chat)) if chat == session
+    ));
+
+    app.teardown_removed_card(card);
+    assert!(halted(&app).is_none());
 }
 
 /// What waits for the next turn isn't sent to an account that has just run
@@ -11147,7 +11270,7 @@ fn child_find_ownership_follows_window_pruning_and_preserves_manual_choices() {
         + runtime
             .child_unfolded
             .get("same-child")
-            .map_or(0, HashSet::len);
+            .map_or(0, |unfolded| unfolded.len());
     assert!(
         choices <= 4098,
         "the existing choice budget prunes retired windows"
@@ -12254,6 +12377,7 @@ fn selected_presentation_bounds_child_disclosure_history_without_crossing_transc
         .child_unfolded
         .get_mut("long-running-child")
         .unwrap()
+        .edit()
         .extend((0..2048).map(|index| format!("retired-item-{index}#body")));
     snapshot.generation += 1;
     handle.publish_snapshot_for_test(snapshot);
@@ -14982,7 +15106,11 @@ pub(in crate::app) fn submit(app: &mut Cagents, card: CardId) {
     submit_target(app, target);
 }
 
-fn settle_first_start_checkpoint(app: &mut Cagents, card: CardId, mut task: Task<Message>) {
+pub(super) fn settle_first_start_checkpoint(
+    app: &mut Cagents,
+    card: CardId,
+    mut task: Task<Message>,
+) {
     if matches!(
         app.cards.get(&card),
         Some(CardRuntime::Chat(runtime)) if runtime.draft_permission.checking_start.is_some()
@@ -17451,7 +17579,7 @@ fn open_session(app: &mut Cagents, directory: &Path) {
 }
 
 /// Gives `app` a session writer on a fresh store at `path`, for `boot`.
-fn open_session_at(app: &mut Cagents, path: PathBuf, boot: &str) {
+pub(super) fn open_session_at(app: &mut Cagents, path: PathBuf, boot: &str) {
     let (writer, _) =
         crate::session::SessionRuntime::open(path, crate::model::BootId::new(boot)).unwrap();
     app.session = Some(writer);
@@ -39283,6 +39411,14 @@ fn ended_acp_queue_returns_to_the_existing_draft_once() {
             "Then run the tests\nAnd summarize\ntyped after"
         );
         assert_eq!(
+            runtime.composer.cursor().position,
+            text_editor::Position {
+                line: 2,
+                column: "typed after".len(),
+            },
+            "typing goes on after the text"
+        );
+        assert_eq!(
             runtime.attachments,
             [Attachment::file("/project/notes.txt")]
         );
@@ -42032,6 +42168,34 @@ fn a_permission_choice_racing_a_codex_turn_explains_the_wait() {
     assert!(runtime.commands.is_idle());
     assert!(!runtime.permission_picker);
     assert_eq!(runtime.chosen_permission_mode(), Some("workspaceWrite"));
+}
+
+/// The picker opens during a Codex turn, to say when the mode can change.
+#[test]
+fn a_codex_turn_opens_the_permission_picker_without_its_modes() {
+    let (mut app, card, target) = live_app_for(Provider::Codex, Some("choices"));
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.ready = true;
+    snapshot.busy = true;
+    snapshot.capabilities.permission_modes = vec!["workspaceWrite".into(), "readOnly".into()];
+    snapshot.permission_mode = Some("workspaceWrite".into());
+
+    drop(app.open_chat_control(crate::workspace_widget::GlobalShortcut::ChatPermissions));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.permission_picker);
+    assert_eq!(runtime.composer_note(), None);
+    assert_eq!(
+        runtime.permission_controls(true),
+        [card_control_id(card, "chat-permission-close")],
+        "no mode takes the keyboard during the turn"
+    );
+
+    Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).busy = false;
+    assert_eq!(
+        chat_runtime(&app, card).permission_controls(true).len(),
+        3,
+        "the modes are offered once the turn ends"
+    );
 }
 
 #[test]

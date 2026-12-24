@@ -188,19 +188,24 @@ pub(super) fn quote_part(index: usize) -> String {
 
 const QUOTE_PART: &str = "quote-";
 
-/// Whether `part` is one [`quote_part`] names.
-pub(super) fn is_quote_part(part: &str) -> bool {
-    part.starts_with(QUOTE_PART)
+/// Which quote `part` is, if [`quote_part`] named it.
+pub(super) fn quote_index(part: &str) -> Option<usize> {
+    part.strip_prefix(QUOTE_PART)?.parse().ok()
+}
+
+/// The block of a message's text that its `index`th quote's lines are, for
+/// selection and Find.
+pub(super) fn quote_path(index: usize) -> [u32; 2] {
+    [10, index as u32]
 }
 
 pub(super) struct Prepared {
+    /// The text in full, without the lines it quotes.
     pub(super) full: markdown::Text,
     preview: markdown::Text,
-    /// Its own words in full, where neither of the others has just them.
-    words: Option<markdown::Text>,
-    /// Its words have more to show than the preview has.
+    /// There is more to show than the preview has.
     pub(super) long: bool,
-    /// The lines it quotes, which the preview leaves to their chips.
+    /// The lines it quotes, which their chips show.
     pub(super) quotes: Vec<quotes::Quote>,
     #[cfg(test)]
     pub(super) created_on: std::thread::ThreadId,
@@ -223,18 +228,15 @@ impl Prepared {
         };
         check()?;
         let mut quotes = Vec::new();
-        let mut words = None;
+        let mut body = body;
         let (preview, long) = match policy {
             PreviewPolicy::User => {
-                let own;
-                (quotes, own) = quotes::parts(body);
-                if quotes.is_empty() {
-                    preview(own)
-                } else {
-                    let (preview, long) = preview(own.trim());
-                    words = long.then(|| markdown::Text::literal(own.trim().to_owned()));
-                    (preview, long)
+                let words;
+                (quotes, words) = quotes::parts(body);
+                if !quotes.is_empty() {
+                    body = words.trim();
                 }
+                preview(body)
             }
             PreviewPolicy::Notice => {
                 let long = body.lines().take(view::NOTICE_LINES + 1).count() > view::NOTICE_LINES
@@ -259,63 +261,47 @@ impl Prepared {
         full.plain();
         check()?;
         full.plain_prefixes();
-        let preview = if long || !quotes.is_empty() {
+        let preview = if long {
             markdown::Text::literal(preview)
         } else {
             full.clone()
         };
         preview.plain();
         preview.plain_prefixes();
-        if let Some(words) = &words {
-            words.plain();
-            words.plain_prefixes();
-        }
         check()?;
         Ok(Box::new(Self {
             full,
             preview,
-            words,
             long,
             quotes,
             #[cfg(test)]
             created_on: std::thread::current().id(),
         }))
     }
-    /// Whether opening it shows more than is shown now.
-    pub(super) fn folds(&self) -> bool {
-        self.long || !self.quotes.is_empty()
-    }
-    /// Whether nothing is left to show beside the chips of its quotes.
-    pub(super) fn only_quotes(&self, expanded: bool) -> bool {
-        !expanded && !self.quotes.is_empty() && self.preview.is_empty()
+    /// Whether it has nothing to show beside the chips of its quotes.
+    pub(super) fn only_quotes(&self) -> bool {
+        !self.quotes.is_empty() && self.full.is_empty()
     }
     pub(super) fn shown(&self, expanded: bool) -> &markdown::Text {
-        if !self.folds() || expanded {
+        if !self.long || expanded {
             &self.full
         } else {
             &self.preview
         }
     }
-    /// Its own words in full, without what it quotes.
-    pub(super) fn words(&self) -> &markdown::Text {
-        if self.quotes.is_empty() {
-            &self.full
-        } else {
-            self.words.as_ref().unwrap_or(&self.preview)
-        }
-    }
     pub(super) fn retained_bytes(&self) -> usize {
         // Exposed literal raw/plain backing, not allocator or renderer totals.
         self.full.len().saturating_mul(2)
-            + if self.folds() {
+            + if self.long {
                 self.preview.len().saturating_mul(2)
             } else {
                 0
             }
             + self
-                .words
-                .as_ref()
-                .map_or(0, |words| words.len().saturating_mul(2))
+                .quotes
+                .iter()
+                .map(quotes::Quote::retained_bytes)
+                .sum::<usize>()
     }
 }
 
@@ -347,29 +333,27 @@ mod tests {
 
     const QUOTE: &str = "About src/a.rs:3, in the staged changes:\n\n```rs\nlet a = 1;\n```\n\n";
 
-    /// A sent message leaves what it quotes to its chips. Opened whole, as a
-    /// search opens it, it shows the text the agent got.
+    /// A sent message leaves what it quotes to its chips, also opened whole.
     #[test]
-    fn a_sent_message_folds_its_quotes_and_opens_whole() {
+    fn a_sent_message_leaves_its_quotes_to_their_chips() {
         let never = AtomicBool::new(false);
         let asked = format!("{QUOTE}Why one?");
         let prompt = Prepared::new(&asked, &never).unwrap();
-        assert!(prompt.folds() && !prompt.long && !prompt.only_quotes(false));
+        assert!(!prompt.long && !prompt.only_quotes());
         assert_eq!(prompt.quotes.len(), 1);
         assert_eq!(&*prompt.shown(false).plain(), "Why one?");
-        assert_eq!(&*prompt.shown(true).plain(), asked.as_str());
-
-        assert_eq!(&*prompt.words().plain(), "Why one?");
+        assert_eq!(&*prompt.shown(true).plain(), "Why one?");
 
         let question = "One line of a long question.\n".repeat(20);
         let long = Prepared::new(&format!("{QUOTE}{question}"), &never).unwrap();
-        assert!(long.long && !long.shown(false).plain().contains("let a"));
-        assert_eq!(&*long.words().plain(), question.trim());
+        assert!(long.long);
+        assert_eq!(&*long.shown(false).plain(), super::preview(&question).0);
+        assert_eq!(&*long.shown(true).plain(), question.trim());
 
         let alone = Prepared::new(QUOTE.trim_end(), &never).unwrap();
-        assert!(alone.only_quotes(false) && !alone.only_quotes(true));
+        assert!(alone.only_quotes());
         let plain = Prepared::new("Just words", &never).unwrap();
-        assert!(!plain.folds() && !plain.only_quotes(false));
+        assert!(!plain.long && !plain.only_quotes());
         assert_eq!(&*plain.shown(false).plain(), "Just words");
     }
 

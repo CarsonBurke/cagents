@@ -27,29 +27,27 @@ pub enum ModelChoice {
     Custom,
 }
 
-/// A titled group of a form's fields on a raised surface.
+/// A titled group of a form's fields on a raised surface, with a line under
+/// the title unless `subtitle` is empty.
 pub fn section<'a, Message: 'a>(
     title: &'static str,
     subtitle: &'static str,
     content: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    widget::container(
-        widget::column::with_children(vec![
-            crate::design::heading(title).into(),
-            crate::design::caption(subtitle).into(),
-            crate::design::horizontal_rule(),
-            content,
-        ])
-        .spacing(space::M),
-    )
-    .padding(space::L)
-    .width(Length::Fill)
-    .class(crate::design::surface(
-        Some(crate::design::raised),
-        [crate::design::RADIUS_M; 4],
-        false,
-    ))
-    .into()
+    let mut rows = vec![crate::design::heading(title).into()];
+    if !subtitle.is_empty() {
+        rows.push(crate::design::caption(subtitle).into());
+    }
+    rows.extend([crate::design::horizontal_rule(), content]);
+    widget::container(widget::column::with_children(rows).spacing(space::M))
+        .padding(space::L)
+        .width(Length::Fill)
+        .class(crate::design::surface(
+            Some(crate::design::raised),
+            [crate::design::RADIUS_M; 4],
+            false,
+        ))
+        .into()
 }
 
 /// The model and reasoning effort chosen for one provider. The model is the

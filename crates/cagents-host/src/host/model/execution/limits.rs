@@ -39,6 +39,7 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Stops of one run closer together than this count as one trouble, which
 /// carrying on hasn't ended.
@@ -818,6 +819,36 @@ impl Registry {
     /// Whether `run` was cut off with its process, and goes on from there.
     pub(in crate::host) fn agent_run_was_cut_off(&self, run: RunId) -> Result<bool, String> {
         Ok(stopped(&self.db, run)?.is_some_and(|stopped| stopped.cut))
+    }
+
+    /// The processes agents were cut off in whose runs the daemon has go on by
+    /// themselves: each still waits for that, or is under way in the process
+    /// that took the agent over.
+    pub(in crate::host) fn cut_off_sessions_going_on(
+        &self,
+    ) -> Result<BTreeSet<TerminalId>, String> {
+        let rows = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT a.record, l.session FROM agent_run_limits l
+                 JOIN agent_runs r ON r.id = l.run JOIN live_agents a ON a.id = r.agent
+                 WHERE l.cut IN ({CUT}, {CUT_COUNTED})
+                   AND (r.state = 'accepted'
+                        OR r.state IN ('running', 'waiting') AND a.session_id IS NOT l.session)"
+            ))
+            .map_err(|error| error.to_string())?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        let mut sessions = BTreeSet::new();
+        for (agent, session) in rows {
+            if may_go_on(&self.db, &decode(&agent)?)? {
+                sessions.insert(session.parse().map_err(|_| "Invalid stored session ID")?);
+            }
+        }
+        Ok(sessions)
     }
 
     /// The key of the turn `run` was cut off in, while its result has yet to

@@ -2,7 +2,7 @@ use super::*;
 use cagents::{
     agent::Provider,
     agent_execution::{self, Origin, State},
-    commands::{Command, CommandRun, CreatedBy, Definition, RunSummary, Session, Variant},
+    commands::{Command, CommandRun, CreatedBy, RunSummary, Session, Variant},
     model::{AgentId, RunId},
 };
 
@@ -188,6 +188,7 @@ fn url_run_reads_current_revision_and_waits_for_exact_already_running_receipt() 
         ]
     ));
     assert_eq!(output.data["disposition"], "already_running");
+    assert!(output.human.contains("\nProject /work"), "{}", output.human);
     assert_eq!(output.data["idempotency_key"], json!(key));
     assert_eq!(output.data["run"]["id"], json!(run.summary.id));
     assert_eq!(output.data["outcome"], "succeeded");
@@ -740,4 +741,124 @@ fn a_full_page_of_runs_names_the_command_for_the_next() {
     );
     assert!(table.contains("/nested/checkout  "), "{human}");
     assert_eq!(output.data["next"]["run"], json!(last));
+}
+
+#[test]
+fn a_misspelled_definition_field_is_refused_where_it_was_written() {
+    let mut definition = serde_json::to_value(saved(Uuid::from_u128(1)).definition).unwrap();
+    definition["accounts"] = json!({"pinned": ["codex/system"]});
+    definition["variants"][0]["provider"] = json!("codex");
+    let read = |definition: &Value| {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        serde_json::to_writer(&file, definition).unwrap();
+        definition_from(file.path())
+    };
+    let Ok(accepted) = read(&definition) else {
+        panic!("a complete definition is accepted");
+    };
+    assert_eq!(accepted.variants[0].provider, Provider::Codex);
+
+    let mut variant = definition.clone();
+    variant["variants"][0]["permission-mode"] = json!("read-only");
+    let Err(error) = read(&variant) else {
+        panic!("a misspelled permission mode must not run in the default one");
+    };
+    assert_eq!(
+        error.message,
+        "Unknown field \"permission-mode\" in variants, entry 1. \
+         It takes model, permission_mode, provider, reasoning_effort"
+    );
+    definition["promt"] = json!("x");
+    let Err(error) = read(&definition) else {
+        panic!("an unknown field must be refused");
+    };
+    assert!(
+        error
+            .message
+            .starts_with("Unknown field \"promt\". It takes "),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn listings_name_their_enumerations_as_other_listings_do() {
+    use cagents::{
+        account::routing::UsageGap,
+        commands::{
+            ProposalSummary, RefusalReason, RefusedCandidate, RoutingDecision, RoutingReason,
+            Summary,
+        },
+    };
+    let id = Uuid::from_u128(1);
+    let lineage = agent_execution::Lineage(cagents::model::TerminalId::new());
+    let by_agent = CreatedBy::Agent {
+        lineage,
+        name: "Release Notes".into(),
+    };
+    let listed = |response| render(response, None).ok().unwrap().0;
+
+    let data = listed(Response::Listed(vec![Summary {
+        id,
+        revision: 4,
+        name: "Review Summary".into(),
+        description: String::new(),
+        accepts: Accepts::PullRequest,
+        input_label: None,
+        providers: vec![Provider::Claude, Provider::Antigravity],
+        created_by: by_agent,
+        updated_at: 1,
+        last_run_at: None,
+    }]));
+    let row = &data["commands"][0];
+    assert_eq!(row["providers"], json!(["claude", "agy"]));
+    assert_eq!(
+        row["created_by"],
+        json!({"agent": {"lineage": lineage, "name": "Release Notes"}})
+    );
+    assert_eq!(row["name"], "Review Summary");
+
+    let mut run = accepted(id, State::Succeeded).summary;
+    let account = cagents::account::Account::system(Provider::Codex).id();
+    run.routing = Some(RoutingDecision {
+        provider: Provider::Codex,
+        account: account.clone(),
+        model: Some("GPT-Example".into()),
+        reason: RoutingReason::MissingUsage {
+            gap: UsageGap::Stale,
+        },
+        effort: None,
+        variant_index: 0,
+        window: None,
+        refused: vec![RefusedCandidate {
+            provider: Provider::Claude,
+            account: None,
+            variant_index: 1,
+            reason: RefusalReason::LoginNeeded,
+        }],
+    });
+    let data = listed(Response::History(vec![run]));
+    let row = &data["runs"][0];
+    assert_eq!(row["state"], "succeeded");
+    assert_eq!(row["origin"], "user");
+    assert_eq!(row["routing"]["provider"], "codex");
+    assert_eq!(row["routing"]["account"], json!(account));
+    assert_eq!(row["routing"]["model"], "GPT-Example");
+    assert_eq!(
+        row["routing"]["reason"],
+        json!({"missing_usage": {"gap": "stale"}})
+    );
+    assert_eq!(row["routing"]["refused"][0]["provider"], "claude");
+    assert_eq!(row["routing"]["refused"][0]["reason"], "login_needed");
+
+    let data = listed(Response::Proposals(vec![ProposalSummary {
+        id,
+        revision: 1,
+        owner: lineage,
+        change: Change::Create,
+        name: "Review Summary".into(),
+        state: ProposalState::Pending,
+    }]));
+    assert_eq!(data["proposals"][0]["change"], "create");
+    assert_eq!(data["proposals"][0]["state"], "pending");
 }

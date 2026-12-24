@@ -31,8 +31,9 @@ impl Disclosure {
         self.items.insert(id.to_owned());
         true
     }
-    pub fn part(&mut self, key: &str, unfolded: &mut HashSet<String>) {
-        if unfolded.insert(key.to_owned()) {
+    pub fn part(&mut self, key: &str, unfolded: &mut Revised<HashSet<String>>) {
+        if !unfolded.contains(key) {
+            unfolded.edit().insert(key.to_owned());
             self.parts.insert(key.to_owned());
         }
     }
@@ -104,7 +105,7 @@ impl Disclosure {
     pub fn restore(
         &mut self,
         expanded: &mut Revised<HashSet<String>>,
-        unfolded: &mut HashSet<String>,
+        unfolded: &mut Revised<HashSet<String>>,
         opened: &mut Revised<HashMap<String, bool>>,
     ) -> Vec<String> {
         let collapsed: Vec<String> = self
@@ -119,7 +120,9 @@ impl Disclosure {
             }
         }
         for key in self.parts.drain() {
-            unfolded.remove(&key);
+            if unfolded.contains(&key) {
+                unfolded.edit().remove(&key);
+            }
         }
         for (key, previous) in self.turns.drain() {
             if opened.get(&key) == previous.as_ref() {
@@ -141,7 +144,7 @@ mod tests {
     fn pruning_choices_retires_search_owners_without_undoing_live_manual_choices() {
         let mut disclosure = Disclosure::default();
         let mut expanded = Revised::new(HashSet::from(["manual".to_owned()]));
-        let mut unfolded = HashSet::new();
+        let mut unfolded = Revised::new(HashSet::new());
         let mut opened = Revised::new(HashMap::from([("live-turn".to_owned(), false)]));
         for item in ["retired", "live"] {
             disclosure.item(item, &mut expanded);
@@ -149,7 +152,7 @@ mod tests {
             disclosure.turn(&format!("{item}-turn"), &mut opened);
         }
         expanded.edit().remove("retired");
-        unfolded.remove("retired#body");
+        unfolded.edit().remove("retired#body");
         opened.edit().remove("retired-turn");
         disclosure.retain(&expanded, &unfolded, &opened);
         assert_eq!(disclosure.owned_count(), 3);
@@ -163,7 +166,7 @@ mod tests {
     fn search_restores_only_its_disclosures_and_preserves_manual_changes() {
         let mut expanded = Revised::new(HashSet::from(["manual".to_owned()]));
         let mut opened = Revised::new(HashMap::from([("closed".to_owned(), false)]));
-        let mut unfolded = HashSet::from(["card#manual".to_owned()]);
+        let mut unfolded = Revised::new(HashSet::from(["card#manual".to_owned()]));
         let mut search = Disclosure::default();
         search.part("card#manual", &mut unfolded);
         search.part("card#body", &mut unfolded);
@@ -199,7 +202,7 @@ mod tests {
     fn disclosure_stamps_move_only_when_search_changes_a_choice() {
         let mut expanded = Revised::new(HashSet::from(["open".to_owned()]));
         let mut opened = Revised::new(HashMap::from([("open".to_owned(), true)]));
-        let mut unfolded = HashSet::new();
+        let mut unfolded = Revised::new(HashSet::new());
         let mut search = Disclosure::default();
         let stamps = |expanded: &Revised<HashSet<String>>,
                       opened: &Revised<HashMap<String, bool>>| {

@@ -1785,6 +1785,8 @@ impl Runtime {
                     QueueTiming::Held
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
+                } else if self.goes_on_after_limit() {
+                    QueueTiming::WithUsage
                 } else if self.provider_stopped() && !self.silently_parked() {
                     QueueTiming::OnceRunning
                 } else if self.followups_wait_for_usage(&self.snapshot) {
@@ -2188,7 +2190,7 @@ impl Runtime {
         let logical =
             selectable_prose::Logical::new(selection::logical_identity("queued-prompt", &[2]), 0);
         let body: Element<'static, Message> = if let Some(prepared) = prepared {
-            let text = prepared.words();
+            let text = &prepared.full;
             let mut settings =
                 design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
             settings.style.font = iced::Font::default();
@@ -2225,16 +2227,18 @@ impl Runtime {
         let quotes = prepared.map_or(&[][..], |prepared| prepared.quotes.as_slice());
         if !quotes.is_empty() {
             rows.push(sent_quotes(
-                self.target.card,
+                self.target,
                 &format!("local-{}", local.source.id),
+                "queued-prompt",
                 quotes,
+                None,
                 self.open_local_quote
                     .and_then(|(source, index)| (source == local.source.id).then_some(index)),
                 |index| Action::ToggleLocalQuote(self.target, local.source.id, index),
             ));
         }
         if !local.text().trim().is_empty()
-            && !prepared.is_some_and(|prepared| prepared.only_quotes(false))
+            && !prepared.is_some_and(|prepared| prepared.only_quotes())
         {
             rows.push(user_bubble(body, false, false));
         }
@@ -2407,10 +2411,7 @@ impl Runtime {
         let long = prepared.map_or(pending_long, |prompt| prompt.long);
         let expanded = self.row_expanded(item);
         let quotes = prepared.map_or(&[][..], |prompt| prompt.quotes.as_slice());
-        // Opened by a search that found something in its quotes, a message of
-        // a few words has no other row to fold it with.
-        let long = long || (expanded && !quotes.is_empty());
-        let wordless = prepared.is_some_and(|prompt| prompt.only_quotes(expanded));
+        let wordless = prepared.is_some_and(|prompt| prompt.only_quotes());
         let logical =
             selectable_prose::Logical::new(selection::logical_identity(&item.id, &[2]), 0)
                 .of(&item.id);
@@ -2479,7 +2480,7 @@ impl Runtime {
                         settings.text_size,
                         settings.style.font,
                         self.target,
-                        None,
+                        self.find.as_deref(),
                         logical,
                         flow,
                     )
@@ -2489,7 +2490,7 @@ impl Runtime {
                         settings.text_size,
                         settings.style.font,
                         self.target,
-                        None,
+                        self.find.as_deref(),
                         logical,
                     )
                 }
@@ -2524,9 +2525,11 @@ impl Runtime {
         };
         let quotes = (!quotes.is_empty()).then(|| {
             sent_quotes(
-                self.target.card,
+                self.target,
+                &item.id,
                 &item.id,
                 quotes,
+                self.find.as_deref(),
                 self.open_quote(item),
                 |index| {
                     Action::Unfold(

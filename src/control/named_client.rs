@@ -249,6 +249,27 @@ impl ControlClient {
         )
     }
 
+    /// Interrupts an agent the caller owns; see
+    /// [`crate::terminal_ipc::named::InterruptAgent`]. `Ok(None)` from a
+    /// daemon that predates it, which a caller asks through `Control` instead.
+    pub fn interrupt_agent(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        agent: crate::model::AgentId,
+        including_subagents: bool,
+    ) -> Result<Option<crate::agent_execution::Interrupted>, ControlError> {
+        use crate::terminal_ipc::named::InterruptAgent;
+        if !self.supports(InterruptAgent::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named(InterruptAgent {
+            authority,
+            agent,
+            including_subagents,
+        })
+    }
+
     /// Starts a new agent on the defaults the person set for new chats
     /// wherever `request` leaves something out, and says what stood in for
     /// one that is gone; see [`crate::terminal_ipc::named::StartAgent`]. A daemon that

@@ -34,6 +34,7 @@ pub struct Tile<'a, Message> {
     name: String,
     marked: bool,
     inline: bool,
+    close_shown: bool,
     on_open: Option<Message>,
     on_remove: Option<Message>,
     /// The message's undo and redo, which a focused tile passes on so the
@@ -55,6 +56,7 @@ pub fn tile<'a, Message: Clone + 'a>(
         name,
         marked: false,
         inline: false,
+        close_shown: false,
         on_open: None,
         on_remove,
         on_undo: None,
@@ -82,6 +84,12 @@ impl<'a, Message> Tile<'a, Message> {
     /// tile draws its own soft fill, which deepens under the pointer.
     pub fn inline(mut self) -> Self {
         self.inline = true;
+        self
+    }
+
+    /// Shows the × all the time, over the face's corner.
+    pub fn close_shown(mut self) -> Self {
+        self.close_shown = true;
         self
     }
 
@@ -115,7 +123,7 @@ const CLOSE: usize = 1;
 
 impl<Message> Tile<'_, Message> {
     fn revealed(&self, state: &State) -> bool {
-        self.inline || state.hovered || state.focused || self.marked
+        self.inline || self.close_shown || state.hovered || state.focused || self.marked
     }
 }
 

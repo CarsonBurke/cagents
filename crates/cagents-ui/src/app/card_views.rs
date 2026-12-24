@@ -133,10 +133,15 @@ impl Cagents {
         ) {
             main.push(toolbar);
         } else {
+            let heading = if review.is_open() {
+                "Changes"
+            } else {
+                "Pull requests"
+            };
             main.push(
                 widget::container(
                     widget::row::with_children(vec![
-                        design::heading("Changes").width(Length::Fill).into(),
+                        design::heading(heading).width(Length::Fill).into(),
                         file_panel_toggle().into(),
                     ])
                     .align_y(Alignment::Center),
@@ -481,21 +486,26 @@ impl Cagents {
                             .and_then(|browser| browser_view::zoom_reset(id, browser.zoom)),
                     )
                     .chain(agent_indicator)
-                    .chain([{
-                        let system =
-                            crate::ui_controls::button::secondary("Open in system browser")
+                    // Beside an agent's name and Take over, it is an icon,
+                    // which leaves the address its room.
+                    .chain([if agent_page {
+                        crate::interaction::tooltip_above(
+                            widget::button::icon(Icon::Open)
                                 .id(card_control_id(id, "browser.system"))
-                                .on_press(Message::OpenBrowserInSystem(id));
-                        // The agent's page leaves its own profile for the
-                        // person's browser, where the person's sign-ins are.
-                        if agent_page {
-                            crate::interaction::tooltip_above(
-                                system,
-                                "Opens this page in your own browser, with your sign-ins",
-                            )
-                        } else {
-                            system.into()
-                        }
+                                .name("Open in system browser")
+                                .width(ICON_CONTROL_SIZE)
+                                .height(ICON_CONTROL_SIZE)
+                                .on_press(Message::OpenBrowserInSystem(id)),
+                            // The agent's page leaves its own profile for
+                            // the person's browser, where the person's
+                            // sign-ins are.
+                            "Open in system browser, with your sign-ins",
+                        )
+                    } else {
+                        crate::ui_controls::button::secondary("Open in system browser")
+                            .id(card_control_id(id, "browser.system"))
+                            .on_press(Message::OpenBrowserInSystem(id))
+                            .into()
                     }])
                     // Logins go to the person's profile, which an agent's
                     // page doesn't use.

@@ -9,6 +9,7 @@ pub enum Message {
     DeviceUpdate(device_update_ui::Action),
     Phone(phone_ui::Action),
     Start(start_ui::Action),
+    QuickChat(chat_ui::composer_box::BoxAction),
     ReviewFilePanelToggle {
         card: CardId,
         collapsed: bool,
@@ -619,6 +620,17 @@ pub enum Message {
     WorktreeBaseChanged(String),
     WorktreeDestinationChanged(String),
     ToggleWorktreeAdvanced,
+    /// Start the new worktree from this base instead.
+    UseWorktreeBase(String),
+    WorktreeRefsLoaded {
+        project_id: ProjectId,
+        repository: PathBuf,
+        result: Result<Box<crate::repository::WorktreeRefs>, String>,
+    },
+    WorktreeBaseCompared {
+        copy: Box<crate::repository::LocalCopy>,
+        counts: Option<(u64, u64)>,
+    },
     WorktreeSetupLoaded {
         project_id: ProjectId,
         repository: PathBuf,

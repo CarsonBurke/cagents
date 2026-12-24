@@ -913,7 +913,10 @@ fn a_refused_card_is_named_with_its_remedy() {
         line.starts_with("Window layout and panes (pane “build” was refused)"),
         "{line}"
     );
-    assert!(line.contains("closing the pane clears it"), "{line}");
+    assert!(
+        line.contains("closing the pane clears this, without saving"),
+        "{line}"
+    );
     let line = quarantined_write_line(&snapshot, &untitled);
     assert!(line.contains("(one pane was refused)"), "{line}");
 
@@ -923,10 +926,16 @@ fn a_refused_card_is_named_with_its_remedy() {
         line.starts_with("Latest changes to pane “build” (storage keeps its last saved state) —"),
         "{line}"
     );
-    assert!(line.contains("closing the pane clears it"), "{line}");
+    assert!(
+        line.contains("closing the pane clears this, without saving"),
+        "{line}"
+    );
     let line = quarantined_write_line(&pane, &untitled);
     assert!(line.starts_with("Latest changes to a pane ("), "{line}");
-    assert!(line.contains("— saved state is invalid · since"), "{line}");
+    assert!(
+        line.contains("— storage refused the change · since"),
+        "{line}"
+    );
     assert!(
         line.ends_with("\nRule: chat card … changed conversation identity (identity)"),
         "the rule storage refused it for is named on its own line: {line}"
@@ -938,7 +947,10 @@ fn a_refused_card_is_named_with_its_remedy() {
     });
     let line = quarantined_write_line(&relaunch, &titled);
     assert!(line.starts_with("Relaunched terminal “build”"), "{line}");
-    assert!(line.contains("closing the pane clears it"), "{line}");
+    assert!(
+        line.contains("closing the pane clears this, without saving"),
+        "{line}"
+    );
 
     let line = quarantined_write_line(&write(WriteSubject::Workspace { card: None }), &titled);
     assert!(line.starts_with("Window layout and panes —"), "{line}");
@@ -14304,12 +14316,32 @@ impl<'a> Keyboard<'a> {
     /// Presses `key` on what is drawn, and returns the messages of the
     /// control that took it and the one the window hears of the key by.
     pub(super) fn deliver(&mut self, key: keyboard::key::Named) -> (Vec<Message>, Message) {
-        let event = KeyPress::named(key).event();
-        let (messages, captured) = self.events(
-            &[iced::Event::Keyboard(event.clone())],
-            iced::mouse::Cursor::Unavailable,
-        );
-        (messages, Message::KeyEvent { event, captured })
+        self.deliver_event(KeyPress::named(key).event())
+    }
+
+    /// As [`Self::deliver`], for any key press.
+    pub(super) fn deliver_event(&mut self, event: keyboard::Event) -> (Vec<Message>, Message) {
+        let (messages, mut heard) = self.deliver_together(vec![event]);
+        (messages, heard.remove(0))
+    }
+
+    /// As [`Self::deliver_event`], for keys that come before the window has
+    /// answered the first of them.
+    pub(super) fn deliver_together(
+        &mut self,
+        events: Vec<keyboard::Event>,
+    ) -> (Vec<Message>, Vec<Message>) {
+        let delivered: Vec<_> = events.iter().cloned().map(iced::Event::Keyboard).collect();
+        let (messages, statuses) = self.events(&delivered, iced::mouse::Cursor::Unavailable);
+        let heard = events
+            .into_iter()
+            .zip(statuses)
+            .map(|(event, status)| Message::KeyEvent {
+                event,
+                captured: status == iced::event::Status::Captured,
+            })
+            .collect();
+        (messages, heard)
     }
 
     /// Clicks `control`.
@@ -14362,7 +14394,9 @@ impl<'a> Keyboard<'a> {
         let executor = self.executor.handle().clone();
         let mut ready = || {
             let _entered = executor.enter();
-            stream.next().now_or_never().flatten()
+            // Iced answers a mapped widget result one turn after its
+            // operation has run.
+            (0..4).find_map(|_| stream.next().now_or_never().flatten())
         };
         while let Some(action) = ready() {
             match action {
@@ -14397,10 +14431,10 @@ impl<'a> Keyboard<'a> {
         &mut self,
         events: &[iced::Event],
         cursor: iced::mouse::Cursor,
-    ) -> (Vec<Message>, bool) {
+    ) -> (Vec<Message>, Vec<iced::event::Status>) {
         use cosmic::iced::advanced::clipboard;
         let mut published = Vec::new();
-        let captured = self.window(|ui, renderer| {
+        let statuses = self.window(|ui, renderer| {
             let (_, statuses) = ui.update(
                 events,
                 cursor,
@@ -14408,7 +14442,7 @@ impl<'a> Keyboard<'a> {
                 &mut clipboard::Null,
                 &mut published,
             );
-            statuses.contains(&iced::event::Status::Captured)
+            statuses
         });
         let messages = published
             .into_iter()
@@ -14417,7 +14451,7 @@ impl<'a> Keyboard<'a> {
                 _ => None,
             })
             .collect();
-        (messages, captured)
+        (messages, statuses)
     }
 
     /// Does `work` in the frame `app` draws now, over what the last one left.
@@ -15379,6 +15413,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         card_indices: card_index::CardIndex::default(),
         place_index: inspector_place::PlaceIndex::default(),
         palette: palette_ui::State::default(),
+        quick_chat: Default::default(),
         commands: command_ui::Commands::default(),
         recently_closed: Vec::new(),
         presence: HashMap::new(),
@@ -20115,6 +20150,8 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                 number: 20,
                 title: github_pr.title.clone(),
                 url: pr_url.parse().unwrap(),
+                author: None,
+                is_draft: false,
                 viewer_latest_review_request: Some(current),
             }],
             next_cursor: None,
@@ -20470,6 +20507,45 @@ fn a_sidebar_pull_request_opens_one_review_pane_per_repository() {
     let _ = app.update(open_pull_request(project, 9));
     assert_eq!(pull_request_cards(&app)[0], (card, Some(8)));
     assert_eq!(reviewed_number(&app, card), Some(8));
+}
+
+/// The panel that holds a review's files holds the pull requests to choose
+/// from once it closes, so hiding the files doesn't leave those hidden.
+#[test]
+fn closing_a_review_shows_the_pull_requests_its_hidden_files_covered() {
+    let (mut app, project) = pull_request_test_app(&[7, 8]);
+    drop(app.update(open_pull_request(project, 7)));
+    let card = pull_request_cards(&app)[0].0;
+    drop(app.update(Message::ReviewFilePanelToggle {
+        card,
+        collapsed: true,
+    }));
+    let choice = |app: &Cagents| {
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+            panic!("a pull request pane")
+        };
+        let saved = app.durable.cards.iter().find(|state| state.id == card);
+        let Some(CardKind::PullRequests(view)) = saved.map(|state| &state.kind) else {
+            panic!("a saved pull request pane")
+        };
+        assert_eq!(pane.file_panel_collapsed, view.file_panel_collapsed);
+        pane.file_panel_collapsed
+    };
+
+    drop(app.update(open_pull_request(project, 8)));
+    assert_eq!(reviewed_number(&app, card), Some(8));
+    assert_eq!(
+        choice(&app),
+        Some(true),
+        "the next review keeps its files hidden"
+    );
+
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: crate::pull_request_review::Action::Close,
+    }));
+    assert_eq!(reviewed_number(&app, card), None);
+    assert_eq!(choice(&app), None);
 }
 
 #[test]

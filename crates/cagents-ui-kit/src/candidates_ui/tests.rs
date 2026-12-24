@@ -727,6 +727,18 @@ fn cut_off(at_ms: Option<u64>) -> Halt {
     })
 }
 
+/// The titles of the rows that tell of an agent that can't go on.
+fn halted_rows(state: &State) -> Vec<String> {
+    let mut halted: Vec<_> = state
+        .rows
+        .iter()
+        .filter(|row| state.halt(row).is_some())
+        .map(|row| row.title.clone())
+        .collect();
+    halted.sort();
+    halted
+}
+
 fn row_name(state: &State) -> String {
     accessible_nodes(state)
         .iter()
@@ -825,14 +837,7 @@ fn a_stop_marks_only_the_work_its_agent_was_last_on() {
     let marked = |items: Vec<Item>, filed: &[Candidate]| {
         let mut state = viewing(board(&["atlas"], items), filed.to_vec());
         state.set_halts(HashMap::from([(session(1), cut_off(None))]));
-        let mut marked: Vec<_> = state
-            .rows
-            .iter()
-            .filter(|row| state.halt(row).is_some())
-            .map(|row| row.title.clone())
-            .collect();
-        marked.sort();
-        marked
+        halted_rows(&state)
     };
     let items = || ["1", "2", "3"].map(|name| branch("atlas", name, "wip", 1));
     // Once it exits, the last it filed is all there is to go by.
@@ -844,18 +849,137 @@ fn a_stop_marks_only_the_work_its_agent_was_last_on() {
         state: ActivityState::Idle,
         background: None,
     };
-    // It went back to the first, or on to work nobody filed.
+    let edited = |item: &mut Item, at| {
+        item.dirty = Some(work::Dirty {
+            paths: 1,
+            conflicted: 0,
+            newest_modified_at_unix_ms: Some(at),
+        });
+    };
+    // It went back to the first, which its changes there tell, whether or not
+    // its chat is still listed.
     let mut back = items();
+    edited(&mut back[0], NOW + 1);
+    assert_eq!(marked(back.to_vec(), &filed), ["Work 1"]);
+    // Changes another agent there can have made tell nothing of it.
+    back[0].sessions = vec![work::Session {
+        id: session(9),
+        ..there()
+    }];
+    assert_eq!(marked(back.to_vec(), &filed), ["Work 3"]);
     back[0].sessions = vec![there()];
     assert_eq!(marked(back.to_vec(), &filed), ["Work 1"]);
+
+    // It went on to work nobody filed.
     let mut on = items().to_vec();
-    let mut unfiled = branch("atlas", "4", "Work 4", 1);
-    unfiled.sessions = vec![there()];
-    on.push(unfiled);
-    assert_eq!(marked(on.clone(), &filed), ["Work 4"]);
+    let mut started_in = branch("atlas", "4", "Work 4", 1);
+    started_in.sessions = vec![there()];
+    on.push(started_in);
+    let mut unfiled = on.clone();
+    edited(&mut unfiled[3], NOW + 1);
+    assert_eq!(marked(unfiled, &filed), ["Work 4"]);
+    // Having only started there, it stopped on what it filed from elsewhere.
+    assert!(marked(on.clone(), &filed).contains(&"Work 3".to_owned()));
     // The main checkout is where it filed from, not other work.
     on[3].worktree.as_mut().unwrap().primary = true;
     assert!(marked(on, &filed).contains(&"Work 3".to_owned()));
+}
+
+/// Changes made once an agent had stopped are someone else's. When one that
+/// was cut off had stopped isn't known as closely.
+#[test]
+fn work_changed_after_its_agent_stopped_is_not_where_it_stopped() {
+    let filed = [(1, NOW), (2, NOW + 1)].map(|(id, at)| Candidate {
+        project: "/atlas/.git".into(),
+        worktree: format!("/trees/atlas-{id}").into(),
+        branch: id.to_string(),
+        author: candidate(1, "", 0).author,
+        ..candidate(id, &format!("Work {id}"), at)
+    });
+    let mut items = ["1", "2"].map(|name| branch("atlas", name, "wip", 1));
+    items[0].dirty = Some(work::Dirty {
+        paths: 1,
+        conflicted: 0,
+        newest_modified_at_unix_ms: Some(NOW + 20),
+    });
+    let marked = |kind: &str| {
+        let mut state = viewing(board(&["atlas"], items.to_vec()), filed.to_vec());
+        let Halt::Stopped(fact) = cut_off(Some(NOW + 10)) else {
+            panic!("it stopped");
+        };
+        let halt = Halt::Stopped(Fact {
+            kind: kind.into(),
+            ..fact
+        });
+        state.set_halts(HashMap::from([(session(1), halt)]));
+        halted_rows(&state)
+    };
+    assert_eq!(marked("failed"), ["Work 2"]);
+    assert_eq!(marked(CUT_OFF), ["Work 1"]);
+}
+
+/// An agent that went on by itself, there or in another session, has not
+/// stopped, though the record of its stop is still around.
+#[test]
+fn an_agent_that_went_on_is_not_said_to_have_stopped() {
+    let mut filed = candidate(1, "Filed", NOW);
+    filed.project = "/atlas/.git".into();
+    filed.branch = "labels".into();
+    let labels = branch("atlas", "labels", "wip", 1);
+    let says_stopped = |id: u128, activity: ActivityState| {
+        let mut home = branch("atlas", "home", "Home", 1);
+        home.sessions = vec![work::Session {
+            id: session(id),
+            provider: Some(Provider::Claude),
+            title: None,
+            state: activity,
+            background: None,
+        }];
+        let mut state = viewing(
+            board(&["atlas"], vec![labels.clone(), home]),
+            vec![filed.clone()],
+        );
+        // The second session carries the conversation of the first on.
+        state.sessions = [1, 2]
+            .map(|id| Session {
+                id: session(id),
+                lineage: session(1),
+                title: None,
+                provider: Some(Provider::Claude),
+                state: activity,
+                worktree: None,
+                channel: None,
+            })
+            .to_vec();
+        state.set_halts(HashMap::from([(session(1), cut_off(None))]));
+        halted_rows(&state).contains(&"Filed".to_owned())
+    };
+    for id in [1, 2] {
+        assert!(!says_stopped(id, ActivityState::Working), "{id}");
+        assert!(says_stopped(id, ActivityState::Idle), "{id}");
+    }
+    assert!(says_stopped(3, ActivityState::Working), "another agent");
+}
+
+/// The keyboard reaches the chat of an agent that stopped as the pointer does.
+#[test]
+fn c_opens_the_chat_of_the_agent_that_stopped_on_the_row() {
+    let none = Modifiers::empty();
+    let mut state = listed(vec![candidate(1, "One", 10), candidate(2, "Two", 20)]);
+    state.set_halts(HashMap::from([(session(1), cut_off(None))]));
+    press(&mut state, "Home", none);
+    assert_eq!(current(&state).as_deref(), Some("Two"));
+    assert!(state.key(&pressing("c", none)).is_none(), "nobody stopped");
+    press(&mut state, "Down", none);
+    let effects = press(&mut state, "c", none);
+    assert!(
+        matches!(&effects[..], [Effect::OpenChat(chat)] if *chat == session(1)),
+        "{effects:?}"
+    );
+    assert!(
+        state.key(&pressing("c", Modifiers::CTRL)).is_none(),
+        "copying is left alone"
+    );
 }
 
 /// Its agent having stopped doesn't hide what blocks the work.

@@ -104,7 +104,7 @@ impl RoutingEntry {
     }
 
     /// Whether the account offers `model`; see [`CatalogObservation::offers`].
-    pub(super) fn offers(&self, model: &str, now: u64) -> Option<bool> {
+    pub fn offers(&self, model: &str, now: u64) -> Option<bool> {
         self.catalog.as_ref()?.offers(model, now)
     }
 

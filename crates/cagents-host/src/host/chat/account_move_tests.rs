@@ -490,6 +490,7 @@ fn a_switch_taken_back_before_it_starts_reserves_nothing() {
             shared: None,
             until: Instant::now() + Duration::from_secs(5),
             withdrawn: &|| true,
+            chosen: false,
         }),
         Default::default(),
     )
@@ -819,6 +820,7 @@ fn a_move_withdrawn_before_the_close_changes_nothing() {
             shared: Some(gate.shared()),
             until: Instant::now() + Duration::from_secs(30),
             withdrawn: &|| withdrawn.get(),
+            chosen: false,
         }),
         Default::default(),
     )

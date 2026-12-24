@@ -715,11 +715,11 @@ pub(super) fn attachment_preview(attachment: &chat::Attachment) -> Loaded {
         )
     })
 }
-pub(super) fn managed_thumbnail(reference: &chat::ImageReference) -> Loaded {
+pub(super) fn managed_thumbnail(reference: &chat::ImageReference, bound: (u32, u32)) -> Loaded {
     managed_with_request(
         reference,
         crate::device::is_remote(),
-        Some((128, 128)),
+        Some(bound),
         DecodeAdmission::Defer,
         crate::device_service::stored_image::read,
     )
@@ -2602,7 +2602,7 @@ impl Cagents {
         if captured {
             return None;
         }
-        let card = self.workspace.focused()?;
+        let card = self.composing_card()?;
         if !self.card_holds_keyboard(card) {
             return None;
         }

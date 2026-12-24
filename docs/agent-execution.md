@@ -89,6 +89,23 @@ e65cfab6  reviewer  claude    Succeeded  4d29f256
 hint: `cagents agent status AGENT` shows its latest result
 ```
 
+A prompt sent while the agent works waits, unsent, and starts once that work
+ends, in the order things were sent. `agent send --interrupt` stops the work
+instead, and its prompt is what the agent reads next: prompts and messages
+already waiting keep their order behind it. Of two sent this way, the later
+goes first. A run that already began and goes on by itself, such as one a
+usage limit stopped, still finishes first. The command also stops a turn the
+agent started on its own. Where it can't stop anything, as when a message the
+person queued goes next, it fails and says that nothing was stopped; its prompt
+stays accepted, ahead of the others, so don't send it again. With `--json` the
+error's `details.run` is its run. A turn a person started in an agent they took
+over from a session is theirs, so it goes on.
+
+`agent wait AGENT` follows the last run that waits, which can be an older prompt
+once one has gone ahead of it. The command prints
+`agent wait` with the whole ID of the prompt's own run for that reason; a prefix
+finds only the run that `agent list` shows.
+
 From Claude Code 2.1.323, an interrupt ends the turn and leaves its background
 subagents running; `--including-subagents` stops them with it, or stops those it
 left running once the turn has ended. With Codex it stops each of them as well
@@ -183,7 +200,7 @@ A conversation that started agents need not wait for them, nor set a timer: once
 
 Waiting commands use exit code **0** for success, **3** for timeout, **4** for failed, cancelled or interrupted work, and **5** for input, approval or an arrived message requiring attention. General errors remain **1** and usage errors **2**. This applies to `agent wait`, `agent spawn --wait`, `agent send --wait`, and `automation propose --wait` / `automation proposal --wait` (pending at the deadline is 3; declined is 4). `terminal wait` timeout also returns 3. An uncompleted wait never returns success. With `--any`, the first ready run in polling order determines the outcome. With all handles, failure outranks input/approval, which outranks timeout, which outranks success. Results retain each run's individual outcome.
 
-`requests` lists what an agent is waiting on: each request's ID, its actions, and its fields with their choices. `answer` sends one of the listed actions, with `--field FIELD=VALUE` repeated for several fields or values. A choice is given as `requests` lists it, usually by its label, which the daemon turns into the value the agent named it by; the daemon rejects a request, action, or field the agent did not ask for. Field values are command arguments, visible to other local processes, so do not pass secrets this way. `interrupt` stops the active run. Both act only while the agent's latest run is active, and as its owner rather than as a person taking it over, so the agent stays under its owner's control. An agent may refuse its child's tool request or consent request (Claude's `deny`, Codex's `decline`, `cancel` or `deny`), but approves one only when nothing asks the agent itself, as in `bypassPermissions`; otherwise a person answers it in the child's pane or console in cagents. A person's answer to such a request, including an Oh My Pi child's question, doesn't take the child over, so the agent keeps its controls. Questions are answered as before, except that such an agent may only cancel an Oh My Pi child's, since Oh My Pi asks its tool approvals as questions. Once a person has taken the agent over in cagents or its console, they are refused: its turns and the questions they raise are that person's. Secret field values the provider prefilled are never returned.
+`requests` lists what an agent is waiting on: each request's ID, its actions, and its fields with their choices. `answer` sends one of the listed actions, with `--field FIELD=VALUE` repeated for several fields or values. A choice is given as `requests` lists it, usually by its label, which the daemon turns into the value the agent named it by; the daemon rejects a request, action, or field the agent did not ask for. Field values are command arguments, visible to other local processes, so do not pass secrets this way. `interrupt` stops the active run and withdraws, unsent, the prompts its owner left waiting behind it, naming them; messages other sessions sent stay, and the earliest runs next. With `--json` these are `data.withdrawn` and `data.next`, run IDs that a daemon older than the command leaves out. Both act only while the agent's latest run is active, and as its owner rather than as a person taking it over, so the agent stays under its owner's control. An agent may refuse its child's tool request or consent request (Claude's `deny`, Codex's `decline`, `cancel` or `deny`), but approves one only when nothing asks the agent itself, as in `bypassPermissions`; otherwise a person answers it in the child's pane or console in cagents. A person's answer to such a request, including an Oh My Pi child's question, doesn't take the child over, so the agent keeps its controls. Questions are answered as before, except that such an agent may only cancel an Oh My Pi child's, since Oh My Pi asks its tool approvals as questions. Once a person has taken the agent over in cagents or its console, they are refused: its turns and the questions they raise are that person's. Secret field values the provider prefilled are never returned.
 
 A run moves from `Accepted` to `Running`, may enter `Waiting`, and finishes as `Succeeded`, `Failed`, `Cancelled`, or `Interrupted`. A provider that exits with a failure status or by a signal before its final result leaves the run `Failed`, shown as `Failed (exit 3)`, with the diagnostic saying so and quoting its last line of stderr. A clean exit without a result, or one cagents could not observe, leaves it `Interrupted`. Waiting returns promptly so a caller can route the approval/question to a person. It is not successful completion. The result contains provider-correlated text, usage, an optional diagnostic, and an explicit truncation flag. Text is bounded to 1 MiB; diagnostics to 16 KiB. Terminal output is never scraped to infer completion.
 
@@ -668,6 +685,8 @@ cagents ls --channel
 cagents transcript 7c0f
 cagents transcript 7c0f --before 8ff57ea212
 cagents transcript 7c0f --tools --full --json
+cagents transcript 7c0f --follow
+cagents transcript 7c0f --markdown > conversation.md
 ```
 
 ```text
@@ -686,6 +705,10 @@ hint: `cagents transcript 7c0f --before 8ff57ea212` reads the page before
 ```
 
 A page holds the last `--limit` messages (10 by default, at most 200): user messages, assistant text, messages delivered by other sessions and reports from subagents. Notices between them, including Claude's compaction summaries and Codex's compaction markers, come along. Each run of consecutive tool calls folds into one line with counts, failures and edited paths; `--tools` lists every call with clipped output instead. Messages are clipped to 2,000 bytes and notices to 600, with the omitted size shown; `--full` keeps them whole, except that a Codex command's output is kept to 64 KiB, and that a message or tool output too large for a page, which carries at most 512 KiB, is cut, with the omitted size shown. The page lists oldest first, so the newest message is last. Each entry's text is indented under its label, so text that quotes another transcript cannot read as an entry. A failure is summarized in one line. A listing of one channel, and a transcript's heading, show only a session's own title, never its channel's. Its last line, when older messages remain, gives the command for the previous page with the same options. Its `--before` cursor is the first ten hexadecimal digits of the SHA-256 of the oldest entry's ID, which stays valid as the conversation grows; the provider's IDs share long prefixes, so a prefix of them would not do. `--before` also takes an entry ID. `--json` returns the session as a listing's row, the entries oldest first and `earlier`, the cursor for `--before`, which `--fields` keeps beside the selected entries. Each entry is named by its cursor and has a `kind` (`user`, `assistant`, `message`, `report`, `notice`, `tool` or `tools`) with what that kind carries, and `at` when the daemon saw it or the provider recorded it; `omitted` counts the bytes clipped from its `text`. A forked Codex thread includes the history it replays from its parent; Codex's own instructions and environment context are left out. Reasoning never appears, and tool output appears only with `--tools`. A provider CLI in a terminal is read from the conversation it is resuming or was last seen in, which also names it. After the agent exits, its conversation stays readable, whether the terminal started the agent itself or someone typed it into a shell, until cagents recognizes another agent in that terminal, the terminal is retired or, for an agent typed into a shell, the daemon restarts. When a conversation has since gone on in another session, its ID names the running one. Antigravity's conversation is the one whose presence lock it holds. Before an agent has a conversation cagents can identify, such as before its first message, the refusal says so. When a refusal comes from a daemon of another build than the command's, it also says so. Omp conversations cannot be read yet.
+
+`--follow` (`-f`) prints the newest page and then each entry once the provider saves it, reading every two seconds, until the provider exits or the session is closed. While a turn runs, the calls that end the page are held back until they finish, or until a message follows them. With `--json`, or `--fields`, each entry is printed as a line of its own, and a last line in the usual envelope says how it ended (`data.ended`: `exited` or `closed`).
+
+`--markdown` prints the whole conversation as a Markdown document, with messages in full, or its last messages with `--limit`. `--tools` adds each call with its output. With `--json` the document is `data.markdown`.
 
 ## Messages between sessions
 

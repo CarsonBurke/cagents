@@ -76,6 +76,28 @@ impl Registry {
         Ok(accepted)
     }
 
+    /// Accepts a follow-up whose sender stops the agent's work for it: it is
+    /// what the agent reads next. What still waits unsent keeps its order
+    /// behind it.
+    pub(crate) fn submit_agent_next(
+        &mut self,
+        origin: &Origin,
+        request: &Submit,
+        now_ms: u64,
+    ) -> Result<Accepted, AcceptanceError> {
+        let limits = self.concurrency();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let accepted = Self::submit_agent_in(&tx, origin, request, now_ms, limits)?;
+        if accepted.created {
+            requeue_behind(&tx, accepted.agent.id, accepted.run.id)?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(accepted)
+    }
+
     /// Command, agent, directory, and idempotency receipts are all accepted
     /// together. An edit, removal or concurrent run can win while the
     /// caller resolves GitHub context, so repeat the verdict here.
@@ -496,6 +518,42 @@ impl Registry {
     ) -> Result<Option<Accepted>, String> {
         previous_acceptance(&self.db, origin, request, Some(interrupted))
     }
+}
+
+/// Moves the agent's prompts and messages that wait unsent behind `run`, in
+/// their order. An agent's runs are ordered by rowid, so moving them there
+/// holds over a restart, for an older daemon too. A run the provider already
+/// had, which carries on past a usage limit or an update, keeps its place, as
+/// does the agent's first task.
+fn requeue_behind(tx: &Transaction<'_>, agent: AgentId, run: RunId) -> Result<(), String> {
+    let waiting = tx
+        .prepare_cached(&format!(
+            "SELECT r.id FROM agent_runs r WHERE r.agent = ?1 AND {UNSENT}
+               AND r.rowid < (SELECT rowid FROM agent_runs WHERE id = ?2)
+               AND r.rowid > (SELECT min(rowid) FROM agent_runs WHERE agent = ?1)
+               AND NOT EXISTS(SELECT 1 FROM agent_run_limits l WHERE l.run = r.id)
+               AND NOT EXISTS(SELECT 1 FROM agent_run_update_resumptions u WHERE u.run = r.id)
+             ORDER BY r.rowid"
+        ))
+        .and_then(|mut query| {
+            query
+                .query_map(params![agent.to_string(), run.to_string()], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| error.to_string())?;
+    let mut requeue = tx
+        .prepare_cached(
+            "UPDATE agent_runs SET rowid = (SELECT max(rowid) + 1 FROM agent_runs) WHERE id = ?1",
+        )
+        .map_err(|error| error.to_string())?;
+    for waiting in waiting {
+        requeue
+            .execute([waiting])
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn check_parent_depth(db: &Connection, origin: &Origin) -> Result<(), String> {
