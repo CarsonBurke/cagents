@@ -475,7 +475,7 @@ fn scoped_request_keeps_captured_authority_through_selection_and_device_refusal(
         || panic!("a scoped request must never start a daemon"),
     )
     .unwrap_err();
-    assert!(error.contains("PermissionDenied"));
+    assert_eq!(error, "The fixture refused this scope");
     assert!(!error.contains(authority.token().unwrap()));
     finished(worker);
 }
@@ -560,7 +560,7 @@ fn refused_present_authority_never_dispatches_or_falls_back_to_user() {
             || panic!("even invalid presence must not become User startup"),
         )
         .unwrap_err();
-        assert!(error.contains("PermissionDenied"));
+        assert_eq!(error, "The fixture refused this scope");
         if let Some(token) = authority.token().filter(|token| !token.is_empty()) {
             assert!(!error.contains(token));
             assert!(!format!("{authority:?}").contains(token));
@@ -616,7 +616,7 @@ fn handshake_refusal_and_proof_mismatch_never_authenticate_dispatch_or_retry() {
             Authority::session("fixture-handshake-scope".into()),
             false,
             denied(),
-            "PermissionDenied",
+            "The fixture refused this scope",
         ),
         (
             Authority::default(),

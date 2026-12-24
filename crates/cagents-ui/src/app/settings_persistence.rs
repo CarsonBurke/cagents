@@ -1011,6 +1011,7 @@ impl Cagents {
             tasks.push(self.save_settings_task(false));
             self.refresh_settings_feedback();
         }
+        tasks.push(self.settle_project_trust(None));
         Task::batch(tasks)
     }
 
@@ -1188,6 +1189,13 @@ impl Cagents {
         }
         if previous.expand_description_sections != self.settings.expand_description_sections {
             self.synchronize_descriptions();
+        }
+        if previous.editor_auto_close != self.settings.editor_auto_close {
+            for runtime in self.cards.values_mut() {
+                if let CardRuntime::Repository(runtime) = runtime {
+                    runtime.set_auto_close(self.settings.editor_auto_close);
+                }
+            }
         }
         if previous.editor_auto_save != self.settings.editor_auto_save {
             let auto_save = self.settings.editor_auto_save;

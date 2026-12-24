@@ -31,6 +31,13 @@ use crate::{
     },
 };
 
+/// The key that sends what is being written.
+const SEND_CHORD: &str = if cfg!(target_os = "macos") {
+    "Cmd+Enter"
+} else {
+    "Ctrl+Enter"
+};
+
 /// What the page needs of the window to draw.
 #[derive(Clone, Copy)]
 pub(in crate::candidates_ui) struct Context<'a> {
@@ -967,7 +974,7 @@ impl Page {
         }
         footer.push(crate::interaction::tooltip(
             send,
-            crate::interaction::RichTip::new("Send").shortcut("Ctrl+Enter"),
+            crate::interaction::RichTip::new("Send").shortcut(SEND_CHORD),
         ));
         let mut rows = vec![
             editor.into(),
@@ -1588,7 +1595,7 @@ impl Page {
                                     },
                                 )
                                 .on_press_maybe(self.gated(context, Action::SaveDraft)),
-                                "Ctrl+Enter",
+                                SEND_CHORD,
                             ),
                         ])
                         .spacing(space::S)

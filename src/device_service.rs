@@ -950,11 +950,12 @@ fn read(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<String,
 /// The text the device's editor reads `bytes` as, or why it can't edit them.
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn decode_editor_text(bytes: Vec<u8>) -> Result<String, String> {
-    if bytes.len() as u64 > MAX_TEXT_BYTES {
-        return Err(ReadRefusal::TooLarge.message().into());
-    }
+    // First, since no size would make it text.
     if bytes.contains(&0) {
         return Err(ReadRefusal::Binary.message().into());
+    }
+    if bytes.len() as u64 > MAX_TEXT_BYTES {
+        return Err(ReadRefusal::TooLarge.message().into());
     }
     String::from_utf8(bytes).map_err(|_| ReadRefusal::NotUtf8.message().into())
 }
@@ -2754,6 +2755,15 @@ pub fn request_unless_busy(operation: Operation) -> Result<Reply, crate::control
 /// whose handshake proved it ready.
 fn ready_client() -> Result<crate::control::ControlClient, ReadyError> {
     crate::terminal::connect_ready_daemon()
+        .map(|ready| ready.client)
+        .map_err(|error| ready_error(error, crate::device::is_remote()))
+}
+
+/// [`ready_client`] for an action a person asked for, on the selected
+/// device's explicit-action transport.
+#[cfg(feature = "ui")]
+fn ready_client_for_explicit_action() -> Result<crate::control::ControlClient, ReadyError> {
+    crate::terminal::connect_ready_daemon_for_explicit_action()
         .map(|ready| ready.client)
         .map_err(|error| ready_error(error, crate::device::is_remote()))
 }

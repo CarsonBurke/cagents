@@ -166,17 +166,14 @@ impl Handle {
         if removal.delete_branch
             && let Some(branch) = branch
         {
-            // A squash-merged branch is not merged as far as Git can tell;
-            // the plan proved its work landed, at exactly this commit.
-            match branch::delete_branch_checked_at(
+            match branch::delete_landed(
                 &subject.item.project,
                 &branch,
-                true,
                 head.as_deref(),
                 cancellation,
             ) {
                 Ok(()) => removed.deleted_branch = Some(branch),
-                Err(failure) => removed.branch_error = Some(failure.to_string()),
+                Err(error) => removed.branch_error = Some(error),
             }
         }
         if let Err(error) = compact_removed_view(host, &subject.item.project, &request.path) {

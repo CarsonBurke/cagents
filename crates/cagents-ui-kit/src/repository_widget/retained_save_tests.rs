@@ -468,6 +468,9 @@ async fn root_scope_owned_file_round_trip(path: &Path) {
                         Err(crate::editor::retained_save::RetainedSaveError::Missing(error)) => {
                             format!("Err(Missing({error:?})); recovery_present=false")
                         }
+                        Err(crate::editor::retained_save::RetainedSaveError::WriteProtected) => {
+                            "Err(WriteProtected); recovery_present=false".into()
+                        }
                         Err(crate::editor::retained_save::RetainedSaveError::Recovery {
                             message,
                             ..

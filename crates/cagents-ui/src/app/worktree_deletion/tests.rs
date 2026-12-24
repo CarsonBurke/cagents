@@ -80,6 +80,14 @@ fn a_landed_branch_can_go_with_its_worktree() {
         merged_pull_request: Some(12),
         ..landed.clone()
     };
+    let default = |landed_in: &str| {
+        inspected(|review, inspection| {
+            review.merged_pull_request = Some(12);
+            inspection.verdict = Verdict::Landed;
+            inspection.branch = Some("main".into());
+            inspection.landed_in = Some(landed_in.into());
+        })
+    };
     let kept = inspected(|_, inspection| inspection.verdict = Verdict::CommitsKept);
     let dirty = unsaved(|_| {});
     fn choices(review: &Review) -> (Option<&str>, bool) {
@@ -89,6 +97,14 @@ fn a_landed_branch_can_go_with_its_worktree() {
     assert_eq!(choices(&landed), (Some("feature"), false));
     assert_eq!(choices(&kept), (None, false));
     assert_eq!(choices(&dirty), (None, false));
+    // The default branch is what others land on.
+    for landed_in in ["refs/remotes/upstream/main", "refs/heads/main"] {
+        assert_eq!(choices(&default(landed_in)), (None, false));
+    }
+    assert_eq!(
+        choices(&default("refs/remotes/origin/team/main")),
+        (Some("main"), true)
+    );
     assert_eq!(
         consequences(
             &merged,

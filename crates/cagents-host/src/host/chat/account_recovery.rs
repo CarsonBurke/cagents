@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     account::routing::Reach,
+    chat::runtime::{IdleCloseOutcome, idle_close_left_open},
     host::agent_execution::account_selection::{self, AccountSelection},
 };
 
@@ -74,6 +75,8 @@ impl MovingChat {
     ) -> Result<(Self, crate::account::handoff::Staged), ProtocolError> {
         require_movable(host, source, replacement, switch.chosen)?;
         let moving = Self::reserve(host, source, replacement, switch.withdrawn)?;
+        // One already out of date needs no copy of the history to say so.
+        moving.require_generation(switch.generation)?;
         let (until, withdrawn) = (switch.until, switch.withdrawn);
         let history = outside(
             host,
@@ -145,14 +148,7 @@ impl MovingChat {
                 return Err(original_changed());
             }
         }
-        if self
-            .original
-            .handle
-            .snapshot(None)
-            .is_none_or(|snapshot| snapshot.generation != generation)
-        {
-            return Err(original_changed());
-        }
+        self.require_generation(generation)?;
         if crate::host::agent_execution::has_work_under_way(host, source.id, self.original.instance)
             .map_err(retryable_unavailable)?
         {
@@ -163,8 +159,19 @@ impl MovingChat {
         Ok(())
     }
 
+    /// The original still shows what the switch was asked from.
+    fn require_generation(&self, generation: u64) -> Result<(), ProtocolError> {
+        match self.original.handle.snapshot(None) {
+            Some(snapshot) if snapshot.generation == generation => Ok(()),
+            Some(_) => Err(outdated()),
+            None => Err(original_changed()),
+        }
+    }
+
     /// Closes the original and publishes its history for the account taking
-    /// over.
+    /// over. A close the actor declined changed nothing, and is refused as
+    /// not admitted. No other failure is, as the original may already be
+    /// partly closed.
     fn close(
         &self,
         host: &SharedHost,
@@ -175,10 +182,27 @@ impl MovingChat {
         // The actor checks this generation after every previously admitted
         // command. A UI snapshot alone cannot prove a timed-out turn is idle.
         let detached = crate::host::agent_execution::detached_work_on_close(host, source.id);
-        self.original
+        #[cfg(test)]
+        reached(Reached::Closing);
+        match self
+            .original
             .handle
-            .close_if_idle_for_resume(generation, detached)
-            .map_err(unavailable)?;
+            .try_close_if_idle_for_resume(generation, detached)
+            .map_err(|failure| {
+                // A turn can begin by itself after the last look, such as
+                // when a background task ends.
+                if idle_close_left_open(&failure) {
+                    retryable_unavailable(failure).not_admitted()
+                } else {
+                    unavailable(failure)
+                }
+            })? {
+            IdleCloseOutcome::Granted => {}
+            // Unready is still reporting, which changes what it shows.
+            IdleCloseOutcome::Changed | IdleCloseOutcome::Unready => {
+                return Err(outdated().not_admitted());
+            }
+        }
         // Input waiting for the original learns that it is gone, rather than
         // waiting for its successor.
         if let Some(waiting) = host
@@ -237,6 +261,11 @@ fn owns_alone(state: &HostState, record: &Record, source: &Session) -> bool {
         && !record.returning_terminal()
         && record.paired_terminal.is_none()
         && !state.chat_handoffs.contains_key(&source.id)
+}
+
+/// The conversation has moved on from the state its switch was asked from.
+fn outdated() -> ProtocolError {
+    error(chat::failure::ACCOUNT_SWITCH_OUTDATED)
 }
 
 fn original_changed() -> ProtocolError {
@@ -439,9 +468,8 @@ pub(in crate::host) fn recover_account(
         return Ok(response);
     };
     // A switch refused before the close changed nothing, so its client keeps
-    // the conversation on its account. Nothing from the close on is reported
-    // this way, not even its own refusal: once the actor has taken it, the
-    // original may already be partly closed.
+    // the conversation on its account. From the close on only the actor
+    // declining it is reported this way.
     let (moving, history) =
         MovingChat::prepare(host, &source, &replacement, &mut switch).map_err(|failure| {
             if failure.is_daemon_busy() {
@@ -983,6 +1011,8 @@ pub(super) fn require_same_resume_account(
 pub(in crate::host) enum Reached {
     /// Outside the control gate, about to copy the history.
     Staging,
+    /// Settled, and about to ask the original to close.
+    Closing,
     /// The original has closed and no successor has started.
     Closed,
     /// Outside the control gate, about to wait for the successor's provider.

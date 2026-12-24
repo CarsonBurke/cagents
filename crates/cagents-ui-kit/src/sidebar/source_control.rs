@@ -121,6 +121,7 @@ impl SourceControlModel {
             folder,
             branch: None,
             detached: false,
+            head: HeadState::Unknown,
             head_oid: None,
             unborn: false,
             upstream: None,
@@ -134,6 +135,7 @@ impl SourceControlModel {
             error: None,
             staged_count: 0,
             operation: None,
+            untracked_overflow: false,
             upstream_replaced: 0,
             files: Vec::new(),
             ignored_directory_errors: BTreeMap::new(),
@@ -235,6 +237,7 @@ impl SourceControlModel {
         Self {
             data_state: SidebarDataState::Ready,
             detached: matches!(snapshot.status.head, HeadState::Detached { .. }),
+            head: snapshot.status.head.clone(),
             head_oid,
             unborn,
             upstream: upstream_push_target(snapshot),
@@ -251,6 +254,7 @@ impl SourceControlModel {
             error: None,
             staged_count,
             operation: snapshot.operation.clone(),
+            untracked_overflow: snapshot.status.untracked_overflow,
             upstream_replaced: snapshot.upstream_replaced,
             files,
             ignored_directory_errors: snapshot.files.ignored_directory_errors.clone(),
@@ -606,6 +610,42 @@ impl SourceControlModel {
         self.groups.iter().any(|group| !group.is_empty())
     }
 
+    /// Whether changes can be put aside or taken back now. Git does neither
+    /// before the first commit, or while it stopped at conflicts.
+    pub fn can_stash(&self) -> bool {
+        !self.busy()
+            && self.head_oid.is_some()
+            && self.operation.is_none()
+            && self
+                .group(ChangeArea::Conflict)
+                .is_none_or(ChangeGroup::is_empty)
+    }
+
+    /// What a stash of the changes is called: the first file and how many
+    /// more, as in `notes.md and 3 more`.
+    pub fn stash_message(&self) -> Option<String> {
+        let mut paths = self
+            .groups
+            .iter()
+            .flat_map(ChangeGroup::rows)
+            .map(|row| &row.entry.path);
+        let first = paths.next()?;
+        let more = paths
+            .filter(|path| *path != first)
+            .collect::<HashSet<_>>()
+            .len();
+        let name = first
+            .as_path()
+            .file_name()
+            .unwrap_or(first.as_os_str())
+            .to_string_lossy()
+            .replace(char::is_control, " ");
+        Some(match more {
+            0 => name,
+            more => format!("{name} and {more} more"),
+        })
+    }
+
     /// Whether this panel is bound to a Git worktree, so Changes can load.
     pub fn offers_changes(&self) -> bool {
         self.branch.is_some() || self.unborn || self.detached || self.head_oid.is_some()
@@ -690,6 +730,52 @@ impl SourceControlModel {
         self.conflict_count() == 0 && (self.staged_count > 0 || self.concludes_operation())
     }
 
+    /// Everything a commit could take while nothing is staged: the unstaged
+    /// and untracked files, which "Commit all" stages and commits. Empty once
+    /// anything is staged, since that is then the choice of what to commit,
+    /// during an operation, whose steps are resolved file by file, and when
+    /// untracked files weren't read, so none is left out unsaid.
+    pub fn commit_all_selection(&self) -> Vec<PathSelection> {
+        if !self.commits_all() {
+            return Vec::new();
+        }
+        self.commit_all_rows().map(ChangeRow::selection).collect()
+    }
+
+    /// Whether [`Self::commit_all_selection`] has anything.
+    pub fn commits_all(&self) -> bool {
+        self.operation.is_none()
+            && self.staged_count == 0
+            // A file staged a moment ago isn't counted until the next read.
+            && self.settled_clicks.is_empty()
+            && self.conflict_count() == 0
+            && !self.totals.untracked_omitted
+            && self.commit_all_rows().next().is_some()
+    }
+
+    fn uncommitted_rows(&self) -> impl Iterator<Item = &ChangeRow> {
+        [ChangeArea::Unstaged, ChangeArea::Untracked]
+            .into_iter()
+            .filter_map(|area| self.group(area))
+            .flat_map(|group| &group.rows)
+    }
+
+    /// The rows [`Self::commit_all_selection`] takes. A repository inside this
+    /// one isn't a file of it: committing one records a pointer nobody asked
+    /// for, so it is staged by hand.
+    fn commit_all_rows(&self) -> impl Iterator<Item = &ChangeRow> {
+        self.uncommitted_rows().filter(|row| !row.entry.submodule)
+    }
+
+    /// How many files [`Self::commit_all_selection`] takes, and whether it
+    /// leaves out a repository inside this one.
+    pub fn commit_all_extent(&self) -> (usize, bool) {
+        (
+            self.commit_all_rows().count(),
+            self.uncommitted_rows().any(|row| row.entry.submodule),
+        )
+    }
+
     /// Whether a commit with nothing staged concludes the operation's
     /// current step, which only a merge allows: Git calls such a cherry-pick
     /// or revert empty and refuses it, and [`Self::can_skip`] offers to drop
@@ -716,6 +802,23 @@ impl SourceControlModel {
             })
             && self.conflict_count() == 0
             && self.staged_count == 0
+    }
+
+    /// The checkout as it is shown, for a commit to be held to.
+    pub fn shown_checkout(&self) -> crate::repository::ShownCheckout {
+        crate::repository::ShownCheckout {
+            head: self.head.clone(),
+            operation: self.operation.as_ref().map(|operation| operation.kind),
+        }
+    }
+
+    /// The step the operation in progress is shown at.
+    pub fn shown_step(&self) -> Option<crate::repository::ShownStep> {
+        let operation = self.operation.as_ref()?;
+        Some(crate::repository::ShownStep {
+            head: self.head_oid.as_deref().map(str::to_owned),
+            progress: operation.progress,
+        })
     }
 
     /// Whether the commit box commits through `--continue` rather than
@@ -874,6 +977,9 @@ pub enum MutationOperation {
     Abort(Option<crate::repository::OperationKind>),
     Continue(Option<crate::repository::OperationKind>),
     Skip,
+    Stash,
+    RestoreStash,
+    DropStash,
 }
 
 impl MutationOperation {
@@ -891,6 +997,9 @@ impl MutationOperation {
             Self::Abort(_) => "Abort",
             Self::Continue(_) => "Continue",
             Self::Skip => "Skip",
+            Self::Stash => "Stashing",
+            Self::RestoreStash => "Restoring the stash",
+            Self::DropStash => "Deleting the stash",
         }
     }
 }
@@ -926,6 +1035,10 @@ impl IndexClicks {
         for path in paths {
             clicks.remove(path);
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.staging.is_empty() && self.unstaging.is_empty()
     }
 
     fn append(&mut self, later: &Self) {
@@ -1063,8 +1176,17 @@ impl Cause {
             }
             _ => return Self::said(failure.to_string()),
         }
-        let lead = summary.len();
         let refusal = push_refusal(&lines);
+        if refusal.is_none()
+            && let Some(remedy) = crate::repository::git_remedy(failure)
+        {
+            return Self {
+                output: Some(lines.join("\n")),
+                git_exited,
+                ..Self::said(remedy)
+            };
+        }
+        let lead = summary.len();
         let behind = refusal == Some(PushRefusal::Behind);
         match refusal {
             Some(PushRefusal::Behind) => {
@@ -1103,6 +1225,11 @@ impl Cause {
             behind,
         }
     }
+}
+
+/// Why a mutation failed, for a surface that has its own words for which one.
+pub fn failure_text(failure: &crate::repository::MutationFailure) -> String {
+    Cause::of(failure).summary
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1250,6 +1377,11 @@ impl MutationReport {
                         format!("Couldn't continue the {}{in_loc}.", operation_noun(kind))
                     }
                     MutationOperation::Skip => format!("Couldn't skip the step{in_loc}."),
+                    MutationOperation::Stash => format!("Couldn't stash the changes{in_loc}."),
+                    MutationOperation::RestoreStash => {
+                        format!("Couldn't restore the stash{in_loc}.")
+                    }
+                    MutationOperation::DropStash => format!("Couldn't delete the stash{in_loc}."),
                 }
             }
             MutationReportOutcome::SucceededWithWarnings { warnings } => {
@@ -1260,6 +1392,9 @@ impl MutationReport {
                 };
                 match self.operation {
                     MutationOperation::Commit => format!("Committed{in_loc}, {suffix}."),
+                    MutationOperation::Push => format!(
+                        "Published{in_loc}, but this branch isn’t linked to the remote one yet. Publish again to link it."
+                    ),
                     MutationOperation::Discard if !self.paths.is_empty() => format!(
                         "Discarded {}{in_loc}, {suffix}.",
                         file_count(self.paths.len())
@@ -1340,6 +1475,9 @@ impl MutationReport {
                         MutationOperation::Pull => {
                             format!("The pull{in_loc} didn't finish cleanly.")
                         }
+                        MutationOperation::Stash | MutationOperation::RestoreStash => {
+                            format!("{}{in_loc} didn't finish cleanly.", self.operation.noun())
+                        }
                         _ => format!("Only part of the operation finished{in_loc}."),
                     }
                 }
@@ -1371,7 +1509,11 @@ impl MutationReport {
                 MutationOperation::Commit => format!(
                     "Commit{in_loc} may or may not have been created. Checking what Git holds now."
                 ),
-                MutationOperation::Fetch | MutationOperation::Pull => format!(
+                MutationOperation::Fetch
+                | MutationOperation::Pull
+                | MutationOperation::Stash
+                | MutationOperation::RestoreStash
+                | MutationOperation::DropStash => format!(
                     "{}{in_loc} may or may not have finished. Checking what Git holds now.",
                     self.operation.noun()
                 ),
@@ -1598,7 +1740,14 @@ pub fn push_report(
 ) -> Option<MutationReport> {
     use crate::repository::{MutationFailure, PushOutcome};
     match outcome {
-        Ok(PushOutcome::Pushed { .. }) => None,
+        Ok(PushOutcome::Pushed { warnings, .. }) if warnings.is_empty() => None,
+        Ok(PushOutcome::Pushed { warnings, .. }) => Some(MutationReport::new(
+            MutationOperation::Push,
+            MutationReportOutcome::SucceededWithWarnings {
+                warnings: warnings.len(),
+            },
+            Cause::of_all(&warnings),
+        )),
         Ok(PushOutcome::NotPushed { failure }) => Some(MutationReport::new(
             MutationOperation::Push,
             MutationReportOutcome::Failed,
@@ -1734,6 +1883,38 @@ mod report_tests {
             failed_commit("").cause,
             "Git exited with status 1 without saying why."
         );
+    }
+
+    #[test]
+    fn a_lock_left_by_a_crash_is_named_and_a_publish_it_kept_unfollowed_is_not_a_failure() {
+        let said = "fatal: Unable to create '/srv/demo/.git/index.lock': File exists.\n\n\
+                    Another git process seems to be running in this repository, or the lock file may be stale\n";
+        let locked = failed_commit(said);
+        assert!(
+            locked.cause.contains("delete /srv/demo/.git/index.lock"),
+            "{}",
+            locked.cause
+        );
+        assert!(locked.output.unwrap().contains("Unable to create"));
+
+        let published = push_report(Ok(PushOutcome::Pushed {
+            remote: "origin".into(),
+            remote_ref: crate::repository::RemoteSideRef::parse("refs/heads/main").unwrap(),
+            oid: crate::repository::Oid::parse_object("0123456789abcdef0123456789abcdef01234567")
+                .unwrap(),
+            warnings: vec![exited(
+                "",
+                "error: could not lock config file .git/config: File exists\n",
+            )],
+        }))
+        .unwrap();
+        assert!(!published.is_error());
+        assert!(
+            published.headline_for(None).starts_with("Published, but"),
+            "{}",
+            published.headline_for(None)
+        );
+        assert!(published.cause.contains("delete .git/config.lock"));
     }
 
     #[test]

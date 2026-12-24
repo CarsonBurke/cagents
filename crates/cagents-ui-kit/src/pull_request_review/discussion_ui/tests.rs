@@ -1801,6 +1801,26 @@ fn ctrl_enter_in_the_comment_box_asks_an_agent() {
     );
 }
 
+/// In a review's summary it goes on to the question, which a review that
+/// can't be submitted isn't asked.
+#[test]
+fn ctrl_enter_in_a_review_summary_asks_to_submit_it() {
+    let mut state = ready();
+    drop(state.update_discussion(Action::ToggleReview));
+    let sent =
+        |state: &State| sent_from(state.review_popup_for_test(), &state.question_ids.summary);
+    assert!(sent(&state).is_empty(), "nothing is written yet");
+    state.discussion.summary = text_editor::Content::with_text("Needs work");
+    let asked = sent(&state);
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [super::super::Action::Discussion(Action::PrepareSubmit)]
+        ),
+        "{asked:?}"
+    );
+}
+
 /// Choosing a line is followed by typing, and by Ctrl+Enter, which does what
 /// the comment's first button does.
 #[test]

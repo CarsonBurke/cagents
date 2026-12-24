@@ -232,7 +232,9 @@ pub fn parse_status(output: &[u8]) -> Result<StatusSnapshot, GitParseError> {
                     area: ChangeArea::Untracked,
                     kind: ChangeKind::Untracked,
                     conflict: None,
-                    submodule: false,
+                    // Every untracked file is listed by name, so a folder is
+                    // another repository, which Git lists but doesn't enter.
+                    submodule: path.ends_with(b"/"),
                     added_lines: None,
                     removed_lines: None,
                     index_oid: None,
@@ -283,6 +285,7 @@ pub fn parse_status(output: &[u8]) -> Result<StatusSnapshot, GitParseError> {
     };
     Ok(StatusSnapshot {
         untracked_omitted: false,
+        untracked_overflow: false,
         head,
         tracking,
         dirty,
@@ -1018,6 +1021,7 @@ pub(super) fn snapshot_digest(
         &[
             u8::from(options.untracked_changes),
             u8::from(options.untracked_files),
+            u8::from(listing.status.untracked_overflow),
         ],
     );
     part(&mut hasher, &listing.status_output);
@@ -1080,10 +1084,20 @@ pub(super) fn remote_records(
     }
 }
 
-/// Parses `git ls-files -t -z` index records into each path and whether its
-/// entry is skip-worktree (`S`). Conflict stages repeat a path.
+/// What `git ls-files -t` says of an index entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
-pub fn parse_tagged_index_paths(output: &[u8]) -> Result<Vec<(RepoPath, bool)>, GitParseError> {
+pub enum IndexTag {
+    Merged,
+    SkipWorktree,
+    /// In conflict: the path has an entry for each side that has the file.
+    Unmerged,
+}
+
+/// Parses `git ls-files -t -z` index records into each path and its entry's
+/// tag. Conflict stages repeat a path.
+#[doc(hidden)]
+pub fn parse_tagged_index_paths(output: &[u8]) -> Result<Vec<(RepoPath, IndexTag)>, GitParseError> {
     const FORMAT: &str = "git ls-files -t";
     let mut paths = Vec::new();
     for (record, field) in nul_fields(output, FORMAT)?.into_iter().enumerate() {
@@ -1095,7 +1109,11 @@ pub fn parse_tagged_index_paths(output: &[u8]) -> Result<Vec<(RepoPath, bool)>, 
         }
         paths.push((
             repo_path_field(&field[2..], FORMAT, record)?,
-            field[0] == b'S',
+            match field[0] {
+                b'S' => IndexTag::SkipWorktree,
+                b'M' => IndexTag::Unmerged,
+                _ => IndexTag::Merged,
+            },
         ));
     }
     Ok(paths)

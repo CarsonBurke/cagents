@@ -127,6 +127,7 @@ pull_request_open_target = "review"
 managed_worktree_directory = ".worktrees/"
 worktree_sort = "newest"
 editor_auto_save = true
+editor_auto_close = true
 editor_wrap_lines = false
 editor_wrap_prose = true
 editor_syntax_theme = "auto"
@@ -137,6 +138,7 @@ show_status_bar = true
 relaunch_agents_on_upgrade = true
 resume_sessions_after_reboot = false
 send_problems_back = true
+trust_projects_in_chats = true
 check_for_updates = true
 update_providers_automatically = true
 provider_cli_storage_limit_mib = 8192
@@ -182,6 +184,9 @@ quick_chat = ["Ctrl+Shift+A"]
 go_back = ["Alt+Left"]
 go_forward = ["Alt+Right"]
 go_to_line = ["Ctrl+G"]
+search_files = ["Ctrl+Alt+F"]
+review_next_pull_request = ["Alt+PageDown"]
+review_previous_pull_request = ["Alt+PageUp"]
 
 [notifications]
 enabled = true
@@ -247,6 +252,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `default_worktree_pane` | string | `"native_chat"` | What an empty worktree opens with: `"native_chat"` or `"terminal"` |
 | `default_channel_pane` | string | `"native_chat"` | What an empty channel opens with: `"native_chat"` or `"terminal"` |
 | `editor_auto_save` | boolean | `true` | Saves edited files after a pause. Auto-save stops when there is a conflict or a save error |
+| `editor_auto_close` | boolean | `true` | Typing an opening bracket or quote in the editor adds the closing one after it |
 | `editor_wrap_lines` | boolean | `false` | Wraps long lines in the native editor and its diffs. When it is off, you scroll sideways. A diff's own **Wrap long lines** button changes it for that pane |
 | `editor_wrap_prose` | boolean | `true` | Wraps Markdown and plain-text (`.txt`, `.text`) files and their diffs even when `editor_wrap_lines` is off. Code files follow `editor_wrap_lines` only |
 | `diff_hide_unchanged` | boolean | `true` | Folds the unchanged lines between changes in diffs |
@@ -275,6 +281,8 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `resume_sessions_after_reboot` | boolean | `false` | After this computer restarts, the first daemon to run, at boot or the first time the app or a `cagents` command starts it, reopens every stopped chat and agent that an earlier boot ran, as `cagents resume --all` would, without waiting for a window; that includes ones already stopped before the restart. Each waits idle for its next message, except agents cut off while they worked, which go on by themselves whether this is on or off ([Results and retries](agent-execution.md#results-and-retries)). One that cannot resume, such as one whose provider's sign-in needs attention, gets a **Did not resume when this computer started** notification naming `cagents resume ID`; the ones it leaves untried, such as chats paired with their provider's terminal, share one. Both follow the **An agent fails or is stopped** notification setting. `cagents resume` lists the ones still stopped, and counts those only the app can resume, which is how to see them on a computer with no window; the app resumes each. Once it has run, a daemon restarted within the same boot, as by an update, resumes nothing by itself; one held back for recovery, or interrupted, leaves it to the next daemon of that boot. Turn on **Reopen chats and agents** under **Settings → General** for the computer the window runs on, or with `cagents daemon boot enable --resume-sessions` (`--no-resume-sessions` turns it off) on the computer it applies to, for example over SSH; the daemon reads it from this file. See [Resume a saved chat](user-guide.md#resume-a-saved-chat) |
 | `send_problems_back` | boolean | `true` | When a pull request of work you handed over conflicts with its base branch, fails a check or is refused by a reviewer, tells its agent, which carries on and counts against your usage limit; see [Problems go back to the agent](user-guide.md#problems-go-back-to-the-agent). Set it under **Settings → Projects → Pull requests** for the computer the window runs on; the daemon reads it from this file |
 | `credit_cagents_in_commits` | boolean | `false` | Has agents credit cagents as co-author of the commits they make |
+| `trust_projects_in_chats` | boolean | `true` | Trusts the projects you added to cagents, and their worktrees, in chats, so Claude Code, Codex and Muse use the permission rules, tools and settings the project brings. When `false`, a chat asks before it starts in a project that brings any. Terminals always show the provider's own question. Set it under **Settings → Projects → Trust** for the computer the window runs on; the daemon reads it from this file. See [Trust a project in chats](user-guide.md#trust-a-project-in-chats) |
+| `project_trust` | table | empty | Your answer for each project you were asked about or switched on or off, by the path cagents keeps it under: `true` trusts it in chats, `false` doesn't. An answer applies whether `trust_projects_in_chats` is on or off, except where you already answered in the provider itself. Change one under **Settings → Projects → Trust** |
 | `work_stale_after_days` | integer | `7` | Days without a commit, a file change, agent activity or a change to its pull request after which a [Work board](user-guide.md#work-board) card moves to **Stale**. Between 1 and 365; set it under **Settings → Projects → Work**. The daemon reads it from this file too |
 | `delete_finished_worktrees` | boolean | `false` | On Linux, deletes a worktree a day after its pull request merged if it holds no unsaved work and nothing in cagents uses it, and keeps its branch; see [Delete finished worktrees by themselves](user-guide.md#delete-finished-worktrees-by-themselves). Set it under **Settings → Projects → Work** for the computer the window runs on; the daemon reads it from this file |
 | `candidates_enabled` | boolean | `true` | Offers [candidates](user-guide.md#candidates), your open pull requests and branches in progress as one list to go through. When `false`, the window removes the Candidates view, its header button, its links on worktrees and pull request chats, the **Open candidates** palette entry and shortcut, and stops reading candidates from the daemon. The `open_candidates` chords then go to any other action you bind them to, and come back when candidates are turned on if they are still free. The `cagents candidates` commands still work. Set it under **Settings → Projects → Work** |
@@ -608,9 +616,11 @@ them back as version 3 the next time it saves.
   `fit_panes` (Alt+Shift+W), `toggle_tab_focus` (Ctrl+Shift+M),
   `next_decision` (Alt+Shift+A), `previous_decision` (Alt+Shift+Z),
   `quick_chat` (Ctrl+Shift+A), `go_back` (Alt+Left), `go_forward` (Alt+Right),
-  and `go_to_line` (Ctrl+G). If another action already uses that chord, the
-  existing binding is kept and the new action stays unbound (`[]`) until you
-  give it a free chord.
+  `go_to_line` (Ctrl+G), `search_files` (Ctrl+Alt+F),
+  `review_next_pull_request` (Alt+PageDown), and
+  `review_previous_pull_request` (Alt+PageUp). If another action already uses
+  that chord, the existing binding is kept and the new action stays unbound
+  (`[]`) until you give it a free chord.
 - **Your bindings:** any binding you set yourself is kept, including an empty
   list. A conflicting binding that you set yourself is still an error.
 

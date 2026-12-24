@@ -469,14 +469,25 @@ struct Dialog {
 }
 
 impl Dialog {
-    fn deletes_branch(&self, review: &crate::worktree_deletion::Review) -> bool {
+    /// `project` knows the pull requests that would lose the branch they merge
+    /// into here, so such a branch goes only when the person says so.
+    fn deletes_branch(
+        &self,
+        review: &crate::worktree_deletion::Review,
+        project: Option<&SidebarProject>,
+    ) -> bool {
         match &self.delete_branch {
             Some((branch, delete))
                 if worktree_deletion::landed_branch(review) == Some(branch.as_str()) =>
             {
                 *delete
             }
-            _ => worktree_deletion::deletes_branch_by_default(review),
+            _ => {
+                worktree_deletion::deletes_branch_by_default(review)
+                    && !worktree_deletion::landed_branch(review)
+                        .zip(project)
+                        .is_some_and(|(branch, project)| project.pull_requests_target(branch))
+            }
         }
     }
 }
@@ -1427,35 +1438,39 @@ impl Cagents {
     }
 
     pub(super) fn editor_discovery_task() -> Task<Message> {
-        if crate::device::is_remote() {
-            return Task::none();
-        }
         cosmic::task::future(async {
-            let result = tokio::task::spawn_blocking(crate::external_editor::installed)
-                .await
-                .map_err(|error| format!("Could not discover installed editors: {error}"));
+            let result = tokio::task::spawn_blocking(|| {
+                let mut editors = crate::external_editor::installed();
+                if crate::device::is_remote() {
+                    editors
+                        .retain(|editor| crate::external_editor::opens_over_ssh(&editor.choice.id));
+                }
+                editors
+            })
+            .await
+            .map_err(|error| format!("Could not discover installed editors: {error}"));
             Message::ProjectUi(Action::EditorsLoaded(result))
         })
     }
 
-    /// Opens `path` in the editor `editor_id` names, at `caret` when the
-    /// file is open here and that editor can be told where.
+    /// Opens `item` at `path` in the editor `editor_id` names, on the device
+    /// in a device's window.
     pub(super) fn open_file_in_editor(
         &mut self,
         path: PathBuf,
-        caret: Option<crate::external_editor::Caret>,
+        item: crate::external_editor::Item,
         editor_id: String,
     ) -> Task<Message> {
         if self.modal_is_open() {
             return Task::none();
         }
-        self.launch_editor(path, caret, &editor_id)
+        self.launch_editor(path, item, &editor_id)
     }
 
     fn launch_editor(
         &mut self,
         path: PathBuf,
-        caret: Option<crate::external_editor::Caret>,
+        item: crate::external_editor::Item,
         editor_id: &str,
     ) -> Task<Message> {
         let Some(editor) = self
@@ -1472,8 +1487,11 @@ impl Cagents {
             return Task::none();
         };
         cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                crate::external_editor::launch(&editor, &path, caret)
+            let result = tokio::task::spawn_blocking(move || match crate::device::selected() {
+                Some(device) => {
+                    crate::external_editor::launch_over_ssh(&editor, &device.host, &path, item)
+                }
+                None => crate::external_editor::launch(&editor, &path, item),
             })
             .await
             .map_err(|error| error.to_string())
@@ -1771,7 +1789,19 @@ impl Cagents {
                         }));
                     }
                     ProjectCommand::OpenEditor(editor_id) => {
-                        return self.launch_editor(target.path, None, &editor_id);
+                        return self.launch_editor(
+                            target.path,
+                            crate::external_editor::Item::Folder,
+                            &editor_id,
+                        );
+                    }
+                    ProjectCommand::Steward(mode) => {
+                        return self.steward_worktree(
+                            target.repository,
+                            target.path,
+                            target.label,
+                            mode,
+                        );
                     }
                     ProjectCommand::Delete => {
                         return self.ask_worktree_deletion(target);
@@ -2095,9 +2125,10 @@ impl Cagents {
                 let consent = self.project_ui.dialog.as_ref().and_then(|dialog| {
                     let checks = &self.project_ui.deletion_checks;
                     let answer = checks.answer(target.worktree?)?;
-                    let delete_branch = answer
-                        .review()
-                        .is_some_and(|review| dialog.deletes_branch(review));
+                    let delete_branch = answer.review().is_some_and(|review| {
+                        let project = self.sidebar_model.project(target.project);
+                        dialog.deletes_branch(review, project)
+                    });
                     answer.consent(delete_branch)
                 });
                 let Some(consent) = consent else {
@@ -3265,7 +3296,11 @@ impl Cagents {
                 self.worktree_deletion_rows((worktree, target.path.as_path()), offered.is_some()),
             );
             if let Some((branch, review)) = offered {
-                rows.push(delete_branch_control(branch, dialog.deletes_branch(review)));
+                let project = self.sidebar_model.project(target.project);
+                rows.push(delete_branch_control(
+                    branch,
+                    dialog.deletes_branch(review, project),
+                ));
             }
         }
         if let Some(reason) = workspace_hold {
@@ -3596,7 +3631,8 @@ pub(super) fn files_stay() -> String {
 /// Whether `action` works in a device window, which refuses the rest of
 /// this computer's project and Git work. Removing a project edits the
 /// device's registry and deleting a worktree runs the device's Git, so their
-/// confirmations and results run there.
+/// confirmations and results run there. An editor here opens what is on the
+/// device over SSH.
 pub(super) fn runs_in_device_window(action: &Action) -> bool {
     match action {
         Action::ConfirmRemove
@@ -3611,13 +3647,11 @@ pub(super) fn runs_in_device_window(action: &Action) -> bool {
         | Action::DeletionChecked { .. }
         | Action::CheckDeletionAgain
         | Action::DeleteBranchToo(..)
-        | Action::Dismiss => true,
-        // Opening an editor or file manager uses this computer; commands arrive
-        // through the sidebar.
-        Action::Command { .. }
+        | Action::Dismiss
         | Action::EditorsLoaded(_)
-        | Action::AvatarLoaded { .. }
-        | Action::Finished(_) => false,
+        | Action::Finished(_) => true,
+        // Commands arrive through the sidebar.
+        Action::Command { .. } | Action::AvatarLoaded { .. } => false,
     }
 }
 

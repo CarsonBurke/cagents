@@ -753,6 +753,9 @@ pub(super) struct State {
     held_descriptor_clones: std::cell::Cell<usize>,
     /// The daemon answered this window without a shared model to give.
     pub(super) registry_unavailable: bool,
+    /// Changes of this window wait for room on the daemon's disk, a new
+    /// terminal's pane among them.
+    pub(super) disk_full: bool,
     /// The authenticated successor can observe the committed model, but its
     /// shared writer is not available yet.
     pub(super) reopening: Option<WorkspaceReopening>,
@@ -1187,6 +1190,7 @@ impl State {
             order_rewrites: _,
             held_descriptor_clones: _,
             registry_unavailable,
+            disk_full,
             reopening,
             reopening_chats,
             unintroduced_projects,
@@ -1261,6 +1265,7 @@ impl State {
             seen_reveals: seen_reveals.clone(),
             pending_reveals: pending_reveals.clone(),
             registry_unavailable: *registry_unavailable,
+            disk_full: *disk_full,
             reopening: reopening.clone(),
             reopening_chats: reopening_chats.clone(),
             unintroduced_projects: *unintroduced_projects,

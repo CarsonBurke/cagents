@@ -444,13 +444,18 @@ pub(super) struct Consequences {
 }
 
 /// The branch that can go with the worktree: every commit on it is also
-/// somewhere else.
+/// somewhere else. One that landed on itself, as the default branch does on
+/// its remote, is what work lands on and stays.
 pub(super) fn landed_branch(review: &Review) -> Option<&str> {
-    review
+    let inspection = review
         .inspection()
-        .filter(|inspection| inspection.verdict == Verdict::Landed)?
-        .branch
-        .as_deref()
+        .filter(|inspection| inspection.verdict == Verdict::Landed)?;
+    inspection.branch.as_deref().filter(|branch| {
+        inspection
+            .landed_in
+            .as_deref()
+            .is_none_or(|landed| !crate::repository::is_ref_of_branch(landed, branch))
+    })
 }
 
 /// Whether the branch goes too unless the person says otherwise: its pull

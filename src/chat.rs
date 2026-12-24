@@ -22,6 +22,7 @@ pub mod managed_permission;
 pub mod notification;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod omp_rpc;
+pub mod omp_task_result;
 pub mod permission_mode;
 #[cfg(any(test, feature = "ui", feature = "host", feature = "test-support"))]
 pub mod plan;
@@ -1018,6 +1019,22 @@ impl Session {
         self.native_continuity = NativeContinuity::ReconnectOnly;
     }
 
+    /// The arguments with which this Codex thread asks for its server.
+    ///
+    /// Without a remote, a begun thread joins the account's shared daemon just
+    /// as a bare `unix://` does. A Codex that a person ran by hand in a
+    /// terminal is saved that way.
+    fn codex_arguments_naming_remote(&self) -> Vec<String> {
+        let mut arguments = self.launch.recipe.arguments.clone();
+        if self.launch.provider == Provider::Codex
+            && self.launch.session_id.is_some()
+            && codex_remote_argument(&arguments).is_none()
+        {
+            arguments.extend(["--remote".into(), "unix://".into()]);
+        }
+        arguments
+    }
+
     /// Whether `started` resolved this Codex pane's requested allocation.
     ///
     /// A new or resumed pane asks for a listener with a bare `unix://`
@@ -1037,6 +1054,7 @@ impl Session {
             return false;
         }
         let mut recipe = self.launch.recipe.clone();
+        recipe.arguments = self.codex_arguments_naming_remote();
         let Some((index, remote)) = codex_remote_argument(&recipe.arguments) else {
             return false;
         };
@@ -1074,19 +1092,26 @@ impl Session {
 
     /// Point this existing Codex thread's bare `unix://` at its own listener.
     ///
-    /// A begun thread's bare remote names the account's shared daemon, which
-    /// owns the thread whenever it is running. Only the daemon calls this,
-    /// after finding the shared endpoint unserved and checking for another
-    /// process writing the thread. This method only assigns the listener;
-    /// the caller remains responsible for those launch checks.
+    /// A begun thread's bare or absent remote names the account's shared
+    /// daemon, which owns the thread whenever it is running. Only the daemon
+    /// calls this, after finding the shared endpoint unserved and checking for
+    /// another process writing the thread. This method only assigns the
+    /// listener; the caller remains responsible for those launch checks.
     pub fn claim_owned_codex_listener_for_unserved_thread(
         &mut self,
         root: &std::path::Path,
         allocator: &crate::model::HostSessionProof,
     ) -> bool {
-        self.launch.session_id.is_some()
-            && self.terminal.is_none()
-            && self.claim_codex_listener(root, allocator, true)
+        if self.launch.session_id.is_none() || self.terminal.is_some() {
+            return false;
+        }
+        let asking = self.codex_arguments_naming_remote();
+        let saved = std::mem::replace(&mut self.launch.recipe.arguments, asking);
+        let claimed = self.claim_codex_listener(root, allocator, true);
+        if !claimed {
+            self.launch.recipe.arguments = saved;
+        }
+        claimed
     }
 
     fn claim_codex_listener(
@@ -1704,6 +1729,12 @@ pub struct AgentAddress {
     pub subagent: String,
 }
 
+/// The tool an Antigravity step ran. The ACP adapter shows its name, or the
+/// title Antigravity gives it, "Run send_message", where that came alone.
+pub fn antigravity_tool(name: &str) -> &str {
+    name.strip_prefix("Run ").unwrap_or(name)
+}
+
 /// The task a Codex agent was given, in words, as its agent path names it:
 /// `/root/descendants_design` reads as Descendants design. Codex's second
 /// multi-agent version gives each agent a path from the root agent, whose
@@ -1925,7 +1956,13 @@ impl Snapshot {
     /// apart from its background children: the states in which it takes no
     /// prompt, and which no usage limit from an earlier turn stops.
     pub fn turn_accepted(&self) -> bool {
-        self.busy || self.waiting || !self.requests.is_empty()
+        self.busy || self.waiting || !self.open_requests().is_empty()
+    }
+    /// The requests an answer can still reach. One whose provider exited
+    /// stays among `requests` for its reader, with whatever they typed for
+    /// it, but nothing waits on it any more.
+    pub fn open_requests(&self) -> &[Request] {
+        if self.exited { &[] } else { &self.requests }
     }
     /// Whether closing the conversation now would end or abandon something:
     /// its turn, a question to the user, or a subagent working or waiting on
@@ -3148,6 +3185,20 @@ pub const CHECK_AND_CONTINUE: &str = "Your last turn ended without reporting whe
 /// working one, so it is part of the wire contract: changing it leaves an
 /// older client offering Send now to a turn that cannot take it.
 pub const TURN_STOPPING: &str = "Stopping";
+
+/// A snapshot's `detail` while the provider makes a request again that failed:
+/// `why` it did, and which attempt of `most` comes next. As with
+/// [`TURN_STOPPING`], clients know it by its words.
+pub fn trying_again(why: &str, attempt: u64, most: u64) -> String {
+    format!("{why}{TRYING_AGAIN}{attempt} of {most})")
+}
+
+const TRYING_AGAIN: &str = ". Trying again (";
+
+/// Whether `detail` is [`trying_again`]'s.
+pub fn is_trying_again(detail: &str) -> bool {
+    detail.contains(TRYING_AGAIN)
+}
 
 /// Where the person stopped a turn: a quiet marker in the timeline, in place
 /// of the provider's own record of the interruption, which reads as a

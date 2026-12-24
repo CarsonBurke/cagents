@@ -69,7 +69,7 @@ fn scan_pids(
             }
             Err(ObservationError::Invocation(after, _)) => (after, None),
         };
-        let name = process_name(&after);
+        let name = after.name();
         if let Some(invocation) = invocation {
             if invocation.conversation
                 && !after
@@ -261,17 +261,6 @@ fn owned_by_current_daemon<'a>(
         member = parent;
     }
     false
-}
-
-fn process_name(record: &table::Record) -> Option<String> {
-    let bytes = record
-        .bsd
-        .pbsi_comm
-        .iter()
-        .take_while(|&&byte| byte != 0)
-        .map(|&byte| byte as u8)
-        .collect::<Vec<_>>();
-    (!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]

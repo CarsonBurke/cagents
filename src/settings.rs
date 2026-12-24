@@ -349,6 +349,10 @@ const fn default_editor_auto_save() -> bool {
     true
 }
 
+const fn default_editor_auto_close() -> bool {
+    true
+}
+
 const fn default_diff_hide_unchanged() -> bool {
     true
 }
@@ -437,6 +441,10 @@ const fn default_relaunch_agents_on_upgrade() -> bool {
 }
 
 const fn default_send_problems_back() -> bool {
+    true
+}
+
+const fn default_trust_projects_in_chats() -> bool {
     true
 }
 
@@ -1143,6 +1151,9 @@ pub struct AppSettings {
     pub default_channel_pane: DefaultPane,
     #[serde(default = "default_editor_auto_save")]
     pub editor_auto_save: bool,
+    /// Whether typing an opening bracket or quote also puts in its closer.
+    #[serde(default = "default_editor_auto_close")]
+    pub editor_auto_close: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor_font_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1275,6 +1286,18 @@ pub struct AppSettings {
     /// [`send_problems_back`].
     #[serde(default = "default_send_problems_back")]
     pub send_problems_back: bool,
+    /// Whether a native chat trusts the project it starts in, so its provider
+    /// loads what the project brings. On by default. The daemon reads it from
+    /// this file at each start; see [`crate::project_trust`].
+    #[serde(default = "default_trust_projects_in_chats")]
+    pub trust_projects_in_chats: bool,
+    /// Whether to trust a project, by the path cagents records it under,
+    /// where the person answered. An answer outlasts a change to
+    /// `trust_projects_in_chats`. Read through
+    /// [`AppSettings::trusts_project`]. A table, like `providers`, so windows
+    /// that each answer for a different project merge by key.
+    #[serde(default)]
+    pub project_trust: BTreeMap<String, bool>,
     /// Whether windows look for a new release on their own, at startup and
     /// every few hours. A check the user asks for runs either way.
     #[serde(default = "default_check_for_updates")]
@@ -1583,6 +1606,7 @@ impl Default for AppSettings {
             default_worktree_pane: DefaultPane::default(),
             default_channel_pane: DefaultPane::default(),
             editor_auto_save: default_editor_auto_save(),
+            editor_auto_close: default_editor_auto_close(),
             editor_font_family: None,
             editor_font_size: None,
             confirm_multiline_paste: true,
@@ -1615,6 +1639,8 @@ impl Default for AppSettings {
             resume_sessions_after_reboot: false,
             credit_cagents_in_commits: false,
             send_problems_back: default_send_problems_back(),
+            trust_projects_in_chats: default_trust_projects_in_chats(),
+            project_trust: BTreeMap::new(),
             check_for_updates: default_check_for_updates(),
             update_providers_automatically: default_check_for_updates(),
             provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),
@@ -2222,7 +2248,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 61] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 64] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -2284,6 +2310,9 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 61] = [
     "go_back",
     "go_forward",
     "go_to_line",
+    "search_files",
+    "review_next_pull_request",
+    "review_previous_pull_request",
 ];
 
 /// Introduced actions that every build writing a table at the paired
@@ -2600,6 +2629,16 @@ impl AppSettings {
             .get(provider.executable())
             .copied()
             .unwrap_or(true)
+    }
+
+    /// Whether chats trust the project recorded under `project`: as the
+    /// person answered for it, or else as trusting is automatic. `None` when
+    /// it isn't and they haven't answered.
+    pub fn trusts_project(&self, project: &Path) -> Option<bool> {
+        self.project_trust
+            .get(project.to_string_lossy().as_ref())
+            .copied()
+            .or(self.trust_projects_in_chats.then_some(true))
     }
 
     pub fn set_uses_provider(&mut self, provider: crate::agent::Provider, used: bool) {

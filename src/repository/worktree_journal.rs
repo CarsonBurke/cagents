@@ -1057,6 +1057,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 upstream.inherited_lease = Some(inherited_worktree_lease(&lease)?);
                 self.run_checked(&upstream, cancellation)?;
             }
+            // Only the branch view reads it, so the worktree is as good
+            // without it.
+            if journal.existing_branch_oid.is_none()
+                && journal.pr_checkout.is_none()
+                && !cancellation.is_cancelled()
+                && let Err(error) = self.record_base(&journal.request, &lease, cancellation)
+            {
+                tracing::warn!(%error, "could not note what the new branch was started from");
+            }
             // Keep Git's operation-id lock until after durable settlement. It is
             // ownership evidence, not permission to replay or mutate on restart.
             Ok(())

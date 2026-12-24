@@ -1,0 +1,168 @@
+use super::super::tests::{
+    chat_runtime, chat_runtime_mut, history_app_for, item, presentation_text, publish, text,
+    visible_text,
+};
+use super::*;
+use crate::{
+    app::notification_ui,
+    chat::unfinished::{Chat, FAILED, Reply},
+};
+
+const COMMANDS: &str = "1 command was still running: Run the whole suite";
+
+/// A chat whose agent had answered and left a command running.
+fn answered() -> (Cagents, CardId, Target, Arc<ClientHandle>) {
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = false;
+        snapshot.turn_generation = 1;
+        snapshot.items = vec![
+            item("ask:0", chat::Role::User, text("Run the suite")),
+            presentation_text("answer", "It is running."),
+        ];
+        snapshot.finished_at = chat::now_ms();
+    });
+    (app, card, target, handle)
+}
+
+/// The daemon says the chat left `kind`, or nothing.
+fn told(app: &mut Cagents, card: CardId, kind: Option<&str>, detail: Option<&str>) {
+    let session = chat_runtime(app, card).session.clone();
+    let chats = kind.map(|kind| Chat {
+        session: session.id,
+        provider: session.launch.provider,
+        conversation: None,
+        title: None,
+        fact: Fact {
+            kind: kind.into(),
+            words: "cut off".into(),
+            unfinished: true,
+            at_ms: Some(1),
+            detail: detail.map(str::to_owned),
+            pull_request: None,
+        },
+    });
+    drop(
+        app.update_notifications(notification_ui::Action::Unfinished(Reply {
+            chats: chats.into_iter().collect(),
+            ..Reply::default()
+        })),
+    );
+}
+
+fn offers(app: &Cagents, card: CardId) -> bool {
+    visible_text(app, card)
+        .iter()
+        .any(|text| text == view::CHECK_AND_CONTINUE_LABEL)
+}
+
+/// The sidebar marks a chat whose background command was lost with its
+/// daemon. Its pane says which command, and one press has the agent look at it.
+/// Nothing is asked before that press.
+#[test]
+fn a_chat_that_lost_its_background_command_says_so_and_goes_on_once_asked() {
+    let (mut app, card, target, _handle) = answered();
+    assert!(!visible_text(&app, card).join("\n").contains("cut off"));
+
+    told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
+    let shown = visible_text(&app, card).join("\n");
+    assert!(shown.contains("Claude Code was cut off"), "{shown}");
+    assert!(shown.contains(&format!("{COMMANDS}.")), "{shown}");
+    assert!(offers(&app, card));
+    let sent = |app: &Cagents| {
+        chat_runtime(app, card)
+            .commands
+            .iter()
+            .filter_map(|pending| pending.sent.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(sent(&app).is_empty());
+
+    drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
+    let asked = sent(&app);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains(COMMANDS), "{asked:?}");
+    // Asked once: a second press finds nothing left to ask.
+    drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
+    assert_eq!(sent(&app).len(), 1);
+}
+
+/// What the reader has written is theirs to send, and is the other way on.
+#[test]
+fn a_cut_off_chat_never_sets_a_draft_aside() {
+    let (mut app, card, target, _handle) = answered();
+    told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
+    chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text("My own words"));
+    let shown = visible_text(&app, card).join("\n");
+    assert!(
+        shown.contains("Send what you've written to continue."),
+        "{shown}"
+    );
+    assert!(!offers(&app, card));
+    drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim(),
+        "My own words"
+    );
+}
+
+/// It goes once the daemon no longer says so, as when the person marked the
+/// chat as done, and a turn that failed is said by its own notice.
+#[test]
+fn a_chat_with_nothing_cut_off_closes_as_it_always_did() {
+    let (mut app, card, ..) = answered();
+    told(&mut app, card, Some(CUT_OFF), None);
+    assert!(offers(&app, card));
+    for kind in [None, Some(FAILED)] {
+        told(&mut app, card, kind, None);
+        let shown = visible_text(&app, card).join("\n");
+        assert!(shown.contains("Finished "), "{shown}");
+        assert!(!shown.contains("was cut off"), "{shown}");
+        assert!(!offers(&app, card));
+    }
+}
+
+/// One press has to send, so nothing is offered while the chat is opening.
+#[test]
+fn a_cut_off_chat_offers_to_go_on_once_it_is_open() {
+    let (mut app, card, target, handle) = answered();
+    told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items.clear();
+        snapshot.ready = false;
+    });
+    assert!(!offers(&app, card));
+    drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
+    assert!(chat_runtime(&app, card).composer.text().trim().is_empty());
+
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.items = vec![presentation_text("answer", "It is running.")];
+    });
+    assert!(offers(&app, card));
+
+    chat_runtime_mut(&mut app, card).connection = Connection::Connecting;
+    assert!(!offers(&app, card));
+}
+
+/// A chat that runs again by itself still says so, with the way to what is
+/// scheduled.
+#[test]
+fn a_crashed_chat_with_a_schedule_keeps_it_in_view() {
+    let (mut app, card, target, handle) = answered();
+    told(&mut app, card, Some(CRASHED), Some(COMMANDS));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.schedule = chat::Schedule {
+            wakeup: Some(chat::Wakeup {
+                at: chat::now_ms().unwrap() + 30 * 60_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+    });
+    let shown = visible_text(&app, card);
+    let has = |words: &str| shown.iter().any(|text| text.contains(words));
+    assert!(has("Claude Code stopped unexpectedly"), "{shown:?}");
+    assert!(has("This chat runs again at "), "{shown:?}");
+    assert!(shown.iter().any(|text| text == "Scheduled"), "{shown:?}");
+}

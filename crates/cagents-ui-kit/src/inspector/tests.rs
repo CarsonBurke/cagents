@@ -587,6 +587,21 @@ fn an_unusable_server_line_leads_with_its_first_sentence() {
 }
 
 #[test]
+fn an_abbreviation_does_not_end_the_first_sentence() {
+    let summary = |reason: &str| {
+        let lsp = with_status(LspStatus::Unavailable {
+            reason: reason.into(),
+        });
+        status_lines(CardId::new(), &lsp)[0].summary.clone()
+    };
+    assert_eq!(
+        summary("Name a server, e.g. zls, in the settings. Then choose Retry."),
+        "Name a server, e.g. zls, in the settings"
+    );
+    assert_eq!(summary("Only one sentence."), "Only one sentence.");
+}
+
+#[test]
 fn a_running_server_draws_nothing_but_its_empty_state() {
     let card = CardId::new();
     let ready = with_status(LspStatus::Ready);

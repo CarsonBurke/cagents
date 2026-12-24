@@ -22,7 +22,7 @@
 use super::subagent_records::{ChildState, Records, Stamp};
 use super::tool_item;
 use super::tools::{self, CallEnd, Calls};
-use crate::chat::{Event, ToolStatus};
+use crate::chat::{Event, ItemContent, ToolStatus, antigravity_tool};
 use crate::notifications::Kind;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -402,6 +402,11 @@ impl Subagents {
         let was_working = !attached && known.calls.has_confirmed_work();
         let item = known.calls.merge(observe_start, update, questions);
         let working = !attached && known.calls.has_confirmed_work();
+        let known = &self.children[&child];
+        let item = item.map(|(item, mut content)| {
+            self.address(session, &mut content);
+            (item, content)
+        });
         if new_row {
             events.push(Event::Subagent {
                 id: known.subagent.clone(),
@@ -447,6 +452,66 @@ impl Subagents {
             ));
         }
         Some(events)
+    }
+
+    /// Has a call that names agents by their conversations name them as this
+    /// chat lists them. A call that reached one no longer kept is left as it
+    /// is, which reads as an agent without a name.
+    pub fn address(&self, session: Option<&str>, content: &mut ItemContent) {
+        let ItemContent::Tool { name, input, .. } = content else {
+            return;
+        };
+        if !matches!(antigravity_tool(name), "send_message" | "manage_subagents") {
+            return;
+        }
+        let Ok(mut value) = serde_json::from_str::<Value>(input) else {
+            return;
+        };
+        let Some(fields) = value.as_object_mut() else {
+            return;
+        };
+        let mut named = false;
+        let agents = fields
+            .iter_mut()
+            .flat_map(|(field, value)| match (field.as_str(), value) {
+                ("Recipient", agent) => std::slice::from_mut(agent),
+                ("ConversationIds", Value::Array(agents)) => agents.as_mut_slice(),
+                _ => &mut [],
+            });
+        for agent in agents {
+            let Some(id) = agent.as_str() else { continue };
+            let listed = if Some(id) == session {
+                Some("the main conversation")
+            } else {
+                self.listed_as(id)
+            };
+            if let Some(listed) = listed {
+                *agent = listed.into();
+                named = true;
+            }
+        }
+        if named {
+            *input = value.to_string();
+        }
+    }
+
+    /// What the conversation `child` is listed under.
+    fn listed_as(&self, child: &str) -> Option<&str> {
+        self.children
+            .get(child)
+            .map(|known| known.subagent.as_str())
+            .or_else(|| {
+                self.watch
+                    .iter()
+                    .find(|(_, watch)| watch.child.as_deref() == Some(child))
+                    .map(|(listed, _)| listed.as_str())
+            })
+            .or_else(|| {
+                self.evicted
+                    .iter()
+                    .find(|(evicted, _)| evicted == child)
+                    .map(|(_, listed)| listed.as_str())
+            })
     }
 
     fn recorded_invocation(&self, session: Option<&str>, child: &str) -> Option<String> {

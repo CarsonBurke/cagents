@@ -468,9 +468,10 @@ impl Cagents {
                 .insert(card, close.clone());
             Some(close.operation)
         } else {
-            self.shared_views
-                .quarantined
-                .contains(&card)
+            // Only a close no operation names goes out with a view's seed. A
+            // fenced pane's isn't this window's to send, and a pane closed
+            // here only stays where it shows.
+            (self.shared_views.quarantined.contains(&card) || self.closes_here_only(card))
                 .then(crate::model::OperationId::new)
         }
     }

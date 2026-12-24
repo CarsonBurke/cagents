@@ -387,7 +387,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Highlighted {
     ) -> iced_accessibility::A11yTree {
         // Read as plain text is: the whole of it, whatever is drawn.
         super::paragraph_node(
-            layout.bounds(),
+            layout,
             self.name.as_deref().unwrap_or(&self.content),
             self.id.clone(),
         )

@@ -164,6 +164,9 @@ impl Codex {
                 self.activity.set_reserved(false);
             }
             if let Some(error) = frame.get("error") {
+                if let Some(request) = frame["id"].as_str() {
+                    self.submissions.turned_down(request);
+                }
                 // The courier delivers it after the turn instead; the
                 // conversation has nothing to show for it.
                 if let Pending::CourierSteer { turn } = pending {
@@ -272,6 +275,9 @@ impl Codex {
                 // default says, which the usage reading still gives.
                 if matches!(pending, Pending::ChildList { .. } | Pending::Config) {
                     return Ok(step);
+                }
+                if matches!(pending, Pending::QueueList) {
+                    self.queue_unlisted(&mut step)?;
                 }
                 if matches!(pending, Pending::QueueList) && error["code"].as_i64() == Some(-32601) {
                     self.queue_available = false;
@@ -450,11 +456,18 @@ impl Codex {
                         renamed: None,
                         source_order: self.next_id.saturating_add(1),
                     };
-                    if self.thread.is_some() {
-                        self.call(&mut step, "thread/resume", json!({"threadId":self.thread,"excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}}), pending)?;
+                    let (method, mut params) = if self.thread.is_some() {
+                        (
+                            "thread/resume",
+                            json!({"threadId":self.thread,"excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}}),
+                        )
                     } else {
-                        self.call(&mut step, "thread/start", self.start.clone(), pending)?;
+                        ("thread/start", self.start.clone())
+                    };
+                    if let Some(projects) = &self.projects {
+                        params["config"]["projects"] = projects.clone();
                     }
+                    self.call(&mut step, method, params, pending)?;
                     self.call(
                         &mut step,
                         "model/list",
@@ -1001,6 +1014,7 @@ impl Codex {
                 }
                 Pending::QueueAdd | Pending::QueueStart => self.read_queue(&mut step)?,
                 Pending::QueueDelete(id) => {
+                    self.submissions.removed(&id);
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                         id,
                         removed: true,
@@ -1217,6 +1231,7 @@ impl Codex {
                 Pending::QueueList => {
                     if let Err(message) = self.queue_page(result, &mut step) {
                         self.queue_listing.clear();
+                        self.queue_unlisted(&mut step)?;
                         step.events.push(Event::Error {
                             message,
                             fatal: false,
@@ -1542,6 +1557,12 @@ impl Codex {
                             .then(|| self.effective_reasoning.clone())
                             .flatten();
                         self.bind_model_turn(turn_id);
+                        // Without it, a refusal asks again.
+                        if self.submissions.turn_started()
+                            && let Err(error) = self.read_queue(&mut step)
+                        {
+                            tracing::debug!(%error, "Could not read the queue a turn may have used");
+                        }
                     }
                 }
                 // A completed ID is current only when a start, active attach,
@@ -1668,6 +1689,7 @@ impl Codex {
                 }
                 if current {
                     if method == "turn/completed" {
+                        self.submissions.turn_ended();
                         if self.model_turn.as_deref() == Some(turn_id) {
                             self.model_turn_settled = true;
                         }
@@ -1787,6 +1809,9 @@ impl Codex {
             }
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
+                if params["item"]["type"] == "userMessage" {
+                    self.submissions.recorded(&params["item"]);
+                }
                 if thread.is_some()
                     && !step.suppress_current_notification
                     && params["item"]["type"] == "contextCompaction"
@@ -2056,6 +2081,13 @@ impl Codex {
                     });
                 }
             }
+            "hook/started" => self.hook_started(params),
+            "hook/completed" => self.hook_completed(params, &mut step)?,
+            // Each call its reviewer let through, which its row shows running.
+            "guardianWarning"
+                if params["message"].as_str().is_some_and(|message| {
+                    message.starts_with("Automatic approval review approved (")
+                }) => {}
             "warning" | "configWarning" | "guardianWarning" | "deprecationNotice" => {
                 let summary = params["message"]
                     .as_str()

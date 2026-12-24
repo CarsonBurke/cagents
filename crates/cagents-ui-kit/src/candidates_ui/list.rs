@@ -1013,7 +1013,10 @@ impl<'a> View<'a> {
                 .class(ui_controls::control_style(false, None))
                 .padding([space::XS, space::S])
                 .on_press_maybe(self.gated(Action::SelectAll)),
-                RichTip::new("Select every row listed").shortcut("Ctrl+A"),
+                RichTip::new("Select every row listed").shortcut(format!(
+                    "{}+A",
+                    crate::settings::ModifierNames::CURRENT.primary
+                )),
             ));
         }
         let mut toolbar = ui_controls::pane_toolbar(
