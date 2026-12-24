@@ -216,7 +216,7 @@ last column.
 | Show or hide the inspector | `Alt+I` | `Cmd+Option+I` |
 | Show or hide every pane's inspector (also the inspectors button at the top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
-| Move from a chat's message box to the request waiting for you | `Shift+Tab` | `Shift+Tab` |
+| Move from a chat's message box to the request or question waiting for you; `Escape` leaves a question unanswered | `Shift+Tab` | `Shift+Tab` |
 | Next / previous agent to look at: waiting for you, failed, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
 | Open worktrees | `Ctrl+Shift+E` | `Cmd+Shift+E` |
 | Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` | `Cmd+Shift+K` |

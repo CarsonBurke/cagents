@@ -69,6 +69,9 @@ pub(in crate::app::chat_ui) struct RequestCard<'a> {
 /// What Shift+Tab does, from where a message is written.
 const KEYS_FROM_COMPOSER: &str = "in the message box to answer with keys";
 
+/// What Escape does on a question.
+const LEAVES_QUESTION: &str = "back to the message box";
+
 impl<'a> RequestCard<'a> {
     /// A card in the conversation that can be answered.
     pub(in crate::app::chat_ui) fn new(
@@ -160,6 +163,9 @@ impl<'a> RequestCard<'a> {
             }
             None => card.into(),
         };
+        if self.asks_with_keys() {
+            return self.question_with_keys(card);
+        }
         let Some(kept) = self.card_with_keys() else {
             return card;
         };
@@ -181,6 +187,36 @@ impl<'a> RequestCard<'a> {
         self.card.filter(|_| {
             self.surface != RequestSurface::Permissions
                 && self.request.kind != chat::RequestKind::Question
+        })
+    }
+
+    /// Whether this is a question in the conversation, whose fields the
+    /// keyboard comes to from the message box and goes back from.
+    fn asks_with_keys(&self) -> bool {
+        self.card.is_some()
+            && self.surface != RequestSurface::Permissions
+            && self.request.kind == chat::RequestKind::Question
+    }
+
+    /// `card`, a question, where Escape on any of its controls goes back to
+    /// the message box. What was chosen or typed stays.
+    fn question_with_keys(&self, card: Element<'a, Message>) -> Element<'a, Message> {
+        let Some(serial) = self.card.map(|card| card.serial) else {
+            return card;
+        };
+        let target = self.target;
+        let known = matches!(self.keys, CardKeys::On(_));
+        let reported = crate::interaction::focus_reported(card, move |focused| {
+            (focused.is_some() != known).then(|| {
+                action(Action::RequestKeyboard(
+                    target,
+                    serial,
+                    focused.map(|_| CardFocus::Control),
+                ))
+            })
+        });
+        crate::interaction::focused_key(reported, move |event| {
+            escape(event, || Action::RefuseRequest(target, serial))
         })
     }
 
@@ -526,6 +562,7 @@ impl<'a> RequestCard<'a> {
                     field,
                     self.answers,
                     self.available,
+                    self.asks_with_keys(),
                 ));
             }
         }
@@ -804,7 +841,7 @@ impl<'a> RequestCard<'a> {
                     .into(),
             );
         }
-        if with_keys.is_some() {
+        if with_keys.is_some() || self.asks_with_keys() {
             // Its room is there with or without keys to name, so the answers
             // don't move under a press that brings the keyboard to them.
             rows.push(
@@ -868,6 +905,11 @@ impl<'a> RequestCard<'a> {
         let from_composer =
             crate::shortcut_hints::fixed_chord(crate::shortcut_hints::ANSWER_REQUEST)
                 .map_or(0.0, |chord| height(&[(chord, KEYS_FROM_COMPOSER)]));
+        if self.asks_with_keys() {
+            return height(&[("Escape", LEAVES_QUESTION)])
+                .max(from_composer)
+                .max(design::LINE_CAPTION);
+        }
         let refuses = refusal(self.request).map(label);
         self.request
             .actions
@@ -903,6 +945,10 @@ impl<'a> RequestCard<'a> {
                     KEYS_FROM_COMPOSER,
                 )]))
             }
+            CardKeys::On(_) if self.asks_with_keys() => Some(crate::interaction::key_hints([(
+                &["Escape"][..],
+                LEAVES_QUESTION,
+            )])),
             // Enter is named by what it does where the keyboard is, which may
             // not be the highlighted answer: that can change by itself, and
             // the keyboard never follows it.
@@ -1015,7 +1061,7 @@ impl Runtime {
         let width = content_width.min(super::super::layout::READING_COLUMN) - 2.0 * step::GAP_M;
         // Several wait in line for the keyboard, the first one first.
         let next = self
-            .request_for_keys()
+            .waiting_for_keys()
             .filter(|_| available)
             .map(|(card, _)| card.serial);
         let mut decides = false;

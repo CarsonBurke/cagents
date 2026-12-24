@@ -30,27 +30,49 @@ pub enum CardFocus {
 }
 
 impl Runtime {
-    /// The first waiting request that keys can answer, and the answer the
-    /// keyboard moves to. A question is a form, with fields of its own.
-    pub(super) fn request_for_keys(&self) -> Option<(&Card, &chat::Choice)> {
+    /// The answer on `card` the keyboard moves to, if keys can answer it.
+    fn answer_for_keys<'a>(&'a self, card: &'a Card) -> Option<&'a chat::Choice> {
+        let request = &*card.request;
+        view::highlighted_answer(
+            request,
+            Some(card),
+            &self.answers,
+            self.denial_notes.contains(&request.id),
+            self.revises(card),
+        )
+        .or_else(|| refusal(request))
+    }
+
+    /// The first waiting request the keyboard can go to from the composer,
+    /// and the control it goes to: an answer, or where a question's form
+    /// begins.
+    pub(super) fn waiting_for_keys(&self) -> Option<(&Card, widget::Id)> {
         self.request_cards
             .in_order()
-            .filter(|card| {
-                card.request.kind != chat::RequestKind::Question
-                    && !self.commands.answering(&card.request.id)
-            })
+            .filter(|card| !self.commands.answering(&card.request.id))
             .find_map(|card| {
-                let request = &*card.request;
-                let answer = view::highlighted_answer(
-                    request,
-                    Some(card),
-                    &self.answers,
-                    self.denial_notes.contains(&request.id),
-                    self.revises(card),
-                )
-                .or_else(|| refusal(request))?;
-                Some((card, answer))
+                let control = if card.request.kind == chat::RequestKind::Question {
+                    view::question_start_id(self.target, &card.request, &self.answers)
+                } else {
+                    let answer = self.answer_for_keys(card)?;
+                    Some(view::card_answer_id(self.target, card.serial, &answer.id))
+                }?;
+                Some((card, control))
             })
+    }
+
+    /// Forgets the card that had the keyboard once it is gone. If it left by
+    /// itself, a key already on its way to it must not send what the composer
+    /// holds, which has the keyboard next.
+    pub(super) fn leave_gone_request(&mut self) {
+        let gone = self
+            .keyboard_card
+            .as_ref()
+            .is_some_and(|(serial, _)| self.request_cards.made(*serial).is_none());
+        if gone {
+            self.keyboard_card = None;
+            self.rest_composer_keys();
+        }
     }
 
     /// What on the card `serial` has the keyboard.
@@ -114,18 +136,15 @@ impl Runtime {
 impl Cagents {
     /// Moves the keyboard from the composer to the first request that waits.
     pub(super) fn focus_request(&self, target: Target) -> Task<Message> {
-        let Some((card, answer)) = self
+        let Some((_, control)) = self
             .chat_runtime(target)
-            .and_then(Runtime::request_for_keys)
+            .and_then(Runtime::waiting_for_keys)
         else {
             return Task::none();
         };
-        workspace_widget::focus_or(
-            view::card_answer_id(target, card.serial, &answer.id),
-            card_control_id(target.card, "chat-composer"),
-        )
-        .map(cosmic::Action::App)
-        .chain(self.show_keyboard())
+        workspace_widget::focus_or(control, card_control_id(target.card, "chat-composer"))
+            .map(cosmic::Action::App)
+            .chain(self.show_keyboard())
     }
 
     /// Shows the answer with the keyboard, for a key that would have given it
@@ -155,7 +174,8 @@ impl Cagents {
     }
 
     /// What Escape does on the card `serial`, if that card is still there:
-    /// closes what is open over it, or else its note, or else refuses.
+    /// closes what is open over it, or else its note, or else refuses. A
+    /// question stays, and the keyboard goes back to the message box.
     pub(super) fn refuse_request(&mut self, target: Target, serial: u64) -> Task<Message> {
         let blocked = self.pane_content_inputs_blocked(target.card);
         let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -176,6 +196,11 @@ impl Cagents {
         let Some(card) = runtime.request_cards.made(serial) else {
             return Task::none();
         };
+        if card.request.kind == chat::RequestKind::Question {
+            runtime.rest_all_keys();
+            return iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
+                .map(cosmic::Action::App);
+        }
         if runtime.commands.answering(&card.request.id) {
             return Task::none();
         }
@@ -683,7 +708,7 @@ mod tests {
         let mut only_allows = approval("two");
         only_allows.actions.truncate(1);
         chat.asks(&[only_allows]);
-        assert!(chat.runtime().request_for_keys().is_none());
+        assert!(chat.runtime().waiting_for_keys().is_none());
     }
 
     #[test]
@@ -775,7 +800,7 @@ mod tests {
         question.kind = chat::RequestKind::Question;
         question.fields.clear();
         chat.asks(&[question]);
-        assert!(chat.runtime().request_for_keys().is_none());
+        assert!(chat.runtime().waiting_for_keys().is_none());
     }
 
     /// A card that took another's place under its ID has answers of its own:
@@ -850,6 +875,72 @@ mod tests {
         assert_eq!(chat.answers(enter(false)), answer("one", chat::DENY));
         chat.does(Action::RefuseRequest(chat.target, chat.serial("one")));
         assert_eq!(chat.answers(enter(false)), answer("two", chat::DENY));
+    }
+
+    fn question(id: &str) -> chat::Request {
+        let mut request = approval(id);
+        request.kind = chat::RequestKind::Question;
+        request.subject = None;
+        request.fields = vec![chat::Field {
+            id: "shape".into(),
+            label: "Shape".into(),
+            description: "Which shape?".into(),
+            choices: ["round", "square"]
+                .map(|id| chat::Choice {
+                    id: id.into(),
+                    label: id.into(),
+                    description: String::new(),
+                })
+                .to_vec(),
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only: false,
+        }];
+        request
+    }
+
+    #[test]
+    fn a_question_takes_the_keyboard_and_gives_it_back_with_escape() {
+        let mut chat = Chat::asked(&[question("one")]);
+        chat.types("Half a message");
+        let start = |chat: &Chat| {
+            let runtime = chat.runtime();
+            view::question_start_id(chat.target, &question("one"), &runtime.answers).unwrap()
+        };
+        let first = start(&chat);
+        let composer = chat.composer();
+        let (asked, focused) = chat.plays(focus(composer.clone()), [keys([shift_tab()])]);
+        assert_eq!(asked, ["FocusRequest"]);
+        assert_eq!(focused, Some(Some(first.clone())));
+
+        let (asked, focused) = chat.plays(Task::none(), [keys([enter(false)])]);
+        assert_eq!(asked, ["Choice"]);
+        assert_eq!(focused, Some(Some(first.clone())), "it stays on the form");
+        assert_eq!(start(&chat), first, "what was chosen");
+
+        let twice = [keys([escape(false)]), keys([escape(false)])];
+        let (asked, focused) = chat.plays(Task::none(), twice);
+        assert_eq!(asked, ["RefuseRequest", "RequestKeyIgnored"]);
+        assert_eq!(focused, Some(Some(composer)));
+        assert_eq!(chat.written(), "Half a message");
+        assert_eq!(chat.runtime().snapshot.requests.len(), 1);
+    }
+
+    /// As when it is answered from a phone while the keyboard is on it.
+    #[test]
+    fn a_card_that_leaves_by_itself_leaves_the_keyboard_in_the_composer() {
+        let mut chat = Chat::asked(&[approval("one")]);
+        chat.types("My next message");
+        let first = chat.app.focus_request(chat.target);
+        let (_, focused) = chat.plays(first, [drawn()]);
+        assert_eq!(focused, Some(Some(chat.answer("one", chat::DENY))));
+
+        chat.asks(&[]);
+        let (asked, focused) = chat.plays(Task::none(), [drawn(), keys([enter(false)])]);
+        assert_eq!(focused, Some(Some(chat.composer())));
+        assert_eq!(asked, ["RequestKeyIgnored"], "an Enter meant for the card");
+        assert_eq!(chat.written(), "My next message");
     }
 
     #[test]
