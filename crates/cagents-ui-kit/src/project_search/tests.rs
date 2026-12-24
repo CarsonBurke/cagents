@@ -430,3 +430,35 @@ fn path_patterns_choose_the_files_and_unsaved_text_is_what_is_searched() {
     );
     assert!(broken.unwrap_err().contains("src/{a"));
 }
+
+/// Files are first asked whether they hold a match at all, which must not
+/// lose one that only a line on its own has.
+#[test]
+fn matches_at_the_edges_of_lines_are_found_among_other_lines() {
+    let fixture = tempfile::tempdir().unwrap();
+    write_fixture(
+        fixture.path(),
+        &[("a.txt", "first\r\n needle, x\nneedle\n\nlast")],
+    );
+    for (query, whole_word, expected) in [
+        ("^needle", false, 1),
+        ("needle$", false, 1),
+        (r"\Aneedle\z", false, 1),
+        ("[^n]needle[^e]", false, 1),
+        ("[^,]$", false, 4),
+        (r"\bneedle\b", false, 2),
+        ("needle", true, 2),
+        (r"\Bx|st\b", false, 2),
+    ] {
+        let options = Options {
+            find: FindOptions {
+                regex: true,
+                whole_word,
+                ..FindOptions::default()
+            },
+            ..Options::default()
+        };
+        let (_, matches) = run(fixture.path(), query, options, Limits::DEFAULT);
+        assert_eq!(matches.len(), expected, "{query}");
+    }
+}

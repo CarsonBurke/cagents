@@ -10396,6 +10396,20 @@ mod repository_clone_navigation {
             assert_eq!(search.query(), "tide");
             assert!(search.found(1).is_some() && search.chose("tide"));
         }
+
+        let task = app.update(Message::FileSearch(from, Action::Open(1)));
+        settle(&mut app, task).await;
+        let editor = app.workspace.focused().unwrap();
+        for action in [
+            palette_ui::Action::OpenGoToLine,
+            palette_ui::Action::Query(":1:3".into()),
+            palette_ui::Action::Submit,
+        ] {
+            let task = app.update(Message::Palette(action));
+            settle(&mut app, task).await;
+        }
+        let shown = repository_runtime(&app, editor);
+        assert_eq!(shown.caret_status().unwrap().label(), "Ln 1, Col 3");
     }
 
     /// Escape goes back to the pane a comparison was opened from, but not

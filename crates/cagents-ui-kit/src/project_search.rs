@@ -153,6 +153,7 @@ fn search_with_limits(
         &escaped
     };
     let pattern = editor_search::pattern(expression, options.find)?;
+    let by_file = !options.find.regex || reads_the_same_across_lines(query);
     let only = path_patterns(&options.only)?;
     let except = path_patterns(&options.except)?;
     let directory = Root::open(root)
@@ -165,6 +166,7 @@ fn search_with_limits(
         buffers,
         cancellation,
         pattern,
+        by_file,
         publish,
         limits,
         rules: Vec::new(),
@@ -194,6 +196,9 @@ struct Search<'a, Publish> {
     buffers: &'a Buffers,
     cancellation: &'a CancellationToken,
     pattern: regex::Regex,
+    /// Whether a file without a match of the pattern in its whole text has
+    /// none in its lines, so most files needn't be read by the line.
+    by_file: bool,
     publish: Publish,
     limits: Limits,
     rules: Vec<IgnoreRules>,
@@ -355,6 +360,9 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
     }
 
     fn scan(&mut self, path: &Path, text: &str) {
+        if self.by_file && !self.pattern.is_match(text) {
+            return;
+        }
         let mut file_matches = 0;
         let mut lines = LineIter::new(text)
             .map(|(range, _)| &text[range])
@@ -404,6 +412,17 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
             before = text;
         }
     }
+}
+
+/// Whether every match of the regular expression `query` in a line is also one
+/// in the text around it. Only what marks where the text begins or ends can
+/// tell a line on its own from one among others.
+fn reads_the_same_across_lines(query: &str) -> bool {
+    // `[^` begins a class of the characters it doesn't list.
+    let query = query.replace("[^", "[");
+    !["^", "$", r"\A", r"\z"]
+        .iter()
+        .any(|edge| query.contains(edge))
 }
 
 /// `patterns` as Git reads the lines of an ignore file: a name matches in any
