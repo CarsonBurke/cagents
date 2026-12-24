@@ -1483,17 +1483,7 @@ fn confirmed(
                         || old && !fresh(snapshot, now) && had_room(&variant, snapshot, now)
                 }
             };
-            evidence
-                && candidate
-                    .registry_key()
-                    .and_then(|key| registry.find(key))
-                    .is_none_or(|registered| {
-                        reading
-                            .entry
-                            .identity
-                            .as_ref()
-                            .is_some_and(|identity| !registered.conflicts_with(identity))
-                    })
+            evidence && registry.takes_work_as(candidate, reading.entry.identity.as_ref())
         })
         .collect()
 }

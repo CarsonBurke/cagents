@@ -441,6 +441,18 @@ impl Registry {
             .find(|account| account.key == key)
     }
 
+    /// Whether new work may move to `account` by who its last reading `reported`
+    /// as signed in. A registered account needs a report, and one that doesn't
+    /// name another login than it was added with.
+    pub fn takes_work_as(&self, account: &Account, reported: Option<&Identity>) -> bool {
+        account
+            .registry_key()
+            .and_then(|key| self.find(key))
+            .is_none_or(|registered| {
+                reported.is_some_and(|identity| !registered.conflicts_with(identity))
+            })
+    }
+
     /// Every account, system accounts first and then registered ones in the
     /// order they were added.
     pub fn accounts(&self, homes: Option<&Homes>) -> Vec<Account> {

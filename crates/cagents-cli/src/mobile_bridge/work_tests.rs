@@ -1937,18 +1937,26 @@ fn options_offer_the_models_of_the_account_a_start_runs_as() {
 /// Where the daemon could start it on one without the model, it isn't.
 #[test]
 fn an_automatic_start_offers_a_model_only_another_account_lists() {
-    use cagents::account::{UsageSnapshot, UsageStatus, observations::Entry};
+    use cagents::account::{Identity, UsageSnapshot, UsageStatus, observations::Entry};
     let mut computer = Computer::new();
     let repository = computer.checkout.repository.clone();
     let channel = computer.channel(&repository, None, false);
     let own = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
-    let (automatic, linked) = two_claude_accounts(own.path(), work.path());
+    let (mut automatic, linked) = two_claude_accounts(own.path(), work.path());
+    let signed_in = |email: &str| Identity {
+        email: Some(email.into()),
+        ..Default::default()
+    };
+    let owner = signed_in("owner@example.com");
+    let key = automatic.registered()[0].key;
+    automatic.observe_identity(key, &owner);
     let system = cagents::account::Account::system(Provider::Claude);
     let now = cagents::chat::now_ms().unwrap();
-    let accounts = |registry: &cagents::account::registry::Registry,
-                    own_listed_at: u64,
-                    status: UsageStatus| {
+    let accounts_as = |registry: &cagents::account::registry::Registry,
+                       own_listed_at: u64,
+                       status: UsageStatus,
+                       identity: Option<Identity>| {
         let list = |models: serde_json::Value, at: u64| json!({"models": models, "observed_at": at, "probed": true});
         let mut accounts = claude_accounts(registry, own.path(), json!([]));
         accounts["cache_keys"] = json!(
@@ -1957,7 +1965,7 @@ fn an_automatic_start_offers_a_model_only_another_account_lists() {
                 .collect::<std::collections::BTreeMap<_, _>>()
         );
         accounts["entries"] = json!({"work": Entry {
-            identity: None,
+            identity,
             snapshot: UsageSnapshot {
                 ordinary_usage_allowed: Some(true),
                 ..UsageSnapshot::state(status, "", now)
@@ -1972,6 +1980,11 @@ fn an_automatic_start_offers_a_model_only_another_account_lists() {
             ]), now),
         });
         accounts
+    };
+    let accounts = |registry: &cagents::account::registry::Registry,
+                    own_listed_at: u64,
+                    status: UsageStatus| {
+        accounts_as(registry, own_listed_at, status, Some(owner.clone()))
     };
     let offered = |computer: &Computer| {
         let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
@@ -2023,6 +2036,11 @@ fn an_automatic_start_offers_a_model_only_another_account_lists() {
     // Nor does it start work on another account without knowing its usage.
     computer.accounts = accounts(&automatic, now, UsageStatus::Unavailable);
     assert_eq!(offered(&computer), [opus.clone()]);
+    // Nor where nobody, or another login than its own, is signed in there.
+    for identity in [None, Some(signed_in("someone.else@example.com"))] {
+        computer.accounts = accounts_as(&automatic, now, UsageStatus::Ok, identity);
+        assert_eq!(offered(&computer), [opus.clone()]);
+    }
     // Nor does work leave the person's default for a model.
     let mut chosen = automatic.clone();
     chosen.set_default(&system);

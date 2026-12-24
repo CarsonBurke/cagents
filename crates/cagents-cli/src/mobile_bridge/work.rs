@@ -899,17 +899,18 @@ impl Accounts {
             })
             .map(|account| self.account_catalogs.get(&account.id()))
             .collect();
-        // Work goes to another account only while that is known to have usage.
+        // Work goes to another account only while that is known to have usage
+        // and to be signed in as the login it was added with.
         let listers = accounts
             .iter()
             .skip(1)
-            .map(Account::id)
-            .filter(|id| {
-                self.entries
-                    .get(id)
-                    .is_some_and(|entry| routing::available(&entry.snapshot, now))
+            .filter(|account| {
+                self.entries.get(&account.id()).is_some_and(|entry| {
+                    routing::available(&entry.snapshot, now)
+                        && registry.takes_work_as(account, entry.identity.as_ref())
+                })
             })
-            .filter_map(|id| self.account_catalogs.get(&id));
+            .filter_map(|account| self.account_catalogs.get(&account.id()));
         for list in listers {
             for model in &list.models {
                 // The daemon passes over an account only where its recent list
