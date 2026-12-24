@@ -265,12 +265,18 @@ fn without_controls(text: &str) -> String {
     result
 }
 
+/// Whether `character` draws nothing but a gap: whitespace, or Braille's
+/// empty pattern.
+pub fn is_blank(character: char) -> bool {
+    character.is_whitespace() || character == '\u{2800}'
+}
+
 fn bounded_words(text: &str, limit: usize) -> String {
     let mut result = String::new();
     let mut count = 0;
     let mut pending_space = false;
     for character in text.chars() {
-        if character.is_whitespace() {
+        if is_blank(character) {
             pending_space = !result.is_empty();
             continue;
         }

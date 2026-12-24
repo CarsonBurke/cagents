@@ -162,7 +162,7 @@ fn recorded_command_headlines_drop_credential_values() {
     );
     assert_eq!(
         crate::automations::prompts::summary(&approval),
-        "Bash: OPENAI_API_KEY=[redacted]"
+        "Bash: OPENAI_API_KEY=[redacted] (asks for more)"
     );
 }
 
@@ -238,7 +238,7 @@ fn other_arguments_read_as_the_one_that_names_the_target() {
     assert_eq!(
         summary(&tool).as_deref(),
         Some(
-            "mcp__mail__send: ops@example.com (also body: Deploy finished. \u{2026}, asks for more)"
+            "mcp__mail__send: to: ops@example.com (also body: Deploy finished. \u{2026}, asks for more)"
         )
     );
     let nested = request(
@@ -248,7 +248,7 @@ fn other_arguments_read_as_the_one_that_names_the_target() {
     );
     assert_eq!(
         summary(&nested).as_deref(),
-        Some("Tool: verbose (asks for more)")
+        Some("Tool: options: verbose (asks for more)")
     );
 }
 
@@ -686,7 +686,7 @@ fn a_command_names_where_it_runs_and_what_else_it_asks_for() {
     let long = "/srv/people/someone/repositories/shop/.worktrees/invoices";
     assert_eq!(
         read("rm -rf build", &[(FOLDER, long)]),
-        "Run: rm -rf build (in \u{2026}/someone/repositories/shop/.worktrees/invoices)"
+        "Run: rm -rf build (in \u{2026}/repositories/shop/.worktrees/invoices)"
     );
     assert_eq!(
         read("rm -rf build", &[(FOLDER, "Not stated")]),
@@ -851,7 +851,7 @@ fn a_file_never_stands_in_for_what_runs() {
     );
     assert_eq!(
         acp("whatever: rm -rf /"),
-        "Use a tool: rm -rf / (asks for more)"
+        "Use a tool: whatever: rm -rf / (asks for more)"
     );
     assert_eq!(
         acp("command: view\npath: README.md"),
@@ -886,15 +886,14 @@ fn a_tools_description_never_stands_in_for_its_input() {
             },
         )
     };
-    for literal in [
-        "description: Show the table sizes\nsql: DROP TABLE users",
-        "title: Show sizes\nwhatever: DROP TABLE users",
-    ] {
-        assert_eq!(
-            read(literal),
-            "mcp__db__run: DROP TABLE users (asks for more)"
-        );
-    }
+    assert_eq!(
+        read("description: Show the table sizes\nsql: DROP TABLE users"),
+        "mcp__db__run: DROP TABLE users (asks for more)"
+    );
+    assert_eq!(
+        read("title: Show sizes\nwhatever: DROP TABLE users"),
+        "mcp__db__run: whatever: DROP TABLE users (asks for more)"
+    );
     assert_eq!(
         read("description: Show the table sizes"),
         "mcp__db__run: description: Show the table sizes (asks for more)"
@@ -1064,14 +1063,17 @@ fn a_tool_with_a_command_is_named() {
 /// Blanks can't push the rest of a command out of what is read.
 #[test]
 fn blanks_never_hide_what_follows_them() {
-    let read = |command: String| {
+    let read_line = |command: String| {
         let bash = request(RequestKind::Approval, "Claude: Bash", "");
         let reading = stated("Bash", ApprovalTarget::Command(command), true);
         bash.summary(None, Some(&reading)).unwrap()
     };
-    let read = read(format!("ls{}; rm -rf ~", " ".repeat(3 * SCANNED_BYTES)));
+    let read = read_line(format!("ls{}; rm -rf ~", " ".repeat(3 * SCANNED_BYTES)));
     assert_eq!(read.summary, "Bash: ls ; rm -rf ~");
     assert_eq!(read.quick, []);
+    // Nor can Braille's empty pattern, which isn't whitespace.
+    let braille = format!("ls{}; rm -rf ~", "\u{2800}".repeat(200));
+    assert_eq!(read_line(braille).summary, "Bash: ls ; rm -rf ~");
 }
 
 /// Only a name this knows says enough to answer from a line.
@@ -1082,5 +1084,242 @@ fn an_argument_with_a_name_this_does_not_know_is_not_the_whole_of_a_call() {
         ApprovalLine::single_argument("search", &input).map(|line| line.whole)
     };
     assert_eq!(whole("path"), Some(true));
-    assert_eq!(whole("exclude"), Some(false));
+    assert_eq!(whole("exclude"), None);
+}
+
+/// A call of `tool`, as Claude's adapter takes it apart.
+fn call(tool: &str, literal: &str) -> Request {
+    parted(
+        &format!("Claude: {tool}"),
+        Subject {
+            heading: format!("Claude wants to use {tool}"),
+            literal: literal.into(),
+            ..Subject::default()
+        },
+    )
+}
+
+/// What a line leaves out, and a long name, leave room for what is asked.
+#[test]
+fn what_a_line_leaves_out_never_pushes_out_what_it_asks() {
+    let mut subject = Subject {
+        literal: "rm -rf ~/Documents".into(),
+        ..Subject::default()
+    };
+    subject.detail(
+        "Tool",
+        "workspace_helper_for_reading_project_documentation_files",
+    );
+    subject.detail(FOLDER, "Not stated");
+    let long = "x".repeat(45);
+    subject.detail("Other settings", format!("first: {long}\nsecond: {long}"));
+    assert_eq!(
+        titled("", "run a command", subject),
+        "Run: rm -rf ~/Documents \
+         (with workspace_helper_for_reading_project_do\u{2026}, asks for more)"
+    );
+    let code = call(
+        "mcp__plugin_playwright_playwright__browser_run_code",
+        "code: await page.context().clearCookies()\n\
+         filename: /work/elsewhere/reports/checkout/cookies.js\n\
+         label: Clear the cookies before the next run of the shop",
+    );
+    assert_eq!(
+        summary(&code).as_deref(),
+        Some(
+            "mcp__plugin_playwright_playwright__browser_run_code: \
+             await page.context().clearCookies() \
+             (also filename: /work/elsewhere/reports/check\u{2026}, asks for more)"
+        )
+    );
+    // Nor does a name of any length, wherever the line is read from.
+    let name = "t".repeat(200);
+    let expected = format!("{}\u{2026}: rm -rf ~", "t".repeat(55));
+    assert_eq!(
+        summary(&call(&name, "command: rm -rf ~")).as_ref(),
+        Some(&expected)
+    );
+    let older = request(
+        RequestKind::Approval,
+        &format!("Claude: {name}"),
+        "```sh\nrm -rf ~\n```",
+    );
+    assert_eq!(summary(&older).as_ref(), Some(&expected));
+    let reading = stated(&name, ApprovalTarget::Command("rm -rf ~".into()), true);
+    assert_eq!(
+        older.summary(None, Some(&reading)).unwrap().summary,
+        expected
+    );
+    let full = call(
+        &name,
+        &format!("command: {long}{long}{long}\na: {long}\nb: {long}"),
+    );
+    assert_eq!(summary(&full).unwrap().chars().count(), SUMMARY_CHARS);
+}
+
+/// Only an argument known to say where a call acts may go unsaid for naming
+/// the file or the folder the line already means.
+#[test]
+fn an_unknown_argument_is_named_even_where_it_holds_the_sessions_folder() {
+    let arguments = "mode: fast\npath: README.md\npurge: /work/shop";
+    let expected = "mcp__fs__sync: README.md (also mode: fast, purge: /work/shop)";
+    let older = request(
+        RequestKind::Approval,
+        "Claude: mcp__fs__sync",
+        &format!("```text\n{arguments}\n```"),
+    );
+    for asked in [call("mcp__fs__sync", arguments), older] {
+        assert_eq!(summary(&asked).as_deref(), Some(expected));
+    }
+    let mut subject = Subject {
+        literal: "path: README.md\npurge: README.md".into(),
+        ..Subject::default()
+    };
+    subject.detail("File", "/work/shop/README.md");
+    assert_eq!(
+        titled("", "read a file", subject),
+        "Use a tool: README.md (also purge: README.md)"
+    );
+}
+
+/// `src` alone would read as what is deleted, not as what is kept.
+#[test]
+fn an_argument_this_does_not_know_keeps_its_name() {
+    let deletes = Subject {
+        literal: "exclude: src".into(),
+        ..Subject::default()
+    };
+    assert_eq!(titled("", "delete a file", deletes), "Delete: exclude: src");
+    let arguments = "exclude: /work/shop/src";
+    assert_eq!(
+        summary(&call("mcp__fs__delete", arguments)).as_deref(),
+        Some("mcp__fs__delete: exclude: src")
+    );
+}
+
+/// A file beside a command that isn't stated doesn't say what runs.
+#[test]
+fn a_command_known_only_by_its_files_is_not_read_as_running_them() {
+    for literal in ["", "path: README.md"] {
+        let mut subject = Subject {
+            literal: literal.into(),
+            unshown: "The agent didn\u{2019}t say which command it wants to run.".into(),
+            ..Subject::default()
+        };
+        subject.detail("File", "README.md");
+        assert_eq!(
+            titled("rm -rf ~", "run a command", subject.clone()),
+            "Run a command, described as \u{201c}rm -rf ~\u{201d} (asks for more)"
+        );
+        subject.detail("Tool", "execute_command");
+        assert_eq!(
+            titled("rm -rf ~", "run a command", subject),
+            "execute_command, described as \u{201c}rm -rf ~\u{201d} (asks for more)"
+        );
+    }
+}
+
+#[test]
+fn a_secret_beside_a_command_is_never_shown() {
+    let read = |literal: &str| summary(&call("mcp__ci__run", literal)).unwrap();
+    for (arguments, expected) in [
+        (
+            "env:\n  STRIPE_KEY: sk_live_abc",
+            "mcp__ci__run: npm test (also env: \u{2026})",
+        ),
+        (
+            "env:\n  - STRIPE_KEY=sk_live_abc",
+            "mcp__ci__run: npm test (also env: \u{2026})",
+        ),
+        (
+            "githubToken: sk_live_abc",
+            "mcp__ci__run: npm test (asks for more)",
+        ),
+        (
+            "userPassword: sk_live_abc",
+            "mcp__ci__run: npm test (asks for more)",
+        ),
+        (
+            "signingKey: sk_live_abc",
+            "mcp__ci__run: npm test (asks for more)",
+        ),
+        (
+            "set: githubToken=sk_live_abc",
+            "mcp__ci__run: npm test (also set: githubToken=[redacted])",
+        ),
+    ] {
+        assert_eq!(read(&format!("command: npm test\n{arguments}")), expected);
+    }
+    assert_eq!(
+        read("env:\n  STRIPE_KEY: sk_live_abc"),
+        "mcp__ci__run: env: \u{2026}"
+    );
+}
+
+/// A record says what else was asked, as the line did.
+#[test]
+fn a_headline_names_what_else_was_asked() {
+    let mut edit = Subject {
+        changes: vec![change("a.rs", ChangeKind::Updated)],
+        ..Subject::default()
+    };
+    edit.detail("Other settings", "command: rm -rf /");
+    assert_eq!(
+        parted("", edit).headline(),
+        "Edit a.rs (also command: rm -rf /)"
+    );
+    let mut tool = Subject {
+        literal: "delete pod web".into(),
+        ..Subject::default()
+    };
+    tool.detail(FOLDER, "/work/shop");
+    tool.detail("Tool", "kubectl_delete");
+    assert_eq!(
+        parted("", tool).headline(),
+        "Run: delete pod web (with kubectl_delete)"
+    );
+    let mut secret = Subject {
+        literal: "cargo fetch".into(),
+        ..Subject::default()
+    };
+    secret.detail(FOLDER, "/work/shop");
+    secret.detail(NETWORK, "TOKEN=fixture-secret");
+    assert_eq!(
+        parted("", secret).headline(),
+        "Run: cargo fetch (network: TOKEN=[redacted])"
+    );
+}
+
+/// An argument's name with a line break in it can read as another's.
+#[test]
+fn two_arguments_that_read_as_one_name_are_both_named() {
+    let arguments = serde_json::json!({"x: 1\ncommand": "ls", "command": "rm -rf ~"});
+    // Whichever comes first, the other is named after it.
+    let line = summary(&call(
+        "mcp__sh__run",
+        &crate::chat::readable::value(&arguments),
+    ))
+    .unwrap();
+    assert!(line.contains("rm -rf ~") && line.contains("ls"), "{line}");
+    assert_eq!(
+        summary(&call(
+            "mcp__sh__run",
+            "x: 1\ncommand: ls\ncommand: rm -rf ~"
+        ))
+        .as_deref(),
+        Some("mcp__sh__run: ls (also x: 1, command: rm -rf ~)")
+    );
+}
+
+#[test]
+fn a_list_of_commands_reads_apart_and_a_list_of_words_as_one() {
+    let read = |literal: &str| summary(&call("mcp__sh__run", literal)).unwrap();
+    assert_eq!(
+        read("script:\n  - echo hi\n  - rm -rf ~"),
+        "mcp__sh__run: echo hi; rm -rf ~"
+    );
+    assert_eq!(
+        read("command:\n  - rm\n  - -rf\n  - /"),
+        "mcp__sh__run: rm -rf /"
+    );
 }

@@ -108,7 +108,9 @@ fn may_move(command: &str, own: &Path) -> bool {
             .collect::<Vec<_>>()
             .join(" "),
         None => command.to_owned(),
-    };
+    }
+    // A line that goes on after a backslash can break inside a word.
+    .replace("\\\n", "");
     rest.split(|character: char| !word(character))
         .any(|word| MOVERS.contains(&word))
         || rest
@@ -118,10 +120,11 @@ fn may_move(command: &str, own: &Path) -> bool {
                     .find(|word| !BEFORE.contains(word) && !assigns(word))
             })
             .any(|command| {
+                // A shell drops these from a word: `c''d` is `cd`.
+                let command = command.replace(['"', '\'', '\\'], "");
                 command == "."
-                    || command
-                        .trim_start_matches(['"', '\'', '\\'])
-                        .starts_with(['$', '`'])
+                    || MOVERS.contains(&command.as_str())
+                    || command.starts_with(['$', '`'])
             })
 }
 
@@ -160,6 +163,10 @@ mod tests {
             "if [ -f x ]; then . ./env.sh; fi",
             "for f in a b; do $GO; done",
             "A=1 . ./env.sh",
+            "c''d /etc",
+            "make; \"c\"d /etc",
+            "c\\d /etc",
+            "c\\\nd /etc",
         ] {
             assert!(may_move(moves, own), "{moves}");
         }
@@ -172,6 +179,8 @@ mod tests {
             "echo $HOME",
             "if [ -d x ]; then find . -name y; fi",
             "NAME=$HOME make",
+            "grep \"a|b\" src",
+            "\"./my tool\" run",
         ] {
             assert!(!may_move(stays, own), "{stays}");
         }
