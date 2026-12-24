@@ -304,9 +304,11 @@ fn a_connection_opened_ahead_doesnt_open_a_page_unasked() {
     // Time for the connection, which nothing reports.
     std::thread::sleep(Duration::from_secs(1));
     go(&host, other.url());
+    let mut slipped = false;
     let dialog = host.until(|event| match event {
         Event::Document { unverified, .. } => {
             assert!(unverified, "it opened unmarked");
+            slipped = true;
             None
         }
         Event::Dialog {
@@ -315,6 +317,7 @@ fn a_connection_opened_ahead_doesnt_open_a_page_unasked() {
         } => Some(dialog.clone()),
         _ => None,
     });
+    assert!(slipped, "no connection was opened ahead");
     assert_eq!(dialog.kind, UNKNOWN);
     answer(&host, &dialog, true);
     assert!(opened(&host, "secret"));

@@ -58,6 +58,8 @@ pub struct Exceptions {
     accepted: HashMap<String, HashSet<Vec<u8>>>,
     /// The certificate Chromium has an exception of its own for, by name.
     recorded: HashMap<String, Vec<u8>>,
+    /// Where a page was loaded again to ask, and nothing has asked since.
+    again: HashSet<Place>,
 }
 
 impl Exceptions {
@@ -116,6 +118,18 @@ impl Exceptions {
                 .accepted
                 .get(&place.host)
                 .is_some_and(|accepted| accepted.contains(certificate))
+    }
+
+    /// Whether the page at `place`, which [`Self::slipped`], is to load again
+    /// to ask. It isn't once that asked nothing, as it won't when the
+    /// certificate has come to be trusted since it was accepted elsewhere.
+    pub fn ask_again(&mut self, place: &Place) -> bool {
+        self.again.insert(place.clone())
+    }
+
+    /// Chromium asks about the certificate of the server at `place`.
+    pub fn asks(&mut self, place: &Place) {
+        self.again.remove(place);
     }
 
     /// Whether Chromium has any exception on record.
@@ -216,5 +230,12 @@ mod tests {
         assert!(exceptions.slipped(&one, b"first"));
         // One that was never accepted was verified, or it wouldn't open.
         assert!(!exceptions.slipped(&other, b"third"));
+
+        // It asks again once, until something has asked.
+        assert!(exceptions.ask_again(&other));
+        assert!(!exceptions.ask_again(&other));
+        assert!(exceptions.ask_again(&one));
+        exceptions.asks(&other);
+        assert!(exceptions.ask_again(&other));
     }
 }

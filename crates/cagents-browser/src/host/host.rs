@@ -1727,6 +1727,7 @@ pub fn certificate_refused(
     if !persons {
         return false;
     }
+    exceptions().asks(&place);
     if exceptions().allows(&place, &certificate) {
         let_stand(place, certificate, callback);
         return true;
@@ -1797,6 +1798,9 @@ pub fn unverified(pane: PaneId, browser: &Browser) -> bool {
     if !exceptions().slipped(&place, &certificate) {
         return exceptions().allows(&place, &certificate);
     }
+    if !exceptions().ask_again(&place) {
+        return true;
+    }
     eprintln!("cagents-browser: pane {pane:?} loads again to ask about its certificate");
     clear_exceptions();
     // A connection that is already open asks about nothing.
@@ -1812,14 +1816,19 @@ wrap_completion_callback! {
         url: String,
     }
 
-    // Loads `url` again, if it is still the page `browser` shows.
+    // Loads `url` again, if `browser` still shows it and is going nowhere else.
     impl CompletionCallback {
         fn on_complete(&self) {
             let shows = self
                 .browser
                 .main_frame()
                 .is_some_and(|frame| CefString::from(&frame.url()).to_string() == self.url);
-            if shows {
+            let stays = self
+                .browser
+                .host()
+                .and_then(|host| host.visible_navigation_entry())
+                .is_some_and(|entry| CefString::from(&entry.url()).to_string() == self.url);
+            if shows && stays {
                 self.browser.reload_ignore_cache();
             }
         }

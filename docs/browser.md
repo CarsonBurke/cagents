@@ -316,15 +316,18 @@ Chromium's subprocesses.
   and in the profile, so the host keeps the list that decides. It clears
   Chromium's when it starts and ends, and before a page opens on another port,
   and refuses what a page loads from a port that wasn't allowed. It can't see
-  WebSockets or a service worker's requests: those reach another port of the
-  same name if it has the very certificate the person accepted. A connection
-  opened ahead of a page can carry such a certificate past the question too:
-  the host notices as the page opens, marks it, and loads it again on a new
-  connection to ask. Chromium's record holds one certificate for each name, so
-  of two servers with the same name and different certificates only the one
-  opened last can be reached anew: the other's page needs a reload before it
-  loads more, and neither page can load from the other's server. Names of
-  their own, such as `app.localhost` and `api.localhost`, keep them apart.
+  WebSockets: those reach another port of the same name if it has the very
+  certificate the person accepted. A service worker's own requests to such a
+  server are refused by Chromium, whatever the person answered. A page can
+  still open unasked over a connection that was already there, and has then run
+  its scripts. The host notices, marks it, and loads it again to ask, for which
+  it closes every connection of the person's profile, other panes' too.
+  Chromium's record holds one certificate for each name, so of two servers with
+  the same name and different certificates only the one opened last can be
+  reached anew. The other's page has to be reloaded before it loads more, once
+  the connections it had have closed, and neither page can load from the
+  other's server. Names of their own, such as `app.localhost` and
+  `api.localhost`, keep them apart.
 - Chromium downloads a file in the person's pane itself, so the page's
   cookies, redirects and form posts apply. The host tells the UI the file's
   suggested name and size, then waits. The UI makes a private directory in
