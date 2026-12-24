@@ -39964,6 +39964,12 @@ fn a_waiting_queue_comes_back_through_shared_startup() {
         assert_eq!(runtime.unsent_text().trim_end(), "still writing");
         assert!(runtime.commands.in_flight().is_none(), "the turn runs");
         assert_eq!(next.persistent_workspace().chat_update_held[&card], held);
+        if listed == Listed::Reissued {
+            // This answer doesn't prove the reissued process is the same
+            // conversation, so the queue stays where it is.
+            assert!(chat_runtime(&next, card).handle().is_none());
+            continue;
+        }
 
         show_said(&mut next, card, &[("u-1", "Start")], |_| {});
         drop(next.dispatch_queued(target));
