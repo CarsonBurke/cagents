@@ -617,49 +617,42 @@ impl SourceControlModel {
 
     /// Where `path` sits among the files `scope` lists, in the panel's own
     /// order; `None` when that list isn't loaded.
-    pub fn review_position(&self, scope: &ReviewScope, path: &RepoPath) -> Option<ReviewPosition> {
-        let file = |entry: &crate::repository::DiffEntry| ReviewFile {
-            path: entry.path.clone(),
-            old_path: entry.old_path.clone(),
-        };
-        let (files, at): (Vec<ReviewFile>, _) = match scope {
-            ReviewScope::Changes(area) => {
-                let listed: Vec<&ChangeRow> = self.group(*area)?.listed().collect();
-                let paths: Vec<&RepoPath> = listed.iter().map(|row| &row.entry.path).collect();
-                let at = tree_position(&paths, path);
-                (
-                    listed
-                        .iter()
-                        .map(|row| ReviewFile {
-                            path: row.entry.path.clone(),
-                            old_path: row.entry.old_path.clone(),
-                        })
-                        .collect(),
-                    at,
-                )
-            }
+    pub fn review_position(
+        &self,
+        scope: &ReviewScope,
+        path: &RepoPath,
+    ) -> Option<ReviewPosition<'_>> {
+        let files: Vec<ReviewEntry<'_>> = match scope {
+            ReviewScope::Changes(area) => self
+                .group(*area)?
+                .listed()
+                .map(|row| ReviewEntry::from(&row.entry))
+                .collect(),
             ReviewScope::Branch => {
                 let BranchChanges::Ready(branch) = &self.branch_changes else {
                     return None;
                 };
-                let listed: Vec<&BranchChangeRow> = branch.listed().collect();
-                let paths: Vec<&RepoPath> = listed.iter().map(|row| &row.entry.path).collect();
-                let at = tree_position(&paths, path);
-                (listed.iter().map(|row| file(&row.entry)).collect(), at)
+                branch
+                    .listed()
+                    .map(|row| ReviewEntry::from(&row.entry))
+                    .collect()
             }
             ReviewScope::Commit(oid) => {
                 let changes = self
                     .commit_changes
                     .as_ref()
                     .filter(|changes| changes.commit.oid == *oid)?;
-                let entries = changes.result.as_ref()?.as_ref().ok()?;
-                // A commit's files are listed as Git gave them, and a
-                // commit never loses one.
-                let at = entries
-                    .iter()
-                    .position(|entry| entry.path == *path)
-                    .ok_or(0);
-                (entries.iter().map(file).collect(), at)
+                let files = changes.result.as_ref()?.as_ref().ok()?;
+                files.iter().map(ReviewEntry::from).collect()
+            }
+        };
+        let at = match scope {
+            // A commit's files are listed as Git gave them, and a commit
+            // never loses one.
+            ReviewScope::Commit(_) => files.iter().position(|entry| entry.path == path).ok_or(0),
+            ReviewScope::Changes(_) | ReviewScope::Branch => {
+                let paths: Vec<&RepoPath> = files.iter().map(|entry| entry.path).collect();
+                tree_position(&paths, path)
             }
         };
         Some(ReviewPosition { files, at })

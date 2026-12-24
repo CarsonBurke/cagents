@@ -207,6 +207,22 @@ struct ManagedActivation {
     session: crate::agent_execution::HostedSession,
 }
 
+impl ManagedActivation {
+    /// The session the daemon knows this agent by, which a pane reading a
+    /// finished run's transcript no longer names.
+    fn owner(&self) -> &crate::agent_execution::HostedSession {
+        use crate::agent_execution::HostedSession;
+        match (&self.session, &self.agent.session) {
+            (HostedSession::Chat(reader), Some(original))
+                if crate::workspace_model::views::reads_finished_run(&self.agent, reader) =>
+            {
+                original
+            }
+            _ => &self.session,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pending {
     presence: Option<Presence>,
@@ -1770,7 +1786,7 @@ impl Cagents {
             )
             && let Some(open) = self.open_automation_pane_before(
                 CardId::from_uuid(activation.agent.id.as_uuid()),
-                activation.session.clone(),
+                activation.owner().clone(),
                 super::automation_pane::Interaction::Notification(
                     self.notification_ui.activation_generation,
                 ),
