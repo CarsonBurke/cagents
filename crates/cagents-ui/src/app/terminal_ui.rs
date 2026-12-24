@@ -32,7 +32,7 @@ pub enum Action {
         intent: Intent,
     },
     /// A selection was finished: its text goes to the primary selection.
-    Selected(CardId, crate::terminal::SearchMatch),
+    Selected(CardId, Option<crate::terminal::SearchMatch>),
     PasteClipboard(CardId),
     Paste(CardId, String),
     ConfirmPaste(CardId, bool),
@@ -862,8 +862,6 @@ pub(super) struct Find {
     pub select_all_request: u64,
     pub selection_reset: u64,
     pub pending_copy: Option<PendingCopy>,
-    /// The latest finished selection the terminal was asked the text of.
-    pub pending_primary: Option<uuid::Uuid>,
     searched_content: Option<SearchContent>,
     refresh_generation: u64,
     refresh_pending: Option<u64>,
@@ -945,9 +943,21 @@ pub(super) struct State {
     pub(super) paste: Option<(CardId, String)>,
     pub(super) paste_input: Option<PendingInput>,
     pub(super) transfers: HashMap<uuid::Uuid, terminal_transfer::Transfer>,
+    /// The finished selections whose text terminals were asked for, and the one
+    /// of them that no later selection in any terminal replaced.
+    primary_requests: std::collections::HashSet<uuid::Uuid>,
+    primary: Option<uuid::Uuid>,
 }
 
 impl State {
+    /// Takes `request` if it asked for a selection's text, and says whether
+    /// that is still the latest selection.
+    pub(super) fn take_primary(&mut self, request: uuid::Uuid) -> Option<bool> {
+        self.primary_requests
+            .remove(&request)
+            .then(|| self.primary.take_if(|latest| *latest == request).is_some())
+    }
+
     pub(super) fn set_review_owner(
         &mut self,
         owner: Option<CardId>,
@@ -1351,13 +1361,16 @@ impl Cagents {
                 return Task::none();
             }
             Action::Selected(_, selection) => {
+                self.terminal_ui.primary = None;
                 let request = uuid::Uuid::new_v4();
                 // Nobody asked for a copy, so one that can't be had is not
                 // reported.
-                find.pending_primary = handle
-                    .copy_selection(request, selection)
-                    .is_ok()
-                    .then_some(request);
+                if let Some(selection) = selection
+                    && handle.copy_selection(request, selection).is_ok()
+                {
+                    self.terminal_ui.primary = Some(request);
+                    self.terminal_ui.primary_requests.insert(request);
+                }
                 return Task::none();
             }
             Action::PasteClipboard(_) => {
@@ -1487,7 +1500,6 @@ impl Cagents {
         find.matches = Arc::default();
         find.selected = 0;
         find.pending_copy = None;
-        find.pending_primary = None;
         if find.open
             && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card)
         {

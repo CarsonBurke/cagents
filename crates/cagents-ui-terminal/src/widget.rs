@@ -745,20 +745,58 @@ enum SelectionMode {
     Line,
 }
 
+impl SelectionMode {
+    /// What the pointer takes at `cell`.
+    fn takes(self, cell: SelectionCell, grid: SelectionGrid<'_>) -> SelectionSpan {
+        match self {
+            Self::Character => (cell, cell),
+            Self::Word => grid.word_bounds(cell),
+            Self::Line => (
+                SelectionCell {
+                    row: grid.line_start(cell.row),
+                    column: 0,
+                },
+                SelectionCell {
+                    row: grid.line_end(cell.row),
+                    column: grid.columns.saturating_sub(1),
+                },
+            ),
+        }
+    }
+}
+
+/// Cells from the first to the last, inclusive, in reading order.
+type SelectionSpan = (SelectionCell, SelectionCell);
+
+/// Each end is the cell, word or line the pointer took there, found while its
+/// rows were in view: a drag past an edge scrolls the first out of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Selection {
-    anchor: SelectionCell,
-    head: SelectionCell,
+    anchor: SelectionSpan,
+    head: SelectionSpan,
     mode: SelectionMode,
 }
 
 impl Selection {
-    fn new(cell: SelectionCell, mode: SelectionMode) -> Self {
+    fn new(cell: SelectionCell, mode: SelectionMode, grid: SelectionGrid<'_>) -> Self {
+        let taken = mode.takes(cell, grid);
         Self {
-            anchor: cell,
-            head: cell,
+            anchor: taken,
+            head: taken,
             mode,
         }
+    }
+
+    fn extended_to(self, cell: SelectionCell, grid: SelectionGrid<'_>) -> Self {
+        Self {
+            head: self.mode.takes(cell, grid),
+            ..self
+        }
+    }
+
+    /// Whether it is one cell, which is a click rather than a selection.
+    fn is_click(self) -> bool {
+        self.mode == SelectionMode::Character && self.anchor == self.head
     }
 
     /// What is left of the selection once the first `pruned` rows of the
@@ -768,43 +806,20 @@ impl Selection {
             row: pruned,
             column: 0,
         };
-        (self.anchor.row.max(self.head.row) >= pruned).then(|| Self {
-            anchor: self.anchor.max(first),
-            head: self.head.max(first),
+        let kept = |(start, end): SelectionSpan| (start.max(first), end.max(first));
+        (self.span().1.row >= pruned).then(|| Self {
+            anchor: kept(self.anchor),
+            head: kept(self.head),
             mode: self.mode,
         })
     }
 
-    /// The first and last cell the selection covers, inclusive, in reading
-    /// order.
-    ///
-    /// Both ends are expanded against the live grid rather than stored
-    /// expanded, so a drag that began on a double click keeps snapping to
-    /// whole words as it grows.
-    fn span(self, grid: SelectionGrid<'_>) -> (SelectionCell, SelectionCell) {
-        let (mut start, mut end) = if self.anchor <= self.head {
-            (self.anchor, self.head)
-        } else {
-            (self.head, self.anchor)
-        };
-        match self.mode {
-            SelectionMode::Character => {}
-            SelectionMode::Word => {
-                start = grid.word_bounds(start).0;
-                end = grid.word_bounds(end).1;
-            }
-            SelectionMode::Line => {
-                start = SelectionCell {
-                    row: grid.line_start(start.row),
-                    column: 0,
-                };
-                end = SelectionCell {
-                    row: grid.line_end(end.row),
-                    column: grid.columns.saturating_sub(1),
-                };
-            }
-        }
-        (start, end)
+    /// Everything the selection covers.
+    fn span(self) -> SelectionSpan {
+        (
+            self.anchor.0.min(self.head.0),
+            self.anchor.1.max(self.head.1),
+        )
     }
 }
 
@@ -1334,6 +1349,7 @@ impl WidgetState {
                     mouse::click::Kind::Double => SelectionMode::Word,
                     mouse::click::Kind::Triple => SelectionMode::Line,
                 },
+                grid,
             )
         });
         self.selection_click =
@@ -1346,7 +1362,12 @@ impl WidgetState {
 
     /// Moves the end of the selection, or of one from the last click, to a
     /// Shift+click. A second click in the same place selects a word instead.
-    fn extend_to_click(&mut self, cell: SelectionCell, position: Point) -> bool {
+    fn extend_to_click(
+        &mut self,
+        grid: SelectionGrid<'_>,
+        cell: SelectionCell,
+        position: Point,
+    ) -> bool {
         let click = mouse::Click::new(position, IcedMouseButton::Left, self.last_click);
         let Some(from) = self.selection.or(self.click_anchor) else {
             return false;
@@ -1354,7 +1375,7 @@ impl WidgetState {
         if click.kind() != mouse::click::Kind::Single {
             return false;
         }
-        self.selection = Some(Selection { head: cell, ..from });
+        self.selection = Some(from.extended_to(cell, grid));
         self.selection_click = None;
         self.last_click = Some(click);
         self.selecting = true;
@@ -1371,10 +1392,10 @@ impl WidgetState {
         self.edge_drag = None;
     }
 
-    fn extend_selection(&mut self, cell: SelectionCell) {
+    fn extend_selection(&mut self, grid: SelectionGrid<'_>, cell: SelectionCell) {
         self.selection_click = None;
         if let Some(selection) = &mut self.selection {
-            selection.head = cell;
+            *selection = selection.extended_to(cell, grid);
         }
     }
 
@@ -1757,7 +1778,7 @@ pub struct TerminalWidget<Message> {
     on_shortcut: Option<Box<dyn Fn(keyboard::Event) -> Option<Message>>>,
     on_context: Option<Box<dyn Fn(Point, Option<SearchMatch>, Option<url::Url>) -> Message>>,
     on_copy: Option<Box<dyn Fn(SearchMatch) -> Message>>,
-    on_select: Option<Box<dyn Fn(SearchMatch) -> Message>>,
+    on_select: Option<Box<dyn Fn(Option<SearchMatch>) -> Message>>,
     on_paste: Option<Box<dyn Fn(String) -> Message>>,
     on_clipboard_paste: Option<Box<dyn Fn(ClipboardPaste) -> Message>>,
     key_pastes_images: bool,
@@ -1885,9 +1906,13 @@ impl<Message> TerminalWidget<Message> {
         self
     }
 
-    /// Takes a finished selection that reaches past the rows in view, for the
-    /// primary selection.
-    pub fn on_select(mut self, callback: impl Fn(SearchMatch) -> Message + 'static) -> Self {
+    /// Told of each finished selection that has the primary selection: its range
+    /// when it reaches past the rows in view, whose text only the terminal has,
+    /// or `None` once this has written it.
+    pub fn on_select(
+        mut self,
+        callback: impl Fn(Option<SearchMatch>) -> Message + 'static,
+    ) -> Self {
         self.on_select = Some(Box::new(callback));
         self
     }
@@ -2347,12 +2372,12 @@ impl<Message> TerminalWidget<Message> {
     fn selected_text(snapshot: &RenderSnapshot, state: &WidgetState) -> Option<String> {
         let selection = state.selection?;
         let grid = Self::selection_grid(snapshot);
-        let text = selection_text(grid, selection.span(grid));
+        let text = selection_text(grid, selection.span());
         (!text.trim().is_empty()).then_some(text)
     }
 
     fn selected_range(snapshot: &RenderSnapshot, state: &WidgetState) -> Option<SearchMatch> {
-        let (start, end) = state.selection?.span(Self::selection_grid(snapshot));
+        let (start, end) = state.selection?.span();
         Some(SearchMatch {
             start_row: start.row,
             start_column: start.column,
@@ -2534,7 +2559,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             if projection.truncated { "; capped" } else { "" }
         ));
         let visible_selection = state.selection.and_then(|selection| {
-            let (start, end) = selection.span(Self::selection_grid(&snapshot));
+            let (start, end) = selection.span();
             a11y.grid_selection(
                 (start.row, start.column),
                 (end.row, end.column),
@@ -2817,15 +2842,19 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         self.synchronize_size(state, geometry, shell);
         if state.select_all_request != self.select_all_request {
             state.select_all_request = self.select_all_request;
-            state.selection = Some(Selection {
-                anchor: SelectionCell {
+            let whole = (
+                SelectionCell {
                     row: snapshot.scroll.pruned,
                     column: 0,
                 },
-                head: SelectionCell {
+                SelectionCell {
                     row: snapshot.scroll.end().saturating_sub(1),
                     column: snapshot.columns.saturating_sub(1),
                 },
+            );
+            state.selection = Some(Selection {
+                anchor: whole,
+                head: whole,
                 mode: SelectionMode::Line,
             });
         }
@@ -3211,6 +3240,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                             if ours
                                 && extends
                                 && state.extend_to_click(
+                                    Self::selection_grid(&snapshot),
                                     Self::selection_cell(&snapshot, cell),
                                     position,
                                 ) =>
@@ -3256,9 +3286,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // A press that never left its cell is a click, not a
                 // selection: it drops the old highlight instead of putting one
                 // character on the primary selection.
-                if state.selection.is_some_and(|selection| {
-                    selection.mode == SelectionMode::Character && selection.anchor == selection.head
-                }) {
+                if state
+                    .selection
+                    .is_some_and(|selection| selection.is_click())
+                {
                     state.selection = None;
                 } else if let Some(callback) = &self.on_select
                     && let Some(range) = Self::selected_range(&snapshot, state)
@@ -3266,11 +3297,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 {
                     // This view holds only the rows it shows; the terminal
                     // has them all.
-                    shell.publish(callback(range));
+                    shell.publish(callback(Some(range)));
                 } else if let Some(text) = Self::selected_text(&snapshot, state) {
                     // Release is the gesture a middle-click paste consumes, so
                     // it is where the primary selection is written.
                     clipboard.write(clipboard::Kind::Primary, text);
+                    if let Some(callback) = &self.on_select {
+                        shell.publish(callback(None));
+                    }
                 } else {
                     state.selection = None;
                 }
@@ -3334,7 +3368,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 let cell = Self::cell_at(&snapshot, geometry, position);
                 if state.last_motion_cell != Some(cell) {
                     state.last_motion_cell = Some(cell);
-                    state.extend_selection(Self::selection_cell(&snapshot, cell));
+                    state.extend_selection(
+                        Self::selection_grid(&snapshot),
+                        Self::selection_cell(&snapshot, cell),
+                    );
                     shell.request_redraw();
                 }
                 shell.capture_event();
@@ -3477,7 +3514,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 if let Some((position, next)) = state.edge_drag {
                     // The rows the last step uncovered are in this frame.
                     let cell = Self::cell_at(&snapshot, geometry, position);
-                    state.extend_selection(Self::selection_cell(&snapshot, cell));
+                    state.extend_selection(
+                        Self::selection_grid(&snapshot),
+                        Self::selection_cell(&snapshot, cell),
+                    );
                     let rows = edge_scroll(position, geometry);
                     let offset = snapshot.scroll.offset;
                     if (rows < 0 && offset > 0)
@@ -3665,7 +3705,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 }
                 if let Some(selection) = state.selection {
                     let grid = Self::selection_grid(&snapshot);
-                    let span = selection.span(grid);
+                    let span = selection.span();
                     let columns = snapshot.columns.min(geometry.columns);
                     let wash =
                         Color::from(*theme.cosmic().accent_color()).scale_alpha(SELECTION_ALPHA);

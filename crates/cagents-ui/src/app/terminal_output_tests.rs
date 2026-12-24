@@ -904,7 +904,7 @@ fn a_long_selection_reaches_the_primary_selection_and_not_the_clipboard() {
     drop(
         app.update(Message::TerminalFind(terminal_ui::Action::Selected(
             card,
-            copy_range(),
+            Some(copy_range()),
         ))),
     );
     assert!(copied.is_current(), "a copy under way is still the latest");
@@ -915,7 +915,19 @@ fn a_long_selection_reaches_the_primary_selection_and_not_the_clipboard() {
     };
     assert_eq!(*target, Kind::Primary);
     assert_eq!(contents, "terminal output");
-    assert!(app.terminal_ui.find[&card].pending_primary.is_none());
+
+    // One that another selection replaced meanwhile comes too late.
+    let select = |app: &mut Cagents, range| {
+        drop(
+            app.update(Message::TerminalFind(terminal_ui::Action::Selected(
+                card, range,
+            ))),
+        );
+    };
+    select(&mut app, Some(copy_range()));
+    let request = receive_copy_request(&peer);
+    select(&mut app, None);
+    assert!(clipboard_effects(reply_to_copy(&mut app, card, &mut peer, request)).is_empty());
 }
 
 #[test]
