@@ -10,7 +10,7 @@
 use super::*;
 use crate::chat::{
     DeliveryKind,
-    omp_task_result::{Outcome, TaskResult},
+    omp_task_result::{TaskResult, relayed},
 };
 
 /// The id OMP gives the agent a conversation belongs to.
@@ -170,7 +170,7 @@ fn custom(message: &Value, key: &str) -> Option<Vec<Item>> {
         "irc:incoming" if details["message"].is_string() => one(self::message(
             first(),
             text(details, "from"),
-            text(details, "message"),
+            &relayed(text(details, "message")),
         )),
         "irc:autoreply" if details["body"].is_string() => one(notice(
             first(),
@@ -197,6 +197,17 @@ fn custom(message: &Value, key: &str) -> Option<Vec<Item>> {
                 },
             )];
             attached_files(&mut items);
+            items.extend(
+                images(&message["content"], key)
+                    .into_iter()
+                    .map(|mut image| {
+                        image.role = Role::User;
+                        if let ItemContent::Image { description, .. } = &mut image.content {
+                            description.clear();
+                        }
+                        image
+                    }),
+            );
             Some(items)
         }
         "advisor" => {
@@ -320,11 +331,7 @@ fn finished_job(id: String, job: &Value, result: &str) -> Item {
     let agent = text(job, "jobId");
     let (kind, summary, body) = match TaskResult::read(result) {
         Some(task) => {
-            let outcome = match task.outcome {
-                Outcome::Finished => "finished",
-                Outcome::Stopped => "was stopped",
-                Outcome::Failed => "failed",
-            };
+            let outcome = task.outcome.did();
             let kind = if task.body.is_empty() {
                 DeliveryKind::Notice
             } else {
@@ -607,6 +614,14 @@ mod tests {
             skill(json!({"name":"review","prompt":"Please /skill:review this"})),
             "Please /skill:review this"
         );
+        let pictured = json!({"role":"custom","customType":"skill-prompt","display":true,
+            "attribution":"user","timestamp":1,"details":{"name":"review"},"content":[
+            {"type":"text","text":"# The whole skill"},
+            {"type":"image","mimeType":"image/png","data":"iVBO"}]});
+        let items = received(&mut Omp::default(), pictured);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].role, Role::User);
+        assert!(matches!(items[1].content, ItemContent::Image { .. }));
     }
 
     #[test]

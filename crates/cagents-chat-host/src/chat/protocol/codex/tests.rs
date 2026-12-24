@@ -2979,7 +2979,8 @@ pub(super) fn adapter() -> Codex {
         unknown_kinds: BTreeMap::new(),
         requests: BTreeMap::new(),
         request_limit_notified: false,
-        unrecorded_input: None,
+        submissions: Default::default(),
+        queue_inputs: Vec::new(),
         terminals: Default::default(),
         active_items: BTreeMap::new(),
         output_streams: BTreeMap::new(),
@@ -10045,9 +10046,12 @@ fn changing_model_never_sends_control_to_a_running_turn() {
             mode: PromptMode::Steer,
         })
         .unwrap();
+    let client = &steer.writes[0]["params"]["clientUserMessageId"];
+    assert!(client.is_string());
     assert_eq!(
         steer.writes[0]["params"],
-        json!({"threadId":"thread-exact","expectedTurnId":"active","input":[{"type":"text","text":"follow up"}]})
+        json!({"threadId":"thread-exact","expectedTurnId":"active","clientUserMessageId":client,
+            "input":[{"type":"text","text":"follow up"}]})
     );
     assert!(
         adapter

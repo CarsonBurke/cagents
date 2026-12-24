@@ -164,6 +164,9 @@ impl Codex {
                 self.activity.set_reserved(false);
             }
             if let Some(error) = frame.get("error") {
+                if let Some(request) = frame["id"].as_str() {
+                    self.submissions.turned_down(request);
+                }
                 // The courier delivers it after the turn instead; the
                 // conversation has nothing to show for it.
                 if let Pending::CourierSteer { turn } = pending {
@@ -1001,6 +1004,7 @@ impl Codex {
                 }
                 Pending::QueueAdd | Pending::QueueStart => self.read_queue(&mut step)?,
                 Pending::QueueDelete(id) => {
+                    self.submissions.removed(&id);
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                         id,
                         removed: true,
@@ -1542,6 +1546,7 @@ impl Codex {
                             .then(|| self.effective_reasoning.clone())
                             .flatten();
                         self.bind_model_turn(turn_id);
+                        self.submissions.turn_started();
                     }
                 }
                 // A completed ID is current only when a start, active attach,
@@ -1668,6 +1673,7 @@ impl Codex {
                 }
                 if current {
                     if method == "turn/completed" {
+                        self.submissions.turn_ended();
                         if self.model_turn.as_deref() == Some(turn_id) {
                             self.model_turn_settled = true;
                         }
@@ -1788,7 +1794,7 @@ impl Codex {
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
                 if params["item"]["type"] == "userMessage" {
-                    self.unrecorded_input = None;
+                    self.submissions.recorded(&params["item"]);
                 }
                 if thread.is_some()
                     && !step.suppress_current_notification
@@ -2059,6 +2065,7 @@ impl Codex {
                     });
                 }
             }
+            "hook/started" => self.hook_started(params),
             "hook/completed" => self.hook_completed(params, &mut step)?,
             // Each call its reviewer let through, which its row shows running.
             "guardianWarning"

@@ -719,7 +719,8 @@ fn create_inner(
             compaction_attribution_lost: false,
             lifecycle_revision: 0,
             suggestion_turn: None,
-            unrecorded_input: None,
+            submissions: Default::default(),
+            queue_inputs: Vec::new(),
             prediction_turn: None,
             predictions_unsupported: false,
             latest_turn: None,
@@ -1250,9 +1251,8 @@ struct Codex {
     compaction_attribution_lost: bool,
     lifecycle_revision: u64,
     suggestion_turn: Option<String>,
-    /// The message last sent, until Codex records it as an item. A hook can
-    /// have Codex drop it instead: see [`hooks`].
-    unrecorded_input: Option<Vec<Value>>,
+    submissions: hooks::Submissions,
+    queue_inputs: Vec<hooks::Queued>,
     prediction_turn: Option<String>,
     predictions_unsupported: bool,
     /// The thread's newest turn, finished or not, which `thread/sample`

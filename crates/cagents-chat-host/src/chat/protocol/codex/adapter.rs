@@ -289,6 +289,7 @@ impl Adapter for Codex {
         {
             frame["params"]["clientUserMessageId"] = json!(message);
         }
+        self.submissions.renamed(&request, &message);
         self.execution = Some(Execution {
             run,
             request: request.clone(),
@@ -339,14 +340,15 @@ impl Adapter for Codex {
                     _ => {}
                 }
                 for attachment in &attachments { crate::chat::attachment_assets::retain(attachment)?; }
-                if !matches!(mode, PromptMode::Queue) { self.unrecorded_input = Some(input.clone()); }
+                let client = uuid::Uuid::new_v4().to_string();
                 match mode {
                     PromptMode::Send => {
                         self.held_stop = HeldStop::None;
-                        let mut params = json!({"threadId":self.thread,"input":input});
+                        let mut params = json!({"threadId":self.thread,"clientUserMessageId":client,"input":input});
                         if self.selection_dirty { params["model"] = json!(self.selected); params["effort"] = json!(self.reasoning); }
                         self.notification_revision = self.notification_revision.wrapping_add(1);
                         self.call(&mut step, "turn/start", params, Pending::Turn { revision: self.lifecycle_revision, notification_revision: self.notification_revision, model: self.selected.clone(), reasoning: self.reasoning.clone(), tier: self.service_tier.clone(), early: BTreeMap::new(), terminal_ids_overflowed: false })?;
+                        self.submissions.sent(client, sent_request(&step, "turn/start")?, input);
                         self.activity.set_reserved(true);
                         self.turn_boundary.retire();
                         step.notification_preview = Some(Default::default());
@@ -356,11 +358,13 @@ impl Adapter for Codex {
                     }
                     PromptMode::Steer => {
                         let turn = self.turn().ok_or("There is no known active Codex turn to steer")?;
-                        self.call(&mut step, "turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"input":input}), Pending::Steer)?;
-                        step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(sent_request(&step, "turn/steer")?));
+                        self.call(&mut step, "turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"clientUserMessageId":client,"input":input}), Pending::Steer)?;
+                        let request = sent_request(&step, "turn/steer")?;
+                        self.submissions.sent(client, request.clone(), input);
+                        step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
                     }
                     PromptMode::Queue => {
-                        self.call(&mut step, "thread/queue/add", json!({"threadId":self.thread,"clientUserMessageId":uuid::Uuid::new_v4().to_string(),"input":input}), Pending::QueueAdd)?;
+                        self.call(&mut step, "thread/queue/add", json!({"threadId":self.thread,"clientUserMessageId":client,"input":input}), Pending::QueueAdd)?;
                         step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(sent_request(&step, "thread/queue/add")?));
                     }
                 }
@@ -398,7 +402,10 @@ impl Adapter for Codex {
                 if !self.queue_available || !self.direct_input { return Err("Codex queue controls are unavailable".into()); }
                 let (method, id, pending) = match operation {
                     Command::RemoveQueued { id } => ("thread/queue/delete", id.clone(), Pending::QueueDelete(id)),
-                    Command::StartQueued { id } => ("thread/queue/start", id, Pending::QueueStart),
+                    Command::StartQueued { id } => {
+                        self.submissions.starting(id.clone());
+                        ("thread/queue/start", id, Pending::QueueStart)
+                    }
                     _ => unreachable!(),
                 };
                 self.call(&mut step, method, json!({"threadId":self.thread,"queuedSubmissionId":id}), pending)?;

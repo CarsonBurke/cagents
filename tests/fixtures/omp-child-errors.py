@@ -379,7 +379,7 @@ class Peer:
         self.call("hub", {"op": "send", "to": "Parser", "message": "Look at **empty** records too."},
                   "Delivered to 1 peer(s):\n- Parser: injected")
         self.call("hub", {"op": "wait", "ids": ["Parser"]},
-                  "## Completed (1)\n\n### Parser [task] — completed\n```\n"
+                  "## Completed (1)\n\n### Parser [task] — completed\nLabel: Parser\n```\n"
                   + result("Parser", "completed", "Empty records parse.") + "\n```")
         self.deliver({"role": "custom", "customType": "irc:incoming", "display": True,
                       "content": "<irc>\nIncoming IRC message from agent `Index`:\n\n"

@@ -1731,7 +1731,7 @@ fn omp_hub(input: &str, output: &str) -> Option<Coordination> {
                 outcome.messages.push(Received {
                     id: String::new(),
                     from: from.into(),
-                    body: body.into(),
+                    body: super::omp_task_result::relayed(body),
                 });
             }
             let everyone = to == "all";
@@ -1759,7 +1759,7 @@ fn omp_hub(input: &str, output: &str) -> Option<Coordination> {
             (kind, agents)
         }
         "wait" if field(&input, "name").is_empty() => {
-            let results = super::omp_task_result::TaskResult::all(output);
+            let ended = super::omp_task_result::completed(output).unwrap_or_default();
             let mut agents: Vec<String> = match input["ids"].as_array() {
                 Some(ids) => ids
                     .iter()
@@ -1775,15 +1775,20 @@ fn omp_hub(input: &str, output: &str) -> Option<Coordination> {
                     .collect(),
             };
             if agents.is_empty() {
-                agents = results.iter().map(|result| result.agent.into()).collect();
+                agents = ended
+                    .iter()
+                    .filter(|job| job.agent)
+                    .map(|job| job.id.into())
+                    .collect();
             }
-            outcome.messages = results
+            outcome.messages = ended
                 .into_iter()
-                .filter(|result| !result.body.is_empty())
-                .map(|result| Received {
-                    id: result.agent.into(),
-                    from: result.agent.into(),
-                    body: result.body,
+                .filter(|job| !job.body.is_empty())
+                .map(|job| Received {
+                    id: job.id.into(),
+                    // A command goes by its first line.
+                    from: job.label.lines().next().unwrap_or(job.id).into(),
+                    body: job.body,
                 })
                 .collect();
             if let Some(message) = omp_message(output) {
@@ -1868,7 +1873,7 @@ fn omp_message(output: &str) -> Option<Received> {
     (!id.contains(char::is_whitespace) && !from.contains(char::is_whitespace)).then(|| Received {
         id: id.into(),
         from: from.into(),
-        body: body.trim().into(),
+        body: super::omp_task_result::relayed(body),
     })
 }
 
@@ -3284,9 +3289,10 @@ mod tests {
 
         let waited = hub(
             serde_json::json!({"op":"wait","ids":["Parser","bg_1"]}),
-            "## Completed (1)\n\n### Parser [task] — completed\n```\n\
-             <task-result id=\"Parser\" agent=\"task\" status=\"completed\" duration=\"1s\">\n\
-             <output>\nIt parses.\n</output>\n</task-result>\n```",
+            "## Completed (2)\n\n### Parser [task] — failed\nLabel: Parser\n\
+             Error: <task-result id=\"Parser\" agent=\"task\" status=\"failed (exit 1)\" duration=\"1s\">\n\
+             <error>It ran out.</error>\n<output>\nHalf.\n</output>\n</task-result>\n\n\
+             ### bg_1 [bash] — completed\nLabel: make check\n```\nAll pass\n```",
         )
         .unwrap();
         assert_eq!(
@@ -3295,7 +3301,19 @@ mod tests {
                 agents: vec!["Parser".into()]
             })
         );
-        assert_eq!(waited.outcome.messages[0].body, "It parses.");
+        let came: Vec<_> = waited
+            .outcome
+            .messages
+            .iter()
+            .map(|message| (message.from.as_str(), message.body.as_str()))
+            .collect();
+        assert_eq!(
+            came,
+            [
+                ("Parser", "This agent failed.\n\nIt ran out.\n\nHalf."),
+                ("make check", "All pass"),
+            ]
+        );
         assert!(waited.output_is_agent_states());
         let message = hub(
             serde_json::json!({"op":"wait"}),

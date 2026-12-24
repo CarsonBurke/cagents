@@ -1163,6 +1163,7 @@ impl Codex {
             return Ok(());
         }
         self.queue_listing.clear();
+        self.queue_inputs.clear();
         self.queue_cursors.clear();
         self.queue_stale = false;
         self.call(
@@ -1180,6 +1181,7 @@ impl Codex {
             }
             let id = string(entry, "id")?.to_owned();
             let inputs = array(entry, "input")?;
+            self.queue_inputs.push(hooks::Queued::read(entry)?);
             let mut parts = Vec::new();
             let mut attachments = Vec::new();
             let mut has_unnamed_image = false;
@@ -1306,6 +1308,8 @@ impl Codex {
         } else if self.queue_stale {
             self.read_queue(step)?;
         } else {
+            self.submissions
+                .listed(std::mem::take(&mut self.queue_inputs));
             step.events
                 .push(Event::QueueChanged(std::mem::take(&mut self.queue_listing)));
         }
