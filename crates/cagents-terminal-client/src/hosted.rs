@@ -663,6 +663,16 @@ impl HostedPublishedState {
         self.request_semantic_wake();
     }
 
+    /// This handle can't reach the terminal again, so nothing typed that still
+    /// waits for an answer will. Said before the failure that ends the handle,
+    /// after which nobody listens to it.
+    fn give_up(&self, message: String) {
+        if self.typing_unanswered.load(Ordering::Acquire) > 0 {
+            self.lose_typing();
+        }
+        self.fail_attachment(message);
+    }
+
     fn hibernate(&self) {
         self.hibernate_at(Instant::now());
     }
@@ -1957,6 +1967,10 @@ fn client_loop(
         }
         reconnect_delay = (reconnect_delay * 2).min(MAX_RECONNECT_DELAY);
     }
+    if !stop.is_requested() && published.typing_unanswered.load(Ordering::Acquire) > 0 {
+        // Typed while the failure itself waited to be told.
+        published.lose_typing();
+    }
     // Fence command submission before dropping the semantic sender. Argument
     // destruction otherwise disconnects `events` before `commands`, briefly
     // accepting input after consumers already observed permanent termination.
@@ -3184,7 +3198,7 @@ fn serve_connection(
                     // report; without it a drop looks like a dead daemon.
                     let retryable = error.retryable;
                     if !retryable {
-                        published.fail_attachment(error.message.clone());
+                        published.give_up(error.message.clone());
                     }
                     publish_protocol_error(events, published, "cagents daemon connection", error);
                     return if retryable {
@@ -3194,9 +3208,8 @@ fn serve_connection(
                     };
                 };
                 let request = pending.remove(&request_id);
-                published.typing_settled(usize::from(
-                    request.as_ref().is_some_and(PendingRequest::is_typed),
-                ));
+                let typed = request.as_ref().is_some_and(PendingRequest::is_typed);
+                published.typing_settled(usize::from(typed));
                 if matches!(request, Some(PendingRequest::AttachOrSpawn))
                     && error.code == ProtocolErrorCode::TerminalNotFound
                 {
@@ -3290,8 +3303,13 @@ fn serve_connection(
                 let retry = error.retryable && error.code != ProtocolErrorCode::ProofMismatch;
                 let fatal =
                     !retry && (attachment_failed || error.code == ProtocolErrorCode::ProofMismatch);
+                if typed && (fatal || retry) {
+                    // The connection ends on it, and so may what followed it.
+                    published.lose_typing();
+                    *typing_held = Some(Instant::now());
+                }
                 if fatal {
-                    published.fail_attachment(format!("{operation}: {}", error.message));
+                    published.give_up(format!("{operation}: {}", error.message));
                 }
                 if let Some(request) = copy_request {
                     publish_event(
@@ -3516,11 +3534,7 @@ fn reject_handshake(
         return ConnectionEnd::Retry;
     }
 
-    // Nothing typed since can reach the terminal through this handle.
-    if published.typing_unanswered.load(Ordering::Acquire) > 0 {
-        published.lose_typing();
-    }
-    published.fail_attachment(error.message.clone());
+    published.give_up(error.message.clone());
     // The terminal cannot recover after this worker exits. Preserve its final
     // failure even when earlier events fill the inbox, but let dropping the
     // handle cancel the wait. Wake the consumer before applying backpressure.

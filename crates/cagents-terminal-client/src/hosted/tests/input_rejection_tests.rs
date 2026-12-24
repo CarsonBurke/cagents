@@ -636,6 +636,29 @@ fn typing_that_waits_for_a_terminal_that_is_gone_is_told_as_lost() {
     assert!(mock.handle.take_typing_lost());
 }
 
+/// The daemon answers again but no longer has the terminal, after what was
+/// typed meanwhile went out behind the request to attach.
+#[test]
+fn typing_for_a_terminal_the_daemon_no_longer_has_is_told_as_lost() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    mock.drop_connection();
+    mock.handle.input(b"make deploy\n".to_vec()).unwrap();
+    mock.resume();
+    let typed = mock.request();
+    assert!(matches!(typed.request, ClientRequest::Input { .. }));
+    mock.refuse(
+        Some(mock.attachment),
+        ProtocolErrorCode::TerminalNotFound,
+        false,
+    );
+    assert!(matches!(
+        mock.handle.events().recv_timeout(Duration::from_secs(2)),
+        Ok(TerminalEvent::Error { .. })
+    ));
+    assert!(mock.handle.take_typing_lost());
+}
+
 /// Nothing was under way when the connection dropped, so what was typed
 /// meanwhile is whole.
 #[test]

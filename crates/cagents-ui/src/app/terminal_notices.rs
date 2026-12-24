@@ -4,7 +4,8 @@
 //! report as its details. Every one is filed under the pane's
 //! [`NoticeKey::Terminal`] for its [`TerminalTopic`], so a newer report on the
 //! same topic replaces the older one, and the pane closing, or its terminal
-//! starting or reconnecting, withdraws it.
+//! starting or reconnecting, withdraws it. Only typing that may be lost is
+//! still to be checked then.
 
 use super::*;
 use crate::terminal::TerminalSendError;
