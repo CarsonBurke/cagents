@@ -474,6 +474,10 @@ impl Cagents {
             MutationKind::Push => Some("The push finished before it could be cancelled"),
             // It may have stopped at a conflict rather than finished.
             MutationKind::Pull => Some("The pull was too far along to cancel"),
+            MutationKind::Stash => Some("The changes were stashed before it could be cancelled"),
+            MutationKind::RestoreStash => {
+                Some("The stash was restored before it could be cancelled")
+            }
             _ => None,
         };
         let notice_key = match kind {

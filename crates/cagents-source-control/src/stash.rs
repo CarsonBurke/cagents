@@ -49,6 +49,21 @@ const DROPS: usize = 3;
 /// How many paths one command is given.
 const PATHS: usize = 200;
 
+/// The files in a folder that Git doesn't track, ignored or not.
+const UNTRACKED_IN: [&str; 5] = [
+    "ls-files",
+    "--others",
+    "--directory",
+    "--no-empty-directory",
+    "-z",
+];
+
+enum Obstacle {
+    /// The place itself, or a folder on the way to it, is a file.
+    File(RepoPath),
+    Folder,
+}
+
 fn rejected(reason: impl Into<String>) -> MutationOutcome {
     MutationOutcome::NotApplied {
         failure: MutationFailure::Rejected {
@@ -147,6 +162,7 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             "list",
             "-z",
             "--no-show-signature",
+            "--encoding=UTF-8",
             "--format=%H%x00%ct%x00%gs",
         ];
         let output = self.repository.run_checked(
@@ -292,12 +308,16 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
                     });
                 }
             };
+            let new = after
+                .iter()
+                .filter(|entry| !before.contains(&entry.oid))
+                .collect::<Vec<_>>();
+            let failure = failure_of(outcome);
             // Git lists a message with its spaces run together.
             let named = |given: &str| given.split_whitespace().eq(message.split_whitespace());
-            let saved = after.iter().any(|entry| {
-                !before.contains(&entry.oid) && named(&described(&entry.subject).1)
-            });
-            Ok(match failure_of(outcome) {
+            let saved = new.iter().any(|entry| named(&described(&entry.subject).1))
+                || failure.is_none() && new.len() == 1;
+            Ok(match failure {
                 None if saved => MutationOutcome::Applied { paths: Vec::new() },
                 None => rejected("There is nothing Git could stash."),
                 // Git saves everything before it clears the first file.
@@ -323,7 +343,7 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             .find(|entry| entry.first().is_some_and(u8::is_ascii_lowercase))
         {
             return Ok(Some(format!(
-                "Git is told to ignore changes to {}, and stashing would lose them. Undo that with git update-index --no-assume-unchanged first.",
+                "Git is told to ignore changes to {}. Stashing would undo them without saving them. Run git update-index --no-assume-unchanged on it first.",
                 String::from_utf8_lossy(entry.get(2..).unwrap_or_default())
             )));
         }
@@ -342,32 +362,83 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             ],
             cancellation,
         )?;
+        let mut files = BTreeSet::new();
+        let mut folders = BTreeSet::new();
         for path in paths(&replaced) {
-            let folder = self.worktree.join(path.as_path());
-            if !folder
-                .symlink_metadata()
-                .is_ok_and(|metadata| metadata.is_dir())
-            {
-                continue;
+            match self.obstacle(&path) {
+                Some(Obstacle::File(file)) if file != path => {
+                    files.insert(file);
+                }
+                Some(Obstacle::Folder) => {
+                    folders.insert(path);
+                }
+                Some(Obstacle::File(_)) | None => {}
             }
-            let untracked = self.repository.run_checked(
+        }
+        if let Some(path) = self
+            .listed(&UNTRACKED_IN, &folders, cancellation)?
+            .into_iter()
+            .next()
+        {
+            return Ok(Some(format!(
+                "{path} is in a tracked file's place, and Git couldn't bring back what it doesn't track there. Stage it or move it away first."
+            )));
+        }
+        // Git deletes this one for the folder that was there.
+        let ignored = [
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+        ];
+        Ok(self
+            .listed(&ignored, &files, cancellation)?
+            .into_iter()
+            .next()
+            .map(|path| {
+                format!(
+                    "{path} took a folder's place, and Git ignores it, so stashing would lose it. Move it away first."
+                )
+            }))
+    }
+
+    /// What is where a file at `path` would go.
+    fn obstacle(&self, path: &RepoPath) -> Option<Obstacle> {
+        path.as_path()
+            .ancestors()
+            .filter_map(|at| RepoPath::parse(at).ok())
+            .find_map(|at| {
+                let found = self.worktree.join(at.as_path()).symlink_metadata().ok()?;
+                match (found.is_dir(), at == *path) {
+                    (false, _) => Some(Obstacle::File(at)),
+                    (true, true) => Some(Obstacle::Folder),
+                    (true, false) => None,
+                }
+            })
+    }
+
+    /// What Git lists with `arguments` at or in `at`.
+    fn listed(
+        &self,
+        arguments: &[&str],
+        at: &BTreeSet<RepoPath>,
+        cancellation: &CancellationToken,
+    ) -> Result<HashSet<RepoPath>, RepositoryError> {
+        let mut found = HashSet::new();
+        for some in at.iter().collect::<Vec<_>>().chunks(PATHS) {
+            let output = self.repository.run_checked(
                 &self
                     .repository
-                    .git_literal_read(
-                        self.worktree,
-                        ["ls-files", "--others", "--directory", "-z", "--"],
-                    )
-                    .args([path.as_os_str()])
+                    .git_literal_read(self.worktree, arguments.iter().copied())
+                    .arg("--")
+                    .args(some.iter().map(|path| path.as_os_str()))
                     .output_limits(LISTING_LIMIT, 64 * 1024),
                 cancellation,
             )?;
-            if !untracked.stdout.is_empty() {
-                return Ok(Some(format!(
-                    "{path} was a file and is a folder now, with files in it that Git doesn't track and couldn't bring back. Stage them or move them away first."
-                )));
-            }
+            found.extend(paths(&output.stdout));
         }
-        Ok(None)
+        Ok(found)
     }
 
     /// Takes `stash` back into the worktree, and out of the list once all of
@@ -396,7 +467,7 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             let before = self.state(cancellation)?;
             // Git empties the index to bring back what was staged, so what is
             // staged now would be lost.
-            let index = !self
+            let mut index = !self
                 .repository
                 .has_staged_changes(self.worktree, cancellation)?;
             let observation = &CancellationToken::new();
@@ -417,9 +488,17 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
                 && untouched()
             {
                 // What was staged no longer fits. The changes still may.
+                index = false;
                 outcome = apply("--no-index");
             }
             let Some(failure) = failure_of(outcome) else {
+                // The stash is the only place that has it.
+                if !index && self.staged_otherwise(stash, observation).unwrap_or(true) {
+                    return Ok(partly(
+                        "The files are back, but not the older versions of them that were staged. The stash has those, and stays listed until you delete it.",
+                        None,
+                    ));
+                }
                 return Ok(match self.drop_found(stash, observation) {
                     Ok(MutationOutcome::Applied { paths }) => MutationOutcome::Applied { paths },
                     Ok(other) => partly(
@@ -448,6 +527,43 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
         })
     }
 
+    /// The paths that differ between two commits of a stash.
+    fn differing(
+        &self,
+        from: &str,
+        to: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<BTreeSet<RepoPath>, RepositoryError> {
+        let differing = self.read(
+            &[
+                "diff-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                from,
+                to,
+            ],
+            cancellation,
+        )?;
+        Ok(paths(&differing).collect())
+    }
+
+    /// Whether `stash` has something staged that its files don't show.
+    fn staged_otherwise(
+        &self,
+        stash: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        let commit = stash.as_str();
+        let staged = format!("{commit}^2");
+        let changed = self.differing(&format!("{commit}^1"), &staged, cancellation)?;
+        let since = self.differing(&staged, commit, cancellation)?;
+        Ok(!changed.is_disjoint(&since))
+    }
+
     /// Deletes `stash`.
     pub(crate) fn drop(
         &self,
@@ -466,11 +582,8 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
         cancellation: &CancellationToken,
     ) -> Result<MutationOutcome, RepositoryError> {
         for _ in 0..DROPS {
-            let Some(place) = self
-                .entries(&[], cancellation)?
-                .iter()
-                .position(|entry| entry.oid == stash.as_str())
-            else {
+            let listed = self.entries(&[], cancellation)?;
+            let Some(place) = listed.iter().position(|entry| entry.oid == stash.as_str()) else {
                 // Someone else dropped it, which is what was asked for.
                 return Ok(MutationOutcome::Applied { paths: Vec::new() });
             };
@@ -517,7 +630,11 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             if removed == *stash {
                 return Ok(MutationOutcome::Applied { paths: Vec::new() });
             }
-            if let Err(error) = self.list_again(&removed) {
+            let name = listed
+                .into_iter()
+                .find(|entry| entry.oid == removed.as_str())
+                .map(|entry| entry.subject);
+            if let Err(error) = self.list_again(&removed, name) {
                 return Ok(partly(
                     format!(
                         "The list changed meanwhile, and another stash was removed from it. Put it back with git stash store {}",
@@ -534,40 +651,43 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
         ))
     }
 
-    /// Lists a stash again under the name it had, which is its commit's too.
-    fn list_again(&self, stash: &Oid) -> Result<(), RepositoryError> {
+    /// Lists a stash again under the `name` it had, or its commit's when it
+    /// wasn't listed yet.
+    fn list_again(&self, stash: &Oid, name: Option<String>) -> Result<(), RepositoryError> {
         // Whoever cancelled didn't mean another's stash.
         let cancellation = &CancellationToken::new();
-        let store = |name: &str| {
-            self.repository.run_checked(
-                &self.repository.git_mutation(
-                    self.worktree,
-                    [
-                        "stash",
-                        "store",
-                        "--quiet",
-                        "--message",
-                        name,
+        let name = name
+            .or_else(|| {
+                self.read(
+                    &[
+                        "log",
+                        "-1",
+                        "--no-show-signature",
+                        "--encoding=UTF-8",
+                        "--format=%s",
                         stash.as_str(),
                     ],
-                ),
-                cancellation,
-            )
-        };
-        let name = self
-            .read(
-                &[
-                    "log",
-                    "-1",
-                    "--no-show-signature",
-                    "--format=%s",
+                    cancellation,
+                )
+                .ok()
+                .map(|name| String::from_utf8_lossy(&name).trim_end().to_owned())
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Stash".into());
+        self.repository.run_checked(
+            &self.repository.git_mutation(
+                self.worktree,
+                [
+                    "stash",
+                    "store",
+                    "--quiet",
+                    "--message",
+                    &name,
                     stash.as_str(),
                 ],
-                cancellation,
-            )
-            .map(|name| String::from_utf8_lossy(&name).trim_end().to_owned())
-            .unwrap_or_default();
-        store(if name.is_empty() { "Stash" } else { &name })?;
+            ),
+            cancellation,
+        )?;
         Ok(())
     }
 
@@ -579,25 +699,8 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
     ) -> Result<Option<String>, RepositoryError> {
         let commit = stash.as_str();
         let base = format!("{commit}^1");
-        let staged = format!("{commit}^2");
-        let changed = |from: &str, to: &str| {
-            self.read(
-                &[
-                    "diff-tree",
-                    "-r",
-                    "-z",
-                    "--name-only",
-                    "--no-renames",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    from,
-                    to,
-                ],
-                cancellation,
-            )
-        };
-        let mut changes = paths(&changed(&base, commit)?).collect::<BTreeSet<_>>();
-        changes.extend(paths(&changed(&base, &staged)?));
+        let mut changes = self.differing(&base, commit, cancellation)?;
+        changes.extend(self.differing(&base, &format!("{commit}^2"), cancellation)?);
 
         // Whether they clash is for the person to sort out while each is
         // still whole.
@@ -613,90 +716,73 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             ],
             cancellation,
         )?;
-        for path in paths(&here) {
-            let touches = path
-                .as_path()
-                .ancestors()
-                .filter_map(|at| RepoPath::parse(at).ok())
-                .any(|at| changes.contains(&at))
-                || changes
-                    .iter()
-                    .any(|change| change.as_path().starts_with(path.as_path()));
-            if touches {
-                return Ok(Some(format!(
-                    "You have changes to {path}, and so does the stash. Commit or stash yours first."
-                )));
-            }
-        }
-
-        // Files Git doesn't track where the stash changes a tracked one.
-        let present = changes
+        let above = changes
             .iter()
-            .filter(|path| {
-                self.worktree
-                    .join(path.as_path())
-                    .symlink_metadata()
-                    .is_ok_and(|metadata| !metadata.is_dir())
-            })
-            .collect::<Vec<_>>();
-        for some in present.chunks(PATHS) {
-            let listed = self.repository.run_checked(
-                &self
-                    .repository
-                    .git_literal_read(self.worktree, ["ls-files", "-z", "--"])
-                    .args(some.iter().map(|path| path.as_os_str())),
-                cancellation,
-            )?;
-            let tracked = paths(&listed.stdout).collect::<HashSet<_>>();
-            if let Some(path) = some.iter().find(|path| !tracked.contains(**path)) {
-                return Ok(Some(taken(path)));
-            }
+            .flat_map(|change| change.as_path().ancestors())
+            .collect::<HashSet<_>>();
+        if let Some(path) = paths(&here).find(|path| {
+            above.contains(path.as_path())
+                || path
+                    .as_path()
+                    .ancestors()
+                    .filter_map(|at| RepoPath::parse(at).ok())
+                    .any(|at| changes.contains(&at))
+        }) {
+            return Ok(Some(format!(
+                "You have changes to {path}, and so does the stash. Commit or stash yours first."
+            )));
         }
 
         // A third parent, when there is one, holds the new files.
         let parents = self.read(&["rev-parse", &format!("{commit}^@")], cancellation)?;
         let parents = String::from_utf8_lossy(&parents);
-        let Some(new_files) = parents.lines().nth(2) else {
-            return Ok(None);
+        let new_files = match parents.lines().nth(2) {
+            Some(commit) => paths(&self.read(
+                &["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit],
+                cancellation,
+            )?)
+            .collect::<BTreeSet<_>>(),
+            None => BTreeSet::new(),
         };
-        let new_files = self.read(
-            &[
-                "ls-tree",
-                "-r",
-                "-z",
-                "--name-only",
-                "--full-tree",
-                new_files,
-            ],
-            cancellation,
-        )?;
-        for path in paths(&new_files) {
-            let found = path
-                .as_path()
-                .ancestors()
-                .filter_map(|at| RepoPath::parse(at).ok())
-                // The stash itself moves what it changes out of the way.
-                .filter(|at| !changes.contains(at))
-                .find(|at| {
-                    self.worktree
-                        .join(at.as_path())
-                        .symlink_metadata()
-                        .is_ok_and(|found| *at == path || !found.is_dir())
-                });
-            if let Some(at) = found {
-                return Ok(Some(if at == path {
-                    taken(&path)
-                } else {
-                    format!("{at} is a folder in the stash and a file here. Move yours away first.")
-                }));
+
+        let mut files = BTreeSet::new();
+        let mut folders = BTreeSet::new();
+        // Git puts a new file only where nothing is, once the changes are in.
+        let mut new_at = BTreeSet::new();
+        for path in changes.iter().chain(&new_files) {
+            let at = match self.obstacle(path) {
+                Some(Obstacle::File(file)) => {
+                    files.insert(file.clone());
+                    file
+                }
+                Some(Obstacle::Folder) => {
+                    folders.insert(path.clone());
+                    path.clone()
+                }
+                None => continue,
+            };
+            if new_files.contains(path) {
+                new_at.insert(at);
             }
         }
-        Ok(None)
+        // Git replaces what it ignores without a word.
+        let tracked = self.listed(&["ls-files", "-z"], &files, cancellation)?;
+        let untracked = self.listed(&UNTRACKED_IN, &folders, cancellation)?;
+        if let Some(path) = files
+            .iter()
+            .find(|path| !tracked.contains(*path))
+            .or_else(|| untracked.iter().next())
+        {
+            return Ok(Some(format!(
+                "{path} is in the stash's way, and Git doesn't track it. Move it away first."
+            )));
+        }
+        let there = self.listed(&["ls-files", "-z"], &new_at, cancellation)?;
+        Ok(there
+            .iter()
+            .find(|path| !changes.contains(*path))
+            .map(|path| {
+                format!("{path} is in the way of a new file in the stash. Move it away first.")
+            }))
     }
-}
-
-fn taken(path: &RepoPath) -> String {
-    format!(
-        "The stash has {path}, and there is one here already that Git doesn't track. Move yours away first."
-    )
 }

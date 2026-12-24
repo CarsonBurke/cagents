@@ -207,9 +207,12 @@ fn changes_come_back_when_what_was_staged_no_longer_fits() {
     git(&fixture.work, &["commit", "-am", "moved on"]);
 
     let stash = fixture.list().remove(0);
-    assert!(applied(&fixture.restore(&stash)));
+    let reason = partial(fixture.restore(&stash));
+    assert!(reason.contains("staged"), "{reason}");
     assert_eq!(fixture.read("other").as_deref(), Some("new\n"));
     assert_eq!(fixture.read("tracked").as_deref(), Some("moved on\n"));
+    // Nothing else has what was staged.
+    assert_eq!(fixture.messages(), ["staged"]);
 }
 
 /// Someone else changes the list right before this process first drops.
@@ -359,12 +362,102 @@ fn ignored_files_in_a_file_s_place_are_never_lost() {
     fixture.write("tracked/ignored", "only here\n");
 
     let reason = refused(fixture.push("folder"));
-    assert!(reason.contains("tracked"), "{reason}");
+    assert!(reason.starts_with("tracked"), "{reason}");
     assert_eq!(
         fixture.read("tracked/ignored").as_deref(),
         Some("only here\n")
     );
     assert!(fixture.list().is_empty());
+}
+
+#[test]
+fn an_ignored_file_in_a_folder_s_place_is_never_lost() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.work.join("d/s")).unwrap();
+    fixture.write("d/s/a", "tracked\n");
+    git(&fixture.work, &["add", "d"]);
+    git(&fixture.work, &["commit", "-m", "folder"]);
+    fixture.write(".git/info/exclude", "s\n");
+    fs::remove_dir_all(fixture.work.join("d/s")).unwrap();
+    fixture.write("d/s", "only here\n");
+
+    let reason = refused(fixture.push("file"));
+    assert!(reason.contains("d/s"), "{reason}");
+    assert_eq!(fixture.read("d/s").as_deref(), Some("only here\n"));
+    assert!(fixture.list().is_empty());
+}
+
+#[test]
+fn a_folder_that_became_a_file_comes_back_as_one() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work.join("d")).unwrap();
+    fixture.write("d/a", "tracked\n");
+    git(&fixture.work, &["add", "d"]);
+    git(&fixture.work, &["commit", "-m", "folder"]);
+    fs::remove_dir_all(fixture.work.join("d")).unwrap();
+    fixture.write("d", "new\n");
+
+    assert!(applied(&fixture.push("file")));
+    assert_eq!(fixture.read("d/a").as_deref(), Some("tracked\n"));
+    let stash = fixture.list().remove(0);
+    assert!(applied(&fixture.restore(&stash)));
+    assert_eq!(fixture.read("d").as_deref(), Some("new\n"));
+}
+
+#[test]
+fn ignored_files_in_the_stash_s_way_are_never_lost() {
+    // An ignored folder where the stash has a file, and the other way around.
+    for (stashed, ignored) in [("x", "x/p"), ("n/new", "n")] {
+        let fixture = Fixture::new();
+        let write = |name: &str, content: &str| {
+            fs::create_dir_all(fixture.work.join(name).parent().unwrap()).unwrap();
+            fixture.write(name, content);
+        };
+        write(stashed, "stashed\n");
+        git(&fixture.work, &["add", stashed]);
+        assert!(applied(&fixture.push("mine")));
+        if stashed.contains('/') {
+            // Git may leave the folder it emptied.
+            let _ = fs::remove_dir(fixture.work.join("n"));
+        }
+        fixture.write(".git/info/exclude", &format!("{ignored}\n"));
+        write(ignored, "only here\n");
+
+        let stash = fixture.list().remove(0);
+        let reason = refused(fixture.restore(&stash));
+        // A folder Git tracks nothing in is named as a whole.
+        assert!(
+            reason.starts_with(ignored.split('/').next().unwrap()),
+            "{reason}"
+        );
+        assert_eq!(fixture.read(ignored).as_deref(), Some("only here\n"));
+        assert_eq!(fixture.messages(), ["mine"]);
+    }
+}
+
+#[test]
+fn a_file_git_was_told_to_forget_comes_back_and_its_stash_stays() {
+    let fixture = Fixture::new();
+    git(&fixture.work, &["rm", "--cached", "tracked"]);
+    fixture.write("tracked", "forgotten\n");
+    assert!(applied(&fixture.push("forgotten")));
+
+    let stash = fixture.list().remove(0);
+    partial(fixture.restore(&stash));
+    assert_eq!(fixture.read("tracked").as_deref(), Some("forgotten\n"));
+    assert_eq!(fixture.messages(), ["forgotten"]);
+}
+
+#[test]
+fn a_message_reads_the_same_whatever_encoding_the_log_has() {
+    let fixture = Fixture::new();
+    git(
+        &fixture.work,
+        &["config", "i18n.logOutputEncoding", "ISO-8859-1"],
+    );
+    fixture.write("tracked", "two\n");
+    assert!(applied(&fixture.push("é.md")));
+    assert_eq!(fixture.messages(), ["é.md"]);
 }
 
 #[test]
