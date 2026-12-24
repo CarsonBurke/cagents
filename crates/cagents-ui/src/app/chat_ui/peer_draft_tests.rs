@@ -494,6 +494,8 @@ fn a_send_that_changes_account_survives_its_pane_changing_before_the_answer() {
         assert_eq!(chat_runtime(&app, card).target, target);
         app.persist();
         flush_session(&app);
+        // The registry answered this window's edits long before the send.
+        app.shared_views.pending.clear();
 
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
         assert!(app.chat_account_move_pending(card));
