@@ -918,7 +918,12 @@ fn observe_records(
             return Err(io::Error::other("holder discovery limit exceeded"));
         }
         let path = path?;
-        let record = read(&path)?;
+        let record = match read(&path) {
+            Ok(record) => record,
+            // A holder removes its own record once it has finished.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         if record.kind == kind
             && &record.boot == boot
             && record.path(directory) == path
@@ -1075,6 +1080,36 @@ mod tests {
 
         fs::write(live.path(directory), b"{").unwrap();
         assert!(observe().is_err());
+    }
+
+    #[test]
+    fn a_record_removed_while_records_are_listed_is_left_out() {
+        let directory = crate::test_fixture::tempdir_with_prefix("holder-finished-").unwrap();
+        let directory = directory.path();
+        let records = [record(), record()];
+        for record in &records {
+            record.create(directory).unwrap();
+        }
+
+        let observed = observe_records(
+            directory,
+            observed_directory(directory).unwrap().unwrap(),
+            records[0].kind,
+            &records[0].boot,
+            |examined| {
+                // Whichever session is read second finishes first.
+                for other in &records {
+                    if other.terminal != examined.terminal {
+                        fs::remove_file(other.path(directory)).unwrap();
+                    }
+                }
+                true
+            },
+        )
+        .unwrap();
+
+        assert_eq!(observed.len(), 1);
+        assert!(records.contains(&observed[0]));
     }
 
     #[cfg(feature = "host")]
