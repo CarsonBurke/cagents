@@ -270,6 +270,7 @@ enum EntryIdentity {
     SavedCommand(uuid::Uuid),
     NewCommand,
     ManageCommands,
+    LoadCommandsAgain,
     Commit(CardId),
     Accounts,
     SettingsPage(SettingsCategory),
@@ -305,6 +306,9 @@ impl EntryIdentity {
             Message::Palette(Action::SavedCommand(command_run::Action::New)) => Self::NewCommand,
             Message::Palette(Action::SavedCommand(command_run::Action::Manage)) => {
                 Self::ManageCommands
+            }
+            Message::Palette(Action::SavedCommand(command_run::Action::LoadAgain)) => {
+                Self::LoadCommandsAgain
             }
             Message::ContextSection(context_sections::Action::Commit(card)) => Self::Commit(*card),
             Message::AccountUi(account_ui::Action::OpenPane) => Self::Accounts,
@@ -354,6 +358,10 @@ impl EntryIdentity {
             | (
                 Self::ManageCommands,
                 Message::Palette(Action::SavedCommand(command_run::Action::Manage)),
+            )
+            | (
+                Self::LoadCommandsAgain,
+                Message::Palette(Action::SavedCommand(command_run::Action::LoadAgain)),
             ) => true,
             (
                 Self::Commit(expected),
@@ -1185,9 +1193,11 @@ impl Cagents {
     }
 
     fn run_palette_command(&mut self, message: Message) -> Task<Message> {
-        // A saved command runs inside the palette, which shows how it went.
-        if let Message::Palette(Action::SavedCommand(action @ command_run::Action::Choose(_))) =
-            message
+        // A saved command runs inside the palette, which shows how it went,
+        // and so does reading the commands again.
+        if let Message::Palette(Action::SavedCommand(
+            action @ (command_run::Action::Choose(_) | command_run::Action::LoadAgain),
+        )) = message
         {
             return self.update_command_run(action);
         }
@@ -2374,6 +2384,13 @@ impl Cagents {
             "Every worktree and branch in progress".into(),
             Message::Sidebar(SidebarAction::OpenWork),
         ));
+        if matches!(self.commands.catalog, crate::command_ui::Catalog::Failed(_)) {
+            entries.push((
+                "Load commands again".into(),
+                String::new().into(),
+                Message::Palette(Action::SavedCommand(command_run::Action::LoadAgain)),
+            ));
+        }
         let context = self.command_context();
         entries.extend(self.commands.rows.iter().map(|command| {
             (
@@ -2967,6 +2984,7 @@ impl Cagents {
             Message::MovePaneToChannel { .. } => Icon::Channel,
             Message::Palette(Action::SavedCommand(command_run::Action::New)) => Icon::Plus,
             Message::Palette(Action::SavedCommand(command_run::Action::Manage)) => Icon::Edit,
+            Message::Palette(Action::SavedCommand(command_run::Action::LoadAgain)) => Icon::Refresh,
             Message::Palette(Action::SavedCommand(_)) => Icon::Command,
             Message::ResumeConversation(_) => Icon::History,
             Message::Sidebar(SidebarAction::OpenWork) => Icon::Board,
@@ -3061,11 +3079,12 @@ impl Cagents {
         }
         match &self.commands.catalog {
             crate::command_ui::Catalog::Reading if self.commands.rows.is_empty() => {
-                Some("Reading your commands…".into())
+                Some("Loading commands…".into())
             }
-            crate::command_ui::Catalog::Failed(error) => {
-                Some(format!("Your commands couldn't be read. {error}"))
-            }
+            crate::command_ui::Catalog::Failed(error) => Some(format!(
+                "Commands couldn't be loaded. {}",
+                design::failure_cause(error)
+            )),
             _ => None,
         }
     }

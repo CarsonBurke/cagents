@@ -167,6 +167,50 @@ fn slash_lists_saved_commands_and_the_ways_to_make_them() {
     assert_eq!(app.palette.query.as_deref(), Some("/"));
 }
 
+/// A list that couldn't be loaded says so and leads with loading it again,
+/// which keeps the palette open.
+#[test]
+fn commands_that_failed_to_load_are_loaded_again_from_the_palette() {
+    use crate::command_ui::Catalog;
+
+    let mut app = app_with(Vec::new());
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    let offered = |app: &Cagents| {
+        app.palette_entries()
+            .iter()
+            .any(|(label, _, _)| label == "Load commands again")
+    };
+    assert!(!offered(&app));
+    app.commands.catalog = Catalog::Failed("The background service stopped".into());
+    app.refresh_palette();
+    assert!(offered(&app));
+
+    let _ = app.update_palette(super::super::Action::Run(MessageBox(Box::new(
+        Message::Palette(super::super::Action::SavedCommand(Action::LoadAgain)),
+    ))));
+    assert_eq!(app.palette.query.as_deref(), Some("/"));
+    assert_eq!(app.commands.catalog, Catalog::Reading);
+    assert!(!offered(&app), "one read at a time");
+
+    let _ = app.update_commands(crate::app::command_ui::Action::Read(Arc::new(Ok(vec![
+        summary("Tidy up", Accepts::Nothing, None),
+    ]))));
+    assert!(!offered(&app));
+    assert!(
+        app.palette_entries()
+            .iter()
+            .any(|(label, _, _)| label == "Tidy up")
+    );
+}
+
+/// With no project to run in, the refusal leads to opening one.
+#[test]
+fn a_command_refused_for_want_of_a_project_offers_to_open_one() {
+    let (_, _, ways) = refusal(&RunError::NoFocusedProject, &[]);
+    assert!(matches!(ways[0], (_, Action::OpenProject)));
+    assert!(matches!(ways[1], (_, Action::Back)));
+}
+
 #[test]
 fn choosing_a_command_that_needs_nothing_starts_it_in_the_palette() {
     let tidy = summary("Tidy up", Accepts::Nothing, None);
