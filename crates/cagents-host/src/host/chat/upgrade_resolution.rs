@@ -190,6 +190,23 @@ enum MissingProvider {
     LeaveStopped,
 }
 
+/// A finished automation run opens as its saved transcript. When that fails,
+/// the window must not take the refusal for leave to resume the conversation:
+/// that starts a provider nobody asked for and marks an unread result read.
+/// `TerminalNotFound` with a retry says the conversation stopped and only the
+/// person starts it again.
+fn finished_run_unopened(source: &Session, failure: ProtocolError) -> ProtocolError {
+    tracing::warn!(session = %source.id, code = ?failure.code, error = %failure.message, "a finished run did not open from its transcript");
+    ProtocolError::new(
+        ProtocolErrorCode::TerminalNotFound,
+        format!(
+            "This run finished, but its transcript could not be opened. {}",
+            failure.message
+        ),
+        true,
+    )
+}
+
 fn resolve_with_policy(
     host: &SharedHost,
     client: ClientId,
@@ -233,7 +250,11 @@ fn resolve_with_policy(
         && crate::upgrade::floor::load().is_ok_and(|ledger| ledger.resume_source(source).is_some())
     {
         super::floor_history::recover(host, source).map_err(unavailable)?;
-    } else if missing && super::capacity::restore_automation_history(host, 0, source)?.is_none() {
+    } else if missing
+        && super::capacity::restore_automation_history(host, 0, source)
+            .map_err(|failure| finished_run_unopened(source, failure))?
+            .is_none()
+    {
         // Client zero is the existing unattached startup-adoption mode.
         // Resolve must not subscribe this connection before its Attach.
         if let Err(native_error) = super::native_recovery::restore_for_start(host, 0, source) {
