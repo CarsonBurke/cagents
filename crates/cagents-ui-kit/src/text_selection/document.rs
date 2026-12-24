@@ -478,8 +478,10 @@ struct BodyState {
     focused: bool,
     dragging: bool,
     unit: Unit,
-    /// The word or line the press selected, which a drag keeps whole.
-    initial: Option<(At, At)>,
+    /// The word or line the press selected, which a drag keeps whole: its
+    /// bytes in the row the selection is anchored in. The document can move
+    /// that row while the pointer is down.
+    initial: Option<Range<usize>>,
     click: Option<mouse::Click>,
     modifiers: keyboard::Modifiers,
     pointer: Option<Point>,
@@ -902,7 +904,14 @@ impl<'a, Message: 'a> Body<'a, Message> {
             return;
         };
         let (low, high) = self.around(place, state.unit);
-        let (anchor, head) = match state.initial {
+        let initial = state.initial.as_ref().map(|bytes| {
+            let at = |byte| At {
+                row: selection.anchor.row,
+                byte,
+            };
+            (at(bytes.start), at(bytes.end))
+        });
+        let (anchor, head) = match initial {
             Some((start, end)) if low < start => (end, low),
             Some((start, end)) => (start, high.max(end)),
             None => (selection.anchor, low),
@@ -1251,7 +1260,8 @@ impl<'a, Message: 'a> Body<'a, Message> {
                     self.extend(state, &place);
                 } else {
                     let (anchor, head) = self.around(&place, state.unit);
-                    state.initial = (state.unit != Unit::Character).then_some((anchor, head));
+                    state.initial =
+                        (state.unit != Unit::Character).then_some(anchor.byte..head.byte);
                     self.document.select(Some(Selection {
                         side: place.side,
                         anchor,
