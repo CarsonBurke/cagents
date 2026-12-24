@@ -1566,3 +1566,104 @@ fn permissions_to_choose_are_told_before_an_unlisted_model() {
     assert_eq!(runtime.composer_note(), Some("Work doesn't list early."));
     assert_eq!(runtime.noted_replacement(), None);
 }
+
+/// Two Codex homes don't have to trust the same projects. A draft that shows
+/// what its own home allows starts there, rather than coming back from the
+/// other on every Send.
+#[test]
+fn a_codex_draft_stays_where_its_permissions_hold() {
+    use super::tests::{assert_send_refusal, report_codex_quota};
+    use crate::account::{AccountHome, registry::Registry};
+
+    let provider = Provider::Codex;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let trusted = format!(
+        "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+        project.display()
+    );
+    let mut registry = Registry::default();
+    let mut linked = |label, config: &str| {
+        let path = root.join(label);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("config.toml"), config).unwrap();
+        let key = registry
+            .link(provider, uuid::Uuid::new_v4(), path.clone(), None, None, 1)
+            .unwrap();
+        Account {
+            provider,
+            home: AccountHome::Linked { key, path },
+        }
+    };
+    let shown = linked("shown", &trusted);
+    let other = linked("other", "");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (writer, _) = crate::session::SessionRuntime::open(
+        root.join("state.sqlite3"),
+        crate::model::BootId::new("codex-permissions-elsewhere"),
+    )
+    .unwrap();
+    app.session = Some(writer);
+    app.account_ui.set_registry(registry);
+    let card = draft_chat_for_provider(&mut app, provider);
+    let target = chat_runtime(&app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let recipe = &mut runtime.session.launch.recipe;
+    recipe.working_directory.clone_from(&project);
+    recipe
+        .environment
+        .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+    bind_chat_account(recipe, &shown).unwrap();
+    let mode = chat::draft_permission::draft(recipe, provider);
+    assert_eq!(mode.as_deref(), Some("workspaceWrite"));
+    runtime
+        .draft_permission
+        .select(provider, &runtime.session.launch.recipe, mode.clone());
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = mode;
+    let prompt = "Edit where this project is trusted";
+    runtime.replace_draft(text_editor::Content::with_text(prompt));
+    let session = runtime.session.clone();
+    app.replace_chat_conversation(card, session);
+    assert!(app.draft_routes_through_daemon(target));
+
+    let elsewhere = |app: &Cagents| app.permissions_elsewhere(chat_runtime(app, card));
+    assert!(!elsewhere(&app).unwrap().kept_on(&other.id()));
+    assert!(elsewhere(&app).unwrap().kept_on(&shown.id()));
+    std::fs::write(root.join("other").join("config.toml"), &trusted).unwrap();
+    assert!(elsewhere(&app).unwrap().kept_on(&other.id()));
+    // Read only goes with the draft to any account.
+    let set_mode = |app: &mut Cagents, mode: &str| {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot).permission_mode = Some(mode.into());
+    };
+    set_mode(&mut app, "readOnly");
+    assert!(elsewhere(&app).is_none());
+    set_mode(&mut app, "workspaceWrite");
+
+    let send = |app: &mut Cagents| {
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
+        drop(app.handle_chat_ui(Action::CapacityRouted(
+            target,
+            receipt,
+            CapacityRouteOutcome::OtherPermissions,
+        )));
+    };
+    // The account shown is out, so nothing starts and the message stays.
+    report_codex_quota(&mut app, &shown.id(), false);
+    assert_send_refusal(target, SendRefusal::PermissionModeChanged, prompt, || {
+        send(&mut app);
+    });
+    assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+
+    report_codex_quota(&mut app, &shown.id(), true);
+    send(&mut app);
+    let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+    assert_eq!(
+        app.chat_account(provider, &checkpoint.candidate.launch.recipe),
+        Some(shown.id())
+    );
+    assert!(!checkpoint.automatic_account);
+}

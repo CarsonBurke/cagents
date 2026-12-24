@@ -14,6 +14,9 @@ pub enum CapacityRouteOutcome {
     /// blocked after refreshing stale alternates, or daemon shutdown
     /// committed).
     Refused { refusal: SendRefusal, note: String },
+    /// The daemon selected another account, whose own configuration would
+    /// start the draft with other permissions than it shows.
+    OtherPermissions,
 }
 
 /// Provenance captured when drawing request answer controls so submission can

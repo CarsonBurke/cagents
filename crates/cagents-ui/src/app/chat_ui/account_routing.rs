@@ -16,6 +16,29 @@ fn remembered_model<'a>(
         .then_some((model, choice.reasoning.as_deref()))
 }
 
+/// A Codex draft whose permissions its shown account's configuration chose,
+/// and its launch on each other account, where they can differ.
+pub(super) struct PermissionsElsewhere {
+    shown: String,
+    recipes: HashMap<AccountId, LaunchRecipe>,
+}
+
+impl PermissionsElsewhere {
+    /// Whether the draft would start on `account` with the permissions it
+    /// shows, as its start checks once Codex reports them. Reads that
+    /// account's configuration, so it blocks.
+    pub(super) fn kept_on(&self, account: &AccountId) -> bool {
+        self.recipes.get(account).is_none_or(|recipe| {
+            let effective = chat::draft_permission::draft(recipe, Provider::Codex);
+            draft_permission_preserves_authority(
+                Provider::Codex,
+                Some(&self.shown),
+                effective.as_deref(),
+            )
+        })
+    }
+}
+
 impl Runtime {
     /// Why what waits here can't go through the composer.
     fn queue_submit_refusal(&self) -> Option<&'static str> {
@@ -1657,6 +1680,7 @@ impl Cagents {
             settings: SendSettings::shown(runtime),
             cancel: cancel.clone(),
         };
+        let elsewhere = self.permissions_elsewhere(runtime);
         self.chat_ui.capacity_routes.insert(target, route);
         cosmic::task::future(async move {
             let outcome = tokio::task::spawn_blocking(move || {
@@ -1722,7 +1746,51 @@ impl Cagents {
                 tracing::warn!(%error, "couldn't route a new chat's account; starting on its own");
                 CapacityRouteOutcome::Fallback
             });
+            let outcome = match (outcome, elsewhere) {
+                (CapacityRouteOutcome::Routed(reply), Some(draft)) => {
+                    tokio::task::spawn_blocking(move || {
+                        if draft.kept_on(&reply.account) {
+                            CapacityRouteOutcome::Routed(reply)
+                        } else {
+                            CapacityRouteOutcome::OtherPermissions
+                        }
+                    })
+                    .await
+                    .unwrap_or(CapacityRouteOutcome::OtherPermissions)
+                }
+                (outcome, _) => outcome,
+            };
             Message::ChatUi(Action::CapacityRouted(target, receipt, outcome))
+        })
+    }
+
+    /// What tells whether another account would start `runtime`'s draft with
+    /// the permissions it shows, or `None` where they go with the draft: they
+    /// were chosen for it, or are read-only, which its start names.
+    pub(super) fn permissions_elsewhere(&self, runtime: &Runtime) -> Option<PermissionsElsewhere> {
+        let launch = &runtime.session.launch;
+        let recipe = &launch.recipe;
+        let shown = runtime
+            .chosen_permission_mode()
+            .filter(|mode| !chat::permission_mode::codex_reads_only(mode))?;
+        if launch.provider != Provider::Codex
+            || recipe.environment.contains_key(REMEMBERED_DRAFT_PERMISSION)
+            || recipe_permission_mode(recipe, launch.provider) != PermissionPreview::ReadConfig
+        {
+            return None;
+        }
+        let current = self.chat_account(launch.provider, recipe);
+        Some(PermissionsElsewhere {
+            shown: shown.to_owned(),
+            recipes: self
+                .listed_accounts(launch.provider)
+                .filter(|account| current.as_ref() != Some(&account.id()))
+                .filter_map(|account| {
+                    let mut recipe = recipe.clone();
+                    bind_chat_account(&mut recipe, account).ok()?;
+                    Some((account.id(), recipe))
+                })
+                .collect(),
         })
     }
 
@@ -1936,6 +2004,20 @@ impl Cagents {
                     };
                     Some(account)
                 }
+            }
+            CapacityRouteOutcome::OtherPermissions => {
+                if current
+                    .as_ref()
+                    .and_then(|id| self.known_account(id))
+                    .is_some_and(|account| self.routing_account_blocked(&account))
+                {
+                    return self.decline_send(
+                        target,
+                        SendRefusal::PermissionModeChanged,
+                        "The account with usage left may start with other permissions. Choose this chat's permissions and send again.",
+                    );
+                }
+                None
             }
         };
         let held_for_update = self.chat_held_for_update(target);
