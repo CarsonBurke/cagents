@@ -256,6 +256,11 @@ pub(super) struct Memory {
     /// it to work, so each is asked about up to `MERGES_SETTLE_IN` times
     /// more, `OTHERS_MERGE_KNOWN_AFTER` apart.
     unsettled: Unsettled,
+    /// The repository `others` was restored for, until one is resolved.
+    restored_for: Option<GitHubRepoKey>,
+    /// Checked-out branches no lookup has answered at their commit wait for
+    /// a later poll, and this one answered some.
+    catching_up: bool,
     listings: Listings,
     listing: Option<ListingLease>,
 }
@@ -267,6 +272,8 @@ impl Memory {
             others: BTreeMap::new(),
             unread: BTreeMap::new(),
             unsettled: BTreeMap::new(),
+            restored_for: None,
+            catching_up: false,
             listings,
             listing: None,
         }
@@ -283,10 +290,13 @@ impl Memory {
 
     /// Branch lookups made in another repository don't carry over.
     fn remember_repository(&mut self, repository: GitHubRepoKey, remotes: Vec<RemoteRecord>) {
+        let restored = self.restored_for.take();
         if self
             .repository
             .as_ref()
-            .is_some_and(|(previous, _, _)| *previous != repository)
+            .map(|(previous, _, _)| previous)
+            .or(restored.as_ref())
+            .is_some_and(|previous| *previous != repository)
         {
             self.others.clear();
             self.unread.clear();
@@ -294,6 +304,33 @@ impl Memory {
             self.listing = None;
         }
         self.repository = Some((repository, remotes, Instant::now()));
+    }
+
+    /// Whether the next poll should come soon, to go on looking up branches
+    /// whose pull requests nobody has asked about yet.
+    pub(super) fn catching_up(&self) -> bool {
+        self.catching_up
+    }
+
+    /// Keeps the merged pull requests an earlier daemon looked up. Each stands
+    /// while its branch stays at the commit that merged, so a restart doesn't
+    /// ask about every finished branch again, a batch per poll, and call it
+    /// unmerged until its turn comes.
+    pub(super) fn restore_merged(&mut self, snapshot: &Snapshot) {
+        self.restored_for = Some(snapshot.repository.clone());
+        for (branch, found) in &snapshot.others {
+            if found.state.0 == "MERGED" && !found.head_ref_oid.is_empty() {
+                let read = snapshot.others_read.get(branch).copied();
+                self.others.insert(
+                    branch.clone(),
+                    (
+                        Instant::now(),
+                        found.head_ref_oid.clone(),
+                        Some((found.clone(), read)),
+                    ),
+                );
+            }
+        }
     }
 
     /// Seeds the shared in-memory listing cache from a persisted snapshot on
@@ -766,7 +803,10 @@ fn read(
 /// Looks up the pull request of each checked-out branch the listing doesn't
 /// cover, which someone else opened, a batch of branches per poll. A merged
 /// or closed one stands while its branch stays at the commit it was found
-/// for, so a project's finished branches cost one lookup each, ever.
+/// for, so a project's finished branches cost one lookup each, ever. Branches
+/// never asked about at their commit go first, then those asked longest ago:
+/// a project with more branches without a pull request than a few polls can
+/// ask about would otherwise ask about the first of them forever.
 fn look_up_others<E: crate::repository::ProcessExecutor>(
     gh: &GitHubService<E>,
     checked_out: &[(PathBuf, String, String)],
@@ -781,10 +821,19 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
     let mut unsettled = std::mem::take(&mut memory.unsettled);
     // Branches the listing doesn't cover and no standing lookup answers, a
     // batch of them per poll; the rest wait their turn.
-    let mut ask = Vec::new();
+    let mut due = Vec::new();
     for (worktree, branch, oid) in checked_out {
-        if snapshot.for_branch(branch, Some(oid)).is_some() {
-            memory.others.remove(branch);
+        if let Some(listed) = snapshot.for_branch(branch, Some(oid)) {
+            // The listing holds only the latest pull requests. One that
+            // merged leaves it for newer ones, and still stands then.
+            if listed.state.0 == "MERGED" && listed.head_ref_oid == *oid {
+                let kept = Some((listed.clone(), snapshot.read));
+                memory
+                    .others
+                    .insert(branch.clone(), (Instant::now(), oid.clone(), kept));
+            } else {
+                memory.others.remove(branch);
+            }
             continue;
         }
         let fresh = memory.others.get(branch).filter(|(at, head, found)| {
@@ -802,22 +851,38 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
                     snapshot.insert_other(branch, found, read);
                 }
             }
-            None if ask.len() < crate::github::BRANCH_HEAD_BATCH => {
-                let Some(head_repository) = head_repository(worktree, branch) else {
-                    memory
-                        .others
-                        .insert(branch.clone(), (Instant::now(), oid.clone(), None));
-                    continue;
-                };
-                ask.push(crate::github::BranchHead {
-                    head_repository,
-                    branch: branch.clone(),
-                    head_oid: oid.clone(),
-                });
+            None => {
+                let asked = memory
+                    .others
+                    .get(branch)
+                    .filter(|(_, head, _)| head == oid)
+                    .map(|(at, _, _)| *at);
+                due.push((asked, worktree, branch, oid));
             }
-            None => {}
         }
     }
+    // Stable, so branches alike keep the order of their worktrees.
+    due.sort_by_key(|(asked, ..)| *asked);
+    let mut ask = Vec::new();
+    let mut waiting = false;
+    for (asked, worktree, branch, oid) in due {
+        if ask.len() == crate::github::BRANCH_HEAD_BATCH {
+            waiting = asked.is_none();
+            break;
+        }
+        let Some(head_repository) = head_repository(worktree, branch) else {
+            memory
+                .others
+                .insert(branch.clone(), (Instant::now(), oid.clone(), None));
+            continue;
+        };
+        ask.push(crate::github::BranchHead {
+            head_repository,
+            branch: branch.clone(),
+            head_oid: oid.clone(),
+        });
+    }
+    memory.catching_up = false;
     if !ask.is_empty() {
         let reading = crate::github::Reading::start();
         let answers = gh.resolve_branch_heads(&snapshot.repository, &ask, cancellation);
@@ -839,6 +904,8 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
                 // Asked again next poll; the cards stand.
                 crate::github::BranchPullRequest::Unanswered => continue,
             };
+            // Waits out the ordinary interval when GitHub answers nothing.
+            memory.catching_up = waiting;
             memory.others.insert(
                 head.branch.clone(),
                 (Instant::now(), head.head_oid, found.clone()),
@@ -1446,6 +1513,107 @@ mod tests {
         assert_eq!(requests, ["lookup 7", "checks 6"]);
         assert_eq!(snapshot.others.len(), 66);
         assert!(poll(&mut memory).0.is_empty());
+    }
+
+    /// Polls `checked_out` once, and returns the branches a pull request was
+    /// found for.
+    fn look_up(
+        gh: &GitHubService<Arc<Others>>,
+        checked_out: &[(PathBuf, String, String)],
+        memory: &mut Memory,
+        listed: Vec<PullRequest>,
+    ) -> Snapshot {
+        let mut snapshot = Snapshot {
+            repository: key("me"),
+            remotes: vec![key("me")],
+            pull_requests: listed,
+            others: BTreeMap::new(),
+            read: None,
+            others_read: BTreeMap::new(),
+            validator: None,
+        };
+        look_up_others(
+            gh,
+            checked_out,
+            memory,
+            &mut snapshot,
+            |_, _| Some(key("me")),
+            &CancellationToken::new(),
+        );
+        snapshot
+    }
+
+    fn checkouts(branches: impl IntoIterator<Item = String>) -> Vec<(PathBuf, String, String)> {
+        branches
+            .into_iter()
+            .map(|branch| (format!("/w/{branch}").into(), branch, "a".to_owned()))
+            .collect()
+    }
+
+    /// Lookups of branches without a pull request expire before a project
+    /// with hundreds of them has asked about each.
+    #[test]
+    fn branches_without_a_pull_request_never_keep_a_merged_one_from_its_turn() {
+        let gh = GitHubService::new("gh", Arc::new(Others::default()));
+        let checked_out = checkouts(
+            (0..60)
+                .map(|index| format!("none-{index}"))
+                .chain(["merged-last".to_owned()]),
+        );
+        let mut memory = Memory::default();
+        assert!(
+            look_up(&gh, &checked_out, &mut memory, vec![])
+                .others
+                .is_empty()
+        );
+        assert!(memory.catching_up(), "eleven were never asked about");
+        for (at, ..) in memory.others.values_mut() {
+            *at -= OTHERS_MISSING_FOR;
+        }
+        let snapshot = look_up(&gh, &checked_out, &mut memory, vec![]);
+        assert!(snapshot.others.contains_key("merged-last"));
+        assert!(!memory.catching_up(), "the rest were only asked before");
+    }
+
+    #[test]
+    fn a_merged_branch_is_not_asked_about_again_after_a_restart_or_leaving_the_listing() {
+        let executor = Arc::new(Others::default());
+        let gh = GitHubService::new("gh", executor.clone());
+        let checked_out = checkouts(["merged-1".to_owned(), "open-2".to_owned()]);
+        let mut memory = Memory::default();
+        let snapshot = look_up(&gh, &checked_out, &mut memory, vec![]);
+        assert_eq!(snapshot.others.len(), 2);
+
+        let restored: Snapshot =
+            serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+        let mut restarted = Memory::default();
+        restarted.restore_merged(&restored);
+        restarted.remember_repository(key("me"), vec![]);
+        executor.requests.lock().unwrap().clear();
+        let again = look_up(&gh, &checked_out, &mut restarted, vec![]);
+        assert_eq!(again.others.len(), 2);
+        assert_eq!(executor.requests.lock().unwrap()[0], "lookup 1");
+        // At another commit, what merged says nothing of it.
+        let mut moved = checked_out.clone();
+        moved[0].2 = "b".into();
+        executor.requests.lock().unwrap().clear();
+        look_up(&gh, &moved, &mut restarted, vec![]);
+        assert_eq!(*executor.requests.lock().unwrap(), ["lookup 1"]);
+
+        // What was restored for another repository is dropped.
+        let mut elsewhere = Memory::default();
+        elsewhere.restore_merged(&restored);
+        elsewhere.remember_repository(key("other"), vec![]);
+        assert!(elsewhere.others.is_empty());
+
+        // Listed as merged, then pushed out of the listing by newer ones.
+        let mut memory = Memory::default();
+        let merged = pull_request(1, "merged-1", "a", "MERGED", "2026-10-01T00:00:00Z");
+        executor.requests.lock().unwrap().clear();
+        look_up(&gh, &checked_out[..1], &mut memory, vec![merged]);
+        let later = look_up(&gh, &checked_out[..1], &mut memory, vec![]);
+        assert!(later.others.contains_key("merged-1"));
+        assert!(executor.requests.lock().unwrap().is_empty());
     }
 
     /// One pull request GitHub can't list the checks of keeps no other's from
