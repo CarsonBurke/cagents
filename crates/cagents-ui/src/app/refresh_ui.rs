@@ -20,6 +20,10 @@ const MAX_PROJECT_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// State reconciliation that has no completion event gets a bounded retry,
 /// but never keeps a permanent application clock alive.
 const RECONCILIATION_RETRY: Duration = Duration::from_secs(10);
+/// A folder that came back but can't be read yet, as while a checkout is
+/// copied into place or a disk is mounted, waits twice as long after each
+/// failed read, up to this.
+const MAX_RETURN_BACKOFF: Duration = Duration::from_secs(5 * 60);
 /// How long after a watched change to the Changes panel's checkout the panel
 /// reads it again, and the least time between one such read ending and the
 /// next beginning. An agent's edits come in bursts, and every change of one
@@ -143,10 +147,10 @@ pub(super) struct State {
     pub(super) source_reload: SourceReload,
     pub(super) device_source_poll: source_control_ui::DeviceSourcePoll,
     pub(super) projects: HashMap<ProjectId, CancellationToken>,
-    /// This computer's unreadable projects whose folder is not there, each
-    /// with whether a look for it is out. Nothing else reads them until it is
-    /// back, or until someone presses Try again.
-    pub(super) gone: HashMap<ProjectId, bool>,
+    /// This computer's unreadable projects whose folder was not there, until
+    /// a read of it succeeds again. Nothing else reads them meanwhile, unless
+    /// someone presses Try again.
+    pub(super) gone: HashMap<ProjectId, Gone>,
     /// The next retry for consumers which have no completion-driven wake.
     /// This is state, rather than a fresh `now + interval` in
     /// `subscription()`, so unrelated messages preserve the timer identity.
@@ -394,7 +398,45 @@ impl ProjectSchedule {
     }
 }
 
+/// The wait for a project's folder to come back and be read.
+#[derive(Debug, Default)]
+pub(super) struct Gone {
+    /// A look for the folder is out.
+    looking: bool,
+    /// The read under way began by itself.
+    automatic: bool,
+    /// The reads that failed since the folder was last missing.
+    failures: u32,
+    /// When the folder is next looked for after such a failure.
+    retry_at: Option<Instant>,
+}
+
+impl Gone {
+    fn waits(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|due| now < due)
+    }
+
+    fn read_failed(&mut self, now: Instant) {
+        // Past the shift's bound the wait has long reached its own.
+        let wait = RECONCILIATION_RETRY * (1_u32 << self.failures.min(8));
+        self.retry_at = Some(now + wait.min(MAX_RETURN_BACKOFF));
+        self.failures = self.failures.saturating_add(1);
+    }
+}
+
 impl State {
+    /// A read of `project` failed. `None` unless its folder is being waited
+    /// for, which then goes on; otherwise whether that read began by itself.
+    pub(super) fn returning_read_failed(
+        &mut self,
+        project: ProjectId,
+        now: Instant,
+    ) -> Option<bool> {
+        let gone = self.gone.get_mut(&project)?;
+        gone.read_failed(now);
+        Some(gone.automatic)
+    }
+
     pub(super) fn forget_project(&mut self, project: ProjectId) {
         self.schedule.forget(project);
         self.gone.remove(&project);
@@ -842,18 +884,21 @@ impl Cagents {
             })
     }
 
-    /// Looks for the folder of every project known to have lost its own.
+    /// Looks for the folder of every project known to have lost its own,
+    /// except where a read has just failed and waits its turn.
     fn look_for_gone_projects(&mut self) -> Task<Message> {
+        let now = Instant::now();
         let model = &self.sidebar_model;
         let mut looks = Vec::new();
-        self.refresh_ui.gone.retain(|&id, looking| {
+        self.refresh_ui.gone.retain(|&id, gone| {
             let Some(row) = model
                 .project(id)
                 .filter(|project| project.unreachable.is_some())
             else {
                 return false;
             };
-            if !std::mem::replace(looking, true) {
+            if !row.reloading && !gone.looking && !gone.waits(now) {
+                gone.looking = true;
                 looks.push(root_check_task(id, row.repository.clone()));
             }
             true
@@ -862,7 +907,9 @@ impl Cagents {
     }
 
     fn project_root_checked(&mut self, project: ProjectId, present: bool) -> Task<Message> {
-        let was_gone = self.refresh_ui.gone.remove(&project).is_some();
+        if let Some(gone) = self.refresh_ui.gone.get_mut(&project) {
+            gone.looking = false;
+        }
         // A read under way, or one that has succeeded since, settles it.
         let Some(row) = self
             .sidebar_model
@@ -872,16 +919,26 @@ impl Cagents {
             return Task::none();
         };
         if !present {
-            self.refresh_ui.gone.insert(project, false);
+            self.refresh_ui.gone.insert(project, Gone::default());
             return Task::none();
         }
-        if !was_gone {
-            // The folder was there all along, so the read failed for a reason
-            // that reading it again at once would only meet again.
+        // A folder that was there all along could not be read for a reason
+        // that reading it again would only meet again. One that came back is
+        // read, unless a read failed since this look began.
+        if self
+            .refresh_ui
+            .gone
+            .get(&project)
+            .is_none_or(|gone| gone.waits(Instant::now()))
+        {
             return Task::none();
         }
         let (repository, kind) = (row.repository.clone(), row.kind);
-        self.project_load_task(repository, Some(project), false, Some(kind))
+        let read = self.project_load_task(repository, Some(project), false, Some(kind));
+        if let Some(gone) = self.refresh_ui.gone.get_mut(&project) {
+            gone.automatic = true;
+        }
+        read
     }
 
     pub(super) fn sync_refresh_reconciliation_deadline(&mut self) {
@@ -1424,7 +1481,10 @@ impl Cagents {
         }
         self.refresh_ui.schedule.started(project_id, Instant::now());
         self.refresh_ui.git.forget(project_id);
-        self.refresh_ui.gone.remove(&project_id);
+        // Only a read that succeeds ends the wait for its folder.
+        if let Some(gone) = self.refresh_ui.gone.get_mut(&project_id) {
+            gone.automatic = false;
+        }
         let cancellation = CancellationToken::default();
         if let Some(previous) = self
             .refresh_ui
@@ -2192,9 +2252,113 @@ mod tests {
         std::fs::create_dir(&repository).unwrap();
         let look = app.look_for_gone_projects();
         deliver(&mut app, look);
-        assert!(app.refresh_ui.gone.is_empty());
         assert!(app.sidebar_model.project(project).unwrap().reloading);
         assert!(app.repository_load.generations.contains_key(&project));
+        assert_eq!(
+            app.look_for_gone_projects().units(),
+            0,
+            "looked for while it is read"
+        );
+    }
+
+    /// A checkout being copied back has its `.git` before the `HEAD` in it.
+    /// The reads that fail meanwhile are made again, further and further
+    /// apart and without a notice each, until one succeeds.
+    #[test]
+    fn a_folder_that_returns_half_copied_is_read_until_it_loads() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = directory.path().canonicalize().unwrap().join("repo");
+        let repository = checkout.join(".git");
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.refresh_ui.focused = true;
+        let project = ProjectId::new();
+        let mut row = SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "Copied".into(),
+            repository.clone(),
+            Vec::new(),
+            Vec::new(),
+        );
+        row.unreachable = Some("No folder found".into());
+        app.sidebar_model.projects.push(row);
+        app.refresh_ui.gone.insert(project, Gone::default());
+        // One look finds the folder and starts a read, whose answer is what
+        // the disk holds.
+        let read = |app: &mut Cagents| {
+            let look = app.look_for_gone_projects();
+            let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
+                panic!("expected a look for the folder");
+            };
+            drop(app.update_refresh(action));
+            assert!(app.sidebar_model.project(project).unwrap().reloading);
+            let generation = app.repository_load.generations[&project];
+            let result =
+                load_repository_checkout(&repository, Some(project), &CancellationToken::default());
+            drop(app.update(Message::RepositoryLoaded {
+                open_cards: false,
+                project_id: project,
+                generation,
+                result: result.map(Box::new),
+            }));
+        };
+
+        std::fs::create_dir_all(&repository).unwrap();
+        let mut waited = Duration::ZERO;
+        for failures in 1..=3 {
+            let began = Instant::now();
+            read(&mut app);
+            let row = app.sidebar_model.project(project).unwrap();
+            assert!(row.unreachable.is_some() && !row.reloading);
+            assert!(app.status.is_none(), "a notice repeats the row");
+            assert_eq!(app.look_for_gone_projects().units(), 0, "it does not wait");
+            assert!(app.reconciliation_refresh_needed(), "no tick looks for it");
+            let gone = app.refresh_ui.gone.get_mut(&project).unwrap();
+            assert_eq!(gone.failures, failures);
+            // Time passes.
+            let wait = gone.retry_at.take().unwrap() - began;
+            assert!(wait > waited, "{wait:?} after {waited:?}");
+            waited = wait;
+        }
+
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&checkout)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--template="]);
+        git(&["commit", "--allow-empty", "-m", "initial"]);
+        read(&mut app);
+        let row = app.sidebar_model.project(project).unwrap();
+        assert_eq!(row.unreachable, None);
+        assert_eq!(row.worktrees.len(), 1);
+        assert!(app.refresh_ui.gone.is_empty());
+    }
+
+    #[test]
+    fn the_wait_for_a_returned_folder_is_bounded() {
+        let now = Instant::now();
+        let mut gone = Gone::default();
+        for seconds in [10, 20, 40, 80, 160, 300, 300] {
+            gone.read_failed(now);
+            assert_eq!(gone.retry_at, Some(now + Duration::from_secs(seconds)));
+        }
+        gone.failures = u32::MAX;
+        gone.read_failed(now);
+        assert_eq!(gone.retry_at, Some(now + MAX_RETURN_BACKOFF));
     }
 
     /// A folder that is there and could not be read waits for Try again, as

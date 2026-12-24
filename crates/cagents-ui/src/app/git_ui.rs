@@ -1407,7 +1407,9 @@ impl Cagents {
             self.status = None;
         }
         finish_repository_load_failure(&mut self.sidebar_model, project, reason);
-        self.refresh_ui.gone.insert(project, false);
+        self.refresh_ui
+            .gone
+            .insert(project, refresh_ui::Gone::default());
         // The Changes panel reads the folder once more, to say so itself
         // rather than keep showing what was there.
         let shown = self

@@ -279,6 +279,9 @@ impl Cagents {
             return ControlFlow::Break(Task::none());
         };
         self.refresh_ui.projects.remove(&project_id);
+        if result.is_ok() {
+            self.refresh_ui.gone.remove(&project_id);
+        }
         if shared_repository.is_some()
             && result
                 .as_ref()
@@ -690,16 +693,25 @@ impl Cagents {
                 self.repository_load
                     .github_availability
                     .insert(project_id, unavailable);
-                self.status = Some(TransientNotice::failure(
-                    Raised::Background,
-                    "Couldn't read one of your projects. It stays in the sidebar.",
-                    &error,
-                ));
+                let returning = self
+                    .refresh_ui
+                    .returning_read_failed(project_id, Instant::now());
+                // The row says why already, and goes on saying it while its
+                // folder is tried again by itself.
+                if returning != Some(true) {
+                    self.status = Some(TransientNotice::failure(
+                        Raised::Background,
+                        "Couldn't read one of your projects. It stays in the sidebar.",
+                        &error,
+                    ));
+                }
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
-                task = Task::batch([
-                    self.apply_closed_project_tombstones(),
-                    self.look_for_unread_project(project_id),
-                ]);
+                let look = if returning.is_none() {
+                    self.look_for_unread_project(project_id)
+                } else {
+                    Task::none()
+                };
+                task = Task::batch([self.apply_closed_project_tombstones(), look]);
             }
         }
         ControlFlow::Continue(task)
