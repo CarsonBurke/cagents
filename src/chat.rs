@@ -1338,6 +1338,12 @@ pub struct Snapshot {
     /// client wire for the same reason as the count.
     #[serde(skip)]
     pub background_commands: Vec<String>,
+    /// What the agent left running that ended without the agent hearing of
+    /// it, for a provider that does not wake its agent then: Codex alone. An
+    /// end stays until a turn has told the agent of it. Off the client wire
+    /// for the same reason as the count.
+    #[serde(skip)]
+    pub background_ends: Vec<crate::agent::background::End>,
     /// Whether the conversation was at work, or waiting on the user, when
     /// its provider ended: `None` while it runs. Recorded before the actor
     /// takes anything down, since closing a run clears what it was doing.
@@ -4377,6 +4383,9 @@ pub enum Event {
     /// The commands the provider now reports running in the background; see
     /// [`Snapshot::background_commands`].
     BackgroundCommands(Vec<String>),
+    /// What ended in the background that the agent has not heard of,
+    /// replacing the last; see [`Snapshot::background_ends`].
+    BackgroundEnds(Vec<crate::agent::background::End>),
     /// The plan the provider is now working to, replacing any earlier one.
     ///
     /// A plan is republished whole on every revision, so the newest event is

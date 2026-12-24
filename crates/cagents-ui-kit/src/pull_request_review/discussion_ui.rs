@@ -290,6 +290,11 @@ impl DiscussionState {
     pub(super) fn has_local_work(&self) -> bool {
         self.composer.is_some() || !self.summary.text().is_empty()
     }
+
+    /// Whether there is anything a save of the draft would keep.
+    fn has_draft(&self) -> bool {
+        self.has_local_work() || self.unknown.is_some()
+    }
 }
 
 impl State {
@@ -312,22 +317,20 @@ impl State {
     }
 
     pub(super) fn local_drafts(&self) -> Option<cache::Drafts> {
-        (self.discussion.has_local_work() || self.discussion.unknown.is_some()).then(|| {
-            cache::Drafts {
-                composer: self
-                    .discussion
-                    .composer
-                    .as_ref()
-                    .map(|composer| cache::Draft {
-                        context: composer.authority.context.clone(),
-                        range: composer.range.clone(),
-                        destination: composer.destination.clone(),
-                        body: composer.content.text(),
-                    }),
-                summary: self.discussion.summary.text(),
-                event: self.discussion.event,
-                unknown: self.discussion.unknown.clone(),
-            }
+        self.discussion.has_draft().then(|| cache::Drafts {
+            composer: self
+                .discussion
+                .composer
+                .as_ref()
+                .map(|composer| cache::Draft {
+                    context: composer.authority.context.clone(),
+                    range: composer.range.clone(),
+                    destination: composer.destination.clone(),
+                    body: composer.content.text(),
+                }),
+            summary: self.discussion.summary.text(),
+            event: self.discussion.event,
+            unknown: self.discussion.unknown.clone(),
         })
     }
     pub(super) fn restore_drafts(
@@ -369,7 +372,7 @@ impl State {
         } else if self.discussion.unknown.is_some() {
             Some(UNCONFIRMED)
         } else if (self.discussion.has_local_work() && self.cache.is_none())
-            || (!self.discussion.drafts_saved && self.cache.is_some())
+            || self.waits_for_draft()
             || self.parked_discussions.iter().any(|(_, discussion)| {
                 discussion.has_local_work() && (!discussion.drafts_saved || self.cache.is_none())
             })
@@ -391,11 +394,30 @@ impl State {
         }
     }
 
+    /// Whether leaving has to wait for the draft to be saved. The write that
+    /// takes a discarded one off this computer is waited for too, but holds
+    /// nothing once it failed: there is no text left to lose, and the next
+    /// save tries it again.
+    pub(super) fn waits_for_draft(&self) -> bool {
+        self.cache.is_some()
+            && self.drafts_need_save()
+            && (self.discussion.has_draft() || self.cache_save_error.is_none())
+    }
+
     /// What kept the draft from being saved, while it still isn't.
     pub(super) fn unsaved_draft_reason(&self) -> Option<&str> {
         self.cache_save_error
             .as_deref()
-            .filter(|_| self.drafts_need_save())
+            .filter(|_| self.drafts_need_save() && self.discussion.has_draft())
+    }
+
+    /// Forgets that a draft couldn't be saved once it is discarded, as its
+    /// removal is about to be written.
+    pub(super) fn forget_discarded_draft(&mut self) {
+        if !self.discussion.has_draft() {
+            self.cache_save_error = None;
+            self.drop_unsaved_notice();
+        }
     }
 
     /// Whether something was refused because the draft isn't saved.
@@ -419,7 +441,7 @@ impl State {
             Some(self.discussion.write.sending)
         } else if self.discussion.unknown.is_some() {
             Some(UNCONFIRMED)
-        } else if self.cache.is_some() && !self.discussion.drafts_saved {
+        } else if self.waits_for_draft() {
             Some(self.unsaved_draft())
         } else {
             None

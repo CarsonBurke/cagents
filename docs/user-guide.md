@@ -975,6 +975,9 @@ come close together come as one message from cagents, which also says how many
 agents haven't finished. This works after an update or a restart too, and uses
 your allowance as any turn does.
 
+A Codex chat goes on the same way when its own subagents or a command it left
+running end. Claude already does that by itself.
+
 A chat you stopped stays stopped until you write to it, press **Send now** or have
 it go on after a usage limit, and is then told what ended in the last seven days.
 One you closed stays closed, and opening it again just to read it sets nothing off:
@@ -2680,7 +2683,9 @@ preserving the original line wrapping and column coordinates.
 - `Alt+Shift+A` goes through every agent to look at, in any project: those
   waiting for you first, then the failed ones, then the finished ones you
   haven't read, and around again. `Alt+Shift+Z` goes back. The command palette
-  has both, as **Next agent to look at** and **Previous agent to look at**.
+  has both, as **Next agent to look at** and **Previous agent to look at**. To
+  return to where you were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same
+  channel.
 - **Mark as read** in a channel's or worktree's menu clears what is unread
   there, and **Mark all as read** in the command palette clears all of it. A
   failure stays until you deal with it.

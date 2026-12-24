@@ -1491,6 +1491,19 @@ class QueuedWork(unittest.TestCase):
         args = parser.parse_args(['--queue-behind', '3', '--turn-seconds', '20'])
         self.assertEqual(parser.parse_args(scenario.seed_flags(args)), args)
 
+    def test_the_desktop_outlasts_the_queued_turns(self):
+        spec = importlib.util.spec_from_file_location('rehearsal_desktop', REPOSITORY/'scripts/rehearse_update_run.py')
+        scenario = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scenario)
+        seconds = lambda **run: scenario.desktop_seconds(
+            SimpleNamespace(**{'go_back': None, 'queue_behind': 0, 'turn_seconds': 0, **run}))
+        self.assertEqual(seconds(), 900)
+        self.assertEqual(seconds(turn_seconds=240), 900)
+        self.assertEqual(seconds(queue_behind=1, turn_seconds=150), 1350)
+        self.assertEqual(seconds(go_back='converted'), 1500)
+        # A desktop may hold a native slot for no longer.
+        self.assertEqual(seconds(queue_behind=2, turn_seconds=240), 1800)
+
 
 class PermissionReviewer(unittest.TestCase):
     """--permission-reviewer: OLD's own reviewer, carried over by NEW's built-in."""

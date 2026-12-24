@@ -3017,7 +3017,7 @@ impl Cagents {
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),
             Message::AgentsUi(action) => self.update_agents_ui(action),
-            Message::DecisionInbox(action) => self.update_decision_inbox(action),
+            Message::DecisionInbox(way) => self.open_agent_beside(way),
             Message::GitUi(git_ui::Action::Changed) => {
                 // Untracked paths alone only owe the Changes panel a read.
                 if !self.git_watch_changed() && !self.update_tail_may_close_or_commit() {

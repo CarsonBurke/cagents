@@ -2957,6 +2957,7 @@ fn adapter() -> Codex {
         requests: BTreeMap::new(),
         request_limit_notified: false,
         terminals: Default::default(),
+        ends: Default::default(),
         active_items: BTreeMap::new(),
         output_streams: BTreeMap::new(),
         output_windows: BTreeMap::new(),
@@ -12572,6 +12573,267 @@ fn a_codex_that_cannot_list_its_commands_stops_them_with_their_turn() {
     codex.receive(json!({"id":asked["id"],"error":{"code":-32601,"message":"method not found"}}));
     assert_eq!(codex.row("one", "build"), Some(ToolStatus::Stopped));
     assert_eq!(codex.says(), (crate::agent::ActivityState::Idle, None));
+}
+
+/// A Codex conversation whose rollout says what its model was told.
+struct Told {
+    home: tempfile::TempDir,
+    codex: Backgrounds,
+    lines: String,
+}
+
+impl Told {
+    const THREAD: &str = "019b2c3d-4e5f-7000-8000-000000000002";
+
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("sessions/2026/12/18")).unwrap();
+        let mut codex = Backgrounds::new();
+        codex.adapter.thread = Some(Self::THREAD.into());
+        codex.adapter.expected_home = home.path().to_path_buf();
+        let mut told = Self {
+            home,
+            codex,
+            lines: String::new(),
+        };
+        told.records(json!({"type":"session_meta","payload":{"id":Self::THREAD}}));
+        told
+    }
+
+    fn records(&mut self, record: Value) {
+        self.lines.push_str(&record.to_string());
+        self.lines.push('\n');
+        let name = format!("rollout-2026-12-18T10-00-00-{}.jsonl", Self::THREAD);
+        let path = self.home.path().join("sessions/2026/12/18").join(name);
+        std::fs::write(path, &self.lines).unwrap();
+    }
+
+    /// What a tool call returned to the model.
+    fn returns(&mut self, header: &str) {
+        self.records(json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call",
+            "output":format!("Wall time: 1.0000 seconds\n{header}\nOutput:\nprinted session ID 9999")}}));
+    }
+
+    fn polls(&mut self, session: u64) {
+        self.records(json!({"type":"response_item","payload":{"type":"function_call","name":"write_stdin","call_id":"poll",
+            "arguments":json!({"session_id":session,"chars":""}).to_string()}}));
+    }
+
+    fn turn_starts(&mut self, turn: &str) {
+        self.records(json!({"type":"event_msg","payload":{"type":"task_started","turn_id":turn}}));
+        self.codex.receive(json!({"method":"turn/started","params":{"threadId":Self::THREAD,"turn":{"id":turn,"status":"inProgress","items":[]}}}));
+    }
+
+    /// Codex then lists the commands `running` that go on.
+    fn turn_ends(&mut self, turn: &str, status: &str, running: &[(&str, &str)]) {
+        let asked = self.codex.receive(json!({"method":"turn/completed","params":{"threadId":Self::THREAD,"turn":{"id":turn,"status":status,"items":[]}}}));
+        if let Some(asked) = asked {
+            self.codex.lists(&asked, running);
+        }
+    }
+
+    fn item(&mut self, method: &str, turn: &str, item: Value) {
+        self.codex.receive(
+            json!({"method":method,"params":{"threadId":Self::THREAD,"turnId":turn,"item":item}}),
+        );
+    }
+
+    fn command_starts(&mut self, turn: &str, id: &str, session: u64) {
+        self.item(
+            "item/started",
+            turn,
+            json!({"id":id,"type":"commandExecution","command":id,"cwd":"/tmp",
+            "processId":session.to_string(),"status":"inProgress","commandActions":[]}),
+        );
+    }
+
+    fn command_ends(&mut self, turn: &str, id: &str, session: u64, code: i64) {
+        let status = if code == 0 { "completed" } else { "failed" };
+        self.item("item/completed", turn, json!({"id":id,"type":"commandExecution","command":id,"cwd":"/tmp",
+            "processId":session.to_string(),"status":status,"exitCode":code,"durationMs":60_000,"commandActions":[]}));
+    }
+
+    fn child_ends(&mut self, turn: &str, status: &str) {
+        self.codex.receive(json!({"method":"turn/completed","params":{"threadId":"child","turn":{"id":turn,"status":status,"items":[]}}}));
+    }
+
+    /// Each end the agent has not heard of, and whether it failed.
+    fn unheard(&self) -> Vec<(&str, bool)> {
+        self.codex
+            .snapshot
+            .background_ends
+            .iter()
+            .map(|end| (end.id.as_str(), end.failed))
+            .collect()
+    }
+}
+
+/// Codex tells its model nothing when a command left running ends, so the
+/// end is listed until a turn has read it.
+#[test]
+fn a_command_that_ends_at_rest_is_unheard_until_a_turn_reads_it() {
+    let mut told = Told::new();
+    told.turn_starts("one");
+    told.command_starts("one", "build", 41);
+    told.returns("Process running with session ID 41");
+    told.turn_ends("one", "completed", &[("build", "build")]);
+    assert!(told.unheard().is_empty());
+    told.command_ends("one", "build", 41, 1);
+    assert_eq!(told.unheard(), [("one/build", true)]);
+    assert_eq!(told.codex.snapshot.background_ends[0].label, "build");
+
+    // A turn that does not look at it leaves it unheard.
+    told.turn_starts("two");
+    told.turn_ends("two", "completed", &[]);
+    assert_eq!(told.unheard(), [("one/build", true)]);
+    told.turn_starts("three");
+    told.polls(41);
+    told.returns("Process exited with code 1");
+    told.turn_ends("three", "completed", &[]);
+    assert!(told.unheard().is_empty());
+}
+
+/// An end that is gone counts as read, so turns that never looked at one leave
+/// it listed.
+#[test]
+fn an_unread_end_stays_listed_however_many_turns_pass() {
+    let mut told = Told::new();
+    told.turn_starts("one");
+    told.command_starts("one", "build", 41);
+    told.turn_ends("one", "completed", &[("build", "build")]);
+    told.command_ends("one", "build", 41, 0);
+    for turn in ["two", "three", "four", "five"] {
+        told.turn_starts(turn);
+        told.turn_ends(turn, "completed", &[]);
+        assert_eq!(told.unheard(), [("one/build", false)], "{turn}");
+    }
+}
+
+/// During a turn an end is news only once the turn is over, and only if the
+/// last its model heard is that the command runs.
+#[test]
+fn a_command_that_ends_during_a_turn_is_unheard_only_if_it_was_not_read() {
+    let running = "Process running with session ID 41";
+    let exited = "Process exited with code 0";
+    for (polled, answers, code, unheard) in [
+        // Its call returned while it ran, and nothing asked again.
+        (false, vec![running], 0, true),
+        // Its call returned its end.
+        (false, vec![exited], 0, false),
+        // A poll found it running, then it ended.
+        (true, vec![running, running], 0, true),
+        // A poll found it ended.
+        (true, vec![running, exited], 0, false),
+        // The agent killed it.
+        (false, vec![running], 143, false),
+    ] {
+        let mut told = Told::new();
+        told.turn_starts("one");
+        told.command_starts("one", "build", 41);
+        for (at, answer) in answers.iter().enumerate() {
+            if at > 0 && polled {
+                told.polls(41);
+            }
+            told.returns(answer);
+        }
+        told.command_ends("one", "build", 41, code);
+        assert!(told.unheard().is_empty(), "the turn may yet read it");
+        told.turn_ends("one", "completed", &[]);
+        assert_eq!(!told.unheard().is_empty(), unheard, "{answers:?} {code}");
+    }
+}
+
+/// A script that polls reads what it asks for, by number or in a variable.
+#[test]
+fn a_script_that_polls_a_command_has_read_its_end() {
+    for (script, unheard) in [
+        ("await tools.write_stdin({session_id: 41})", false),
+        ("await tools.write_stdin({session_id: last})", false),
+        ("await tools.write_stdin({session_id: 7})", true),
+    ] {
+        let mut told = Told::new();
+        told.turn_starts("one");
+        told.command_starts("one", "build", 41);
+        told.records(
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"a",
+            "output":[{"type":"input_text","text":"{\"session_id\":41,\"output\":\"\"}"}]}}),
+        );
+        told.records(json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"b","input":script}}));
+        told.command_ends("one", "build", 41, 0);
+        told.turn_ends("one", "completed", &[]);
+        assert_eq!(!told.unheard().is_empty(), unheard, "{script}");
+    }
+}
+
+/// Without the turn's record nobody can say what its model read.
+#[test]
+fn an_end_during_a_turn_without_a_record_counts_as_read() {
+    let mut told = Told::new();
+    told.turn_starts("one");
+    told.command_starts("one", "build", 41);
+    told.returns("Process running with session ID 41");
+    told.command_ends("one", "build", 41, 0);
+    std::fs::remove_dir_all(told.home.path().join("sessions")).unwrap();
+    told.turn_ends("one", "completed", &[]);
+    assert!(told.unheard().is_empty());
+}
+
+/// What ends with or right after a turn the person stopped is no news. A
+/// command that went on past it is.
+#[test]
+fn a_stopped_turn_leaves_no_end_unheard() {
+    let mut told = Told::new();
+    told.turn_starts("one");
+    told.command_starts("one", "build", 41);
+    told.command_starts("one", "test", 42);
+    told.command_starts("one", "server", 43);
+    told.returns("Process running with session ID 41");
+    told.command_ends("one", "build", 41, 0);
+    let asked = told
+        .codex
+        .receive(json!({"method":"turn/completed","params":{"threadId":Told::THREAD,"turn":{"id":"one","status":"interrupted","items":[]}}}))
+        .unwrap();
+    told.command_ends("one", "test", 42, 1);
+    assert!(told.unheard().is_empty());
+    let again = told.codex.lists(&asked, &[]).expect("reads the list again");
+    told.codex.lists(&again, &[("server", "server")]);
+    told.command_ends("one", "server", 43, 1);
+    assert_eq!(told.unheard(), [("one/server", true)]);
+}
+
+/// Codex holds a subagent's report for the next turn once the running one
+/// has answered, and gives it to the model before that.
+#[test]
+fn a_subagent_that_ends_at_rest_is_unheard_until_the_next_turn() {
+    let mut told = Told::new();
+    let spawned = json!({"type":"subAgentActivity","id":"spawn","kind":"started",
+        "agentThreadId":"child","agentPath":"/root/review","agentNickname":"Arendt"});
+    told.turn_starts("one");
+    told.item("item/completed", "one", spawned);
+    told.child_ends("c1", "completed");
+    assert!(told.unheard().is_empty(), "the running turn reads it");
+    told.item(
+        "item/completed",
+        "one",
+        json!({"type":"agentMessage","id":"answer","text":"Done.","phase":"final_answer"}),
+    );
+    told.child_ends("c2", "completed");
+    assert_eq!(told.unheard(), [("c2", false)]);
+    told.turn_ends("one", "completed", &[]);
+    told.child_ends("c2", "completed");
+    told.child_ends("c3", "failed");
+    told.child_ends("c4", "interrupted");
+    assert_eq!(told.unheard(), [("c2", false), ("c3", true)]);
+    let end = &told.codex.snapshot.background_ends[0];
+    assert!(end.subagent);
+    assert_eq!(end.label, "Arendt");
+
+    // Another conversation's thread on the same server is none of its own.
+    told.codex.receive(json!({"method":"turn/completed","params":{"threadId":"stranger","turn":{"id":"s1","status":"completed","items":[]}}}));
+    assert_eq!(told.unheard().len(), 2);
+
+    told.turn_starts("two");
+    assert!(told.unheard().is_empty());
 }
 
 /// A server that lost the thread lost its commands.
