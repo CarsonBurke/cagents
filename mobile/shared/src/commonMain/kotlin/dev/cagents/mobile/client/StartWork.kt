@@ -874,13 +874,9 @@ fun StartOffer.modelRow(id: String?): ModelRow = modelRows(id).let { rows -> row
 /** Whether [this] is a default its provider hasn't named, which says nothing without the provider beside it. */
 val ModelRow.unnamed: Boolean get() = isDefault && label == UNNAMED_DEFAULT
 
-/** The provider with the model it starts on, such as "Claude Code · its default model". */
-val ResolvedStart.agentLabel: String
-    get() = "${provider?.label.orEmpty()} · ${if (modelRow.unnamed) "its default model" else modelRow.label}"
-
-/** What starts, as the button that changes it says: the model, and its effort where that isn't the model's own. */
+/** What starts, as the button that changes it says: the model, or the agent on a default it doesn't name, and the effort where that isn't the model's own. */
 val ResolvedStart.modelLabel: String
-    get() = modelLabel(if (modelRow.unnamed) agentLabel else modelRow.label, reasoning, modelRow.defaultReasoning)
+    get() = modelLabel(if (modelRow.unnamed) provider?.label.orEmpty() else modelRow.label, reasoning, modelRow.defaultReasoning)
 
 /** A model's button: its [name], and [effort] unless that is its [usual] one. */
 fun modelLabel(name: String, effort: String?, usual: String?, fast: Boolean = false): String =

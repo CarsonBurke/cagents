@@ -19,7 +19,6 @@ import dev.cagents.mobile.client.StartRequest
 import dev.cagents.mobile.client.StartStep
 import dev.cagents.mobile.client.Started
 import dev.cagents.mobile.client.WorkStarter
-import dev.cagents.mobile.client.agentLabel
 import dev.cagents.mobile.client.automaticAccountDetail
 import dev.cagents.mobile.client.automaticAccountLabel
 import dev.cagents.mobile.client.automaticAccountProblem
@@ -787,10 +786,10 @@ class StartWorkTest {
     fun anOlderComputerOffersEachAgentOnItsDefault() {
         val older = WorkOptions(listOf(claude, StartProvider("codex", "Codex", listOf(Surface.Chat))), defaultProvider = "claude")
         val groups = StartChoices().modelGroups(older)
-        assertEquals(listOf("Claude Code · its default model", "Codex · its default model"), groups.map { it.shown.agentLabel })
+        assertEquals(listOf("Claude Code", "Codex"), groups.map { it.shown.modelLabel })
         assertEquals(listOf(true, false), groups.map { it.selected })
         val shown = groups[1].choices.resolve(older)
-        assertEquals("Codex · its default model", shown.modelLabel)
+        assertEquals("Codex", shown.modelLabel)
         val request = assertNotNull(shown.request(PROJECT, null, "", "", "Fix it."))
         assertEquals(listOf("codex", null, null), listOf(request.provider, request.model, request.reasoning))
     }

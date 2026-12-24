@@ -43,11 +43,11 @@ class ModelPickerTest {
     }
 
     @Test
-    fun aComputerThatListsNoModelsHasARowForEachAgent() {
+    fun aComputerThatListsNoModelsHasEachAgentsDefault() {
         val old = options.copy(providers = options.providers.map { it.copy(models = emptyList()) })
-        val rows = sections(old, listed = false).single()
-        assertEquals(listOf("Claude Code · its default model", "Codex · its default model"), rows.options.map { it.title })
-        rows.options[1].onPick()
+        val agents = sections(old, listed = false)
+        assertEquals(listOf("Claude Code" to listOf("Default model"), "Codex" to listOf("Default model")), agents.map { each -> each.title to each.options.map { it.title } })
+        agents[1].options.single().onPick()
         assertEquals("codex", choices.resolve(old).provider?.id)
         assertEquals(listOf("codex"), sections(old, listed = false).selected())
     }

@@ -120,6 +120,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -170,12 +171,28 @@ internal data class PendingStart(
     fun isOf(session: Session): Boolean = session.id == this.session || session.agent?.id == agent
 }
 
+/** A project on the computer that has it. */
+internal data class PlacedProject(val computer: String, val project: String)
+
+/** What a computer that can start a chat has open, for [projectLastWorkedIn]. */
+internal class OpenWork(val computer: String, val projects: List<Project>, val sessions: List<Session>, val clockAhead: Long = 0)
+
 /**
- * Where a chat not asked for in any one project starts: the project the
- * phone [last] started one in, or the only one of [projects]. Otherwise
- * null, for the person to choose.
+ * Where a first chat starts, before the phone has started one: the project
+ * with the latest activity on any of [computers], or the only one there is.
+ * Otherwise null, for the person to choose.
  */
-internal fun projectToStartIn(last: String?, projects: List<String>): String? = last?.takeIf { it in projects } ?: projects.singleOrNull()
+internal fun projectLastWorkedIn(computers: List<OpenWork>): PlacedProject? =
+    computers.flatMap { on ->
+        on.sessions.mapNotNull { session ->
+            val at = session.activeAt ?: return@mapNotNull null
+            // Older computers name the project without its ID.
+            val project = session.projectId?.let { id -> on.projects.firstOrNull { it.id == id } }
+                ?: on.projects.singleOrNull { session.projectId == null && it.name == session.project }
+            project?.let { PlacedProject(on.computer, it.id) to at - on.clockAhead }
+        }
+    }.maxByOrNull { (_, at) -> at }?.first
+        ?: computers.flatMap { on -> on.projects.map { PlacedProject(on.computer, it.id) } }.singleOrNull()
 
 /** Where an agent would work, whose options were asked for: a project's main checkout, or its [worktree]. */
 internal data class OptionsPlace(val project: String, val worktree: String?)
@@ -283,6 +300,11 @@ internal class NewWorkRun(
     /** The first message being written. */
     var input by mutableStateOf(TextFieldValue())
     val prompt: String get() = input.text
+
+    /** Whether nothing is written, nor any start of it under way or left open. */
+    val untouched: Boolean
+        get() = restored && prompt.isBlank() && attached.isEmpty && !attached.reading &&
+            _progress.value.run { !busy && started == null && !memory.placeFixed && !memory.agentFixed }
 
     /** The photos and files going with it. */
     val attached = Attachments(drafts, scope, restored = { restored })
@@ -650,6 +672,8 @@ internal fun NewWorkSheet(
     channelWorktree: String? = null,
     /** Every project it could be in instead, on this computer and the others. */
     projects: List<ProjectChoice> = emptyList(),
+    /** The project it is in until the person chooses one, where nothing asked for one. */
+    suggested: String? = null,
     /** Goes on in a project of another computer. */
     onElsewhere: (computer: String, project: String) -> Unit = { _, _ -> },
     onStarted: (Started) -> Unit,
@@ -681,7 +705,7 @@ internal fun NewWorkSheet(
     val here = link.projects.orEmpty()
     // One closed on the computer since can't take a new channel: another is chosen.
     val project = fixedPlace?.project
-        ?: chosenProject?.takeIf { id -> !newChannel || link.projects == null || here.any { it.id == id } }
+        ?: (chosenProject ?: suggested)?.takeIf { id -> !newChannel || link.projects == null || here.any { it.id == id } }
     // Until the computer has named its projects, back after the app was ended, there is none to show.
     val projectName = if (link.projects == null) null else project?.let { id -> here.firstOrNull { it.id == id }?.name?.ifBlank { null } ?: "Untitled project" }
     val options = optionsState.options.takeIf { optionsState.place?.project == project }
@@ -876,7 +900,7 @@ internal fun NewWorkSheet(
                 return@ModalBottomSheet
             }
         }
-        LaunchedEffect(run.restored) {
+        LaunchedEffect(run.restored, project != null) {
             if (!opened && run.restored && project != null) {
                 opened = true
                 runCatching { field.requestFocus() }
@@ -1193,8 +1217,25 @@ internal fun NewChatSheet(
         LaunchedEffect(target) { latestDismiss() }
         return
     }
+    var suggested by rememberSaveable(target.sheet) { mutableStateOf<String?>(null) }
+    if (target.project == null) {
+        val latestChange by rememberUpdatedState(onChange)
+        LaunchedEffect(vm, target.sheet) {
+            if (suggested != null) return@LaunchedEffect
+            val run = vm.newWork(target)
+            snapshotFlow { run.restored }.first { it }
+            val place = app.projectLastWorkedIn()
+            if (place != null && place.computer != target.computer && run.untouched) {
+                app.startOn(target, place.computer, place.project)?.let(latestChange)
+            } else {
+                // What is written stays on its computer, whose projects may still be on their way.
+                suggested = app.standings.map { app.projectLastWorkedIn(only = target.computer) }.first { it != null }?.project
+            }
+        }
+    }
     NewWorkSheet(
         vm, target,
+        suggested = suggested,
         projects = remember(standings) { projectChoices(standings) },
         onElsewhere = { computer, project -> app.startOn(target, computer, project)?.let(onChange) },
         onStarted = { onStarted(target.computer, ChannelPlace.channelKey(it.channel)) },

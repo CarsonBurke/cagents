@@ -50,13 +50,14 @@ What it does:
   with it. The title names the project; tap it for another, on any of your
   computers. The model's button lists every agent's models, so choosing one
   also chooses the agent, with its reasoning effort beneath. It starts as
-  the last chat on that computer did. Permissions, the account and a new
+  the last chat on that computer did, and the first one in the project
+  worked in last. Permissions, the account and a new
   worktree are behind **+**, and what differs from the computer's own
   choice is said above the message.
 - **Older computers.** The app shows only what the computer's cagents
   serves. Where a newer one would do more, such as opening a command's
   output, it says to update cagents on that computer, by name. One that
-  doesn't list its models has a row for each agent, on its default model.
+  doesn't list its models has each agent's default model.
 - **Decisions.** Answer approvals and questions with the options the agent
   offers. Nothing is approved by default.
 - **Messages.** The message box is the same in a new chat and in one under

@@ -49,12 +49,13 @@ class ConversationChromeTest {
     @Test
     fun theMessageBoxSaysTheModelTheChatIsOn() {
         val catalog = Catalog(models = listOf(ModelChoice("opus", "Opus 4", listOf("low", "high"), defaultReasoning = "low")))
-        assertEquals("Opus 4", chatModelLabel(catalog, ConversationState(model = "opus")))
-        assertEquals("Opus 4 · High", chatModelLabel(catalog, ConversationState(model = "opus", reasoning = "high")))
+        assertEquals("Opus 4", chatModelLabel(catalog, ConversationState(model = "opus"), "Claude Code"))
+        assertEquals("Opus 4 · High", chatModelLabel(catalog, ConversationState(model = "opus", reasoning = "high"), "Claude Code"))
         // One the computer doesn't list goes by its ID.
-        assertEquals("sonnet", chatModelLabel(catalog, ConversationState(model = "sonnet")))
-        assertEquals("Default model", chatModelLabel(catalog, ConversationState()))
-        assertNull(chatModelLabel(Catalog(), ConversationState()))
+        assertEquals("sonnet", chatModelLabel(catalog, ConversationState(model = "sonnet"), "Claude Code"))
+        // On the default, the agent says what runs.
+        assertEquals("Claude Code", chatModelLabel(catalog, ConversationState(), "Claude Code"))
+        assertNull(chatModelLabel(Catalog(), ConversationState(), "Claude Code"))
     }
 
     @Test

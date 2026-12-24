@@ -201,7 +201,7 @@ fun ConversationScreen(
                     // Measured from the screen's top: in a channel, its bar and tabs are above this one.
                     val above = { topBar + (inChannel?.above?.invoke() ?: 0.dp) }
                     BottomPanel(
-                        vm, session, conversation, view.directory, view.provider, view.leadingRequest, live, visible, caps, watch, snackbar, above,
+                        vm, session, conversation, view.directory, view.provider, view.providerLabel, view.leadingRequest, live, visible, caps, watch, snackbar, above,
                         limited = { LimitNoticeBar(vm, watch.limitWaits, view, title, live, onUsage) },
                     ) {
                         follow = true
@@ -486,6 +486,7 @@ private fun BottomPanel(
     conversation: Conversation,
     directory: String?,
     provider: String?,
+    agent: String?,
     /** The request the Projects and Attention lists name for it. */
     leadingRequest: String?,
     connected: Boolean,
@@ -568,7 +569,7 @@ private fun BottomPanel(
                         modifier = Modifier.fillMaxWidth().padding(16.dp),
                     )
                 } else {
-                    Composer(vm, session, conversation, connected, caps, provider, watch, waiting = requests.isNotEmpty(), onSent)
+                    Composer(vm, session, conversation, connected, caps, provider, agent, watch, waiting = requests.isNotEmpty(), onSent)
                 }
             }
         }

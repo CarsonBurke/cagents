@@ -90,6 +90,8 @@ internal fun Composer(
     caps: Capabilities,
     /** Whose chat it is, for the model's mark. */
     provider: String?,
+    /** What [provider] is called. */
+    agent: String?,
     watch: ConversationWatch,
     /** Whether the agent waits on a decision, which a stop wouldn't end. */
     waiting: Boolean,
@@ -249,7 +251,7 @@ internal fun Composer(
                 }
             },
             model = {
-                chatModelLabel(conversation.catalog, state)?.let { label ->
+                chatModelLabel(conversation.catalog, state, agent)?.let { label ->
                     val outdated = caps.updateFor(Feature.ChatSettings)
                     ModelButton(
                         provider, label,

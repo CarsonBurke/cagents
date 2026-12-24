@@ -235,14 +235,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         graph.conversationLinks.request(computer, session)
     }
 
+    /** [projectLastWorkedIn] on the computers that can start a chat now, or on the one given as [only]. */
+    internal fun projectLastWorkedIn(only: String? = null): PlacedProject? = projectLastWorkedIn(
+        computers.value.filter { vm -> (only == null || vm.id == only) && vm.standing.value.run { link.canStartChat && !away } }
+            .map { vm -> vm.remote.value.let { OpenWork(vm.id, it.projects.orEmpty(), it.sessions.orEmpty(), it.clockAhead) } },
+    )
+
     /**
-     * A new chat on [computer] whose first message has the words and files of [shared];
+     * A new chat whose first message has the words and files of [shared], on
+     * [computer] unless none was started there and another was worked on last;
      * null when the last one's message is still on its way there, or the
      * computer is no longer on the phone.
      */
     internal suspend fun startWithShared(shared: Shared, computer: String): NewWorkTarget? {
-        val vm = byId(computer) ?: return null
-        val target = NewWorkTarget.of(vm.projectToStartIn(), computer = computer)
+        val used = byId(computer) ?: return null
+        val last = used.projectToStartIn()
+        val place = if (last != null) PlacedProject(computer, last) else projectLastWorkedIn()
+        val vm = place?.let { byId(it.computer) } ?: used
+        val target = NewWorkTarget.of(place?.project, computer = vm.id)
         val run = vm.newWork(target)
         if (!run.take(shared.text)) return null
         run.attached.addFiles(getApplication(), shared.files.map(Uri::parse), MAX_UPLOAD_IMAGES) { rest ->

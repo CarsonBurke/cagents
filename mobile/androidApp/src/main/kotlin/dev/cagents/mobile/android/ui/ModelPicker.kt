@@ -25,7 +25,6 @@ import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.ModelGroup
 import dev.cagents.mobile.client.ResolvedStart
 import dev.cagents.mobile.client.StartChoices
-import dev.cagents.mobile.client.agentLabel
 import dev.cagents.mobile.client.defaultReasoningLabel
 import dev.cagents.mobile.client.reasoningFor
 import dev.cagents.mobile.client.reasoningLabel
@@ -36,14 +35,12 @@ import dev.cagents.mobile.protocol.ConversationState
 // The one list of models, as the desktop's: under the agent that runs each,
 // with the chosen one's reasoning effort beneath it.
 
-/** One model to choose, or, where a computer doesn't list any, an agent on its default. */
+/** One model to choose. */
 internal class ModelOption(
     val key: String,
     val title: String,
     val detail: String? = null,
     val selected: Boolean = false,
-    /** The provider to mark it with, where no heading says whose it is. */
-    val provider: String? = null,
     val onPick: () -> Unit,
 )
 
@@ -55,21 +52,17 @@ internal class EffortOption(val label: String, val selected: Boolean, val onPick
 
 /**
  * The models a new chat can start on. A computer from before it listed them
- * ([listed] is false) has a row for each agent instead.
+ * ([listed] is false) has each agent's default.
  */
 internal fun startModels(groups: List<ModelGroup>, listed: Boolean, computer: String, onChoose: (StartChoices) -> Unit): List<ModelSection> =
-    if (!listed) {
-        listOf(
-            ModelSection(null, null, groups.map { group ->
-                ModelOption(group.provider.id, group.shown.agentLabel, selected = group.selected, provider = group.provider.id) { onChoose(group.choices) }
-            }),
-        )
-    } else {
-        groups.map { group ->
-            ModelSection(group.provider.id, group.provider.label, group.rows.map { row ->
+    groups.map { group ->
+        val options = if (!listed) {
+            listOf(ModelOption(group.provider.id, "Default model", selected = group.selected) { onChoose(group.choices) })
+        } else {
+            group.rows.map { row ->
                 ModelOption(
                     "${group.provider.id}/${row.id.orEmpty()}",
-                    if (row.unnamed) "Its default model" else row.label,
+                    if (row.unnamed) "Default model" else row.label,
                     when {
                         !row.unnamed -> null
                         group.shown.offer.models.isEmpty() -> "Its models are listed once it has run on $computer"
@@ -77,8 +70,9 @@ internal fun startModels(groups: List<ModelGroup>, listed: Boolean, computer: St
                     },
                     selected = row == group.selectedRow,
                 ) { onChoose(group.choose(row)) }
-            })
+            }
         }
+        ModelSection(group.provider.id, group.provider.label, options)
     }
 
 /** The reasoning efforts of the model [shown], its own first. */
@@ -177,10 +171,7 @@ internal fun ModelList(
                     is ModelItem.Heading -> AgentHeading(item.section)
                     is ModelItem.Choice -> {
                         val option = item.option
-                        SheetChoice(
-                            option.title, option.detail, option.selected, enabled,
-                            mark = option.provider?.takeIf(::hasProviderMark)?.let { { ProviderMark(it, 20.dp) } },
-                        ) {
+                        SheetChoice(option.title, option.detail, option.selected, enabled) {
                             option.onPick()
                             onDone()
                         }

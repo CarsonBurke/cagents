@@ -189,12 +189,18 @@ class NewWorkRunTest {
     fun theNextChatStartsAsTheLastThatDid() = runTest {
         val app = app()
         val run = app.sheet("a")
+        assertTrue(run.untouched)
         type(run, PROMPT)
+        assertFalse(run.untouched)
         run.start(request, "Claude Code")
         asks(1)
         asked[0].second.completeExceptionally(RequestFailed(RemoteError(ErrorCode.BadRequest, "No such model.")))
         while (run.progress.value.busy) settle()
         assertEquals(emptyList(), used)
+        // What was written stays, to send again.
+        assertEquals("No such model.", run.progress.value.error)
+        assertEquals(PROMPT, run.prompt)
+        assertEquals(Draft(PROMPT), kept())
         val other = request.copy(provider = "codex", model = "gpt-5", reasoning = "high")
         run.start(other, "Codex")
         asks(2)
