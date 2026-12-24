@@ -844,7 +844,11 @@ impl Cagents {
                     _ => None,
                 };
                 target.map_or_else(Task::none, |(path, caret)| {
-                    self.open_file_in_editor(path, caret, editor_id)
+                    self.open_file_in_editor(
+                        path,
+                        crate::external_editor::Item::File(caret),
+                        editor_id,
+                    )
                 })
             }
             Message::Repository(RepositoryAction::StageSelected { card, stage }) => {

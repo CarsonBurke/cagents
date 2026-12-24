@@ -293,7 +293,6 @@ async fn a_device_pane_reads_and_saves_on_the_device() {
     assert_eq!(text(&runtime), "# Plan\n");
     assert!(runtime.document_watch.is_none());
     assert!(runtime.worktree_protection.is_none());
-    assert!(!runtime.can_open_external());
 
     type_and_save(&mut runtime, card, false).await;
     assert_eq!(device.file("notes.md"), "!# Plan\n");

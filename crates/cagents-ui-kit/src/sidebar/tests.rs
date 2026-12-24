@@ -8397,7 +8397,7 @@ fn f2_and_delete_on_a_managed_row_rename_and_delete_it() {
 }
 
 #[test]
-fn a_device_file_menu_offers_neither_this_computers_editors_nor_its_file_manager() {
+fn a_device_file_menu_offers_its_own_browser_rather_than_this_computers_file_manager() {
     let mut model = SidebarModel {
         device: Some("amd".into()),
         file_management: true,
@@ -8409,10 +8409,7 @@ fn a_device_file_menu_offers_neither_this_computers_editors_nor_its_file_manager
         icon: "code".into(),
     });
     let menus = FileMenus::of(&model);
-    assert!(
-        menus.editors.is_empty(),
-        "editors open this computer's files"
-    );
+    assert_eq!(menus.editors.len(), 1, "one that reaches the device");
     let commands = file_commands(false, menus).collect::<Vec<_>>();
     assert_eq!(
         commands
@@ -8516,9 +8513,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 "{device:?}"
             );
             assert!(
-                device
-                    .iter()
-                    .all(|(_, command)| !matches!(command, ProjectCommand::OpenEditor(_))),
+                offers(ProjectCommand::OpenEditor("code".into())),
                 "{device:?}"
             );
         }
