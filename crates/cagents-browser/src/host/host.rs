@@ -1946,25 +1946,35 @@ pub fn answered(pane: PaneId, browser: &Browser, url: &str, refused: bool) {
 /// its server gets the answer when it asks. Chromium keeps that in memory
 /// from then on, for the origin; [`forget_sign_in`] has it forget.
 fn sign_in(pane: PaneId, id: u64, name: wire::Secret, password: wire::Secret) {
-    let answered = with_host(|host| {
+    let question = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
         let dialog = state.dialog.take_if(|dialog| {
             dialog.shown == Some(id) && matches!(dialog.question.reply, Reply::SignIn(_))
         })?;
-        if let Reply::SignIn(url) = dialog.question.reply {
-            state.signing_in = Some(SignIn {
-                url,
-                name,
-                password,
-            });
-        }
-        state.signed_in = dialog.question.origin;
+        Some(dialog.question)
+    });
+    let Some(Question {
+        reply: Reply::SignIn(url),
+        origin,
+        ..
+    }) = question
+    else {
+        return;
+    };
+    // First, since it ends what the pane was loading, and with that any
+    // answer it held.
+    reload(pane, false);
+    with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        state.signing_in = Some(SignIn {
+            url,
+            name,
+            password,
+        });
+        state.signed_in = origin;
         Some(())
     });
-    if answered.is_some() {
-        reload(pane, false);
-        next_dialog(pane);
-    }
+    next_dialog(pane);
 }
 
 wrap_completion_callback! {
@@ -1997,9 +2007,9 @@ pub fn sign_in_goes(pane: PaneId, url: Option<&str>) {
     });
 }
 
-/// `pane`'s main frame opened a page, or failed to. An answer its server didn't ask for is
-/// dropped, and what the person signed in with is forgotten once another
-/// origin shows.
+/// `pane`'s main frame opened a page, or failed to. An answer its server
+/// didn't ask for is dropped, and what the person signed in with is forgotten
+/// once another origin shows.
 fn settle_sign_in(pane: PaneId) {
     let shown = browser(pane)
         .and_then(|browser| browser.main_frame())
@@ -2011,6 +2021,18 @@ fn settle_sign_in(pane: PaneId) {
     });
     if left == Some(true) {
         forget_sign_in(pane);
+    }
+}
+
+/// Drops the question who the person is, when Chromium's page for an address
+/// that failed takes the place of the one that led to it.
+pub fn sign_in_question_gone(pane: PaneId) {
+    let asked = with_host(|host| {
+        let dialog = host.panes.get(&pane)?.dialog.as_ref()?;
+        Some(matches!(dialog.question.reply, Reply::SignIn(_)))
+    });
+    if asked == Some(true) {
+        dialog_gone(pane);
     }
 }
 

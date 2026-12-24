@@ -61,6 +61,23 @@ fn serve() -> String {
                         "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"other\"",
                         "<title>other</title>",
                     ),
+                    "/broken" => ("500 Internal Server Error", ""),
+                    // Asks where it is a part, and has no page to open.
+                    "/part" if opens => ("500 Internal Server Error", ""),
+                    "/part" => (
+                        "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"part\"",
+                        "",
+                    ),
+                    "/holds" => (
+                        "200 OK",
+                        "<title>holds</title><script>fetch('/part')\
+                         .then(answer => { document.title = `held ${answer.status}`; });</script>",
+                    ),
+                    "/leads" => (
+                        "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"leads\"",
+                        "<title>leads</title><script>setTimeout(() => { location = '/broken'; }, 1500)\
+                         </script>",
+                    ),
                     "/private/bare" if !known => (
                         "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"cagents says hello\"",
                         "",
@@ -256,6 +273,37 @@ fn a_server_that_refuses_with_an_empty_page_asks() {
     host.open(format!("{base}/private/bare"), None);
     sign_in(&host, &asked(&host), "engine");
     opened(&host, "inside 200");
+}
+
+/// Only a refusal asks, not any page that fails at an address a part of
+/// another page was refused at.
+#[test]
+fn a_page_that_fails_where_a_part_was_refused_doesnt_ask() {
+    let base = serve();
+    let host = Host::start("sign-in-part");
+    host.open(format!("{base}/holds"), None);
+    opened(&host, "held 401");
+    go(&host, format!("{base}/part"));
+    go_on_unasked(&host, &base);
+}
+
+/// The question goes with the page that asked, though the one its script
+/// leads to fails.
+#[test]
+fn the_question_goes_when_its_page_leads_to_one_that_fails() {
+    let base = serve();
+    let host = Host::start("sign-in-leads");
+    host.open(format!("{base}/leads"), None);
+    asked(&host);
+    host.until(|event| matches!(event, Event::Dialog { dialog: None, .. }).then_some(()));
+    go_on_unasked(&host, &base);
+}
+
+/// Lets the page being opened end, then opens another, with nothing asked.
+fn go_on_unasked(host: &Host, base: &str) {
+    std::thread::sleep(Duration::from_secs(2));
+    go(host, format!("{base}/plain"));
+    opened(host, "plain");
 }
 
 /// It opens no page that could go on using what was given for it.

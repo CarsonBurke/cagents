@@ -671,10 +671,19 @@ wrap_load_handler! {
             let (Some(browser), Some(frame)) = (browser, frame) else { return };
             if !self.pane.1 && frame.is_main() == 1 {
                 let url = text(failed_url).unwrap_or_default();
-                host::load_failed(self.pane.0, &url);
-                if error_code == Errorcode::HTTP_RESPONSE_CODE_FAILURE {
-                    host::answered(self.pane.0, browser, &url, true);
+                if error_code != Errorcode::ABORTED {
+                    host::sign_in_question_gone(self.pane.0);
                 }
+                // Any refusal or fault without a page, so the page's own
+                // status tells which.
+                if error_code == Errorcode::HTTP_RESPONSE_CODE_FAILURE {
+                    let status = browser
+                        .host()
+                        .and_then(|host| host.visible_navigation_entry())
+                        .map(|entry| entry.http_status_code());
+                    host::answered(self.pane.0, browser, &url, status == Some(401));
+                }
+                host::load_failed(self.pane.0, &url);
             }
         }
     }
