@@ -1582,7 +1582,10 @@ impl Client {
         if let Request::DropFiles { pane, x, y, paths } = request {
             match attach(paths) {
                 Ok((paths, fds)) => host.send_with(Request::DropFiles { pane, x, y, paths }, fds),
-                Err(error) => tracing::warn!(%error, "could not pass on dropped files"),
+                Err(error) => {
+                    tracing::warn!(%error, "could not pass on dropped files");
+                    host.send(Request::DragFiles { pane, at: None });
+                }
             }
             return;
         }
