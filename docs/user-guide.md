@@ -1995,6 +1995,9 @@ name with a different certificate, the first page says that it can't load more
 and offers **Reload**. Other sites whose certificate can't be verified don't
 open.
 
+A site that asks for a user name and password before it shows anything asks under
+the toolbar too, and forgets them when you leave it.
+
 ## Native agent chat
 
 A chat shows an agent's messages, tool activity and questions in the window,

@@ -17,10 +17,11 @@
 //! retired pool's buffers only until the compositor releases them.
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 28;
+pub const PROTOCOL_VERSION: u32 = 29;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -96,6 +97,11 @@ pub const MAX_KEY_NAME: usize = 64;
 /// The most text one [`Request::Ime`] carries: room for it to fit one
 /// message even when every character is escaped six bytes long.
 pub const MAX_IME_TEXT: usize = 8 * 1024;
+
+/// The longest name or password a [`Request::SignIn`] carries: both fit one
+/// message even when every character is escaped six bytes long. Whoever asks
+/// for them takes no longer one, as cut short it would be another.
+pub const MAX_SECRET: usize = 4 * 1024;
 
 /// The most clipboard text a message carries itself; more goes in an
 /// attached memfd.
@@ -594,6 +600,14 @@ pub enum Request {
         /// document. Whether to leave it is still asked.
         silence: bool,
     },
+    /// The person signs in as [`DialogKind::SignIn`] asked, in the dialog
+    /// [`Event::Dialog`] named `id`. They cancel as they do any other.
+    SignIn {
+        pane: PaneId,
+        id: u64,
+        name: Secret,
+        password: Secret,
+    },
     /// Draws the page attached, in a sealed memfd of at most
     /// [`MAX_SNAPSHOT_PAGE`] bytes, offscreen and once, and answers with
     /// [`Event::Snapshot`] for `job`. Only a snapshot host takes it: a host
@@ -876,6 +890,51 @@ pub enum DialogKind {
         /// They let another certificate of this server's stand before.
         changed: bool,
     },
+    /// The server of the page the person is opening asks who they are, by
+    /// HTTP's own means. Answered with [`Request::SignIn`].
+    SignIn {
+        /// What they answer travels encrypted.
+        encrypted: bool,
+        /// The server refused what they answered before.
+        refused: bool,
+        /// The page that shows until this one opens is another origin's.
+        elsewhere: bool,
+    },
+}
+
+/// What the person signs in with: printed by nothing, and zeroed when
+/// dropped.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret(Zeroizing<String>);
+
+impl Secret {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for Secret {
+    fn from(text: String) -> Self {
+        Self(Zeroizing::new(text))
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret")
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from)
+    }
 }
 
 /// Why a certificate can't be verified.
@@ -1386,6 +1445,10 @@ impl Request {
                 ime: Ime::Preedit { text, .. } | Ime::Commit { text },
                 ..
             } => clip(text, MAX_IME_TEXT),
+            Self::SignIn { name, password, .. } => {
+                clip(&mut name.0, MAX_SECRET);
+                clip(&mut password.0, MAX_SECRET);
+            }
             // Longer text travels attached; cutting it would change it.
             Self::Paste {
                 text: Some(text), ..
@@ -1698,6 +1761,17 @@ mod tests {
         assert_eq!(text, r#"{"type":"document","pane":7,"arrival":"history"}"#);
         assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), document);
         assert_eq!(document.pane(), Some(PaneId(7)));
+
+        let sign_in = Request::SignIn {
+            pane: PaneId(7),
+            id: 3,
+            name: String::from("ada").into(),
+            password: String::from("engine").into(),
+        };
+        let text = serde_json::to_string(&sign_in).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), sign_in);
+        let printed = format!("{sign_in:?}");
+        assert!(!printed.contains("ada") && !printed.contains("engine"));
 
         let connected = Request::SetConnected {
             pane: PaneId(7),
@@ -2163,8 +2237,14 @@ mod tests {
                 pane: PaneId(1),
                 id: 1,
                 accept: true,
-                text: Some(huge),
+                text: Some(huge.clone()),
                 silence: false,
+            },
+            Request::SignIn {
+                pane: PaneId(1),
+                id: 1,
+                name: huge.clone().into(),
+                password: huge.into(),
             },
         ];
         for request in requests {

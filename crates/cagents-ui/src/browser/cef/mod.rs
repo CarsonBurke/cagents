@@ -1321,6 +1321,12 @@ impl Client {
             }),
             Command::StopFinding => self.send(index, |pane| Request::StopFinding { pane }),
             Command::Zoom(step) => self.send(index, |pane| Request::Zoom { pane, step }),
+            Command::SignIn { id, name, password } => self.send(index, |pane| Request::SignIn {
+                pane,
+                id,
+                name,
+                password,
+            }),
             Command::AnswerDialog {
                 id,
                 accept,

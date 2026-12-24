@@ -64,6 +64,10 @@ name = "certificates"
 required-features = ["engine"]
 
 [[test]]
+name = "sign_in"
+required-features = ["engine"]
+
+[[test]]
 name = "file_drop"
 required-features = ["engine"]
 

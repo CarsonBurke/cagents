@@ -8,6 +8,7 @@ use std::{
     },
 };
 
+use cagents_browser::protocol::Secret;
 use cosmic::iced::keyboard::key::Physical as PhysicalKey;
 use crossbeam_channel::{Receiver, Sender};
 use url::Url;
@@ -62,6 +63,11 @@ pub(crate) enum Command {
         accept: bool,
         text: Option<String>,
         silence: bool,
+    },
+    SignIn {
+        id: u64,
+        name: Secret,
+        password: Secret,
     },
     Hibernate,
     Restore,
@@ -827,6 +833,24 @@ impl BrowserHandle {
             text,
             silence,
         })
+    }
+
+    /// Signs in to the server that asked, as the page's dialog `id` says.
+    pub fn sign_in(&self, id: u64, name: Secret, password: Secret) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::SignIn { id, name, password })
+    }
+
+    /// What was sent to the servers that asked since this was last called.
+    #[cfg(test)]
+    pub(crate) fn sent_sign_ins(&self) -> Vec<(u64, String, String)> {
+        std::iter::from_fn(|| self.mailbox.try_recv())
+            .filter_map(|command| match command {
+                Command::SignIn { id, name, password } => {
+                    Some((id, name.as_str().into(), password.as_str().into()))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// The answers to dialogs sent to the page since this was last asked.

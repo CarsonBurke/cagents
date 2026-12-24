@@ -8,6 +8,7 @@ use std::{
 use cagents_browser::{
     agent,
     keyring::PasswordStore,
+    parts::Parts,
     protocol::{self as wire, Event, PaneId, Request},
 };
 use cef::*;
@@ -27,6 +28,8 @@ const SWITCHES: &[(&str, Option<&str>)] = &[
         "enable-features",
         Some("Vulkan,DefaultANGLEVulkan,VulkanFromANGLE"),
     ),
+    // Chromium's own sign-in window has nowhere to open: the host is asked.
+    ("disable-chrome-login-prompt", None),
 ];
 
 /// The store the person's profile keeps its cookie key in, which the pane
@@ -589,6 +592,7 @@ wrap_life_span_handler! {
 wrap_load_handler! {
     struct LoadBuilder {
         pane: Pane,
+        parts: Parts,
     }
 
     impl LoadHandler {
@@ -602,7 +606,8 @@ wrap_load_handler! {
             let pane = self.pane.0;
             host::send(Event::Loading { pane, loading: is_loading == 1 }, Vec::new());
             if is_loading == 0 {
-                host::certificate_gone(pane);
+                host::navigation_ended(pane);
+                host::settle_sign_in(pane);
                 host::tell_cut_off();
                 host::loaded(pane);
             }
@@ -630,6 +635,7 @@ wrap_load_handler! {
                 main,
             );
             if main {
+                self.parts.arrive();
                 host::committed(self.pane.0);
                 let arrival = arrival(transition_type);
                 let unverified = !self.pane.1
@@ -639,6 +645,21 @@ wrap_load_handler! {
                 if let Some(browser) = browser.and_then(|browser| browser.host()) {
                     send_history(self.pane.0, &browser);
                 }
+            }
+        }
+
+        // A navigation that opens no page ends here too: one that was
+        // stopped, that has nothing to show or that became a download.
+        fn on_load_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _error_code: Errorcode,
+            _error_text: Option<&CefString>,
+            _failed_url: Option<&CefString>,
+        ) {
+            if frame.is_some_and(|frame| frame.is_main() == 1) {
+                host::settle_sign_in(self.pane.0);
             }
         }
     }
@@ -764,6 +785,20 @@ wrap_resource_request_handler! {
     }
 }
 
+wrap_task! {
+    struct SignInTaskBuilder {
+        pane: PaneId,
+        url: String,
+        callback: AuthCallback,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            host::sign_in_asked(self.pane, &self.url, &self.callback);
+        }
+    }
+}
+
 wrap_resource_request_handler! {
     struct RefusedBuilder;
 
@@ -785,6 +820,7 @@ wrap_request_handler! {
     struct RequestBuilder {
         pane: Pane,
         pdf: MainPdf,
+        parts: Parts,
     }
 
     impl RequestHandler {
@@ -855,10 +891,10 @@ wrap_request_handler! {
             if !self.pane.1 {
                 let main = frame.is_none_or(|frame| frame.is_main() == 1);
                 if main {
-                    host::certificate_gone(self.pane.0);
+                    host::navigation_ended(self.pane.0);
                 }
                 let url = request.map(|request| CefString::from(&request.url()).to_string());
-                return url.is_some_and(|url| !host::may_browse(&url, main)).into();
+                return url.is_some_and(|url| !host::may_browse(self.pane.0, &url, main)).into();
             }
             let main = frame.as_ref().is_none_or(|frame| frame.is_main() == 1);
             let parent = frame
@@ -918,15 +954,49 @@ wrap_request_handler! {
         ) -> Option<ResourceRequestHandler> {
             let main = frame.is_some_and(|frame| frame.is_main() == 1);
             if !self.pane.1 {
-                let refused = !(is_navigation != 0 && main)
-                    && host::has_exceptions()
-                    && request.is_some_and(|request| {
-                        host::overreaching(&CefString::from(&request.url()).to_string())
-                    });
+                let request = request?;
+                // CEF names the main frame for one it doesn't know yet.
+                if is_navigation != 0
+                    && main
+                    && request.resource_type() == ResourceType::MAIN_FRAME
+                {
+                    self.parts.leave();
+                    return None;
+                }
+                let url = CefString::from(&request.url()).to_string();
+                self.parts.load(&url);
+                let refused = host::has_exceptions() && host::overreaching(&url);
                 return refused.then(RefusedBuilder::new);
             }
             (is_navigation != 0 && main)
                 .then(|| MainResponseBuilder::new(self.pdf.clone()))
+        }
+
+        // Said of everything the page loads, on CEF's IO thread; the host
+        // answers for the page itself alone. Chromium answers a proxy, and
+        // the schemes that sign the person in with this computer's own
+        // account, with nothing.
+        fn auth_credentials(
+            &self,
+            _browser: Option<&mut Browser>,
+            origin_url: Option<&CefString>,
+            is_proxy: ::std::os::raw::c_int,
+            _host: Option<&CefString>,
+            _port: ::std::os::raw::c_int,
+            _realm: Option<&CefString>,
+            scheme: Option<&CefString>,
+            callback: Option<&mut AuthCallback>,
+        ) -> ::std::os::raw::c_int {
+            let own = text(scheme).is_some_and(|scheme| {
+                ["basic", "digest"].iter().any(|own| scheme.eq_ignore_ascii_case(own))
+            });
+            let (Some(url), Some(callback)) = (text(origin_url), callback) else { return 0 };
+            if self.pane.1 || is_proxy != 0 || !own || self.parts.at(&url) {
+                return 0;
+            }
+            let mut task = SignInTaskBuilder::new(self.pane.0, url, callback.clone());
+            post_task(ThreadId::UI, Some(&mut task));
+            1
         }
 
         // Chromium asks only for the page a pane opens, and refuses the
@@ -1481,13 +1551,14 @@ wrap_client! {
 /// navigation is limited to web pages and local files.
 pub fn client(pane: PaneId, agent: bool) -> Client {
     let pane = Pane(pane, agent);
+    let parts = Parts::default();
     ClientBuilder::new(
         pane,
         RenderBuilder::new(pane),
         LifeSpanBuilder::new(pane),
-        LoadBuilder::new(pane),
+        LoadBuilder::new(pane, parts.clone()),
         DisplayBuilder::new(pane),
-        RequestBuilder::new(pane, MainPdf::default()),
+        RequestBuilder::new(pane, MainPdf::default(), parts),
         FrameBuilder::new(pane),
         DialogBuilder::new(pane),
         JsdialogBuilder::new(pane),
