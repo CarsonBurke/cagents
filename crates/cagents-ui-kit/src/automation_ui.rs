@@ -4170,7 +4170,7 @@ impl State {
                         )
                     } else if stewards {
                         format!(
-                            "{}, it takes them in order, up to {} at once, those already waiting first. Each run works in its item's worktree on your prompt as written, with its placeholders filled in. Where your prompt holds {{mode}}, an item you marked “{}” reads “{}” there, and the agent may then merge it. {permissions} Confirm only this displayed launch configuration.",
+                            "{}, it takes them in order, up to {} at once besides runs that wait for you, those already waiting first. Each run works in its item's worktree on your prompt as written, with its placeholders filled in. Where your prompt holds {{mode}}, an item you marked “{}” reads “{}” there, and the agent may then merge it. {permissions} Confirm only this displayed launch configuration.",
                             when.event_summary().unwrap_or_default(),
                             when.at_once(),
                             crate::candidates::steward::Mode::Merge.label(),

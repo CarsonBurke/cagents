@@ -319,6 +319,45 @@ mod steward {
     }
 
     #[test]
+    fn a_run_that_waits_for_the_person_leaves_its_place_to_the_next_item() {
+        let mut queue = Queue::new(1);
+        let names: Vec<String> = (0..10).map(|n| format!("branch-{n}")).collect();
+        queue.mark(
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+            Mode::Soft,
+        );
+        for asked in 1..=8 {
+            let accepted = queue.take().accepted.expect("the run starts");
+            assert!(!queue.registry.stewards().unwrap()[0].has_room);
+            let next = queue.registry.waiting_for_steward().unwrap().remove(0);
+            assert!(queue.claim(&next).is_err(), "one works at a time");
+            bind_fixture_agent(&mut queue.registry, &accepted.agent);
+            let started = crate::agent_execution::Update::Started {
+                provider_key: format!("turn-{asked}"),
+            };
+            let mut revision = accepted.run.revision;
+            for update in [started, crate::agent_execution::Update::Waiting] {
+                queue.now += 1;
+                revision = queue
+                    .registry
+                    .update_agent_run(accepted.run.id, revision, update, queue.now)
+                    .unwrap()
+                    .revision;
+            }
+            queue
+                .registry
+                .reconcile_automation_run(accepted.run.id, queue.now)
+                .unwrap();
+            assert_eq!(queue.entry(&names[asked - 1]).state, State::NeedsMe);
+            // As many as an automation can have at all are left waiting.
+            assert_eq!(queue.registry.stewards().unwrap()[0].has_room, asked < 8);
+        }
+        let next = queue.registry.waiting_for_steward().unwrap().remove(0);
+        assert!(queue.claim(&next).is_err());
+        assert_eq!(queue.waiting(), names[8..]);
+    }
+
+    #[test]
     fn marking_moving_and_removing_change_only_what_waits() {
         let mut queue = Queue::new(1);
         queue.mark(&["a", "b", "c"], Mode::Soft);

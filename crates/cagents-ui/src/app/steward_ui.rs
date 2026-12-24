@@ -70,6 +70,11 @@ pub enum Action {
         place: Place,
         result: Result<Option<Queue>, String>,
     },
+    /// A run was asked to stop; the queue is read again as its item changes.
+    Stopped {
+        place: Place,
+        result: Result<(), String>,
+    },
 }
 
 impl Cagents {
@@ -93,6 +98,28 @@ impl Cagents {
             }
             Command::OpenAgent(agent) => {
                 self.handle_chat_ui(chat_ui::Action::OpenAgent(agent.to_string()))
+            }
+            Command::StopRun { automation, firing } => {
+                if self.refuse_workspace_write() {
+                    return Task::none();
+                }
+                let context = super::automation_ui::transport::Context::capture();
+                cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        context
+                            .request(crate::automations::Request::Cancel {
+                                id: automation,
+                                firing,
+                            })
+                            .map(drop)
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        let activity = request_failure::Activity::RunAutomations;
+                        Err(request_failure::Failure::of(activity, error).into_text())
+                    });
+                    Message::Steward(Action::Stopped { place, result })
+                })
             }
         }
     }
@@ -128,6 +155,10 @@ impl Cagents {
                         self.read_steward_queue()
                     }
                 }
+                Err(error) => self.steward_change_failed(place, error),
+            },
+            Action::Stopped { place, result } => match result {
+                Ok(()) => self.read_steward_queue(),
                 Err(error) => self.steward_change_failed(place, error),
             },
         }

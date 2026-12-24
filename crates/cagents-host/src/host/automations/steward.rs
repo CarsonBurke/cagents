@@ -74,7 +74,11 @@ pub(super) fn tick(
             continue;
         }
         if !steward.has_room {
-            registry().steward_items_unsay(&WAITS, Some(item.attempt))?;
+            if steward.blocked {
+                registry().steward_item_says(item.attempt, Some(AUTOMATION_BLOCKED))?;
+            } else {
+                registry().steward_items_unsay(&WAITS, Some(item.attempt))?;
+            }
             // A run ending wakes this through the automations changing; the
             // slow look is only in case that wake is missed.
             again(BUSY_FALLBACK);
@@ -83,6 +87,14 @@ pub(super) fn tick(
         let board = boards
             .entry(project.clone())
             .or_insert_with(|| work.last_read(host, project, RECENT).ok());
+        if let Some((board, _)) = &board
+            && let Some(why) = occupied(board, &item.item)
+        {
+            registry().steward_item_says(item.attempt, Some(why))?;
+            // Its chat finishing changes the board, which wakes this.
+            again(BUSY_FALLBACK);
+            continue;
+        }
         let work = match look(board.as_ref().map(|(board, _)| board), item) {
             Look::Work(work) => work,
             Look::Wait(why) => {
@@ -153,8 +165,40 @@ pub(super) fn tick(
 const FOLDER_IN_USE: &str = "Waits for the run that works in the same folder";
 const PROJECT_UNREAD: &str = "Its project can't be read. See the Candidates list";
 const GITHUB_UNREAD: &str = "Its pull request can't be read from GitHub";
+const CHAT_WORKS: &str = "Waits for an agent already working in its worktree";
+const CHAT_ASKS: &str = "Waits for an agent in its worktree that needs you";
+const AUTOMATION_BLOCKED: &str =
+    "Its automation stopped at an interrupted run. See to that run in Automations";
 /// What may keep an item waiting where an automation would take it.
-const WAITS: [&str; 4] = [PROJECT_CLOSED, FOLDER_IN_USE, PROJECT_UNREAD, GITHUB_UNREAD];
+const WAITS: [&str; 7] = [
+    PROJECT_CLOSED,
+    FOLDER_IN_USE,
+    PROJECT_UNREAD,
+    GITHUB_UNREAD,
+    CHAT_WORKS,
+    CHAT_ASKS,
+    AUTOMATION_BLOCKED,
+];
+
+/// Why an item whose work isn't over can't start in its worktree yet: an
+/// agent there is in the middle of what it was asked.
+fn occupied(board: &Board, item: &ItemRef) -> Option<&'static str> {
+    let card = find(&board.items, item).filter(|card| finished(card, item).is_none())?;
+    card.worktree.as_ref()?;
+    let agents = || {
+        card.sessions
+            .iter()
+            .filter(|session| session.provider.is_some())
+            .map(|session| session.state)
+    };
+    if agents().any(|state| state.goes_on()) {
+        Some(CHAT_WORKS)
+    } else {
+        agents()
+            .any(|state| state.waits_on_user())
+            .then_some(CHAT_ASKS)
+    }
+}
 
 /// The checkout `folder` is in, as an automation may work in a part of one.
 fn checkout_of(folder: &Path) -> &Path {

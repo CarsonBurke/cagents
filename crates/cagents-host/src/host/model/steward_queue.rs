@@ -11,7 +11,7 @@ use crate::{
     automations::{Automation, Firing, FiringState, PromptScope, When},
     candidates::{
         items::ItemRef,
-        steward::{Entry, Mode, Queue, State, Taker, name},
+        steward::{Entry, MAX_AT_ONCE, Mode, Queue, State, Taker, name},
     },
 };
 
@@ -97,8 +97,11 @@ pub(crate) struct Steward {
     pub(crate) directory: std::path::PathBuf,
     pub(crate) scope: PromptScope,
     pub(crate) created_ms: u64,
-    /// Whether it may start another run beside those it has.
+    /// Whether it may start another run beside those it has; see [`has_room`].
     pub(crate) has_room: bool,
+    /// Whether an interrupted run keeps it from starting any until the person
+    /// has seen to that one.
+    pub(crate) blocked: bool,
 }
 
 /// Which of `stewards` takes an item of `project`: one for that project
@@ -225,6 +228,30 @@ pub(super) fn waits(tx: &Transaction<'_>, attempt: Uuid) -> Result<bool, String>
         |row| row.get(0),
     )
     .map_err(|error| error.to_string())
+}
+
+/// Whether `automation` may start on another item beside the runs it holds.
+/// One that waits for the person does no work, so it leaves its place to the
+/// next item rather than have one question hold up the queue; those left
+/// waiting are bounded too, as each keeps its agent.
+pub(super) fn has_room(db: &Connection, automation: &Automation) -> Result<bool, String> {
+    if automation.has_room() {
+        return Ok(true);
+    }
+    let held: Vec<_> = automation.held().collect();
+    if held.len() >= MAX_AT_ONCE as usize {
+        return Ok(false);
+    }
+    let held_json = serde_json::to_string(&held).map_err(|error| error.to_string())?;
+    let waiting: usize = db
+        .prepare_cached(
+            "SELECT count(*) FROM automation_firings
+             WHERE id IN (SELECT value FROM json_each(?1))
+               AND json_extract(record, '$.state') = 'waiting'",
+        )
+        .and_then(|mut query| query.query_row([held_json], |row| row.get(0)))
+        .map_err(|error| error.to_string())?;
+    Ok(held.len().saturating_sub(waiting) < automation.definition.when.at_once())
 }
 
 /// Hands the item waiting as `attempt` to `firing`, in the transaction that
@@ -407,25 +434,31 @@ impl Registry {
                     .collect::<rusqlite::Result<_>>()
             })
             .map_err(|error| error.to_string())?;
-        Ok(records
+        records
             .into_iter()
             .filter_map(|record| {
                 let automation = serde_json::from_str::<Automation>(&record).ok()?;
                 let When::StewardQueue { scope, .. } = automation.definition.when else {
                     return None;
                 };
-                Some(Steward {
+                let has_room = match has_room(&self.db, &automation) {
+                    Ok(has_room) => has_room,
+                    Err(error) => return Some(Err(error)),
+                };
+                let blocked = automation.blocked.is_some();
+                Some(Ok(Steward {
                     id: automation.id,
-                    has_room: automation.has_room() && automation.blocked.is_none(),
+                    has_room: has_room && !blocked,
+                    blocked,
                     execution_revision: automation.execution_revision,
                     created_ms: automation.created_ms,
                     scope,
                     name: automation.definition.name,
                     repository: automation.definition.agent.target.repository,
                     directory: automation.definition.agent.target.directory,
-                })
+                }))
             })
-            .collect())
+            .collect()
     }
 
     /// The items that wait, in the order they are taken.

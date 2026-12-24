@@ -135,6 +135,28 @@ fn an_item_finished_or_gone_before_its_turn_ends_without_a_run() {
 }
 
 #[test]
+fn an_item_waits_while_an_agent_is_in_the_middle_of_work_in_its_worktree() {
+    use crate::agent::ActivityState;
+    let its = waiting("fix", None).item;
+    let with = |provider, state| {
+        let mut card = card("fix", None);
+        card.sessions.push(crate::work::Session {
+            id: crate::model::TerminalId::new(),
+            provider,
+            title: None,
+            state,
+            background: None,
+        });
+        occupied(&board(vec![card]), &its)
+    };
+    let agent = Some(crate::model::Provider::Claude);
+    assert_eq!(with(agent, ActivityState::Working), Some(CHAT_WORKS));
+    assert_eq!(with(agent, ActivityState::Question), Some(CHAT_ASKS));
+    assert_eq!(with(agent, ActivityState::Idle), None);
+    assert_eq!(with(None, ActivityState::Working), None, "a plain terminal");
+}
+
+#[test]
 fn an_item_waits_while_the_board_cannot_speak_for_it() {
     let its = waiting("fix", Some(ADDRESS));
     assert_eq!(look(None, &its), Look::Wait(Some(PROJECT_CLOSED)));

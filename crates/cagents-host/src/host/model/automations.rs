@@ -2876,11 +2876,14 @@ impl Registry {
                 capacity_full = true;
             }
         }
+        let has_room = if attempt.is_some() {
+            steward_queue::has_room(&tx, &automation)?
+        } else {
+            automation.has_room()
+        };
         // As with prompts and merges, the caller waits for an earlier run to
         // finish rather than skipping a merge or an item of the steward queue.
-        if merge && automation.active_firing.is_some()
-            || attempt.is_some() && !automation.has_room()
-        {
+        if merge && automation.active_firing.is_some() || attempt.is_some() && !has_room {
             return Err("An earlier run is still active".into());
         }
         if attempt.is_some() && !project_open {
@@ -2919,7 +2922,7 @@ impl Registry {
             firing.diagnostic = Some(
                 "All precheck slots are occupied by running or cleanup-unconfirmed checks".into(),
             );
-        } else if !automation.has_room() {
+        } else if !has_room {
             firing.state = FiringState::Skipped;
             firing.skip = Some(SkipReason::Overlap);
             firing.finished_ms = Some(now_ms);
