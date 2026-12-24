@@ -223,6 +223,9 @@ def homes(root):
         write_json(home / "fixture-usage.json",
                    claude_usage(plan, session, weekly, session_left, weekly_left, now))
         write(home / "fixture-first-turn-seconds", f"{FIRST_TURN_SECONDS}\n")
+        # Without a reported window, the composer counts raw tokens instead.
+        write_json(home / "fixture-context-usage.json", {
+            "totalTokens": 58000, "maxTokens": 200000, "isAutoCompactEnabled": True})
         write(home / "fixture-models.json", (DATA / "claude-models.json").read_text())
         # The turns the terminals scene's Claude Code panes are busy with.
         write(home / "fixture-terminal-turns.json", (DATA / "claude-terminal-turns.json").read_text())
