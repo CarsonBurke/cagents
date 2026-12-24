@@ -164,7 +164,13 @@ fn apply_with(
     } else if unread {
         "Your settings couldn’t be read, so they are off.".into()
     } else {
-        "You can trust the project in Settings, under Projects. A new chat then has them.".into()
+        // The chat may be read on another computer, whose Settings are others.
+        let computer = crate::mobile::host_name()
+            .map(|name| format!(" on {name}"))
+            .unwrap_or_default();
+        format!(
+            "You can trust the project in Settings{computer}, under Projects. A new chat then has them."
+        )
     };
     Some(Item {
         id: NOTICE.into(),

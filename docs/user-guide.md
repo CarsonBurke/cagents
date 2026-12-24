@@ -2082,7 +2082,9 @@ On this computer, **Restart background service** opens a confirmation describing
 of active native turns, background subagents and commands. It verifies and pins the exact
 process before enabling confirmation; a replacement daemon cannot inherit the
 approval. The confirmed process gets five seconds to stop gracefully before
-forced termination. Saved files and drafts remain; non-durable chats
+forced termination. Agents given a task by another agent, the command line or a
+phone may go on by themselves afterwards, in the mode they had
+([Results and retries](agent-execution.md#results-and-retries)). Saved files and drafts remain; non-durable chats
 cannot be resumed. An unresponsive daemon is never restarted automatically.
 
 ### Alerts while windows are closed
@@ -2336,6 +2338,11 @@ computer the window runs on. For another computer, such as one no one logs in
 to, run `cagents daemon boot enable --resume-sessions` there, for example over
 SSH: it also starts that computer's daemon when it starts.
 
+Agents given a task by another agent, the command line or a phone need no
+setting: one cut off in the middle of it goes on by itself, in the mode it had
+([Results and retries](agent-execution.md#results-and-retries)). Agent
+apps in terminals, such as Claude Code, aren't reopened.
+
 After a restart, the first daemon to run resumes every stopped chat and agent
 that an earlier boot ran, as `cagents resume --all` would, without waiting for
 a window. That includes ones that had already stopped before the restart, not
@@ -2355,7 +2362,7 @@ setting. On a computer with no window, where no notification shows, run
 the app can resume. Each can still be
 resumed from the app or, unless it is paired with a terminal, with
 `cagents resume`. Once that resume has run, a daemon restarted within the same
-boot, as by an update or after a crash, resumes nothing by itself. If the first
+boot, as by an update or after a crash, reopens no other chats by itself. If the first
 daemon was held back for recovery, or an update or shutdown interrupted its
 resume, the next daemon of that boot runs it, and it never reopens a
 chat that boot already ran.

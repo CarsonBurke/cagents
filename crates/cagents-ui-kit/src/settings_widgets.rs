@@ -53,6 +53,19 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
         self
     }
 
+    /// Shows `line` in place of the control, for a setting that is changed
+    /// somewhere else. Everything that finds the setting still does.
+    pub fn set_elsewhere(mut self, line: String) -> Self {
+        self.control = design::body(line)
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .width(Length::Fill)
+            .into();
+        self.error = None;
+        self.label_in_control = false;
+        self.switch = false;
+        self.stacked()
+    }
+
     /// Searchable TOML keys, choice labels, captions, earlier names and
     /// current values.
     pub fn keywords(mut self, keywords: impl AsRef<str>) -> Self {

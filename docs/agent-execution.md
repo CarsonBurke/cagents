@@ -238,8 +238,11 @@ cagents reopens its conversation with the permission mode it had, tells it that
 it was cut off, and asks it to find out what it had already done before it does
 anything again. Prompts queued behind the run still follow it. A run cut off
 more than three times, each within a day of the last, doesn't go on, nor does
-one of an automation, one whose prompt may never have reached the provider, one
-you had asked to stop, or one of an agent you took over by writing to it.
+one whose prompt may never have reached the provider, one you had asked to stop,
+or one of an agent you took over by writing to it. Nor does an automation's run
+once the automation is removed, or paused if its schedule or an event started
+the run. Until the computer restarts, some agents can't go on
+because cagents can't tell whether their provider still runs.
 
 If a daemon restart loses proof of a prompt's outcome and the run can't go on,
 as when its conversation can't be reopened or its earlier process may still be

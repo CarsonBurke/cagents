@@ -742,6 +742,7 @@ impl Cagents {
                 active_layout: self.keyboard_layout.as_deref(),
                 conflict_layout: self.settings_ui.shortcut_conflict_layout,
                 device: crate::device::selected().map(|device| device.name.as_str()),
+                device_stale_after_days: self.work_ui.board().map(|board| board.stale_after_days),
                 accounts: self.default_account_choices(),
                 providers: crate::account::Account::REPORTED
                     .into_iter()
