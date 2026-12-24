@@ -115,6 +115,8 @@ impl<Editor> History<Editor> {
         let Some(Browse { index, draft }) = self.browse.take() else {
             return;
         };
+        // Only a sent prompt is shown with the draft's own files.
+        let files_went_along = index < self.entries.len();
         if let Some(recovered) = index.checked_sub(self.first_recoverable()) {
             if let Some(prompts) = self.recoverable.get_mut(&self.recovery_source) {
                 prompts.remove(recovered);
@@ -126,12 +128,11 @@ impl<Editor> History<Editor> {
             text: text(&draft.editor),
             attachments: draft.attachments,
         };
-        // Files alone went along with the recalled prompt.
         if !prompt.text.trim().is_empty()
             || prompt
                 .attachments
                 .iter()
-                .any(|attachment| attachment.reference.is_some())
+                .any(|attachment| !files_went_along || attachment.reference.is_some())
         {
             self.set_aside.push(prompt);
         }
@@ -320,6 +321,11 @@ impl<Editor> History<Editor> {
         self.recoverable
             .get(&self.recovery_source)
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// The recoverable submission that came back last.
+    pub fn last_recoverable(&self) -> Option<&Prompt> {
+        self.current_recoverable().last()
     }
 
     /// Where a walk meets the recoverable submissions.
@@ -850,6 +856,17 @@ mod tests {
         assert!(!history.waits_to_be_recalled("third"));
         assert!(history.waits_to_be_recalled("second"));
         assert_eq!(history.set_aside()[0].text, "draft");
+
+        // A draft of files alone waits too: they aren't shown with it.
+        let mut history = fixture();
+        let notes = Attachment::file("/fixture/notes.txt");
+        let step = history.step(true, || Draft {
+            editor: String::new(),
+            attachments: vec![notes.clone()],
+        });
+        assert!(matches!(step, Step::Recall { attachments, .. } if attachments.is_empty()));
+        history.adopt_recalled(String::clone);
+        assert_eq!(history.set_aside()[0].attachments, [notes]);
     }
 
     #[test]

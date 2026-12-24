@@ -1851,6 +1851,15 @@ impl Runtime {
                 }
             }
         }
+        // A side question given back is saved as the draft where there is no
+        // other. OMP's refused prompts are saved apart.
+        if text.trim().is_empty()
+            && attachments.is_empty()
+            && self.session.launch.provider != Provider::Omp
+            && let Some(question) = self.history.last_recoverable()
+        {
+            text.clone_from(&question.text);
+        }
         (text, attachments)
     }
 

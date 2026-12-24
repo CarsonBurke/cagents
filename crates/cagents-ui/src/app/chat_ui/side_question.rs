@@ -977,6 +977,26 @@ mod tests {
         }
     }
 
+    /// The question that came back is saved as the draft while there is no
+    /// other, so it outlives the window, and never joined to what is written.
+    #[test]
+    fn a_question_that_came_back_is_saved_where_there_is_no_draft() {
+        for (written, saved) in [
+            ("", Some("/btw why?")),
+            (" ", Some("/btw why?")),
+            ("meanwhile", Some("meanwhile")),
+        ] {
+            let (mut app, card, target, id) = asked(written);
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.side_question_lost();
+            let draft =
+                |app: &mut Cagents| app.persistent_workspace().chat_drafts.get(&card).cloned();
+            assert_eq!(draft(&mut app).as_deref(), saved, "{written:?}");
+            app.side_answered(target, chat::SideAnswer::answered(id, "because"));
+            assert_ne!(draft(&mut app).as_deref(), Some("/btw why?"), "{written:?}");
+        }
+    }
+
     /// A message the provider still held when it stopped returns to the
     /// composer by itself, not joined to the question that came back too.
     #[test]
