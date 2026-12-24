@@ -446,13 +446,18 @@ pub(super) struct Consequences {
 }
 
 /// The branch that can go with the worktree: every commit on it is also
-/// somewhere else.
+/// somewhere else. One that landed on itself, as the default branch does on
+/// its remote, is what work lands on and stays.
 pub(super) fn landed_branch(review: &Review) -> Option<&str> {
-    review
+    let inspection = review
         .inspection()
-        .filter(|inspection| inspection.verdict == Verdict::Landed)?
-        .branch
-        .as_deref()
+        .filter(|inspection| inspection.verdict == Verdict::Landed)?;
+    inspection.branch.as_deref().filter(|branch| {
+        inspection
+            .landed_in
+            .as_deref()
+            .is_none_or(|landed| !crate::repository::is_ref_of_branch(landed, branch))
+    })
 }
 
 /// Whether the branch goes too unless the person says otherwise: its pull
@@ -596,18 +601,12 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
 /// fill again.
 fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<String> {
     let disposable = crate::repository::default_disposable_ignored_directories();
-    let notable = inspection
-        .ignored
-        .iter()
-        .filter(|entry| {
-            let name = Path::new(&entry.path).file_name();
-            !(entry.directory
-                && name.is_some_and(|name| disposable.iter().any(|other| name == other.as_str())))
-        })
-        .map(|entry| entry.path.as_str())
-        .collect::<Vec<_>>();
     // Only the first entries are listed; what the rest are is unknown.
-    let unlisted = (inspection.ignored_total as usize).saturating_sub(inspection.ignored.len());
+    let (notable, unlisted) = crate::repository::ignored_beyond(
+        &disposable,
+        &inspection.ignored,
+        inspection.ignored_total,
+    );
     if notable.is_empty() && unlisted > 0 {
         return Some(format!(
             "{} will be lost.",

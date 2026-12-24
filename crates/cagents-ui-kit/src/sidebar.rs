@@ -35,7 +35,7 @@ use crate::{
         HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
         RemoteRecord, RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SavedDiscard,
         SnapshotDigest, StatusSnapshot, TrackingState, ValidatedBranchName, ValidatedRefName,
-        WorktreeRecord, build_file_tree, build_file_tree_with_directories,
+        WorktreeRecord, build_change_tree, build_file_tree_with_directories,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -127,6 +127,7 @@ use worktree_panel::{
 use worktree_panel::{
     compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
 };
+pub(crate) use worktree_panel::{is_folded, toggle_folded};
 
 pub use crate::revision::{Revisioned, SharedRevisioned};
 
@@ -4326,6 +4327,8 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         scope: ChangeTreeScope,
         path: RepoPath,
+        /// The last of the folders that share its row.
+        innermost: RepoPath,
     },
     /// Opens one tracked file in the worktree's repository card.
     OpenFile {

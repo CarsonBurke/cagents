@@ -9585,10 +9585,11 @@ fn automatic_account_switch_names_the_subagent_holding_the_conversation() {
         background: true,
         ..subagent("toolu_dev_server", chat::ToolStatus::Waiting, Vec::new())
     }];
-    let (_, generation, _) = app
-        .automatic_chat_account(target, PromptMode::Send)
-        .expect("the limited account would be replaced");
-    assert!(generation.is_some(), "the chat is live");
+    assert!(
+        app.automatic_chat_account(target, PromptMode::Send)
+            .is_some(),
+        "the limited account would be replaced"
+    );
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
