@@ -3076,9 +3076,6 @@ impl Cagents {
         // its title: only a failure beside something it asks for keeps a
         // mark there, since neither hides the other. The tab's tip says it.
         let mut trailing_attention = sidebar::attention_indicator(marked);
-        // The mark after a title has a name of its own, and the one before it
-        // has none, so there the tab's name says it.
-        let mut says_attention = false;
         let mark: Element<'_, Message> = match status.as_ref().map(|status| status.mark) {
             Some(TabMark::Spinner) => crate::ui_controls::activity_spinner(
                 design::TAB_STATUS_ICON_SIZE as f32,
@@ -3091,7 +3088,6 @@ impl Cagents {
                 .into(),
             Some(TabMark::Own) | None => match marked.state().filter(|_| compact) {
                 Some(state) => {
-                    says_attention = true;
                     let failed_too = state.waits_on_user() && marked.failure().is_some();
                     trailing_attention = failed_too.then(|| {
                         sidebar::attention_mark(
@@ -3137,7 +3133,8 @@ impl Cagents {
                 .height(Length::Fill),
         )
         .id(focus_id.clone())
-        .name(if says_attention {
+        // No mark has a name of its own.
+        .name(if marked.state().is_some() {
             Cow::Owned(format!("{name}, {}", marked.description()))
         } else {
             name
