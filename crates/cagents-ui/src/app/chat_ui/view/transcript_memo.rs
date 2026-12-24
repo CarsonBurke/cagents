@@ -148,8 +148,8 @@ struct SuffixKey {
     /// room to try it again, and when it stopped.
     unexplained_failure: Option<(failed_reply::FailedReply, bool, Option<String>)>,
     /// How the chat was cut off, and whether the composer leaves room to have
-    /// the agent go on.
-    cut_off: Option<(cut_off::CutOff, bool)>,
+    /// the agent go on, and when the chat runs again by itself.
+    cut_off: Option<(cut_off::CutOff, bool, Option<String>)>,
     closing_caption: Option<(TurnOutcome, String, String, Option<String>, Option<u64>)>,
     unloaded_after_bits: u32,
     queued_hash: Option<u64>,
@@ -888,7 +888,7 @@ impl Runtime {
         });
         let cut_off = self
             .cut_off()
-            .map(|cut_off| (cut_off, self.composer_is_untouched()));
+            .map(|cut_off| (cut_off, self.composer_is_untouched(), self.runs_again()));
         let unknown_outcome = (self.finished_outcome() == TurnOutcome::Unknown
             && closing_caption_raw.is_some()
             && self.finished_stamp.is_some())
@@ -900,7 +900,7 @@ impl Runtime {
                 closing_caption_raw
                     .clone()
                     .map(|(caption, full, _)| (caption, full)),
-                schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default()),
+                self.runs_again(),
             )
         });
         // Every settled turn (whose outcome is known) closes with a unified

@@ -122,3 +122,50 @@ fn a_chat_with_nothing_cut_off_closes_as_it_always_did() {
         assert!(!offers(&app, card));
     }
 }
+
+/// One press has to send, so nothing is offered while the chat is opening.
+#[test]
+fn a_cut_off_chat_offers_to_go_on_once_it_is_open() {
+    let (mut app, card, target, handle) = answered();
+    told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items.clear();
+        snapshot.ready = false;
+    });
+    assert!(!offers(&app, card));
+    drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
+    assert!(chat_runtime(&app, card).composer.text().trim().is_empty());
+
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.items = vec![presentation_text("answer", "It is running.")];
+    });
+    assert!(offers(&app, card));
+}
+
+/// A chat that runs again by itself still says so, with the way to what is
+/// scheduled.
+#[test]
+fn a_crashed_chat_with_a_schedule_keeps_it_in_view() {
+    let (mut app, card, target, handle) = answered();
+    told(&mut app, card, Some(CRASHED), Some(COMMANDS));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.schedule = chat::Schedule {
+            wakeup: Some(chat::Wakeup {
+                at: chat::now_ms().unwrap() + 30 * 60_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+    });
+    let shown = visible_text(&app, card).join("\n");
+    assert!(shown.contains("Claude stopped unexpectedly"), "{shown}");
+    assert!(shown.contains("This chat runs again at "), "{shown}");
+    let buttons = buttons(&app, card);
+    assert!(
+        buttons
+            .iter()
+            .any(|(label, enabled)| label.starts_with("Scheduled") && *enabled),
+        "{buttons:?}"
+    );
+}

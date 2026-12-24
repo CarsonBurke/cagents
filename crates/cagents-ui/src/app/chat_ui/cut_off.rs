@@ -31,12 +31,19 @@ impl CutOff {
 
     /// What Check and continue asks.
     fn request(&self) -> String {
-        match &self.commands {
-            Some(commands) => format!(
-                "You were cut off, and what you had running in the background may have stopped with you. {commands}. Check what still runs and what it had already done before you start anything again, then carry on from where you left off."
-            ),
-            None => "You were cut off before you finished. Check what you had already done, then carry on from where you left off.".into(),
-        }
+        let stopped = if self.crashed {
+            "You stopped unexpectedly."
+        } else {
+            "You were cut off, because cagents or this computer stopped."
+        };
+        let commands = self
+            .commands
+            .as_ref()
+            .map(|commands| format!(" {commands}."))
+            .unwrap_or_default();
+        format!(
+            "{stopped}{commands} Check what you had already done, then carry on from where you left off. A command, push, message or comment may have gone through even if its result isn't above, so find out before you do it again. Commands and subagents you had running may have stopped, so look at which still run before you start any again. If you had asked a question or for permission and it has no answer above, ask again."
+        )
     }
 }
 
@@ -58,6 +65,11 @@ impl Runtime {
             && self.selected_subagent.is_none()
             && self.settled()
             && self.composer_available(false)
+            // One press sends, so not while the chat is still opening.
+            && self.composer_submit_available()
+            && !self.snapshot.history_loading
+            && !self.goes_on_after_limit()
+            && !self.continuing.get()
             && self.snapshot.read_only_reason.is_none()
             && self.auth_error().is_none()
             && self.unanswered().is_none()
@@ -86,23 +98,36 @@ impl Runtime {
         } else {
             format!("{provider} was cut off")
         };
-        let mut text = cut_off
-            .commands
-            .map(|commands| format!("{commands}."))
-            .unwrap_or_default();
+        let mut text: Vec<String> = Vec::new();
+        text.extend(cut_off.commands.map(|commands| format!("{commands}.")));
+        // The provider runs such a chat again by itself, press or none.
+        let again = self.runs_again();
+        text.extend(again.as_ref().map(|again| format!("This chat {again}.")));
         if !untouched {
-            if !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str("Send what you've written to continue.");
+            text.push("Send what you've written to continue.".into());
         }
-        let control = untouched.then(|| {
-            crate::ui_controls::button::primary(view::CHECK_AND_CONTINUE_LABEL)
-                .description("Ask the agent to check its work, then carry on")
-                .id(card_control_id(self.target.card, "check-and-continue"))
-                .on_press(action(Action::CheckAndContinue(self.target)))
-                .into()
-        });
+        let mut controls: Vec<Element<'static, Message>> = Vec::new();
+        if untouched {
+            controls.push(
+                crate::ui_controls::button::primary(view::CHECK_AND_CONTINUE_LABEL)
+                    .description("Ask the agent to check its work, then carry on")
+                    .id(card_control_id(self.target.card, "check-and-continue"))
+                    .on_press(action(Action::CheckAndContinue(self.target)))
+                    .into(),
+            );
+        }
+        if again.is_some() {
+            controls.push(
+                crate::ui_controls::button::quiet("Scheduled")
+                    .description("Show what is scheduled")
+                    .id(card_control_id(self.target.card, "cut-off-scheduled"))
+                    .on_press(action(Action::ShowInInspector(
+                        self.target,
+                        crate::app::context_sections::Section::Scheduled,
+                    )))
+                    .into(),
+            );
+        }
         Some(
             self.failure_card(
                 crate::ui_controls::tinted_icon(
@@ -112,10 +137,10 @@ impl Runtime {
                 ),
                 heading,
                 (!text.is_empty())
-                    .then(|| failure::card_text(text))
+                    .then(|| failure::card_text(text.join(" ")))
                     .into_iter()
                     .collect(),
-                control.into_iter().collect(),
+                controls,
                 None,
             ),
         )
