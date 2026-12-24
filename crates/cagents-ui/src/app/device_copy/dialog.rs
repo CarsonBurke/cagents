@@ -512,7 +512,6 @@ impl Cagents {
                             .spacing(space::XS)
                             .into(),
                     ),
-                    false,
                 ))
             })
             .collect();
@@ -523,7 +522,6 @@ impl Cagents {
                     notice.severity,
                     crate::app::notice_body(notice.message.as_str()),
                     None,
-                    false,
                 )
             })
         }));

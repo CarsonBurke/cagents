@@ -37,7 +37,6 @@ impl Runtime {
                     severity,
                     crate::app::notice_body("Could not load earlier history"),
                     Some(retry.into()),
-                    false,
                 ))
                 .max_width(super::super::layout::READING_COLUMN),
             )
