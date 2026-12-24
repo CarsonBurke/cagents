@@ -3363,6 +3363,9 @@ fn resetting_settings_restores_autosave_for_an_already_open_editor() {
                             outcome.outcome(),
                             outcome.recovery_authority().is_some(),
                         ),
+                        Err(crate::editor::retained_save::RetainedSaveError::Missing(error)) => {
+                            format!("Err(Missing({error:?})), recovery_present=false")
+                        }
                         Err(crate::editor::retained_save::RetainedSaveError::Io(error)) => {
                             format!("Err(Io({error:?})), recovery_present=false")
                         }
@@ -4392,7 +4395,7 @@ impl CloseSaveFixture {
         std::fs::remove_file(&self.path).unwrap();
         let completed = task_app_message(task);
         let Message::Repository(RepositoryAction::RetainedSaveFinished {
-            result: Err(error @ crate::editor::retained_save::RetainedSaveError::Io(_)),
+            result: Err(error @ crate::editor::retained_save::RetainedSaveError::Missing(_)),
             ..
         }) = &completed
         else {
@@ -4856,7 +4859,7 @@ fn a_failed_save_repaints_the_dirty_close_dialog() {
     assert!(matches!(
         &failed,
         Message::Repository(RepositoryAction::RetainedSaveFinished {
-            result: Err(crate::editor::retained_save::RetainedSaveError::Io(_)),
+            result: Err(crate::editor::retained_save::RetainedSaveError::Missing(_)),
             ..
         })
     ));

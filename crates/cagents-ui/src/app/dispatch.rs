@@ -213,6 +213,9 @@ impl Cagents {
         }
         if self.focused_repository_is_saving() && workspace_navigation_blocked_during_save(&message)
         {
+            if command_answers_save_refusal(&message) {
+                self.report_command_awaits_save();
+            }
             return ControlFlow::Break(Task::none());
         }
         if self.navigation_completion_blocked() && completion_navigates(&message) {
