@@ -1757,6 +1757,73 @@ fn terminal_console_answers_requests_and_submits_durable_followups() {
     assert_eq!(closed["agent"]["closed"], true);
 }
 
+/// An agent could have typed what a console sends, so an answer that also
+/// holds for the person's later chats is refused there and the request waits.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_console_refuses_an_answer_kept_for_later_chats() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let fixture = Fixture::with_claude();
+    fixture.install_antigravity();
+    let project = fixture.root.path().join("project");
+    let project = project.to_str().unwrap();
+    fixture.cli(&["project", "open", project]);
+    let accepted = fixture.cli(&[
+        "agent",
+        "spawn",
+        "--provider",
+        "agy",
+        "--repository",
+        project,
+        "--surface",
+        "terminal",
+        "--permission-mode",
+        "default",
+        "--prompt",
+        "permission",
+    ]);
+    let agent = accepted["agent"]["id"].as_str().unwrap();
+    let run = accepted["run"]["id"].as_str().unwrap();
+    let waiting = fixture.wait(&["agent", "wait", run, "--timeout", "10"], 5);
+    let terminal = waiting["agent"]["console"]["id"].as_str().unwrap();
+    let requests = fixture.cli(&["agent", "requests", agent]);
+    let request = requests["requests"][0]["id"].as_str().unwrap();
+    let answer = |action: &str, shown: &str| {
+        fixture.cli(&[
+            "terminal",
+            "write",
+            terminal,
+            &format!("/answer {request} {action}\n"),
+        ]);
+        fixture.cli(&[
+            "terminal",
+            "wait",
+            terminal,
+            "--text",
+            shown,
+            "--timeout",
+            "10",
+        ]);
+    };
+    fixture.cli(&[
+        "terminal",
+        "wait",
+        terminal,
+        "--text",
+        &format!("Use /answer {request}"),
+        "--timeout",
+        "10",
+    ]);
+    answer("proceed_always", "is kept for later chats");
+    let still = fixture.cli(&["agent", "requests", agent]);
+    assert_eq!(still["requests"][0]["id"], request, "{still}");
+    answer("proceed_once", "Turned on debugging in config.toml.");
+    let completed = fixture.wait(&["agent", "wait", run, "--timeout", "10"], 0);
+    assert_eq!(completed["run"]["state"], "Succeeded", "{completed}");
+}
+
 /// The shipped daemon and console over a provider that streams its answer and
 /// runs tools with large outputs: the pane shows what the agent said and one
 /// line per step, each once, and none of what those steps carried.

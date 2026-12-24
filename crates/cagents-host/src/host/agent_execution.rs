@@ -4408,7 +4408,7 @@ fn control(
             // person's own, so no agent decides it, whatever it may do itself.
             if caller.is_some() && answer_outlasts_chat(request, &action) {
                 return Err(format!(
-                    "Only a person can give the answer {action}, which is kept for later chats too. Choose one that ends with this chat, or ask the person to answer it in the child's pane in cagents; the child stays yours."
+                    "Only a person can give the answer {action}, which is kept for later chats too. Choose one that ends with this chat, or ask the person to answer it in cagents; the child stays yours."
                 ));
             }
             // Only an agent that runs with nothing asking may grant what its
@@ -4783,11 +4783,15 @@ fn console(
             } = &command
             {
                 refresh_retained_requests(&handle);
-                if handle.requests().iter().any(|request| {
-                    request.id == *request_id && answer_outlasts_chat(request, action)
-                }) {
+                let requests = handle.requests();
+                // One not known here can't be told to end with the chat.
+                let request = requests
+                    .iter()
+                    .find(|request| request.id == *request_id)
+                    .ok_or_else(|| format!("No pending request {request_id}"))?;
+                if answer_outlasts_chat(request, action) {
                     return Err(format!(
-                        "The answer {action} is kept for later chats too, so give it in the agent's pane in cagents. Here, choose one that ends with this chat."
+                        "The answer {action} is kept for later chats too, so it can't be given in this console. Choose one that ends with this chat, or run `cagents agent answer {id} {request_id} {action}` in a terminal you opened yourself."
                     )
                     .into());
                 }
