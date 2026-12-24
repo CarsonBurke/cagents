@@ -66,8 +66,8 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `budget:ui` | Fail when opening, switching, typing or streaming takes the window's thread more work than its [budget](performance.md#the-windows-budget) |
 | `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
 | `test:scripts` | Verify and run every script contract suite CI runs, one `GROUP`, or a CI job's `--units` |
-| `fmt`, `fmt:check` | Format, or check the formatting of, Cargo roots and the Rust sources behind `include!` |
-| `ci` | What GitHub CI runs: `fmt:check`, `check:protocol`, `check:bundled` and `test:scripts`, but not its [Rust lanes](#rust-lanes-in-ci) |
+| `fmt`, `fmt:check` | Format, or check the formatting of, the Rust files changed since `origin/main`; `-- --all` takes the whole workspace |
+| `ci` | What GitHub CI runs: `fmt:check -- --all`, `check:protocol`, `check:bundled` and `test:scripts`, but not its [Rust lanes](#rust-lanes-in-ci) |
 | `install` | [Install your checkout](#installing-your-checkout) |
 | `package`, `package:smoke` | Build Linux packages; exercise package upgrades in a networkless root |
 | `release:build`, `release:verify` | [Build a release](releasing.md#building-a-release) from a tag; verify a bundle without publishing |
@@ -3033,9 +3033,16 @@ mise run test:ui -- --test source_control_contracts repository_scale_contract::
 ```
 
 Run `mise run fmt:check` (`scripts/check-format`) after Rust edits, or
-`mise run fmt` to rewrite the same files. The check runs `cargo fmt --check` for
-Cargo roots and directly checks `src/modules.rs` and nested Rust-source
-`include!` fragments, which rustfmt does not discover through macro expansion.
+`mise run fmt` to rewrite the same files: those changed since the merge base with
+`origin/main`, committed or not, and new ones. Each is formatted alone, so a
+change to a `lib.rs` doesn't bring its whole crate. Vendored files are left out.
+Without an `origin/main`, or when the change touches the toolchain or rustfmt's
+configuration, the whole workspace is taken.
+
+`-- --all` takes the whole workspace, as GitHub does on `main`. It runs
+`cargo fmt --check` for Cargo roots and directly checks `src/modules.rs` and
+nested Rust-source `include!` fragments, which rustfmt does not discover through
+macro expansion.
 Both stages report their diagnostics and any failure makes the command fail;
 the check never rewrites source or formats vendored packages. When adding a
 Rust-source `include!`, update the explicit list in the script. Its lightweight
