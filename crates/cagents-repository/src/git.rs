@@ -1,7 +1,7 @@
 //! Git remote records and branch-name validation shared with GitHub.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,11 +16,26 @@ pub struct RemoteRecord {
     pub gh_resolved: Option<String>,
 }
 
-fn folder_note(missing: &bool) -> &'static str {
+/// Names the one worktree: `git worktree prune` would also forget others whose
+/// folders are missing, such as those on a drive that isn't mounted.
+fn folder_note(path: &Path, missing: &bool) -> String {
     if *missing {
-        ", but that folder is gone. `git worktree prune` frees the branch"
+        format!(
+            ", but that folder is gone. `git worktree remove {}` frees the branch",
+            shell_word(&path.to_string_lossy())
+        )
     } else {
-        ""
+        String::new()
+    }
+}
+
+/// `word` as a shell reads it back, quoted only if it has to be.
+fn shell_word(word: &str) -> String {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_./:=@+,%".contains(&byte);
+    if !word.is_empty() && word.bytes().all(plain) {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
     }
 }
 
@@ -28,7 +43,7 @@ fn folder_note(missing: &bool) -> &'static str {
 pub enum ValidationError {
     #[error("branch name is invalid: {0}")]
     InvalidBranch(String),
-    #[error("{branch} is already checked out at {}{}", .path.display(), folder_note(.missing))]
+    #[error("{branch} is already checked out at {}{}", .path.display(), folder_note(.path, .missing))]
     BranchCheckedOut {
         branch: String,
         path: PathBuf,

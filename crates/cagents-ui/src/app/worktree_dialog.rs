@@ -2367,7 +2367,17 @@ mod tests {
         assert_eq!(checked_out.field, Some(WorktreeField::Branch));
         assert_eq!(
             checked_out.message,
-            "main is already checked out at /repo, but that folder is gone. `git worktree prune` frees the branch."
+            "main is already checked out at /repo, but that folder is gone. `git worktree remove /repo` frees the branch."
+        );
+        let quoted = ValidationError::BranchCheckedOut {
+            branch: "main".into(),
+            path: "/my work/it's".into(),
+            missing: true,
+        };
+        assert!(
+            read(quoted, &typed)
+                .message
+                .ends_with(r"`git worktree remove '/my work/it'\''s'` frees the branch.")
         );
         assert_eq!(checked_out.existing, None);
         let occupied = read(ValidationError::DestinationOccupied, &typed);
