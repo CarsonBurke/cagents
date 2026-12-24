@@ -738,7 +738,13 @@ fn a_signed_out_account_makes_one_notice() {
     assert_eq!(fixture.ended(&first).state, State::Succeeded);
     assert_eq!(fixture.ended(&second).state, State::Succeeded);
     assert!(fixture.is_over(&told));
-    fixture.handle.tick(&fixture.host).unwrap();
+    // Its last run lets go of it once its agent is known to have stopped.
+    eventually("the automation being free for another run", || {
+        fixture.handle.tick(&fixture.host).unwrap();
+        let registry = fixture.handle.0.registry.lock().unwrap();
+        let automation = registry.automation(fixture.automation.id).unwrap();
+        automation.active_firing.is_none()
+    });
     fixture.accounts.reported(
         default,
         UsageStatus::NeedsLogin,

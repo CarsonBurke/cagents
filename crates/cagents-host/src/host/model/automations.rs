@@ -854,19 +854,18 @@ impl Registry {
             return Err("The run changed before cancellation; inspect its current state".into());
         }
         if firing.awaits_start() {
+            // What it waited for is only told while it waits.
+            let cancelled = match firing.waits_for() {
+                Some(crate::automations::AWAITING_USAGE) => "Cancelled while waiting for usage",
+                Some(crate::automations::AWAITING_SIGN_IN) => {
+                    "Cancelled while waiting for a sign-in"
+                }
+                Some(crate::automations::AWAITING_RETRY) => "Cancelled before it could start",
+                _ => "Cancelled while waiting for an agent slot",
+            };
             firing.state = FiringState::Cancelled;
             firing.finished_ms = Some(now_ms);
-            firing.diagnostic = Some(
-                match firing.waits_for() {
-                    Some(crate::automations::AWAITING_USAGE) => "Cancelled while waiting for usage",
-                    Some(crate::automations::AWAITING_SIGN_IN) => {
-                        "Cancelled while waiting for a sign-in"
-                    }
-                    Some(crate::automations::AWAITING_RETRY) => "Cancelled before it could start",
-                    _ => "Cancelled while waiting for an agent slot",
-                }
-                .into(),
-            );
+            firing.diagnostic = Some(cancelled.into());
             automation.active_firing = None;
             automation.updated_ms = now_ms;
             write_firing(&tx, &firing)?;
