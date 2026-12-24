@@ -531,8 +531,9 @@ impl Cagents {
         };
         if let Some(topology) = topology {
             let adoptions = self.prepare_shared_aliases_in(&views, &owned, selected, topology);
-            self.publish_carried_names(&mut views);
             self.publish_adopted_seed_layouts(&mut views, &mut owned, selected, &adoptions);
+            // A seed's layout already carries its panes' names.
+            self.publish_carried_names(&mut views);
         }
         if !presentation {
             phase.mark("shared_aliases");
