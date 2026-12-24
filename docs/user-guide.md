@@ -1030,6 +1030,47 @@ told of later problems.
 
 To stop all of it, turn off **Settings → Projects → Pull requests → Send problems back to the agent**.
 
+### Check which issues are finished
+
+```sh
+cagents gh issue-status 12 15 18 -R OWNER/REPO         # one line each
+cagents gh issue-status 12 15 18 -R OWNER/REPO --json  # the same, for a script or an agent
+```
+
+This reads up to 500 issues of one GitHub repository and says where each
+stands:
+
+- **finished**: a merged pull request closed it, or a commit on the default
+  branch did; the line names which. A pull request counts whatever branch it was
+  merged into, and the line names any but the default one, as in `into release`:
+  the change may not have reached the default branch yet. The last closing
+  counts, so an issue that was reopened and then closed with no change named
+  isn't finished.
+- **open**, with the open pull requests that would close it. One into another
+  branch than the default closes nothing when it is merged, so the line only says
+  that it is linked, as in `linked to it: pull request #42 into release`.
+- **closed**, where GitHub names no merged change that closed it. The work may
+  have landed all the same, so check the issue before doing it again. The line
+  names the merged pull requests linked to the issue, which may be what finished
+  it, and says if it was closed as not planned or as a duplicate.
+- **not found**: the repository shows your account nothing by that number.
+- **unknown**: GitHub gave no whole answer. It says why, and what was last known.
+
+A pull request's number works too: it is finished once merged.
+
+The command needs a signed-in `gh` and no running daemon. Agents that ask about
+the same issues share one answer for two minutes. In `--json`, `data.items` has
+each number's `state` (`finished`, `open`, `closed`, `not_found` or `unknown`),
+`finished_by`, `open_pull_requests`, `linked_merged_pull_requests` and
+`age_seconds`. Each pull request in them has its `base` branch, and
+`base_is_default` says whether that is the default one; it is false too when
+GitHub doesn't say which branch is the default. A `last_read` beside an
+`unknown` state is out of date; ask again after `data.retry_at`. If
+`open_pull_requests_complete` is false, more pull requests are linked to the
+issue than were read. The exit status is 0 when every number was answered,
+finished or not, 4 when any is unknown, and 1 when nothing could be read, as for
+a wrong repository name's form.
+
 ### How the board stays current
 
 The daemon watches the Git metadata of every worktree, so staging, committing,
@@ -1533,8 +1574,8 @@ restarts are decided afterwards. Each decision appears in the session's
 transcript, such as "Approved by Permission reviewer: …", and under
 **Decisions** on the automation's page, where selecting one opens its session. A
 waiting prompt says whether an automation is deciding it, will decide it, will
-try it again or has left it for you, and offers **Turn off for this session**,
-which holds for the sessions that resume it; the session's permissions menu has
+try it again or has left it for you, and offers **Turn off for this chat**,
+which holds for the chats that resume it; the chat's permissions menu has
 the same switch. Only you can change these settings; an agent's request is
 refused.
 
@@ -1908,12 +1949,12 @@ appear once they connect.
 ### Resume from the command line
 
 Without a window, as on a headless machine after a reboot, resume them from the
-CLI. `cagents resume` on its own lists the stopped sessions that can be
-resumed, with the reason each one stopped, such as a provider whose sign-in
+CLI. `cagents resume` on its own lists the stopped chats that can be
+resumed, with the reason each one stopped, such as an agent whose sign-in
 needs attention, and how many more only their panes in the app can reopen. It
-resumes nothing. Then resume sessions by session, lineage or agent ID, or a
+resumes nothing. Then resume chats by session, lineage or agent ID, or a
 prefix of at least four characters, as `cagents send` takes them, or every
-stopped session in a scope:
+stopped chat in a scope:
 
 ```sh
 cagents resume                      # list what can be resumed
@@ -2530,18 +2571,16 @@ the window.
 
 Closing a tab never stops a chat. One that is working, waiting for you,
 scheduled, or has something you haven't seen only loses its tab: it stays in
-the sidebar and carries on, and nothing of it is deleted. While its channel has
-other tabs, the button after them, such as **2 more chats**, lists the chats
-without one and opens them again. When it has none, click its row in the
-sidebar. From wherever you are, **Ctrl+Shift+Z** brings the tab back, as does
-going to the chat from a notification or search. A chat that is done and that
-you have seen closes with its
-tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
+the sidebar and carries on, and nothing of it is deleted. Click its row there to
+bring the tab back; when you closed several tabs of one channel, each click
+brings back one, first a chat that waits for you. From wherever you are,
+**Ctrl+Shift+Z** brings the tab back, as does going to the chat from a
+notification or search. A chat that is done and that you have seen closes with
+its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
 
-**End chat**, in a tab's menu, the command palette and that list, stops a chat
-that is still working. It asks first; **Stop it** in the notice after closing
-a tab doesn't. A terminal that runs an agent follows the same rule while the
-agent is known to be working or waiting for you.
+**End chat**, in a tab's menu and the command palette, stops a chat that is
+still working. It asks first. A terminal that runs an agent follows the same
+rule while the agent is known to be working or waiting for you.
 
 A chat that loses its connection, as when the
 daemon restarts, keeps its draft and reconnects by itself: the chats on screen

@@ -1026,6 +1026,20 @@ macro_rules! delivery_notice {
 pub const COMMAND_UNACKNOWLEDGED: &str =
     "Provider command acknowledgement timed out; do not retry blindly";
 
+/// A request other than a message that the background service took and did
+/// not answer in time.
+pub const REQUEST_UNACKNOWLEDGED: &str =
+    "Chat request acknowledgement timed out; do not retry blindly";
+
+/// Whether a command that failed with `reason` may have been carried out all
+/// the same: its answer was lost, rather than a refusal given.
+pub fn unacknowledged(reason: &str) -> bool {
+    [COMMAND_UNACKNOWLEDGED, REQUEST_UNACKNOWLEDGED]
+        .iter()
+        .any(|lost| reason.ends_with(lost))
+        || DeliveryOutcome::parse(reason).is_some_and(|outcome| outcome.unknown)
+}
+
 /// Each outcome names whether the request may have gone through (`unknown`)
 /// or certainly did not (`refused`), and whether it answers one `send` or
 /// describes the `conversation`.

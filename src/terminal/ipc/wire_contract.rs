@@ -12,10 +12,10 @@ use super::{
     PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_TURN, PLAN_WAITS, PROJECT_ORDER,
     PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, READER_STEERS,
     READER_STOP_ATTRIBUTION, REQUEST_SUBJECTS, RESUMED_PANE_MOVES, SCHEDULES, SEND_QUEUED_NOW,
-    SIDE_QUESTIONS, TERMINAL_COPY_ERRORS, TERMINAL_HOOKS, TERMINAL_LINEAGE_PROTOCOL,
-    TERMINAL_MINIMUM_CONTRAST, TERMINAL_SCHEDULED_RUNS, UNCONFIRMED_TERMINAL_CLEANUP,
-    USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WORK_DESCRIPTIONS,
-    WORKTREE_HEAD_COMPARISON,
+    SIDE_QUESTIONS, TERMINAL_CLIPBOARD_WRITES, TERMINAL_COPY_ERRORS, TERMINAL_HOOKS,
+    TERMINAL_LINEAGE_PROTOCOL, TERMINAL_MINIMUM_CONTRAST, TERMINAL_PRUNED_ROWS,
+    TERMINAL_SCHEDULED_RUNS, UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS,
+    WAITING_TOOL_STATUS, WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON,
     failure::{
         ACCOUNT_SWITCH_SOURCE_CLOSED, MANAGED_ACCOUNT_REMOVED, TERMINAL_HANDOFF_SOURCE_CLOSED,
         TYPED_REFUSALS,
@@ -276,6 +276,11 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         &["chat_pane_successions"],
         RESUMED_PANE_MOVES,
     ),
+    (
+        "cagents::terminal::snapshot::ScrollSnapshot",
+        &["pruned"],
+        TERMINAL_PRUNED_ROWS,
+    ),
 ];
 
 /// Fields a later protocol added to a variant of a request's enum, which this
@@ -455,6 +460,11 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
     ),
     ("cagents::chat::Field", &["choices_only"], CHOICES_ONLY),
     ("cagents::chat::Request", &["subject"], REQUEST_SUBJECTS),
+    (
+        "cagents::terminal::snapshot::ScrollSnapshot",
+        &["pruned"],
+        TERMINAL_PRUNED_ROWS,
+    ),
 ];
 
 /// Variants a later protocol appended that a client from before it is sent as
@@ -644,6 +654,11 @@ const WITHHELD_VARIANTS: &[(&str, &str, u16)] = &[
         "cagents::notifications::Target",
         "MergedWorktree",
         MERGED_WORKTREE_NOTICES,
+    ),
+    (
+        "cagents::terminal::ipc::WireTerminalEvent",
+        "clipboard_write",
+        TERMINAL_CLIPBOARD_WRITES,
     ),
 ];
 

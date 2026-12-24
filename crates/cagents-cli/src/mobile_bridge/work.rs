@@ -32,7 +32,7 @@ use cagents::{
     device_service,
     model::{ChannelId, ChannelTitleSource, LaunchRecipe, ProjectKind, TerminalId},
     names::is_bidi_control,
-    new_agents::{self, Computer, Defaults, Harness, Replaced, Subject},
+    new_agents::{self, Computer, Defaults, Harness, Replaced},
     settings::AppSettings,
     workspace_model::{self, ModelEdit, ModelProject, WorkspaceModel},
 };
@@ -206,7 +206,7 @@ impl Request {
             api::Call::ReopenConversation { session } => session
                 .parse()
                 .map(Self::ReopenConversation)
-                .map_err(|_| bad_request("Name the session by a UUID.")),
+                .map_err(|_| bad_request("Name the chat by a UUID.")),
             api::Call::ResumeConversation {
                 conversation,
                 prompt,
@@ -387,9 +387,7 @@ fn started(
         .as_deref()
         .is_some_and(|effort| !valid_reasoning_effort(effort))
     {
-        return Err(bad_request(
-            "Name the reasoning effort as the provider does.",
-        ));
+        return Err(bad_request("Name the reasoning effort as the agent does."));
     }
     Ok(Request::StartSession {
         channel: channel_id(channel)?,
@@ -981,9 +979,9 @@ fn set_default_mode(
     provider: Provider,
     modes: &[String],
 ) -> Option<String> {
-    let defaults = Defaults::of(settings);
+    let defaults = Defaults::elsewhere(settings);
     defaults
-        .are_set()
+        .sets_permission_mode(provider)
         .then(|| defaults.permission_mode(provider, modes).mode)
         .flatten()
         .map(str::to_owned)
@@ -1016,8 +1014,8 @@ fn remembered_model(
 }
 
 /// What an agent of `provider` running as `runs_as` in `directory` can start
-/// with, and what the desktop would start it with, short of a loose permission
-/// mode it only used last ([`Defaults::permission_mode_elsewhere`]).
+/// with, and what the desktop would start it with, short of a permission mode
+/// that holds only there ([`Defaults::elsewhere`]).
 fn offer(
     settings: &AppSettings,
     accounts: &Accounts,
@@ -1025,11 +1023,11 @@ fn offer(
     directory: &std::path::Path,
     runs_as: &RunsAs,
 ) -> api::StartOffer {
-    let defaults = Defaults::of(settings);
+    let defaults = Defaults::elsewhere(settings);
     let modes = permission_modes(provider, directory, runs_as);
-    let permission = defaults.permission_mode_elsewhere(provider, &modes);
+    let permission = defaults.permission_mode(provider, &modes);
     let catalog = accounts.catalog(provider, runs_as);
-    let gone = |replaced: Replaced| replaced.sentence(Subject::ThisOne);
+    let gone = |replaced: Replaced| replaced.sentence();
     let permission_mode_replaced = permission.dropped.map(|chosen| {
         gone(Replaced::Permission {
             provider,
@@ -1179,9 +1177,7 @@ fn options(
                 }
             })
             .collect(),
-        default_provider_replaced: harness
-            .stand_in()
-            .map(|replaced| replaced.sentence(Subject::ThisOne)),
+        default_provider_replaced: harness.stand_in().map(|replaced| replaced.sentence()),
         default_provider: harness
             .provider
             .map(|provider| translate::provider_id(provider).into()),
@@ -1360,7 +1356,7 @@ fn submission(
     let provider = offered(settings, accounts)
         .into_iter()
         .find(|offered| translate::provider_id(*offered) == provider)
-        .ok_or_else(|| bad_request("That provider can't start an agent on this computer."))?;
+        .ok_or_else(|| bad_request("That agent can't start on this computer."))?;
     let runs_as = match &choices.account {
         None => accounts.runs_as(&project.repository, provider),
         Some(id) => accounts

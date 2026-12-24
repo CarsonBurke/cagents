@@ -44,6 +44,7 @@ use row_interaction::{RowInteraction, RowKeys};
 
 mod attention;
 mod digest;
+mod long_titles;
 pub use attention::{
     Concern as UpdateConcern, Failure, State as AttentionState, Summary as AttentionSummary,
 };
@@ -168,6 +169,8 @@ const CHILD_ROW_TEXT_SIZE: f32 = design::TEXT_BODY;
 /// preset's, which the rows' heights were chosen around, so a label lands on
 /// whole pixels whether or not a search highlights it.
 const ROW_TEXT_LINE: f32 = 21.0;
+/// The line box of each line of a channel title that takes two.
+const TITLE_LINE: f32 = design::LINE_BODY;
 // Controls and status indicators retain the shared workspace chrome sizes.
 
 /// Horizontal step between one row slot and the next, and the unit the rest of
@@ -182,7 +185,9 @@ const _: () = assert!(ROW_ICON_WIDTH + ROW_GUTTER == design::list::TEXT_INDENT);
 /// word and mark, widens it towards the title.
 /// A row with no indicator keeps no room for one: its title runs to the
 /// row's end, and an indicator that arrives ends the title's visible text
-/// earlier without moving anything else in the row.
+/// earlier without moving anything else in the row. A title over two lines
+/// always keeps clear of it, so its words stay where they are; see
+/// [`long_titles`].
 const ROW_STATUS_WIDTH: f32 = design::ROW_ICON_SIZE as f32;
 const _: () = assert!(ROW_STATUS_WIDTH >= crate::ui_controls::COUNT_BADGE_HEIGHT);
 /// The project header's hover-revealed commands: disclose, new channel, new
@@ -3385,6 +3390,9 @@ struct NavigationListState {
     channel_selected: bool,
     worktree_sort: crate::settings::WorktreeSort,
     hide_worktree_changes_icons: bool,
+    /// How many lines a channel's title may take; see
+    /// [`NavigationListState::channel_titles_wrap`].
+    long_titles: crate::settings::SidebarTitles,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
     raw_project_attention: BTreeMap<ProjectId, AttentionSummary>,
     /// Clean display maps from the latest [`AttentionProjection`]; `None`
@@ -3416,6 +3424,13 @@ struct NavigationListState {
 }
 
 impl NavigationListState {
+    /// Whether a channel's long title takes a second line in the list as it
+    /// is drawn. The Attention list keeps to one.
+    fn channel_titles_wrap(&self) -> bool {
+        self.filter == SidebarFilter::All
+            && self.long_titles == crate::settings::SidebarTitles::TwoLines
+    }
+
     /// How checkouts show by default: Hidden while they are withheld.
     fn default_worktree_display(&self) -> crate::settings::SidebarWorktrees {
         if self.checkouts_withheld {

@@ -5004,7 +5004,7 @@ fn a_worktree_callers_child_lands_in_a_channel_for_its_checkout() {
     assert_eq!(channel.checkout, None);
     assert_eq!(
         Some(channel.title.clone()),
-        crate::workspace_model::channel_title_from_prompt(&prompt)
+        crate::workspace_model::request_title(&prompt)
     );
     assert_eq!(
         child.agent.spec.target.placement,

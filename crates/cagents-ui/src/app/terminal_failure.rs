@@ -161,7 +161,6 @@ const RETRY_BLOCKED_RETIRED: &str = "Retry can't restore it while this backgroun
 const RETRY_BLOCKED_RESUME: &str =
     "That terminal keeps its work. Once it has stopped, Retry resumes the saved chat in this pane.";
 const RETRY_BLOCKED_REFUSED: &str = "That terminal keeps its work. Even once it has stopped, cagents can't restart this agent: its saved command may reopen a chat the agent has since left. Open a new terminal to keep working.";
-const RETRY_BLOCKED_PICKER: &str = "That terminal keeps its work. Once it has stopped, Retry opens the agent's chat picker in this pane.";
 const RETRY_BLOCKED_SHELL: &str =
     "That terminal keeps its work. Once it has stopped, Retry starts a new shell in this pane.";
 const RETRY_BLOCKED_FRESH: &str = "That terminal keeps its work. Once it has stopped, Retry runs the saved command again from the beginning in this pane.";
@@ -182,6 +181,16 @@ fn retry_picker(provider: &str) -> String {
 fn retry_after_restoring_picker(provider: &str) -> String {
     format!(
         "Once restoring has finished, Retry opens {provider}'s chat picker in this pane. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
+    )
+}
+fn retry_after_check_picker(provider: &str) -> String {
+    format!(
+        "Retry checks that it has stopped, then opens {provider}'s chat picker in this pane. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
+    )
+}
+fn retry_blocked_picker(provider: &str) -> String {
+    format!(
+        "That terminal keeps its work. Once it has stopped, Retry opens {provider}'s chat picker in this pane. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
     )
 }
 const RETRY_SHELL: &str = "Retry starts a new shell in this pane.";
@@ -313,31 +322,29 @@ fn replacement_consequence(session: &TerminalSession) -> Cow<'static, str> {
     }
 }
 /// The same plan, once Retry has established that the process is gone.
-fn after_check_consequence(session: &TerminalSession) -> &'static str {
+fn after_check_consequence(session: &TerminalSession) -> Cow<'static, str> {
     match recovered_terminal(session) {
         NewTerminal::Resume => {
-            "Retry checks that it has stopped, then resumes the saved chat in this pane."
+            "Retry checks that it has stopped, then resumes the saved chat in this pane.".into()
         }
-        NewTerminal::Picker(_) => {
-            "Retry checks that it has stopped, then opens the agent's chat picker in this pane."
-        }
+        NewTerminal::Picker(provider) => retry_after_check_picker(provider).into(),
         NewTerminal::Shell => {
-            "Retry checks that it has stopped, then starts a new shell in this pane."
+            "Retry checks that it has stopped, then starts a new shell in this pane.".into()
         }
         NewTerminal::Fresh => {
-            "Retry checks that it has stopped, then runs the saved command again from the beginning in this pane."
+            "Retry checks that it has stopped, then runs the saved command again from the beginning in this pane.".into()
         }
-        NewTerminal::Refused => RETRY_UNAVAILABLE,
+        NewTerminal::Refused => RETRY_UNAVAILABLE.into(),
     }
 }
 /// What Retry will do once the terminal holding this work has stopped.
-fn blocked_consequence(session: &TerminalSession) -> &'static str {
+fn blocked_consequence(session: &TerminalSession) -> Cow<'static, str> {
     match recovered_terminal(session) {
-        NewTerminal::Resume => RETRY_BLOCKED_RESUME,
-        NewTerminal::Picker(_) => RETRY_BLOCKED_PICKER,
-        NewTerminal::Shell => RETRY_BLOCKED_SHELL,
-        NewTerminal::Fresh => RETRY_BLOCKED_FRESH,
-        NewTerminal::Refused => RETRY_BLOCKED_REFUSED,
+        NewTerminal::Resume => RETRY_BLOCKED_RESUME.into(),
+        NewTerminal::Picker(provider) => retry_blocked_picker(provider).into(),
+        NewTerminal::Shell => RETRY_BLOCKED_SHELL.into(),
+        NewTerminal::Fresh => RETRY_BLOCKED_FRESH.into(),
+        NewTerminal::Refused => RETRY_BLOCKED_REFUSED.into(),
     }
 }
 /// What a pane says once Retry was refused for this missing terminal, when
@@ -398,8 +405,8 @@ fn missing_terminal_consequence(code: &str, session: &TerminalSession) -> Cow<'s
         "terminals_restoring" => restoring_consequence(session),
         "terminal_moved" => RECONNECT.into(),
         "terminal_retired" => RETRY_BLOCKED_RETIRED.into(),
-        "terminal_superseded" => blocked_consequence(session).into(),
-        "terminal_daemon_restarted" => after_check_consequence(session).into(),
+        "terminal_superseded" => blocked_consequence(session),
+        "terminal_daemon_restarted" => after_check_consequence(session),
         _ if session.continuity.live_proof().is_none() => new_terminal_consequence(session),
         _ => replacement_consequence(session),
     }
@@ -450,21 +457,16 @@ fn bounded_path_text(text: &str) -> String {
     text.chars().filter(|c| !c.is_control() && !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')).take(240).collect()
 }
 impl Details {
+    /// Whether another terminal or the daemon stands in Retry's way for now.
+    fn retry_is_blocked(&self) -> bool {
+        matches!(self.code, "terminal_retired" | "terminal_superseded")
+    }
     /// Whether what the pane said rules out a launch from this press, or only
     /// explained the last attempt.
     fn expects_no_launch(&self) -> bool {
         self.retry_refusal.is_some()
-            || matches!(
-                self.consequence.as_ref(),
-                RETRY_REFUSED
-                    | RETRY_UNAVAILABLE
-                    | RETRY_BLOCKED_RETIRED
-                    | RETRY_BLOCKED_RESUME
-                    | RETRY_BLOCKED_PICKER
-                    | RETRY_BLOCKED_REFUSED
-                    | RETRY_BLOCKED_SHELL
-                    | RETRY_BLOCKED_FRESH
-            )
+            || matches!(self.consequence.as_ref(), RETRY_REFUSED | RETRY_UNAVAILABLE)
+            || self.retry_is_blocked()
     }
     fn attempt_title(&self) -> &'static str {
         if self.code == CONSOLE_DISCONNECTED.0 {
@@ -1347,7 +1349,19 @@ impl Cagents {
         matches!(
             self.cards.get(&card),
             Some(CardRuntime::Failed(Failure::Terminal(details)))
-                if matches!(details.code, "terminal_retired" | "terminal_superseded")
+                if details.retry_is_blocked()
+        )
+    }
+    /// Retry can't help for now, and the pane says to open a new terminal, so
+    /// it offers one beside Retry.
+    pub(super) fn terminal_suggests_new_terminal(&self, card: CardId) -> bool {
+        matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Failed(Failure::Terminal(details)))
+                if matches!(
+                    details.consequence.as_ref(),
+                    RETRY_BLOCKED_RETIRED | RETRY_BLOCKED_REFUSED
+                )
         )
     }
     /// Retry would start nothing whatever else changes, so the pane disables it.

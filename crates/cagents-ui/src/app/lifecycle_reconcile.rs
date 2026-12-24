@@ -855,7 +855,7 @@ impl Cagents {
                             if let Some(pending) = pending
                                 && !text.trim().is_empty()
                             {
-                                clipboard_task = pending.intent.write_literal(text);
+                                clipboard_task = clipboard_task.chain(pending.intent.write_literal(text));
                                 self.terminal_took_request(card);
                             }
                         }
@@ -867,6 +867,10 @@ impl Cagents {
                             ));
                         }
                     }
+                }
+                TerminalEvent::ClipboardWrite { clipboard, text } => {
+                    clipboard_task =
+                        clipboard_task.chain(self.write_program_clipboard(card, clipboard, text));
                 }
                 TerminalEvent::SearchResults {
                     request,

@@ -329,8 +329,13 @@ impl Cagents {
                 CardKind::Terminal(session) => {
                     session.id == terminal
                         && card.existence.is_open()
-                        && self.sign_in_end(card.id, session)
-                            != Some(account_ui::SignInEnd::Unfinished)
+                        && !matches!(
+                            self.sign_in_end(card.id, session),
+                            Some(
+                                account_ui::SignInEnd::Unfinished
+                                    | account_ui::SignInEnd::Settled { .. }
+                            )
+                        )
                 }
                 _ => false,
             }),

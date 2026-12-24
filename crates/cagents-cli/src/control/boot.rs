@@ -159,7 +159,7 @@ fn enable(unit: &Path, resume_sessions: Option<bool>) -> Result<CommandOutput, A
     install(unit, previous, &contents).map_err(|mut error| {
         if let Some(enabled) = resume_sessions {
             error.message = format!(
-                "{}. Resuming sessions when this computer starts is {} all the same",
+                "{}. Resuming chats when this computer starts is {} all the same",
                 error.message,
                 if enabled { "on" } else { "off" }
             );
@@ -513,7 +513,7 @@ fn human(status: &Status) -> String {
     lines.push(match &status.resume_sessions {
         Ok(true) => "Stopped chats and agents resume when this computer starts.".to_owned(),
         Ok(false) => "Stopped chats and agents stay stopped when this computer starts; `cagents daemon boot enable --resume-sessions` resumes them.".to_owned(),
-        Err(error) => format!("Whether stopped sessions resume when this computer starts is unknown: {error}"),
+        Err(error) => format!("Whether stopped chats and agents resume when this computer starts is unknown: {error}"),
     });
     lines.join("\n")
 }

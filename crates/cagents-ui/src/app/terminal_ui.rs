@@ -841,6 +841,12 @@ mod tests {
     }
 }
 
+/// Shows the row a match starts on, which may have moved since it was found.
+fn scroll_to_match(handle: &TerminalSurface, found: crate::terminal::SearchMatch) {
+    let pruned = handle.snapshot().scroll.pruned;
+    let _ = handle.scroll_to_row(found.start_row.saturating_sub(pruned));
+}
+
 #[derive(Default)]
 pub(super) struct Find {
     pub open: bool,
@@ -872,7 +878,7 @@ struct SearchContent {
     output: Option<u64>,
     columns: u16,
     rows: u16,
-    total: u64,
+    end: u64,
     alternate_screen: bool,
 }
 
@@ -882,7 +888,7 @@ impl SearchContent {
             output: snapshot.activity.map(|activity| activity.sequence),
             columns: snapshot.columns,
             rows: snapshot.rows,
-            total: snapshot.scroll.total,
+            end: snapshot.scroll.end(),
             alternate_screen: snapshot.scroll.alternate_screen,
         }
     }
@@ -1387,7 +1393,7 @@ impl Cagents {
                     } else {
                         (find.selected + 1) % find.matches.len()
                     };
-                    let _ = handle.scroll_to_row(find.matches[find.selected].start_row);
+                    scroll_to_match(handle, find.matches[find.selected]);
                 }
                 return iced::widget::operation::focus(input_id(card)).map(cosmic::Action::App);
             }
@@ -1473,6 +1479,30 @@ impl Cagents {
         }
     }
 
+    /// Puts on the clipboard what a terminal's program copied. Only the
+    /// terminal being used may: what one in the background writes would replace
+    /// what the person copied since, with nothing on screen to say so.
+    pub(super) fn write_program_clipboard(
+        &self,
+        card: CardId,
+        clipboard: crate::terminal::ProgramClipboard,
+        text: String,
+    ) -> Task<Message> {
+        if !self.settings.terminal_clipboard_write
+            || !self.refresh_ui.focused
+            || self.workspace.focused() != Some(card)
+            || text.is_empty()
+        {
+            return Task::none();
+        }
+        match clipboard {
+            crate::terminal::ProgramClipboard::Standard => Intent::begin().write_literal(text),
+            crate::terminal::ProgramClipboard::Primary => {
+                iced::runtime::clipboard::write_primary(text).map(cosmic::Action::App)
+            }
+        }
+    }
+
     pub(super) fn terminal_search_results(
         &mut self,
         card: CardId,
@@ -1508,7 +1538,7 @@ impl Cagents {
             && let Some(first) = find.matches.first()
             && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card)
         {
-            let _ = handle.scroll_to_row(first.start_row);
+            scroll_to_match(handle, *first);
         }
     }
 

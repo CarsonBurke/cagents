@@ -313,7 +313,7 @@ check_extraction
 if install_release --no-start > "$ROOT/running-repair.log" 2>&1; then
     fail 'repair replaced a version with its daemon running'
 fi
-grep -q 'the cagents daemon is running and using saved work' "$ROOT/running-repair.log" \
+grep -q 'the cagents background service is running and using saved work' "$ROOT/running-repair.log" \
     || { cat "$ROOT/running-repair.log" >&2; fail 'repair refused without reporting the running daemon'; }
 data="$ROOT/home/Library/Application Support/dev.cagents.cagents/smoke-data"
 mkdir -p "${data%/*}"
@@ -322,7 +322,7 @@ touch "$data"
 if (SMOKE_RUNTIME=$ROOT/other-runtime install_release --purge) > "$ROOT/other-purge.log" 2>&1; then
     fail 'a different runtime removed the installation while its daemon was running'
 fi
-grep -q 'the cagents daemon is running and using saved work' "$ROOT/other-purge.log" \
+grep -q 'the cagents background service is running and using saved work' "$ROOT/other-purge.log" \
     || { cat "$ROOT/other-purge.log" >&2; fail 'the other runtime did not report the serving daemon'; }
 [ -f "$data" ] && [ -f "$AGENT" ] && [ "$(readlink "$PREFIX/current")" = "versions/$VERSION" ] \
     || { cat "$ROOT/other-purge.log" >&2; fail 'a refused purge lost shared installation or app data'; }

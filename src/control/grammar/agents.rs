@@ -18,10 +18,10 @@ pub enum AgentCommand {
         #[arg(help = "The hosted agent ID")]
         agent_id: AgentId,
     },
-    /// Start a provider session on one prompt, accepted durably.
+    /// Start an agent on one prompt, accepted durably.
     #[command(
-        after_help = "Without --channel or --worktree, the agent joins the calling session's \
-        view, or the channel its lineage last belonged to when that view is missing or \
+        after_help = "Without --channel or --worktree, the agent joins the caller's channel \
+        or worktree, or the channel its lineage last belonged to when that is missing or \
         ambiguous. An agent for another project, or for a caller that never belonged to a \
         channel, gets a new channel."
     )]
@@ -31,7 +31,7 @@ pub enum AgentCommand {
         /// Unique lowercase handle among your open agents, such as reviewer.
         #[arg(long)]
         name: Option<String>,
-        /// claude, codex, agy, muse or omp; defaults to the calling session's,
+        /// claude, codex, agy, muse or omp; defaults to the caller's,
         /// or in your own shell to the default you set for new chats.
         #[arg(long, value_parser = parse_provider)]
         provider: Option<Provider>,
@@ -46,8 +46,8 @@ pub enum AgentCommand {
         /// Place the agent in this channel; the default is below.
         #[arg(long)]
         channel: Option<ChannelId>,
-        /// Place the agent among this open checkout's panes, the project
-        /// folder or a linked worktree, instead of a channel; also the working
+        /// Place the agent among the panes of the project's folder or of
+        /// this worktree, instead of a channel; also the working
         /// directory unless --directory names another.
         #[arg(long, conflicts_with = "channel")]
         worktree: Option<PathBuf>,
@@ -57,7 +57,7 @@ pub enum AgentCommand {
         )]
         account: Option<AccountRef>,
         #[arg(long, default_value = "chat", value_parser = ["chat", "terminal"])]
-        #[arg(help = "How the session is presented")]
+        #[arg(help = "Show the agent as a chat or in a terminal")]
         surface: String,
         #[arg(long)]
         #[arg(
@@ -65,7 +65,7 @@ pub enum AgentCommand {
         )]
         model: Option<String>,
         #[arg(long, value_name = "MODE")]
-        #[arg(help = "Permission policy. Claude Code: default, manual, auto, acceptEdits, plan, dontAsk or bypassPermissions. Codex: untrusted, on-failure, on-request or never, each optionally followed by /read-only, /workspace-write or /danger-full-access. Antigravity: default, acceptEdits, auto, plan or bypassPermissions. Muse: manual, auto, dontAsk or bypassPermissions, or its terminal's untrusted, on-request or never. Oh My Pi: always-ask, write or yolo. An agent's child gets no more than the agent's own mode; omitted, it gets that mode, or the nearest one its provider has within it. Your own command uses the default you set for new chats, or the provider's own configuration if you set none",
+        #[arg(help = "Permissions. Claude Code: default, manual, auto, acceptEdits, plan, dontAsk or bypassPermissions. Codex: untrusted, on-failure, on-request or never, each optionally followed by /read-only, /workspace-write or /danger-full-access. Antigravity: default, acceptEdits, auto, plan or bypassPermissions. Muse: manual, auto, dontAsk or bypassPermissions, or its terminal's untrusted, on-request or never. Oh My Pi: always-ask, write or yolo. An agent's child gets no more than the agent's own mode; omitted, it gets that mode, or the nearest one its provider has within it. Your own command uses the default you set for new chats, or the provider's own configuration if you set none",
             value_parser = permission_mode)]
         permission_mode: Option<String>,
         /// The provider's effort name, such as low or high; omitted, it goes
@@ -98,7 +98,7 @@ pub enum AgentCommand {
         /// prompts already waiting still run first.
         #[arg(long)]
         interrupt: bool,
-        /// After inspecting the conversation, acknowledge the uncertain outcome
+        /// After inspecting the chat, acknowledge the uncertain outcome
         /// of this interrupted run and start a new run. Use the full run ID.
         #[arg(long, value_name = "RUN_ID", conflicts_with = "interrupt")]
         acknowledge_interrupted: Option<RunId>,
@@ -200,10 +200,12 @@ pub enum AgentCommand {
     },
     /// Show or change how many agent runs may be active at once.
     #[command(
-        after_help = "A run holds a slot while it is accepted, running or waiting, and an \
-        interrupted run holds one until its owner acknowledges it or closes the agent. A caller \
-        is a session and its successors, or one automation; what you start yourself counts \
-        only toward the total. The background service applies a change at its next submission."
+        after_help = "cagents chooses the limits from this computer's memory; one set here \
+        applies instead, until its file is deleted. A run holds a slot while it is accepted, \
+        running or waiting, and an interrupted run holds one until its owner acknowledges it or \
+        closes the agent. A caller is a chat or terminal and its successors, or one automation; what \
+        you start yourself counts only toward the total. The background service applies a change \
+        at its next submission."
     )]
     Limits {
         /// Runs one caller may hold at once.

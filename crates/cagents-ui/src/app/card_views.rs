@@ -900,13 +900,7 @@ impl Cagents {
                                 }
                                 controls
                             } else if lead == FailedPaneLead::NewTerminal { vec![
-                                // What the pane says to do instead.
-                                crate::ui_controls::button::primary("Open new terminal")
-                                    .id(card_control_id(id, "failure.new_terminal"))
-                                    .on_press_maybe((!self.terminal_close_in_progress(id)).then_some(
-                                        Message::TerminalFailure(terminal_failure::Action::NewTerminal(id)),
-                                    ))
-                                    .into(),
+                                self.failed_pane_new_terminal(id),
                                 // Disabled rather than hidden, so the pane
                                 // still says why Retry can't help: the
                                 // message above it, and its description.
@@ -915,8 +909,12 @@ impl Cagents {
                                     .name(format!("{retry_label} {}", labels.type_label))
                                     .disabled_reason(terminal_failure::RETRY_UNAVAILABLE)
                                     .into(),
-                            ] } else { vec![
-                                (if self.terminal_retry_is_blocked(id) {
+                            ] } else {
+                                let mut controls = Vec::new();
+                                if self.terminal_suggests_new_terminal(id) {
+                                    controls.push(self.failed_pane_new_terminal(id));
+                                }
+                                controls.push((if self.terminal_retry_is_blocked(id) {
                                     crate::ui_controls::button::secondary(retry_label)
                                 } else {
                                     crate::ui_controls::button::primary(retry_label)
@@ -935,8 +933,9 @@ impl Cagents {
                                             },
                                         ),
                                     )
-                                    .into(),
-                            ] };
+                                    .into());
+                                controls
+                            };
                             // A conversation no retry can reach still has one
                             // thing left to do with it, and the reader has to
                             // be the one who asks for it.

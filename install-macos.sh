@@ -94,7 +94,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "${CAGENTS_AGENT_AUTHORITY+x}" = x ]; then
-    fail 'installation and removal require your own terminal; hosted sessions cannot change the installation. Cagents terminals are hosted sessions. A person must run this command from a system terminal outside cagents.'
+    fail 'installing and removing cagents require your own terminal; chats and terminals in cagents cannot do it. A person must run this command from a system terminal outside cagents.'
 fi
 [ "$(id -u)" -ne 0 ] || fail 'refusing to run as root; install cagents from your user account'
 [ "$(uname -s)" = Darwin ] || fail 'this installer is for macOS; on Linux use install.sh'
@@ -277,8 +277,8 @@ stop_instructions() {
     [ ! -x "$PREFIX/current/bin/cagents" ] \
         || cli="'$(printf '%s' "$PREFIX/current/bin/cagents" | sed "s/'/'\\\\''/g")'"
     printf '%s\n' \
-        "To install over it safely: save your work, finish or close every hosted session, and quit every cagents window." \
-        "Then run \`$cli --no-start daemon stop --require-empty\` (it refuses while sessions remain), check that" \
+        "To install over it safely: save your work, finish or close every chat and terminal, and quit every cagents window." \
+        "Then run \`$cli --no-start daemon stop --require-empty\` (it refuses while any remain), check that" \
         "\`$cli --no-start daemon status\` reports stopped, and run this installer again."
 }
 
@@ -308,14 +308,14 @@ if [ "$UNINSTALL" -eq 1 ]; then
         fi
         require_publication_fence "$current_cli"
         daemon=$(running_daemon "$current_cli") \
-            || fail 'cannot tell whether the cagents daemon is running; nothing was removed'
+            || fail 'cannot tell whether the cagents background service is running; nothing was removed'
         if [ -n "$daemon" ]; then
-            printf '%s: the cagents daemon (%s) is running; nothing was removed.\n' "$PROGRAM" "$daemon" >&2
+            printf '%s: the cagents background service (%s) is running; nothing was removed.\n' "$PROGRAM" "$daemon" >&2
             stop_instructions >&2
             exit 1
         fi
     elif [ "$PURGE" -eq 1 ]; then
-        fail "no cagents is installed at $PREFIX to check for a running daemon; stop it with \`cagents daemon stop\`, then remove ~/Library/Application Support/dev.cagents.cagents yourself"
+        fail "no cagents is installed at $PREFIX to check for a running background service; stop it with \`cagents daemon stop\`, then remove ~/Library/Application Support/dev.cagents.cagents yourself"
     else
         printf 'No cagents installation at %s.\n' "$PREFIX"
         exit 0
@@ -502,14 +502,14 @@ if [ -z "$PUBLISH_TREE" ]; then
             && "$selected_bin/cagents" daemon start >/dev/null; then
             DAEMON_STARTED=1
         else
-            note 'could not start the daemon; it will start when you open cagents'
+            note 'could not start the background service; it will start when you open cagents'
         fi
     fi
 
     if [ "$DAEMON_STARTED" -eq 1 ]; then
-        printf 'Installed cagents %s; the daemon is running and will start at login.\n' "$VERSION"
+        printf 'Installed cagents %s; the background service is running and will start at login.\n' "$VERSION"
     else
-        printf 'Installed cagents %s; the daemon will start at login or when you open cagents.\n' "$VERSION"
+        printf 'Installed cagents %s; the background service will start at login or when you open cagents.\n' "$VERSION"
     fi
     printf 'Open cagents from Applications, or run: cagents ui\n'
     case :$PATH: in
@@ -587,9 +587,9 @@ if [ "$BOOTSTRAP" -eq 1 ] && [ -n "$CURRENT_VERSION" ] && [ "$CURRENT_VERSION" !
     fail "the disk image cannot replace the selected release $CURRENT_VERSION"
 fi
 daemon=$(installed_daemon "$PUBLISH_TREE/bin/cagents") \
-    || fail 'cannot tell whether the cagents daemon is running; the installation was not changed'
+    || fail 'cannot tell whether the cagents background service is running; the installation was not changed'
 if [ -n "$daemon" ]; then
-    printf '%s: the cagents daemon (%s) is running; the installation was not changed.\n' "$PROGRAM" "$daemon" >&2
+    printf '%s: the cagents background service (%s) is running; the installation was not changed.\n' "$PROGRAM" "$daemon" >&2
     stop_instructions >&2
     exit 1
 fi
