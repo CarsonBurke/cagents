@@ -739,16 +739,6 @@ impl Handle {
             .any(|id| inner.record.halted.contains_key(id))
     }
 
-    /// Whether the chat's last turn failed or was cut short, which it is for
-    /// the person to take up again.
-    pub(super) fn left_unfinished(&self, id: TerminalId) -> bool {
-        self.lock()
-            .record
-            .entries
-            .get(&id)
-            .is_some_and(Entry::left_something)
-    }
-
     /// `who` interrupted the chat.
     fn halt(&self, id: TerminalId, who: Who) {
         self.change(|record| record.halt(id, who));

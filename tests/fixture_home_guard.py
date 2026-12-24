@@ -82,7 +82,6 @@ CASES = (
     Case("provider-stdout-noise.py", "HOME", "omp-pipe", name="stdout_noise_omp_home"),
     Case("provider-stdout-noise.py", "CODEX_HOME", "codex-pipe", name="stdout_noise_codex_config"),
     Case("factory-day.py", "CLAUDE_CONFIG_DIR", "day-work"),
-    Case("agents-done.py", "CLAUDE_CONFIG_DIR", "day-work"),
     Case("browser-import-profiles.py", "HOME"),
     Case("claude-long-history.py", "HOME", "long-history"),
     Case("claude-damaged-history.py", "HOME", "damaged-history"),
@@ -120,7 +119,6 @@ SCENES = (
 )
 
 NOT_APPLICABLE = {
-    "agents-done-scene.sh": "all writes go through native-evidence env/cli",
     "agent-browser-scene.sh": "all writes go through native-evidence env, behind the shared guard",
     "agent-browser-pages.py": "loopback page server; writes only in the directory the guarded scene gives it",
     "agent-browser-drive.py": "CDP client an agent runs; writes only the output path the guarded scene gives it",

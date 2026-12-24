@@ -988,21 +988,6 @@ sessions did, and `forge_error` says why GitHub could not be asked. When GitHub
 never said which pull request it is, sessions that worked on it can be missing,
 which `holders_incomplete` marks.
 
-### A chat goes on when its agents finish
-
-A chat that started agents with cagents can end its turn and carries on by itself
-when they finish, fail or ask it something. You don't have to tell it. Ends that
-come close together come as one message from cagents, which also says how many
-agents haven't finished. This works after an update or a restart too, and uses
-your allowance as any turn does.
-
-A chat you stopped stays stopped until you write to it, press **Send now** or have
-it go on after a usage limit, and is then told what ended in the last seven days.
-One you closed stays closed, and opening it again just to read it sets nothing off:
-it too waits until you write. A chat whose last turn failed isn't told either, until
-you take it up again. While a chat asks you something, or a message of yours waits
-in it, the news waits as well. At a usage limit it comes once the chat can go on.
-
 ### Problems go back to the agent
 
 When a pull request you handed over conflicts with its base branch, fails a check
