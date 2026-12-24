@@ -2,7 +2,7 @@
 //! work through; see [`cagents::candidates::steward`].
 
 use super::{
-    super::format::{abbreviation, plain, prefix, relative_time},
+    super::format::{abbreviation, hint, plain, prefix, program, relative_time},
     comments::{item_name, named},
     *,
 };
@@ -175,7 +175,31 @@ fn human(queue: &Queue, now_ms: u64) -> String {
         }
     }
     out.truncate(out.trim_end().len());
+    if let Some(steps) = answer_steps(queue) {
+        out.push('\n');
+        out.push_str(&steps);
+    }
     out
+}
+
+/// How to answer the runs that wait for the person, naming the agent when only
+/// one does. A run that ended needing something has nothing left to answer.
+fn answer_steps(queue: &Queue) -> Option<String> {
+    let mut asking = queue
+        .entries
+        .iter()
+        .filter(|entry| entry.state == State::NeedsMe && entry.is_held())
+        .filter_map(|entry| entry.agent);
+    let first = asking.next()?;
+    let agent = if asking.next().is_none() {
+        first.to_string()
+    } else {
+        "AGENT".into()
+    };
+    Some(hint(&[(
+        format!("{} agent requests {agent}", program()),
+        "lists what it asks",
+    )]))
 }
 
 #[cfg(test)]
@@ -244,5 +268,25 @@ mod tests {
         assert!(lines[4].contains("Failed"), "{shown}");
         assert_eq!(lines[5], "    Its branch was gone before its turn");
         assert_eq!(human(&Queue::default(), 0), "The steward queue is empty");
+    }
+
+    #[test]
+    fn the_queue_says_how_to_answer_a_run_that_waits() {
+        let mut queue = queue();
+        let agent = Uuid::from_u128(7);
+        let entry = &mut queue.entries[0];
+        entry.state = State::NeedsMe;
+        entry.firing = Some(Uuid::nil());
+        entry.agent = Some(agent.into());
+        let shown = human(&queue, 60_000);
+        assert!(
+            shown.ends_with(&format!(
+                "\nhint: `cagents agent requests {agent}` lists what it asks"
+            )),
+            "{shown}"
+        );
+        queue.entries[0].finished_at_unix_ms = Some(1);
+        let shown = human(&queue, 60_000);
+        assert!(!shown.contains("hint:"), "{shown}");
     }
 }

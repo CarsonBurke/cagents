@@ -2652,6 +2652,34 @@ pub(super) fn status(
     Ok((agent, run))
 }
 
+/// Whether `caller` may read how `agent` stands and answer what it asks: its
+/// owner, and the person for what an automation started. Nobody else is there
+/// to answer that one, and a window offers the person the same.
+fn may_answer(caller: &Origin, agent: &Agent) -> bool {
+    agent.origin == *caller
+        || matches!(
+            (caller, &agent.origin),
+            (Origin::User, Origin::Automation { .. })
+        )
+}
+
+/// [`status`], also for the person reading an automation's agent.
+fn answerable_status(
+    host: &SharedHost,
+    authority: &Authority,
+    id: AgentId,
+) -> Result<(Agent, Run), String> {
+    let origin = origin(host, authority)?;
+    let registry = registry(host)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let agent = registry.agent(id)?;
+    if !may_answer(&origin, &agent) {
+        return Err(unowned_status(id));
+    }
+    let run = registry.standing_agent_run(id)?;
+    Ok((agent, run))
+}
+
 /// A live parent turn can be working ahead of the standing run. Preserve
 /// a blocking interruption so an owner can still resolve it.
 pub(super) fn agent_state(host: &SharedHost, agent: &Agent, recorded: State) -> State {
@@ -3798,7 +3826,7 @@ pub(super) fn process(
             process_request(host, authority, operation).map_err(String::from)
         }
         Operation::Status(id) => {
-            status(host, &authority, id).map(|(agent, run)| Reply::Status { agent, run })
+            answerable_status(host, &authority, id).map(|(agent, run)| Reply::Status { agent, run })
         }
         Operation::Run(id) => {
             let origin = origin(host, &authority)?;
@@ -3806,7 +3834,7 @@ pub(super) fn process(
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let run = registry.agent_run(id)?;
             let agent = registry.agent(run.agent)?;
-            if agent.origin != origin {
+            if !may_answer(&origin, &agent) {
                 return Err(unowned_status(agent.id));
             }
             Ok(Reply::Status { agent, run })
@@ -3856,7 +3884,7 @@ pub(super) fn process(
             account_info::read(host, &authority, query).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
-            let (_, _, handle) = owned_provider(host, &authority, id)?;
+            let (_, _, handle) = answerable_provider(host, &authority, id)?;
             refresh_retained_requests(&handle);
             Ok(Reply::Requests(displayed_requests(&handle)))
         }
@@ -3998,14 +4026,14 @@ fn suspend_for_update(
 
 const NO_LIVE_PROVIDER: &str = "The agent's provider is no longer live";
 
-/// The live provider of an open agent the caller owns, and the agent's
-/// latest run.
-fn owned_provider(
+/// The live provider of an open agent whose requests the caller may answer,
+/// and the agent's latest run.
+fn answerable_provider(
     host: &SharedHost,
     authority: &Authority,
     id: AgentId,
 ) -> Result<(Agent, Run, chat::runtime::Handle), String> {
-    let (agent, run) = status(host, authority, id)?;
+    let (agent, run) = answerable_status(host, authority, id)?;
     if agent.closed {
         return Err("The agent is closed".into());
     }
@@ -4179,8 +4207,12 @@ fn control(
     use crate::agent_execution::Control;
     let mut interrupted = Interrupted::default();
     // Ownership first, so a caller cannot make the daemon keep a gate for an
-    // agent it does not own.
-    status(host, authority, id)?;
+    // agent it does not own. An automation's run is stopped through its
+    // automation, which then says so; the person answers it as its owner would.
+    match command {
+        Control::Answer { .. } => answerable_status(host, authority, id)?,
+        Control::Interrupt { .. } => status(host, authority, id)?,
+    };
     let gate = agent_gate(host, id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     if registry(host)?
@@ -4206,7 +4238,7 @@ fn control(
     };
     // With no provider live to interrupt, the interrupt still withdraws
     // what the owner queued behind the run it ended.
-    let (agent, run, handle) = match owned_provider(host, authority, id) {
+    let (agent, run, handle) = match answerable_provider(host, authority, id) {
         Ok((agent, run, handle)) => (agent, run, Some(handle)),
         Err(_) if forgone => {
             let (agent, run) = status(host, authority, id)?;

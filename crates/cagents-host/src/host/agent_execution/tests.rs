@@ -6071,6 +6071,112 @@ fn pending(host: &SharedHost, authority: &Authority, agent: AgentId) -> Vec<chat
     }
 }
 
+/// Nobody owns an automation's run but the automation, so the person answers
+/// what it asks from a shell as they would in a window. No agent may.
+#[test]
+fn the_person_answers_what_an_automations_run_asks() {
+    if isolated("the_person_answers_what_an_automations_run_asks").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let person = Authority::default();
+    let Destination::New(mut spec) = request.destination.clone() else {
+        unreachable!()
+    };
+    let mut bystander = request.clone();
+    bystander.idempotency_key = "bystander".into();
+    let bystander = submit(&host, &person, bystander).unwrap();
+    assert_eq!(settled(&host, bystander.run.id).state, State::Succeeded);
+    let bystander = agent_authority(&host, bystander.agent.id);
+    spec.permission_mode = Some("default".into());
+    let automation = crate::host::automations::service::create(
+        &host,
+        crate::automations::Definition {
+            name: "Asks".into(),
+            prompt: "ASK_PERMISSION".into(),
+            agent: spec,
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
+                pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
+                timezone: "UTC".into(),
+            }),
+            builtin: None,
+            visibility: None,
+            session_mode: crate::automations::SessionMode::Fresh,
+            reuse_minutes: None,
+            account_chosen: false,
+            precheck: None,
+        },
+    )
+    .unwrap();
+    let accepted = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: uuid::Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            now(),
+        )
+        .unwrap()
+        .accepted
+        .unwrap();
+    dispatch_accepted(&host, accepted.clone()).unwrap();
+    let agent = accepted.agent.id;
+    let asked = pending(&host, &person, agent);
+    let [asked] = asked.as_slice() else {
+        panic!("{asked:?}")
+    };
+    for operation in [Operation::Status(agent), Operation::Run(accepted.run.id)] {
+        let reply = process(&host, person.clone(), operation.clone());
+        assert!(matches!(reply, Ok(Reply::Status { .. })), "{reply:?}");
+        let refused = process(&host, bystander.clone(), operation).unwrap_err();
+        assert!(refused.contains("does not own"), "{refused}");
+    }
+    let answer = |authority: &Authority, command| {
+        process(
+            &host,
+            authority.clone(),
+            Operation::Control { agent, command },
+        )
+    };
+    let allow = || Control::Answer {
+        request_id: asked.id.clone(),
+        action: "allow".into(),
+        answers: Vec::new(),
+    };
+    let refused = answer(&bystander, allow()).unwrap_err();
+    assert!(refused.contains("does not own"), "{refused}");
+    // Stopping it goes through its automation, whose history then says so.
+    let interrupt = Control::Interrupt {
+        including_subagents: false,
+    };
+    let refused = answer(&person, interrupt).unwrap_err();
+    assert!(refused.contains("does not own"), "{refused}");
+    let answered = answer(&person, allow());
+    assert!(matches!(answered, Ok(Reply::Requests(_))), "{answered:?}");
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    assert_eq!(
+        std::fs::read_to_string(path.parent().unwrap().join("decisions")).unwrap(),
+        "allow\n"
+    );
+    assert!(
+        !registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_is_interactive(agent)
+            .unwrap(),
+        "it is still the automation's"
+    );
+}
+
 #[test]
 fn an_owner_declines_a_background_request_its_settled_run_left_but_cannot_approve_it() {
     if isolated("an_owner_declines_a_background_request_its_settled_run_left_but_cannot_approve_it")
