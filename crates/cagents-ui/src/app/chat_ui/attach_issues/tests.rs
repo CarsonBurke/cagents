@@ -212,6 +212,14 @@ fn a_taken_issue_can_name_the_chat_that_has_it() {
 fn a_chat_whose_project_is_not_on_github_offers_no_issues() {
     let (mut app, _, target) = draft();
     assert!(offered(&mut app, target));
-    app.repository_load.github_availability.clear();
+    let projects: Vec<_> = app
+        .repository_load
+        .github_availability
+        .keys()
+        .copied()
+        .collect();
+    for project in projects {
+        app.repository_load.github_availability.remove(&project);
+    }
     assert!(!offered(&mut app, target));
 }
