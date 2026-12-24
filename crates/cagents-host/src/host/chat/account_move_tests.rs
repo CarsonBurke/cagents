@@ -514,7 +514,7 @@ fn nothing_else_opens_a_conversation_between_its_accounts() {
     let host = Arc::clone(&chat.host);
     let source = chat.source.clone();
     let (response, steps) = chat.run(move |step| {
-        if matches!(step, Reached::Staging | Reached::Confirming) {
+        if step != Reached::Closed {
             return;
         }
         host.lock().unwrap().register_client(2);

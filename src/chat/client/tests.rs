@@ -1301,14 +1301,28 @@ fn a_switch_is_not_asked_again_for_a_conversation_the_person_has_not_seen() {
 fn a_switch_cancelled_before_it_is_asked_again_ends_there() {
     let (handle, shown) = shown_before_a_switch();
     let cancel = SwitchCancel::default();
-    let mut asked = 0;
-    let withdrawn = handle
-        .ask_until_current(&shown, &cancel, |_| {
-            asked += 1;
-            cancel.cancel();
-            Err::<(), _>(outdated_switch())
-        })
-        .expect_err("the send was taken back");
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    let (answered, refused) = std::sync::mpsc::channel();
+    let asking = cancel.clone();
+    let switch = thread::spawn(move || {
+        let mut asked = 0;
+        let ended = handle
+            .ask_until_current(&shown, &asking, |_| {
+                asked += 1;
+                drop(asking.ask(&stream).unwrap());
+                answered.send(()).unwrap();
+                Err::<(), _>(outdated_switch())
+            })
+            .expect_err("the send was taken back");
+        (asked, ended)
+    });
+    refused.recv().unwrap();
+    // It waits for a newer state by now, or is about to.
+    crate::test_timing::eventually("the switch waiting to be asked again", || {
+        !cancel.0.lock().unwrap().answered
+    });
+    assert_eq!(cancel.cancel(), Cancelled::BeforeAsking);
+    let (asked, withdrawn) = switch.join().unwrap();
     assert_eq!(asked, 1);
     assert_eq!(withdrawn.message, switch_withdrawn().message);
 }
@@ -1320,11 +1334,7 @@ fn a_switch_cancelled_after_its_answer_keeps_its_connection() {
     use std::io::{Read as _, Write as _};
     let (mut stream, mut peer) = UnixStream::pair().unwrap();
     let cancel = SwitchCancel::default();
-    // Asked again, it waits again.
     drop(cancel.ask(&stream).unwrap());
-    let again = cancel.ask(&stream).unwrap();
-    assert!(!cancel.0.lock().unwrap().answered);
-    drop(again);
     assert_eq!(cancel.cancel(), Cancelled::AfterAnswer);
     stream.write_all(b"still open").unwrap();
     let mut written = [0; 10];

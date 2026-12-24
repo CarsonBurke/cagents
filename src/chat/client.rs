@@ -1775,6 +1775,7 @@ impl ClientHandle {
                 }
                 answered => return answered,
             };
+            cancel.ask_again();
             // The newer state arrives over this conversation's own
             // connection, which the refusal can overtake.
             let deadline = Instant::now() + SWITCH_NEWER_STATE;
@@ -1796,6 +1797,7 @@ impl ClientHandle {
                 || newer.permission_mode != shown.permission_mode
                 || newer.selected_model != shown.selected_model
                 || newer.reasoning != shown.reasoning
+                || newer.fast_mode != shown.fast_mode
             {
                 return Err(refused);
             }

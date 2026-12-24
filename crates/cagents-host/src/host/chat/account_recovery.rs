@@ -152,7 +152,9 @@ impl MovingChat {
         if crate::host::agent_execution::has_work_under_way(host, source.id, self.original.instance)
             .map_err(retryable_unavailable)?
         {
-            return Err(work_under_way());
+            return Err(retryable_unavailable(
+                "This conversation has work under way. Switch accounts once it has finished.",
+            ));
         }
         Ok(())
     }
@@ -189,8 +191,10 @@ impl MovingChat {
             .map_err(unavailable)?
         {
             IdleCloseOutcome::Granted => {}
-            IdleCloseOutcome::Changed => return Err(outdated().not_admitted()),
-            IdleCloseOutcome::Unready => return Err(work_under_way().not_admitted()),
+            // Unready is still reporting, which changes what it shows.
+            IdleCloseOutcome::Changed | IdleCloseOutcome::Unready => {
+                return Err(outdated().not_admitted());
+            }
         }
         // Input waiting for the original learns that it is gone, rather than
         // waiting for its successor.
@@ -255,12 +259,6 @@ fn owns_alone(state: &HostState, record: &Record, source: &Session) -> bool {
 /// The conversation has moved on from the state its switch was asked from.
 fn outdated() -> ProtocolError {
     error(chat::failure::ACCOUNT_SWITCH_OUTDATED)
-}
-
-fn work_under_way() -> ProtocolError {
-    retryable_unavailable(
-        "This conversation has work under way. Switch accounts once it has finished.",
-    )
 }
 
 fn original_changed() -> ProtocolError {
