@@ -1575,8 +1575,9 @@ impl Cagents {
     }
 
     pub(in crate::app) fn chat_subscription(&self) -> Subscription<Message> {
-        let wakes = Subscription::run_with(Source(self.chat_ui.receiver.clone()), stream)
-            .map(|(target, wake)| Message::ChatUi(Action::Wake(target, wake)));
+        let wakes =
+            Subscription::run_with(wakes::Source(self.chat_ui.receiver.clone()), wakes::stream)
+                .map(|(target, wake)| Message::ChatUi(Action::Wake(target, wake)));
         let mut subscriptions = vec![wakes, self.dictation_subscription()];
         if let Some(deadline) = self.chat_ui.reopening_deadline {
             subscriptions.push(Subscription::run_with(
