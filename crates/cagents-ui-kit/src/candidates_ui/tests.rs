@@ -3108,12 +3108,16 @@ fn the_selected_work_is_marked_for_the_steward_queue() {
 fn a_failed_change_of_the_queue_is_said_where_it_was_asked() {
     let mut state = page_on(candidate(1, "Filed", NOW), Vec::new());
     let visit = state.page_visit().unwrap();
-    let failed = || Action::Answer(visit, page::Action::StewardFailed("It is running.".into()));
+    let what = "The item couldn’t be taken off the queue.";
+    let failed = || {
+        let error = "It is running.".into();
+        Action::Answer(visit, page::Action::StewardFailed { what, error })
+    };
     assert!(failed().is_reply() && failed().answers_change());
     assert!(state.update(failed()).is_empty());
     state.update(Action::Back);
     assert!(matches!(
         &state.update(failed())[..],
-        [Effect::Notice { warning: true, .. }]
+        [Effect::Notice { text, warning: true, .. }] if text == what
     ));
 }

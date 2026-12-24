@@ -395,6 +395,9 @@ enum Pending {
     },
     Reload,
     Save,
+    /// The automation whose edit the daemon refused, read to tell whether it
+    /// changed since the draft opened on it.
+    Resave,
     Mutate,
     History {
         append: bool,
@@ -437,7 +440,10 @@ enum Pending {
 
 impl Pending {
     fn command(self) -> bool {
-        matches!(self, Self::Save | Self::Mutate | Self::OpenRun)
+        matches!(
+            self,
+            Self::Save | Self::Resave | Self::Mutate | Self::OpenRun
+        )
     }
 
     fn reads_list(self) -> bool {
@@ -578,6 +584,10 @@ struct DraftValues {
 pub struct Draft {
     baseline: Option<DraftValues>,
     base: Option<(Uuid, u64)>,
+    /// The saved definition this edits, as it was at that revision.
+    saved: Option<Box<Definition>>,
+    /// Why its last save was refused, while the automation is read again.
+    refusal: Option<String>,
     name: String,
     /// The model and reasoning effort, for the chosen provider.
     launch: ModelSelection,
@@ -637,6 +647,8 @@ impl Draft {
         let mut value = Self {
             baseline: None,
             base: None,
+            saved: None,
+            refusal: None,
             name: String::new(),
             launch: ModelSelection::default(),
             permission: String::new(),
@@ -671,6 +683,7 @@ impl Draft {
         };
         if let Some(automation) = existing {
             value.base = Some((automation.id, automation.revision));
+            value.saved = Some(Box::new(automation.definition.clone()));
             value.fill(&automation.definition);
         }
         value.reveal_hidden_settings();
@@ -1712,7 +1725,7 @@ impl State {
         self.draft.as_ref().is_some_and(Draft::dirty)
     }
     pub fn draft_close_blocker(&self) -> Option<&'static str> {
-        if self.draft.is_some() && matches!(self.pending, Some((_, Pending::Save))) {
+        if self.draft.is_some() && self.saving() {
             Some("Wait for the automation save to finish.")
         } else if self.draft_dirty() {
             Some("The automation has unsaved changes. Save your changes or discard the draft.")
@@ -1720,8 +1733,11 @@ impl State {
             None
         }
     }
+    fn saving(&self) -> bool {
+        matches!(self.pending, Some((_, Pending::Save | Pending::Resave)))
+    }
     pub fn can_discard_draft(&self) -> bool {
-        self.draft.is_some() && !matches!(self.pending, Some((_, Pending::Save)))
+        self.draft.is_some() && !self.saving()
     }
     pub fn discard_draft_before_close(&mut self) -> bool {
         if !self.can_discard_draft() {
@@ -1780,7 +1796,10 @@ impl State {
             && self.confirmation.is_none()
             && !matches!(
                 self.pending,
-                Some((_, Pending::Save | Pending::Mutate | Pending::OpenRun))
+                Some((
+                    _,
+                    Pending::Save | Pending::Resave | Pending::Mutate | Pending::OpenRun
+                ))
             )
     }
 
@@ -1791,6 +1810,12 @@ impl State {
             && self
                 .pending
                 .is_none_or(|(_, pending)| pending.background_read())
+    }
+
+    /// Closes a receipt that covers the pane, which holds back what would open
+    /// an automation behind it.
+    pub fn close_receipt(&mut self) {
+        self.lifecycle_notice = None;
     }
 
     /// Makes way for a notice that opens an automation itself: what was being
@@ -1986,6 +2011,87 @@ impl State {
             request,
         })
     }
+
+    /// What can't be saved in the open edit for now: the daemon keeps how an
+    /// automation runs as it is while that has a run.
+    fn edit_limit(&self) -> Option<&'static str> {
+        let (id, _) = self.draft.as_ref()?.base?;
+        let automation = self.selected.as_ref().filter(|open| open.id == id)?;
+        if automation.blocked.is_some() {
+            Some(
+                "It’s stopped at a run. Until you see to that run, only its name and whether its runs show in the window can be changed.",
+            )
+        } else if automation.active_firing.is_some() {
+            Some(
+                "It has a run under way. Until that ends, only its name and whether its runs show in the window can be changed.",
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Sends the draft to be saved over the revision it is based on.
+    fn save(&mut self) -> Option<Effect> {
+        let draft = self.draft.as_ref()?;
+        match draft.definition(&self.models) {
+            Ok(definition) => {
+                let request = match draft.base {
+                    Some((id, revision)) => Request::Edit {
+                        id,
+                        revision,
+                        definition,
+                    },
+                    None => Request::Create { definition },
+                };
+                self.request(Pending::Save, request)
+            }
+            Err(error) => {
+                if draft.refused_for_hidden_setting(&self.models)
+                    && let Some(draft) = &mut self.draft
+                {
+                    draft.advanced = true;
+                }
+                self.set_error(error, true);
+                None
+            }
+        }
+    }
+
+    /// An edit was refused, and `result` is the automation as it is now. One
+    /// only turned on, paused or run since is saved over at once: the draft
+    /// was written against the same definition. Another edit is not replaced
+    /// unasked, but the next save does. Anything else is why it was refused.
+    fn read_after_refusal(&mut self, result: Result<Response, String>) -> Option<Effect> {
+        let draft = self.draft.as_mut()?;
+        let refusal = draft.refusal.take().unwrap_or_default();
+        let changed = match (result, &mut draft.base) {
+            (Ok(Response::Automation(current)), Some((id, revision))) if current.id == *id => {
+                let changed = current.revision != *revision;
+                *revision = current.revision;
+                let edited = draft.saved.as_deref() != Some(&current.definition);
+                draft.saved = Some(Box::new(current.definition.clone()));
+                self.selected = Some(*current);
+                changed.then_some(edited)
+            }
+            _ => None,
+        };
+        match changed {
+            Some(false) => return self.save(),
+            Some(true) => self.set_error(
+                "This automation was changed elsewhere since you opened it. Save again to replace those changes with yours."
+                    .into(),
+                true,
+            ),
+            None => {
+                // The daemon doesn't say which field it refused, and the
+                // visible ones passed here: show the rest beside it.
+                draft.advanced = true;
+                self.set_error(refusal, true);
+            }
+        }
+        None
+    }
+
     fn refresh_last_outcome(&mut self, firing: &Firing, newest_page: bool) {
         let key = (firing.created_ms, firing.id);
         let known = self.last_firings.get(&firing.automation).copied();
@@ -2975,8 +3081,17 @@ impl State {
                 }
                 return None;
             }
+            if matches!(pending, Pending::Resave) {
+                return self.read_after_refusal(result);
+            }
             match result {
                 Err(error) => {
+                    if let (Pending::Save, Some(draft)) = (pending, &mut self.draft)
+                        && let Some((id, _)) = draft.base
+                    {
+                        draft.refusal = Some(error);
+                        return self.request(Pending::Resave, Request::Show { id });
+                    }
                     if matches!(
                         pending,
                         Pending::History { .. } | Pending::RefreshHistory { .. }
@@ -2989,10 +3104,15 @@ impl State {
                     ) {
                         self.list_status = ListStatus::Failed(error.clone());
                     }
-                    // No poll retries a run the person asked for and could not
-                    // open, so a poll's success must not erase why it did not.
-                    let opening_run = matches!(pending, Pending::ViewRun) && self.run.is_none();
-                    self.set_error(error, pending.command() || opening_run);
+                    // No poll retries a run or an automation the person asked
+                    // for and could not open, so a poll's success must not
+                    // erase why it did not.
+                    let opening = match pending {
+                        Pending::ViewRun => self.run.is_none(),
+                        Pending::Show { .. } => true,
+                        _ => false,
+                    };
+                    self.set_error(error, pending.command() || opening);
                     // The daemon doesn't say which field it refused, and the
                     // visible ones passed here: show the rest beside it.
                     if matches!(pending, Pending::Save)
@@ -3073,6 +3193,9 @@ impl State {
                         self.rows.sort_by_key(|row| row.id);
                     }
                     self.selected = Some(*automation);
+                    if matches!(pending, Pending::Show { .. }) {
+                        self.opened = Some(id);
+                    }
                     if matches!(pending, Pending::Save) {
                         self.draft = None;
                         self.set_automation_section(Section::Automations);
@@ -3383,6 +3506,10 @@ impl State {
                 self.manual_requests
                     .insert(*id, (*execution_revision, *request));
             }
+            // It was reviewed, which is what a saved one asks for.
+            if matches!(confirmation.request, Request::SetEnabled { .. }) {
+                self.notice = None;
+            }
             return self.request(Pending::Mutate, confirmation.request);
         }
         if matches!(
@@ -3555,7 +3682,6 @@ impl State {
                 self.history_status = HistoryStatus::Unrequested;
                 self.history_next = None;
                 self.run = None;
-                self.opened = Some(id);
                 return self.request(Pending::Show { id }, Request::Show { id });
             }
             Action::Edit => {
@@ -3575,31 +3701,7 @@ impl State {
             }
             Action::CancelEdit => self.draft = None,
             Action::KeepDraft(_) | Action::DiscardDraft(_) => {}
-            Action::Save => {
-                if let Some(draft) = &self.draft {
-                    match draft.definition(&self.models) {
-                        Ok(definition) => {
-                            let request = match draft.base {
-                                Some((id, revision)) => Request::Edit {
-                                    id,
-                                    revision,
-                                    definition,
-                                },
-                                None => Request::Create { definition },
-                            };
-                            return self.request(Pending::Save, request);
-                        }
-                        Err(error) => {
-                            if draft.refused_for_hidden_setting(&self.models)
-                                && let Some(draft) = &mut self.draft
-                            {
-                                draft.advanced = true;
-                            }
-                            self.set_error(error, true);
-                        }
-                    }
-                }
-            }
+            Action::Save => return self.save(),
             Action::Field(field, value) => {
                 if let Some(draft) = &mut self.draft {
                     *match field {
@@ -4306,6 +4408,9 @@ impl State {
                 .width(Length::Fill),
             ));
         } else if let Some(draft) = &self.draft {
+            if let Some(limit) = self.edit_limit() {
+                content = content.push(crate::design::caption(limit));
+            }
             content = content.push(draft.view(
                 busy,
                 &self.models,
