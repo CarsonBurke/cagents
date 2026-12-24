@@ -35,7 +35,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             let value = data
                 .pointer("/repository/pullRequest")
                 .filter(|value| !value.is_null());
-            let pull_requests = match value {
+            let mut pull_requests = match value {
                 Some(value)
                     if value.get("state").and_then(serde_json::Value::as_str) == Some("OPEN") =>
                 {
@@ -43,6 +43,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 }
                 _ => Vec::new(),
             };
+            self.list_failing_checks(repository, &mut pull_requests, cancellation);
             super::record_discovered_pull_requests(repository, &pull_requests, cancellation);
             return Ok(PullRequestPage {
                 pull_requests,
@@ -73,11 +74,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
         } else {
             None
         };
-        let pull_requests = connection
+        let mut pull_requests = connection
             .nodes
             .into_iter()
             .map(|value| decode_browser_pull_request(value, repository))
             .collect::<Result<Vec<_>, GitHubError>>()?;
+        self.list_failing_checks(repository, &mut pull_requests, cancellation);
         super::record_discovered_pull_requests(repository, &pull_requests, cancellation);
         Ok(PullRequestPage {
             pull_requests,
@@ -160,8 +162,9 @@ mod tests {
         let checks = result.pull_requests[0].check_summaries();
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].bucket.0, "fail");
+        // Its checks are asked for too, which this answers with no such row.
         let calls = executor.0.lock().unwrap();
-        assert_eq!(calls.len(), 1);
+        assert_eq!(calls.len(), 2);
         assert!(calls[0].arguments.iter().any(|arg| arg == "cursor=page2"));
         assert!(calls[0].arguments.iter().any(|arg| arg
             == "searchText=repo:owner/repo is:pr is:open sort:created-desc \"needle\" in:title"));

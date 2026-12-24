@@ -130,8 +130,9 @@ checks_jq='
              endCursor: (if length > $from + 100 then ($from + 100 | tostring) else null end)},
          nodes: (.[$from:$from + 100] | map(
             if .__typename == "CheckRun"
-            then del(.workflowName) + {checkSuite: (if .workflowName
-                then {workflowRun: {workflow: {name: .workflowName}}} else null end)}
+            then del(.workflowName, .event) + {checkSuite: (if .workflowName
+                then {workflowRun: ({workflow: {name: .workflowName}}
+                    + (if .event then {event} else {} end))} else null end)}
             else . end))};'
 browser_jq="$checks_jq"'
     def browser_row:

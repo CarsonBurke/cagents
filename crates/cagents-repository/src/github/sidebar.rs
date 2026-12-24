@@ -637,9 +637,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
     /// connection of at most a hundred nodes, so at the sidebar's limit the
     /// pair costs the single point either did alone. One request also fails
     /// as one, so an error in either page shows neither.
-    /// Individual check runs are loaded by the inspector when the person
-    /// opens the pull request, and history rows, which also hold open ones,
-    /// must not replace the open page's.
+    /// Only an open row GitHub calls failing has its checks listed here, in a
+    /// short second request, since that can be over one a later run replaced.
+    /// The rest are loaded by the inspector when the person opens the pull
+    /// request, and history rows, which also hold open ones, must not replace
+    /// the open page's.
     pub fn sidebar_pages(
         &self,
         repository: &GitHubRepoKey,
@@ -670,7 +672,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .map(|node| decode_browser_pull_request(node, repository))
                 .collect::<Result<Vec<_>, _>>()
         };
-        Ok((page("open")?, page("history")?))
+        let (mut open, history) = (page("open")?, page("history")?);
+        self.list_failing_checks(repository, &mut open, cancellation);
+        Ok((open, history))
     }
 }
 

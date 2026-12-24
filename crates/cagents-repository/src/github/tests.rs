@@ -821,6 +821,28 @@ fn a_cancelled_check_counts_until_a_later_run_replaces_it() {
         ]),
         ["SUCCESS", "CANCELLED"]
     );
+    // Nor does one that finished before it was cancelled replace it, or one
+    // for another event; one cancelled while queued may have the later start.
+    let run = |state: &str, event: &str, started: &str, completed: &str| {
+        serde_json::from_value::<PullRequestCheckRollup>(serde_json::json!({
+            "__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+            "conclusion": state, "startedAt": started, "completedAt": completed,
+            "workflowName": "CI", "event": event,
+        }))
+        .unwrap()
+    };
+    let mut listed = fixture_pull_request(7);
+    for (passed, left) in [
+        (run("SUCCESS", "push", early, "2026-12-01T10:09:00Z"), 1),
+        (run("SUCCESS", "push", early, "2026-12-01T10:04:00Z"), 2),
+        (
+            run("SUCCESS", "pull_request", early, "2026-12-01T10:09:00Z"),
+            2,
+        ),
+    ] {
+        listed.status_check_rollup = Some(vec![run("CANCELLED", "push", late, late), passed]);
+        assert_eq!(listed.check_summaries().len(), left);
+    }
     // One that failed counts, whatever ran after it.
     assert_eq!(
         read(&[
@@ -1239,9 +1261,12 @@ fn browser_reads_one_cursor_page_and_checks_repository_identity() {
         "nodes":[{"number":7,"title":"Review","state":"OPEN","headRefName":"feature","baseRefName":"main","updatedAt":"now","url":"https://github.com/owner/repo/pull/7","commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}}],
         "pageInfo":{"hasNextPage":true,"endCursor":"next"}
     }}}});
-    let fake = Arc::new(FakeExecutor::with_outputs(vec![success(
-        page.to_string().as_bytes(),
-    )]));
+    // The failing row's checks are asked for next, and its page shown without
+    // them when that fails.
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        success(page.to_string().as_bytes()),
+        Err(started_failure(ProcessFailureKind::Cancelled, true)),
+    ]));
     let service = GitHubService::new("gh", fake.clone());
     let result = service
         .pull_request_page(&repository(), Some("prior"), &CancellationToken::new())
@@ -1252,7 +1277,7 @@ fn browser_reads_one_cursor_page_and_checks_repository_identity() {
         "fail"
     );
     let commands = fake.commands.lock().unwrap();
-    assert_eq!(commands.len(), 1);
+    assert_eq!(commands.len(), 2);
     assert!(argument_strings(&commands[0]).contains(&"cursor=prior".to_owned()));
     drop(commands);
 

@@ -29,6 +29,7 @@ pub mod checkout;
 #[cfg(feature = "host")]
 mod command_context;
 mod conditional;
+mod failing_checks;
 pub mod issue_status;
 pub mod merging;
 mod numbered;
@@ -432,6 +433,9 @@ pub enum PullRequestCheckRollup {
         /// The workflow the run belongs to, when Actions ran it.
         #[serde(default)]
         workflow_name: String,
+        /// What started that workflow, where a listing asked.
+        #[serde(default)]
+        event: String,
     },
     #[serde(rename_all = "camelCase")]
     StatusContext {
@@ -448,7 +452,7 @@ impl PullRequestCheckRollup {
     /// It in the shape of `gh pr checks`, linking `otherwise` where GitHub
     /// gave no link of its own.
     fn summary(&self, otherwise: &Url) -> PullRequestCheck {
-        let (name, state, link, started_at, completed_at, workflow) = match self {
+        let (name, state, link, started_at, completed_at, workflow, event) = match self {
             PullRequestCheckRollup::CheckRun {
                 name,
                 status,
@@ -457,6 +461,7 @@ impl PullRequestCheckRollup {
                 started_at,
                 completed_at,
                 workflow_name,
+                event,
             } => (
                 name,
                 if status.0 == "COMPLETED" {
@@ -471,6 +476,7 @@ impl PullRequestCheckRollup {
                 started_at.clone(),
                 completed_at.clone(),
                 workflow_name.clone(),
+                event.clone(),
             ),
             PullRequestCheckRollup::StatusContext {
                 context,
@@ -483,6 +489,7 @@ impl PullRequestCheckRollup {
                 target_url,
                 created_at.clone(),
                 None,
+                String::new(),
                 String::new(),
             ),
         };
@@ -499,7 +506,7 @@ impl PullRequestCheckRollup {
             bucket: RemoteValue(bucket.into()),
             completed_at,
             description: String::new(),
-            event: String::new(),
+            event,
             link: link
                 .as_deref()
                 .and_then(|link| Url::parse(link).ok())
@@ -541,15 +548,35 @@ impl PullRequest {
 
 /// These checks of one commit, less each a later run replaced.
 fn without_replaced(checks: Vec<PullRequestCheck>) -> Vec<PullRequestCheck> {
-    let replaced: Vec<_> = checks
-        .iter()
-        .map(|check| checks.iter().any(|other| other.replaces(check)))
-        .collect();
+    let replaced = replaced(&checks);
     checks
         .into_iter()
         .zip(replaced)
         .filter_map(|(check, replaced)| (!replaced).then_some(check))
         .collect()
+}
+
+/// Which of these checks of one commit a later run replaced.
+fn replaced(checks: &[PullRequestCheck]) -> Vec<bool> {
+    checks
+        .iter()
+        .map(|check| checks.iter().any(|other| other.replaces(check)))
+        .collect()
+}
+
+/// As [`replaced`], for contexts as GraphQL gives them. None is, unless all of
+/// them can be read.
+pub(crate) fn replaced_contexts(contexts: &[serde_json::Value], link: &Url) -> Vec<bool> {
+    contexts
+        .iter()
+        .map(|context| {
+            let mut context = context.clone();
+            authored::name_workflow(&mut context);
+            let check: PullRequestCheckRollup = serde_json::from_value(context).ok()?;
+            Some(check.summary(link))
+        })
+        .collect::<Option<Vec<_>>>()
+        .map_or_else(|| vec![false; contexts.len()], |checks| replaced(&checks))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,16 +601,24 @@ pub struct PullRequestCheck {
 impl PullRequestCheck {
     /// Whether this is a later run of `cancelled`, a check that was. One that
     /// failed counts however often it runs again, and one that was skipped ran
-    /// nothing in its place.
+    /// nothing in its place. Nor does a run for another event, such as a push,
+    /// stand for a pull request's: each can check different things.
     fn replaces(&self, cancelled: &Self) -> bool {
         // GitHub writes every time in UTC, so their text orders them. A run
-        // still to finish is the later one, and may have no start yet.
+        // still to finish is the later one, and may have no start yet. The
+        // rest go by when they finished: a job cancelled while it was queued
+        // can be given a start after its replacement's.
+        let later = match (&self.completed_at, &cancelled.completed_at) {
+            (Some(finished), Some(cancelled)) => finished > cancelled,
+            _ => self.started_at > cancelled.started_at,
+        };
         cancelled.state.0 == "CANCELLED"
             && !matches!(self.state.0.as_str(), "CANCELLED" | "SKIPPED")
             && !self.workflow.is_empty()
             && self.workflow == cancelled.workflow
+            && self.event == cancelled.event
             && self.name == cancelled.name
-            && (self.bucket.0 == "pending" || self.started_at > cancelled.started_at)
+            && (self.bucket.0 == "pending" || later)
     }
 
     /// The check's actual state. gh's coarse buckets treat cancellation as
@@ -3192,11 +3227,12 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         } else {
             None
         };
-        let pull_requests = connection
+        let mut pull_requests = connection
             .nodes
             .into_iter()
             .map(|value| decode_browser_pull_request(value, repository))
             .collect::<Result<Vec<_>, GitHubError>>()?;
+        self.list_failing_checks(repository, &mut pull_requests, cancellation);
         record_discovered_pull_requests(repository, &pull_requests, cancellation);
         Ok(PullRequestPage {
             pull_requests,

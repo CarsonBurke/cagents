@@ -3161,6 +3161,10 @@ Exit zero confirms a readable snapshot; inspect `checks_state` to decide
 whether CI passed, failed or is pending.
 For GraphQL snapshots, the aggregate check state covers all contexts;
 `checks_complete=false` means the displayed context list stops at 100.
+A cancelled check that a later run of the same workflow, event and name
+replaced is left out. GitHub's own aggregate stays `FAILURE` over it, so when
+the list is complete `checks_state` says what the remaining checks come to;
+`mergeStateStatus` is GitHub's own and can still say `UNSTABLE`.
 Passing checks are counted in `checks_passed` rather than listed: `checks`
 holds only the contexts that are running or have not passed, each with its
 name, state and link (`detailsUrl`, or `targetUrl` and `description`), and
