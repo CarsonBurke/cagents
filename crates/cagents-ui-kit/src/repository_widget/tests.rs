@@ -17237,8 +17237,8 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
     // Toggle comment follows the 6 commands, with 2 dividers.
     assert_eq!(without_lsp.len(), 9);
 
-    // With an attached LSP document, Go to definition, Find references and
-    // Format file follow, targeting the recorded context-menu position.
+    // With an attached LSP document, Go to definition, Find references,
+    // Rename symbol, Quick fix and Format file follow, targeting the recorded context-menu position.
     runtime.set_lsp_document(Some(LspDocumentId(1)));
     let clicked = LspPosition::new(1, 4);
     drop(runtime.update(RepositoryAction::ContextMenuAt {
@@ -17256,7 +17256,7 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
         runtime.lsp_document().is_some(),
         runtime.language.context_menu_at,
     );
-    assert_eq!(with_lsp.len(), 12);
+    assert_eq!(with_lsp.len(), 14);
 
     // Any normal editor action clears the stale right-click anchor.
     drop(runtime.update(RepositoryAction::EditorAction {

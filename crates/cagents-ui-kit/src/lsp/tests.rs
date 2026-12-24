@@ -5321,6 +5321,163 @@ fn a_document_is_laid_out_with_its_own_indentation() {
     });
 }
 
+#[test]
+fn renames_and_fixes_arrive_as_edits_to_every_file_or_not_at_all() {
+    block_on(async {
+        let (_guard, worktree, file) = workspace();
+        let other = worktree.join("other.rs");
+        std::fs::write(&other, "main();\n").unwrap();
+        let mut manager = rust_manager();
+        let uri = |path: &Path| Url::from_file_path(path).unwrap().to_string();
+        let edits = |uri: String, start: u32, end: u32, text: &str| {
+            json!({
+                "textDocument": { "uri": uri, "version": null },
+                "edits": [{
+                    "range": {
+                        "start": { "line": 0, "character": start },
+                        "end": { "line": 0, "character": end },
+                    },
+                    "newText": text,
+                }],
+            })
+        };
+        let everywhere = json!({
+            "documentChanges": [
+                edits(uri(&file), 5, 9, "start"),
+                edits(uri(&other), 0, 4, "start"),
+            ]
+        });
+        let outside = json!({
+            "documentChanges": [
+                edits(uri(&file), 5, 9, "outside"),
+                edits("file:///usr/lib/other.rs".into(), 0, 4, "outside"),
+            ]
+        });
+        let moving = json!({
+            "documentChanges": [
+                { "kind": "rename", "oldUri": uri(&other), "newUri": uri(&file) },
+            ]
+        });
+        let slot = install_fake(&mut manager, incremental_capabilities(), move |incoming| {
+            let result = match incoming.method.as_str() {
+                "textDocument/rename" => match incoming.params["newName"].as_str() {
+                    Some("start") => everywhere.clone(),
+                    Some("outside") => outside.clone(),
+                    Some("moving") => moving.clone(),
+                    _ => json!(null),
+                },
+                "textDocument/codeAction" => json!([
+                    { "title": "Runs in the server", "command": "server.run" },
+                    { "title": "Sort imports", "kind": "source.organizeImports", "data": 1 },
+                    { "title": "Extract", "kind": "refactor.extract", "data": 2 },
+                    { "title": "Import", "kind": "quickfix", "data": 3 },
+                    { "title": "Import the best", "kind": "quickfix", "isPreferred": true,
+                      "data": 4 },
+                    { "title": "Not now", "kind": "quickfix", "data": 5,
+                      "disabled": { "reason": "no" } },
+                ]),
+                "codeAction/resolve" => {
+                    let mut action = incoming.params.clone();
+                    action["edit"] = everywhere.clone();
+                    action
+                }
+                _ => return Vec::new(),
+            };
+            vec![json!({ "jsonrpc": "2.0", "id": incoming.id, "result": result })]
+        });
+        let events = manager.events();
+        let doc = LspDocumentId(1);
+        // One character, two UTF-16 units, before the name.
+        manager.open_for_test(
+            doc,
+            &file,
+            &worktree,
+            rust_language(),
+            1,
+            "\u{1f600}fn main() {}\n",
+        );
+        let handle = handle_of(&slot).await;
+        await_ready(&events, doc).await;
+        let answered = |asked: LspRequestId| {
+            next_matching(&events, move |event| match event {
+                LspEvent::WorkspaceEdit { request, edit, .. } if *request == asked => {
+                    Some(Ok(edit.clone()))
+                }
+                LspEvent::RequestFailed { request, error, .. } if *request == asked => {
+                    Some(Err(error.clone()))
+                }
+                _ => None,
+            })
+        };
+        let place =
+            |start, end| LspRange::new(LspPosition::new(0, start), LspPosition::new(0, end));
+        let edit = |range| LspTextEdit {
+            range,
+            new_text: "start".into(),
+        };
+        let expected = LspWorkspaceEdit {
+            files: vec![
+                LspFileEdits {
+                    path: file.clone(),
+                    edits: vec![edit(place(4, 8))],
+                    coordinates: LspCoordinates::Scalar,
+                },
+                LspFileEdits {
+                    path: other.clone(),
+                    edits: vec![edit(place(0, 4))],
+                    coordinates: LspCoordinates::Utf16,
+                },
+            ],
+        };
+        let name = LspPosition::new(0, 4);
+
+        let asked = manager.request_rename(doc, name, "start".into());
+        assert_eq!(answered(asked).await, Ok(expected.clone()));
+        let asked = manager.request_rename(doc, name, "outside".into());
+        assert_eq!(
+            answered(asked).await,
+            Err(LspError::OutsideWorktree("/usr/lib/other.rs".into()))
+        );
+        let asked = manager.request_rename(doc, name, "moving".into());
+        assert_eq!(answered(asked).await, Err(LspError::FileOperations));
+        let asked = manager.request_rename(doc, name, "nothing".into());
+        assert_eq!(answered(asked).await, Err(LspError::NothingToChange));
+
+        let problem = LspDiagnostic::new(
+            place(4, 8),
+            LspSeverity::Error,
+            "unknown".into(),
+            None,
+            None,
+        );
+        let asked = manager.request_code_actions(doc, place(4, 4), [&problem]);
+        let fixes = next_matching(&events, |event| match event {
+            LspEvent::CodeActions { request, items, .. } if *request == asked => {
+                Some(items.clone())
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            fixes.iter().map(|fix| &*fix.title).collect::<Vec<_>>(),
+            ["Import the best", "Import", "Extract", "Sort imports"],
+        );
+        let sent = handle.wait_for("textDocument/codeAction").await;
+        assert_eq!(sent.params["range"]["start"]["character"], json!(5));
+        assert_eq!(
+            sent.params["context"]["diagnostics"][0]["range"]["end"]["character"],
+            json!(9)
+        );
+        let asked = manager.request_code_action_edit(doc, &fixes[0]);
+        assert_eq!(answered(asked).await, Ok(expected));
+
+        manager.files_changed(std::slice::from_ref(&other));
+        let sent = handle.wait_for("workspace/didChangeWatchedFiles").await;
+        assert_eq!(sent.params["changes"][0]["uri"], json!(uri(&other)));
+        manager.shutdown();
+    });
+}
+
 /// #1135: an error a server asks to have shown reaches the person; its
 /// routine chatter does not.
 #[test]
