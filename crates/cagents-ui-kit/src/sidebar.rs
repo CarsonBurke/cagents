@@ -3842,6 +3842,19 @@ impl NavigationListState {
         self.worktree_display(project).shows_checkouts()
     }
 
+    /// The rows drawn under `project`'s heading. The Attention list keeps
+    /// panes at work apart from it, under Working.
+    fn heading_rows(&self, project: &SidebarProject) -> navigation::HeadingRows {
+        navigation::HeadingRows {
+            checkouts: self.shows_checkouts(project.id),
+            panes: if self.filter == SidebarFilter::Attention {
+                project.panes.iter().any(|card| self.lists_card(card))
+            } else {
+                self.lists_panes(project) && !project.panes.is_empty()
+            },
+        }
+    }
+
     /// Whether any project's pane rows may be drawn, and so which of them
     /// is current matters to the list.
     fn draws_pane_rows(&self) -> bool {

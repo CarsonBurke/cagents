@@ -92,6 +92,11 @@ impl SidebarState {
         self.nav.worktree_display(project)
     }
 
+    /// Which rows the list draws under `project`'s heading.
+    pub fn heading_rows(&self, project: &SidebarProject) -> navigation::HeadingRows {
+        self.nav.heading_rows(project)
+    }
+
     /// Whether the list gives `project`'s open panes rows of their own in
     /// place of its checkouts: the unfiltered list, with its checkouts hidden.
     /// The Attention list names its panes in any case. A folder has no

@@ -2185,6 +2185,12 @@ fn expanded_worktree_state() -> SidebarState {
     state
 }
 
+/// The rows under a project's heading where its checkouts are shown.
+const CHECKOUTS: navigation::HeadingRows = navigation::HeadingRows {
+    checkouts: true,
+    panes: false,
+};
+
 fn display_project() -> SidebarProject {
     let mut entry = project();
     entry.worktrees[0].path = entry.repository.clone();
@@ -14332,7 +14338,7 @@ fn cached_project_list_preserves_actual_accessibility_press_focus_and_overlay_st
     let mut folder = project().with_kind(ProjectKind::Folder);
     folder.worktrees.clear();
     // Nothing is under this folder's heading, so pressing it opens the folder.
-    let expected = project_heading_action(&folder, true).unwrap();
+    let expected = project_heading_action(&folder, CHECKOUTS).unwrap();
     let id = folder.chrome.open_id.clone();
     let name = format!("Project {}", folder.name);
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![folder]);
@@ -15013,7 +15019,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
         ),
     );
     assert!(
-        actions.contains(&project_heading_action(&sidebar.model.projects[0], true).unwrap()),
+        actions.contains(&project_heading_action(&sidebar.model.projects[0], CHECKOUTS).unwrap()),
         "the unchanged actual Folder control folds it, as a repository's does"
     );
 }
@@ -15310,7 +15316,7 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
     entry.revoke_github();
     // A folder with nothing under its heading has nothing to fold, so its
     // heading opens it; once it holds a channel, its heading folds it.
-    let open = project_heading_action(&entry, true).unwrap();
+    let open = project_heading_action(&entry, CHECKOUTS).unwrap();
     let empty = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
     entry.channels.push(SidebarChannel::new(
         ChannelId::from_uuid(Uuid::from_u128(21)),
@@ -15322,7 +15328,7 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
         true,
         1,
     ));
-    let toggle = project_heading_action(&entry, true).unwrap();
+    let toggle = project_heading_action(&entry, CHECKOUTS).unwrap();
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
     let state = SidebarState::default();
     for compact in [false, true] {
@@ -15351,8 +15357,12 @@ fn a_repository_with_nothing_under_its_heading_opens() {
     entry.worktrees[0].path = entry.repository.clone();
     entry.channels.clear();
     entry.panes.clear();
-    let opens = |entry: &SidebarProject, checkouts_shown| {
-        navigation::Activation::project_heading(entry, checkouts_shown)
+    let opens = |entry: &SidebarProject, checkouts| {
+        let rows = navigation::HeadingRows {
+            checkouts,
+            panes: false,
+        };
+        navigation::Activation::project_heading(entry, rows)
             .unwrap()
             .opens_workspace()
     };
@@ -15368,7 +15378,7 @@ fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
     let renderer = headless_renderer();
     let mut entry = project();
     entry.unreachable = Some("fatal: not a git repository".into());
-    let reload = project_heading_action(&entry, true).unwrap();
+    let reload = project_heading_action(&entry, CHECKOUTS).unwrap();
     let remove = SidebarAction::ProjectCommand {
         project_id: entry.id,
         worktree_id: None,
@@ -15412,6 +15422,7 @@ fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
 /// under it, or reads it again when no row is drawn there.
 #[test]
 fn an_unreadable_projects_header_retries_where_there_is_nothing_to_fold() {
+    use crate::settings::SidebarWorktrees::{Expanded, Hidden};
     let mut entry = project();
     entry.unreachable = Some("No folder found at /repo/cagents".into());
     entry.channels.clear();
@@ -15424,8 +15435,11 @@ fn an_unreadable_projects_header_retries_where_there_is_nothing_to_fold() {
         AttentionSummary::default(),
     )];
     assert_eq!(entry.stand_in(), None);
-    let presses = |entry: &SidebarProject, checkouts_shown| {
-        navigation::Activation::project_heading(entry, checkouts_shown).map(|heading| {
+    let presses = |entry: &SidebarProject, checkouts, filter| {
+        let mut state = SidebarState::default();
+        state.set_sidebar_worktrees(checkouts);
+        state.apply(&SidebarAction::SetFilter(filter));
+        navigation::Activation::project_heading(entry, state.heading_rows(entry)).map(|heading| {
             heading
                 .heading_action(&navigation::Current::Project(entry))
                 .expect("a heading acts")
@@ -15436,20 +15450,41 @@ fn an_unreadable_projects_header_retries_where_there_is_nothing_to_fold() {
         repository: entry.repository.clone(),
     };
     let fold = SidebarAction::ToggleProject(entry.id);
-    assert_eq!(presses(&entry, true), Some(retry.clone()));
+    let all = SidebarFilter::All;
+    assert_eq!(presses(&entry, Expanded, all), Some(retry.clone()));
     // Hidden checkouts give the panes rows, but a folder has none to hide.
-    assert_eq!(presses(&entry, false), Some(fold.clone()));
+    assert_eq!(presses(&entry, Hidden, all), Some(fold.clone()));
     let folder = entry.clone().with_kind(ProjectKind::Folder);
-    for checkouts_shown in [true, false] {
-        assert_eq!(presses(&folder, checkouts_shown), Some(retry.clone()));
+    for checkouts in [Expanded, Hidden] {
+        assert_eq!(presses(&folder, checkouts, all), Some(retry.clone()));
     }
 
     let mut listed = entry.clone();
     listed.worktrees = project().worktrees;
-    assert_eq!(presses(&listed, true), Some(fold));
+    assert_eq!(presses(&listed, Expanded, all), Some(fold.clone()));
+
+    // The Attention list names the panes that need the person, whatever the
+    // project's kind and however its checkouts show.
+    let attention = SidebarFilter::Attention;
+    for project in [&entry, &folder] {
+        for checkouts in [Expanded, Hidden] {
+            assert_eq!(
+                presses(project, checkouts, attention),
+                Some(retry.clone()),
+                "a quiet pane has no row there"
+            );
+            let mut waiting = project.clone();
+            waiting.panes[0].attention.waiting = 1;
+            assert_eq!(presses(&waiting, checkouts, attention), Some(fold.clone()));
+        }
+    }
 
     entry.reloading = true;
-    assert_eq!(presses(&entry, true), None, "it is being read already");
+    assert_eq!(
+        presses(&entry, Expanded, all),
+        None,
+        "it is being read already"
+    );
 }
 
 /// The folder going away takes none of the person's work with it: the
@@ -15483,7 +15518,11 @@ fn an_unreadable_project_lists_its_channels_and_panes_under_the_reason() {
     let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
     let mut state = SidebarState::default();
     state.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Hidden);
-    let fold = project_heading_action(&model.projects[0], state.nav.shows_checkouts(id)).unwrap();
+    let fold = project_heading_action(
+        &model.projects[0],
+        state.nav.heading_rows(&model.projects[0]),
+    )
+    .unwrap();
     assert_ne!(fold, retry);
 
     let rows = visible_selection_rows(&model, &state, false);
@@ -15863,10 +15902,10 @@ fn a_project_waiting_on_its_device_keeps_its_listing_or_waits_quietly() {
             awaiting: None,
             ..entry.clone()
         },
-        true,
+        CHECKOUTS,
     )
     .unwrap();
-    let fold = project_heading_action(&entry, true).unwrap();
+    let fold = project_heading_action(&entry, CHECKOUTS).unwrap();
     assert_ne!(fold, retry);
     let failure = |name: &String| name.starts_with("Couldn’t read");
 

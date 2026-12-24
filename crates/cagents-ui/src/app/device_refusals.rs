@@ -587,7 +587,10 @@ mod tests {
         let heading = |app: &Cagents| {
             cagents_ui_kit::sidebar::navigation::Activation::project_heading(
                 app.sidebar_model.project(there).unwrap(),
-                true,
+                cagents_ui_kit::sidebar::navigation::HeadingRows {
+                    checkouts: true,
+                    panes: false,
+                },
             )
             .unwrap()
         };

@@ -57,12 +57,21 @@ pub struct Activation {
     heading: Option<Heading>,
 }
 
-/// What a project's heading does, and whether its checkouts were drawn under
-/// it when that was decided.
+/// What a project's heading does, and the rows it was decided from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Heading {
     primary: ProjectPrimary,
-    checkouts_shown: bool,
+    rows: HeadingRows,
+}
+
+/// Which rows the list gives a project under its heading, besides its
+/// channels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeadingRows {
+    /// Its checkouts are shown.
+    pub checkouts: bool,
+    /// At least one of its open panes has a row.
+    pub panes: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +82,7 @@ enum ProjectPrimary {
 }
 
 impl ProjectPrimary {
-    fn of(project: &SidebarProject, checkouts_shown: bool) -> Option<Self> {
+    fn of(project: &SidebarProject, rows: HeadingRows) -> Option<Self> {
         match project.stand_in() {
             Some(super::StandIn::Unreadable(_)) => {
                 return (!project.reloading).then_some(Self::Retry);
@@ -84,26 +93,21 @@ impl ProjectPrimary {
             // What it last listed folds as any project's does.
             None => {}
         }
-        // Its panes keep a project that could not be read listed, but have
-        // rows of their own only in place of a Git project's checkouts. With
-        // no row to fold, its header reads it again.
-        if project.read_failure().is_some() {
-            let rows = !project.channels.is_empty()
-                || if checkouts_shown {
-                    !project.worktrees.is_empty()
-                } else {
-                    project.kind == ProjectKind::Git && !project.panes.is_empty()
-                };
-            if !rows {
-                return (!project.reloading).then_some(Self::Retry);
-            }
+        // Its panes keep a project that could not be read listed, but don't
+        // always have rows of their own. With no row to fold, its header
+        // reads it again.
+        let listed = !project.channels.is_empty()
+            || (rows.checkouts && !project.worktrees.is_empty())
+            || (rows.panes && !project.panes.is_empty());
+        if project.read_failure().is_some() && !listed {
+            return (!project.reloading).then_some(Self::Retry);
         }
         // The heading stands for the project's own checkout, so with no other
         // row under it there is nothing to fold.
         let empty = project.channels.is_empty()
             && project.panes.is_empty()
             && project.operations.is_empty()
-            && (!checkouts_shown
+            && (!rows.checkouts
                 || project
                     .worktrees
                     .iter()
@@ -131,13 +135,12 @@ impl Activation {
         }
     }
 
-    /// `checkouts_shown` says whether the list draws the project's checkouts.
-    pub fn project_heading(project: &SidebarProject, checkouts_shown: bool) -> Option<Self> {
+    pub fn project_heading(project: &SidebarProject, rows: HeadingRows) -> Option<Self> {
         Some(Self {
             destination: Arc::new(Current::Project(project).destination()),
             heading: Some(Heading {
-                primary: ProjectPrimary::of(project, checkouts_shown)?,
-                checkouts_shown,
+                primary: ProjectPrimary::of(project, rows)?,
+                rows,
             }),
         })
     }
@@ -154,8 +157,7 @@ impl Activation {
     pub fn resolve<'a>(&self, model: &'a SidebarModel) -> Option<Current<'a>> {
         let current = self.destination.resolve(model)?;
         if let Some(heading) = self.heading
-            && ProjectPrimary::of(current.project(), heading.checkouts_shown)
-                != Some(heading.primary)
+            && ProjectPrimary::of(current.project(), heading.rows) != Some(heading.primary)
         {
             return None;
         }
