@@ -1151,6 +1151,58 @@ fn indentation_edits_keep_substantive_line_correspondence() {
 }
 
 #[test]
+fn a_long_reindented_block_marks_only_the_indentation_and_the_edit() {
+    // Far more lines than can be weighed pair by pair, with the brackets that
+    // repeat all over a real block.
+    let line = |index: usize| match index % 4 {
+        2 => ")".to_owned(),
+        3 => "}".to_owned(),
+        _ => format!("let value_{index} = compute_{index}(input);"),
+    };
+    let before: Vec<String> = (0..600).map(line).collect();
+    let mut after: Vec<String> = before.iter().map(|line| format!("    {line}")).collect();
+    after[300] = "    let value_300 = compute_300(output);".into();
+    after.insert(100, "    let added = entirely_new();".into());
+    let model = build_diff(
+        &format!("{}\n", before.join("\n")),
+        &format!("if ready:\n{}\n", after.join("\n")),
+    );
+    let row = |old_line: usize| {
+        model
+            .split_rows
+            .iter()
+            .find(|row| row.old_line == Some(old_line as u32))
+            .expect("old line has a row")
+    };
+    assert_eq!(model.hunks.len(), 1, "one block, not many small ones");
+    for index in [0, 1, 298, 301, 596, 597] {
+        let row = row(index + 1);
+        let new = model.split_new_text(row).expect("paired line");
+        assert_eq!(new.trim(), before[index]);
+        assert_eq!(highlighted(new, &row.new_changed), ["    "], "line {index}");
+        assert!(row.old_changed.is_empty(), "line {index}");
+    }
+    let edited = row(301);
+    let new = model.split_new_text(edited).expect("paired line");
+    assert_eq!(highlighted(new, &edited.new_changed), ["    ", "output"]);
+    assert_eq!(
+        highlighted(&before[300], &edited.old_changed),
+        ["input"],
+        "the real edit stands out from the new indentation"
+    );
+    let added = model
+        .split_rows
+        .iter()
+        .find(|row| {
+            model
+                .split_new_text(row)
+                .is_some_and(|text| text.contains("entirely_new"))
+        })
+        .expect("the added line has a row");
+    assert_eq!(added.old_line, None);
+}
+
+#[test]
 fn unrelated_block_lines_do_not_anchor_on_repeated_spaces_or_punctuation() {
     let model = build_diff(
         "    alpha  ( old );\n    beta  ( stale );\n;;  ,,\n",

@@ -3179,19 +3179,101 @@ pub(crate) fn diff_row_background(theme: &cosmic::Theme, kind: DiffRowKind) -> c
     }
 }
 
-/// Find corresponding changed lines without using indentation or punctuation
-/// as evidence. A bounded weighted sequence alignment keeps matches monotonic,
-/// allowing leading insertions/deletions without shifting every intraline pair.
-/// Oversized or exhausted hunks conservatively remain whole-line changes.
+/// The largest hunk whose every pair of lines [`similar_lines`] weighs at
+/// once. Weighing them finds the better correspondence, but one large hunk
+/// would spend the budget of the whole file.
+const WEIGHED_WHOLE_PAIRS: usize = 48 * 48;
+/// The largest stretch of lines [`similar_lines`] weighs at all.
+const MAX_WEIGHED_PAIRS: usize = 16_384;
+
+/// The changed lines that correspond, in order, as indices into both sides.
+///
+/// A large hunk, such as a block that moved into a new scope, is first split
+/// at the lines that differ only in indentation; what lies between those is
+/// weighed on its own.
 pub fn replacement_matches(
     before: &[DisplayLine<'_>],
     after: &[DisplayLine<'_>],
     budget: &mut usize,
     cancellation: &CancellationToken,
 ) -> Result<Vec<(usize, usize)>, Cancelled> {
+    if before.len().saturating_mul(after.len()) <= WEIGHED_WHOLE_PAIRS {
+        return similar_lines(before, after, budget, cancellation);
+    }
+    let mut matches = Vec::new();
+    let (mut old, mut new) = (0, 0);
+    let end = (before.len()..before.len(), after.len()..after.len());
+    let runs = reindented_runs(before, after, budget, cancellation)?;
+    for (old_run, new_run) in runs.into_iter().chain([end]) {
+        let between = similar_lines(
+            &before[old..old_run.start],
+            &after[new..new_run.start],
+            budget,
+            cancellation,
+        )?;
+        matches.extend(between.into_iter().map(|pair| (old + pair.0, new + pair.1)));
+        (old, new) = (old_run.end, new_run.end);
+        matches.extend(old_run.zip(new_run));
+    }
+    Ok(matches)
+}
+
+/// Runs of lines that are the same on both sides but for the whitespace
+/// around them. A run of only blank lines or brackets is no evidence that its
+/// neighbours correspond, so it is left out.
+#[allow(clippy::type_complexity)]
+fn reindented_runs(
+    before: &[DisplayLine<'_>],
+    after: &[DisplayLine<'_>],
+    budget: &mut usize,
+    cancellation: &CancellationToken,
+) -> Result<Vec<(Range<usize>, Range<usize>)>, Cancelled> {
+    let bytes: usize = before.iter().chain(after).map(|line| line.text.len()).sum();
+    if bytes > *budget {
+        return Ok(Vec::new());
+    }
+    *budget -= bytes;
+    let mut input = InternedInput::default();
+    input.update_before(before.iter().map(|line| line.text.trim()));
+    input.update_after(after.iter().map(|line| line.text.trim()));
+    check_cancelled(cancellation)?;
+    let diff = Diff::compute(Algorithm::Histogram, &input);
+    check_cancelled(cancellation)?;
+    let mut runs = Vec::new();
+    let (mut old, mut new) = (0, 0);
+    let end = (before.len()..before.len(), after.len()..after.len());
+    let changes = diff.hunks().map(|hunk| {
+        (
+            hunk.before.start as usize..hunk.before.end as usize,
+            hunk.after.start as usize..hunk.after.end as usize,
+        )
+    });
+    for (old_change, new_change) in changes.chain([end]) {
+        let run = (old..old_change.start, new..new_change.start);
+        if before[run.0.clone()]
+            .iter()
+            .any(|line| line.text.contains(char::is_alphanumeric))
+        {
+            runs.push(run);
+        }
+        (old, new) = (old_change.end, new_change.end);
+    }
+    Ok(runs)
+}
+
+/// Find corresponding changed lines without using indentation or punctuation
+/// as evidence. A bounded weighted sequence alignment keeps matches monotonic,
+/// allowing leading insertions/deletions without shifting every intraline pair.
+/// Oversized or exhausted hunks conservatively remain whole-line changes.
+fn similar_lines(
+    before: &[DisplayLine<'_>],
+    after: &[DisplayLine<'_>],
+    budget: &mut usize,
+    cancellation: &CancellationToken,
+) -> Result<Vec<(usize, usize)>, Cancelled> {
     let columns = after.len() + 1;
-    let cells = (before.len() + 1).checked_mul(columns);
-    if before.is_empty() || after.is_empty() || cells.is_none_or(|cells| cells > 16_384) {
+    let cells = (before.len() + 1).saturating_mul(columns);
+    if before.is_empty() || after.is_empty() || cells > MAX_WEIGHED_PAIRS {
         return Ok(Vec::new());
     }
     let mut bytes = 0usize;
@@ -3215,7 +3297,6 @@ pub fn replacement_matches(
         words.push(line_words);
     }
     let (old_words, new_words) = words.split_at(before.len());
-    let cells = cells.expect("bounded matrix");
     let mut scores = vec![0u32; cells];
     let mut directions = vec![0u8; cells];
     for (old, old_words) in old_words.iter().enumerate() {
