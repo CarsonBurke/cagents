@@ -133,6 +133,8 @@ struct Pane {
     /// somewhere, a download answers it, or they go elsewhere or stop: a
     /// download at it is theirs, not a page's.
     asked_address: Option<String>,
+    /// When the person last dropped files on the page.
+    files_dropped: Option<Instant>,
     /// Download retries requested before CEF created `browser`, drained in
     /// [`created`] (or refused on close/retire/failure).
     pending_downloads: Vec<(u64, String)>,
@@ -282,6 +284,7 @@ impl Pane {
             last_download: None,
             download_asked: None,
             asked_address: None,
+            files_dropped: None,
             pending_asked_downloads: VecDeque::new(),
             pending_downloads: Vec::new(),
             fields: HashMap::new(),
@@ -689,6 +692,7 @@ pub fn handle(request: Option<Request>) {
         | Request::SetFocus { pane, .. }
         | Request::Pointer { pane, .. }
         | Request::Touch { pane, .. }
+        | Request::DropFiles { pane, .. }
         | Request::Wheel { pane, .. }
         | Request::Key { pane, .. }
         | Request::Ime { pane, .. }
@@ -717,6 +721,7 @@ pub fn handle(request: Option<Request>) {
         action: Touch::Press,
         ..
     }
+    | Request::DropFiles { pane, .. }
     | Request::Wheel { pane, .. }
     | Request::Key {
         pane,
@@ -1026,6 +1031,7 @@ pub fn handle(request: Option<Request>) {
             y,
             action,
         } => touch(pane, id, x, y, action),
+        Request::DropFiles { pane, x, y, paths } => drop_files(pane, x, y, &paths),
         Request::Wheel { pane, x, y, dx, dy } => wheel(pane, x, y, dx, dy),
         Request::Key {
             pane,
@@ -5211,6 +5217,65 @@ fn play_drag(pane: PaneId, steps: &[drag::Step]) {
         return;
     };
     apply_drag(pane, &dragging, steps);
+}
+
+/// Drops files of the person's on their page at `x`, `y` physical pixels,
+/// which gets them as from any drag: with their contents, once it takes the
+/// drop. An agent's page doesn't get them, even one the person took over, as
+/// the agent goes on reading it.
+fn drop_files(pane: PaneId, x: f32, y: f32, paths: &str) {
+    let Some((x, y)) = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        if state.profile.is_some() || state.hidden || state.closing || state.drag.is_some() {
+            return None;
+        }
+        state.files_dropped = Some(Instant::now());
+        Some(view_point(state, x, y))
+    }) else {
+        return;
+    };
+    let Some(mut data) = drag_data_create() else {
+        return;
+    };
+    for path in paths.split('\0').filter(|path| path.starts_with('/')) {
+        let name = path.trim_end_matches('/').rsplit('/').next();
+        data.add_file(
+            Some(&CefString::from(path)),
+            name.map(CefString::from).as_ref(),
+        );
+    }
+    let Some(browser) = browser_host(pane) else {
+        return;
+    };
+    let event = MouseEvent {
+        x: x.round() as i32,
+        y: y.round() as i32,
+        modifiers: 0,
+    };
+    let allowed = DragOperationsMask::from(sys::cef_drag_operations_mask_t::DRAG_OPERATION_COPY);
+    // The renderer hears these in order, and drops nothing where the page
+    // said that it takes nothing.
+    browser.drag_target_drag_enter(Some(&mut data), Some(&event), allowed);
+    browser.drag_target_drag_over(Some(&event), allowed);
+    browser.drag_target_drop(Some(&event));
+}
+
+/// How soon after a drop the page may be going to a file because of it.
+const DROP_OPENS: Duration = Duration::from_secs(2);
+
+/// Whether `pane` goes to `url` because a file was dropped where its page
+/// takes none, which Chromium answers by opening the file in place of the
+/// page. That would lose what the person was doing there to a near miss.
+pub fn replaced_by_drop(pane: PaneId, url: &str) -> bool {
+    url.starts_with("file:")
+        && with_host(|host| {
+            host.panes.get(&pane).is_some_and(|state| {
+                state
+                    .files_dropped
+                    .is_some_and(|dropped| dropped.elapsed() < DROP_OPENS)
+                    && state.asked_address.as_deref() != Some(url)
+            })
+        })
 }
 
 /// Tells the pane's own browser, and only it, what its drag did.

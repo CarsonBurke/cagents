@@ -60,6 +60,20 @@ pub(super) fn request(pane: PaneId, input: BrowserInput) -> Option<Request> {
                 TouchState::Cancel => wire::Touch::Cancel,
             },
         },
+        BrowserInput::DropFiles { point, paths } => {
+            // Chromium names files in Unicode, so it can't open one whose
+            // name isn't.
+            let paths: Vec<&str> = paths.iter().filter_map(|path| path.to_str()).collect();
+            if paths.is_empty() {
+                return None;
+            }
+            Request::DropFiles {
+                pane,
+                x: point.x as f32,
+                y: point.y as f32,
+                paths: paths.join("\0"),
+            }
+        }
         BrowserInput::Key {
             state,
             key,

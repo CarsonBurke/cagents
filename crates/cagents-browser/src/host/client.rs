@@ -720,7 +720,10 @@ wrap_request_handler! {
                 return i32::from(url != "about:blank");
             }
             if !self.pane.1 {
-                return 0;
+                let url = request
+                    .map(|request| CefString::from(&request.url()).to_string())
+                    .unwrap_or_default();
+                return i32::from(host::replaced_by_drop(self.pane.0, &url));
             }
             let main = frame.as_ref().is_none_or(|frame| frame.is_main() == 1);
             let parent = frame
