@@ -211,6 +211,11 @@ impl RepositoryFile {
     /// belongs to the range that produced the file list, and the card's list
     /// comes from the working tree, so nothing is invented here.
     fn previous_path(&self, basis: &DiffBasis) -> Option<PathBuf> {
+        self.old_path(basis).map(|old| old.path().to_owned())
+    }
+
+    /// [`Self::previous_path`], with whether it was renamed or copied.
+    fn old_path(&self, basis: &DiffBasis) -> Option<&OldPath> {
         match basis {
             DiffBasis::HeadToIndex => self.staged_old_path.as_ref(),
             DiffBasis::IndexToWorktree => self.unstaged_old_path.as_ref(),
@@ -219,7 +224,6 @@ impl RepositoryFile {
             | DiffBasis::PullRequest { .. }
             | DiffBasis::PullRequestSince { .. } => None,
         }
-        .map(|old| old.path().to_owned())
     }
 }
 
