@@ -1527,7 +1527,7 @@ impl Cagents {
                     .is_some_and(|blocked| blocked.source == source)
                     && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
                 {
-                    let text = runtime.unsent_text();
+                    let text = runtime.unsent_drafts_text();
                     if !text.trim().is_empty() {
                         text_copy::invalidate();
                         self.status =

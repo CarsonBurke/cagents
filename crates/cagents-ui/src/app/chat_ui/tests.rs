@@ -459,7 +459,9 @@ fn permission_retry_promotes_recalled_text_for_navigation_and_persistence() {
         assert_eq!(runtime.attachments.len(), 1);
         assert!(runtime.commands.is_idle());
         assert!(runtime.followups.is_empty());
-        assert_eq!(app.persistent_workspace().chat_drafts[&card], prepared);
+        // The draft that waits is saved ahead of it.
+        let unsent = format!("original unsent draft\n{prepared}");
+        assert_eq!(app.persistent_workspace().chat_drafts[&card], unsent);
 
         // Up brings the original draft back, and Down the prepared retry.
         drop(app.handle_chat_ui(Action::HistoryNewer(target)));
@@ -474,11 +476,11 @@ fn permission_retry_promotes_recalled_text_for_navigation_and_persistence() {
 
         let session = chat_runtime(&app, card).session.clone();
         app.chat_forget(card);
-        assert_eq!(app.chat_ui.drafts[&card], prepared);
+        assert_eq!(app.chat_ui.drafts[&card], unsent);
         let saved = app.persistent_workspace();
         app.chat_ui = State::with_drafts(saved.chat_drafts.clone());
         drop(app.open_chat_draft(card, session));
-        assert_eq!(chat_runtime(&app, card).composer.text(), prepared);
+        assert_eq!(chat_runtime(&app, card).composer.text(), unsent);
     }
 }
 
@@ -15153,12 +15155,14 @@ fn appended_provider_draft_leaves_history_and_persists_the_visible_text() {
     assert_eq!(runtime.composer.text(), expected);
     assert_eq!(runtime.unsent_text(), expected);
     assert!(!runtime.history.is_browsing());
-    assert_eq!(app.persistent_workspace().chat_drafts[&card], expected);
+    let unsent = format!("original unsent draft\n{expected}");
+    assert_eq!(runtime.unsent_drafts_text(), unsent);
+    assert_eq!(app.persistent_workspace().chat_drafts[&card], unsent);
 
     drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
     assert_eq!(chat_runtime(&app, card).composer.text(), expected);
     app.chat_forget(card);
-    assert_eq!(app.chat_ui.drafts[&card], expected);
+    assert_eq!(app.chat_ui.drafts[&card], unsent);
 }
 
 #[test]
@@ -15199,7 +15203,10 @@ fn dropped_mentions_restart_completion_and_promote_the_recalled_prompt() {
         "the dropped mention already requested a listing"
     );
     assert!(!runtime.history.is_browsing());
-    assert_eq!(app.persistent_workspace().chat_drafts[&card], "@src");
+    assert_eq!(
+        app.persistent_workspace().chat_drafts[&card],
+        "original unsent draft\n@src"
+    );
 }
 
 /// What a drop leaves out is said at the composer it was dropped on, not

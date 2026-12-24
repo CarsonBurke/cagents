@@ -220,6 +220,20 @@ impl Runtime {
         self.unsent_composer().text()
     }
 
+    /// Everything written here and not sent: the drafts that wait, oldest
+    /// first, then the current one.
+    pub(super) fn unsent_drafts_text(&self) -> String {
+        let draft = self.unsent_text();
+        self.history
+            .set_aside()
+            .iter()
+            .map(|waiting| waiting.text.as_str())
+            .chain([draft.as_str()])
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub(super) fn unsent_attachments(&self) -> &[Attachment] {
         self.history
             .draft()
