@@ -113,9 +113,21 @@ fn note(app: &Cagents, card: CardId) -> &str {
 #[test]
 fn a_new_chat_names_its_project_and_device_until_it_starts() {
     let Fixture { mut app, card, .. } = new_chat();
+    app.settings.show_status_bar = true;
     let scope = app.new_chat_scope(chat_runtime(&app, card)).unwrap();
     assert_eq!(scope.project.as_deref(), Some("acme-api"));
     assert!(scope.local);
+    // This computer is the only one, so there is nothing to choose, and the
+    // status bar connects another.
+    assert_eq!(scope.device, None);
+    assert!(scope.adds);
+    app.settings.show_status_bar = false;
+    let scope = app.new_chat_scope(chat_runtime(&app, card)).unwrap();
+    assert_eq!(scope.device.as_deref(), Some("This computer"));
+    app.settings.show_status_bar = true;
+    app.device_ui.devices.push("build".into());
+    let scope = app.new_chat_scope(chat_runtime(&app, card)).unwrap();
+    assert_eq!(scope.device.as_deref(), Some("This computer"));
 
     // Its first message, which waits here for the daemon to take the
     // channel, settles both.

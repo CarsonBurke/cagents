@@ -90,8 +90,8 @@ are listed there too, if there are any.
   Channels have their own sidebar rows and panes. A channel holds the chats
   opened while it was selected, and its row shows how many when there is more
   than one.
-- A new chat names its **project** and **device** above the message, and either
-  can change until the first message is sent. Choosing a project moves the chat
+- A new chat names its **project** above the message, and its **device** once
+  there is more than one. Either can change until the first message is sent. Choosing a project moves the chat
   to a channel there with its message, model and permissions; **Open
   folder…** adds a project and moves the chat to it. Choosing a device opens the
   chat in [that device's window](devices.md#starting-a-chat-on-another-device).
