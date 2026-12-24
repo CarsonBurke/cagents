@@ -88,6 +88,7 @@ pub enum Capability {
     PresentNotices,
     ShowDeviceNotices,
     AttendedSide,
+    WorktreeCreation,
     EndCodexForChat,
 }
 
@@ -168,6 +169,7 @@ impl Capability {
         Self::PresentNotices,
         Self::ShowDeviceNotices,
         Self::AttendedSide,
+        Self::WorktreeCreation,
         Self::EndCodexForChat,
     ];
 
@@ -250,6 +252,7 @@ impl Capability {
             Self::PresentNotices => "notifications.presenter.v1",
             Self::ShowDeviceNotices => "notifications.device.v1",
             Self::AttendedSide => "notifications.attended.v1",
+            Self::WorktreeCreation => "device.worktree.creation.v1",
             Self::EndCodexForChat => "terminal.end_codex_for_chat.v1",
         }
     }

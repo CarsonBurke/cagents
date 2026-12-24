@@ -933,9 +933,8 @@ scripts/native-evidence cli --device fixture-device project open '{fixture}/devi
 ```
 
 Choose the device from the window's device menu, then open the pull request
-from the project as above. A device window can't check one out yet, so
-**Check out pull request** is disabled and the pane says to run
-`gh pr checkout` on the device instead.
+from the project as above. **Check out pull request** makes its worktree in
+the device's home.
 
 ## A delayed automation pane open
 

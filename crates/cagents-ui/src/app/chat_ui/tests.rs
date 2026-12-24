@@ -6814,6 +6814,48 @@ fn a_message_sent_from_a_subagent_leaves_its_transcript_in_place() {
     assert_eq!(runtime.scroll_memory.edge(None), Some(scroll::Edge::Latest));
 }
 
+/// Choosing a Find match outside the loaded part, or scrolling far back,
+/// moves the window. More items follow it there, and its newest item is one
+/// not shown before once it is back at the end, though nothing arrived.
+#[test]
+fn moving_the_window_through_an_idle_chat_is_not_new_activity() {
+    let (mut app, card, target, handle) = history_app();
+    let show = |app: &mut Cagents, first: u64, after: u64| {
+        publish(app, target, &handle, |snapshot| {
+            snapshot.has_earlier = first > 0;
+            snapshot.has_later = after > 0;
+            snapshot.history = chat::HistoryExtent {
+                before: first,
+                after,
+                unfetched: Some(0),
+            };
+            snapshot.items = (first..first + 3)
+                .map(|index| presentation_text(&format!("step-{index}"), "Ran 2 commands"))
+                .collect();
+        });
+    };
+    show(&mut app, 200, 0);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.scroll = view::Scroll::new(200.0, 1000.0, 400.0);
+    runtime.unseen_activity = false;
+    drop(app.chat_send(target, Command::Seek { index: 51 }, false));
+    assert!(chat_runtime(&app, card).window_held);
+
+    show(&mut app, 50, 150);
+    assert!(!chat_runtime(&app, card).unseen_activity, "moved back");
+    show(&mut app, 200, 0);
+    assert!(
+        !chat_runtime(&app, card).unseen_activity,
+        "moved to the end"
+    );
+    show(&mut app, 50, 150);
+    show(&mut app, 50, 151);
+    assert!(
+        chat_runtime(&app, card).unseen_activity,
+        "an item arriving after a window that stays put is new"
+    );
+}
+
 #[test]
 fn history_bottom_does_not_mark_unloaded_latest_activity_seen() {
     let (mut app, card, target, _) = history_app();
