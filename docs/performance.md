@@ -559,8 +559,8 @@ uses the production 8 MiB archive budget. Terminal/history setup is outside
 timing, and each timed sample includes result creation and disposal. They do
 not measure UI latency or compositor presentation.
 
-Misses scan all retained rows. Dense hits stop at the 10,001st match, returning
-10,000 results with the truncation flag; they do not scan the entire fixture.
+Misses and hits both scan all retained rows. Past 10,000 matches the newest are
+kept and the results carry the truncation flag.
 Both live and completed cases print their actual retained row counts and assert
 minimum fixture sizes and expected results. Compare each workload against its
 own baseline, since the archive budget can retain fewer rows than live history.
@@ -578,6 +578,9 @@ These are pooled medians on a shared host, not performance budgets. The fixture
 retained 7,132 live rows and 6,317 completed rows. Raw samples and build facts
 are in [terminal-search-reference.json](../fixtures/terminal-search-reference.json).
 
+These capped-hit samples predate keeping the newest matches: their scans
+stopped at the 10,001st, so today's take longer.
+
 | Workload | Before | After | Speedup |
 | --- | --- | --- | --- |
 | Live history, miss | 11.49 ms | 4.26 ms | 2.70× |
@@ -589,9 +592,9 @@ are in [terminal-search-reference.json](../fixtures/terminal-search-reference.js
 | Matcher wrapped repetitive prefix, miss | 652.23 ms | 47.30 ms | 13.79× |
 | Matcher Unicode, capped hits | 4.05 ms | 1.89 ms | 2.14× |
 
-Matcher misses process 40,000 rows; matcher dense hits process about 2,501
-rows before reaching the result limit. Each live/completed capped-hit workload
-processes about 5,001 rows. The baseline uses the original matcher and live
+Matcher misses process 40,000 rows; in these samples matcher dense hits processed
+about 2,501 rows before reaching the result limit, and each live/completed
+capped-hit workload about 5,001 rows. The baseline uses the original matcher and live
 ASCII ingestion with the same benchmark fixtures; its bulk-append benchmark
 helper delegates to the original character-by-character implementation.
 The two additional Unicode-miss guard workloads have optimized samples only
