@@ -1340,13 +1340,52 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let mut commits = invalid_output(parsed, output)?;
         let more_commits = commits.len() > WORK_RANGE_COMMITS;
         commits.truncate(WORK_RANGE_COMMITS);
+        let earlier_commits = if more_commits {
+            self.earlier_commits(worktree, &base, &head, cancellation)
+        } else {
+            None
+        };
         Ok(Some(WorkRange {
             head,
             merge_base,
             entries,
             commits,
             more_commits,
+            earlier_commits,
         }))
+    }
+
+    /// How many commits a [`WorkRange`] of `base..head` has beyond those it
+    /// lists; `None` past [`WORK_RANGE_COUNTED`], or when Git doesn't say.
+    fn earlier_commits(
+        &self,
+        worktree: &Path,
+        base: &Oid,
+        head: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Option<u32> {
+        let command = self
+            .git_literal_read(
+                worktree,
+                [
+                    "rev-list".to_owned(),
+                    "--count".to_owned(),
+                    "--no-merges".to_owned(),
+                    format!("--max-count={}", WORK_RANGE_COUNTED + 1),
+                    format!("{base}..{head}"),
+                ],
+            )
+            .env("GIT_NO_LAZY_FETCH", "1");
+        let output = self.run_checked(&command, cancellation).ok()?;
+        let counted: usize = std::str::from_utf8(&output.stdout)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        if counted > WORK_RANGE_COUNTED {
+            return None;
+        }
+        u32::try_from(counted.checked_sub(WORK_RANGE_COMMITS)?).ok()
     }
 
     /// Where the history of two commits parted, if they have any in common.
@@ -2682,11 +2721,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 if let Some(submodules) =
                     push_refused_for_submodules(&output.stdout, &output.stderr, &refspec)
                 {
-                    return Ok(rejected(format!(
-                        "No remote has the commits these submodules are at: {}. \
-                         Push them there first",
-                        submodules.join(", ")
-                    )));
+                    return Ok(rejected(submodules_unpushed(&submodules)));
                 }
                 unattempted = !push_may_have_sent(
                     &output.stdout,

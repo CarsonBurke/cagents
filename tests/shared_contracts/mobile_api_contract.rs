@@ -2434,6 +2434,29 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                             preview: Vec::new(),
                         }],
                         more_files: 40,
+                        more_uncommitted: None,
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok changes with more not committed",
+            server(ServerLine::Ok {
+                id: 73,
+                reply: Reply {
+                    changes: Some(Box::new(WorkChanges {
+                        uncommitted: vec![FileChange {
+                            path: "notes.md".into(),
+                            change: ChangeKind::Added,
+                            from: None,
+                            added_lines: 2,
+                            removed_lines: 0,
+                            preview: Vec::new(),
+                        }],
+                        more_files: 243,
+                        more_uncommitted: Some(203),
+                        ..Default::default()
                     })),
                     ..Default::default()
                 },
@@ -2706,6 +2729,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 at: 1700000000000,
                             }],
                             more_commits: true,
+                            earlier_commits: None,
                             remote: "origin".into(),
                             address: "github.com/acme/shop".into(),
                             remote_branch: "invoice-totals".into(),
@@ -2755,6 +2779,35 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 more_files: 1200,
                             }),
                             ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok work next with a long push",
+            server(ServerLine::Ok {
+                id: 80,
+                reply: Reply {
+                    next: Some(Box::new(WorkNext {
+                        push: Some(PushOffer {
+                            seen: "1f0c6b7e5a109d2a".into(),
+                            branch: "invoice-totals".into(),
+                            commits: vec![WorkCommit {
+                                id: "b".repeat(40),
+                                subject: "Total invoices by currency".into(),
+                                body: String::new(),
+                                author: "Ada".into(),
+                                at: 1700000000000,
+                            }],
+                            more_commits: true,
+                            earlier_commits: Some(12),
+                            remote: "fork".into(),
+                            address: "github.com/ada/shop".into(),
+                            remote_branch: "invoice-totals".into(),
+                            creates: true,
                         }),
                         ..Default::default()
                     })),

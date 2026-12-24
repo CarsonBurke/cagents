@@ -702,6 +702,9 @@ class RecordedMessagesTest {
         assertEquals("src/sum.rs" to "src/totals.rs", renamed.from to renamed.path)
         assertEquals("notes.md", changes.uncommitted.single().path)
         assertEquals(40, changes.moreFiles)
+        assertNull(changes.moreUncommitted)
+        val many = assertNotNull(assertIs<ServerLine.Ok>(server("ok changes with more not committed")).changes)
+        assertEquals(243 to 203, many.moreFiles to many.moreUncommitted)
         assertEquals(WorkChanges(), assertIs<ServerLine.Ok>(server("ok changes with none")).changes)
 
         val note = assertNotNull(assertIs<ServerLine.Ok>(server("ok page note")).page)
@@ -731,6 +734,8 @@ class RecordedMessagesTest {
         val push = assertNotNull(next.push)
         assertEquals("Total invoices by currency", push.commits.single().subject)
         assertTrue(push.moreCommits && push.creates)
+        assertNull(push.earlierCommits)
+        assertEquals(12, assertIs<ServerLine.Ok>(server("ok work next with a long push")).next?.push?.earlierCommits)
         assertEquals(listOf("origin", "github.com/acme/shop", "invoice-totals"), listOf(push.remote, push.address, push.remoteBranch))
         assertEquals(
             PullRequestOffer("6b7e5a109d2a1f0c", "github.com/acme/shop", "main", "invoice-totals", "Total invoices by currency", "Adding them as one was wrong."),
