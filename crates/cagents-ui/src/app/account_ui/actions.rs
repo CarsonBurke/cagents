@@ -84,7 +84,7 @@ impl Cagents {
         let omp = Account::system(Provider::Omp);
         if !choices.iter().any(|choice| choice.id == omp.id()) {
             choices.push(crate::automation_ui::AccountChoice {
-                label: "Omp (provider-managed login)".into(),
+                label: "Oh My Pi (its own sign-in)".into(),
                 provider: Provider::Omp,
                 id: omp.id(),
             });

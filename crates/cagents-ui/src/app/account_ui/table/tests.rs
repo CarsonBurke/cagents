@@ -2257,7 +2257,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         assert!(shown.contains(&unavailable), "width {width}: {shown:?}");
         assert!(
             !shown.iter().any(|text| text.contains("History starts now")
-                || text.contains("Not enough history")
+                || text.contains("No pace yet")
                 || text.contains("too soon to tell")
                 || text.contains("Weekly forecast")),
             "width {width}: {shown:?}"
@@ -2337,7 +2337,13 @@ fn usage_history_shows_by_default_until_hidden() {
     app.account_ui.forecasts = Arc::new(forecasts);
     let shows = |app: &Cagents, provider| {
         let (_, layout) = table_layout(&app.account_ui, 1_400.0);
-        rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER)
+        let texts = rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER);
+        // What the chart waits for is said in its place, and nowhere else.
+        assert!(
+            !texts.iter().any(|text| text.contains("No pace yet")),
+            "{texts:?}"
+        );
+        texts
             .iter()
             .any(|text| text.contains("Nothing to chart from the last"))
     };

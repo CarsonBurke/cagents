@@ -592,6 +592,8 @@ impl Cagents {
                     chat::Intent::Restore
                         | chat::Intent::RestoreExisting
                         | chat::Intent::RetryStart
+                        // A saved chat starts its provider this way.
+                        | chat::Intent::Start
                 ) && snapshot.read_only_reason.is_none()
                     && (!snapshot.exited || snapshot.provider_parked)
                     && session.launch.session_id == attempt.session.launch.session_id;
