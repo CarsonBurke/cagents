@@ -876,10 +876,12 @@ pub(crate) fn decode_svg_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Strin
             return Err("This SVG uses embedded resources or effects that exceed the safe native preview contract. Open it externally to view the full image.".into());
         }
     }
-    let ids: std::collections::HashMap<_, _> = xml
-        .descendants()
-        .filter_map(|node| node.attribute("id").map(|id| (id, node)))
-        .collect();
+    let mut ids = std::collections::HashMap::new();
+    for node in xml.descendants() {
+        if let Some(id) = svg_attribute(node, None, "id") {
+            ids.entry(id).or_insert(node);
+        }
+    }
     check_svg_expansion(
         xml.root_element(),
         &ids,
@@ -1059,6 +1061,24 @@ impl PdfZoom {
     }
 }
 
+/// The attribute called `name` in exactly that `namespace`. `Node::attribute`
+/// takes a bare name in any namespace, which isn't the one usvg reads.
+fn svg_attribute<'a>(
+    node: roxmltree::Node<'a, '_>,
+    namespace: Option<&str>,
+    name: &str,
+) -> Option<&'a str> {
+    node.attributes()
+        .find(|attribute| attribute.name() == name && attribute.namespace() == namespace)
+        .map(|attribute| attribute.value())
+}
+
+/// What `node` links to, as usvg resolves it: an `xlink:href` goes first.
+fn svg_link<'a>(node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
+    svg_attribute(node, Some("http://www.w3.org/1999/xlink"), "href")
+        .or_else(|| svg_attribute(node, None, "href"))
+}
+
 fn check_svg_expansion<'a, 'input>(
     node: roxmltree::Node<'a, 'input>,
     ids: &std::collections::HashMap<&'a str, roxmltree::Node<'a, 'input>>,
@@ -1076,11 +1096,7 @@ fn check_svg_expansion<'a, 'input>(
         .checked_sub(node.range().len())
         .ok_or_else(|| "SVG references exceed the safe preview expansion limit.".to_string())?;
     if node.has_tag_name("use") {
-        let href = node
-            .attributes()
-            .find(|attribute| attribute.name() == "href")
-            .map(|attribute| attribute.value())
-            .unwrap_or("");
+        let href = svg_link(node).unwrap_or("");
         if let Some(id) = href.strip_prefix('#') {
             if let Some(target) = ids.get(id) {
                 check_svg_expansion(*target, ids, depth + 1, remaining, remaining_bytes)?;
@@ -1115,11 +1131,13 @@ fn check_svg_clip_paths<'a, 'input>(
     };
     // A `use` can bring in a clipped shape from outside the clip path.
     let brings_clipped = |node: roxmltree::Node<'_, '_>| {
-        node.attributes()
-            .filter(|attribute| attribute.name() == "href")
-            .filter_map(|attribute| ids.get(attribute.value().strip_prefix('#')?))
-            .flat_map(|target| target.descendants())
-            .any(|node| clipped(node) || node.has_tag_name("use"))
+        svg_link(node)
+            .and_then(|link| ids.get(link.strip_prefix('#')?))
+            .is_some_and(|target| {
+                target
+                    .descendants()
+                    .any(|node| clipped(node) || node.has_tag_name("use"))
+            })
     };
     let linked = xml
         .descendants()
