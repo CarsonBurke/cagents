@@ -24,9 +24,12 @@ pub(in crate::host) use reconciliation::{
     reconcile_previous_boot_history, reconcile_retired_actors, reconcile_startup_losses,
     retained_runs,
 };
+use startup::settle_killed_startup;
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use startup::startup_install_fixture;
-pub(super) use startup::{ClosedStartup, OwnedCodexStartup, local_startup_conflicts};
+pub(super) use startup::{
+    ClosedStartup, OwnedCodexStartup, local_startup_conflicts, release_ended_startup,
+};
 pub(in crate::host) use startup::{
     Startup, cancel_startups_for_exit, reconcile_startup_cleanup, settle_startups_for_exit,
     startups_settled_for_exit,
@@ -994,6 +997,10 @@ pub(super) fn reconcile_startup_for_start(
             .map_err(|error| SetupError::Unavailable(error.message))?;
         (pending, cleanup)
     };
+    if settle_killed_startup(host, &pending.context).map_err(SetupError::Unavailable)? {
+        forget_startup(host, &pending.source, &pending.context);
+        return Ok(ReconciledStartup::Released);
+    }
     let outcome = prove_startup_cleanup(host, &pending.context).map_err(SetupError::Unavailable)?;
     if pending.owned_codex.is_some() && outcome == chat::protocol::LaunchOutcome::TeardownProved {
         // The original receipt may already be consumed. Leave its proof

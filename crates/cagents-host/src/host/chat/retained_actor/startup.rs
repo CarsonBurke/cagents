@@ -191,7 +191,10 @@ pub(super) fn settle_startup_for_exit(
     };
 
     startup.context.request_startup_cancel();
-    if matches!(phase, ExitStartup::Waiting)
+    let killed =
+        matches!(phase, ExitStartup::Waiting) && settle_killed_startup(host, &startup.context)?;
+    if !killed
+        && matches!(phase, ExitStartup::Waiting)
         && let Some(identity) = startup.context.retained_startup_identity()
         && !clear_uninstalled_startup(host, &startup.context)?
     {
@@ -219,7 +222,9 @@ pub(super) fn settle_startup_for_exit(
         )?;
         *phase = ExitStartup::Retired;
     }
-    let settled = if matches!(phase, ExitStartup::Retired) {
+    let settled = if killed {
+        true
+    } else if matches!(phase, ExitStartup::Retired) {
         startup.context.startup_reaped()
     } else {
         startup.context.settle_cancelled_startup(false)
@@ -262,6 +267,77 @@ pub(super) fn clear_uninstalled_startup(
         .unwrap_or_else(|p| p.into_inner())
         .forget_uninstalled_native_actor(&identity, &source)?;
     Ok(true)
+}
+
+/// Settles a startup whose helper was killed before it could say how it ended.
+/// Nothing more will report that, so without this it would hold its
+/// conversation until the daemon ends. The helper's census entry stays pending
+/// until its installation is recorded, which precedes any input, so once
+/// neither it nor its provider runs there is nothing of it to retire.
+///
+/// The caller holds the conversation's reservation. False when this startup
+/// ended otherwise, was recorded as installed, or something of it still runs.
+pub(super) fn settle_killed_startup(
+    host: &SharedHost,
+    context: &chat::protocol::ExecutionContext,
+) -> Result<bool, String> {
+    if !context.startup_reaped() || context.startup_ended_uninstalled() {
+        return Ok(false);
+    }
+    let (Some(identity), Some(source)) = (
+        context.retained_startup_identity(),
+        context.startup_census_source(),
+    ) else {
+        return Ok(false);
+    };
+    let registry = crate::host::agent_execution::registry(host)?;
+    let pending = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .native_actor_ownership(identity.instance)?
+        .is_some_and(|ownership| ownership.is_pending());
+    if !pending {
+        return Ok(false);
+    }
+    let proof = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .proof()
+        .clone();
+    if !Handle::inspect_abandoned_actor(&identity.record, &proof)? {
+        return Ok(false);
+    }
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .forget_uninstalled_native_actor(&identity, &source)?;
+    Ok(true)
+}
+
+/// Releases a conversation from a start whose helper ended or was killed
+/// before its installation, for a Resume or a Close of it. The caller holds
+/// the conversation's reservation.
+pub(in crate::host::chat) fn release_ended_startup(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Result<(), String> {
+    let pending = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .native_actor_startups
+            .get(&id)
+            .filter(|pending| {
+                !pending.local && pending.failed_close.is_none() && !state.chats.contains_key(&id)
+            })
+            .cloned()
+    };
+    if let Some(pending) = pending
+        && (settle_killed_startup(host, &pending.context)?
+            || clear_uninstalled_startup(host, &pending.context)?)
+    {
+        forget_startup(host, &pending.source, &pending.context);
+    }
+    Ok(())
 }
 
 pub(in crate::host) fn reconcile_startup_cleanup(
