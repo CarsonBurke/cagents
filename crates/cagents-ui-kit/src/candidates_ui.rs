@@ -875,7 +875,7 @@ impl State {
     }
 
     /// Shows `read` as read at once. The daemon's own account of it follows.
-    fn take_read(&mut self, read: &Read) {
+    pub fn take_read(&mut self, read: &Read) {
         if let Some(looks) = &mut self.looks {
             let read = read.items.iter().cloned();
             looks.extend(read.map(|(item, look)| (item, Some(look))));
