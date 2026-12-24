@@ -2517,7 +2517,7 @@ fn shortcut_input<'a>(
             let mut remaining = chords.clone();
             remaining.remove(index);
             let keys = interaction::KeyChord::new(chord.as_str());
-            let name = format!("Remove {keys} shortcut for {label}");
+            let tip = format!("Remove {keys} shortcut for {label}");
             let control = widget::button::custom(
                 widget::container(
                     widget::row::with_children(vec![
@@ -2531,7 +2531,7 @@ fn shortcut_input<'a>(
                 )
                 .center_y(Length::Fill),
             )
-            .name(name.clone())
+            .name(format!("Remove {} shortcut for {label}", keys.spoken()))
             .class(ui_controls::button::quiet_class())
             .padding([0.0, space::S])
             .height(design::DENSE_ROW_HEIGHT)
@@ -2539,7 +2539,8 @@ fn shortcut_input<'a>(
                 field,
                 value: settings::format_chords(&remaining),
             });
-            interaction::tooltip(control, name)
+            // The name says the same, with the keys as words.
+            interaction::tooltip_described(control, tip, "")
         })
         .collect();
     // Record, Reset and Source end the row as one unit: they never part
@@ -3415,12 +3416,18 @@ mod keyboard_table_tests {
     #[test]
     fn shortcut_chips_name_the_chord_they_remove() {
         let controls = announced(SettingsCategory::Keyboard, "", DictationSettings::default());
+        let chips: Vec<&Announced> = controls
+            .iter()
+            .filter(|control| {
+                control.name.starts_with("Remove ") && control.name.contains(" shortcut for ")
+            })
+            .collect();
+        assert!(!chips.is_empty(), "{controls:#?}");
+        // The chord is said in words, and only once.
         assert!(
-            controls
+            chips
                 .iter()
-                .any(|control| control.name.starts_with("Remove ")
-                    && control.name.contains(" shortcut for ")
-                    && control.enabled),
+                .all(|chip| chip.enabled && chip.description.is_none() && !chip.name.contains('+')),
             "{controls:#?}"
         );
     }

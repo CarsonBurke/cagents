@@ -61,7 +61,7 @@ impl<'a> TipBody<'a> {
 
     /// What the tooltip says beyond its title, for a control whose
     /// accessible name is the title: its shortcut, rows and notes, one to a
-    /// line. `None` when the title is all it says.
+    /// line and shortcuts in words. `None` when the title is all it says.
     pub fn description(&self) -> Option<String> {
         let Self::Rich(tip) = self else {
             return None;
@@ -69,8 +69,8 @@ impl<'a> TipBody<'a> {
         let lines: Vec<String> = tip
             .shortcut
             .iter()
-            .map(|chord| format!("Shortcut: {}", chord.label()))
-            .chain(tip.rows.iter().map(TipRow::plain))
+            .map(|chord| format!("Shortcut: {}", chord.spoken()))
+            .chain(tip.rows.iter().map(TipRow::spoken))
             .chain(tip.notes.iter().map(|(text, _)| text.to_string()))
             .collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
@@ -353,10 +353,23 @@ impl<'a> TipRow<'a> {
     }
 
     fn plain(&self) -> String {
+        self.line(self.value())
+    }
+
+    /// The row as a screen reader says it: [`plain`](Self::plain), but a
+    /// chord in words.
+    fn spoken(&self) -> String {
+        self.line(match &self.value {
+            TipValue::Text(text) => Cow::Borrowed(text),
+            TipValue::Shortcut(chord) => chord.spoken(),
+        })
+    }
+
+    fn line(&self, value: Cow<'_, str>) -> String {
         let mut line = if self.label.is_empty() {
-            self.value().into_owned()
+            value.into_owned()
         } else {
-            format!("{}: {}", self.label, self.value())
+            format!("{}: {value}", self.label)
         };
         if let Some(detail) = &self.detail {
             line.push_str(", ");
@@ -781,11 +794,16 @@ mod tests {
         let tip = TipBody::from(
             RichTip::new("Toggle inspector")
                 .shortcut("Alt+I")
+                .row(TipRow::shortcut("Every pane", "Alt+Shift+I"))
                 .error("Last check failed"),
         );
         assert_eq!(
             tip.description().as_deref(),
-            Some("Shortcut: Alt+I\nLast check failed")
+            Some(if cfg!(target_os = "macos") {
+                "Shortcut: Option I\nEvery pane: Option Shift I\nLast check failed"
+            } else {
+                "Shortcut: Alt I\nEvery pane: Alt Shift I\nLast check failed"
+            })
         );
         assert_eq!(TipBody::from(RichTip::new("Settings")).description(), None);
         assert_eq!(TipBody::from("Settings").description(), None);

@@ -4242,13 +4242,15 @@ pub(super) fn channel_view(
             inert,
         ));
     let action = row_quick_delete(
-        crate::interaction::tooltip(
+        crate::interaction::tooltip_described(
             action,
             rail_tooltip(
                 &with_new_slot_hint(Cow::Borrowed(&channel.tooltip), new_slot),
                 deletion,
                 compact,
             ),
+            // The name says all the tip does; so for a pane's row too.
+            "",
         ),
         &channel.delete_name,
         gated(
@@ -4465,7 +4467,7 @@ pub(super) fn card_view(
         ));
     RowInteraction::selectable(
         grid.mount(card_context_controls(
-            crate::interaction::tooltip(control, tip),
+            crate::interaction::tooltip_described(control, tip, ""),
             card.id,
             modal_open,
             unfinished.is_some_and(|left| left.settles),
@@ -4713,7 +4715,7 @@ fn in_progress_row(
         .on_press_maybe(gated(action, modal_open));
     let tip = format!("{title} · {place}\n{news}");
     let tip = with_new_slot_hint(Cow::Owned(tip), nav.opens_in_new_slot(row.row())).into_owned();
-    let control = grid.mount(crate::interaction::tooltip(control, tip));
+    let control = grid.mount(crate::interaction::tooltip_described(control, tip, ""));
     let control = match row.item {
         InProgressItem::Channel(channel) => channel_context_controls(
             control,
@@ -5285,7 +5287,11 @@ pub(super) fn worktree_view(
             tooltip.push_str(&line);
         }
     }
-    let action = crate::interaction::tooltip(action, rail_tooltip(&tooltip, deletion, compact));
+    let action = crate::interaction::tooltip_described(
+        action,
+        rail_tooltip(&tooltip, deletion, compact),
+        chrome.description.to_string(),
+    );
     let action = if quick_delete {
         row_quick_delete(
             action,

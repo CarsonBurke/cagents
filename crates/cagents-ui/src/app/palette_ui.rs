@@ -3084,7 +3084,22 @@ impl Cagents {
         ])
         .spacing(design::list::GAP)
         .align_y(Alignment::Center);
-        let button: Element<'_, Message> =
+        // A reader going through the results hears only the options, not the
+        // key caps drawn in them.
+        let shortcut = match &entry.detail {
+            Detail::Shortcut { chords, .. } if hold.is_none() && !chords.is_empty() => {
+                Some(format!(
+                    "Shortcut: {}",
+                    crate::interaction::spoken_chords(
+                        chords
+                            .iter()
+                            .map(|chord| crate::interaction::KeyChord::new(chord.as_str()))
+                    )
+                ))
+            }
+            _ => None,
+        };
+        let mut button =
             widget::button::custom(
                 widget::container(row)
                     .height(Length::Fill)
@@ -3102,8 +3117,10 @@ impl Cagents {
             .height(ROW_HEIGHT)
             .on_press_maybe(hold.is_none().then(|| {
                 Message::Palette(Action::Run(MessageBox(Box::new(entry.message.clone()))))
-            }))
-            .into();
+            }));
+        if let Some(shortcut) = shortcut {
+            button = button.description(shortcut);
+        }
         // Shift+Enter on a row an assistive technology focused edits its
         // saved command, as it does from the field.
         let edit = match &entry.message {

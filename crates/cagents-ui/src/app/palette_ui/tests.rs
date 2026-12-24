@@ -2043,6 +2043,93 @@ fn palette_row_accessibility_keeps_actionable_full_labels_after_target_reset() {
     assert_button(&after, replacement, "Held new agent");
 }
 
+/// A screen reader goes through the open palette as it is drawn: the field,
+/// the results, then the keys that act on them, each as one phrase. A result
+/// says the shortcut its key caps show.
+#[test]
+fn the_palette_reads_in_the_order_it_is_drawn() {
+    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::{Size, mouse};
+    use iced_accessibility::{
+        A11yId,
+        accesskit::{Node, NodeId, Role},
+    };
+
+    let (mut app, _, _) = inactive_palette_pane(false);
+    drop(app.update_palette(Action::Open));
+    drop(app.update_palette(Action::Query(">inspector".into())));
+    let (label, chords) = app
+        .palette
+        .results()
+        .find_map(|entry| match &entry.detail {
+            Detail::Shortcut { chords, .. } if !chords.is_empty() => {
+                Some((entry.label.clone(), chords.clone()))
+            }
+            _ => None,
+        })
+        .expect("showing the inspector has a shortcut");
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = app.palette_surface().unwrap();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(1000.0, 1600.0)),
+    );
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let tops: Vec<NodeId> = accessible
+        .root()
+        .iter()
+        .map(|node| node.id().clone().into())
+        .collect();
+    let nodes: Vec<(NodeId, Node)> = accessible.into();
+    fn read<'a>(nodes: &'a [(NodeId, Node)], id: NodeId, heard: &mut Vec<&'a Node>) {
+        let (_, node) = nodes
+            .iter()
+            .find(|(node, _)| *node == id)
+            .expect("every node is in the tree");
+        heard.push(node);
+        for child in node.children() {
+            read(nodes, *child, heard);
+        }
+    }
+    let mut heard = Vec::new();
+    for top in tops {
+        read(&nodes, top, &mut heard);
+    }
+    let query = NodeId::from(A11yId::from(widget::Id::new("palette.query")));
+    let place = |what: &str, found: &dyn Fn(&Node) -> bool| {
+        heard
+            .iter()
+            .position(|node| found(node))
+            .unwrap_or_else(|| panic!("{what} is read"))
+    };
+    let (_, field) = nodes
+        .iter()
+        .find(|(id, _)| *id == query)
+        .expect("the field is in the tree");
+    let field = place("the field", &|node| std::ptr::eq(node, field));
+    let option = place("the command", &|node| {
+        node.role() == Role::ListBoxOption && node.label() == Some(label.as_str())
+    });
+    let hint = place("the hint", &|node| node.label() == Some("Escape: close"));
+    assert!(field < option && option < hint, "{field} {option} {hint}");
+
+    let spoken = crate::interaction::spoken_chords(
+        chords
+            .iter()
+            .map(|chord| crate::interaction::KeyChord::new(chord.as_str())),
+    );
+    assert_eq!(
+        heard[option].description(),
+        Some(format!("Shortcut: {spoken}").as_str())
+    );
+    assert!(!spoken.contains('+'), "{spoken}");
+}
+
 #[test]
 fn native_palette_press_cannot_transfer_to_another_target_at_the_same_row() {
     use iced::advanced::widget::Tree;

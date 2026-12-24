@@ -4836,3 +4836,141 @@ fn a_dialog_is_named_by_its_title() {
         assert_eq!(first, next);
     }
 }
+
+/// A tooltip never opens for a screen reader, so what it says beyond its
+/// control's name is the control's description: once, and only where the tip
+/// itself would show.
+#[test]
+fn a_tooltip_describes_its_control_once() {
+    use iced_accessibility::accesskit::Role;
+
+    let button = || {
+        widget::button::custom(widget::Space::new().width(40).height(20))
+            .name("Commit")
+            .on_press(())
+    };
+    let greyed = || widget::button::custom(widget::Space::new()).name("Commit");
+    // Each button's description, in order.
+    let described = |element: Element<'_, ()>| -> Vec<Option<String>> {
+        let mut element = element;
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 200.0)),
+        );
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .filter(|node| node.node().role() == Role::Button)
+            .map(|node| node.node().description().map(str::to_owned))
+            .collect()
+    };
+    let says = |text: &str| vec![Some(text.to_owned())];
+
+    assert_eq!(
+        described(tooltip(button(), "Stage changes first")),
+        says("Stage changes first")
+    );
+    assert_eq!(described(tooltip(button(), "Commit")), [None::<String>]);
+    assert_eq!(
+        described(tooltip(
+            button(),
+            RichTip::new("Commit").shortcut("Shift+F8").note("On main")
+        )),
+        says("Shortcut: Shift F8\nOn main")
+    );
+    assert_eq!(
+        described(tooltip(button().description("Its own words"), "Others")),
+        says("Its own words")
+    );
+    assert_eq!(
+        described(tooltip_above_live(
+            button(),
+            || 1,
+            || TipBody::from("Up to date".to_owned())
+        )),
+        says("Up to date"),
+        "never having opened"
+    );
+
+    // Only a whole phrase of the name counts as said.
+    let named = |name: &'static str| {
+        widget::button::custom(widget::Space::new().width(40).height(20))
+            .name(name)
+            .on_press(())
+    };
+    for (name, tip) in [
+        ("Close other tabs", "Close"),
+        ("Close other tabs", "tabs"),
+        ("Context 15% used", "5% used"),
+        ("Recommit", "commit"),
+    ] {
+        assert_eq!(described(tooltip(named(name), tip)), says(tip), "{name}");
+    }
+    for (name, tip) in [
+        ("Account: Work, 5% left", "Work"),
+        ("Account: Work, 5% left", "5% left"),
+        ("Fix login · Cagents", "Fix login"),
+        ("Open (Ready)", "Ready"),
+        ("Nothing to commit", "Nothing to commit."),
+        ("Load\nUp to date", "Up to date"),
+    ] {
+        assert_eq!(
+            described(tooltip(named(name), tip)),
+            [None::<String>],
+            "{name}"
+        );
+    }
+
+    // A tip can come with the words to say, or with none.
+    assert_eq!(
+        described(tooltip_described(button(), "Commit\nmain", "On main")),
+        says("On main")
+    );
+    assert_eq!(
+        described(tooltip_described(button(), "On main", "")),
+        [None::<String>]
+    );
+
+    // A disabled control's tip shows only to say why it is.
+    assert_eq!(
+        described(tooltip(greyed(), "Stage changes")),
+        [None::<String>]
+    );
+    assert_eq!(
+        described(disabled_tooltip(greyed(), "Nothing to commit")),
+        says("Nothing to commit")
+    );
+
+    // The tip speaks for the control it is on, not for its neighbours, and
+    // one around several controls for none of them.
+    let pair =
+        |first: Element<'static, ()>| widget::row::with_children(vec![first, button().into()]);
+    assert_eq!(
+        described(pair(tooltip(button(), "First")).into()),
+        [Some("First".to_owned()), None]
+    );
+    assert_eq!(
+        described(tooltip(pair(button().into()), "Both")),
+        [None::<String>, None]
+    );
+    // An icon button names and describes itself by the same tip.
+    assert_eq!(
+        described(
+            crate::ui_controls::icon_button(
+                crate::ui_controls::Icon::Close,
+                RichTip::new("Close").shortcut("F8"),
+            )
+            .on_press(())
+            .into()
+        ),
+        says("Shortcut: F8")
+    );
+}

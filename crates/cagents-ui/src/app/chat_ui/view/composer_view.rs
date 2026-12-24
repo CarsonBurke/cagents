@@ -1188,29 +1188,22 @@ impl Runtime {
             // Manual choices are made before the first message. Automatic
             // routing can hand off later at a safe idle boundary.
             //
-            // The glyph alone says nothing to a screen reader, so it carries
-            // the figure, and the account's name too wherever the caption
-            // beside it may be cut short or left out.
-            let avatar = match (fit == FooterFit::Wide, gauge) {
-                (true, None) => glyph(true),
-                (true, Some(gauge)) => {
-                    crate::ui_controls::labelled(glyph(true), gauge.label.clone())
-                }
-                (false, None) => crate::ui_controls::labelled(
-                    glyph(true),
-                    format!("Account: {}", accounts.current),
-                ),
-                (false, Some(gauge)) => crate::ui_controls::labelled(
-                    glyph(true),
-                    format!("Account: {}, {}", accounts.current, gauge.label),
-                ),
+            // The glyph says nothing to a screen reader and the name beside
+            // it may be cut short or left out, so the two are one node that
+            // says both, which the tooltip then describes.
+            let words = match gauge {
+                Some(gauge) => format!("Account: {}, {}", accounts.current, gauge.label),
+                None => format!("Account: {}", accounts.current),
             };
             return crate::interaction::tooltip_above(
-                footer_cell(
-                    widget::row::with_children(std::iter::once(avatar).chain(named.then(label)))
-                        .spacing(step::GAP_XS)
-                        .align_y(Alignment::Center),
-                ),
+                footer_cell(crate::ui_controls::labelled(
+                    widget::row::with_children(
+                        std::iter::once(glyph(true)).chain(named.then(label)),
+                    )
+                    .spacing(step::GAP_XS)
+                    .align_y(Alignment::Center),
+                    words,
+                )),
                 usage(
                     crate::interaction::RichTip::new(accounts.current.to_owned()).note(
                         if self.session.launch.provider == Provider::Antigravity && !self.is_draft() {

@@ -2085,6 +2085,7 @@ impl SidebarWorktree {
             folded_path: _,
             delete_name: _,
             paneless_accessible_name: _,
+            description: _,
         } = chrome;
         *id == other.id
             && *path == other.path
@@ -2147,6 +2148,10 @@ impl SidebarWorktree {
                 .as_ref()
                 .filter(|dirty| dirty.is_dirty())
                 .map(|dirty| dirty_label(dirty, false).into_boxed_str()),
+            // With no branch to name, the name has the path.
+            description: branch
+                .as_ref()
+                .map_or_else(Box::default, |_| path_label.into_boxed_str()),
             label: label.into_boxed_str(),
             pull_request: None,
         };
@@ -2402,11 +2407,14 @@ impl SidebarWorktree {
             self.chrome.label,
             self.path.display()
         );
+        let mut description = self.path.display().to_string();
         if let Some(pr) = &self.chrome.pull_request {
-            use std::fmt::Write as _;
-            let _ = write!(tooltip, "\nPull request #{}: {}", pr.number, pr.title);
+            let line = format!("\nPull request #{}: {}", pr.number, pr.title);
+            tooltip.push_str(&line);
+            description.push_str(&line);
         }
         self.chrome.tooltip = tooltip.into_boxed_str();
+        self.chrome.description = description.into_boxed_str();
     }
 }
 
@@ -2464,6 +2472,9 @@ struct WorktreeChrome {
     /// a long list, built once so naming them allocates nothing per frame.
     paneless_accessible_name: Box<str>,
     tooltip: Box<str>,
+    /// What `tooltip` says that `accessible_name` doesn't: where the worktree
+    /// is and what its pull request is called.
+    description: Box<str>,
     dirty_badge: Option<Box<str>>,
     pull_request: Option<SidebarPullRequest>,
 }

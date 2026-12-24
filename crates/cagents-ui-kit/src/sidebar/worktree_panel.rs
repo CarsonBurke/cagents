@@ -4499,22 +4499,28 @@ fn changes_footer<'a>(
         "{}+Enter",
         cagents::settings::ModifierNames::CURRENT.primary
     ));
-    let commit = crate::interaction::tooltip(
-        // Ticking Amend relabels Commit in place, as a rebase does.
-        crate::ui_controls::button::primary(if continuing {
-            "Continue rebase"
-        } else {
-            "Commit"
-        })
-        .instead("Amend commit", amending)
-        .instead(commit_all_label, commits_all)
-        .icon(Icon::Commit)
-        .name(commit_label.clone())
-        .description(format!("Shortcut: {commit_chord}"))
-        .id(scope.id(&chrome.commit_id, "panel.commit", key.worktree_id))
-        .on_press_maybe(can_commit.then_some(commit_action)),
-        crate::interaction::RichTip::new(commit_hint).shortcut(commit_chord),
-    );
+    // Ticking Amend relabels Commit in place, as a rebase does.
+    let commit = crate::ui_controls::button::primary(if continuing {
+        "Continue rebase"
+    } else {
+        "Commit"
+    })
+    .instead("Amend commit", amending)
+    .instead(commit_all_label, commits_all)
+    .icon(Icon::Commit)
+    .name(commit_label.clone())
+    .id(scope.id(&chrome.commit_id, "panel.commit", key.worktree_id))
+    .on_press_maybe(can_commit.then_some(commit_action));
+    // Greyed out, it says what it waits for, except beneath a dialog, which
+    // greys out everything.
+    let commit = if can_commit || modal_open {
+        crate::interaction::tooltip(
+            commit,
+            crate::interaction::RichTip::new(commit_hint).shortcut(commit_chord),
+        )
+    } else {
+        crate::interaction::disabled_tooltip(commit, commit_hint)
+    };
 
     if has_subject {
         column = column.push(commit_input);

@@ -66,7 +66,9 @@ pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
 pub use reveal_start::reveal_start;
 mod keycap;
-pub use keycap::{CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height};
+pub use keycap::{
+    CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height, spoken_chords,
+};
 mod rich_tip;
 pub use rich_tip::{RichTip, TipBody, TipRow, TipTone, find as find_tips};
 mod surface_tip;
@@ -1046,8 +1048,10 @@ pub fn fade<'a, Message: 'a>(
 
 /// Delayed, stationary tooltips that do not hide their control from assistive
 /// technology (the pinned upstream Tooltip does not forward a11y nodes).
-/// Give the control its own accessible name/description as well. The dwell clock
-/// follows the control, not its label, so live status text cannot postpone it.
+/// Give the control its own accessible name. What the tip says beyond that name
+/// becomes the control's description, unless the control describes itself. The
+/// dwell clock follows the control, not its label, so live status text cannot
+/// postpone it.
 pub fn tooltip<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     label: impl Into<TipBody<'a>>,
@@ -1061,6 +1065,23 @@ pub fn tooltip_above<'a, Message: 'a>(
     label: impl Into<TipBody<'a>>,
 ) -> Element<'a, Message> {
     tooltip_positioned(content, label, TipPlacement::Above)
+}
+
+/// A tooltip that a screen reader hears as `description` rather than as what
+/// it shows, for a control whose name already says most of the tip in other
+/// words. The description holds only what the name leaves out, and is empty
+/// when that is nothing.
+pub fn tooltip_described<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<TipBody<'a>>,
+    description: impl Into<Cow<'a, str>>,
+) -> Element<'a, Message> {
+    tooltip_with(
+        content,
+        label,
+        TipPlacement::Below,
+        Some(description.into()),
+    )
 }
 
 /// Like [`tooltip_above`], but builds its body on demand while open and
@@ -1082,6 +1103,7 @@ pub fn tooltip_above_live<'a, Message: 'a>(
             },
             placement: TipPlacement::Above,
             explains_disabled: false,
+            spoken: None,
             content: None,
         }),
         on_focused_key: None,
@@ -1106,7 +1128,7 @@ pub fn tooltip_beside<'a, Message: 'a>(
 /// [`tooltip`] names a control and hides on a disabled one, whose name is no
 /// longer an offer. This one shows on a disabled control, so wrap a control
 /// with it only while the control is disabled, and with [`tooltip`]
-/// otherwise; give the control the reason as its accessible description too.
+/// otherwise. The reason is the control's description too, as a tooltip's is.
 pub fn disabled_tooltip<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     reason: impl Into<TipBody<'a>>,
@@ -1118,6 +1140,7 @@ pub fn disabled_tooltip<'a, Message: 'a>(
             source: TipSource::Static(reason.into()),
             placement: TipPlacement::Below,
             explains_disabled: true,
+            spoken: None,
             content: None,
         }),
         on_focused_key: None,
@@ -1189,6 +1212,15 @@ fn tooltip_positioned<'a, Message: 'a>(
     label: impl Into<TipBody<'a>>,
     placement: TipPlacement,
 ) -> Element<'a, Message> {
+    tooltip_with(content, label, placement, None)
+}
+
+fn tooltip_with<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<TipBody<'a>>,
+    placement: TipPlacement,
+    spoken: Option<Cow<'a, str>>,
+) -> Element<'a, Message> {
     Effect {
         content: content.into(),
         kind: Kind::Tooltip,
@@ -1196,6 +1228,7 @@ fn tooltip_positioned<'a, Message: 'a>(
             source: TipSource::Static(label.into()),
             placement,
             explains_disabled: false,
+            spoken,
             content: None,
         }),
         on_focused_key: None,
@@ -3170,6 +3203,49 @@ impl TipSource<'_> {
             Self::Dynamic { built, .. } => &built.as_ref().expect("dynamic tip refreshed").1,
         }
     }
+
+    /// Hands `read` what the tip says now, whether or not it has been open.
+    fn read_current<R>(&self, read: impl FnOnce(&TipBody<'_>) -> R) -> R {
+        match self {
+            Self::Static(body) => read(body),
+            Self::Dynamic {
+                generation,
+                build,
+                built,
+            } => match built {
+                Some((seen, body)) if *seen == generation() => read(body),
+                _ => read(&build()),
+            },
+        }
+    }
+}
+
+/// Whether a control's `name` already says `line` of its tip: the whole line,
+/// but for a closing full stop, as a phrase of its own. "Close" is one in
+/// "Close, unsaved" and not in "Close other tabs", which says something else.
+fn name_says(name: &str, line: &str) -> bool {
+    const SEPARATORS: [char; 7] = [',', ';', ':', '.', '·', '—', '–'];
+
+    let line = line.trim();
+    let phrase = line.strip_suffix('.').unwrap_or(line);
+    let starts = |before: &str| match before.chars().next_back() {
+        None | Some('\n' | '(') => true,
+        Some(last) => last.is_whitespace() && before.trim_end().ends_with(SEPARATORS),
+    };
+    let ends = |after: &str| {
+        let mut rest = after.chars();
+        match rest.next() {
+            None | Some('\n' | ')') => true,
+            Some(' ') => after.trim_start().starts_with(['·', '—', '–', '(']),
+            Some(first) => {
+                SEPARATORS.contains(&first) && rest.next().is_none_or(char::is_whitespace)
+            }
+        }
+    };
+    phrase.is_empty()
+        || name
+            .match_indices(phrase)
+            .any(|(at, _)| starts(&name[..at]) && ends(&name[at + phrase.len()..]))
 }
 
 struct Tip<'a, Message> {
@@ -3178,10 +3254,67 @@ struct Tip<'a, Message> {
     /// Whether the label says why the control is disabled, so it shows while
     /// the control is; see [`disabled_tooltip`].
     explains_disabled: bool,
+    /// What a screen reader is told in place of what the tip shows; see
+    /// [`tooltip_described`].
+    spoken: Option<Cow<'a, str>>,
     /// The tip's surface, built when it first opens. A view names a tooltip
     /// for nearly every control and shows at most one of them, so the text,
     /// its container and their widget state are not built until then.
     content: Option<Element<'a, Message>>,
+}
+
+impl<Message> Tip<'_, Message> {
+    /// Describes the control the tip is on by what the tip says, for a screen
+    /// reader, which never opens it. The control is the only thing in
+    /// `accessible`, or the only thing in it that can be used; a tip over
+    /// several describes none of them.
+    ///
+    /// Nothing is said twice: a control that describes itself keeps its own
+    /// words, and a line its name already has is left out, unless the tip
+    /// came with the words to say. As the tip itself does, a disabled
+    /// control's keeps quiet unless it says why.
+    fn describe(&self, accessible: &mut iced_accessibility::A11yTree) {
+        use iced_accessibility::accesskit::Action;
+
+        let nodes = accessible.root_mut();
+        let control = if nodes.len() == 1 {
+            nodes.first_mut()
+        } else {
+            let mut controls = nodes.iter_mut().filter(|node| {
+                let node = node.node();
+                node.supports_action(Action::Click) || node.supports_action(Action::Focus)
+            });
+            let first = controls.next();
+            first.filter(|_| controls.next().is_none())
+        };
+        let Some(control) = control else {
+            return;
+        };
+        let node = control.node();
+        if node.description().is_some()
+            || !node.described_by().is_empty()
+            || (node.is_disabled() && !self.explains_disabled)
+        {
+            return;
+        }
+        let description = if let Some(spoken) = &self.spoken {
+            spoken.to_string()
+        } else {
+            let name = node.label().unwrap_or_default();
+            self.source.read_current(|body| {
+                let more = body.description().unwrap_or_default();
+                body.title()
+                    .lines()
+                    .chain(more.lines())
+                    .filter(|line| !name_says(name, line))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        };
+        if !description.is_empty() {
+            control.node_mut().set_description(description);
+        }
+    }
 }
 
 impl<'a, Message: 'a> Tip<'a, Message> {
@@ -4932,6 +5065,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             &tree.children[0],
             cursor,
         );
+        if let Some(tip) = &self.tip {
+            tip.describe(&mut accessible);
+        }
         if let Kind::Pressed { pressed, radio } = self.kind {
             use iced_accessibility::accesskit::{Role, Toggled};
             let is_button =

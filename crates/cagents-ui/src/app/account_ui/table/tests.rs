@@ -1970,7 +1970,12 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
             .map(|(_, checked, description)| (*checked, description.clone()))
             .unwrap_or_else(|| panic!("a radio named {label:?}: {heard:?}"))
     };
-    assert_eq!(heard_as(&heard, &automatic_name), (true, None));
+    let automatic_tip =
+        "cagents picks the account for each new chat by what every account has left".to_owned();
+    assert_eq!(
+        heard_as(&heard, &automatic_name),
+        (true, Some(automatic_tip.clone()))
+    );
     let (checked, description) = heard_as(
         &heard,
         &format!("Start new chats on {}", name(&app, &system)),
@@ -2066,7 +2071,10 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
     );
     let (_, layout) = table_layout(&app.account_ui, 1_200.0);
     let heard = radios(group(&app, Provider::Claude, &layout, None), size);
-    assert_eq!(heard_as(&heard, &automatic_name), (false, None));
+    assert_eq!(
+        heard_as(&heard, &automatic_name),
+        (false, Some(automatic_tip))
+    );
     assert_eq!(
         heard_as(
             &heard,

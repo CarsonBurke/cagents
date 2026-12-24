@@ -2742,7 +2742,7 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
     let mut failed = native_child_fixture();
     failed.status = chat::ToolStatus::Failed;
     failed.description = "Check restart safety".into();
-    failed.detail = "The soak test crashed".into();
+    failed.detail = format!("The soak test crashed\n{}", "trace ".repeat(400));
     Arc::make_mut(&mut runtime.snapshot).subagents.push(failed);
     let mut renderer = crate::app::tests::headless_renderer();
     let mut ui = UserInterface::build(
@@ -2760,6 +2760,16 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
         .find(|node| node.node().label() == Some("Open failed subagent: Check restart safety"))
         .and_then(|node| node.node().bounds())
         .expect("an actionable named failure");
+    let described = |nodes: &iced_accessibility::A11yTree, name: &str| {
+        a11y_nodes(nodes)
+            .find(|node| node.node().label() == Some(name))
+            .and_then(|node| node.node().description().map(str::to_owned))
+            .expect("a described failure")
+    };
+    // It describes itself by the start of the error, not all of it.
+    let said = described(&nodes, "Open failed subagent: Check restart safety");
+    assert!(said.starts_with("The soak test crashed"), "{said}");
+    assert!(said.chars().count() <= FAILURE_SPOKEN_CHARS + 1, "{said}");
     let pointer = iced::Point::new(
         (bounds.x0 + bounds.x1) as f32 / 2.0,
         (bounds.y0 + bounds.y1) as f32 / 2.0,
@@ -2812,6 +2822,12 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
         .find(|node| node.node().label() == Some("Show 2 failed subagents in the inspector"))
         .and_then(|node| node.node().bounds())
         .expect("a control naming both failures");
+    let said = described(&nodes, "Show 2 failed subagents in the inspector");
+    assert!(
+        said.starts_with("First: Check restart safety: The soak test crashed"),
+        "{said}"
+    );
+    assert_eq!(said.matches("The soak test").count(), 1, "{said}");
     let pointer = iced::Point::new(
         (bounds.x0 + bounds.x1) as f32 / 2.0,
         (bounds.y0 + bounds.y1) as f32 / 2.0,
@@ -7346,6 +7362,8 @@ pub(super) struct Laid {
     pub(super) placed_text: Vec<(iced::Rectangle, String)>,
     /// What assistive technology is told inside the footer.
     footer_names: Vec<String>,
+    /// How each of `footer_names` that has a description is described.
+    footer_descriptions: HashMap<String, String>,
     /// Where each of `footer_names` is drawn.
     footer_name_bounds: Vec<iced::Rectangle>,
     /// The far edge of whatever the footer draws, text or named glyph.
@@ -7480,6 +7498,13 @@ fn lay_out_with_status_bar(
         })
         .filter(|(bounds, _)| footer.contains(bounds.center()))
         .collect();
+    let footer_descriptions = a11y_nodes(&accessible)
+        .filter_map(|node| {
+            let node = node.node();
+            Some((node.label()?.to_owned(), node.description()?.to_owned()))
+        })
+        .filter(|(label, _)| named.iter().any(|(_, name)| name == label))
+        .collect();
     let all_text = probe.text.iter().map(|(_, text)| text.clone()).collect();
     let placed_text = probe.text.clone();
     let text: Vec<(iced::Rectangle, String)> = probe
@@ -7499,6 +7524,7 @@ fn lay_out_with_status_bar(
             .fold(f32::MIN, f32::max),
         footer_text: text.into_iter().map(|(_, text)| text).collect(),
         footer_name_bounds: named.iter().map(|(bounds, _)| *bounds).collect(),
+        footer_descriptions,
         footer_names: named.into_iter().map(|(_, name)| name).collect(),
     }
 }
@@ -7857,9 +7883,8 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
         ] {
             assert!(names.contains(choice), "{choice:?} at {width}: {names}");
         }
-        assert_eq!(
+        assert!(
             names.contains("Account: Synthetic account with a long name"),
-            fit != FooterFit::Wide,
             "{names}"
         );
         let ring = laid
@@ -8165,10 +8190,10 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
             };
             let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
             let names = laid.footer_names.join(" | ");
-            let expected = match (fit == FooterFit::Wide, choosable) {
-                (_, true) => format!("Choose an account, now {name}, {}", gauge.label),
-                (true, false) => gauge.label.clone(),
-                (false, false) => format!("Account: {name}, {}", gauge.label),
+            let expected = if choosable {
+                format!("Choose an account, now {name}, {}", gauge.label)
+            } else {
+                format!("Account: {name}, {}", gauge.label)
             };
             let (bounds, _) = laid
                 .footer_name_bounds
@@ -8178,6 +8203,14 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 .unwrap_or_else(|| {
                     panic!("{expected:?} is said at {width}, choosable {choosable}: {names}")
                 });
+            if !choosable {
+                // The fixed account is one node, which its tooltip describes.
+                let described = laid.footer_descriptions.get(&expected);
+                assert!(
+                    described.is_some_and(|said| said.contains("The only account signed in")),
+                    "why it is fixed is said at {width}: {described:?}"
+                );
+            }
             let footer = laid.footer;
             assert!(
                 bounds.x >= footer.x && bounds.x + bounds.width <= footer.x + footer.width,
