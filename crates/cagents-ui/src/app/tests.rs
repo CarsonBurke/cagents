@@ -2827,13 +2827,21 @@ fn shared_channel_edges_leave_every_channel_id_naming_one_node() {
 
 pub(super) fn settle_settings_task(app: &mut Cagents, task: Task<Message>) {
     current_thread_runtime().block_on(async {
-        if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+        let mut pending = VecDeque::from([task]);
+        while let Some(task) = pending.pop_front() {
+            let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                continue;
+            };
             while let Some(action) = stream.next().await {
-                if let iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::SettingsSaved { .. },
-                )) = action
-                {
-                    let _ = app.update(message);
+                match action {
+                    iced::runtime::Action::Output(cosmic::Action::App(
+                        message @ Message::SettingsSaved { .. },
+                    )) => drop(app.update(message)),
+                    // A reset goes on from here to its own save.
+                    iced::runtime::Action::Output(cosmic::Action::App(
+                        message @ Message::SettingsCopyKept(_),
+                    )) => pending.push_back(app.update(message)),
+                    _ => {}
                 }
             }
         }
@@ -3193,6 +3201,294 @@ fn corrupt_settings_protection_retains_save_error_and_reset_cancels_pending_draf
     settle_settings_task(&mut app, task);
     let _ = app.autosave_setting(SettingsField::TerminalFontFamily, stale);
     assert_eq!(settings::load(&path).unwrap(), AppSettings::default());
+    let copy = settings_copies(directory.path());
+    assert_eq!(copy.len(), 1, "{copy:?}");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join(&copy[0])).unwrap(),
+        "not valid toml"
+    );
+}
+
+/// The names of the copies of settings.toml kept in `directory`.
+fn settings_copies(directory: &Path) -> Vec<String> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("settings.toml.bak-"))
+        .collect()
+}
+
+#[test]
+fn a_reset_says_where_the_replaced_settings_are_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    let written = "schema_version = 3\nui_scale = 1.25\n# mine\n";
+    std::fs::write(&path, written).unwrap();
+    let task = app.reset_settings();
+    settle_settings_task(&mut app, task);
+
+    let copies = settings_copies(directory.path());
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join(&copies[0])).unwrap(),
+        written
+    );
+    assert!(app.notices.has(NoticeKey::SettingsReset));
+    assert!(
+        app.notices
+            .recent()
+            .any(|logged| logged.notice.message.contains(&copies[0])),
+        "the notice names the copy"
+    );
+}
+
+#[test]
+fn a_reset_that_cannot_keep_a_copy_changes_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.terminal_font_size = 20.0;
+    // A directory in the file's place can be neither copied nor replaced.
+    std::fs::create_dir(&path).unwrap();
+    let task = app.reset_settings();
+    settle_settings_task(&mut app, task);
+    assert_eq!(app.settings.terminal_font_size, 20.0);
+    assert_eq!(app.settings_persistence.save_generation, 0);
+    assert!(app.notices.has(NoticeKey::SettingsReset));
+    assert!(path.is_dir());
+}
+
+/// Delivers what the window's watch reads from its settings file.
+fn read_settings_file(app: &mut Cagents) -> Task<Message> {
+    let read = settings::read_file(app.settings_path.as_ref().unwrap());
+    let generation = app.settings_persistence.ack_generation;
+    drop(app.update(Message::SettingsFileChecked {
+        generation,
+        problem: read.problem,
+    }));
+    read.settings.map_or_else(Task::none, |settings| {
+        app.update(Message::SharedPreferencesObserved {
+            generation,
+            settings: Box::new(settings),
+        })
+    })
+}
+
+#[test]
+fn a_hand_edit_reaches_an_open_window_and_survives_its_next_save() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    // Text waiting in the pane is not lost to the file.
+    drop(app.queue_setting_input(SettingsField::TerminalFontFamily, "Half ty".into()));
+
+    let mut edited = settings::load(&path).unwrap();
+    edited.terminal_font_size = 18.0;
+    edited.keyboard_shortcuts.new_terminal = vec!["Ctrl+Alt+T".into()];
+    settings::save(&path, &edited).unwrap();
+    let saves = app.settings_persistence.save_generation;
+    drop(read_settings_file(&mut app));
+    assert_eq!(app.settings.terminal_font_size, 18.0);
+    assert_eq!(
+        app.settings_persistence.save_generation, saves,
+        "taking the file's settings saves nothing back"
+    );
+    assert_eq!(
+        app.settings_ui
+            .draft
+            .shortcut_value(workspace_widget::GlobalShortcut::NewTerminal),
+        Some("Ctrl+Alt+T")
+    );
+    assert!(
+        app.settings_ui
+            .pending
+            .contains_key(&SettingsField::TerminalFontFamily)
+    );
+
+    let task = app.apply_setting_input(SettingsField::PanesSideBySide, "4".into());
+    settle_settings_task(&mut app, task);
+    let saved = settings::load(&path).unwrap();
+    assert_eq!(saved.terminal_font_size, 18.0);
+    assert_eq!(saved.panes_side_by_side, 4);
+    assert_eq!(
+        saved.keyboard_shortcuts.new_terminal,
+        edited.keyboard_shortcuts.new_terminal
+    );
+}
+
+#[test]
+fn a_broken_hand_edit_changes_nothing_is_said_once_and_clears_when_mended() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.terminal_font_size = 20.0;
+    app.save_settings_now().unwrap();
+    let before = app.settings.clone();
+    let good = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{good}\nbroken =\n")).unwrap();
+    drop(read_settings_file(&mut app));
+    assert_eq!(app.settings, before);
+    let line = format!("Line {}: ", good.lines().count() + 2);
+    let standing: Vec<_> = app
+        .notices
+        .recent()
+        .filter(|logged| logged.notice.key == Some(NoticeKey::SettingsFile))
+        .map(|logged| logged.notice.details.clone().unwrap())
+        .collect();
+    assert_eq!(standing.len(), 1);
+    assert!(standing[0].starts_with(&line), "{standing:?}");
+
+    // Read again unchanged, it is not said again to someone who put it away.
+    app.notices.resolve(NoticeKey::SettingsFile);
+    drop(read_settings_file(&mut app));
+    assert!(!app.notice_stands(NoticeKey::SettingsFile));
+
+    // A change made meanwhile can't be saved, and is once the file is mended.
+    let task = app.apply_setting_input(SettingsField::PanesSideBySide, "4".into());
+    settle_settings_task(&mut app, task);
+    assert!(app.settings_ui.save_error.is_some());
+    let mended = settings::AppSettings {
+        ui_scale: 1.25,
+        ..Default::default()
+    };
+    std::fs::remove_file(&path).unwrap();
+    settings::save(&path, &mended).unwrap();
+    let task = read_settings_file(&mut app);
+    settle_settings_task(&mut app, task);
+    assert!(app.settings_ui.save_error.is_none());
+    assert_eq!(app.settings.ui_scale, 1.25);
+    assert_eq!(app.settings.panes_side_by_side, 4);
+    let saved = settings::load(&path).unwrap();
+    assert_eq!(saved.ui_scale, 1.25);
+    assert_eq!(saved.panes_side_by_side, 4);
+}
+
+/// A window that started on a file it could not read shows defaults and saves
+/// nothing, until the file is mended.
+#[test]
+fn mending_the_file_a_window_could_not_start_from_brings_its_settings_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings_write_blocked = true;
+    std::fs::write(&path, "broken").unwrap();
+    drop(read_settings_file(&mut app));
+    assert!(app.settings_write_blocked);
+    assert!(app.notice_stands(NoticeKey::SettingsFile));
+    std::fs::write(&path, "schema_version = 3\nterminal_font_size = 18.0\n").unwrap();
+    drop(read_settings_file(&mut app));
+    assert!(!app.settings_write_blocked);
+    assert!(!app.notice_stands(NoticeKey::SettingsFile));
+    assert_eq!(app.settings.terminal_font_size, 18.0);
+}
+
+/// One value that can't be used costs that setting alone, which keeps what
+/// the window had rather than falling to its default.
+#[test]
+fn a_value_that_cannot_be_used_leaves_that_setting_as_the_window_has_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.panes_side_by_side = 4;
+    app.save_settings_now().unwrap();
+    std::fs::write(
+        &path,
+        "schema_version = 3\npanes_side_by_side = 12\nterminal_font_size = 18.0\n",
+    )
+    .unwrap();
+    drop(read_settings_file(&mut app));
+    assert_eq!(app.settings.panes_side_by_side, 4);
+    assert_eq!(app.settings.terminal_font_size, 18.0);
+    assert!(app.notice_stands(NoticeKey::SettingsFile));
+}
+
+/// What agents may do reaches a window from the file exactly as a window
+/// started on it would read it, and opens no way around a refused value.
+#[test]
+fn a_reload_gives_agents_no_more_than_a_start_does() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    std::fs::write(
+        &path,
+        "schema_version = 3\n\n[chat_permission_modes]\nclaude = \"bypassPermissions\"\n\n\
+         [new_agents.permission_modes]\nclaude = \"bypassPermissions\"\n",
+    )
+    .unwrap();
+    drop(read_settings_file(&mut app));
+    let started = settings::load(&path).unwrap();
+    assert_eq!(
+        app.settings.chat_permission_modes,
+        started.chat_permission_modes
+    );
+    assert_eq!(app.settings.new_agents, started.new_agents);
+
+    // A mode no agent has is refused by both, and grants nothing.
+    std::fs::write(
+        &path,
+        "schema_version = 3\n\n[chat_permission_modes]\nclaude = 7\n",
+    )
+    .unwrap();
+    let held = app.settings.chat_permission_modes.clone();
+    drop(read_settings_file(&mut app));
+    assert_eq!(app.settings.chat_permission_modes, held);
+    assert!(app.notice_stands(NoticeKey::SettingsFile));
+    assert!(
+        settings::load(&path)
+            .unwrap()
+            .chat_permission_modes
+            .is_empty()
+    );
+}
+
+/// Saves asked for by a new window or an update report elsewhere than a
+/// changed setting does, and their failure must not stop the window from
+/// following its file.
+#[test]
+fn a_failed_save_leaves_the_window_following_its_file_and_drops_its_reset() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    std::fs::write(&path, "broken").unwrap();
+    assert!(app.capture_settings_save().unwrap().run().is_err());
+    drop(read_settings_file(&mut app));
+    assert!(app.notice_stands(NoticeKey::SettingsFile));
+
+    // A reset that could not be written is over; what is saved next goes into
+    // the mended file rather than replacing it.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let task = app.reset_settings_keeping(None);
+    settle_settings_task(&mut app, task);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, "schema_version = 3\nterminal_font_size = 18.0\n").unwrap();
+    app.settings.ui_scale = 1.25;
+    app.save_settings_now().unwrap();
+    let saved = settings::load(&path).unwrap();
+    assert_eq!(saved.terminal_font_size, 18.0);
+    assert_eq!(saved.ui_scale, 1.25);
+    assert!(settings_copies(directory.path()).is_empty());
+}
+
+#[test]
+fn a_custom_terminal_theme_added_by_hand_can_be_chosen_without_a_restart() {
+    use crate::terminal::TerminalTheme;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    let palette = TerminalTheme::Dracula.palette();
+    let mut edited = settings::load(&path).unwrap();
+    edited.custom_terminal_theme = Some(palette);
+    settings::save(&path, &edited).unwrap();
+    drop(read_settings_file(&mut app));
+    drop(app.apply_setting_input(SettingsField::TerminalTheme, "custom".into()));
+    assert!(app.settings_ui.invalid.is_empty());
+    assert_eq!(app.settings.terminal_theme, TerminalTheme::Custom(palette));
 }
 
 #[test]
@@ -3417,7 +3713,9 @@ fn resetting_settings_restores_autosave_for_an_already_open_editor() {
             };
             while let Some(action) = stream.next().await {
                 if let iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ (Message::Repository(_) | Message::SettingsSaved { .. }),
+                    message @ (Message::Repository(_)
+                    | Message::SettingsCopyKept(_)
+                    | Message::SettingsSaved { .. }),
                 )) = action
                 {
                     diagnostics.before_message(app, card, phase, &message);
@@ -3840,12 +4138,12 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
     }));
     assert_eq!(
         latest_notice(&app).message,
-        "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings > About to start over."
+        "Couldn't read your settings, so changes aren't saved until settings.toml is fixed. Reset all settings in Settings > About starts over."
     );
     assert_eq!(
         app.settings_ui.save_error.as_deref(),
         Some(
-            "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings > About to start over."
+            "Couldn't read your settings, so changes aren't saved until settings.toml is fixed. Reset all settings in Settings > About starts over."
         )
     );
 

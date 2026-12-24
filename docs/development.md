@@ -3861,8 +3861,9 @@ observe` to inspect the labels and coordinates or `drive --observer ocr
 observe` to check what the fallback reads.
 
 To capture a theme in a steps file, set `app_theme` in the fixture's
-settings.toml and relaunch the app, which reads it only at startup. The daemon
-and its terminals keep running across `relaunch`, which refuses while the app
+settings.toml. An open window takes the change at once; a build from before
+#1162, as a Before image may use, reads the file only at startup, so relaunch
+it. The daemon and its terminals keep running across `relaunch`, which refuses while the app
 window is open. Close the window, then give the app a moment to save its
 settings and exit before editing them, and wait for the new window before the
 next shot:

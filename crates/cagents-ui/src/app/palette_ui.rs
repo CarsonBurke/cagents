@@ -227,6 +227,8 @@ pub enum Action {
     FocusPane(CardId),
     /// Opens Settings on one of its pages.
     OpenSettingsPage(SettingsCategory),
+    /// Opens the settings file itself, for what no page offers.
+    OpenSettingsFile,
     /// Opens the palette as the slot picker for `pick`.
     PickSlotPane(slots::Pick),
 }
@@ -274,6 +276,7 @@ enum EntryIdentity {
     Commit(CardId),
     Accounts,
     SettingsPage(SettingsCategory),
+    SettingsFile,
 }
 
 impl EntryIdentity {
@@ -311,6 +314,7 @@ impl EntryIdentity {
             Message::ContextSection(context_sections::Action::Commit(card)) => Self::Commit(*card),
             Message::AccountUi(account_ui::Action::OpenPane) => Self::Accounts,
             Message::Palette(Action::OpenSettingsPage(page)) => Self::SettingsPage(*page),
+            Message::Palette(Action::OpenSettingsFile) => Self::SettingsFile,
             _ => return None,
         })
     }
@@ -366,6 +370,7 @@ impl EntryIdentity {
             (Self::SettingsPage(expected), Message::Palette(Action::OpenSettingsPage(actual))) => {
                 expected == actual
             }
+            (Self::SettingsFile, Message::Palette(Action::OpenSettingsFile)) => true,
             _ => false,
         }
     }
@@ -1047,6 +1052,7 @@ impl Cagents {
                 let open = self.dispatch(Message::Sidebar(SidebarAction::OpenSettings));
                 open.chain(self.dispatch(Message::SelectSettingsCategory(page)))
             }
+            Action::OpenSettingsFile => self.open_settings_file(),
             Action::FocusPane(id) => {
                 if self.modal_is_open() || self.focused_repository_is_saving() {
                     return Task::none();
@@ -1320,7 +1326,10 @@ impl Cagents {
     }
 
     fn finish_palette_command(&mut self, command: Task<Message>) -> Task<Message> {
-        let save = if self.settings_path.is_some() {
+        // Opening the settings file is not ranked, so nothing rewrites the
+        // file while an editor is reading it.
+        let changed = self.settings != *self.settings_persistence.base;
+        let save = if self.settings_path.is_some() && changed {
             self.save_settings_task(false)
         } else {
             Task::none()
@@ -2357,6 +2366,11 @@ impl Cagents {
             )
         }));
         entries.push((
+            "Open settings.toml".into(),
+            "Edit the settings file".into(),
+            Message::Palette(Action::OpenSettingsFile),
+        ));
+        entries.push((
             "Next failed chat".into(),
             super::decision_inbox::failed_detail(self.sidebar_state.decisions()).into(),
             Message::Sidebar(SidebarAction::NextFailed),
@@ -2990,6 +3004,7 @@ impl Cagents {
             Message::Palette(Action::OpenSettingsPage(page)) => {
                 cagents_ui_settings::category_icon(*page)
             }
+            Message::Palette(Action::OpenSettingsFile) => Icon::Edit,
             _ => Icon::Jump,
         }
         .handle()

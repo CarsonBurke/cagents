@@ -251,7 +251,7 @@ use std::{
 #[cfg(target_os = "linux")]
 use std::{
     any::Any,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use cosmic::{
@@ -816,23 +816,32 @@ impl Cagents {
         if let Err(error) = crate::upgrade::floor::load() {
             tracing::warn!(%error, "Stopped update panes could not be indexed at startup");
         }
-        let mut settings_warnings = Vec::new();
+        let mut settings_problem = None;
         let (settings, settings_path, settings_write_blocked, status) = match settings::default_path(
         ) {
             Ok(path) => match settings::load_detailed(&path) {
                 Ok(loaded) => {
-                    settings_warnings.extend(loaded.set_aside());
+                    if loaded.is_partial() {
+                        settings_problem = settings::read_file(&path).problem;
+                    }
                     (loaded.settings, Some(path), false, None)
                 }
-                Err(error) => (
-                    AppSettings::default(),
-                    Some(path),
-                    true,
-                    Some(StartupFailure {
-                        headline: "Couldn't read your settings, so cagents is using its defaults and won't save changes. Use Reset all settings in Settings > About to start over.",
-                        cause: error.to_string(),
-                    }),
-                ),
+                Err(error) => {
+                    settings_problem = settings::read_file(&path).problem;
+                    let cause = settings_problem
+                        .as_ref()
+                        .map_or_else(|| error.to_string(), |problem| problem.details.clone());
+                    (
+                        AppSettings::default(),
+                        Some(path),
+                        true,
+                        Some(StartupFailure {
+                            headline: "Couldn't read your settings, so cagents is using its defaults and won't save changes until settings.toml is fixed. Reset all settings in Settings > About starts over.",
+                            cause,
+                            key: Some(NoticeKey::SettingsFile),
+                        }),
+                    )
+                }
             },
             Err(error) => (
                 AppSettings::default(),
@@ -841,6 +850,7 @@ impl Cagents {
                 Some(StartupFailure {
                     headline: "Couldn't find where to keep your settings, so changes won't be saved.",
                     cause: error.to_string(),
+                    key: None,
                 }),
             ),
         };
@@ -930,7 +940,7 @@ impl Cagents {
             save_health,
             restore_warnings,
             unread_device_layouts,
-            settings_warnings,
+            settings_problem,
         })
     }
 
@@ -968,6 +978,7 @@ impl Cagents {
                 bootstrap.status.push(StartupFailure {
                     headline: "Couldn't restore this window's layout, so it opened with the default one.",
                     cause: error,
+                    key: None,
                 });
                 None
             }
@@ -1471,7 +1482,7 @@ impl Application for Cagents {
             save_health,
             restore_warnings,
             unread_device_layouts,
-            settings_warnings,
+            settings_problem,
         } = startup.bootstrap;
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
         let browser_agents =
@@ -1795,9 +1806,16 @@ impl Application for Cagents {
         if let Some(notice) = device_layouts_restore_notice(unread_device_layouts) {
             app.notices.record(notice);
         }
-        for warning in settings_warnings {
-            app.notices
-                .record(TransientNotice::warning(Raised::Background, warning));
+        // A file that could not be read at all is among the failures below.
+        if let Some(problem) = settings_problem {
+            if !problem.refuses_file() {
+                app.notices
+                    .record(settings_persistence::settings_file_notice(
+                        &problem,
+                        "defaults stand in",
+                    ));
+            }
+            app.settings_persistence.file_problem = Some(problem);
         }
         // Every startup failure is reported: a layout that couldn't be
         // restored mustn't hide why settings changes aren't saved.
@@ -2111,15 +2129,25 @@ impl Application for Cagents {
             (
                 self.settings_path.clone(),
                 self.settings_persistence.ack_generation,
+                // A read skipped while a save ran is made again once it
+                // failed, as it is once one lands.
+                self.settings_persistence.failed_generation(),
             ),
-            |(path, generation)| {
+            |(path, generation, _)| {
                 use cosmic::iced::futures::StreamExt;
                 let generation = *generation;
-                settings_ui::shared_preferences_stream(path.clone()).map(move |settings| {
-                    Message::SharedPreferencesObserved {
+                settings_ui::shared_preferences_stream(path.clone()).flat_map(move |read| {
+                    let checked = Message::SettingsFileChecked {
                         generation,
-                        settings: Box::new(settings),
-                    }
+                        problem: read.problem,
+                    };
+                    let observed =
+                        read.settings
+                            .map(|settings| Message::SharedPreferencesObserved {
+                                generation,
+                                settings: Box::new(settings),
+                            });
+                    cosmic::iced::futures::stream::iter(std::iter::once(checked).chain(observed))
                 })
             },
         ));

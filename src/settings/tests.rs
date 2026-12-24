@@ -401,7 +401,10 @@ fn invalid_pane_preferences_fall_back_without_losing_other_settings() {
         defaults.panes_side_by_side
     );
     assert_eq!(loaded.settings.default_column_fraction, 0.6);
-    let notes = loaded.set_aside().collect::<Vec<_>>();
+    let notes = loaded
+        .unusable()
+        .map(|(path, reason)| (dotted(path), reason))
+        .collect::<Vec<_>>();
     assert_eq!(notes.len(), 2, "{notes:?}");
     for (key, reason) in [
         (
@@ -416,7 +419,7 @@ fn invalid_pane_preferences_fall_back_without_losing_other_settings() {
         assert!(
             notes
                 .iter()
-                .any(|note| note.contains(&format!("“{key}”")) && note.contains(reason)),
+                .any(|(setting, why)| setting == key && why.contains(reason)),
             "{notes:?}"
         );
     }
@@ -438,7 +441,7 @@ fn the_native_pane_width_folds_into_the_one_new_pane_width() {
         }
         fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
         let loaded = load_detailed(&path).unwrap();
-        assert_eq!(loaded.set_aside().count(), 0);
+        assert_eq!(loaded.unusable().count(), 0);
         save(&path, &loaded.settings).unwrap();
         let written = fs::read_to_string(&path).unwrap();
         assert!(
@@ -2055,26 +2058,6 @@ fn put_in_slot_n_is_the_workspaces_and_binds_its_own_digit() {
     );
 }
 
-/// Another window turning an experiment on restores its shortcuts here
-/// as turning it on here does.
-#[test]
-fn adopting_an_experiment_another_window_turned_on_restores_its_shortcut() {
-    let mut here = AppSettings::default();
-    here.keyboard_shortcuts.toggle_workspace.clear();
-    let mut there = here.clone();
-    there.set_experiment(Experiment::WorkspaceView, true);
-    here.adopt_experiments(&there);
-    assert!(here.experiment(Experiment::WorkspaceView));
-    assert_eq!(
-        here.keyboard_shortcuts.toggle_workspace,
-        KeyboardShortcuts::default().toggle_workspace
-    );
-    // Taking the same choice again changes nothing.
-    here.keyboard_shortcuts.toggle_workspace.clear();
-    here.adopt_experiments(&there);
-    assert!(here.keyboard_shortcuts.toggle_workspace.is_empty());
-}
-
 /// A shortcut that gave its chord away while its experiment was off gets
 /// its default back when the experiment is turned on, if nothing holds it.
 #[test]
@@ -2442,7 +2425,7 @@ fn restoring_pane_defaults_does_not_steal_another_actions_chords() {
         shortcuts.insert("clone_pane".into(), vec!["Alt+W"].into());
         fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
         let loaded = load_detailed(&path).unwrap();
-        assert_eq!(loaded.set_aside().count(), 0, "revision {revision}");
+        assert_eq!(loaded.unusable().count(), 0, "revision {revision}");
         let shortcuts = &loaded.settings.keyboard_shortcuts;
         assert_eq!(shortcuts.close_focused_column, ["Ctrl+Shift+W"]);
         assert_eq!(shortcuts.cycle_pane_width, ["Ctrl+Shift+R"]);
@@ -2602,7 +2585,7 @@ fn an_action_an_old_table_leaves_out_takes_part_in_the_move() {
         };
         fs::write(&path, format!("schema_version = {version}\nmax_hot_cards = 6\nhibernation_delay_ms = 30000\nterminal_font_size = 14.0\nsidebar_width = 280.0\ndefault_column_fraction = 0.5\n{inspector}[keyboard_shortcuts]\nnew_channel = {chord}\n")).unwrap();
         let loaded = load_detailed(&path).unwrap();
-        assert_eq!(loaded.set_aside().count(), 0, "version {version}");
+        assert_eq!(loaded.unusable().count(), 0, "version {version}");
         let shortcuts = &loaded.settings.keyboard_shortcuts;
         assert_eq!(shortcuts.new_channel, ["Ctrl+Shift+W"]);
         assert_eq!(shortcuts.close_focused_column, ["Ctrl+W"]);
@@ -3214,7 +3197,7 @@ fn legacy_scrollback_lines_migrate_and_save_only_the_explicit_byte_unit() {
         .unwrap();
         let loaded = load_detailed(&path).unwrap();
         assert_eq!(loaded.settings.terminal_scrollback_mib, mib);
-        assert_eq!(loaded.set_aside().count(), 0);
+        assert_eq!(loaded.unusable().count(), 0);
         save(&path, &loaded.settings).unwrap();
         let saved: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert!(!saved.contains_key("terminal_scrollback_lines"));
@@ -3245,7 +3228,7 @@ fn explicit_scrollback_mib_wins_and_invalid_legacy_input_is_not_silent() {
         )).unwrap();
         let loaded = load_detailed(&path).unwrap();
         assert_eq!(loaded.settings.terminal_scrollback_mib, 32);
-        assert_eq!(loaded.set_aside().count(), 0);
+        assert_eq!(loaded.unusable().count(), 0);
         save(&path, &loaded.settings).unwrap();
         let saved: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert!(!saved.contains_key("terminal_scrollback_lines"));
@@ -3259,7 +3242,7 @@ fn explicit_scrollback_mib_wins_and_invalid_legacy_input_is_not_silent() {
         .unwrap();
         let loaded = load_detailed(&path).unwrap();
         assert_eq!(loaded.settings.terminal_scrollback_mib, 16);
-        assert_eq!(loaded.set_aside().count(), 1, "{invalid}");
+        assert_eq!(loaded.unusable().count(), 1, "{invalid}");
         save(&path, &loaded.settings).unwrap();
         let saved: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let original: toml::Table = toml::from_str(&format!("value = {invalid}")).unwrap();
@@ -3271,7 +3254,7 @@ fn explicit_scrollback_mib_wins_and_invalid_legacy_input_is_not_silent() {
     )
     .unwrap();
     assert_eq!(invalid_current.settings.terminal_scrollback_mib, 16);
-    assert_eq!(invalid_current.set_aside().count(), 1);
+    assert_eq!(invalid_current.unusable().count(), 1);
 }
 
 #[test]
@@ -3800,7 +3783,7 @@ fn every_unusable_shortcut_falls_back_alone() {
     assert_eq!(shortcuts.search_projects, defaults.search_projects);
     assert_eq!(shortcuts.clone_pane, defaults.clone_pane);
     assert_eq!(shortcuts.cycle_pane_width, ["Alt+X"], "the rest is read");
-    assert_eq!(loaded.set_aside().count(), 3);
+    assert_eq!(loaded.unusable().count(), 3);
 
     // Another shortcut changed here keeps them all.
     let mut desired = loaded.settings.clone();
@@ -3957,7 +3940,7 @@ fn an_unreadable_value_in_a_list_entry_is_kept() {
     });
     let loaded = load_detailed(&path).unwrap();
     assert!(loaded.settings.language_servers[0].root_markers.is_empty());
-    let notes = loaded.set_aside().collect::<Vec<_>>();
+    let notes = loaded.unusable().collect::<Vec<_>>();
     assert_eq!(notes.len(), 1);
     assert!(
         notes[0].contains("“language_servers[0].root_markers”"),
@@ -3976,7 +3959,7 @@ fn an_unreadable_value_in_a_list_entry_is_kept() {
     let original = saved(&path)["language_servers"].clone();
     let loaded = load_detailed(&path).unwrap();
     assert_eq!(loaded.settings, AppSettings::default());
-    let notes = loaded.set_aside().collect::<Vec<_>>();
+    let notes = loaded.unusable().collect::<Vec<_>>();
     assert_eq!(notes.len(), 1);
     assert!(notes[0].contains("“language_servers”"), "{notes:?}");
     assert!(
@@ -3997,10 +3980,7 @@ fn an_unreadable_value_in_a_list_entry_is_kept() {
         server_mut(document, 0).insert("root_markers".into(), future.clone().into());
         server_mut(document, 1).remove("command");
     });
-    let notes = load_detailed(&path)
-        .unwrap()
-        .set_aside()
-        .collect::<Vec<_>>();
+    let notes = load_detailed(&path).unwrap().unusable().collect::<Vec<_>>();
     assert_eq!(notes.len(), 1);
     assert!(notes[0].contains("missing field"), "{notes:?}");
 }
@@ -4047,7 +4027,10 @@ fn a_value_this_build_does_not_accept_falls_back_alone_and_is_kept() {
         defaults.keyboard_shortcuts.new_terminal
     );
     assert_eq!(settings.keyboard_shortcuts.search_projects, ["Alt+S"]);
-    let notes = loaded.set_aside().collect::<Vec<_>>();
+    let notes = loaded
+        .unusable()
+        .map(|(path, reason)| (dotted(path), reason))
+        .collect::<Vec<_>>();
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(
         notes
@@ -4643,7 +4626,7 @@ fn candidates_are_on_by_default_and_their_choice_round_trips() {
     assert!(document.remove("candidates_enabled").is_some());
     fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
     let loaded = load_detailed(&path).unwrap();
-    assert_eq!(loaded.set_aside().count(), 0);
+    assert_eq!(loaded.unusable().count(), 0);
     assert!(loaded.settings.candidates_enabled);
 
     let mut settings = loaded.settings;
@@ -4825,7 +4808,7 @@ fn a_file_without_experiments_loads_with_every_experiment_off() {
         .write_all(toml::to_string(&document).unwrap().as_bytes())
         .unwrap();
     let loaded = load_detailed(&path).unwrap();
-    assert_eq!(loaded.set_aside().count(), 0);
+    assert_eq!(loaded.unusable().count(), 0);
     assert!(loaded.settings.experiments.is_empty());
     assert!(
         Experiment::ALL
@@ -4843,7 +4826,7 @@ fn experiments_merge_per_key_and_keep_ones_this_build_does_not_know() {
     base.experiments.insert("future_experiment".into(), true);
     save(&path, &base).unwrap();
     let loaded = load_detailed(&path).unwrap();
-    assert_eq!(loaded.set_aside().count(), 0);
+    assert_eq!(loaded.unusable().count(), 0);
     assert_eq!(loaded.settings, base);
 
     // Two windows each turn on a different experiment from the same base.

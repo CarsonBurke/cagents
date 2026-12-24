@@ -117,6 +117,11 @@ pub(super) enum NoticeKey {
     /// the pane again, a later unload, or the pane failing or closing
     /// withdraws it.
     PaneUnload(CardId),
+    /// Reading the settings file, which holds something cagents can't use. A
+    /// later read of it mended withdraws this.
+    SettingsFile,
+    /// Resetting every setting, or failing to.
+    SettingsReset,
     /// Finding the integrated browser, which the last check could not.
     #[cfg(target_os = "linux")]
     BrowserUnavailable,
