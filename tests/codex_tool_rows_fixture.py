@@ -1106,7 +1106,9 @@ class CodexToolRowsFixture(unittest.TestCase):
         for method in ("set", "get", "clear"):
             [reply] = scenario.request({"id": 1, "method": f"thread/goal/{method}", "params": {
                 "threadId": scenario.thread, "objective": "Fix the build"}}, "/private/codex")
-            self.assertEqual(reply["error"]["code"], -32601)
+            self.assertEqual(reply["error"]["code"], -32600)
+            self.assertIn(f"unknown variant `thread/goal/{method}`, expected one of `",
+                          reply["error"]["message"])
 
     def test_optional_prediction_has_successful_response_and_correlated_absence(self):
         scenario = PEER["Scenario"]()

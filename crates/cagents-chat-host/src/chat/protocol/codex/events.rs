@@ -93,7 +93,7 @@ impl Codex {
             .any(|pending| matches!(pending, Pending::Turn { .. }))
     }
 
-    pub(super) fn receive_frame(&mut self, frame: Value) -> Result<Step, String> {
+    pub(super) fn receive_frame(&mut self, mut frame: Value) -> Result<Step, String> {
         let mut step = Step::default();
         if !frame.is_object() {
             return Err("Codex sent a non-object JSON-RPC frame".into());
@@ -108,6 +108,9 @@ impl Codex {
                 .pending
                 .remove(&id)
                 .ok_or("Codex response has an unknown request ID")?;
+            if let Some(error) = frame.get_mut("error") {
+                plain_refusal(error);
+            }
             if let Pending::IdleGoal { revision } = pending {
                 self.idle_retirement.goal_api_unavailable = frame["error"]["code"] == -32601;
                 if revision == self.idle_retirement.goal_revision {

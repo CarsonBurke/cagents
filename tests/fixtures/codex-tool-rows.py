@@ -145,6 +145,9 @@ _spec.loader.exec_module(transport)
 PAUSE = float(os.environ.get("CAGENTS_TOOL_ROWS_PAUSE", "6"))
 # The turns a goal takes, few enough that no scene is left running.
 GOAL_TURNS = 2
+# Codex refuses a method it doesn't know by naming each one it does, some
+# kilobytes of them.
+KNOWN_METHODS = ", ".join(f"`fixture/method/{index}`" for index in range(200))
 SIGNED_OUT = ("Your access token could not be refreshed because your refresh token was revoked. "
               "Please log out and sign in again.")
 
@@ -1299,7 +1302,8 @@ class Scenario:
         elif method == "thread/unsubscribe":
             result = {}
         else:
-            return [{"id": identifier, "error": {"code": -32601, "message": "Unsupported offline fixture method"}}]
+            return [{"id": identifier, "error": {"code": -32600, "message": (
+                f"Invalid request: unknown variant `{method}`, expected one of {KNOWN_METHODS}")}}]
         return [{"id": identifier, "result": result}, *after]
 
     def _goal_report(self):
