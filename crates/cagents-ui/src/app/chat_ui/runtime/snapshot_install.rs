@@ -136,7 +136,7 @@ impl Runtime {
             self.observe_plan(&snapshot);
             self.release_transcript_presentation();
             self.settle_commands(&snapshot, false);
-            Arc::make_mut(&mut snapshot).evict_transcript();
+            Snapshot::evict_shared_transcript(&mut snapshot);
             // Evicted, its agents have no transcripts to scan.
             self.agent_work.observe(&snapshot.subagents);
             self.snapshot = snapshot;

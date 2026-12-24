@@ -370,7 +370,7 @@ impl Runtime {
         self.release_transcript_caches();
         self.held_results = Default::default();
         self.logical_prose.release();
-        Arc::make_mut(&mut self.snapshot).evict_transcript();
+        Snapshot::evict_shared_transcript(&mut self.snapshot);
         self.prose_layout = Arc::default();
         self.history.release_if_idle();
         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id,

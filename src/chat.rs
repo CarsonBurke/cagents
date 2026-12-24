@@ -1938,6 +1938,19 @@ impl Snapshot {
         }
     }
 
+    /// [`Self::evict_transcript`] for a snapshot others may hold. One without
+    /// a transcript stays shared: copying it repeats every list of models,
+    /// commands and skills.
+    #[cfg(any(
+        feature = "ui",
+        all(any(test, feature = "test-support"), feature = "host")
+    ))]
+    pub fn evict_shared_transcript(this: &mut std::sync::Arc<Self>) {
+        if !this.items.is_empty() || this.subagents.iter().any(|child| !child.items.is_empty()) {
+            std::sync::Arc::make_mut(this).evict_transcript();
+        }
+    }
+
     /// Logical body bytes referenced by this owner, not unique heap bytes:
     /// immutable items can be Arc-shared with other snapshots and caches.
     #[cfg(any(

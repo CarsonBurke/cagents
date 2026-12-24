@@ -3154,15 +3154,19 @@ impl ClientHandle {
         (state.snapshot.clone(), state.clock)
     }
 
-    /// Control metadata for a hidden runtime, without borrowing its body.
+    /// Control metadata for a hidden runtime, without borrowing its body. It
+    /// is the publication's own copy: many hidden chats update at once, and
+    /// the interface reads each.
     /// A disconnected client's final publication must remain readable instead.
     pub fn hidden_snapshot_with_clock(&self) -> Option<(Arc<Snapshot>, Option<SourceClock>)> {
-        let (mut snapshot, clock) = self.snapshot_with_clock();
+        let state = self.inner.publication.current.load();
         if !self.inner.alive.load(Ordering::Acquire) {
             return None;
         }
-        Arc::make_mut(&mut snapshot).evict_transcript();
-        Some((snapshot, clock))
+        // Only a resident publication has a transcript, and it has its
+        // metadata ready beside it.
+        let metadata = state.hidden.as_deref().unwrap_or(&state);
+        Some((metadata.snapshot.clone(), metadata.clock))
     }
 
     pub fn has_observed_user_item(&self) -> bool {

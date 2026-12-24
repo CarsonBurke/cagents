@@ -366,6 +366,35 @@ mod tests {
         assert!(runtime.cache.is_empty());
     }
 
+    /// With many agents at work, most updates are to chats nobody sees.
+    #[test]
+    fn a_cold_chat_shares_what_its_client_published() {
+        let (mut runtime, handle) = shown(items());
+        // Its transcript is left out before anyone asks, once a publication.
+        let (hidden, _) = handle.hidden_snapshot_with_clock().unwrap();
+        let (again, _) = handle.hidden_snapshot_with_clock().unwrap();
+        assert!(hidden.items.is_empty() && Arc::ptr_eq(&hidden, &again));
+
+        runtime.set_visible(false).unwrap();
+        runtime.cool();
+        for generation in 2..4 {
+            handle.deliver_snapshot_for_test(Snapshot {
+                ready: true,
+                generation,
+                items: items(),
+                ..Snapshot::default()
+            });
+            let published = handle.snapshot();
+            runtime.refresh();
+            assert_eq!(runtime.snapshot.generation, generation);
+            assert!(runtime.snapshot.items.is_empty());
+            assert!(
+                Arc::ptr_eq(&runtime.snapshot, &published),
+                "an update to a hidden chat copied its snapshot"
+            );
+        }
+    }
+
     #[test]
     fn a_chat_too_large_to_keep_goes_cold_as_it_hides() {
         let body = "word ".repeat(CHAT_BYTES / 5 + 1);
