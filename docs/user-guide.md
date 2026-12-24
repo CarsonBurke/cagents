@@ -169,8 +169,9 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   after 300 milliseconds.
 - Deleting a worktree warns about uncommitted files and unsaved editor changes.
   Confirming discards those changes and removes the worktree, while retaining
-  its branch. Primary and locked worktrees cannot be deleted; pending editor
-  saves must finish first.
+  its branch. The primary worktree cannot be deleted, nor one locked with
+  `git worktree lock`; a lock that an interrupted creation left behind is
+  cleared for you. Pending editor saves must finish first.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
@@ -216,7 +217,7 @@ last column.
 | Show or hide the inspector | `Alt+I` | `Cmd+Option+I` |
 | Show or hide every pane's inspector (also the inspectors button at the top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
-| Move from a chat's message box to the request waiting for you | `Shift+Tab` | `Shift+Tab` |
+| Move from a chat's message box to the request or question waiting for you; `Escape` leaves a question unanswered | `Shift+Tab` | `Shift+Tab` |
 | Next / previous agent to look at: waiting for you, failed, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
 | Open worktrees | `Ctrl+Shift+E` | `Cmd+Shift+E` |
 | Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` | `Cmd+Shift+K` |
@@ -288,6 +289,12 @@ determine which models and permissions are available.
   pane that is out of view.
 - A menu or dialog opened from the keyboard takes it, and gives it back to
   where it was opened from when it closes.
+- **Space** or **Enter** presses the control that has the keyboard. On a pane's
+  tab, **Down** or **Enter** goes into the pane. A page of controls, such as
+  **Pull requests**, **Worktrees** or **Accounts**, then starts on its first
+  one.
+- In the sidebar, **Left** on a channel or worktree goes to its heading. On a
+  project's, another **Left** folds it.
 - **Ctrl+Tab** previews recently used panes. Release **Ctrl** to focus the
   highlighted pane, or press **Escape** to cancel.
 
@@ -600,7 +607,14 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   touching the working tree, so staging and the diff-basis switch are absent.
 - Marks apply to files or whole directories and are sent to GitHub as you make
   them; a refused mark reverts and says so.
-- **Alt+V** marks the open file viewed and moves on; **Alt+Down** and
+- A file that changed after you marked it viewed is unmarked by GitHub and says
+  **Updated**, with how many there are above the list. Hide viewed files to go
+  through those and the ones you haven't seen. Opening one shows only what
+  changed since you viewed it, with **Show all changes** above it; if the base
+  branch changed the file as well, or Git no longer has the version you viewed,
+  it says so and shows all of its changes, as it does for a file renamed since.
+  Comments go on the new lines there.
+- **Alt+V** marks the open file viewed and goes to the next one that isn't; **Alt+Down** and
   **Alt+Up** step through files.
 - The file toolbar switches between tree and flat lists, hides viewed files,
   and jumps to the next unviewed file. Navigation reveals collapsed ancestors
@@ -1461,6 +1475,15 @@ automation will do, with the settings it was saved with, before confirmation; ch
 pauses future runs until you confirm again. Renaming preserves the existing
 execution settings.
 
+When cagents pauses an automation itself, it says why and what to do next: on
+the automation's page, in its row under **Automations**, in the notification,
+and in `cagents automation list` and `cagents automation show`. The notification
+opens the automation. If a run was cut off or its agent never started, the run's
+own notification says that the automation is paused. Once a stuck run is seen to,
+the page says that nothing holds the automation up any more, and **Enable…**
+carries on. The reason goes away once a later run gets to work. An automation
+that was off already isn't reported as paused.
+
 ### Where an automation's runs appear
 
 Unless an existing channel was explicitly chosen and approved, the first accepted run creates the automation’s own channel, named after the
@@ -1500,10 +1523,11 @@ repeated local minutes run once. Each automation has one active run, and an
 overlapping deadline is skipped rather than queued behind it.
 
 You get a notification on this computer when a scheduled run is skipped, whether
-cagents could not start it in time or the run before it hadn't finished. It opens
+cagents could not start it in time or the run before it hadn't finished. If that
+run was waiting for your answer, the notification and the history say so. It opens
 the automation, whose history says why, and where **Run now** makes up for it.
 A scheduled run that fails before its agent starts, as when its first command
-times out, is told of the same way. There is at most one a day for each
+times out, is told of the same way, as **Scheduled run failed**. There is at most one a day for each
 automation; its history lists every such run. A precheck that says no is not a
 skipped run in this sense, and sends nothing.
 
@@ -1550,7 +1574,9 @@ and pauses the automation, also with a notification.
 
 The automation's directory and account are checked before anything is created
 for a run. If the directory or the account is gone, the run fails without a new
-agent or channel, and the automation is paused until you fix it.
+agent or channel, and the automation is paused until you fix it. Its page says
+which of the two to check. After a folder was moved or replaced, save the
+automation again under **Edit** before you enable it.
 
 A run moves to another account only where the automation's account is **Auto**,
 or one saved before Auto was offered is on your default account, and its project

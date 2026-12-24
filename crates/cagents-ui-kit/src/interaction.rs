@@ -49,7 +49,9 @@ mod row_focus;
 pub use row_focus::retain_row_focus;
 pub(crate) use row_focus::{Passing, RowKind, RowMark, focus_row, passing_control};
 mod focus_fallback;
-pub use focus_fallback::{Watch, focus_fallbacks, region_focus_fallback};
+pub use focus_fallback::{
+    Watch, focus_fallbacks, region_focus_fallback, region_focus_fallback_beside,
+};
 mod attended;
 pub use attended::{Announcement, attended};
 mod focus_report;
@@ -1857,6 +1859,20 @@ pub fn is_space(event: &cosmic::iced::keyboard::Event) -> bool {
         event,
         keyboard::Event::KeyPressed { key, modifiers, repeat: false, .. }
             if modifiers.is_empty() && *key == keyboard::Key::Character(" ".into())
+    )
+}
+
+/// Whether `event` is Down pressed alone, which goes from a control into what
+/// it heads: from a pane's tab into the pane, or from a strip to its list.
+pub fn is_plain_down(event: &cosmic::iced::keyboard::Event) -> bool {
+    use cosmic::iced::keyboard;
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            modifiers,
+            ..
+        } if modifiers.is_empty()
     )
 }
 

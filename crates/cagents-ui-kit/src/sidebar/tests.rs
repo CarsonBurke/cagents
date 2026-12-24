@@ -1931,6 +1931,25 @@ fn compact_search_mounts_matching_rows_without_open_panes_or_attention() {
 }
 
 #[test]
+fn a_worktree_two_projects_list_has_a_row_in_each() {
+    let worktree = WorktreeId::from_uuid(Uuid::from_u128(3));
+    assert_ne!(
+        selection_row_focus_id(SelectionRow::Worktree(project_id(1), worktree)),
+        selection_row_focus_id(SelectionRow::Worktree(project_id(2), worktree)),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn changed_files_whose_names_read_alike_keep_their_own_controls() {
+    let key = |bytes: &[u8]| {
+        source_control_model::path_key(&crate::repository::RepoPath::from_bytes(bytes).unwrap())
+    };
+    assert_ne!(key(b"caf\xe8.txt"), key(b"caf\xe9.txt"));
+    assert_eq!(key("café.txt".as_bytes()), "café.txt");
+}
+
+#[test]
 fn ranked_search_prefers_prefixes_then_substrings_then_abbreviations_and_paths() {
     let mut entry = project();
     entry.worktrees = vec![
@@ -3840,6 +3859,7 @@ fn left_fact(words: &str, detail: Option<&str>) -> crate::chat::unfinished::Fact
         unfinished: true,
         at_ms: None,
         detail: detail.map(str::to_owned),
+        restarted_at_ms: None,
         pull_request: None,
     }
 }
@@ -5656,6 +5676,35 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
     }
 }
 
+/// A header that pins sits flush with the top of its scroll area, whose clip
+/// takes whatever is drawn outside it.
+#[test]
+fn a_row_of_a_list_whose_headers_pin_is_ringed_inside_itself() {
+    let theme = cosmic::Theme::dark();
+    for style in [
+        row_button_style::<false, false, PINNING_FILL>(false),
+        pinning_row_style(false),
+        pinning_row_style(true),
+    ] {
+        let theme::Button::Custom {
+            active,
+            hovered,
+            pressed,
+            ..
+        } = style
+        else {
+            unreachable!();
+        };
+        for state in [active, hovered, pressed] {
+            assert_eq!(state(false, &theme).border_width, 0.0);
+            let focused = state(true, &theme);
+            assert_eq!(focused.outline_width, 0.0);
+            assert!(focused.border_width > 0.0);
+            assert_eq!(focused.border_color, design::accent_color(&theme));
+        }
+    }
+}
+
 /// The whole point of drawing the header's commands over the row is that
 /// they cost the title nothing until they appear. A reservation that is
 /// always there is the same as no overlay at all.
@@ -6512,7 +6561,7 @@ fn a_merged_worktrees_wide_status_hides_under_its_delete() {
         let delete = collect
             .controls
             .iter()
-            .find(|(id, _)| *id == worktree.chrome.delete_id)
+            .find(|(id, _)| *id == worktree_row_id("worktree.delete", project_id(1), worktree.id))
             .expect("the row mounts its delete button")
             .1;
         // The fill behind the button: the narrowest box that ends with the

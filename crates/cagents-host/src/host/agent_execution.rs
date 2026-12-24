@@ -4186,6 +4186,14 @@ pub(in crate::host) fn session_listing(
     directory::listing_with_answerers(host, authority, listed, answerers)
 }
 
+/// What every hosted agent is doing; see
+/// [`crate::terminal_ipc::named::AgentStandings`].
+pub(in crate::host) fn standings(
+    host: &SharedHost,
+) -> Vec<(TerminalId, crate::agent::standing::Standing)> {
+    directory::standings(host)
+}
+
 pub(super) fn process(
     host: &SharedHost,
     authority: Authority,

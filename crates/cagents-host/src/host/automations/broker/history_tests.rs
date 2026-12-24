@@ -524,11 +524,23 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
                 timeout_seconds: 5,
             });
             let automation = model.create_automation(precheck, 10, identity).unwrap();
+            let automation = model
+                .set_automation_enabled(
+                    automation.id,
+                    automation.revision,
+                    Some(Occurrence {
+                        due_ms: u64::MAX / 2,
+                        local: "future fixture".into(),
+                    }),
+                    true,
+                    10,
+                )
+                .unwrap();
             Some(
                 model
                     .claim_automation(
                         automation.id,
-                        1,
+                        automation.execution_revision,
                         None,
                         Trigger::Manual {
                             request: Uuid::new_v4(),

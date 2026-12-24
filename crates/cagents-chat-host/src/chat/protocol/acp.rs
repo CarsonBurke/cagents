@@ -1008,11 +1008,18 @@ impl Acp {
                 .position(|(own, _)| own == mode)
                 .unwrap_or(usize::MAX)
         });
-        modes
+        let mut meanings: Vec<String> = Vec::with_capacity(modes.len() + 1);
+        for meaning in modes
             .iter()
-            .map(|mode| self.profile.mode_meaning(mode).to_owned())
-            .chain(restarts.then(|| BYPASS.to_owned()))
-            .collect()
+            .map(|mode| self.profile.mode_meaning(mode))
+            .chain(restarts.then_some(BYPASS))
+        {
+            // Two of an agent's modes can mean the same.
+            if !meanings.iter().any(|listed| listed == meaning) {
+                meanings.push(meaning.to_owned());
+            }
+        }
+        meanings
     }
 
     /// Whether the conversation can move to a new process with or without

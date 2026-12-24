@@ -3801,6 +3801,41 @@ fn a_picture_loading_into_an_empty_draft_follows_all_that_returns() {
     });
 }
 
+/// The editor begins a line at a carriage return on its own, so what comes
+/// back holding one leaves the caret where typing goes on.
+#[test]
+fn typing_goes_on_after_text_that_came_back_with_a_lone_carriage_return() {
+    let exclaim = |runtime: &mut Runtime| {
+        runtime
+            .composer
+            .perform(text_editor::Action::Edit(text_editor::Edit::Insert('!')));
+        runtime.composer.text()
+    };
+    for (draft, expected) in [("", "100%\rDone!"), ("later", "100%\rDone!\nlater")] {
+        let (mut app, card, target) = draft_app();
+        write(&mut app, card, draft);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.prepend_to_draft("100%\rDone", Vec::new());
+        assert_eq!(exclaim(runtime), expected);
+    }
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = provider_queue(
+        &mut app,
+        vec![
+            provider_message("a", "100%\rDone"),
+            provider_message("b", "beta"),
+        ],
+    );
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    for _ in 0..2 {
+        settle(&mut app, card, Ok(()));
+    }
+    provider_drops(&mut app, target, &handle, "a", Some(true));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(exclaim(runtime), "100%\rDone!");
+}
+
 /// A Send that waits for a picture was for the draft as it stood: whatever
 /// comes back meanwhile, even without words of its own, asks for another.
 #[test]
@@ -6812,6 +6847,48 @@ fn a_message_sent_from_a_subagent_leaves_its_transcript_in_place() {
     assert!(runtime.commands.outgoing().next().is_some());
     assert_eq!(runtime.scroll_memory.edge(Some(CHILD)), None);
     assert_eq!(runtime.scroll_memory.edge(None), Some(scroll::Edge::Latest));
+}
+
+/// Choosing a Find match outside the loaded part, or scrolling far back,
+/// moves the window. More items follow it there, and its newest item is one
+/// not shown before once it is back at the end, though nothing arrived.
+#[test]
+fn moving_the_window_through_an_idle_chat_is_not_new_activity() {
+    let (mut app, card, target, handle) = history_app();
+    let show = |app: &mut Cagents, first: u64, after: u64| {
+        publish(app, target, &handle, |snapshot| {
+            snapshot.has_earlier = first > 0;
+            snapshot.has_later = after > 0;
+            snapshot.history = chat::HistoryExtent {
+                before: first,
+                after,
+                unfetched: Some(0),
+            };
+            snapshot.items = (first..first + 3)
+                .map(|index| presentation_text(&format!("step-{index}"), "Ran 2 commands"))
+                .collect();
+        });
+    };
+    show(&mut app, 200, 0);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.scroll = view::Scroll::new(200.0, 1000.0, 400.0);
+    runtime.unseen_activity = false;
+    drop(app.chat_send(target, Command::Seek { index: 51 }, false));
+    assert!(chat_runtime(&app, card).window_held);
+
+    show(&mut app, 50, 150);
+    assert!(!chat_runtime(&app, card).unseen_activity, "moved back");
+    show(&mut app, 200, 0);
+    assert!(
+        !chat_runtime(&app, card).unseen_activity,
+        "moved to the end"
+    );
+    show(&mut app, 50, 150);
+    show(&mut app, 50, 151);
+    assert!(
+        chat_runtime(&app, card).unseen_activity,
+        "an item arriving after a window that stays put is new"
+    );
 }
 
 #[test]
@@ -15902,6 +15979,18 @@ fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
         runtime.attachment_loading_caption().as_deref(),
         Some("Pasting…")
     );
+    // Send pressed meanwhile says the message waits, on this computer too.
+    assert!(
+        runtime
+            .attachment_inserts
+            .admission
+            .defer_send(PromptMode::Send, 0)
+    );
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Pasting… Your message sends when it's done.")
+    );
+    runtime.attachment_inserts.admission.cancel_send();
     let _ = app.handle_chat_ui(Action::AttachmentProgress(ticket.id(), 1 << 20, 4 << 20));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(
@@ -19344,6 +19433,85 @@ fn a_refused_first_prompt_name_is_offered_again_from_a_chat_on_no_screen() {
     );
 }
 
+/// An agent working in a terminal left of the chat names a named channel, so
+/// the window neither offers nor promises the chat's name. Beside a terminal
+/// whose agent may be stopped, only the daemon's answer renames the row, and
+/// beside one in an unnamed channel the chat's name shows at once.
+#[test]
+fn a_terminals_agent_left_of_the_chat_names_the_channel_first() {
+    use crate::model::{
+        ChannelId,
+        ChannelTitleSource::{Manual, Provider as FromProvider},
+        ProjectChannel, ProjectId,
+    };
+    use crate::workspace_model::{
+        ModelEdit,
+        views::{Pane, Scope, View},
+    };
+    const NAME: &str = "Plan the quarterly roadmap review";
+    for (title, agent) in [
+        ("", false),
+        ("Fix the parser", false),
+        ("Fix the parser", true),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let terminal = app.durable.cards[0].id;
+        let chat = live_chat_for_provider(&mut app, Provider::Claude, None);
+        let target = chat_runtime(&app, chat).target;
+        let id = ChannelId::new();
+        Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
+            id,
+            project_id: ProjectId::new(),
+            title: title.into(),
+            title_source: if title.is_empty() {
+                Manual
+            } else {
+                FromProvider
+            },
+            ordinal: 0,
+            shared: true,
+            cards: vec![terminal, chat],
+            focused: Some(chat),
+            checkout: None,
+        }];
+        let panes = [terminal, chat].map(|card| {
+            Pane::from_card(app.card_state(card).unwrap(), Some("/repo".into())).unwrap()
+        });
+        app.workspace_model.views = vec![View {
+            scope: Scope::Channel(id),
+            revision: 1,
+            panes: panes.to_vec(),
+            retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
+        }];
+        if agent {
+            app.sidebar_state.set_card_activity(
+                terminal,
+                crate::agent::Activity::new(Provider::Claude, crate::agent::ActivityState::Idle),
+            );
+        }
+        let (tx, requests) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = tx;
+        app.chat_ui.channel_names.insert(
+            target,
+            ChannelNameObservation {
+                title: Some((NAME.into(), FromProvider)),
+                pending: true,
+                ..Default::default()
+            },
+        );
+        app.publish_observed_channel_name(target, NAME.into(), FromProvider);
+        let offered = std::iter::from_fn(|| requests.try_recv().ok())
+            .filter(|edit| matches!(edit, ModelEdit::SuggestConversationTitle { .. }))
+            .count();
+        assert_eq!(offered, usize::from(!agent), "{title:?}");
+        let shown = if title.is_empty() { NAME } else { title };
+        assert_eq!(app.durable.channels[0].title, shown);
+        let promised = (!agent).then_some(NAME);
+        assert_eq!(app.automatic_channel_name(id), promised);
+    }
+}
+
 #[test]
 fn a_cleared_channel_name_takes_its_conversation_name_again() {
     use super::super::chrome_ui::Action as Chrome;
@@ -19412,7 +19580,7 @@ fn a_cleared_channel_name_takes_its_conversation_name_again() {
         (placeholder.as_ref(), caption, submit),
         (
             NAME,
-            "The channel takes its chat's name.",
+            "The channel takes its conversation's name.",
             Some("Use automatic name")
         )
     );

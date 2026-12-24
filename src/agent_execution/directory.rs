@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use super::State;
 use crate::{
-    agent::{ActivityState, Provider},
+    agent::{
+        ActivityState, Provider,
+        standing::{Failure, Standing},
+    },
     model::{AgentId, RunId, TerminalId},
 };
 
@@ -189,6 +192,10 @@ pub struct Member {
         deserialize_with = "crate::agent::background::since_background_work"
     )]
     pub background: Option<crate::agent::background::Background>,
+    /// What the daemon makes of everything it knows of the agent, where it
+    /// was asked and could say; see [`crate::terminal_ipc::named::AgentStandings`].
+    #[serde(skip)]
+    pub standing: Option<Standing>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,20 +268,74 @@ impl PromptCache {
     }
 }
 
+/// What a listing says a session is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    Exited,
+    Limited,
+    Failed(Failure),
+    Starting,
+    Stopping,
+    Reported(ActivityState),
+}
+
+impl Shown {
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Exited => "exited",
+            Self::Limited => "limited",
+            Self::Failed(failure) => failure.word(),
+            Self::Starting => "starting",
+            Self::Stopping => "stopping",
+            Self::Reported(activity) => activity.label(),
+        }
+    }
+}
+
 impl Member {
     /// What the session is doing, as a listing names it: a usage limit or an
-    /// exit outranks the activity the provider last reported. A live
+    /// exit outranks the activity the provider last reported, and so does
+    /// whatever else the daemon knows that makes that activity untrue. A live
     /// terminal with no observed agent has none to name.
-    pub fn state_label(&self) -> Option<&'static str> {
+    pub fn shown(&self) -> Option<Shown> {
         if self.exited {
-            Some("exited")
+            Some(Shown::Exited)
         } else if self.limit.is_some() {
-            Some("limited")
+            Some(Shown::Limited)
+        } else if let Some(shown) = self.standing.and_then(|known| self.corrected(known)) {
+            Some(shown)
         } else {
             self.session
                 .state
                 .observed(self.session.provider)
-                .map(ActivityState::label)
+                .map(Shown::Reported)
+        }
+    }
+
+    /// The word for [`Self::shown`].
+    pub fn state_label(&self) -> Option<&'static str> {
+        self.shown().map(Shown::word)
+    }
+
+    /// `known` where the reported activity says something false. The two are
+    /// read a moment apart, so where they can't both hold the activity is left
+    /// to speak for itself.
+    fn corrected(&self, known: Standing) -> Option<Shown> {
+        let nothing_reported = matches!(
+            self.session.state,
+            ActivityState::Idle | ActivityState::Unknown
+        );
+        match known {
+            Standing::Limited => Some(Shown::Limited),
+            Standing::Failed(failure) if nothing_reported => Some(Shown::Failed(failure)),
+            Standing::Starting if nothing_reported => Some(Shown::Starting),
+            Standing::Stopping if self.session.state == ActivityState::Working => {
+                Some(Shown::Stopping)
+            }
+            Standing::NotConnected if nothing_reported => {
+                Some(Shown::Reported(ActivityState::Unknown))
+            }
+            _ => None,
         }
     }
 
