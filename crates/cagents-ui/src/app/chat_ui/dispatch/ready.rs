@@ -688,7 +688,7 @@ impl Cagents {
                         if !matches {
                             runtime.idle_resume = None;
                             None
-                        } else if runtime.snapshot.ready || runtime.can_send_after_idle_resume() {
+                        } else if runtime.snapshot.ready || runtime.silently_parked() {
                             runtime.idle_resume.take().map(|(_, pending)| pending)
                         } else {
                             // Wait for the resumed provider's first ready Wake::Changed.

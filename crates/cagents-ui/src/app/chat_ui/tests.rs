@@ -21208,6 +21208,59 @@ fn silently_parked_chat_hides_stopped_controls_at_rest_and_while_waking() {
     );
 }
 
+/// A provider that ended with nothing wrong, as a finished automation run's
+/// does, is started again by the message sent to it. One that failed, or that
+/// still holds a message from before, is the reader's to start.
+#[test]
+fn sending_to_a_chat_that_ended_well_resumes_it_and_delivers() {
+    let stopped = |error: Option<&str>| {
+        let (mut app, card, target) = parked_claude_chat();
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let mut stopped = (*handle.snapshot()).clone();
+        stopped.generation += 1;
+        stopped.provider_parked = false;
+        stopped.error = error.map(Into::into);
+        handle.publish_snapshot_for_test(stopped);
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        write(&mut app, card, "Look at the second one again");
+        (app, card, target)
+    };
+
+    let (mut app, card, target) = stopped(None);
+    let offer = chat_runtime(&app, card).stopped(false, false);
+    assert_eq!(
+        offer.guidance,
+        "Claude Code stopped. Send a message to continue."
+    );
+    assert_eq!(
+        offer.primary,
+        Some(("Resume chat", stopped::Press::Reconnect, true))
+    );
+    assert!(chat_runtime(&app, card).composer_submit_available());
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let _live = finish_parked_resume(&mut app, card, true);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), None);
+    assert!(runtime.composer.text().trim().is_empty());
+    assert!(!runtime.commands.is_idle(), "the message went");
+
+    let (mut app, card, target) = stopped(Some("Claude Code exited: exit status: 3"));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert!(app.chat_ui.attempt(card).is_none());
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text(), "Look at the second one again");
+    assert!(runtime.composer_note().unwrap().contains("Resume chat"));
+
+    let (mut app, card, target) = stopped(None);
+    let anchor = chat_runtime(&app, card).held_prompt_anchor();
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .followups
+        .push(Followup::new(1, "Earlier".into(), Vec::new(), anchor));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert!(app.chat_ui.attempt(card).is_none());
+}
+
 #[test]
 fn failed_resume_of_parked_chat_surfaces_try_again_recovery() {
     let (mut app, card, target) = parked_claude_chat();
