@@ -11515,6 +11515,10 @@ fn the_persons_stop_keeps_what_others_queued() {
     let ids: Vec<_> = waiting.iter().map(|entry| entry.id).collect();
     let runs: Vec<_> = queued.iter().map(|run| run.as_uuid()).collect();
     assert_eq!(ids, runs);
+    // The first is a prompt and the second a message, which lets what the
+    // person wrote in the chat go first.
+    let after: Vec<_> = waiting.iter().map(|entry| entry.after_person).collect();
+    assert_eq!(after, [false, true]);
     for (entry, text) in waiting.iter().zip(["QUEUE_ORDER_1", "QUEUE_ORDER_2"]) {
         // The message as it was written, without the frame its run has.
         assert_eq!(entry.text, text);
@@ -11562,8 +11566,14 @@ fn what_waits_for_an_agent_names_who_gave_it() {
     }
     let (host, request, path) = fixture();
     let root = path.parent().unwrap();
+    let _chats = records_chats(&host, root);
     let first = busy_agent(&host, request, root);
     let agent = first.agent.id;
+    // The first run is the turn itself, which waits for nothing.
+    eventually(
+        || waiting_work(&host, agent).is_empty(),
+        "the run at work still reads as waiting",
+    );
     let session = TerminalId::new();
     registry(&host)
         .unwrap()

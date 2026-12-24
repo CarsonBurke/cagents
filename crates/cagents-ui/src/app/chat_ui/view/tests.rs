@@ -16310,6 +16310,7 @@ fn what_others_sent_names_its_sender_and_offers_no_edit() {
     says(&runtime, "Goes after the stop");
     for (waits, expected) in [
         (For::Usage, "Waiting for usage"),
+        (For::Access, "Waiting. The agent's account or model"),
         (For::Slot, "Waiting for an agent slot"),
     ] {
         runtime.waiting_work = waiting_work::Waiting::of(vec![crate::chat::waiting_work::Entry {
@@ -16318,6 +16319,47 @@ fn what_others_sent_names_its_sender_and_offers_no_edit() {
         }]);
         says(&runtime, expected);
     }
+}
+
+/// A message lets the reader's own waiting messages go first, for as long as
+/// they wait, and says so. A prompt goes by itself.
+#[test]
+fn what_others_sent_says_when_it_goes_after_the_readers() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.capabilities.queue_holds = true;
+    let mut message = chat::QueuedMessage::new("a".into(), "Mine".into());
+    message.delivery = chat::QueueDelivery::NextTurn;
+    snapshot.queued_messages = vec![message];
+    let after = |after_person| {
+        waiting_work::Waiting::of(vec![crate::chat::waiting_work::Entry {
+            after_person,
+            ..waiting_work::tests::entry(lead(), "Check the build")
+        }])
+    };
+    let says = |runtime: &Runtime, expected: &str| {
+        let (_, names) = queue_shown(runtime, 900.0);
+        names.iter().any(|name| name.starts_with(expected))
+    };
+    runtime.waiting_work = after(true);
+    assert!(says(&runtime, "Waiting for you"));
+    assert!(says(&runtime, "After your messages"));
+    assert!(!says(&runtime, "Sending…"));
+    runtime.waiting_work = after(false);
+    assert!(says(&runtime, "Sending…"));
+    assert!(!says(&runtime, "After your messages"));
+    // Still true while a turn runs, or is stopped from elsewhere.
+    runtime.waiting_work = after(true);
+    Arc::make_mut(&mut runtime.snapshot).busy = true;
+    assert!(says(&runtime, "After your messages"));
+    Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
+    assert!(says(&runtime, "After your messages"));
+    // With none of the reader's left, it goes.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = false;
+    snapshot.detail.clear();
+    snapshot.queued_messages.clear();
+    assert!(says(&runtime, "Sending…"));
 }
 
 /// Taking everything back brings the person's own messages alone.
@@ -16374,7 +16416,7 @@ fn a_heading_over_mixed_senders_speaks_only_of_ones_own() {
 
 #[test]
 fn stop_says_that_what_others_sent_stays() {
-    const STAYS: &str = "What others sent stays queued and goes next.";
+    const STAYS: &str = "What others sent stays queued.";
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = true;

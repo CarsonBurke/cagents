@@ -651,25 +651,27 @@ impl Registry {
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
-        let mut limited = false;
+        // What stopped the run that holds up those behind it.
+        let mut stopped = None;
         let mut waiting = Vec::new();
         for (id, key, prompt, files, given, slot, held) in rows {
-            limited |= held;
+            let id: RunId = id.parse().map_err(|_| "Stored agent run ID is invalid")?;
+            if held {
+                stopped = Some(if limits::stopped_by_usage(&self.db, id)? {
+                    For::Usage
+                } else {
+                    For::Access
+                });
+            }
             if given {
                 continue;
             }
             waiting.push(WaitingRun {
-                id: id.parse().map_err(|_| "Stored agent run ID is invalid")?,
+                id,
                 key,
                 prompt,
                 files,
-                waits: if limited {
-                    For::Usage
-                } else if slot {
-                    For::Slot
-                } else {
-                    For::Turn
-                },
+                waits: stopped.unwrap_or(if slot { For::Slot } else { For::Turn }),
             });
         }
         Ok(waiting)

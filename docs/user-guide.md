@@ -2443,7 +2443,8 @@ now** sends them then, and so does the next message you send, also one written
 while the turn is stopping. A turn that ends by itself sends the queue as usual.
 What another agent or the command line queued for this chat's agent is listed
 there too, with who sent it and what it waits for, and stays queued after
-**Stop** to go next.
+**Stop**. Messages cagents has yet to hand to the agent aren't listed, nor is
+anything for agents in terminals or chats on another device.
 
 ### Branches and child agents
 

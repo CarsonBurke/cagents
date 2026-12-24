@@ -136,7 +136,7 @@ impl Runtime {
             (false, true) => Some(format!("Send now delivers {messages} {spared}")),
             (false, false) => None,
         };
-        let others = others.then(|| "What others sent stays queued and goes next.".to_owned());
+        let others = others.then(|| "What others sent stays queued.".to_owned());
         // Stop leaves the turn's background subagents at work where the
         // provider spares them; each has its own Stop.
         let running_on = self

@@ -10,6 +10,7 @@ pub(in crate::app::chat_ui) fn entry(from: Option<Sender>, text: &str) -> Entry 
         text: text.into(),
         files: 0,
         waits: For::Turn,
+        after_person: false,
     }
 }
 
@@ -61,8 +62,15 @@ fn a_long_sender_and_message_stay_within_a_row() {
     assert_eq!(row.text.chars().count(), 1000, "hovering shows more of it");
 }
 
+/// What was read before may have gone since, and an older daemon never says so.
+#[test]
+fn an_unanswered_question_lists_nothing() {
+    assert!(answered(Ok(None)).is_empty());
+    assert!(answered(Err(crate::control::ControlError::ConnectionClosed)).is_empty());
+    assert_eq!(answered(Ok(Some(vec![entry(None, "Go on")]))).len(), 1);
+}
+
 /// Two reads can finish out of order; the queue shows what the later found.
-/// One that failed leaves what was read before.
 #[test]
 fn an_older_answer_does_not_replace_a_newer_one() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -95,7 +103,12 @@ fn an_older_answer_does_not_replace_a_newer_one() {
     let newer = ask(&mut app);
     assert_eq!(read(&mut app, newer, "Newer"), ["Newer"]);
     assert_eq!(read(&mut app, older, "Older"), ["Newer"]);
-    ask(&mut app);
-    drop(app.handle_chat_ui(Action::WaitingWorkRead(Vec::new())));
-    assert_eq!(chat_runtime(&app, card).waiting_work.rows().len(), 1);
+    let unanswered = ask(&mut app);
+    let answer = Answer {
+        target,
+        asked: unanswered,
+        entries: answered(Ok(None)),
+    };
+    drop(app.handle_chat_ui(Action::WaitingWorkRead(vec![answer])));
+    assert!(chat_runtime(&app, card).waiting_work.rows().is_empty());
 }

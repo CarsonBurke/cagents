@@ -154,7 +154,7 @@ fn a_held_run_is_sent_only_what_carries_it_on() {
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
 }
 
-/// What waits behind a run at its limit waits for usage too, until that run
+/// What waits behind a run at its limit waits for what that run does, until it
 /// goes on. The run itself was given to its provider, so it isn't listed.
 #[test]
 fn a_run_behind_a_limited_one_waits_for_usage() {
@@ -170,6 +170,16 @@ fn a_run_behind_a_limited_one_waits_for_usage() {
             .collect()
     };
     assert_eq!(waits(&registry), [(queued, For::Usage)]);
+    // An automation's run is held for its sign-in or for capacity too.
+    registry
+        .db
+        .execute(
+            "UPDATE agent_run_limits
+             SET result = json_set(result, '$.diagnostic', 'authentication_error: invalid credentials')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(waits(&registry), [(queued, For::Access)]);
     go_on(&mut registry, head.run.id, 6);
     assert_eq!(waits(&registry), [(queued, For::Turn)]);
 }

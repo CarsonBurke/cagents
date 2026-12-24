@@ -4065,8 +4065,9 @@ mod tests {
         let request = ChatWaitingWork(TerminalId::from_uuid(uuid::Uuid::from_u128(1)));
         let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, &request).unwrap();
         assert_eq!(framed.decode_payload::<ChatWaitingWork>().unwrap(), request);
-        let entry = |id, from, text: &str, files, waits| Entry {
+        let entry = |id, from: Option<Sender>, text: &str, files, waits| Entry {
             id: uuid::Uuid::from_u128(id),
+            after_person: from == Some(Sender::Cagents),
             from,
             text: text.into(),
             files,
@@ -4085,6 +4086,7 @@ mod tests {
                 For::Usage,
             ),
             entry(5, None, "Check", 0, For::Turn),
+            entry(6, None, "Test", 0, For::Access),
         ]);
         let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
         assert_eq!(

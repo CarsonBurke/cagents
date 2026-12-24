@@ -51,6 +51,8 @@ pub(super) struct Row {
     /// The message, as far as the daemon sent it.
     pub(super) text: String,
     pub(super) waits: For,
+    /// Whether the reader's own queued messages go before it.
+    pub(super) after_person: bool,
     pub(super) by_cagents: bool,
 }
 
@@ -84,6 +86,7 @@ impl Row {
             line,
             text: entry.text,
             waits: entry.waits,
+            after_person: entry.after_person,
             by_cagents,
         }
     }
@@ -114,31 +117,38 @@ pub(in crate::app) fn chat_of(agent: &Agent) -> Option<TerminalId> {
     }
 }
 
-/// Asks over one connection. What isn't answered stays as it was last read.
+/// Asks over one connection. A question that fails is answered with nothing:
+/// what was read before may have gone since.
 fn ask(asked: Vec<(Target, Arc<()>, TerminalId)>) -> Vec<Answer> {
     let mut daemon = match limit_wait::connect() {
-        Ok(daemon) => daemon,
+        Ok(daemon) => Some(daemon),
         Err(error) => {
             tracing::warn!(%error, "couldn't ask what waits for an agent");
-            return Vec::new();
+            None
         }
     };
     asked
         .into_iter()
-        .filter_map(
-            |(target, asked, chat)| match daemon.chat_waiting_work(chat) {
-                Ok(entries) => entries.map(|entries| Answer {
-                    target,
-                    asked,
-                    entries,
-                }),
-                Err(error) => {
-                    tracing::warn!(%error, %chat, "couldn't read what waits for an agent");
-                    None
-                }
-            },
-        )
+        .map(|(target, asked, chat)| Answer {
+            target,
+            asked,
+            entries: daemon
+                .as_mut()
+                .map(|daemon| answered(daemon.chat_waiting_work(chat)))
+                .unwrap_or_default(),
+        })
         .collect()
+}
+
+/// What an answer lists: nothing where the question failed, or from a daemon
+/// that doesn't know it.
+fn answered(answer: Result<Option<Vec<Entry>>, crate::control::ControlError>) -> Vec<Entry> {
+    answer
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "couldn't read what waits for an agent");
+            None
+        })
+        .unwrap_or_default()
 }
 
 impl Cagents {

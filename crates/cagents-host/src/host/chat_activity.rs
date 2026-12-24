@@ -166,7 +166,10 @@ pub(super) fn waiting_work(
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
     let mut entries = Vec::with_capacity(runs.len());
     for run in runs {
-        let (from, mut text) = if let Some(id) = run.key.strip_prefix(MESSAGE_RUN_KEY) {
+        let message = run.key.strip_prefix(MESSAGE_RUN_KEY);
+        // The courier lets what the person wrote go before any message.
+        let after_person = message.is_some();
+        let (from, mut text) = if let Some(id) = message {
             let id = id
                 .parse()
                 .map_err(|_| failed("A stored message ID is invalid"))?;
@@ -190,6 +193,7 @@ pub(super) fn waiting_work(
             text,
             files: run.files,
             waits: run.waits,
+            after_person,
         });
     }
     Ok(entries)

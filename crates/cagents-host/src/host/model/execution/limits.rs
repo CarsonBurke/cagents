@@ -407,6 +407,12 @@ pub(super) fn left(db: &Connection, run: RunId) -> Result<Option<Stopped>, Execu
     .transpose()
 }
 
+/// Whether the account's spent allowance is what stopped `run` last, rather
+/// than its sign-in or the provider's capacity.
+pub(super) fn stopped_by_usage(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    Ok(left(db, run)?.is_some_and(|last| last.cause == Some(Cause::Usage)))
+}
+
 pub(super) fn is_held(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
     Ok(db.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.id = ?1 AND {HELD})"),

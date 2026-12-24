@@ -1827,13 +1827,16 @@ impl Runtime {
         // What others gave the agent is not the reader's to change, and has no
         // place in the order of what is.
         let own = rows.len();
+        let own_wait = rows.iter().any(|row| row.timing.turn() == Some(1));
         for waiting in self.waiting_work.rows() {
             rows.push(QueueRow {
                 key: queue_row_key("waiting", waiting.id.as_bytes()),
                 timing: match waiting.waits {
                     For::Usage => QueueTiming::WithUsage,
+                    For::Access => QueueTiming::ForAccess,
                     For::Slot => QueueTiming::ForSlot,
                     For::Turn if self.update_holds => QueueTiming::AfterUpdate,
+                    For::Turn if waiting.after_person && own_wait => QueueTiming::AfterReader,
                     For::Turn if self.snapshot.stopping() && !waiting.by_cagents => {
                         QueueTiming::AfterStop
                     }

@@ -18,6 +18,10 @@ pub struct Entry {
     pub files: usize,
     #[serde(default)]
     pub waits: For,
+    /// Whether it also waits for what the person has queued in the
+    /// conversation itself, as a message does and a prompt does not.
+    #[serde(default)]
+    pub after_person: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +43,9 @@ pub enum For {
     Slot,
     /// Usage on the agent's account.
     Usage,
+    /// The agent's account or model to take work again, for another reason
+    /// than usage, such as a sign-in.
+    Access,
     /// The agent's turn, or something a later daemon names.
     #[default]
     #[serde(other)]
@@ -57,5 +64,6 @@ mod tests {
         .unwrap();
         assert_eq!(entry.waits, For::Turn);
         assert_eq!(entry.files, 0);
+        assert!(!entry.after_person);
     }
 }
