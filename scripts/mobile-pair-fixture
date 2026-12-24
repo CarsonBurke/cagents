@@ -267,7 +267,7 @@ for port in range(2244, 2264):
 ListenAddress 127.0.0.1:$port
 HostKey $base/host_key
 PidFile $base/sshd.pid
-AuthorizedKeysFile $base/authorized_keys
+AuthorizedKeysFile $base/authorized_keys $base/home/.ssh/authorized_keys
 AuthenticationMethods publickey
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -275,6 +275,10 @@ UsePAM no
 StrictModes no
 AllowUsers $USER
 EOF
+    # Whatever a key may run here, it runs as this computer: another of the
+    # person's computers reaches its cagents with a plain key, and a phone
+    # that one introduces has the line cagents itself writes.
+    [ -n "$evidence_task" ] || echo "SetEnv $(own_environment)" >>"$base/sshd_config"
     if $certificate; then
         ssh-keygen -q -t ed25519 -N '' -C fixture-ca -f "$base/ca" >/dev/null
         ssh-keygen -q -s "$base/ca" -h -I fixture-host -n "$(IFS=,; echo "${hosts[*]},127.0.0.1")" -V -5m:+1d "$base/host_key.pub"

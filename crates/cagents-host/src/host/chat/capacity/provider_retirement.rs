@@ -571,6 +571,56 @@ mod tests {
         broker
     }
 
+    /// Waits for chat `id` to be at rest, which it can be a moment after its run
+    /// is recorded as finished.
+    fn at_rest(host: &SharedHost, id: TerminalId) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while {
+            let state = host.lock().unwrap();
+            idle_candidate(&state, id, &state.chats[&id]).is_none()
+        } {
+            assert!(Instant::now() < deadline, "the conversation never rested");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Sweeps until the outdated provider of chat `id` has stopped. The helper
+    /// refuses a conversation that moved on since the daemon last read it, and
+    /// the app then sweeps again later. One that doesn't answer is a failure.
+    fn stop_outdated(host: &SharedHost, id: TerminalId, handle: &Handle) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut met = Vec::new();
+        loop {
+            let mut sweep = Sweep::default();
+            let started = Instant::now();
+            sweep.collect(host, agent_execution::now());
+            if handle.is_completed() {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the helper gave no answer within its limit, after {met:?}"
+            );
+            let state = host.lock().unwrap();
+            let found = if sweep.retry_at.contains_key(&id) {
+                "its helper refused or failed"
+            } else if idle_candidate(&state, id, &state.chats[&id]).is_none() {
+                "it was not at rest"
+            } else {
+                "it came to rest during the sweep, or a start held it"
+            };
+            drop(state);
+            if met.last().is_none_or(|(last, _)| *last != found) {
+                met.push((found, started.elapsed()));
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the outdated provider never stopped: {met:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn retires_at_cache_expiry_or_after_thirty_minutes_without_an_estimate() {
         let finished = 90_000;
@@ -1886,6 +1936,8 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let current = host.lock().unwrap().chats[&source.id].current_session();
         let handed = agent_execution::tests::HandedOver::record(&host, &current);
 
+        at_rest(&host, source.id);
+
         // Even with stale terminal-origin metadata (no live terminal attached),
         // an outdated idle actor is eligible immediately on startup. Restore
         // the real helper's issued session before retiring so final receipt
@@ -1918,7 +1970,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         // Rotating at the current timestamp (no 30-minute idle wait) stops the
         // provider, exits the outdated helper process, and records deliberate close.
         assert!(!handle.is_completed());
-        Sweep::default().collect(&host, agent_execution::now());
+        stop_outdated(&host, source.id, &handle);
         assert!(handle.is_completed());
         assert!(
             provider.reaped(),
@@ -1987,7 +2039,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
 
         // Even while visible to a subscriber, the outdated provider stops and
         // frees its capacity slot; the helper stays attached until detach.
-        Sweep::default().collect(&host, agent_execution::now());
+        stop_outdated(&host, source.id, &handle);
         assert!(
             provider.reaped(),
             "visible outdated provider must still stop"
@@ -2082,7 +2134,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
 
         // Exercises the `!supports_provider_retirement()` (`try_stop_if_idle`)
         // branch used for 0.2.9-era helpers, then reaps the helper process.
-        Sweep::default().collect(&host, agent_execution::now());
+        stop_outdated(&host, source.id, &handle);
         assert!(handle.is_completed());
         assert!(!handle.provider_parked());
         assert!(
@@ -2121,6 +2173,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, _) = confirmed_conversation(&host, &path, &accepted);
         let _outdated = super::outdated_test_override::mark(source.id);
+        at_rest(&host, source.id);
 
         {
             let mut state = host.lock().unwrap();

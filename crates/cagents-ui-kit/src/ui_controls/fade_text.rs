@@ -565,12 +565,13 @@ struct Faded<'a, Message> {
     lines: usize,
 }
 
-/// A text read out as `name`, over `bounds`, whatever of it is drawn.
-fn paragraph_node(bounds: Rectangle, name: &str, id: Id) -> iced_accessibility::A11yTree {
+/// A text read out as `name` where `layout` shows it, whatever of it is drawn.
+fn paragraph_node(layout: Layout<'_>, name: &str, id: Id) -> iced_accessibility::A11yTree {
     use iced_accessibility::{
         A11yTree,
         accesskit::{Live, Node, Rect, Role},
     };
+    let bounds = layout.bounds() - layout.virtual_offset();
     let mut node = Node::new(Role::Paragraph);
     node.set_label(name.to_owned().into_boxed_str());
     node.set_bounds(Rect::new(
@@ -1055,7 +1056,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
     ) -> iced_accessibility::A11yTree {
         match (&self.name, self.line.as_widget().id()) {
             (AccessibleName::ParentControl, _) => iced_accessibility::A11yTree::default(),
-            (AccessibleName::Full(name), Some(id)) => paragraph_node(layout.bounds(), name, id),
+            (AccessibleName::Full(name), Some(id)) => paragraph_node(layout, name, id),
             _ => self
                 .line
                 .as_widget()

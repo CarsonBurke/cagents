@@ -147,7 +147,8 @@ fn chose_built_in_monitor(git: &CommandSpec) -> bool {
 mod tests {
     use super::*;
     use std::{
-        os::unix::net::UnixListener,
+        net::Shutdown,
+        os::{fd::OwnedFd, unix::net::UnixListener},
         path::PathBuf,
         process::{Command, Output, Stdio},
     };
@@ -365,8 +366,9 @@ mod tests {
         let plain = setups.root.join("plain");
         assert_eq!(monitor_if(&plain, || unreachable!()), NO_MONITOR);
 
-        // A monitor that stopped without removing its socket.
-        drop(listener);
+        // A monitor that stopped without removing its socket. Shut down too:
+        // a process another test is just starting still holds a copy of it.
+        let _ = UnixStream::from(OwnedFd::from(listener)).shutdown(Shutdown::Both);
         assert!(private.join("fsmonitor--daemon.ipc").exists());
         assert_eq!(monitor_if(&linked, || true), NO_MONITOR);
     }
