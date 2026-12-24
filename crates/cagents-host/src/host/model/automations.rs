@@ -5,7 +5,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
-use super::{Registry, automation_audit, automation_notifications, steward_queue};
+use super::{
+    Registry, automation_audit, automation_merges, automation_notifications, steward_queue,
+};
 
 mod going_back;
 mod history;
@@ -24,7 +26,7 @@ pub(super) fn migrate_history(tx: &Transaction<'_>) -> Result<(), String> {
 use crate::automations::LifecycleCause;
 use crate::automations::{
     AccountReason, Automation, Definition, Firing, FiringState, HistoryCursor, HistoryPage,
-    MAX_HISTORY_PAGE, Occurrence, RunAccount, SessionMode, Summary, Visibility,
+    MAX_HISTORY_PAGE, Occurrence, PromptScope, RunAccount, SessionMode, Summary, Visibility, When,
 };
 use crate::host::automations::target::Identity as TargetIdentity;
 
@@ -194,6 +196,7 @@ pub(super) fn close_project(
         automation.updated_ms = now_ms;
         write_revision(tx, &automation, &target_identity)?;
         write_automation(tx, &automation)?;
+        automation_merges::disarm(tx, automation.id)?;
         automation_audit::record(tx, &automation, LifecycleCause::ProjectClosed, None)?;
         if was_enabled {
             automation_notifications::queue(tx, &automation, LifecycleCause::ProjectClosed, None)?;
@@ -1029,6 +1032,7 @@ impl Registry {
         if pause && automation.execution_revision == firing.revision {
             automation.enabled = false;
             automation.next = None;
+            automation_merges::unstart(&tx, &firing)?;
         }
         write_firing(&tx, &firing)?;
         write_automation(&tx, &automation)?;
@@ -2202,6 +2206,16 @@ impl Registry {
             && !target_changed
             && !previous_target.has_fingerprint()
             && target_identity.has_fingerprint();
+        // One started by its own project's merges never listened to those of
+        // the project it moves to.
+        let another_trigger = automation.definition.when != definition.when
+            || matches!(
+                definition.when,
+                When::PullRequestMerged {
+                    scope: PromptScope::Project
+                }
+            ) && automation.definition.agent.target.repository
+                != definition.agent.target.repository;
         automation.definition = definition;
         automation.updated_ms = now_ms;
         if material {
@@ -2235,6 +2249,9 @@ impl Registry {
         };
         write_revision(&tx, &automation, saved_target)?;
         write_automation(&tx, &automation)?;
+        if another_trigger {
+            automation_merges::disarm(&tx, automation.id)?;
+        }
         automation_audit::record(&tx, &automation, LifecycleCause::Edited, None)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
@@ -2524,6 +2541,9 @@ pub(super) fn set_enabled_in(
     automation.updated_ms = now_ms;
     write_revision(tx, &automation, &target_identity)?;
     write_automation(tx, &automation)?;
+    if !automation.enabled {
+        automation_merges::disarm(tx, automation.id)?;
+    }
     automation_audit::record(
         tx,
         &automation,
@@ -2626,7 +2646,11 @@ fn find_automation(db: &Connection, id: Uuid) -> Result<Option<Automation>, Stri
 }
 
 fn write_automation(tx: &Connection, automation: &Automation) -> Result<(), String> {
+    let armed = automation_merges::armed(tx, automation.id)?;
     write_automation_alone(tx, automation)?;
+    if let Some(armed) = armed {
+        automation_merges::keep_arm(tx, automation.id, armed)?;
+    }
     steward_queue::settle(tx, automation)
 }
 
@@ -2902,17 +2926,31 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let mut automation = read_automation(&tx, id)?;
-        let key = occurrence_key(expected_execution_revision, &trigger);
-        let merge = matches!(trigger, Trigger::PullRequestMerged { .. });
+        let occurrence = occurrence_key(expected_execution_revision, &trigger);
+        let merge = match &trigger {
+            Trigger::PullRequestMerged { request, .. } => Some(*request),
+            _ => None,
+        };
         let attempt = match &trigger {
             Trigger::StewardQueue { attempt, .. } => Some(*attempt),
             _ => None,
         };
         // A merge starts an automation once, whatever its edits since, and
         // even once its run has left the history.
-        if merge && super::automation_merges::started(&tx, id, &key)? {
+        if merge.is_some() && automation_merges::started(&tx, id, &occurrence)? {
             return Err("This merge already started the automation".into());
         }
+        // A run for it that stopped the automation with nothing sent leaves
+        // its key to the history, and this one takes another.
+        let key = match merge {
+            Some(request)
+                if read_firing_key(&tx, id, &occurrence, expected_execution_revision)?
+                    .is_some() =>
+            {
+                format!("{occurrence}:{request}")
+            }
+            _ => occurrence.clone(),
+        };
         if let Some(firing) = read_firing_key(&tx, id, &key, expected_execution_revision)? {
             if firing.revision != expected_execution_revision {
                 return Err(
@@ -3021,7 +3059,7 @@ impl Registry {
         };
         // As with prompts and merges, the caller waits for an earlier run to
         // finish rather than skipping a merge or an item of the steward queue.
-        if merge && automation.active_firing.is_some() || attempt.is_some() && !has_room {
+        if merge.is_some() && automation.active_firing.is_some() || attempt.is_some() && !has_room {
             return Err("An earlier run is still active".into());
         }
         if attempt.is_some() && !project_open {
@@ -3112,8 +3150,9 @@ impl Registry {
         automation.updated_ms = now_ms;
         write_firing(&tx, &firing)?;
         write_automation(&tx, &automation)?;
-        if merge {
-            super::automation_merges::start(&tx, id, &key)?;
+        // One it stopped at, with nothing sent, still waits for it.
+        if merge.is_some() && automation.enabled {
+            automation_merges::start(&tx, id, &occurrence)?;
         }
         if !project_open {
             automation_audit::record(
@@ -3232,7 +3271,7 @@ impl Registry {
             None
         } else {
             let definition = read_definition(&tx, firing.automation, firing.revision)?;
-            let key = occurrence_key(firing.revision, &firing.trigger);
+            let key = read_occurrence_key(&tx, firing.id)?;
             accept_firing(
                 &tx,
                 &mut automation,
@@ -3343,7 +3382,7 @@ impl Registry {
         let waiting = firing.diagnostic.clone();
         let accepted = if still_current(&automation, &firing) {
             let definition = read_definition(&tx, firing.automation, firing.revision)?;
-            let key = occurrence_key(firing.revision, &firing.trigger);
+            let key = read_occurrence_key(&tx, firing.id)?;
             accept_firing(
                 &tx,
                 &mut automation,
@@ -3878,6 +3917,7 @@ fn refuse_start(
         automation.enabled = false;
         automation.next = None;
         automation.updated_ms = now_ms;
+        automation_merges::unstart(tx, firing)?;
         // Attention checks the saved rows; the caller writes them again with
         // the same state.
         write_firing(tx, firing)?;
@@ -3912,6 +3952,16 @@ fn occurrence_key(revision: u64, trigger: &crate::automations::Trigger) -> Strin
             format!("steward-queue:{attempt}")
         }
     }
+}
+
+/// The key the saved firing was claimed under.
+fn read_occurrence_key(db: &Connection, firing: Uuid) -> Result<String, String> {
+    db.query_row(
+        "SELECT occurrence_key FROM automation_firings WHERE id=?1",
+        [firing.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn read_target_identity(
