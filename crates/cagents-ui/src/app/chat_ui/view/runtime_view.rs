@@ -326,7 +326,7 @@ impl Runtime {
             .then(|| chat::failure::Failure::parse(self.session.launch.provider, detail))
             .flatten();
             match failure {
-                Some(failure) => identity.push_str(&failure.summary),
+                Some(_) => identity.push_str(&self.child_failure_words(agent, detail)),
                 None => identity.push_str(&Self::short_description(detail, 120)),
             }
         }
@@ -497,10 +497,7 @@ impl Runtime {
                         } else {
                             Icon::AgentWorking
                         };
-                    (
-                        glyph,
-                        chat::failure::summary(self.session.launch.provider, error).into_owned(),
-                    )
+                    (glyph, self.child_failure_words(agent, error))
                 } else {
                     let activity = items_activity(&agent.items);
                     let label = if activity == "Working" && !agent.detail.trim().is_empty() {

@@ -344,6 +344,14 @@ pub enum Action {
     /// walk starts again from it.
     SearchFocused(Target),
     ToggleFailure(Target, String),
+    /// Continues a chat its account stopped on the account the person chose.
+    ContinueOn(Target, crate::account::AccountId),
+    ContinuedOn(
+        CardId,
+        Result<crate::terminal_ipc::named::ChatContinueOnReply, String>,
+    ),
+    /// Opens or closes the list of accounts such a chat can continue on.
+    ToggleContinueOn(Target),
     CopyFailure(Target, String),
     FailureCopied(
         Target,
@@ -1021,6 +1029,9 @@ impl Action {
             Self::SearchType(..) => "SearchType",
             Self::SearchFocused(..) => "SearchFocused",
             Self::ToggleFailure(..) => "ToggleFailure",
+            Self::ContinueOn(..) => "ContinueOn",
+            Self::ContinuedOn(..) => "ContinuedOn",
+            Self::ToggleContinueOn(..) => "ToggleContinueOn",
             Self::CopyFailure(..) => "CopyFailure",
             Self::FailureCopied(..) => "FailureCopied",
             Self::Unfold(..) => "Unfold",
@@ -1402,6 +1413,7 @@ impl Action {
             | Self::RetryEarlierHistory(target)
             | Self::Interrupt(target)
             | Self::ChangeLimitWait(target, _)
+            | Self::ContinueOn(target, _)
             | Self::Attach(target)
             | Self::Paste(target)
             | Self::Dropped(target, _)

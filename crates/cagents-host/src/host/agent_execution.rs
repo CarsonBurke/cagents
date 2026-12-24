@@ -5,6 +5,7 @@ use super::{
     control_gate::OwnedShared,
     model::{Registry, Selection},
     state::{ClientId, HostState, SharedHost},
+    unfinished::Who,
 };
 use crate::{
     agent_execution::{
@@ -789,6 +790,8 @@ fn accept_with_acknowledgment(
     // The person typing in a shell they opened acts under its authority, but
     // writes their own words, as on their own connection.
     let session = session.filter(|session| !presenter::person_in(authority, *session));
+    let by_person = session.is_none();
+    let stops = super::unfinished::stops(host);
     request.idempotency_key =
         follow_up_key(session, login_retry.is_some(), request.idempotency_key);
     // While a confirmed update holds new turns, a prompt for an existing
@@ -877,6 +880,14 @@ fn accept_with_acknowledgment(
             accepted => break accepted?,
         }
     };
+    if let Some(session) = &accepted.agent.session {
+        // An automation's prompt is nobody writing now.
+        let who = match origin {
+            Origin::User | Origin::Child { .. } if by_person => Who::Person,
+            _ => Who::Owner,
+        };
+        super::unfinished::wrote(host, session.id(), who, stops);
+    }
     announce(host, &registry);
     let start = start_with_interrupt(host, &accepted, interrupt && accepted.created);
     Ok((accepted, start))
@@ -2618,6 +2629,9 @@ pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
     }
     drop(registry);
     super::automations::wake(host);
+    if let Some(work) = host.services().work() {
+        work.agents_changed();
+    }
     // A run that ended may let the prompt waiting behind it start.
     mailbox::wake(host);
     continuation::give_up_undecided(host);
@@ -3399,7 +3413,7 @@ fn retire_closed_agent_attention(host: &SharedHost, session: Option<&HostedSessi
     // A closed agent's conversation takes its schedule and lines with it.
     if let Some(HostedSession::Chat(session)) = session {
         super::schedules::closed(host, session.id);
-        super::unfinished::closed(host, session.id);
+        continuation::closed_for_good(host, session.id);
     }
 }
 
@@ -3707,16 +3721,29 @@ pub(super) fn process(
             process_request(host, authority, operation).map_err(String::from)
         }
         Operation::Status(id) => {
-            status(host, &authority, id).map(|(agent, run)| Reply::Status { agent, run })
+            let (agent, run) = status(host, &authority, id)?;
+            if run.state.is_terminal() {
+                let given = registry(host)?
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .last_given_run(id)?;
+                owner_read_end(host, &agent, given);
+            }
+            Ok(Reply::Status { agent, run })
         }
         Operation::Run(id) => {
             let origin = origin(host, &authority)?;
-            let registry = registry(host)?;
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let run = registry.agent_run(id)?;
-            let agent = registry.agent(run.agent)?;
+            let (agent, run) = {
+                let registry = registry(host)?;
+                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                let run = registry.agent_run(id)?;
+                (registry.agent(run.agent)?, run)
+            };
             if agent.origin != origin {
                 return Err("This caller does not own the agent".into());
+            }
+            if run.state.is_terminal() {
+                owner_read_end(host, &agent, Some(id));
             }
             Ok(Reply::Status { agent, run })
         }
@@ -3765,9 +3792,22 @@ pub(super) fn process(
             account_info::read(host, &authority, query).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
-            let (_, _, handle) = owned_provider(host, &authority, id)?;
+            let (agent, _, handle) = owned_provider(host, &authority, id)?;
             refresh_retained_requests(&handle);
-            Ok(Reply::Requests(displayed_requests(&handle)))
+            let requests = displayed_requests(&handle);
+            if !requests.is_empty()
+                && matches!(agent.origin, Origin::Child { .. })
+                && let Some(work) = host.services().work()
+            {
+                let waiting = registry(host)?
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .waiting_run(id)?;
+                if let Some(run) = waiting {
+                    work.owner_read_requests(run, &requests);
+                }
+            }
+            Ok(Reply::Requests(requests))
         }
         Operation::Control { agent, command } => {
             control(host, &authority, agent, command).map(|(requests, _)| Reply::Requests(requests))
@@ -3975,6 +4015,62 @@ fn refresh_retained_requests(handle: &chat::runtime::Handle) {
     let _ = handle.refresh_retained_state();
 }
 
+/// The session that started `agent` read how `run` ended, so nothing is to
+/// tell it.
+fn owner_read_end(host: &SharedHost, agent: &Agent, run: Option<RunId>) {
+    if matches!(agent.origin, Origin::Child { .. })
+        && let Some(run) = run
+        && let Some(work) = host.services().work()
+    {
+        work.owner_read_end(run);
+    }
+}
+
+/// What `child` waits for that the chat `owner`, whose agent it is, could
+/// answer: a question, but an approval only where [`Control::Answer`] would
+/// take one from it. `None` while its provider says nothing of what it asks.
+pub(super) fn requests_for_owner(
+    host: &SharedHost,
+    owner: TerminalId,
+    child: &Agent,
+) -> Option<Vec<chat::Request>> {
+    let Some(HostedSession::Chat(session)) = &child.session else {
+        return None;
+    };
+    let mut requests = host
+        .chat_presentation()
+        .non_completed_handle_for_process(session)
+        .map(|handle| displayed_requests(&handle))
+        .filter(|requests| !requests.is_empty())?;
+    let provider = child.spec.provider;
+    if requests
+        .iter()
+        .any(|request| answer_grants(provider, request.kind))
+    {
+        let ceiling = host.chat_presentation().session(owner).and_then(|owner| {
+            session_ceiling(
+                host,
+                HostedSession::Chat(owner),
+                None,
+                crate::agent_execution::MAX_PARENT_DEPTH,
+            )
+            .ok()
+        });
+        requests.retain(|request| {
+            !answer_grants(provider, request.kind)
+                || ceiling.as_ref().is_some_and(|ceiling| {
+                    ceiling.may_approve()
+                        || request.kind == chat::RequestKind::Plan
+                            && request.actions.iter().any(|action| {
+                                chat::plan_approval_mode(&action.id)
+                                    .is_some_and(|mode| ceiling.may_approve_plan(provider, mode))
+                            })
+                })
+        });
+    }
+    Some(requests)
+}
+
 /// Pending requests as a caller may see them: a secret field's prefilled
 /// value is never sent back out of the provider.
 fn displayed_requests(handle: &chat::runtime::Handle) -> Vec<chat::Request> {
@@ -4128,7 +4224,11 @@ fn control(
             including_subagents,
         } => {
             if let Some(HostedSession::Chat(session)) = &agent.session {
-                continuation::interrupted(host, session.id);
+                let who = match caller(host, authority)? {
+                    (_, Some(session)) if !presenter::person_in(authority, session) => Who::Owner,
+                    _ => Who::Person,
+                };
+                continuation::interrupted_by(host, session.id, who);
             }
             // An interrupt stops all of the owner's work, so the prompts
             // they queued behind the current run are withdrawn unsent.
@@ -4595,6 +4695,7 @@ fn console(
             // A console is a client too: a key in the courier's namespace
             // would claim a message's run before the courier delivers it.
             request.validate_client()?;
+            let stops = super::unfinished::stops(host);
             let gate = agent_gate(host, id);
             let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
             let accepted = registry
@@ -4605,6 +4706,7 @@ fn console(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .claim_agent_interaction(id, Some(accepted.run.id))?;
+            super::unfinished::wrote(host, terminal.id, Who::Person, stops);
             dispatch_accepted(host, accepted.clone())?;
             Ok(Reply::Accepted(accepted))
         }

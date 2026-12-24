@@ -289,8 +289,14 @@ then goes on by itself, moving there if it isn't the one it has. The line above
 the composer says when: "Every Claude account is out of usage. Continues by
 itself today at 17:00, when Work resets." A chat whose account was chosen waits
 for that one alone. Where no reset is known, the line says so, and cagents
-reads the accounts' usage every quarter of an hour.
+reads the accounts' usage every quarter of an hour. While the line is there, the
+chat doesn't also say in its transcript that it ran out; the line's **Details**
+hold what the provider said. A reset time is shown only while it is still to
+come.
 
+- **Continue on** an account by name, or **Choose another account** where there
+  are several, is offered when the chat keeps its account and another has usage.
+  The chat moves there, keeps that account from then on, and goes on.
 - **Try now** has it go on at once, on an account with room or else on the one
   it has, whatever cagents last read of that one's usage. If the account is
   still out, the chat waits again.

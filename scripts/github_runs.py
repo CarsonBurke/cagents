@@ -240,6 +240,10 @@ def failed_jobs(repository, run, red):
             status, _, log = ask(f"repos/{repository}/actions/jobs/{job['id']}/logs")
             lines = failure_lines(log) if status == 200 else [f"its log could not be read: HTTP {status}"]
             verdict = rust_verdict(log) if status == 200 else None
+            if (verdict and verdict.get("result") == "failed" and verdict.get("step") == "lint"
+                    and not verdict.get("skipped_tests")):
+                # The job fails in its test step, which reads as a failed test.
+                said_of[-1] = f"{job['name']}: failed only for warnings; its tests passed"
             # Passed, where a test skipped what it is for or changed the source.
             if verdict and verdict.get("result") in ("failed", "passed"):
                 lane = verdict.get("lane")
