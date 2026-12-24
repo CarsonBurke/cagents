@@ -2289,6 +2289,20 @@ fn keyboard_groups<'a>(
             .into(),
         ));
     }
+    if pressed_key.is_none() && !conflicts_only {
+        controls.push(
+            toggle(
+                SettingsField::TerminalKeepsShellKeys,
+                if cfg!(target_os = "macos") {
+                    "In a terminal, F2 goes to the program in it. A shortcut you changed still goes to cagents."
+                } else {
+                    "In a terminal, Ctrl+W, Ctrl+F, Ctrl+T, F2, Alt+R and Alt+1 to Alt+9 go to the program in it. Ctrl+Shift+W closes the terminal and Ctrl+Shift+F finds in it. Shortcuts you changed still go to cagents."
+                },
+                draft.terminal_keeps_shell_keys,
+            )
+            .keywords("shell readline vim terminal_keeps_shell_keys"),
+        );
+    }
     let mut groups = vec![
         settings_group(
             "Keyboard shortcuts",
@@ -3682,6 +3696,7 @@ mod keyboard_table_tests {
             SettingsField::RelaunchAgentsOnUpgrade,
             SettingsField::MaxHotCards,
             SettingsField::PanesSideBySide,
+            SettingsField::TerminalKeepsShellKeys,
         ] {
             let page = announced_from(
                 &settings,

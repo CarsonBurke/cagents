@@ -458,6 +458,10 @@ const fn default_candidates_enabled() -> bool {
     true
 }
 
+const fn default_terminal_keeps_shell_keys() -> bool {
+    true
+}
+
 const fn default_candidates_pull_request_filter() -> PullRequestFilter {
     PullRequestFilter::With
 }
@@ -1221,6 +1225,11 @@ pub struct AppSettings {
     /// chords; see [`Self::set_candidates_enabled`]. On by default.
     #[serde(default = "default_candidates_enabled")]
     pub candidates_enabled: bool,
+    /// Whether a terminal with the keyboard gets the keys shells and terminal
+    /// programs use, such as `Ctrl+W`, rather than the shortcuts cagents puts
+    /// on them by default. A shortcut someone changed acts either way.
+    #[serde(default = "default_terminal_keeps_shell_keys")]
+    pub terminal_keeps_shell_keys: bool,
     /// The revision of the built-in shortcut defaults `keyboard_shortcuts`
     /// has been brought up to; see [`SHORTCUT_DEFAULTS_REVISION`]. A file
     /// without it is read as revision 1, and loading records the revision it
@@ -1515,6 +1524,7 @@ impl Default for AppSettings {
             work_pull_request_filter: PullRequestFilter::Any,
             candidates_pull_request_filter: default_candidates_pull_request_filter(),
             candidates_enabled: default_candidates_enabled(),
+            terminal_keeps_shell_keys: default_terminal_keeps_shell_keys(),
             shortcut_defaults_revision: SHORTCUT_DEFAULTS_REVISION,
             preference_defaults_revision: PREFERENCE_DEFAULTS_REVISION,
             lsp_idle_timeout_seconds: default_lsp_idle_timeout(),
@@ -1717,7 +1727,7 @@ struct V2TomlSettings {
 /// `shortcut_defaults_revision`; one without it predates the first change of
 /// defaults and is at revision 1. Loading a file at an older revision moves
 /// every action still bound to that revision's default onto this build's.
-pub const SHORTCUT_DEFAULTS_REVISION: u32 = 10;
+pub const SHORTCUT_DEFAULTS_REVISION: u32 = 11;
 
 /// The first revision, and the one a file without a recorded revision is at.
 const FIRST_SHORTCUT_DEFAULTS_REVISION: u32 = 1;
@@ -1805,6 +1815,8 @@ struct RetiredShortcutDefault {
 /// leaves to a focused text field or editor first.
 /// Revision 10 moves the account picker to `Ctrl+E`, returning `Ctrl+A` to
 /// Select All everywhere.
+/// Revision 11 adds `Ctrl+Shift+W` to close a pane, for a focused terminal,
+/// which now keeps `Ctrl+W`.
 const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
     RetiredShortcutDefault {
         action: "new_terminal",
@@ -1910,6 +1922,11 @@ const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
         action: "chat_account",
         retired_in: 10,
         chords: &["Ctrl+A"],
+    },
+    RetiredShortcutDefault {
+        action: "close_focused_column",
+        retired_in: 11,
+        chords: &["Ctrl+W"],
     },
 ];
 

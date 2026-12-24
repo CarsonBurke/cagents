@@ -1363,6 +1363,18 @@ impl Cagents {
         }
     }
 
+    /// The chord a tooltip shows for `action`: the first that runs it from the
+    /// pane in focus.
+    fn shortcut_here(&self, action: workspace_widget::GlobalShortcut) -> Option<String> {
+        workspace_widget::shortcut_keys_in(
+            action,
+            &self.settings.keyboard_shortcuts,
+            self.focused_pane(),
+        )
+        .first()
+        .cloned()
+    }
+
     fn new_tab_control(&self) -> Element<'_, Message> {
         let enabled = !self.modal_is_open();
         let control = command(
@@ -1380,7 +1392,7 @@ impl Cagents {
                 ]
                 .into_iter()
                 .filter_map(|(label, action)| {
-                    workspace_widget::primary_shortcut(action, &self.settings.keyboard_shortcuts)
+                    self.shortcut_here(action)
                         .map(|chord| crate::interaction::TipRow::shortcut(label, chord))
                 }),
             ),
@@ -1568,6 +1580,11 @@ impl Cagents {
             ),
             None => self.editor_unavailable_reason().to_owned(),
         };
+        let tip = |action| {
+            crate::interaction::RichTip::new(workspace_widget::shortcut_descriptor(action).label)
+                .shortcut_maybe(self.shortcut_here(action))
+                .into()
+        };
         let items = new_tab_choices().map(|(label, description, kind, id)| {
             let description: std::borrow::Cow<'_, str> = match kind {
                 NewTab::Editor => editor.clone().into(),
@@ -1580,21 +1597,9 @@ impl Cagents {
                 NewTab::Editor => Icon::TextFile.handle(),
             };
             let tooltip: crate::interaction::TipBody<'_> = match kind {
-                NewTab::Thread => workspace_widget::shortcut_tooltip(
-                    workspace_widget::GlobalShortcut::NewThread,
-                    &self.settings.keyboard_shortcuts,
-                )
-                .into(),
-                NewTab::Terminal => workspace_widget::shortcut_tooltip(
-                    workspace_widget::GlobalShortcut::NewTerminal,
-                    &self.settings.keyboard_shortcuts,
-                )
-                .into(),
-                NewTab::Editor => workspace_widget::shortcut_tooltip(
-                    workspace_widget::GlobalShortcut::NewEditor,
-                    &self.settings.keyboard_shortcuts,
-                )
-                .into(),
+                NewTab::Thread => tip(workspace_widget::GlobalShortcut::NewThread),
+                NewTab::Terminal => tip(workspace_widget::GlobalShortcut::NewTerminal),
+                NewTab::Editor => tip(workspace_widget::GlobalShortcut::NewEditor),
                 NewTab::Browser | NewTab::Resume => description.clone().into(),
             };
             crate::interaction::tooltip(
@@ -3172,12 +3177,13 @@ impl Cagents {
                         )
                     };
                     if focused {
-                        workspace_widget::shortcut_tooltip_named(
-                            workspace_widget::GlobalShortcut::CloseFocusedCard,
-                            &self.settings.keyboard_shortcuts,
-                            label.into_owned(),
-                        )
-                        .into()
+                        crate::interaction::RichTip::new(label.into_owned())
+                            .shortcut_maybe(
+                                self.shortcut_here(
+                                    workspace_widget::GlobalShortcut::CloseFocusedCard,
+                                ),
+                            )
+                            .into()
                     } else {
                         crate::interaction::TipBody::from(label)
                     }

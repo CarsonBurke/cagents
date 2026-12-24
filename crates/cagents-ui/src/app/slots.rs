@@ -599,12 +599,23 @@ impl Cagents {
         &self,
         event: &keyboard::Event,
     ) -> Option<workspace_widget::GlobalShortcut> {
-        workspace_widget::global_shortcut(
-            event,
-            &self.settings.keyboard_shortcuts,
-            self.focused_pane(),
-        )
-        .filter(|command| !self.withheld_shortcuts().contains(*command))
+        let shortcuts = &self.settings.keyboard_shortcuts;
+        // The terminal's find field answers to what the terminal does, so
+        // the chord that opened it finds there again, and to all the rest.
+        let in_find = (self.settings.terminal_keeps_shell_keys
+            && self
+                .workspace
+                .focused()
+                .is_some_and(|card| self.finding_in_terminal(card)))
+        .then_some(workspace_widget::FocusedPane::Terminal {
+            keeps_shell_keys: true,
+        });
+        in_find
+            .and_then(|pane| workspace_widget::global_shortcut(event, shortcuts, pane))
+            .or_else(|| {
+                workspace_widget::global_shortcut(event, shortcuts, self.focused_pane())
+            })
+            .filter(|command| !self.withheld_shortcuts().contains(*command))
     }
 
     /// Whether the window is to show its workspace.

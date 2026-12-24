@@ -9527,6 +9527,86 @@ fn project_search_shortcut_does_not_redirect_to_focused_settings_find() {
     assert_eq!(app.workspace.focused(), Some(card));
 }
 
+/// Ctrl+F in a pane with nothing to find in searches projects, and the
+/// palette, which offers Find only where it finds, still leaves it out.
+#[test]
+fn find_in_a_pane_without_find_searches_projects() {
+    let mut app = context_inspector_test_app(true);
+    app.sidebar_model.projects.push(restored_sidebar_project(
+        ProjectId::new(),
+        "Fixture",
+        Path::new("/fixture"),
+    ));
+    let card = app.workspace.focused().unwrap();
+    app.cards.remove(&card);
+    assert!(!app.sidebar_state.controls_expanded());
+    drop(app.run_workspace_command(
+        workspace_widget::GlobalShortcut::FindInPane,
+        keyboard::Modifiers::empty(),
+    ));
+    assert!(app.sidebar_state.controls_expanded());
+    assert_eq!(app.workspace.focused(), Some(card));
+}
+
+/// Whether a focused terminal keeps the keys shells use follows the setting,
+/// except while the terminal's own find field has the keyboard.
+#[test]
+fn a_focused_terminal_keeps_shell_keys_as_the_setting_says() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(unconnected_surface(directory.path(), TerminalId::new())),
+    );
+    let terminal = |keeps_shell_keys| workspace_widget::FocusedPane::Terminal { keeps_shell_keys };
+    assert_eq!(app.focused_pane(), terminal(true));
+
+    // The press closes the pane from the setting's other side only.
+    #[cfg(target_os = "linux")]
+    {
+        let close = KeyPress::character("w")
+            .code(keyboard::key::Code::KeyW)
+            .modifiers(keyboard::Modifiers::CTRL)
+            .event();
+        assert_eq!(app.offered_global_shortcut(&close), None);
+        app.settings.terminal_keeps_shell_keys = false;
+        assert_eq!(
+            app.offered_global_shortcut(&close),
+            Some(workspace_widget::GlobalShortcut::CloseFocusedCard)
+        );
+        app.settings.terminal_keeps_shell_keys = true;
+    }
+
+    drop(app.update(Message::TerminalFind(terminal_ui::Action::Open(card))));
+    drop(app.update(Message::TerminalFind(terminal_ui::Action::Focus(
+        card, true,
+    ))));
+    assert_eq!(app.focused_pane(), terminal(false), "its find field");
+    // The chord that opened the field finds there again.
+    #[cfg(target_os = "linux")]
+    for (character, code, modifiers, runs) in [
+        (
+            "f",
+            keyboard::key::Code::KeyF,
+            keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+            workspace_widget::GlobalShortcut::FindInPane,
+        ),
+        (
+            "w",
+            keyboard::key::Code::KeyW,
+            keyboard::Modifiers::CTRL,
+            workspace_widget::GlobalShortcut::CloseFocusedCard,
+        ),
+    ] {
+        let press = KeyPress::character(character)
+            .code(code)
+            .modifiers(modifiers)
+            .event();
+        assert_eq!(app.offered_global_shortcut(&press), Some(runs));
+    }
+}
+
 #[test]
 fn find_in_pane_opens_the_focused_work_boards_card_filter() {
     let mut app = context_inspector_test_app(true);

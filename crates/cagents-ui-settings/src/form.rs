@@ -105,6 +105,9 @@ pub enum SettingsField {
     /// Whether the window offers candidates, as
     /// `AppSettings::candidates_enabled` reads it.
     CandidatesEnabled,
+    /// Whether a focused terminal keeps the keys shells use, as
+    /// `AppSettings::terminal_keeps_shell_keys` reads it.
+    TerminalKeepsShellKeys,
     TerminalFontSize,
     TerminalFontFamily,
     ConfirmMultilinePaste,
@@ -353,6 +356,7 @@ impl SettingsField {
             Self::HibernationDelayMs => "Free a hidden pane’s memory after",
             Self::WorkStaleAfterDays => "Call work stale after",
             Self::CandidatesEnabled => "Candidates",
+            Self::TerminalKeepsShellKeys => "Terminals keep the keys shells use",
             Self::TerminalFontSize => "Font size",
             Self::TerminalFontFamily => "Font",
             Self::TerminalScrollbackMib => "Output to keep",
@@ -600,7 +604,8 @@ impl SettingsField {
             | Self::ShortcutReviewPreviousFile
             | Self::ShortcutReviewNextUnviewed
             | Self::ShortcutReviewNextChange
-            | Self::ShortcutReviewPreviousChange => SettingsCategory::Keyboard,
+            | Self::ShortcutReviewPreviousChange
+            | Self::TerminalKeepsShellKeys => SettingsCategory::Keyboard,
         }
     }
 }
@@ -820,6 +825,7 @@ pub struct SettingsDraft {
     pub(crate) send_problems_back: bool,
     pub(crate) check_for_updates: bool,
     pub(crate) candidates_enabled: bool,
+    pub(crate) terminal_keeps_shell_keys: bool,
     pub(crate) focus_follows_mouse: bool,
     pub(crate) link_open_destination: LinkOpenDestination,
     pub(crate) link_open_gesture: LinkOpenGesture,
@@ -975,6 +981,7 @@ impl SettingsDraft {
             send_problems_back: settings.send_problems_back,
             check_for_updates: settings.check_for_updates,
             candidates_enabled: settings.candidates_enabled,
+            terminal_keeps_shell_keys: settings.terminal_keeps_shell_keys,
             editor_syntax_theme: settings.editor_syntax_theme,
             focus_follows_mouse: settings.focus_follows_mouse,
             link_open_destination: settings.link_open_destination,
@@ -1089,6 +1096,9 @@ impl SettingsDraft {
             }
             SettingsField::CheckForUpdates => self.check_for_updates = value == "true",
             SettingsField::CandidatesEnabled => self.candidates_enabled = value == "true",
+            SettingsField::TerminalKeepsShellKeys => {
+                self.terminal_keeps_shell_keys = value == "true"
+            }
             SettingsField::EditorSyntaxTheme => {
                 if let Some(theme) = settings::EditorSyntaxTheme::from_key(&value) {
                     self.editor_syntax_theme = theme;
@@ -1571,6 +1581,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.set_candidates_enabled(enabled))
             .map_err(|_| "Choose whether to show candidates.".to_owned()),
+        SettingsField::TerminalKeepsShellKeys => value
+            .parse::<bool>()
+            .map(|keeps| next.terminal_keeps_shell_keys = keeps)
+            .map_err(|_| "Choose whether terminals keep these keys.".to_owned()),
         SettingsField::SidebarWorktrees => settings::SidebarWorktrees::from_key(value)
             .map(|mode| next.set_sidebar_worktrees(mode))
             .ok_or_else(|| "Choose Grouped, Expanded, or Hidden.".to_owned()),

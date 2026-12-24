@@ -2308,9 +2308,10 @@ impl Cagents {
             .map(|(descriptor, label)| {
                 (
                     label,
-                    Detail::shortcut(workspace_widget::shortcut_keys(
+                    Detail::shortcut(&workspace_widget::shortcut_keys_in(
                         descriptor.action,
                         &self.settings.keyboard_shortcuts,
+                        self.focused_pane(),
                     )),
                     Message::RunCommand(descriptor.action),
                 )
@@ -3330,6 +3331,10 @@ impl Cagents {
                 _ => Task::none(),
             },
             Command::FocusProjectSearch => self.dispatch(Message::FocusProjectSearch),
+            // As in a browser, the shortcut searches something everywhere.
+            Command::FindInPane if !self.focused_pane_can_find() => {
+                self.dispatch(Message::FocusProjectSearch)
+            }
             Command::FindInPane => {
                 if self.settings_card_focused() {
                     return iced::widget::operation::focus(crate::settings_widgets::search_id())

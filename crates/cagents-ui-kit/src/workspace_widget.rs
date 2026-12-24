@@ -1,9 +1,10 @@
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::{HashMap, HashSet},
     mem,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -190,7 +191,7 @@ impl ShortcutScope {
     pub fn applies_to(self, focused: FocusedPane) -> bool {
         match self {
             Self::Workspace => true,
-            Self::OutsideTerminal => focused != FocusedPane::Terminal,
+            Self::OutsideTerminal => !matches!(focused, FocusedPane::Terminal { .. }),
             Self::Review => focused == FocusedPane::Review,
             Self::Chat => focused == FocusedPane::Chat,
             Self::Editor => matches!(focused, FocusedPane::Editor { .. } | FocusedPane::Review),
@@ -219,11 +220,24 @@ impl ShortcutScope {
     }
 }
 
+/// The default chords shells and terminal programs use too, which a terminal
+/// may keep: on macOS, `F2` alone is a default there.
+const SHELL_CHORDS: [&str; 14] = [
+    "Ctrl+W", "Ctrl+F", "Ctrl+T", "F2", "Alt+R", "Alt+1", "Alt+2", "Alt+3", "Alt+4", "Alt+5",
+    "Alt+6", "Alt+7", "Alt+8", "Alt+9",
+];
+
+/// What finds in a terminal that keeps `Ctrl+F`, as in other terminals. It
+/// searches projects from every other pane.
+const FIND_IN_TERMINAL: &str = "Ctrl+Shift+F";
+
 /// The kind of the focused pane, as far as shortcut scopes care.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FocusedPane {
-    /// A terminal, which forwards the keys it is given to its process.
-    Terminal,
+    /// A terminal, which forwards the keys it is given to its process;
+    /// `keeps_shell_keys` is whether those include the default chords in
+    /// [`SHELL_CHORDS`].
+    Terminal { keeps_shell_keys: bool },
     /// A pull request review pane.
     Review,
     /// A native chat composer and transcript.
@@ -828,6 +842,80 @@ pub fn menu_keybind(raw: &str) -> Option<cosmic::widget::menu::KeyBind> {
         }),
     };
     Some(KeyBind { modifiers, key })
+}
+
+/// The chords that run `action` while `focused` has the keyboard: every
+/// configured one, except in a terminal that keeps the keys shells use. There
+/// an action still on its default chords gives up those in [`SHELL_CHORDS`];
+/// one whose chords someone changed keeps them all.
+pub fn shortcut_keys_in(
+    action: GlobalShortcut,
+    shortcuts: &KeyboardShortcuts,
+    focused: FocusedPane,
+) -> Cow<'_, [String]> {
+    let keys = shortcut_keys(action, shortcuts);
+    if focused
+        != (FocusedPane::Terminal {
+            keeps_shell_keys: true,
+        })
+    {
+        return Cow::Borrowed(keys);
+    }
+    let given_up: &[&str] = match action {
+        GlobalShortcut::FindInPane if finds_with_terminal_chord(shortcuts) => {
+            return Cow::Owned(vec![FIND_IN_TERMINAL.to_owned()]);
+        }
+        GlobalShortcut::FocusProjectSearch if finds_with_terminal_chord(shortcuts) => {
+            &[FIND_IN_TERMINAL]
+        }
+        _ => &SHELL_CHORDS,
+    };
+    if !keys.iter().any(|chord| binds_any(chord, given_up)) || !on_default(action, shortcuts) {
+        return Cow::Borrowed(keys);
+    }
+    keys.iter()
+        .filter(|chord| !binds_any(chord, given_up))
+        .cloned()
+        .collect()
+}
+
+fn binds_any(chord: &str, chords: &[&str]) -> bool {
+    parse_shortcut(chord).is_ok_and(|binding| {
+        chords
+            .iter()
+            .any(|other| parse_shortcut(other) == Ok(binding))
+    })
+}
+
+/// Whether `action` is bound to exactly its default chords, in any order or
+/// spelling.
+fn on_default(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> bool {
+    static DEFAULTS: LazyLock<KeyboardShortcuts> = LazyLock::new(KeyboardShortcuts::default);
+    let parsed = |shortcuts| -> Vec<_> {
+        shortcut_keys(action, shortcuts)
+            .iter()
+            .map(|chord| parse_shortcut(chord))
+            .collect()
+    };
+    let (keys, defaults) = (parsed(shortcuts), parsed(&DEFAULTS));
+    keys.len() == defaults.len() && keys.iter().all(|key| defaults.contains(key))
+}
+
+/// Whether [`FIND_IN_TERMINAL`] finds in a terminal that keeps the keys
+/// shells use: finding is on its default, which such a terminal keeps, and
+/// nobody chose that chord for something else.
+fn finds_with_terminal_chord(shortcuts: &KeyboardShortcuts) -> bool {
+    on_default(GlobalShortcut::FindInPane, shortcuts)
+        && shortcut_keys(GlobalShortcut::FindInPane, shortcuts)
+            .iter()
+            .all(|chord| binds_any(chord, &SHELL_CHORDS))
+        && GLOBAL_SHORTCUT_DESCRIPTORS.iter().all(|descriptor| {
+            (descriptor.action == GlobalShortcut::FocusProjectSearch
+                && on_default(descriptor.action, shortcuts))
+                || !shortcut_keys(descriptor.action, shortcuts)
+                    .iter()
+                    .any(|chord| binds_any(chord, &[FIND_IN_TERMINAL]))
+        })
 }
 
 /// The chords bound to `action`, in the one-line form the settings pane
@@ -1532,7 +1620,7 @@ fn global_shortcut_descriptor(
 ) -> Option<&'static ShortcutDescriptor> {
     GLOBAL_SHORTCUT_DESCRIPTORS.iter().find(|descriptor| {
         descriptor.scope.applies_to(focused)
-            && shortcut_keys(descriptor.action, shortcuts)
+            && shortcut_keys_in(descriptor.action, shortcuts, focused)
                 .iter()
                 .any(|chord| {
                     parse_shortcut(chord).is_ok_and(|binding| {
@@ -1648,7 +1736,7 @@ pub(crate) fn defers_to_focused_editor(
 ) -> bool {
     !matches!(
         focused,
-        FocusedPane::Terminal | FocusedPane::Browser { .. } | FocusedPane::None
+        FocusedPane::Terminal { .. } | FocusedPane::Browser { .. } | FocusedPane::None
     ) && crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo())
         && match latin_key(key, physical_key) {
             Some('z') => true,
