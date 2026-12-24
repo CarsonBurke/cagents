@@ -522,9 +522,23 @@ pub(super) fn resume(
     let found = match find(handle) {
         Err(refused) if refused.starts_with(NO_MATCH) => {
             let ids = successors(&registry, handle)?;
-            ids.iter()
-                .find_map(|id| find(&id.to_string()).ok())
-                .ok_or(refused)?
+            // One that is here but can't be reopened says why; only when none
+            // is here is the handle itself what is wrong.
+            let mut why = refused;
+            let mut found = None;
+            for id in ids {
+                match find(&id.to_string()) {
+                    Ok(resolved) => {
+                        found = Some(resolved);
+                        break;
+                    }
+                    Err(error) if why.starts_with(NO_MATCH) && !error.starts_with(NO_MATCH) => {
+                        why = error;
+                    }
+                    Err(_) => {}
+                }
+            }
+            found.ok_or(why)?
         }
         found => found?,
     };
