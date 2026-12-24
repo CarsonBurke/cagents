@@ -482,7 +482,8 @@ to be resolved. A file opened from **Branch** goes on to the branch's new commit
 If the change is discarded, the pane says **No changes left**.
 
 To stage, unstage or revert one change of a file from the keyboard, move the
-caret to it and open the diff's menu with the Menu key or **Shift+F10**.
+caret to it and open the diff's menu with the Menu key or **Shift+F10**. The
+caret then moves on to the next change.
 
 The Source control, Files and Search views:
 
