@@ -418,6 +418,9 @@ fn a_list_of_pull_requests_waits_for_github_before_it_says_there_are_none() {
     // Another choice beside it doesn't hide the cause.
     state.update(Action::WorkedOn(true));
     assert!(says(&state, "Couldn’t read the pull requests"));
+    // Nor does a search, which may be for one of those.
+    state.update(Action::Query("nowhere".into()));
+    assert!(says(&state, "The pull requests couldn’t be read."));
 
     // With no branch to offer in their place either.
     let mut board = two_projects();

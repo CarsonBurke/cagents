@@ -443,7 +443,7 @@ impl<'a> View<'a> {
             };
             if !query.is_empty() && state.misses_pull_requests() {
                 nothing = nothing.detail(if hidden {
-                    "The pull requests couldn’t be read. Work without a known one matches."
+                    "The pull requests couldn’t be read, and your filters hide work that matches."
                 } else {
                     "The pull requests couldn’t be read."
                 });
