@@ -1151,8 +1151,11 @@ fn a_conversation_another_process_serves_is_confirmed_but_not_read() {
             .unwrap()
             .events
             .iter()
-            .filter(|event| matches!(event, Event::Item(_)))
-            .count()
+            .map(|event| match event {
+                Event::History { items, .. } => items.len(),
+                _ => 0,
+            })
+            .sum::<usize>()
     };
     let (read_spec, mut read) = create_for_start(&launch).unwrap();
     let (spec, mut unread) = create_unread(&launch, None).unwrap();
