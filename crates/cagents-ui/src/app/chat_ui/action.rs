@@ -98,7 +98,7 @@ pub enum Action {
     DraftSkills(Target, chat::Launch, Option<Vec<chat::Skill>>),
     DraftPermissionResolved(Target, u64, DraftPermissionReading),
     /// The model a draft's provider settings name for this launch.
-    DraftModelConfigured(Target, chat::Launch, Option<String>),
+    DraftModelConfigured(Target, chat::Launch, Result<Option<String>, String>),
     RefreshDraftPermissions,
     /// Opens or closes the account choice.
     AccountPicker(Target, bool),

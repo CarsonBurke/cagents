@@ -2932,17 +2932,15 @@ impl Cagents {
             let source = launch.clone();
             let model = tokio::task::spawn_blocking(move || {
                 if !device {
-                    return chat::draft_model::configured(&source.recipe, source.provider);
+                    return Ok(chat::draft_model::configured(
+                        &source.recipe,
+                        source.provider,
+                    ));
                 }
-                cagents_conversation_history::remote::draft_model(source).unwrap_or_else(|error| {
-                    // The draft goes on naming the provider's default, as it
-                    // does for a device too old to be asked.
-                    tracing::debug!(%error, "the device's configured model could not be read");
-                    None
-                })
+                cagents_conversation_history::remote::draft_model(source)
             })
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|error| Err(error.to_string()));
             action(Action::DraftModelConfigured(target, launch, model))
         })
     }

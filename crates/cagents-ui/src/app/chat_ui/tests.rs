@@ -27382,7 +27382,19 @@ fn an_effort_chosen_while_claudes_settings_are_read_chooses_no_model() {
     drop(app.update(Message::ChatUi(Action::DraftModelConfigured(
         target,
         launch.clone(),
-        Some("haiku".into()),
+        Err("too old to be asked".into()),
+    ))));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.chosen_model().id, None);
+    assert_eq!(
+        runtime.model_preference(),
+        None,
+        "there is no model to keep"
+    );
+    drop(app.update(Message::ChatUi(Action::DraftModelConfigured(
+        target,
+        launch.clone(),
+        Ok(Some("haiku".into())),
     ))));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.shown_model().id, Some("haiku"));
@@ -28160,7 +28172,9 @@ fn reasoning_action_implicit_default_alias_preserves_high_and_reset_for_first_su
             let launch = runtime.session.launch.clone();
             // Claude's settings name no model.
             drop(app.update(Message::ChatUi(Action::DraftModelConfigured(
-                target, launch, None,
+                target,
+                launch,
+                Ok(None),
             ))));
             drop(app.update(Message::ChatUi(Action::Reasoning(
                 target,

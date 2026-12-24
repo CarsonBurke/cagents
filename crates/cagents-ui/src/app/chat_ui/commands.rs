@@ -1935,7 +1935,7 @@ impl Runtime {
     /// Whether a draft's model is left to its provider's settings, which
     /// spell it their way: `opus[1m]` is listed as `opus`, which would lose
     /// its context size if chosen in its place. So is one whose settings are
-    /// still being read.
+    /// still being read, or couldn't be.
     pub(super) fn keeps_configured_model(&self) -> bool {
         let provider = self.session.launch.provider;
         self.is_draft()
