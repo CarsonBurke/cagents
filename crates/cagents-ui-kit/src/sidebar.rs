@@ -34,8 +34,8 @@ use crate::{
         ConflictKind, DiffBasis, DirtyState, DiscardRequest, Discarded, HISTORY_PAGE_SIZE,
         HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
         RemoteRecord, RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SavedDiscard,
-        SnapshotDigest, StatusSnapshot, TrackingState, ValidatedBranchName, ValidatedRefName,
-        WorktreeRecord, build_change_tree, build_file_tree_with_directories,
+        SnapshotDigest, Stash, StatusSnapshot, TrackingState, ValidatedBranchName,
+        ValidatedRefName, WorktreeRecord, build_change_tree, build_file_tree_with_directories,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -69,7 +69,7 @@ mod rail;
 mod source_control;
 pub use source_control::{
     IndexClicks, MutationOperation, MutationReport, MutationReportOutcome, commit_report,
-    join_mutation_failures, mutation_report, push_report,
+    failure_text, join_mutation_failures, mutation_report, push_report,
 };
 mod state;
 mod worktree_panel;
@@ -286,6 +286,8 @@ pub enum SidebarDataState {
 pub struct SidebarModel {
     pub mode: SidebarMode,
     pub data_state: SidebarDataState,
+    /// This computer's editors that open the window's files: in a device's
+    /// window, those that reach the device over SSH.
     pub external_editors: SharedRevisioned<Vec<SidebarEditor>>,
     /// Enables standalone editor file actions; other hosts keep editor-only menus.
     pub file_management: bool,
@@ -295,6 +297,9 @@ pub struct SidebarModel {
     /// Whether the workspace shows the start page, which has the button that
     /// opens a first folder, so an empty list offers none of its own.
     pub beside_start_page: bool,
+    /// Whether the daemon keeps a steward queue, which a worktree's menu then
+    /// offers to put its work on.
+    pub steward_queue: bool,
     /// Revisioned and `Arc`-backed so the navigation list can snapshot and
     /// recognize an unchanged project list in O(1) on every frame.
     pub projects: SharedRevisioned<Vec<SidebarProject>>,
@@ -490,6 +495,7 @@ impl SidebarModel {
             file_management: false,
             device: None,
             beside_start_page: false,
+            steward_queue: false,
         }
     }
 
@@ -518,6 +524,7 @@ impl SidebarModel {
             file_management: false,
             device: None,
             beside_start_page: false,
+            steward_queue: false,
         }
     }
 
@@ -526,6 +533,7 @@ impl SidebarModel {
             editors: &self.external_editors,
             device: self.device.as_deref(),
             primary: false,
+            steward: self.steward_queue,
         }
     }
 
@@ -2827,14 +2835,17 @@ pub enum PanelSection {
     Staged,
     Unstaged,
     Untracked,
+    /// What was put aside, which every worktree of the repository shares.
+    Stashes,
 }
 
 impl PanelSection {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Conflicts,
         Self::Staged,
         Self::Unstaged,
         Self::Untracked,
+        Self::Stashes,
     ];
 
     fn title(self) -> &'static str {
@@ -2843,6 +2854,7 @@ impl PanelSection {
             Self::Staged => "Staged",
             Self::Unstaged => "Unstaged",
             Self::Untracked => "Untracked",
+            Self::Stashes => "Stashes",
         }
     }
 
@@ -2856,8 +2868,9 @@ impl PanelSection {
     }
 
     /// Show all nonignored working changes immediately, including new files.
+    /// Stashes are no change of this worktree, so they wait to be asked for.
     fn expanded_by_default(self) -> bool {
-        true
+        self != Self::Stashes
     }
 }
 
@@ -2935,6 +2948,12 @@ pub enum MutationKind {
     Continue,
     /// Dropping a cherry-pick, revert or rebase step with nothing to commit.
     Skip,
+    /// Putting every change aside.
+    Stash,
+    /// Taking a stash back.
+    RestoreStash,
+    /// Deleting a stash.
+    DropStash,
 }
 
 impl MutationKind {
@@ -2951,6 +2970,9 @@ impl MutationKind {
             Self::Abort => "Aborting…",
             Self::Continue => "Continuing…",
             Self::Skip => "Skipping…",
+            Self::Stash => "Stashing…",
+            Self::RestoreStash => "Restoring…",
+            Self::DropStash => "Deleting…",
         }
     }
 }
@@ -2967,15 +2989,25 @@ impl MutationKind {
     /// minutes on its remote, and an open file it changes is read again when
     /// that happens.
     pub fn rewrites_files(self) -> bool {
-        matches!(self, Self::Discard | Self::RestoreDiscarded)
+        matches!(
+            self,
+            Self::Discard | Self::RestoreDiscarded | Self::Stash | Self::RestoreStash
+        )
     }
 
-    /// Whether it runs the repository's hooks or waits on a remote, so that
-    /// it has no time limit and can be cancelled instead.
+    /// Whether it runs the repository's hooks or filters, or waits on a
+    /// remote, so that it has no time limit and can be cancelled instead.
     pub fn runs_long(self) -> bool {
         matches!(
             self,
-            Self::Commit | Self::Push | Self::Fetch | Self::Pull | Self::Continue | Self::Skip
+            Self::Commit
+                | Self::Push
+                | Self::Fetch
+                | Self::Pull
+                | Self::Continue
+                | Self::Skip
+                | Self::Stash
+                | Self::RestoreStash
         )
     }
 }
@@ -3025,12 +3057,19 @@ pub enum GitConfirmation {
         key: ActiveWorktreeKey,
         kind: OperationKind,
     },
+    /// Deleting a stash and the changes in it.
+    DropStash {
+        key: ActiveWorktreeKey,
+        stash: Stash,
+    },
 }
 
 impl GitConfirmation {
     pub fn key(&self) -> &ActiveWorktreeKey {
         match self {
-            Self::StageConflictMarkers { key, .. } | Self::AbortOperation { key, .. } => key,
+            Self::StageConflictMarkers { key, .. }
+            | Self::AbortOperation { key, .. }
+            | Self::DropStash { key, .. } => key,
         }
     }
 
@@ -3039,6 +3078,7 @@ impl GitConfirmation {
         match self {
             Self::StageConflictMarkers { .. } => crate::question::Question::StageConflictMarkers,
             Self::AbortOperation { .. } => crate::question::Question::AbortGitOperation,
+            Self::DropStash { .. } => crate::question::Question::DeleteStash,
         }
     }
 
@@ -3060,6 +3100,10 @@ impl GitConfirmation {
             Self::AbortOperation { key, kind } => SidebarAction::ConfirmAbortOperation {
                 key: key.clone(),
                 kind: *kind,
+            },
+            Self::DropStash { key, stash } => SidebarAction::ConfirmDropStash {
+                key: key.clone(),
+                stash: stash.oid.clone(),
             },
         }
     }
@@ -4067,6 +4111,9 @@ pub struct SidebarState {
     /// Each worktree's discards that can be undone, latest last. Kept for the
     /// window's life, so moving between worktrees does not lose the offer.
     discard_undos: HashMap<ActiveWorktreeKey, Vec<SavedDiscard>>,
+    /// What each worktree's stash held when it was last read. A worktree
+    /// without an entry offers no stashing: its device may not know how.
+    stashes: HashMap<ActiveWorktreeKey, Vec<Stash>>,
     git_confirmation: Option<GitConfirmation>,
     panel_selection: Option<PanelSelection>,
 }
@@ -4444,6 +4491,30 @@ pub enum SidebarAction {
     },
     /// Dismisses whichever [`GitConfirmation`] is showing.
     CancelGitConfirmation,
+    /// What a read of the repository's stash found; `None` when it failed, as
+    /// it does on a device whose cagents doesn't know how.
+    StashesRead {
+        key: ActiveWorktreeKey,
+        stashes: Option<Vec<Stash>>,
+    },
+    /// Puts every change of the worktree aside.
+    Stash {
+        key: ActiveWorktreeKey,
+    },
+    /// Takes a stash back into the worktree and off the list.
+    RestoreStash {
+        key: ActiveWorktreeKey,
+        stash: Oid,
+    },
+    /// Raises the confirmation for deleting a stash.
+    RequestDropStash {
+        key: ActiveWorktreeKey,
+        stash: Stash,
+    },
+    ConfirmDropStash {
+        key: ActiveWorktreeKey,
+        stash: Oid,
+    },
     /// Resumes the rebase, cherry-pick or revert sequence in progress. A
     /// rebase step commits with the panel's commit draft as its message.
     ContinueOperation {
@@ -4570,7 +4641,10 @@ impl SidebarAction {
     /// taken whatever dialog or menu is open: the pointer's coming and going,
     /// which must not leave a hold behind, and a message read for a draft.
     pub fn is_report(&self) -> bool {
-        matches!(self, Self::ListHover(_) | Self::AmendedMessageRead { .. })
+        matches!(
+            self,
+            Self::ListHover(_) | Self::AmendedMessageRead { .. } | Self::StashesRead { .. }
+        )
     }
 
     /// Whether this action answers one of the sidebar's own confirmation
@@ -4586,6 +4660,7 @@ impl SidebarAction {
                 | Self::CancelDiscard
                 | Self::ConfirmStageConflictMarkers { .. }
                 | Self::ConfirmAbortOperation { .. }
+                | Self::ConfirmDropStash { .. }
                 | Self::CancelGitConfirmation
         )
     }

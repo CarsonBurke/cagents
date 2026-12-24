@@ -16,6 +16,7 @@ use crate::{
     },
 };
 
+mod branch_field;
 mod linear_issue;
 
 pub(super) use linear_issue::{IssueAnswer, link_created};
@@ -240,6 +241,10 @@ pub struct WorktreeDialog {
     create_when_answered: bool,
     /// The branches there were when the dialog opened, once they are read.
     refs: Option<Box<WorktreeRefs>>,
+    /// The field typed in last.
+    edited: Option<WorktreeField>,
+    /// The branches it could mean.
+    suggested: Option<(WorktreeField, Vec<String>)>,
     /// How far local branches are ahead of and behind their remote copies,
     /// as each was asked about, `None` until or unless Git says.
     pub(super) compared: HashMap<LocalCopy, Option<(u64, u64)>>,
@@ -274,6 +279,8 @@ impl WorktreeDialog {
             refs_settled: false,
             create_when_answered: false,
             refs: None,
+            edited: None,
+            suggested: None,
             compared: HashMap::new(),
             error: None,
             replaces: None,
@@ -298,6 +305,14 @@ impl WorktreeDialog {
         {
             return;
         }
+        let value = match field {
+            WorktreeField::Branch
+                if self.draft.branch.is_empty() && value.chars().nth(1).is_some() =>
+            {
+                branch_field::pasted_name(&value)
+            }
+            _ => value,
+        };
         // What was asked for is being changed.
         self.create_when_answered = false;
         *match field {
@@ -312,11 +327,14 @@ impl WorktreeDialog {
         {
             self.error = None;
         }
+        self.edited = Some(field);
+        self.suggest();
     }
 
     /// Starts from `base`, and shows the options that say so.
     pub fn use_base(&mut self, base: String) {
         self.edit(WorktreeField::Base, base);
+        self.settle_suggestions();
         self.advanced |= self.draft.uses_options();
     }
 
@@ -466,6 +484,8 @@ impl Cagents {
             Ok(refs) => {
                 dialog.refs = Some(refs);
                 dialog.keep_existing_branch();
+                // What was typed while they were read.
+                dialog.suggest();
             }
             // The request itself reads them again and reports what is wrong.
             Err(error) => {
@@ -996,6 +1016,9 @@ impl Cagents {
                 .on_press_maybe(editable.then_some(Message::ToggleWorktreeAdvanced))
                 .into(),
         ];
+        if let Some(suggestions) = dialog.suggestions(WorktreeField::Branch, editable) {
+            rows.insert(2, suggestions);
+        }
         if let Some(notice) = &dialog.checkout_notice {
             rows.insert(1, design::caption(notice).into());
         }
@@ -1010,6 +1033,7 @@ impl Cagents {
                 ),
                 field_error(WorktreeField::Base).map(error_note),
             ));
+            rows.extend(dialog.suggestions(WorktreeField::Base, editable));
             rows.push(field(
                 "Destination (optional)",
                 input(

@@ -243,6 +243,40 @@ fn directory_reload_keeps_the_mounted_scroll_position_and_focus() {
     assert_eq!(after.focus, Some(focus));
 }
 
+/// A terminal's transcript folder opens with the keyboard on its transcript,
+/// one of many files named by ID.
+#[test]
+fn a_file_shown_in_its_folder_has_the_keyboard() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let folder = PathBuf::from("/remote/transcripts");
+    let listed = |app: &mut Cagents| {
+        let entry = |name: &str| crate::device_service::Entry {
+            name: name.into(),
+            directory: false,
+            symlink: false,
+        };
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                // Its own name for the folder can differ.
+                path: "/mnt/remote/transcripts".into(),
+                entries: vec![entry("a.log"), entry("b.log")],
+            }),
+        }));
+    };
+    drop(app.browse_device_file(folder.clone(), "b.log".into()));
+    listed(&mut app);
+    assert_eq!(app.device_ui.file_list.focused.get(), Some(1));
+    assert!(app.device_ui.shown_file.is_none());
+
+    // One that is gone by then leaves the folder open.
+    app.device_ui.file_list.focused.set(None);
+    drop(app.browse_device_file(folder, "gone.log".into()));
+    listed(&mut app);
+    assert_eq!(app.device_ui.file_list.focused.get(), None);
+    assert!(app.device_ui.open);
+}
+
 fn publish_device_project_result(app: &mut Cagents, request: ModelRequest, effects: EditEffects) {
     let receipt = EditReceipt {
         identity: app.workspace_model.identity,
@@ -787,6 +821,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         remote_heads: Vec::new(),
         operation: None,
         upstream_replaced: 0,
+        created_base: None,
     };
     let read = source_control_ui::source_control_read(
         key.clone(),
@@ -883,7 +918,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
     }
     settle(&mut app);
 
-    // An external editor would open this computer's path.
+    // No editor here reaches the device.
     app.status = None;
     drop(
         app.update(Message::Sidebar(SidebarAction::OpenFileInEditor {
@@ -1111,14 +1146,33 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     crate::device::select(Some("navigation-test")).unwrap();
     let mut app = super::super::tests::context_inspector_test_app(false);
     drop(app.update(Message::GitUi(git_ui::Action::Changed)));
+    let editor = sidebar::SidebarEditor {
+        id: "vscode".into(),
+        name: "VS Code".into(),
+        icon: "vscode".into(),
+    };
     drop(
         app.update(Message::ProjectUi(project_ui::Action::EditorsLoaded(Ok(
-            Vec::new(),
+            vec![crate::external_editor::Editor {
+                choice: editor.clone(),
+                executable: "/usr/bin/code".into(),
+            }],
         )))),
     );
+    assert_eq!(*app.sidebar_model.external_editors, [editor]);
+    drop(app.update(Message::ProjectUi(project_ui::Action::Finished(Ok(())))));
     assert!(
         app.status.is_none(),
         "Background local completions must not warn in a device window"
+    );
+    drop(
+        app.update(Message::ProjectUi(project_ui::Action::Finished(Err(
+            "code exited".into(),
+        )))),
+    );
+    assert_eq!(
+        app.status.take().unwrap().message,
+        "Couldn't open that app."
     );
     let root = tempfile::tempdir().unwrap();
     let local_target = root.path().join("unrelated-local");
@@ -2281,6 +2335,9 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         command(sidebar::ProjectCommand::CopyPath),
         command(sidebar::ProjectCommand::CopyBranch),
         command(sidebar::ProjectCommand::ResetSidebarOrder),
+        command(sidebar::ProjectCommand::Steward(
+            crate::candidates::steward::Mode::Soft,
+        )),
     ] {
         assert_eq!(sidebar_route(&action), None, "{action:?}");
     }
@@ -2411,27 +2468,22 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         }),
         None
     );
-    for action in [
-        SidebarAction::RetryWorktreeOperation(crate::model::OperationId::new()),
-        command(sidebar::ProjectCommand::OpenEditor("code".into())),
-        SidebarAction::OpenFileInEditor {
-            key,
-            path: crate::repository::RepoPath::parse("src/main.rs").unwrap(),
-            editor_id: "code".into(),
-        },
-    ] {
-        assert!(
-            matches!(sidebar_route(&action), Some(SidebarRoute::Unavailable(reason)) if !reason.is_empty()),
-            "{action:?}"
-        );
-    }
+    let retry = SidebarAction::RetryWorktreeOperation(crate::model::OperationId::new());
+    assert!(
+        matches!(sidebar_route(&retry), Some(SidebarRoute::Unavailable(reason)) if !reason.is_empty())
+    );
 }
 
 #[test]
 fn a_device_window_menu_offers_nothing_its_routing_refuses() {
     let project_id = ProjectId::new();
     for worktree_id in [None, Some(crate::model::WorktreeId::new())] {
-        for command in sidebar::device_menu_commands(project_id, worktree_id, "amd") {
+        let editors = [sidebar::SidebarEditor {
+            id: "code".into(),
+            name: "VS Code".into(),
+            icon: "code".into(),
+        }];
+        for command in sidebar::device_menu_commands(project_id, worktree_id, "amd", &editors) {
             let action = SidebarAction::ProjectCommand {
                 project_id,
                 worktree_id,

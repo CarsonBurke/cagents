@@ -394,6 +394,7 @@ impl RepositoryRuntime {
             FileHistory {
                 history: std::mem::take(&mut document.history),
                 reload_undo: document.reload_undo,
+                recovered_edits: document.recovered_edits,
                 line_layout: document.history_line_layout(),
             },
         );

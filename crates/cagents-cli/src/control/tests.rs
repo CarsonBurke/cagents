@@ -146,12 +146,12 @@ fn a_stopping_daemons_refusal_shows_only_its_sentence() {
     }
     assert_eq!(
         refused(ProtocolErrorCode::TerminalUnavailable, "gone".into()),
-        "daemon rejected the request (TerminalUnavailable): gone"
+        "gone"
     );
 }
 
 /// A command prints what the daemon said of its request, and keeps the code
-/// for scripts. A failure of the daemon's own still says whose it is.
+/// for scripts.
 #[test]
 fn a_refused_request_is_answered_in_the_daemons_words() {
     use cagents::terminal_ipc::ProtocolErrorCode;
@@ -162,18 +162,18 @@ fn a_refused_request_is_answered_in_the_daemons_words() {
             retryable: false,
         })
     };
-    let error = refused(ProtocolErrorCode::InvalidRequest);
-    assert_eq!(error.message, "No card on the board is named nothing");
-    assert_eq!(error.kind, "protocol");
-    assert_eq!(
-        error.details,
-        Some(json!({ "code": ProtocolErrorCode::InvalidRequest, "retryable": false }))
-    );
-    assert!(
-        refused(ProtocolErrorCode::Internal)
-            .message
-            .starts_with("daemon rejected the request (Internal)")
-    );
+    for code in [
+        ProtocolErrorCode::InvalidRequest,
+        ProtocolErrorCode::Internal,
+    ] {
+        let error = refused(code);
+        assert_eq!(error.message, "No card on the board is named nothing");
+        assert_eq!(error.kind, "protocol");
+        assert_eq!(
+            error.details,
+            Some(json!({ "code": code, "retryable": false }))
+        );
+    }
 }
 
 /// Every caller that formats a refusal (CLI, tray, stop dialog, update)
@@ -669,7 +669,7 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
                 .lines()
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                 .collect::<Vec<_>>();
-            assert_eq!(errors.len(), if case == "user" { 7 } else { 30 });
+            assert_eq!(errors.len(), if case == "user" { 8 } else { 32 });
             assert!(errors.iter().all(|error| {
                 error["ok"] == false
                     && error["error"]["kind"]
@@ -769,7 +769,7 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
     }
 
     if case != "user" {
-        let commands: [&[&str]; 15] = [
+        let commands: [&[&str]; 16] = [
             &["daemon", "start"],
             &["daemon", "downgrade-store", "22"],
             &["daemon", "stop", "--require-empty"],
@@ -778,6 +778,7 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
             &["daemon", "upgrade", "--yes"],
             &["daemon", "abandon-upgrade", "--yes"],
             &["daemon", "stop-for-rebuild", "--including-subagents"],
+            &["daemon", "restart", "--check"],
             &["daemon", "bridge"],
             &[
                 "coordinate-install",
@@ -1046,6 +1047,7 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
         vec!["daemon", "upgrade", "--yes"],
         vec!["daemon", "abandon-upgrade", "--yes"],
         vec!["daemon", "stop-for-rebuild", "--including-subagents"],
+        vec!["daemon", "restart", "--check"],
         vec!["daemon", "bridge"],
         vec![
             "coordinate-install",

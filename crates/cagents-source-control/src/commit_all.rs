@@ -2,7 +2,7 @@
 
 use cagents::repository::{
     CancellationToken, ChangeArea, CommitOutcome, CommitRequest, MutationOutcome, PathSelection,
-    RepositoryReply, RepositoryRequest, SnapshotOptions, SnapshotRead, StageRequest,
+    RepositoryReply, RepositoryRequest, ShownCheckout, SnapshotOptions, SnapshotRead, StageRequest,
     UnstageRequest,
 };
 use std::path::PathBuf;
@@ -17,7 +17,8 @@ pub enum CommitAll {
     Ran(Result<CommitOutcome, String>),
 }
 
-/// Stages `selection` and commits it by asking `ask`.
+/// Stages `selection` and commits it by asking `ask`, for a person who saw the
+/// checkout as `shown`.
 ///
 /// The person saw nothing staged, which made everything the thing to commit.
 /// What was staged since, here or in a terminal, is a choice this would run
@@ -28,6 +29,7 @@ pub fn commit_all(
     worktree: PathBuf,
     message: String,
     selection: Vec<PathSelection>,
+    shown: Option<ShownCheckout>,
     cancellation: &CancellationToken,
     ask: impl Fn(RepositoryRequest, &CancellationToken) -> Result<RepositoryReply, String>,
 ) -> CommitAll {
@@ -91,6 +93,7 @@ pub fn commit_all(
             },
             amend: false,
             amends: None,
+            shown,
         },
         cancellation,
     )

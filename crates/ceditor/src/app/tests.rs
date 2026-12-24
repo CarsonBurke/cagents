@@ -993,6 +993,43 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
     assert!(app.tab(id).unwrap().navigation.commit_message().is_empty());
     assert!(app.tab(id).unwrap().mutation.is_none());
 
+    let made = git(root, &["rev-parse", "HEAD"]);
+    sidebar_action(
+        &mut app,
+        SidebarAction::AmendChanged {
+            key: key.clone(),
+            amend: true,
+        },
+    );
+    assert_eq!(
+        app.tab(id).unwrap().navigation.commit_message(),
+        "Keep my message",
+        "amending starts from the last commit's message"
+    );
+    sidebar_action(
+        &mut app,
+        SidebarAction::CommitMessageChanged {
+            key: key.clone(),
+            message: "Reworded".into(),
+        },
+    );
+    sidebar_action(
+        &mut app,
+        SidebarAction::Commit {
+            key: key.clone(),
+            message: "Reworded".into(),
+            amend: true,
+        },
+    );
+    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert_eq!(
+        git(root, &["log", "--format=%s"]),
+        "Reworded\nInitial",
+        "the last commit is replaced, not added to"
+    );
+    assert_ne!(git(root, &["rev-parse", "HEAD"]), made);
+    assert!(app.tab(id).unwrap().navigation.commit_message().is_empty());
+
     let branch = cagents::repository::ValidatedBranchName::parse("main").unwrap();
     sidebar_action(
         &mut app,
@@ -3888,22 +3925,22 @@ fn control_space_is_the_completion_chord() {
 
     // A modifier-held space carries no text, so the physical code is the
     // only reliable signal; the character form is the fallback.
-    assert!(is_completion_chord(
+    assert!(cagents_ui_kit::interaction::completion_chord(
         &Key::Character("x".into()),
         Physical::Code(Code::Space),
         Modifiers::CTRL
     ));
-    assert!(is_completion_chord(
+    assert!(cagents_ui_kit::interaction::completion_chord(
         &Key::Character(" ".into()),
         Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
         Modifiers::CTRL
     ));
-    assert!(!is_completion_chord(
+    assert!(!cagents_ui_kit::interaction::completion_chord(
         &Key::Character(" ".into()),
         Physical::Code(Code::Space),
         Modifiers::empty()
     ));
-    assert!(!is_completion_chord(
+    assert!(!cagents_ui_kit::interaction::completion_chord(
         &Key::Named(Named::Enter),
         Physical::Code(Code::Enter),
         Modifiers::CTRL
@@ -5276,10 +5313,10 @@ fn a_git_tab_names_the_branch_each_snapshot_reads() {
     let id = add(&mut app, "/workspace", None);
     app.tab_mut(id).unwrap().git = true;
     drop(app.refresh_snapshot(id, false));
-    drop(app.update(Message::Snapshot(id, Ok(branch("main")))));
+    drop(app.update(Message::Snapshot(id, Box::new(Ok(branch("main"))))));
     assert_eq!(row(&app, id), (Some("main".into()), false));
     drop(app.refresh_snapshot(id, false));
-    drop(app.update(Message::Snapshot(id, Ok(branch("feature")))));
+    drop(app.update(Message::Snapshot(id, Box::new(Ok(branch("feature"))))));
     assert_eq!(row(&app, id), (Some("feature".into()), false));
 
     let mut unborn = changes_snapshot(Vec::new());
@@ -5309,14 +5346,14 @@ fn mutation_refresh_discards_superseded_snapshot_results() {
 
     // The old read must not publish even an error after a mutation has
     // requested a replacement.
-    drop(app.update(Message::Snapshot(id, Err("superseded".into()))));
+    drop(app.update(Message::Snapshot(id, Box::new(Err("superseded".into())))));
     assert!(app.notice.is_none());
-    drop(app.update(Message::Snapshot(id, Err("current".into()))));
+    drop(app.update(Message::Snapshot(id, Box::new(Err("current".into())))));
     assert_eq!(app.notice.as_deref(), Some("current"));
 
     // Several forced requests coalesce to one replacement, not a queue
     // that can keep publishing results after that replacement completes.
-    drop(app.update(Message::Snapshot(id, Err("unexpected".into()))));
+    drop(app.update(Message::Snapshot(id, Box::new(Err("unexpected".into())))));
     assert_eq!(app.notice.as_deref(), Some("current"));
 }
 
@@ -8477,6 +8514,7 @@ fn changes_snapshot(
         remote_heads: Vec::new(),
         operation: None,
         upstream_replaced: 0,
+        created_base: None,
     }
 }
 

@@ -916,7 +916,10 @@ impl Cagents {
                 .map(|agent| {
                     (
                         agent.browser,
-                        crate::agent_execution::agent_label(&agent.name, Some(browser_host::TITLE)),
+                        crate::agent_execution::agent_label(
+                            &agent.name,
+                            Some(crate::model::BrowserSession::UNSITED),
+                        ),
                     )
                 })
                 .collect();

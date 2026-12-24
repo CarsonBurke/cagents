@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    commands::{RunError, RunRequest, Subject, UntrustedContext},
+    commands::{RunError, RunRequest, Subject, SubjectContext},
     github::{GitHubService, remote_repository_key},
     github_identity::GitHubRepoKey,
     model::ProjectKind,
@@ -13,6 +13,9 @@ pub(super) struct Target {
     pub(super) project: ModelProject,
     pub(super) repository: Option<GitHubRepoKey>,
     pub(super) subject: Option<Subject>,
+    /// The linked worktree of `project` the caller is in, where a new agent
+    /// starts. `None` for the project's main checkout.
+    pub(super) worktree: Option<PathBuf>,
     pub(super) remember: bool,
 }
 
@@ -105,8 +108,17 @@ fn resolve_with(
         ..subject.clone()
     });
 
+    // Only the project the caller named: one found for a link elsewhere, or
+    // an existing agent's, says nothing about where in it to work.
+    let worktree = request
+        .project
+        .as_deref()
+        .filter(|_| existing.is_none())
+        .and_then(|selector| linked_worktree(selector, project));
+
     Ok(Target {
         project: project.clone(),
+        worktree,
         repository,
         subject,
         remember,
@@ -136,6 +148,53 @@ fn open_project<'a>(
     Err(RunError::ProjectClosed {
         project: selector.to_path_buf(),
     })
+}
+
+/// The linked worktree of `project` that holds `selector`, from inside a
+/// submodule or clone nested in it too.
+fn linked_worktree(selector: &Path, project: &ModelProject) -> Option<PathBuf> {
+    if project.kind != ProjectKind::Git || selector == project.repository {
+        return None;
+    }
+    let mut selector = selector.to_path_buf();
+    loop {
+        let placed = crate::project_location::place_among(&selector, std::slice::from_ref(project));
+        if placed.project.as_deref() != Some(&project.repository) {
+            return None;
+        }
+        let checkout = placed.worktree?;
+        // Refuses the checkout of a clone or submodule nested in the project.
+        if let Ok(Some(linked)) =
+            crate::workspace_model::canonical_checkout(&project.repository, &checkout)
+        {
+            return Some(linked);
+        }
+        selector = checkout.parent()?.to_path_buf();
+    }
+}
+
+impl Target {
+    /// The checkout it works in, which tells apart runs of a command that
+    /// takes no pull request or issue.
+    pub(super) fn place(&self) -> &Path {
+        self.worktree.as_deref().unwrap_or(&self.project.repository)
+    }
+
+    /// Works in the linked worktree that has the pull request's `branch`, if
+    /// one does, whichever checkout the caller is in. The main checkout is
+    /// left out, where runs go when nothing says otherwise.
+    pub(super) fn follow_branch(&mut self, branch: &str) {
+        let project = &self.project.repository;
+        let found = crate::workspace_model::linked_worktrees(project)
+            .into_iter()
+            .find(|checkout| {
+                crate::workspace_model::checkout_branch(project, checkout).as_deref()
+                    == Some(branch)
+            });
+        if found.is_some() {
+            self.worktree = found;
+        }
+    }
 }
 
 fn find_matching_project<'a>(
@@ -266,7 +325,7 @@ fn canonical(mut repository: GitHubRepoKey) -> GitHubRepoKey {
     repository
 }
 
-pub(super) fn fetch(subject: &Subject) -> Result<UntrustedContext, RunError> {
+pub(super) fn fetch(subject: &Subject) -> Result<SubjectContext, RunError> {
     GitHubService::system("gh")
         .command_context(subject, &CancellationToken::new())
         .map_err(|error| RunError::ContextUnavailable(error.reported_detail()))
@@ -591,5 +650,65 @@ mod tests {
         assert_eq!(target.project.repository, Path::new("/agent"));
         assert_eq!(target.subject.unwrap().number, 7);
         assert!(!target.remember);
+    }
+
+    #[test]
+    fn a_new_agent_starts_in_the_worktree_it_is_about() {
+        let checkouts = crate::workspace_model::CheckoutFixture::new();
+        let main = ModelProject {
+            repository: checkouts.repository.clone(),
+            ..project("/ignored")
+        };
+        let projects = [main];
+        let from = |directory: &Path, subject: Option<&str>| {
+            let directory = directory.to_str().unwrap();
+            resolve_with(
+                &projects,
+                &run(subject, Some(directory)),
+                None,
+                false,
+                |_| Ok(None),
+                |_| Ok(vec![fetch_remote("origin", "https://github.com/x/y.git")]),
+            )
+            .unwrap()
+        };
+        let inside = checkouts.linked.join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        let nested = checkouts.linked.join("nested");
+        let made = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&nested)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for directory in [&checkouts.linked, &inside, &nested] {
+            let target = from(directory, None);
+            assert_eq!(target.project.repository, checkouts.repository);
+            assert_eq!(target.place(), checkouts.linked);
+        }
+        for directory in [&checkouts.repository, &checkouts.main] {
+            assert_eq!(from(directory, None).place(), checkouts.repository);
+        }
+
+        // On a pull request, where its branch is rather than where it was
+        // asked for, and there when its branch has no worktree.
+        let mut target = from(&checkouts.main, Some("48"));
+        target.follow_branch("feature");
+        assert_eq!(target.place(), checkouts.linked);
+        let mut target = from(&checkouts.linked, Some("48"));
+        target.follow_branch("main");
+        assert_eq!(target.place(), checkouts.linked);
+
+        // An existing agent keeps the directory it has.
+        let target = resolve_with(
+            &projects,
+            &run(None, checkouts.linked.to_str()),
+            Some(&checkouts.repository),
+            false,
+            |_| Ok(None),
+            |_| Ok(Vec::new()),
+        )
+        .unwrap();
+        assert_eq!(target.worktree, None);
     }
 }

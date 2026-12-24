@@ -28,17 +28,19 @@ use parse::{
     read_worktree_side, remote_records, repo_path_field, snapshot_digest,
 };
 pub use parse::{
-    GITLINK_MODE, IndexEntry, NumstatRecord, TreeEntry, line_change_counts, merge_numstat,
-    nul_terminated_lines, parse_ahead_behind_counts, parse_history, parse_index_entries,
-    parse_name_status, parse_numstat, parse_path_list, parse_refs, parse_remote_config,
-    parse_status, parse_tagged_index_paths, parse_tree_entries, parse_working_files,
-    parse_worktree_list, physical_worktree,
+    GITLINK_MODE, IndexEntry, IndexTag, NumstatRecord, TreeEntry, line_change_counts,
+    merge_numstat, nul_terminated_lines, parse_ahead_behind_counts, parse_history,
+    parse_index_entries, parse_name_status, parse_numstat, parse_path_list, parse_refs,
+    parse_remote_config, parse_status, parse_tagged_index_paths, parse_tree_entries,
+    parse_working_files, parse_worktree_list, physical_worktree,
 };
 #[cfg(test)]
 use parse::{
     HISTORY_FIELDS, change_kind_from_code, parse_conflict_kind, parse_timezone_offset,
     untracked_line_count,
 };
+mod remedy;
+pub use remedy::git_remedy;
 mod service;
 pub use service::GitQuery;
 mod worktree_journal;
@@ -84,6 +86,7 @@ use std::{
 };
 
 mod complete_inventory;
+mod created_base;
 mod default_branch;
 pub use default_branch::is_ref_of_branch;
 mod discard_checkout;
@@ -104,8 +107,8 @@ mod request;
 mod review;
 pub use crate::git_lock::GitFileLock;
 pub use request::{
-    Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, UNREADABLE_REQUEST,
-    predates_request,
+    Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
+    UNREADABLE_REQUEST, predates_request,
 };
 pub use review::{PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
@@ -1360,6 +1363,10 @@ pub struct RepositorySnapshot {
     /// brings them back.
     #[serde(default)]
     pub upstream_replaced: u64,
+    /// What the checked-out branch was started from, where that says more
+    /// about its changes than the default branch does.
+    #[serde(default)]
+    pub created_base: Option<ValidatedRefName>,
 }
 
 impl RepositorySnapshot {
@@ -1373,29 +1380,48 @@ impl RepositorySnapshot {
             .map(|head| &head.target)
     }
 
-    /// The branch comparison base to open with, or `None` when nothing
-    /// resolves.
+    /// The branch comparison base to open with: what the branch was started
+    /// from, or [`Self::default_branch_base`].
+    #[must_use]
+    pub fn comparison_base(&self) -> Option<&ValidatedRefName> {
+        self.created_base
+            .as_ref()
+            .or_else(|| self.default_branch_base())
+    }
+
+    /// The default branch to compare with, or `None` when nothing resolves.
     ///
     /// The upstream's symbolic remote HEAD is tried first, then
     /// `refs/remotes/origin/HEAD`. A name is never guessed: without a
     /// resolvable symbolic HEAD the caller must show the ref selector.
     #[must_use]
     pub fn default_branch_base(&self) -> Option<&ValidatedRefName> {
-        let upstream_remote = self
+        let upstream = self
             .local_refs
             .iter()
             .find(|record| record.head)
-            .and_then(|record| record.upstream.as_ref())
-            .and_then(|upstream| {
-                self.remote_refs
-                    .iter()
-                    .find(|record| record.name == *upstream)
-                    .map(|record| record.remote.as_str())
-            });
-        upstream_remote
-            .and_then(|remote| self.remote_head(remote))
-            .or_else(|| self.remote_head("origin"))
+            .and_then(|record| record.upstream.as_ref());
+        default_base(upstream, &self.remote_refs, &self.remote_heads)
     }
+}
+
+/// [`RepositorySnapshot::default_branch_base`] for a branch whose upstream is
+/// `upstream`.
+fn default_base<'a>(
+    upstream: Option<&ValidatedRefName>,
+    remote_refs: &[RemoteRefRecord],
+    remote_heads: &'a [RemoteHead],
+) -> Option<&'a ValidatedRefName> {
+    let head_of = |remote: &str| {
+        remote_heads
+            .iter()
+            .find(|head| head.remote == remote)
+            .map(|head| &head.target)
+    };
+    upstream
+        .and_then(|upstream| remote_refs.iter().find(|record| record.name == *upstream))
+        .and_then(|record| head_of(&record.remote))
+        .or_else(|| head_of("origin"))
 }
 
 /// A multi-step Git operation that stopped part-way and is waiting for the
@@ -1828,6 +1854,21 @@ pub struct DiscardRequest {
     pub confirmed: bool,
 }
 
+/// What a person saw checked out, and what it was in the middle of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownCheckout {
+    pub head: HeadState,
+    pub operation: Option<OperationKind>,
+}
+
+/// Where a stopped rebase, cherry-pick or revert was as a person saw it. Each
+/// step it commits moves `HEAD`; one a rebase drops only moves its count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownStep {
+    pub head: Option<String>,
+    pub progress: Option<(u32, u32)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitRequest {
     pub worktree: PathBuf,
@@ -2179,6 +2220,10 @@ pub enum PushOutcome {
         remote_ref: RemoteSideRef,
         /// The local commit that is now on the remote.
         oid: Oid,
+        /// What didn't work around the push, which itself did: the branch
+        /// was to follow the remote's, and Git couldn't record that.
+        #[serde(default)]
+        warnings: Vec<MutationFailure>,
     },
     NotPushed {
         failure: MutationFailure,

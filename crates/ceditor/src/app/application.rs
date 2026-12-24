@@ -1045,6 +1045,7 @@ impl Application for Editor {
                     let editor_interaction = matches!(
                         &action,
                         RepositoryAction::EditorAction { .. }
+                            | RepositoryAction::EditLines { .. }
                             | RepositoryAction::OpenFind { .. }
                             | RepositoryAction::OpenReplace { .. }
                     );
@@ -1347,6 +1348,7 @@ impl Application for Editor {
                         | SidebarAction::UndoDiscard { key }
                         | SidebarAction::DismissDiscardUndo { key, .. }
                         | SidebarAction::CommitMessageChanged { key, .. }
+                        | SidebarAction::AmendChanged { key, .. }
                         | SidebarAction::Commit { key, .. }
                         | SidebarAction::CommitAll { key, .. }
                         | SidebarAction::Push { key, .. }
@@ -1424,6 +1426,10 @@ impl Application for Editor {
                                 .map(|tab| tab.navigation.commit_message().to_owned())
                                 .unwrap_or_default();
                             let message = (kind == OperationKind::Rebase).then(|| draft.clone());
+                            let shown = self
+                                .tab(id)
+                                .and_then(|tab| tab.sidebar.source_control.as_ref())
+                                .and_then(SourceControlModel::shown_step);
                             self.git_step(
                                 id,
                                 MutationKind::Continue,
@@ -1432,6 +1438,7 @@ impl Application for Editor {
                                     HistoryMutations::new(service).continue_operation(
                                         root,
                                         kind,
+                                        shown.as_ref(),
                                         message.as_deref(),
                                         &CancellationToken::default(),
                                     )
@@ -1494,14 +1501,16 @@ impl Application for Editor {
                             )
                         }
                         SidebarAction::CommitAll { message, .. } => {
-                            let selection = self
+                            let Some((selection, shown)) = self
                                 .tab(id)
                                 .and_then(|tab| tab.sidebar.source_control.as_ref())
-                                .map(|source| source.commit_all_selection())
-                                .unwrap_or_default();
-                            if selection.is_empty() {
+                                .map(|source| {
+                                    (source.commit_all_selection(), source.shown_checkout())
+                                })
+                                .filter(|(selection, _)| !selection.is_empty())
+                            else {
                                 return Task::none();
-                            }
+                            };
                             let Some(worktree) = self.begin_mutation(id, MutationKind::Commit)
                             else {
                                 return Task::none();
@@ -1514,6 +1523,7 @@ impl Application for Editor {
                                             worktree,
                                             message,
                                             selection,
+                                            Some(shown),
                                             &CancellationToken::default(),
                                             cagents_source_control::answer_within_limit,
                                         ) {
@@ -1536,7 +1546,14 @@ impl Application for Editor {
                                 Message::Committed(id, submitted, result)
                             })
                         }
-                        SidebarAction::Commit { message, .. } => {
+                        SidebarAction::Commit { message, amend, .. } => {
+                            let shown = self.tab(id).and_then(|tab| {
+                                let source = tab.sidebar.source_control.as_ref()?;
+                                let amends = tab.navigation.commit_to_amend(source);
+                                Some((amends.filter(|_| amend), source.shown_checkout()))
+                            });
+                            let (amends, checkout) = shown.unzip();
+                            let amends = amends.flatten();
                             let Some(worktree) = self.begin_mutation(id, MutationKind::Commit)
                             else {
                                 return Task::none();
@@ -1545,8 +1562,11 @@ impl Application for Editor {
                                 let submitted = message.clone();
                                 let result = tokio::task::spawn_blocking(move || {
                                     let service = RepositoryService::system("git");
-                                    HistoryMutations::new(&service).commit(
+                                    HistoryMutations::new(&service).commit_shown(
                                         &CommitRequest { worktree, message },
+                                        amend,
+                                        amends.as_ref(),
+                                        checkout.as_ref(),
                                         &CancellationToken::default(),
                                     )
                                 })
@@ -1556,6 +1576,7 @@ impl Application for Editor {
                                 Message::Committed(id, submitted, result)
                             })
                         }
+                        SidebarAction::AmendChanged { .. } => self.load_amended_message(id),
                         SidebarAction::Fetch { remote, .. } => {
                             self.git_command(id, MutationKind::Fetch, move |service, root| {
                                 upstream::fetch(
@@ -1742,7 +1763,7 @@ impl Application for Editor {
                             // stale result and run exactly one fresh snapshot.
                             return self.refresh_snapshot(id, false);
                         }
-                        match result {
+                        match *result {
                             Ok(snapshot) => {
                                 if let Some(key) = tab.navigation.active_worktree().cloned() {
                                     // The header names the branch from this
@@ -1793,6 +1814,7 @@ impl Application for Editor {
                                     self.settle_pending_sidebar_focus(id, true, None, true, false);
                                 return Task::batch([
                                     sourced,
+                                    self.load_amended_message(id),
                                     self.apply_review_effects(id),
                                     sidebar_focus,
                                 ]);
@@ -1833,7 +1855,8 @@ impl Application for Editor {
                     // Asked only where it can be answered; otherwise the
                     // refusal is reported instead of vanishing unseen.
                     if self.modal_open() || self.active != Some(id) {
-                        let refusal = MutationFailure::ConflictMarkers { paths }.to_string();
+                        let refusal =
+                            sidebar::failure_text(&MutationFailure::ConflictMarkers { paths });
                         return self.finish_mutation(id, Some(refusal));
                     }
                     let finished = self.finish_mutation(id, None);
@@ -1867,21 +1890,30 @@ impl Application for Editor {
                 Message::Mutation(id, result) => {
                     let notice = match result {
                         Ok(MutationOutcome::Applied { .. }) => None,
-                        Ok(MutationOutcome::NotApplied { failure }) => Some(failure.to_string()),
+                        Ok(MutationOutcome::NotApplied { failure }) => {
+                            Some(sidebar::failure_text(&failure))
+                        }
                         Ok(MutationOutcome::OutcomeUnknown { failure }) => {
-                            Some(format!("Git outcome is uncertain: {failure}"))
+                            let why = sidebar::failure_text(&failure);
+                            Some(format!("Git outcome is uncertain: {why}"))
                         }
                         Ok(MutationOutcome::PartiallyApplied { failures, .. }) => Some(format!(
                             "Some paths were not changed: {}",
                             failures
                                 .iter()
-                                .map(ToString::to_string)
+                                .map(sidebar::failure_text)
                                 .collect::<Vec<_>>()
                                 .join("; ")
                         )),
                         Err(error) => Some(error),
                     };
                     self.finish_mutation(id, notice)
+                }
+                Message::AmendedMessageRead(id, read) => {
+                    if let Some(tab) = self.tab_mut(id) {
+                        tab.navigation.apply(&read);
+                    }
+                    Task::none()
                 }
                 Message::Committed(id, submitted, result) => {
                     let (report, created) = sidebar::commit_report(result);
@@ -1937,6 +1969,7 @@ impl Application for Editor {
                     self.shortcut_draft = self.shortcuts.clone();
                     for tab in &mut self.tabs {
                         tab.runtime.set_auto_save(self.settings.editor_auto_save);
+                        tab.runtime.set_auto_close(self.settings.editor_auto_close);
                         tab.runtime
                             .set_line_height(self.settings.terminal_line_height);
                         tab.runtime.set_syntax_theme(self.settings.syntax_theme());
@@ -2037,6 +2070,13 @@ impl Application for Editor {
                         .collect();
                     tasks.push(self.save_settings(false));
                     Task::batch(tasks)
+                }
+                Message::AutoClose(enabled) => {
+                    self.settings.editor_auto_close = enabled;
+                    for tab in &mut self.tabs {
+                        tab.runtime.set_auto_close(enabled);
+                    }
+                    self.save_settings(false)
                 }
                 Message::WrapLines(enabled) => {
                     self.settings.editor_wrap_lines = enabled;
@@ -2267,7 +2307,7 @@ impl Application for Editor {
                         && !self.modal_open()
                         // The editor's own binding has already asked.
                         && !captured
-                        && is_completion_chord(key, *physical_key, *modifiers)
+                        && cagents_ui_kit::interaction::completion_chord(key, *physical_key, *modifiers)
                     {
                         return self.update(Message::Complete);
                     }
@@ -2492,7 +2532,7 @@ impl Application for Editor {
             // Both act at the caret, which only Edit shows.
             if tab.attachment.document.is_some() && tab.runtime.editable_surface_visible() {
                 toolbar_controls.push(toolbar_actions(vec![
-                    // Completion is a fixed chord; see `is_completion_chord`.
+                    // Completion is a fixed chord; see `interaction::completion_chord`.
                     icon_button(Icon::InsertText, "Complete")
                         .chord(Some("Ctrl+Space"))
                         .on_press_maybe((!self.modal_open()).then_some(Message::Complete))

@@ -11,6 +11,7 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+mod stash;
 pub mod upstream;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -137,10 +138,12 @@ fn run<E: ProcessExecutor>(
             request,
             amend,
             amends,
-        } => RepositoryReply::Commit(history.commit_with_amend(
+            shown,
+        } => RepositoryReply::Commit(history.commit_shown(
             &request,
             amend,
             amends.as_ref(),
+            shown.as_ref(),
             cancellation,
         )?),
         RepositoryRequest::CommitMessage { worktree, oid } => {
@@ -159,9 +162,11 @@ fn run<E: ProcessExecutor>(
             worktree,
             kind,
             message,
+            shown,
         } => RepositoryReply::Mutation(history.continue_operation(
             &worktree,
             kind,
+            shown.as_ref(),
             message.as_deref(),
             cancellation,
         )?),
@@ -184,6 +189,18 @@ fn run<E: ProcessExecutor>(
             how,
             cancellation,
         )?),
+        RepositoryRequest::Stashes { worktree } => {
+            RepositoryReply::Stashes(stash::Stashes::new(service, &worktree).list(cancellation)?)
+        }
+        RepositoryRequest::Stash { worktree, message } => RepositoryReply::Mutation(
+            stash::Stashes::new(service, &worktree).push(&message, cancellation)?,
+        ),
+        RepositoryRequest::RestoreStash { worktree, stash } => RepositoryReply::Mutation(
+            stash::Stashes::new(service, &worktree).restore(&stash, cancellation)?,
+        ),
+        RepositoryRequest::DropStash { worktree, stash } => RepositoryReply::Mutation(
+            stash::Stashes::new(service, &worktree).drop(&stash, cancellation)?,
+        ),
         RepositoryRequest::GitHub {
             worktree,
             revalidate,

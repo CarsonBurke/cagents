@@ -117,6 +117,9 @@ pub(super) enum NoticeKey {
     /// the pane again, a later unload, or the pane failing or closing
     /// withdraws it.
     PaneUnload(CardId),
+    /// Saving this window's changes, for which the daemon's disk has no room.
+    /// The first one saved withdraws it.
+    DiskFull,
     /// Reading the settings file, which holds something cagents can't use. A
     /// later read of it mended withdraws this.
     SettingsFile,
@@ -173,10 +176,16 @@ pub(super) enum NoticeKey {
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
+    /// Worktrees whose deletion saved unsaved work, and bringing them back.
+    WorktreeRestore(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
+    /// The device's home disk is almost full, said once until it has room.
+    DiskFull,
     /// Preparing to check out the pull request reviewed in this card.
     PrCheckout(CardId),
+    /// Queuing the work of the worktree at this path for stewarding.
+    StewardWorktree(PathBuf),
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,

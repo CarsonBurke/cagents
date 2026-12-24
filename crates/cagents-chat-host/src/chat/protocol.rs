@@ -968,6 +968,10 @@ pub trait Adapter: Send {
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
     fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}
+    /// Settles whether the conversation's project is trusted, for providers
+    /// that take it with the conversation rather than as a launch option.
+    /// Called before [`Self::initialize`].
+    fn trust_project(&mut self, _trust: crate::project_trust::CodexTrust) {}
     fn initialize(&mut self) -> Result<Step, String>;
     /// Preserve resource failures during history preparation without treating
     /// malformed initialization data as an invitation to repeat it.
@@ -1339,6 +1343,15 @@ pub fn create_for_start(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter
     create_for_start_following(launch, true)
 }
 
+/// Prepares a Claude conversation for a helper that serves it. The adapter
+/// says how to start it and which conversation it is, and shows no history.
+pub fn create_unread_claude(
+    launch: &Launch,
+    settings: Option<claude::ResumeSettings>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    claude::create_unread(launch, settings).map(|created| pinned(launch, created))
+}
+
 /// Starts `launch`, where an Antigravity conversation `follows_choice` of a
 /// mode the person chose for it after it started, over its launch's.
 fn create_for_start_following(
@@ -1457,6 +1470,16 @@ pub(crate) fn diagnostic_preview(bytes: &[u8], limit: usize) -> String {
 /// Support is deliberately limited to adapters with a local history transport.
 pub fn create_history(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     create_history_for_start(launch).map_err(|error| error.to_string())
+}
+
+/// A reader of about the last `bytes` of a saved Claude conversation. It fails
+/// rather than show a page that needs anything earlier; [`create_history`]
+/// reads those.
+pub fn create_claude_history_ending(
+    launch: &Launch,
+    bytes: u64,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    claude::create_history_ending(launch, bytes).map_err(|error| error.to_string())
 }
 
 pub fn create_history_for_start(

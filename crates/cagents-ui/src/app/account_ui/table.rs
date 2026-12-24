@@ -32,6 +32,16 @@ impl Sort {
     const LABELS: [&'static str; 3] = ["Most left first", "Soonest reset first", "By name"];
 }
 
+/// What is known of the saved chats of an account being removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::app) enum SavedChats {
+    #[default]
+    Counting,
+    Counted(usize),
+    /// They couldn't be read, so none can be offered for copying.
+    Unknown,
+}
+
 /// The pane's own interface state.
 #[derive(Debug, Default)]
 pub(in crate::app) struct Table {
@@ -44,6 +54,10 @@ pub(in crate::app) struct Table {
     pub(in crate::app) confirm_remove: Option<AccountId>,
     /// How many open cards run on the account being removed.
     pub(in crate::app) confirm_in_use: usize,
+    /// The saved chats of the managed account being removed.
+    pub(in crate::app) confirm_chats: SavedChats,
+    /// The account they are copied to first, rather than staying with it.
+    pub(in crate::app) confirm_copy_to: Option<AccountId>,
     pub(in crate::app) add_menu: bool,
     pub(in crate::app) own_codex_config: bool,
     /// The row being renamed, and the name typed so far.
@@ -53,6 +67,8 @@ pub(in crate::app) struct Table {
     pub(in crate::app) linking: bool,
     /// The providers whose accounts are folded away under their heading.
     pub(in crate::app) collapsed: BTreeSet<Provider>,
+    /// Whether the archived accounts are shown under their heading.
+    pub(in crate::app) archived: bool,
     /// How far back and ahead the pooled charts reach.
     pub(in crate::app) range: forecast::ChartRange,
 }
@@ -505,6 +521,9 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     if let Some(unreported) = unreported_list(app, &unreported, &layout, project) {
         sections.push(unreported);
     }
+    if let Some(archived) = archived_section(state) {
+        sections.push(archived);
+    }
     if let Some(turned_off) = turned_off(state) {
         sections.push(turned_off);
     }
@@ -600,6 +619,56 @@ fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element
         header.push(controls);
     }
     widget::column::with_children(header).into()
+}
+
+/// The accounts hidden from new work, folded away until asked for, each with
+/// the way to list it again.
+fn archived_section(state: &State) -> Option<Element<'_, Message>> {
+    let accounts: Vec<&AccountState> = state.archived().collect();
+    if accounts.is_empty() {
+        return None;
+    }
+    let shown = state.table.archived;
+    let heading = line(
+        crate::ui_controls::icon_button(
+            if shown {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            if shown {
+                "Hide archived accounts"
+            } else {
+                "Show archived accounts"
+            },
+        )
+        .compact()
+        .on_press(Message::AccountUi(Action::ShowArchived(!shown)))
+        .into(),
+        widget::row::with_children(vec![
+            design::heading("Archived").into(),
+            design::caption(accounts.len().to_string()).into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .into(),
+        Vec::new(),
+        iced::widget::Space::new().into(),
+        ACTIONS_WIDTH,
+        design::ROW_HEIGHT,
+    );
+    if !shown {
+        return Some(heading);
+    }
+    let lines = accounts
+        .into_iter()
+        .map(|account| archived_row(state, account))
+        .collect();
+    Some(
+        widget::column::with_children(vec![heading, card(lines)])
+            .spacing(space::XS)
+            .into(),
+    )
 }
 
 /// The providers turned off in the settings, each with the way to turn it

@@ -70,7 +70,7 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, Cause, EARLIER_MESSAGES, HeldRun, RESUMED_SIGN_IN_KEY, Selection,
+    AgentRunUpdateRisk, Cause, EARLIER_MESSAGES, Forgone, HeldRun, RESUMED_SIGN_IN_KEY, Selection,
     UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(in crate::host) use late_sync::LateSync;
@@ -95,6 +95,7 @@ pub(super) use pane_chat_starts::{
 pub(super) use views::shows_resumed;
 mod device_relay;
 mod navigation;
+mod page_titles;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;

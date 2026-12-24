@@ -133,7 +133,7 @@ fn comparison_identity(
         HeadState::Unknown => return Err(unavailable("HEAD could not be read.")),
     };
     let base_ref = snapshot
-        .default_branch_base()
+        .comparison_base()
         .cloned()
         .or_else(|| {
             // Sidebar branch labels are shortened; only a matching real local ref
@@ -1180,6 +1180,7 @@ mod tests {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            created_base: None,
         }
     }
 

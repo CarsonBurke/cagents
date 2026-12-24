@@ -1927,6 +1927,11 @@ impl SidebarState {
         }
     }
 
+    /// The stash as last read for `key`; `None` where it can't be used.
+    pub fn stashes(&self, key: &ActiveWorktreeKey) -> Option<&[Stash]> {
+        self.stashes.get(key).map(Vec::as_slice)
+    }
+
     /// The Git command awaiting confirmation, which the application mounts
     /// with [`git_confirmation_dialog`].
     pub fn pending_git_confirmation(&self) -> Option<&GitConfirmation> {
@@ -1951,7 +1956,8 @@ impl SidebarState {
                     })
             }
             SidebarAction::ConfirmStageConflictMarkers { .. }
-            | SidebarAction::ConfirmAbortOperation { .. } => {
+            | SidebarAction::ConfirmAbortOperation { .. }
+            | SidebarAction::ConfirmDropStash { .. } => {
                 self.pending_git_confirmation()
                     .map(GitConfirmation::confirm_action)
                     .as_ref()
@@ -2184,6 +2190,15 @@ impl SidebarState {
         let draft = self.commit_draft_for(key);
         let amended = draft.amended.as_ref().filter(|_| draft.amend)?;
         Some(&amended.head)
+    }
+
+    /// The commit that amending `source`'s last one replaces, as the person
+    /// saw it: the one the message was written for, else the one shown.
+    pub fn commit_to_amend(&self, source: &SourceControlModel) -> Option<crate::repository::Oid> {
+        let head = self
+            .amended_commit(&source.key)
+            .or(source.head_oid.as_deref())?;
+        crate::repository::Oid::parse_object(head).ok()
     }
 
     /// Whether the message in the box was written to amend a commit that is
@@ -2703,8 +2718,27 @@ impl SidebarState {
                     kind: *kind,
                 });
             }
+            SidebarAction::StashesRead { key, stashes } => {
+                if let Some(stashes) = stashes {
+                    self.stashes.insert(key.clone(), stashes.clone());
+                }
+            }
+            // Its new row shows where the changes went.
+            SidebarAction::Stash { .. } => {
+                self.toggled_sections.insert(PanelSection::Stashes);
+            }
+            SidebarAction::RequestDropStash { key, stash } => {
+                if !self.is_active_worktree(key) {
+                    return;
+                }
+                self.git_confirmation = Some(GitConfirmation::DropStash {
+                    key: key.clone(),
+                    stash: stash.clone(),
+                });
+            }
             SidebarAction::ConfirmStageConflictMarkers { .. }
             | SidebarAction::ConfirmAbortOperation { .. }
+            | SidebarAction::ConfirmDropStash { .. }
             | SidebarAction::CancelGitConfirmation => {
                 self.git_confirmation = None;
             }
@@ -2739,6 +2773,7 @@ impl SidebarState {
             SidebarAction::ToggleCheckouts
             | SidebarAction::CancelMutation { .. }
             | SidebarAction::Fetch { .. }
+            | SidebarAction::RestoreStash { .. }
             | SidebarAction::CopyGitOutput { .. }
             | SidebarAction::OpenRepositoryPicker
             | SidebarAction::ActivateRow(_)

@@ -59,7 +59,7 @@ impl Tracker {
 
     /// A known abnormal exit fails unsettled runs. An explicit close takes
     /// precedence, and a clean or unconfirmed exit leaves them interrupted.
-    /// `last_error` is the last line the provider wrote to stderr.
+    /// `last_error` is the line of its stderr that says why it ended.
     pub fn ended(
         &mut self,
         cancelled: bool,
@@ -317,11 +317,13 @@ fn bounded(text: &str, limit: usize) -> &str {
 /// How much of the end of what a provider printed as errors is kept.
 pub(in crate::chat) const STDERR_KEPT: usize = 16_384;
 
-/// The last line of `printed`, the end of what a provider printed as errors,
-/// that says something, without the credentials it names. Of a line whose
+/// The line of `printed`, the end of what a provider printed as errors, that
+/// best says why it ended, without the credentials it names. Of a line whose
 /// start is gone nothing is said: the start can be what marks a credential.
 pub(super) fn last_error_line(printed: &[u8]) -> Option<String> {
-    crate::process::last_readable_line(whole_lines(printed)).map(redacted)
+    crate::chat::failure::printed_reason(
+        crate::process::readable_lines(whole_lines(printed)).map(redacted),
+    )
 }
 
 /// `printed` as a reader sees it, under the same rules as
@@ -655,6 +657,12 @@ mod tests {
         assert_eq!(
             last_error_line(b"starting\nrefused x-api-key: abc123\n").as_deref(),
             Some("refused x-api-key: [redacted]")
+        );
+        assert_eq!(
+            last_error_line(b"Error: it failed\n  at run (cli.js:1:2)\n\nBun v1.5.0 (Linux x64)\n")
+                .as_deref(),
+            Some("Error: it failed"),
+            "a version is no reason"
         );
         let mut cut = vec![b'a'; STDERR_KEPT];
         assert_eq!(last_error_line(&cut), None, "its start is gone");

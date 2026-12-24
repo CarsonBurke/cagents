@@ -1548,6 +1548,22 @@ pub struct BrowserSession {
 }
 
 impl BrowserSession {
+    /// The site the page is on, as its address names it without what may be
+    /// private there, or [`Self::UNSITED`] on a page that has none.
+    pub fn site(&self) -> &str {
+        let url = &self.current_url;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Self::UNSITED;
+        }
+        let site = &url[url::Position::BeforeHost..url::Position::AfterPort];
+        site.strip_prefix("www.")
+            .filter(|rest| rest.contains('.'))
+            .unwrap_or(site)
+    }
+
+    /// What a page on no site is called.
+    pub const UNSITED: &str = "Browser";
+
     /// Returns a descriptor that makes only restart-safe claims.
     pub fn durable_descriptor(&self) -> Self {
         let mut descriptor = self.clone();

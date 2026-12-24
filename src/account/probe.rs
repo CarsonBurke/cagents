@@ -135,7 +135,7 @@ const SHELL_SCRUBBED_ENVIRONMENT: &[&str] = &[
     "WAYLAND_DISPLAY",
 ];
 
-pub use super::observations::{Outcome, cli_name};
+pub use super::observations::{Failure, Outcome, cli_name};
 #[cfg(feature = "host")]
 mod background;
 #[cfg(feature = "host")]
@@ -269,11 +269,14 @@ async fn run_forced(
     tokio::time::timeout_at(deadline, reading)
         .await
         .unwrap_or_else(|_| {
-            Outcome::Failed(format!(
-                "{} could not provide fresh usage within {} seconds",
-                cli_name(account.provider),
-                timeout.as_secs()
-            ))
+            Outcome::Failed(
+                format!(
+                    "{} could not provide fresh usage within {} seconds",
+                    cli_name(account.provider),
+                    timeout.as_secs()
+                )
+                .into(),
+            )
         })
 }
 
@@ -330,11 +333,14 @@ async fn run_reading(
     let mut result = match probed {
         Ok(result) => result,
         Err(_) => {
-            return Outcome::Failed(format!(
-                "{} did not answer within {} seconds",
-                cli_name(account.provider),
-                timeout.as_secs()
-            ));
+            return Outcome::Failed(
+                format!(
+                    "{} did not answer within {} seconds",
+                    cli_name(account.provider),
+                    timeout.as_secs()
+                )
+                .into(),
+            );
         }
     };
     let antigravity = result
@@ -343,16 +349,12 @@ async fn run_reading(
         .and_then(|probed| probed.antigravity.take());
     let unread_resets = result.as_ref().ok().and_then(|probed| probed.unread_resets);
     let mut outcome = completed_probe(result);
-    if let (
-        Outcome::Answered {
-            identity: Some(identity),
-            ..
-        },
-        Some(cache),
-        Some(key),
-        Some(home),
-    ) = (&mut outcome, cache.clone(), key.clone(), second_home)
-    {
+    if let (Some(identity), Some(cache), Some(key), Some(home)) = (
+        outcome.identity_mut(),
+        cache.clone(),
+        key.clone(),
+        second_home,
+    ) {
         let other = second_login(&account, &program, search_path.as_deref(), &home).await;
         let reported = identity.clone();
         identity.disputed_by =
@@ -584,9 +586,9 @@ fn prepare(
         Ok(Some(lock)) => Some(lock),
         Ok(None) => return Prepared::Done(Outcome::Busy),
         Err(error) if reuse == Reuse::Routing => {
-            return Prepared::Done(Outcome::Failed(format!(
-                "Could not reserve the account usage probe: {error}"
-            )));
+            return Prepared::Done(Outcome::Failed(
+                format!("Could not reserve the account usage probe: {error}").into(),
+            ));
         }
         // Without a lock directory the probe still runs; it only loses the
         // guarantee that another window is not running the same one.
@@ -631,9 +633,9 @@ fn prepare(
                 ));
             }
             Err(error) => {
-                return Prepared::Done(Outcome::Failed(format!(
-                    "Could not reserve the account usage probe: {error}"
-                )));
+                return Prepared::Done(Outcome::Failed(
+                    format!("Could not reserve the account usage probe: {error}").into(),
+                ));
             }
         }
     }
@@ -734,10 +736,10 @@ impl Probed {
 
 /// Share the production success/failure mapping with collector regressions.
 /// Only Answered reaches the cache-publication branch in `run`.
-fn completed_probe(result: Result<Probed, String>) -> Outcome {
+fn completed_probe(result: Result<Probed, Failure>) -> Outcome {
     match result {
         Ok(probed) => probed.into_outcome(),
-        Err(message) => Outcome::Failed(message),
+        Err(failure) => Outcome::Failed(failure),
     }
 }
 
@@ -779,7 +781,7 @@ async fn probe_cli(
     cache: Option<(&Cache, &str)>,
     deadline: Instant,
     refresh_login: bool,
-) -> Result<Probed, String> {
+) -> Result<Probed, Failure> {
     match account.provider {
         Provider::Claude => probe_claude_with_path(account, program, search_path, cache).await,
         Provider::Codex => {
@@ -787,9 +789,9 @@ async fn probe_cli(
         }
         Provider::Omp => Err("Omp does not report account usage".into()),
         Provider::Antigravity => {
-            acp::probe_antigravity(account, program, search_path, deadline).await
+            Ok(acp::probe_antigravity(account, program, search_path, deadline).await?)
         }
-        Provider::Muse => muse::probe_muse(account, program, search_path).await,
+        Provider::Muse => Ok(muse::probe_muse(account, program, search_path).await?),
     }
 }
 
@@ -1842,7 +1844,7 @@ fn logout_command(
 /// control requests and never takes a turn, and that way it runs none of the
 /// user's hooks and leaves nothing behind in their history.
 #[cfg(test)]
-async fn probe_claude(account: &Account, program: &Path) -> Result<Probed, String> {
+async fn probe_claude(account: &Account, program: &Path) -> Result<Probed, Failure> {
     probe_claude_with_path(account, program, current_search_path().as_deref(), None).await
 }
 
@@ -1851,7 +1853,7 @@ async fn probe_claude_with_path(
     program: &Path,
     search_path: Option<&OsStr>,
     cache: Option<(&Cache, &str)>,
-) -> Result<Probed, String> {
+) -> Result<Probed, Failure> {
     let read = || read_claude_cli(account, program, search_path);
     let mut probed = read().await?;
     // Identity transitions must invalidate even when this login's adapter
@@ -1972,7 +1974,7 @@ async fn read_claude_cli(
     account: &Account,
     program: &Path,
     search_path: Option<&OsStr>,
-) -> Result<Probed, String> {
+) -> Result<Probed, Failure> {
     let mut status = command_with_path(account, program, search_path);
     status.args(["auth", "status", "--json"]);
     let usage = claude_usage_command(account, program, search_path);
@@ -2111,6 +2113,30 @@ async fn second_login(
     }
 }
 
+/// Records that a sign-in cagents ran for `account` has just finished, so the
+/// check that follows settles a disagreement between two records of its login
+/// in favour of the one that sign-in wrote. Returns whether `account` can
+/// have a second record at all; for any other there is nothing to settle.
+pub fn record_sign_in(account: &Account, cache: &Cache) -> io::Result<bool> {
+    record_sign_in_at(account, cache, now_ms(), &|name| std::env::var(name).ok())
+}
+
+fn record_sign_in_at(
+    account: &Account,
+    cache: &Cache,
+    at: u64,
+    environment: &dyn Fn(&str) -> Option<String>,
+) -> io::Result<bool> {
+    if second_home(account, environment).is_none() {
+        return Ok(false);
+    }
+    let Some(key) = account.cache_key() else {
+        return Ok(false);
+    };
+    cache.settle(&key, Some(super::cache::Settled::SignedIn { at }))?;
+    Ok(true)
+}
+
 /// The login the second record, naming `other`, names where it disagrees
 /// with `reported` and no settlement filed under `key` in `cache` covers the
 /// disagreement, as of `now` in Unix milliseconds; recording what settles it.
@@ -2135,7 +2161,7 @@ fn dispute(
 async fn read_claude_observations(
     status: impl std::future::Future<Output = Result<Observed<Value>, String>>,
     usage: impl std::future::Future<Output = Result<ClaudeSession, String>>,
-) -> Result<Probed, String> {
+) -> Result<Probed, Failure> {
     // Both commands use the same provider home. Let the status process exit
     // and clean up its process group before the usage process starts.
     let status = tokio::time::timeout(TIMEOUT, status)
@@ -2150,7 +2176,7 @@ async fn read_claude_observations(
 fn finish_claude_probe(
     status: Result<Observed<Value>, String>,
     usage: Result<ClaudeSession, String>,
-) -> Result<Probed, String> {
+) -> Result<Probed, Failure> {
     let (catalog, usage) = match usage {
         Ok(ClaudeSession { catalog, usage }) => (catalog, Ok(usage)),
         Err(message) => (None, Err(message)),
@@ -2175,8 +2201,11 @@ fn finish_claude_probe(
         Err(_) => None,
     };
     // An auth failure still takes precedence above. Otherwise a missing usage
-    // answer remains the original failure, even when identity was available.
-    let usage = usage?;
+    // answer remains the original failure, which keeps what else was said.
+    let usage = match usage {
+        Ok(usage) => usage,
+        Err(message) => return Err(Failure::after(message, identity, catalog)),
+    };
     let plan_metadata = usage
         .value
         .as_ref()
@@ -2185,23 +2214,27 @@ fn finish_claude_probe(
         .unwrap_or_default()
         .or(auth_metadata);
     let observed_at = usage.observed_at;
-    let mut snapshot = match usage.value {
-        Ok(response) => super::claude::probe_usage(&response, observed_at)?,
+    let read = match usage.value {
+        Ok(response) => super::claude::probe_usage(&response, observed_at),
         Err(message) => match super::claude::error_status(&message) {
-            Some(UsageStatus::NeedsLogin) => UsageSnapshot::state(
+            Some(UsageStatus::NeedsLogin) => Ok(UsageSnapshot::state(
                 UsageStatus::NeedsLogin,
                 "Signed out of Claude Code",
                 observed_at,
-            ),
-            Some(state) => UsageSnapshot::state(
+            )),
+            Some(state) => Ok(UsageSnapshot::state(
                 state,
                 "This version of Claude Code does not report usage",
                 observed_at,
-            ),
+            )),
             // Most likely the service, not the account: retried with
             // backoff while the figures already on screen stay.
-            None => return Err("Claude Code could not read usage just now".into()),
+            None => Err("Claude Code could not read usage just now"),
         },
+    };
+    let mut snapshot = match read {
+        Ok(snapshot) => snapshot,
+        Err(message) => return Err(Failure::after(message, identity, catalog)),
     };
     // The merged CLI observation is already useful when the optional profile
     // lookup cannot run. Keep identity and usage on the same reported plan;
@@ -2344,7 +2377,7 @@ pub fn match_control_response(frame: &Value, request_id: &str) -> Option<Result<
 /// Codex: `codex app-server` over stdio, asked for the account and its
 /// limits and then closed.
 #[cfg(test)]
-async fn probe_codex(account: &Account, program: &Path) -> Result<Probed, String> {
+async fn probe_codex(account: &Account, program: &Path) -> Result<Probed, Failure> {
     probe_codex_with_path(account, program, current_search_path().as_deref(), false).await
 }
 
@@ -2353,7 +2386,7 @@ async fn probe_codex_with_path(
     program: &Path,
     search_path: Option<&OsStr>,
     refresh_login: bool,
-) -> Result<Probed, String> {
+) -> Result<Probed, Failure> {
     let mut session = Session::spawn_codex(account, program, search_path).await?;
     let result = codex_exchange(&mut session, refresh_login).await;
     finish_codex_probe(after_close(result, session.close()).await)
@@ -2407,7 +2440,7 @@ fn codex_catalog(
     Some(catalog)
 }
 
-fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, String> {
+fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, Failure> {
     let CodexSession {
         account: account_read,
         limits: limits_read,
@@ -2442,27 +2475,41 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, St
                     catalog,
                 ));
             }
-            return Err("Codex could not verify the account's sign-in".into());
+            return Err(Failure::after(
+                "Codex could not verify the account's sign-in",
+                None,
+                catalog,
+            ));
         }
         Err(_) => None,
     };
-    let limits_read = limits_read.ok_or("Codex did not provide account usage")?;
+    let Some(limits_read) = limits_read else {
+        return Err(Failure::after(
+            "Codex did not provide account usage",
+            identity,
+            catalog,
+        ));
+    };
     let observed_at = limits_read.observed_at;
-    let mut snapshot = match limits_read.value {
-        Ok(result) => super::codex::probe_rate_limits(&result, observed_at)?,
+    let read = match limits_read.value {
+        Ok(result) => super::codex::probe_rate_limits(&result, observed_at),
         Err(error) => match super::codex::error_status(&error) {
-            Some(UsageStatus::NeedsLogin) => UsageSnapshot::state(
+            Some(UsageStatus::NeedsLogin) => Ok(UsageSnapshot::state(
                 UsageStatus::NeedsLogin,
                 "Codex needs you to sign in again",
                 observed_at,
-            ),
-            Some(state) => UsageSnapshot::state(
+            )),
+            Some(state) => Ok(UsageSnapshot::state(
                 state,
                 "This version of Codex does not report usage",
                 observed_at,
-            ),
-            None => return Err("Codex could not read usage just now".into()),
+            )),
+            None => Err("Codex could not read usage just now"),
         },
+    };
+    let mut snapshot = match read {
+        Ok(snapshot) => snapshot,
+        Err(message) => return Err(Failure::after(message, identity, catalog)),
     };
     if matches!(
         snapshot.status,
@@ -2668,7 +2715,7 @@ pub mod collector_fixture {
         quota_observed: oneshot::Sender<()>,
         nonquota_ready: oneshot::Receiver<()>,
         close_ready: oneshot::Receiver<()>,
-    ) -> Result<Outcome, String> {
+    ) -> Result<Outcome, Failure> {
         let probed = match frames {
             Frames::Claude {
                 initialize,
@@ -2762,7 +2809,7 @@ pub mod collector_fixture {
         .await
         {
             Ok(outcome) => outcome,
-            Err(message) => completed_probe(Err(message)),
+            Err(failure) => completed_probe(Err(failure)),
         }
     }
 }

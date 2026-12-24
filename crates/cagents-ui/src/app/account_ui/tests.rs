@@ -1777,10 +1777,13 @@ fn a_signed_out_account_asks_for_a_sign_in_and_an_unanswered_one_says_so() {
     );
     let mut failed = state_with(None);
     failed.usage_for_test().failure = Some("Claude Code did not answer".into());
-    assert_eq!(
-        chip(&failed, "Claude", NOW, AccountUsageDisplay::Left).text,
-        "Unavailable"
-    );
+    let failed = chip(&failed, "Claude", NOW, AccountUsageDisplay::Left);
+    assert_eq!(failed.text, "Check failed");
+    assert_eq!(failed.tone, ChipTone::Stale);
+    assert!(!failed.known);
+    let tooltip = failed.tooltip.plain();
+    assert!(tooltip.contains("Claude Code did not answer"), "{tooltip}");
+    assert!(tooltip.contains("try again"), "{tooltip}");
 }
 
 #[test]

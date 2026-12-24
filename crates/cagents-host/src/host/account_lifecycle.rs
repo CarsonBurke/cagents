@@ -567,6 +567,7 @@ impl Reservation {
                 .map(|record| {
                     let launch = record.execution_launch();
                     (
+                        "terminal",
                         launch.working_directory.clone(),
                         record
                             .execution_environment
@@ -587,6 +588,7 @@ impl Reservation {
                     .filter(|record| record.handle().owns_work())
                     .map(|record| {
                         (
+                            "chat",
                             record.session().launch.recipe.working_directory.clone(),
                             record.handle().execution_environment().0,
                             crate::account::launch_credential_overrides(
@@ -600,10 +602,24 @@ impl Reservation {
             );
             owners
         };
-        for (cwd, environment, unset, inherit, antigravity_home) in owners {
-            ensure_paths(host, antigravity_home.map_err(refusal)?)?;
+        for (kind, cwd, environment, unset, inherit, antigravity_home) in owners {
+            // Say what to close. The refusals' own words are for a start that
+            // waits for this very operation.
+            let in_use = |error: ProtocolError| {
+                if !error.retryable {
+                    return error;
+                }
+                let place = cwd.file_name().map_or_else(
+                    || cwd.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                pending_operation(format!(
+                    "An open {kind} in {place} may be using an account this changes. Close it first."
+                ))
+            };
+            ensure_paths(host, antigravity_home.map_err(refusal)?).map_err(in_use)?;
             require_absolute_roots(&environment, &unset, inherit)?;
-            ensure_credential_roots(host, &cwd, &environment, &unset, inherit)?;
+            ensure_credential_roots(host, &cwd, &environment, &unset, inherit).map_err(in_use)?;
         }
         Ok(())
     }

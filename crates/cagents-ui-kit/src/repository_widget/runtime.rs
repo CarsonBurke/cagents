@@ -30,8 +30,8 @@ impl RepositoryRuntime {
     }
 
     /// Whether this pane's files are on another computer, a device window's
-    /// device, so that what only this computer has (a language server, an
-    /// external editor, crash-recovery custody) does not apply to them.
+    /// device, so that what only this computer has (a language server,
+    /// crash-recovery custody) does not apply to them.
     pub fn files_on_device(&self) -> bool {
         !self.host.is_local()
     }
@@ -123,6 +123,7 @@ impl RepositoryRuntime {
             diff_basis: DiffBasis::IndexToWorktree,
             basis_resolution: None,
             auto_save: true,
+            auto_close: true,
             wrap: crate::settings::EditorWrap::default(),
             wrap_diff: None,
             opened_diff_offset: None,
@@ -3007,7 +3008,7 @@ impl RepositoryRuntime {
     ///
     /// A snippet is inserted as its literal
     /// [`crate::lsp::LspSnippet::text`] — equal to
-    /// [`LspCompletionEdit::new_text`], so the text is right — and its tab
+    /// [`crate::lsp::LspCompletionEdit::new_text`], so the text is right — and its tab
     /// stops are not entered. `text_editor` has no multi-caret or placeholder
     /// concept to enter them with; a following pass that adds one can consume
     /// [`crate::lsp::LspSnippet::stops`], which is why they are carried this
@@ -3041,9 +3042,12 @@ impl RepositoryRuntime {
             let Some(span) = completion_span(&text, edit) else {
                 return false;
             };
-            edits.push((span, edit.new_text.as_str(), edit.range));
+            // Servers write LF whatever the file does.
+            let new_text =
+                document.with_buffer_endings(edit.range.start.line as usize, &edit.new_text);
+            edits.push((span, new_text, edit.range));
         }
-        let primary = edits[0].0.clone();
+        let (primary, chosen_len) = (edits[0].0.clone(), edits[0].1.len());
         edits.sort_by(|left, right| left.0.start.cmp(&right.0.start));
         if edits.windows(2).any(|pair| pair[0].0.end > pair[1].0.start) {
             // Overlapping edits have no defined joint meaning; applying them
@@ -3066,7 +3070,7 @@ impl RepositoryRuntime {
             .fold((0, 0), |(inserted, removed), (span, new_text, _)| {
                 (inserted + new_text.len(), removed + (span.end - span.start))
             });
-        let caret = primary.start + item.edit.new_text.len() + inserted - removed;
+        let caret = primary.start + chosen_len + inserted - removed;
 
         // One version for the whole application: the server is told about a
         // completion as the single document transition the user performed, not
@@ -3078,7 +3082,7 @@ impl RepositoryRuntime {
             edits
                 .iter()
                 .rev()
-                .map(|(span, new_text, _)| (span.clone(), *new_text)),
+                .map(|(span, new_text, _)| (span.clone(), new_text.as_ref())),
         );
         if changes.is_none() {
             document.replace_text(&updated);
@@ -3108,7 +3112,7 @@ impl RepositoryRuntime {
             self.lsp_edits
                 .extend(edits.iter().rev().map(|(_, new_text, range)| LspTextEdit {
                     range: *range,
-                    new_text: (*new_text).to_owned(),
+                    new_text: new_text.as_ref().to_owned(),
                 }));
             self.lsp_intents.push(LspIntent::Change {
                 version,
@@ -3118,13 +3122,54 @@ impl RepositoryRuntime {
         for (_, new_text, range) in edits.iter().rev() {
             self.record_buffer_edit(Some(LspTextEdit {
                 range: *range,
-                new_text: (*new_text).to_owned(),
+                new_text: new_text.as_ref().to_owned(),
             }));
         }
         // The one buffer mutation that does not pass through
         // `push_lsp_change`, because it owns its own version bookkeeping —
         // and therefore the one that has to renew the find count by hand.
         self.refresh_find_matches();
+        true
+    }
+
+    /// One level of the open buffer's indentation, while it can be edited.
+    pub fn editor_indentation(&mut self) -> Option<crate::editor_indent::Indentation> {
+        if !self.editable_surface_visible() {
+            return None;
+        }
+        match &mut self.document {
+            DocumentState::Editable(document) => Some(document.indentation()),
+            _ => None,
+        }
+    }
+
+    /// Lays the buffer out as its language server answered, as one undo step
+    /// that leaves the caret on the text it was on. Reports whether anything
+    /// changed.
+    pub fn apply_formatting(&mut self, edits: &[LspTextEdit]) -> bool {
+        if !self.editable_surface_visible() {
+            return false;
+        }
+        // A keystroke recorded but not yet materialised describes the buffer
+        // as it was before this; it has to be said first.
+        self.flush_lsp_change();
+        let DocumentState::Editable(document) = &mut self.document else {
+            return false;
+        };
+        let text = document.content.text();
+        let Some(updated) = with_edits(&text, edits, |line, new_text| {
+            // Servers write LF whatever the file does.
+            document.with_buffer_endings(line, new_text)
+        }) else {
+            return false;
+        };
+        if updated == text {
+            return false;
+        }
+        // Only the lines that differ are edited, however the server put it:
+        // some answer with the whole file, others with a change per space.
+        let edits = document.carry_text(&updated);
+        self.push_lsp_edits(edits);
         true
     }
 
@@ -4608,7 +4653,7 @@ impl RepositoryRuntime {
     }
 
     pub fn can_open_external(&self) -> bool {
-        !self.standalone && self.selected.is_some() && !self.is_saving() && self.host.is_local()
+        !self.standalone && self.selected.is_some() && !self.is_saving()
     }
 
     /// Whether the open buffer reads as Markdown, by its name, its content or
@@ -4837,18 +4882,7 @@ impl RepositoryRuntime {
         if document.path != path || document.dirty || document.active_save.is_some() {
             return false;
         }
-        let edits = match document.replace_changed_lines(text).or_else(|| {
-            document.replace_text_in_place(text, |_, _, cursor, scroll| (cursor, scroll))
-        }) {
-            Some(edits) => {
-                document.text_changed();
-                edits
-            }
-            None => {
-                document.replace_text(text);
-                vec![None]
-            }
-        };
+        let edits = document.carry_text(text);
         self.push_lsp_edits(edits);
         true
     }
