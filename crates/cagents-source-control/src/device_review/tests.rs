@@ -210,7 +210,7 @@ fn a_lost_answer_to_a_change_is_not_reported_as_unmade() {
             panic!("a lost change may have been made: {outcome:?}");
         };
         assert!(failure.started);
-        assert!(failure.message.contains("stopped answering"), "{failure}");
+        assert_eq!(failure.to_string(), "studio: The device stopped answering");
     }
     for outcome in changes(&older) {
         let Err(GitHubError::Process(failure)) = outcome else {
