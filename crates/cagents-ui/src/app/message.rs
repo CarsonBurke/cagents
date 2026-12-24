@@ -562,7 +562,7 @@ pub enum Message {
     DeviceFileProgress(uuid::Uuid, u64, u64),
     /// A device file being opened here was copied to this computer, or why
     /// it wasn't.
-    DeviceFileFetched(uuid::Uuid, Result<file_ui::Fetched, String>),
+    DeviceFileFetched(uuid::Uuid, Result<Box<file_ui::Fetched>, String>),
     /// A device file's copy, open in this computer's app, changed, or its
     /// save back to the device came to something.
     DeviceCopy(device_copy::Event),

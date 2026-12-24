@@ -495,6 +495,7 @@ impl Cagents {
                     }
                 };
                 let (fetched, ()) = cosmic::iced::futures::future::join(work, forward).await;
+                let fetched = fetched.map(Box::new);
                 let _ = output.send(Message::DeviceFileFetched(id, fetched)).await;
             },
         ))
@@ -521,14 +522,15 @@ impl Cagents {
     pub(super) fn device_file_fetched(
         &mut self,
         id: uuid::Uuid,
-        fetched: Result<Fetched, String>,
+        fetched: Result<Box<Fetched>, String>,
     ) -> Task<Message> {
         let Some(open) = self.external_opens.device_file_opens.remove(&id) else {
             return Task::none();
         };
         let in_dialog = open.dialog.is_some();
         match fetched {
-            Ok(Fetched { copy, save_back }) => {
+            Ok(fetched) => {
+                let Fetched { copy, save_back } = *fetched;
                 // The app opening is the answer; a failure to open says so.
                 self.resolve_notice(NoticeKey::DeviceFileOpen(id));
                 let Some(writable) = save_back else {

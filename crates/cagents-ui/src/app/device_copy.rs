@@ -17,6 +17,10 @@ pub(super) use dialog::{Comparison, banner_choice_id, comparison_focus};
 /// saved: an editor saves in several steps, by writing in place, by
 /// truncating and writing, or by renaming a finished file into place.
 const QUIET: Duration = Duration::from_millis(400);
+/// How long one that is still open for writing must: its app may work for a
+/// while between two writes, or after emptying it. One that keeps the file
+/// open after a save is taken at its word then.
+const QUIET_WHILE_OPEN: Duration = Duration::from_secs(10);
 /// How long a copy whose watch couldn't be armed waits to try again.
 const WATCH_RETRY: Duration = Duration::from_secs(10);
 /// A lock release produces no file notification, even with a directory watch.
@@ -29,7 +33,8 @@ const MAX_RESENDS: u8 = 3;
 /// events, such as a rescan after its queue overflowed, whatever the mask.
 const WATCHED: notify::EventKindMask = notify::EventKindMask::CREATE
     .union(notify::EventKindMask::MODIFY_DATA)
-    .union(notify::EventKindMask::MODIFY_NAME);
+    .union(notify::EventKindMask::MODIFY_NAME)
+    .union(notify::EventKindMask::ACCESS_CLOSE);
 
 /// A copy whose saves go back to the device.
 pub(super) struct EditedCopy {
@@ -252,6 +257,22 @@ pub(super) fn signal(event: &notify::Result<notify::Event>, copy: &Path) -> Sign
     }
 }
 
+/// Whether an app has `copy` open for writing after `event`, or `None` when
+/// the event doesn't say. Only Linux says when one closes it.
+fn left_open(event: &notify::Event) -> Option<bool> {
+    use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    match event.kind {
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Data(_)) => Some(true),
+        // A finished file took its place.
+        EventKind::Modify(ModifyKind::Name(_))
+        | EventKind::Access(AccessKind::Close(AccessMode::Write)) => Some(false),
+        _ => None,
+    }
+}
+
 /// What `copy` holds once it has stopped changing, or `None` while it is
 /// missing or changes under the read: the next event says when to look again.
 fn read_settled(copy: &Path) -> Option<Change> {
@@ -271,7 +292,8 @@ fn read_settled(copy: &Path) -> Option<Change> {
 }
 
 /// What settles in `copy` after each change, `quiet` after the last event
-/// that may have changed it, starting with what it holds once watched. A
+/// that may have changed it, or [`QUIET_WHILE_OPEN`] while an app has it open
+/// for writing, starting with what it holds once watched. A
 /// watch that can't be armed says so once, and tries again `retry` later.
 pub(super) fn changes(
     copy: PathBuf,
@@ -284,14 +306,19 @@ pub(super) fn changes(
         loop {
             let (look, receiver) = async_channel::bounded(1);
             let rearm = Arc::new(AtomicBool::new(false));
+            let open = Arc::new(AtomicBool::new(false));
             let watcher = {
                 let look = look.clone();
                 let rearm = rearm.clone();
+                let open = open.clone();
                 let target = copy.clone();
                 cagents::path_watch::PathWatcher::new(
                     move |event: notify::Result<notify::Event>| match signal(&event, &target) {
                         Signal::None => {}
                         Signal::Look => {
+                            if let Some(left) = event.as_ref().ok().and_then(left_open) {
+                                open.store(left, Ordering::Relaxed);
+                            }
                             let _ = look.try_send(());
                         }
                         Signal::Rearm => {
@@ -330,9 +357,14 @@ pub(super) fn changes(
                 if receiver.recv().await.is_err() {
                     return;
                 }
-                // Until the copy has gone `quiet` without a change.
+                // Until the copy has gone long enough without a change.
                 loop {
-                    match tokio::time::timeout(quiet, receiver.recv()).await {
+                    let wait = if open.load(Ordering::Relaxed) {
+                        quiet.max(QUIET_WHILE_OPEN)
+                    } else {
+                        quiet
+                    };
+                    match tokio::time::timeout(wait, receiver.recv()).await {
                         Ok(Ok(())) => {}
                         Ok(Err(_)) => return,
                         Err(_) => break,
@@ -1734,7 +1766,7 @@ pub(super) mod tests {
     #[test]
     fn only_changes_to_the_copy_itself_count() {
         use notify::event::{
-            AccessKind, CreateKind, DataChange, EventKind, Flag, ModifyKind, RenameMode,
+            AccessKind, AccessMode, CreateKind, DataChange, EventKind, Flag, ModifyKind, RenameMode,
         };
         let copy = Path::new("/cache/device-files/abc/notes.md");
         let swap = Path::new("/cache/device-files/abc/.notes.md.swp");
@@ -1759,10 +1791,10 @@ pub(super) mod tests {
             assert_eq!(look(event(write, &[other])), Signal::None);
             assert_eq!(look(event(create, &[other])), Signal::None);
         }
-        assert_eq!(
-            look(event(EventKind::Access(AccessKind::Any), &[copy])),
-            Signal::None
-        );
+        let closed = EventKind::Access(AccessKind::Close(AccessMode::Write));
+        assert_eq!(look(event(closed, &[copy])), Signal::Look, "closed");
+        let read = EventKind::Access(AccessKind::Close(AccessMode::Read));
+        assert_eq!(look(event(read, &[copy])), Signal::None);
         // A watch that lost events or its folder looks again, and is armed
         // anew when it reports an error.
         let rescan = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
@@ -1805,7 +1837,9 @@ pub(super) mod tests {
             .open(&copy)
             .unwrap();
         file.write_all(b"in place, ").unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Longer than a closed copy takes to settle.
+        #[cfg(target_os = "linux")]
+        tokio::time::sleep(quiet * 3).await;
         file.write_all(b"in two steps").unwrap();
         drop(file);
         assert_eq!(

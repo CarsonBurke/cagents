@@ -4201,10 +4201,10 @@ fn files_opens_the_saved_file_in_this_computers_app() {
     let id = only(&app);
     drop(app.update(Message::DeviceFileFetched(
         id,
-        Ok(super::file_ui::Fetched {
+        Ok(Box::new(super::file_ui::Fetched {
             copy: "/cache/first".into(),
             save_back: Some(Err(super::file_ui::ReadOnly::Outdated)),
-        }),
+        })),
     )));
     assert_eq!(
         app.device_ui.notice.as_deref(),
@@ -4252,10 +4252,10 @@ fn files_opens_the_saved_file_in_this_computers_app() {
     let copy = test.copy.clone();
     drop(app.update(Message::DeviceFileFetched(
         id,
-        Ok(super::file_ui::Fetched {
+        Ok(Box::new(super::file_ui::Fetched {
             copy: copy.clone(),
             save_back: Some(Ok(test.writable.clone())),
-        }),
+        })),
     )));
     assert_eq!(
         app.device_ui.notice.as_deref(),
@@ -4393,10 +4393,10 @@ fn a_file_files_cannot_show_offers_this_computers_app() {
         let id = *app.external_opens.device_file_opens.keys().next().unwrap();
         drop(app.update(Message::DeviceFileFetched(
             id,
-            Ok(super::file_ui::Fetched {
+            Ok(Box::new(super::file_ui::Fetched {
                 copy: "/cache/report.pdf".into(),
                 save_back: Some(Err(super::file_ui::ReadOnly::NotText)),
-            }),
+            })),
         )));
         // Files can't save it either, so the notice offers no way back.
         assert_eq!(
@@ -4457,10 +4457,10 @@ fn a_listed_files_menu_opens_it_in_this_computers_app() {
     let test = super::device_copy::tests::writable("/remote/project", "notes.txt", "notes");
     drop(app.update(Message::DeviceFileFetched(
         id,
-        Ok(super::file_ui::Fetched {
+        Ok(Box::new(super::file_ui::Fetched {
             copy: test.copy.clone(),
             save_back: Some(Ok(test.writable.clone())),
-        }),
+        })),
     )));
     assert_eq!(
         app.device_ui.notice.as_deref(),

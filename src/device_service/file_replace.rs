@@ -72,6 +72,8 @@ fn execute_in<G>(
     match request {
         Request::Look { root, path } => {
             let root = crate::fs_safety::Root::open(&root).map_err(|error| error.to_string())?;
+            // Said before anyone edits a copy of it.
+            refuse_database(&glance(&root, &path)?.0)?;
             look(&root, &path).map(Reply::Looked)
         }
         Request::Replace {
@@ -171,6 +173,16 @@ fn glance(
 }
 
 #[cfg(feature = "host")]
+fn refuse_database(start: &[u8]) -> Result<(), String> {
+    if start == SQLITE_HEADER {
+        return Err(
+            "it's a database, which something may be using, so it isn't replaced whole".into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "host")]
 fn replace<G>(
     store: &std::path::Path,
     root: &std::path::Path,
@@ -196,11 +208,7 @@ fn replace<G>(
     if revision != expected.revision {
         return Err(changed());
     }
-    if start == SQLITE_HEADER {
-        return Err(
-            "it's a database, which something may be using, so it isn't replaced whole".into(),
-        );
-    }
+    refuse_database(&start)?;
     if let Some(staged) = &staged {
         let needed = staged.metadata().map_err(|error| error.to_string())?.len();
         let room = super::file_upload::disk_room(target.parent().unwrap_or(&canonical))?;
