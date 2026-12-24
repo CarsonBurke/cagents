@@ -2491,12 +2491,15 @@ impl SidebarState {
                     self.expanded_directories.insert(path.clone());
                 }
             }
-            SidebarAction::ToggleChangeDirectory { scope, path, .. } => {
+            SidebarAction::ToggleChangeDirectory {
+                scope,
+                path,
+                innermost,
+                ..
+            } => {
                 self.change_pages.remove(scope);
                 let collapsed = self.collapsed_change_directories.entry(*scope).or_default();
-                if !collapsed.remove(path) {
-                    collapsed.insert(path.clone());
-                }
+                toggle_folded(collapsed, path, innermost);
             }
             SidebarAction::OpenFile { path, .. } => {
                 self.panel_selection = Some(PanelSelection {

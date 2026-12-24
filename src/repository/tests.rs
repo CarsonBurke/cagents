@@ -2217,6 +2217,98 @@ fn file_tree_synthesizes_directories_without_touching_the_filesystem() {
     );
 }
 
+/// The rows of [`build_change_tree`]: what each says, its path, its depth and
+/// whether it is a folder.
+fn change_tree(paths: &[&str]) -> Vec<(String, String, usize, bool)> {
+    let paths: Vec<_> = paths.iter().copied().map(path).collect();
+    build_change_tree(&paths)
+        .iter()
+        .map(|row| {
+            (
+                row.label.clone(),
+                row.path.display().into_owned(),
+                row.depth,
+                row.directory,
+            )
+        })
+        .collect()
+}
+
+fn change_row(
+    label: &str,
+    path: &str,
+    depth: usize,
+    directory: bool,
+) -> (String, String, usize, bool) {
+    (label.to_owned(), path.to_owned(), depth, directory)
+}
+
+#[test]
+fn a_run_of_folders_that_hold_only_each_other_takes_one_row() {
+    assert_eq!(
+        change_tree(&[
+            "top.rs",
+            "deep/in/the/tree/one.rs",
+            "deep/in/the/tree/two.rs",
+            "crates/a/src/lib.rs",
+            "crates/b/lib.rs",
+        ]),
+        [
+            change_row("crates", "crates", 0, true),
+            change_row("a/src", "crates/a", 1, true),
+            change_row("lib.rs", "crates/a/src/lib.rs", 2, false),
+            change_row("b", "crates/b", 1, true),
+            change_row("lib.rs", "crates/b/lib.rs", 2, false),
+            change_row("deep/in/the/tree", "deep", 0, true),
+            change_row("one.rs", "deep/in/the/tree/one.rs", 1, false),
+            change_row("two.rs", "deep/in/the/tree/two.rs", 1, false),
+            change_row("top.rs", "top.rs", 0, false),
+        ]
+    );
+    // A folder with a file of its own beside the next folder keeps its row.
+    assert_eq!(
+        change_tree(&["a/x.rs", "a/b/c/y.rs"]),
+        [
+            change_row("a", "a", 0, true),
+            change_row("b/c", "a/b", 1, true),
+            change_row("y.rs", "a/b/c/y.rs", 2, false),
+            change_row("x.rs", "a/x.rs", 1, false),
+        ]
+    );
+}
+
+#[test]
+fn a_folder_row_stays_the_same_row_as_its_run_joins_and_splits() {
+    let folder = |paths: &[&str]| {
+        let (_, path, depth, directory) = change_tree(paths).swap_remove(0);
+        (path, depth, directory)
+    };
+    let joined = folder(&["crates/a/src/lib.rs"]);
+    assert_eq!(joined, ("crates".to_owned(), 0, true));
+    assert_eq!(folder(&["crates/a/src/lib.rs", "crates/b/x.rs"]), joined);
+}
+
+#[test]
+fn a_file_replaced_by_a_folder_of_its_name_hides_nothing_in_it() {
+    let replaced = [
+        change_row("config", "config", 0, true),
+        change_row("local.toml", "config/local.toml", 1, false),
+        change_row("config", "config", 0, false),
+    ];
+    assert_eq!(change_tree(&["config", "config/local.toml"]), replaced);
+    assert_eq!(change_tree(&["config/local.toml", "config"]), replaced);
+    // Deeper, the replaced file ends the run of folders above it.
+    assert_eq!(
+        change_tree(&["a/b", "a/b/c.rs"]),
+        [
+            change_row("a", "a", 0, true),
+            change_row("b", "a/b", 1, true),
+            change_row("c.rs", "a/b/c.rs", 2, false),
+            change_row("b", "a/b", 1, false),
+        ]
+    );
+}
+
 #[test]
 fn file_tree_orders_numbers_by_value_and_ignores_letter_case() {
     let paths: Vec<_> = [
