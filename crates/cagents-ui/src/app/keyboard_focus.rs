@@ -214,11 +214,42 @@ impl Cagents {
             *offscreen_keyboard = None;
             self.handoff_pane_keyboard(card, widget::Id::new(TOOLBAR_FOCUS_ID))
         } else {
-            let control = self
-                .candidates_row_for_keys(card)
-                .unwrap_or_else(|| self.card_keyboard_focus(card));
-            iced::widget::operation::focus(control).map(cosmic::Action::App)
+            iced::widget::operation::focus(self.pane_control_for_keys(card))
+                .map(cosmic::Action::App)
         };
+        Task::batch([claim, focus])
+    }
+
+    /// The control of `card` that takes the keyboard when the pane is given it
+    /// other than by the pointer.
+    fn pane_control_for_keys(&self, card: CardId) -> widget::Id {
+        self.candidates_row_for_keys(card)
+            .unwrap_or_else(|| self.card_keyboard_focus(card))
+    }
+
+    /// The keyboard once a pane that had it has closed. Before the pane went,
+    /// `handed_to` took the keyboard: the next pane, or the toolbar while that
+    /// pane was out of view. A control the person chose since then keeps it.
+    pub(super) fn focus_pane_keyboard_after_close(
+        &mut self,
+        handed_to: crate::workspace::FocusTarget,
+    ) -> Task<Message> {
+        let toolbar = widget::Id::new(TOOLBAR_FOCUS_ID);
+        let Some(card) = self.workspace.focused() else {
+            return workspace_widget::focus_after_loading(toolbar.clone(), toolbar)
+                .map(cosmic::Action::App);
+        };
+        let claim = self.claim_automation_pane(card);
+        self.type_in_page(card);
+        self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        let placeholder = match handed_to {
+            crate::workspace::FocusTarget::Card(next) => self.card_header_widget_id(next),
+            crate::workspace::FocusTarget::WorkspaceToolbar
+            | crate::workspace::FocusTarget::Unchanged => toolbar,
+        };
+        let focus =
+            workspace_widget::focus_after_loading(placeholder, self.pane_control_for_keys(card))
+                .map(cosmic::Action::App);
         Task::batch([claim, focus])
     }
 
