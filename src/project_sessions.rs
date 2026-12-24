@@ -126,14 +126,33 @@ impl ProjectSessionScope {
         if !self.owns(&directory) {
             return false;
         }
-        // No other project can list a worktree whose repository is gone, so
-        // one inside a root belongs with the place its repository was in.
-        crate::device::is_remote()
-            || directory
-                .ancestors()
-                .take_while(|path| !self.roots.iter().any(|root| root == path))
-                .filter_map(crate::project_location::lost_repository)
-                .all(|repository| self.owns(&repository))
+        if self.protected.is_empty() || crate::device::is_remote() {
+            return true;
+        }
+        // A project can't list the worktrees of a repository that is gone, so
+        // one among these is left to it by the place its `.git` file names. No
+        // open project there, as after a rename, leaves it with the root.
+        directory
+            .ancestors()
+            .take_while(|path| !self.roots.iter().any(|root| root == path))
+            .filter_map(crate::project_location::lost_repository)
+            .find_map(|repository| {
+                let repository =
+                    crate::project_location::canonicalize_with_missing_tail(&repository)
+                        .unwrap_or(repository);
+                let checkout = crate::project_location::main_checkout_of(&repository);
+                let claimed = |paths: &[PathBuf]| {
+                    paths
+                        .iter()
+                        .any(|path| *path == repository || Some(path.as_path()) == checkout)
+                };
+                if claimed(&self.roots) {
+                    Some(true)
+                } else {
+                    claimed(&self.protected).then_some(false)
+                }
+            })
+            .unwrap_or(true)
     }
 
     fn owns(&self, directory: &Path) -> bool {
@@ -307,8 +326,46 @@ mod tests {
             "the project it was made in still closes it"
         );
         assert!(
-            ProjectSessionScope::new(vec![of_notes.clone()], Vec::new()).contains(&of_notes),
+            ProjectSessionScope::new(vec![of_notes.clone()], vec![notes.clone()])
+                .contains(&of_notes),
             "a worktree closed by name is what was asked for"
+        );
+        assert!(
+            ProjectSessionScope::new(vec![around.clone()], Vec::new()).contains(&of_notes),
+            "nothing else claims it"
+        );
+    }
+
+    /// Its worktrees still name the place it was in before.
+    #[test]
+    fn a_renamed_repository_closes_the_sessions_in_its_worktrees() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (old, new) = (root.join("old"), root.join("new"));
+        std::fs::create_dir(&old).unwrap();
+        git(&old, &["init", "--quiet"]);
+        git(&old, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
+        git(
+            &old,
+            &["worktree", "add", "--quiet", "--detach", ".worktrees/a"],
+        );
+        std::fs::rename(&old, &new).unwrap();
+        let linked = new.join(".worktrees/a");
+        let closing_beside = |protected: &Path| {
+            ProjectSessionScope::new(vec![new.clone()], vec![protected.to_path_buf()])
+        };
+        assert!(
+            closing_beside(&root).contains(&linked),
+            "an open folder around both places doesn't claim it"
+        );
+        std::fs::create_dir(&old).unwrap();
+        assert!(
+            !closing_beside(&old).contains(&linked),
+            "a project open there may have made it"
+        );
+        assert!(
+            !ProjectSessionScope::new(vec![old], vec![new.clone()]).contains(&linked),
+            "nor does that project end it from outside"
         );
     }
 }

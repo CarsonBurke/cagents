@@ -1610,6 +1610,14 @@ fn a_project_whose_repository_was_removed_starts_work_in_its_folder() {
     ));
     assert_eq!(code_, api::ErrorCode::BadRequest);
     assert_eq!(asked, [ClientRequest::ReadWorkspaceModel]);
+
+    // What is left of a Git directory is nowhere to work.
+    for name in ["objects", "refs"] {
+        std::fs::create_dir(folder.join(name)).unwrap();
+    }
+    let (code_, asked) = code(computer.ask("session.start", start_params(channel, "claude")));
+    assert_eq!(code_, api::ErrorCode::NotFound);
+    assert!(only_reads(&asked), "{asked:?}");
 }
 
 #[test]

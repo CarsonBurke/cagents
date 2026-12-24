@@ -6849,6 +6849,13 @@ fn a_device_folder_follows_its_own_repository() {
     assert!(!lost_own_repository(&folder, &Ok(own.clone())));
     assert!(lost_own_repository(&folder, &Ok(around)));
 
+    let status = StatusSnapshot {
+        dirty: crate::repository::DirtyState {
+            staged: 1,
+            ..Default::default()
+        },
+        ..StatusSnapshot::default()
+    };
     for (generation, answer, kind) in [
         (1, &own, ProjectKind::Git),
         (2, &plain, ProjectKind::Folder),
@@ -6860,5 +6867,12 @@ fn a_device_folder_follows_its_own_repository() {
         assert_eq!(row.kind, kind);
         assert_eq!(row.repository, folder);
         assert!(row.unreachable.is_none());
+        // One asked for before the repository went may answer after.
+        app.device_statuses_read(project, Ok(vec![(folder.clone(), status.clone())]));
+        let row = app.sidebar_model.project(project).unwrap();
+        assert_eq!(
+            row.worktrees.iter().any(|tree| tree.shows_status(&status)),
+            kind == ProjectKind::Git
+        );
     }
 }

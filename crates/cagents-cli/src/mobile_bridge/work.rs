@@ -695,8 +695,15 @@ fn has_repository(project: &ModelProject) -> bool {
 /// directory without a recorded checkout.
 pub(super) fn main_checkout(project: &ModelProject) -> Option<PathBuf> {
     let repository = &project.repository;
-    if !has_repository(project) {
+    if project.kind == ProjectKind::Folder {
         return Some(repository.clone());
+    }
+    if !has_repository(project) {
+        // Without its `HEAD`, a Git directory is no repository either.
+        let metadata = ["objects", "refs"]
+            .iter()
+            .all(|name| repository.join(name).is_dir());
+        return (!metadata).then(|| repository.clone());
     }
     let lexical = workspace_model::primary_checkout(repository);
     if lexical != repository {

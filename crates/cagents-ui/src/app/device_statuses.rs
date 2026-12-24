@@ -157,7 +157,7 @@ impl Cagents {
             .sidebar_model
             .projects
             .iter()
-            .position(|project| project.id == project_id)
+            .position(|project| project.id == project_id && project.kind == ProjectKind::Git)
         else {
             return;
         };
