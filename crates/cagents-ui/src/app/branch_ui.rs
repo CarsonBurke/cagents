@@ -689,7 +689,9 @@ impl Cagents {
         let modal_open = self.modal_is_open();
         let stepper = review.as_ref().and_then(|(_, scope, position)| {
             let count = position.files.len();
-            if count == 0 {
+            let [previous, next] =
+                [false, true].map(|forward| self.review_neighbor(scope, position, forward));
+            if count == 0 && previous.is_none() && next.is_none() {
                 return None;
             }
             let (short, long) = review_scope_words(scope);
@@ -707,17 +709,15 @@ impl Cagents {
             if blocked {
                 description.push_str(". Save or discard your edits to move to another file");
             }
-            let step = |forward: bool| {
-                (!blocked
-                    && !modal_open
-                    && self.review_neighbor(scope, position, forward).is_some())
-                .then_some(Message::ReviewStepFile { card, forward })
+            let step = |to: Option<_>, forward: bool| {
+                to.filter(|_| !blocked && !modal_open)
+                    .map(|_| Message::ReviewStepFile { card, forward })
             };
             Some(repository_widget::FileStepper {
                 position: label,
                 description,
-                previous: step(false),
-                next: step(true),
+                previous: step(previous, false),
+                next: step(next, true),
                 previous_chord: chords.previous_file.clone(),
                 next_chord: chords.next_file.clone(),
             })
@@ -926,11 +926,10 @@ impl Cagents {
         card: CardId,
         landed: bool,
     ) -> Task<Message> {
-        // An earlier save's answer says nothing of the one it waits for.
-        if matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.is_saving())
-        {
-            return Task::none();
-        }
+        // An answer that isn't of the save it waits for leaves a conflict.
+        let landed = landed
+            && matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+                if !runtime.is_saving() && !runtime.has_save_conflict());
         let Some(StageAfterSave {
             key,
             selection,
