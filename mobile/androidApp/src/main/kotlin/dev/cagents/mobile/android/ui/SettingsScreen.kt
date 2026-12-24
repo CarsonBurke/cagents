@@ -188,7 +188,6 @@ fun ComputerScreen(
     val saved by vm.settings.collectAsStateWithLifecycle()
     val standing by vm.standing.collectAsStateWithLifecycle()
     val remote by vm.remote.collectAsStateWithLifecycle()
-    val pinned by vm.pinnedFingerprints.collectAsStateWithLifecycle()
     var renaming by rememberSaveable { mutableStateOf(false) }
     var removing by rememberSaveable { mutableStateOf(false) }
     SettingsPage(name, snackbar, onBack) {
@@ -221,25 +220,26 @@ fun ComputerScreen(
         }
 
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
-        SectionTitle("Connection")
-        Text("${saved.user}@${saved.hosts.joinToString(", ")}, port ${saved.port}", style = MaterialTheme.typography.bodyMedium)
-        if (pinned.isNotEmpty()) TrustedKeys(name, saved, pinned)
-        if (saved.paired) {
-            // Forgetting it would trust whichever key answers next, instead of the one its code named.
-            Text(
-                (if (saved.byCode) "The key came from its pairing code. " else "") + "If $name was reinstalled, pair with it again.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+        Column {
+            SectionTitle("Connection")
+            ListItem(
+                headlineContent = { Text(if (saved.paired) "Pair again" else "Pair by scanning a code") },
+                supportingContent = if (saved.paired) {
+                    { Text("Scan a new code from $name") }
+                } else {
+                    null
+                },
+                leadingContent = { Icon(Icons.Outlined.QrCodeScanner, null) },
+                modifier = Modifier.edgeToEdge().clickable(role = Role.Button, onClick = onPairAgain),
             )
-        } else if (pinned.isNotEmpty()) {
-            TextButton(onClick = { vm.forgetHostKey() }) { Text("Forget this computer's key") }
+            ListItem(
+                headlineContent = { Text("Address and key") },
+                supportingContent = { Text("${saved.user}@${saved.hosts.joinToString(", ")}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                leadingContent = { Icon(Icons.Outlined.Key, null) },
+                trailingContent = { Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null) },
+                modifier = Modifier.edgeToEdge().clickable(role = Role.Button, onClick = onConnection),
+            )
         }
-        OutlinedButton(onClick = onPairAgain, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-            Icon(Icons.Outlined.QrCodeScanner, null, Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(if (saved.paired) "Pair again" else "Pair by scanning a code")
-        }
-        TextButton(onClick = onConnection) { Text("Edit the connection by hand") }
 
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
         TextButton(onClick = { removing = true }, modifier = Modifier.heightIn(min = 48.dp)) {
@@ -316,14 +316,14 @@ private fun RenameDialog(now: String, onRename: (String) -> Unit, onDismiss: () 
 
 /** The host keys [saved] is trusted with, by address. */
 @Composable
-private fun TrustedKeys(name: String, saved: ConnectionSettings, pinned: Map<String, String>) {
+private fun TrustedKeys(saved: ConnectionSettings, pinned: Map<String, String>) {
+    SectionTitle("${saved.label}'s key")
     val keys = pinned.values.distinct()
     if (keys.size == 1) {
-        Text("$name is trusted with this host key fingerprint:", style = MaterialTheme.typography.bodyMedium)
         Fingerprint(keys.single())
     } else {
         // Trusted on first use one address at a time, so they may not all be the same computer.
-        Text("$name's addresses are trusted with different host keys. Each should be the computer's own:", style = MaterialTheme.typography.bodyMedium)
+        Text("Its addresses are trusted with different host keys. Each should be the computer's own:", style = MaterialTheme.typography.bodyMedium)
         for ((host, key) in pinned) {
             Text("$host, port ${saved.port}", style = MaterialTheme.typography.labelMedium)
             Fingerprint(key)
@@ -426,6 +426,14 @@ fun ConnectionScreen(app: AppViewModel, vm: MainViewModel?, snackbar: SnackbarHo
             enabled = draft.isComplete && (form.changed || vm == null),
             modifier = Modifier.fillMaxWidth().height(48.dp),
         ) { Text(if (vm == null) "Connect" else "Save and reconnect") }
+
+        val pinned = vm?.pinnedFingerprints?.collectAsStateWithLifecycle()?.value.orEmpty()
+        if (vm != null && pinned.isNotEmpty()) {
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            TrustedKeys(saved, pinned)
+            // Forgetting one from a pairing code would trust whichever key answers next, instead of the one the code named.
+            if (!saved.paired) TextButton(onClick = { vm.forgetHostKey() }) { Text("Forget this computer's key") }
+        }
 
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
         Column(Modifier.bringIntoViewRequester(keySection), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -659,21 +667,16 @@ private fun AppLockSection(lock: AppLock, snackbar: SnackbarHostState) {
         when (outcome) {
             PromptOutcome.Confirmed -> lock.setEnabled(false)
             PromptOutcome.Dismissed -> Unit
-            PromptOutcome.NoCredential -> {
-                secure = false
-                lock.setEnabled(false)
-            }
+            PromptOutcome.NoCredential -> secure = false
             is PromptOutcome.Failed -> scope.launch { snackbar.showSnackbar(outcome.message) }
         }
     }
     val change = { on: Boolean ->
-        when {
-            on -> lock.setEnabled(true)
-            secure -> {
-                lock.promptStarted()
-                prompt(unlockRequest("Turn off app lock", "Confirm it's you"))
-            }
-            else -> lock.setEnabled(false)
+        if (on) {
+            lock.setEnabled(true)
+        } else {
+            lock.promptStarted()
+            prompt(unlockRequest("Turn off app lock", "Confirm it's you"))
         }
     }
 
@@ -681,7 +684,8 @@ private fun AppLockSection(lock: AppLock, snackbar: SnackbarHostState) {
     Row(
         Modifier
             .fillMaxWidth()
-            .toggleable(value = enabled, role = Role.Switch, onValueChange = change)
+            // Without a screen lock there is nothing to turn on: a switch would claim it locks.
+            .then(if (secure) Modifier.toggleable(value = enabled, role = Role.Switch, onValueChange = change) else Modifier)
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -689,19 +693,21 @@ private fun AppLockSection(lock: AppLock, snackbar: SnackbarHostState) {
             Text("App lock", style = MaterialTheme.typography.titleMedium)
             Text(
                 when {
+                    !secure -> "Needs a screen lock, which this phone doesn't have. Anyone using it can open cagents and steer your agents."
                     !enabled -> "Off. Anyone using this phone while it's unlocked can open cagents and steer your agents."
-                    secure -> "Asks for your fingerprint, face or screen lock when cagents opens, and after a minute away."
-                    else -> "This phone has no screen lock, so cagents can't ask for one. Anyone using the phone can open cagents."
+                    else -> "Asks for your fingerprint, face or screen lock when cagents opens, and after a minute away."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Spacer(Modifier.width(16.dp))
-        // The row toggles; the switch only shows it.
-        Switch(checked = enabled, onCheckedChange = null)
+        if (secure) {
+            Spacer(Modifier.width(16.dp))
+            // The row toggles; the switch only shows it.
+            Switch(checked = enabled, onCheckedChange = null)
+        }
     }
-    if (enabled && !secure) {
+    if (!secure) {
         OutlinedButton(onClick = { context.openScreenLockSettings() }) { Text("Set a screen lock") }
     }
 }
@@ -732,7 +738,7 @@ private fun NotificationsSection(push: PushRegistrar) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text("When an agent needs you", style = MaterialTheme.typography.titleMedium)
+            Text("When an agent needs you or a run fails", style = MaterialTheme.typography.titleMedium)
             Text(
                 when (status) {
                     PushStatus.Off -> "Off"
@@ -760,8 +766,7 @@ private fun NotificationsSection(push: PushRegistrar) {
         Switch(checked = enabled, onCheckedChange = null)
     }
     Text(
-        "Your computer wakes this phone when an agent waits for your answer or a run fails, and the phone then asks it what happened. " +
-            "The wake-up goes through Google's push service or your UnifiedPush distributor, encrypted, and says nothing about your agents.",
+        "Your computer wakes this phone through this phone's push service. What it sends is encrypted and says nothing about your agents.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
