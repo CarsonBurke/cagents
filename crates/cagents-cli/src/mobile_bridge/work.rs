@@ -24,8 +24,8 @@ use cagents::{
     },
     agent::Provider,
     agent_execution::{
-        Accepted, Agent, Authority, Destination, Operation, Placement, Reply, Spec, Submit, Target,
-        valid_reasoning_effort,
+        Accepted, Agent, Authority, Destination, Operation, Placement, Reply, Spec, Submit,
+        Submitted, Target, valid_reasoning_effort,
     },
     chat::{draft_model, permission_mode},
     control::{ControlClient, ControlError},
@@ -320,11 +320,28 @@ impl Request {
                 idempotency_key,
                 attached,
             } => {
+                // Asked before anything the phone chose is checked: what the
+                // computer offers may have changed since it started.
+                if control.continues_saved_conversations()
+                    && let Some(earlier) = earlier(control, &idempotency_key)?
+                {
+                    return if asked_for(
+                        &earlier.request,
+                        channel,
+                        surface,
+                        &provider,
+                        &choices,
+                        &prompt,
+                    ) {
+                        Ok(Done::started(&earlier.accepted.agent))
+                    } else {
+                        Err(different_start())
+                    };
+                }
                 let workspace = read_model(control)?;
                 let (project, directory) = channel_home(&workspace, channel)?;
                 let accounts = Accounts::read(control);
-                // The start names its account, which a repeat must name the
-                // same way, and policy is read for it.
+                // The start names its account, and policy is read for it.
                 if accounts.registry.is_none() {
                     return Err(error(
                         api::ErrorCode::Unavailable,
@@ -448,25 +465,8 @@ impl Attached {
         })
     }
 
-    /// Has the daemon accept `submit` with these. A repeat of a start whose
-    /// answer was lost stores nothing again and needs no file: the first one
-    /// has them.
+    /// Has the daemon accept `submit` with these.
     fn start(self, control: &mut ControlClient, submit: Submit) -> Result<Accepted, api::Error> {
-        let key = submit.idempotency_key.clone();
-        match control
-            .agent(Authority::default(), Operation::Submitted(key))
-            .map_err(not_done)?
-        {
-            Reply::Submitted(None) => {}
-            // The daemon compares it with the start it has.
-            Reply::Submitted(Some(_)) => return accept(control, submit),
-            _ => {
-                return Err(error(
-                    api::ErrorCode::Unavailable,
-                    "Couldn't find out whether the agent was started already.",
-                ));
-            }
-        }
         if !control.starts_attached() {
             return Err(error(
                 api::ErrorCode::Unavailable,
@@ -1494,6 +1494,51 @@ fn submission(
         .validate_client()
         .map_err(|message| bad_request(&message))?;
     Ok(submit)
+}
+
+/// What the phone's `key` started already, when its answer was lost.
+pub(super) fn earlier(
+    control: &mut ControlClient,
+    key: &str,
+) -> Result<Option<Submitted>, api::Error> {
+    match control
+        .agent(Authority::default(), Operation::Submitted(key.to_owned()))
+        .map_err(not_done)?
+    {
+        Reply::Submitted(earlier) => Ok(earlier.map(|earlier| *earlier)),
+        _ => Err(error(
+            api::ErrorCode::Unavailable,
+            "Couldn't find out whether the agent was started already.",
+        )),
+    }
+}
+
+/// Whether the start `earlier` is the one the phone asks for now. What the
+/// phone left to the computer may be chosen otherwise by now.
+fn asked_for(
+    earlier: &Submit,
+    channel: ChannelId,
+    surface: cagents::agent_execution::Surface,
+    provider: &str,
+    choices: &Choices,
+    prompt: &str,
+) -> bool {
+    let Destination::New(spec) = &earlier.destination else {
+        return false;
+    };
+    let permission_mode = choices
+        .permission_mode
+        .as_deref()
+        .map(|mode| permission_mode::spec_mode(spec.provider, mode));
+    earlier.prompt == prompt
+        && spec.target.placement == Some(Placement::Channel(channel))
+        && spec.surface == surface
+        && translate::provider_id(spec.provider) == provider
+        && spec.permission_mode.as_deref() == permission_mode
+        && spec.model == choices.model
+        && spec.reasoning_effort == choices.reasoning
+        && (choices.account.is_none()
+            || spec.account.as_ref().map(AccountId::as_str) == choices.account.as_deref())
 }
 
 /// How the daemon refuses a start whose idempotency key an earlier, other

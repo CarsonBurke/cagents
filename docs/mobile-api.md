@@ -1472,10 +1472,10 @@ its list, the `model` `work.options` offered, and `reasoning` an effort that
 model (or, without `model`, the provider's default model) is known to take
 or, with no list or model to check it against, the `reasoning`
 `work.options` offered; otherwise each is `bad_request`. These are checked
-against what the computer offers now, so a retry after a lost answer can be
-refused even though the earlier request started its agent: after such a
-refusal, look for the agent in `sessions` before starting again with a new
-key.
+against what the computer offers now. A retry after a lost answer is not
+checked again if the earlier request started its agent, but an older cagents
+can still refuse it: after such a refusal, look for the agent in `sessions`
+before starting again with a new key.
 `idempotency_key` is a random UUID the phone chooses for this start:
 repeating the request with the same key and parameters answers with the
 agent it started rather than starting another. The same key with other
