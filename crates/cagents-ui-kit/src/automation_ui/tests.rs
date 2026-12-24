@@ -388,14 +388,14 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
             selected: Some(existing.clone()),
             ..State::default()
         };
-        state.set_choices(vec![target], vec![account], Models::new());
+        state.set_choices(vec![target], vec![account], Models::default());
         state.update(Action::Edit);
         // A refresh may remove or reorder the live catalog while the editor
         // is open; its numeric selections must retain their original meaning.
-        state.set_choices(Vec::new(), Vec::new(), Models::new());
+        state.set_choices(Vec::new(), Vec::new(), Models::default());
         let draft = state.draft.as_ref().unwrap();
         assert_eq!(
-            draft.definition(&Models::new()).unwrap(),
+            draft.definition(&Models::default()).unwrap(),
             existing.definition
         );
         assert_eq!(draft.accounts[0].label, "Original account");
@@ -408,7 +408,7 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
             .draft
             .as_ref()
             .unwrap()
-            .definition(&Models::new())
+            .definition(&Models::default())
             .unwrap();
         assert_eq!(renamed.name, "Renamed review");
         assert_eq!(renamed.agent, existing.definition.agent);
@@ -2864,14 +2864,17 @@ fn models() -> Models {
         label: id.to_uppercase(),
         reasoning: reasoning.iter().map(|&effort| effort.into()).collect(),
     };
-    Models::from([(
-        Provider::Codex,
-        vec![
-            model("luna", &["low", "medium", "high"]),
-            model("sol", &["medium", "xhigh"]),
-            model("plain", &[]),
-        ],
-    )])
+    Models {
+        latest: BTreeMap::from([(
+            Provider::Codex,
+            vec![
+                model("luna", &["low", "medium", "high"]),
+                model("sol", &["medium", "xhigh"]),
+                model("plain", &[]),
+            ],
+        )]),
+        accounts: BTreeMap::new(),
+    }
 }
 
 /// An editor open on a saved Codex definition with every choice present.
@@ -2903,6 +2906,50 @@ fn editing(model: Option<&str>, effort: Option<&str>) -> (State, Automation) {
     );
     state.update(Action::Edit);
     (state, existing)
+}
+
+/// The models offered are those of the account the runs use: the one chosen, or
+/// the project's own under Auto. A saved model it doesn't list stays as saved.
+#[test]
+fn the_models_offered_are_the_accounts_own() {
+    let own: AccountId = "codex/6f0a5e54-6b0c-4a5c-9a7e-0f8f2f1f7a11"
+        .parse()
+        .unwrap();
+    let (mut state, existing) = editing(Some("sol"), Some("xhigh"));
+    let project = existing.definition.agent.account.clone().unwrap();
+    let mut targets = state.targets.clone();
+    targets[0].defaults = BTreeMap::from([(Provider::Codex, project.clone())]);
+    let mut accounts = state.accounts.clone();
+    accounts.push(AccountChoice {
+        label: "Other".into(),
+        provider: Provider::Codex,
+        id: own.clone(),
+    });
+    let mut models = models();
+    let latest = models.latest[&Provider::Codex].clone();
+    models.accounts = BTreeMap::from([(own, latest[..1].to_vec())]);
+    state.set_choices(targets, accounts, models);
+    state.draft = None;
+    state.update(Action::Edit);
+    let offered = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        let models = draft.models(&state.models);
+        (models.len(), draft.custom(&state.models))
+    };
+    assert_eq!(offered(&state), (3, false), "its own list isn't known");
+
+    let choices = state.draft.as_ref().unwrap().account_choices();
+    let other = choices.len() - 1;
+    state.update(Action::Account(other));
+    assert_eq!(offered(&state), (1, true));
+    let draft = state.draft.as_ref().unwrap();
+    assert_eq!(draft.launch.model, "sol");
+    assert_eq!(saved_effort(&state).unwrap().as_deref(), Some("xhigh"));
+
+    state.update(Action::Account(0));
+    assert_eq!(offered(&state), (3, false));
+    state.models.accounts.insert(project, latest[1..].to_vec());
+    assert_eq!(offered(&state), (2, false));
 }
 
 fn saved_effort(state: &State) -> Result<Option<String>, String> {
@@ -3411,7 +3458,7 @@ fn a_new_automation_leaves_its_account_to_each_run() {
     state.set_choices(
         vec![target],
         vec![codex, work, personal.clone()],
-        Models::new(),
+        Models::default(),
     );
     state.update(Action::New);
     state.update(Action::Prompt(text_editor::Action::Edit(
@@ -3533,7 +3580,7 @@ fn absent_saved_account_cannot_silently_switch_to_auto() {
     let draft = Draft::new(&[], &[claude], Some(&selected));
     assert!(
         draft
-            .definition(&Models::new())
+            .definition(&Models::default())
             .unwrap_err()
             .contains("Choose Auto or another account")
     );

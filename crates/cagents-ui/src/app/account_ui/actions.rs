@@ -21,17 +21,31 @@ impl Cagents {
         accounts.retain(|account| self.account_ui.uses(account.provider));
         accounts
     }
-    /// The models, and their efforts, a new conversation's composer offers.
+    /// The models, and their efforts, a new conversation's composer offers on
+    /// each account.
     pub(in crate::app) fn automation_models(&self) -> crate::automation_ui::Models {
         // Every provider's, even one turned off: an automation saved on it
         // keeps its listed model and efforts. The editor offers the providers.
-        Provider::ALL
-            .into_iter()
-            .filter_map(|provider| {
-                let catalog = self.account_ui.catalog(provider)?;
-                Some((provider, catalog.models.clone()))
-            })
-            .collect()
+        crate::automation_ui::Models {
+            latest: Provider::ALL
+                .into_iter()
+                .filter_map(|provider| {
+                    let catalog = self.account_ui.catalog(provider)?;
+                    Some((provider, catalog.models.clone()))
+                })
+                .collect(),
+            accounts: self
+                .account_ui
+                .accounts
+                .iter()
+                .filter_map(|state| {
+                    let listed = self
+                        .account_ui
+                        .catalog_for(state.account.provider, Some(&state.id))?;
+                    Some((state.id.clone(), listed.models.clone()))
+                })
+                .collect(),
+        }
     }
 
     pub(super) fn automation_account_entries(

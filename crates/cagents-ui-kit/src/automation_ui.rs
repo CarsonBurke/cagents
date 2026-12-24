@@ -999,11 +999,27 @@ impl Draft {
         let DraftAccount::Listed(account) = self.account else {
             return false;
         };
-        let default = self
-            .target
-            .and_then(|index| self.targets.get(index))
-            .and_then(|target| target.defaults.get(&provider(self.provider)));
-        self.account_chosen || self.accounts.get(account).map(|account| &account.id) != default
+        self.account_chosen
+            || self.accounts.get(account).map(|account| &account.id) != self.default_account()
+    }
+
+    /// The account its target starts the chosen provider's work on.
+    fn default_account(&self) -> Option<&AccountId> {
+        self.targets
+            .get(self.target?)?
+            .defaults
+            .get(&provider(self.provider))
+    }
+
+    /// The models its runs can choose from: those of the account it names, or
+    /// of its target's own under Auto.
+    fn models<'a>(&self, models: &'a Models) -> &'a [crate::chat::Model] {
+        let account = match self.account {
+            DraftAccount::Listed(index) => self.accounts.get(index).map(|account| &account.id),
+            DraftAccount::Auto => self.default_account(),
+            DraftAccount::Gone => None,
+        };
+        models.of(provider(self.provider), account)
     }
 
     /// The accounts offered for the chosen provider, after Auto.
@@ -1043,7 +1059,7 @@ impl Draft {
     /// settings": a model's effort, or anything once what, when and where are
     /// filled in.
     fn refused_for_hidden_setting(&self, models: &Models) -> bool {
-        self.launch.check(provider(self.provider), models).is_err()
+        self.launch.check(self.models(models)).is_err()
             || (!self.prompt.text().trim().is_empty()
                 && self.target.is_some()
                 && (self.trigger != 0 || self.schedule().is_ok()))
@@ -1051,16 +1067,17 @@ impl Draft {
 
     #[cfg(test)]
     fn custom(&self, models: &Models) -> bool {
-        self.launch.is_custom(provider(self.provider), models)
+        self.launch.is_custom(self.models(models))
     }
 
     #[cfg(test)]
     fn efforts(&self, models: &Models) -> Vec<String> {
-        self.launch.efforts(provider(self.provider), models)
+        self.launch.efforts(self.models(models))
     }
 
     fn choose_model(&mut self, choice: ModelChoice, models: &Models) {
-        self.launch.choose(choice, provider(self.provider), models);
+        let models = self.models(models);
+        self.launch.choose(choice, models);
     }
 
     /// The schedule as entered, with a timezone the database knows. The daemon
@@ -1115,7 +1132,7 @@ impl Draft {
     }
 
     fn definition(&self, models: &Models) -> Result<Definition, String> {
-        self.launch.check(provider(self.provider), models)?;
+        self.launch.check(self.models(models))?;
         let when = match self.trigger {
             PERMISSION_PROMPT => When::PermissionPrompt { scope: self.scope },
             PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },
