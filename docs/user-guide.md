@@ -2139,7 +2139,7 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   lines the new version doesn't have. **Copy without removed lines** appears
   when a selection has both. **Open in editor** goes to the line in the file.
   An entry that can't be used says why beneath its name.
-- **Ask an agent** puts the selected lines, and where they
+- **Ask about these lines** puts the selected lines, and where they
   are, in the message box of the chat you used last among the panes beside the
   diff that work in the same folder. With no such chat it opens a new one. They
   stand folded above what you write, each quote as one chip: press it to see the
@@ -2155,6 +2155,12 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   Expand a region from either end or reveal it entirely. Editor settings can
   turn off **Hide unchanged diff lines**; switching the preference keeps the
   logical reading position and review comments.
+- **Ignore whitespace** above a diff hides lines whose only change is in spaces,
+  tabs or line endings, such as re-indented code, and says how many it hides.
+  Press that count to show them again. The choice holds for every diff until you
+  change it. While it hides changes or matches moved lines differently, you
+  can't stage, revert or copy one change as a patch; staging the whole file
+  always includes everything.
 
 ## Browser panes
 
