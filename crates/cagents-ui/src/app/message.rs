@@ -428,6 +428,9 @@ pub enum Message {
     /// Reconcile the repositories whose background loads finished since the
     /// last reconciliation; see [`Cagents::defer_repository_reconciliation`].
     RepositoryReconciliationDue,
+    /// Run the full projection the background arrivals before this share;
+    /// see [`projection_state::SharedProjection`].
+    SharedProjectionDue,
     WorkspaceSwitcherSelected {
         since: Instant,
         index: usize,

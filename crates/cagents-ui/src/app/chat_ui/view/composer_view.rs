@@ -1560,7 +1560,7 @@ impl Runtime {
             ));
         }
         if own && let Some(mode) = &self.snapshot.fast_mode {
-            let parked = self.silently_parked();
+            let parked = self.can_send_after_idle_resume();
             let available = !self.disconnected
                 && (!self.provider_stopped() || parked)
                 && self.queued.is_none()

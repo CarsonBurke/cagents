@@ -10,7 +10,7 @@ use std::marker::PhantomData;
 
 use cagents::chat::PromptMode;
 use cagents::model::{CardId, OperationId};
-use cagents_ui_kit::editor_history::TextChange;
+use cagents_ui_kit::editor_history::{Side, TextChange};
 use cosmic::widget::text_editor::Cursor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -131,6 +131,10 @@ pub struct Cleanup {
 
 pub enum Mutation<'a> {
     Text(&'a TextChange),
+    /// Text put in the draft from elsewhere, such as a message that waited.
+    /// The rest of the draft stays around it. An input waiting at that place
+    /// goes to the given side of it.
+    Inserted(&'a TextChange, Side),
     Attachments,
     /// Replace the whole editor, including entering or leaving recall and
     /// adopting a peer draft. A still-open chooser in this pane stays open.
@@ -539,7 +543,7 @@ impl<Lease> Admission<Lease> {
     ) -> Cleanup {
         let target = self.revision.draft.target;
         let (cancelled, reason) = match mutation {
-            Mutation::Text(change) => {
+            Mutation::Text(change) | Mutation::Inserted(change, _) => {
                 self.advance_revision();
                 let cancelled = self.remap_inputs(change, None, remap);
                 let reason = if cancelled.is_empty() {
