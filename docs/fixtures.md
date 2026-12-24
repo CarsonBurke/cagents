@@ -692,9 +692,9 @@ tests/fixtures/factory-day.py run --binaries DIR --steward --restart crash --out
 One asks a question, one fails, one has no worktree, one's pull request merges before
 its turn and one's branch goes before it. With three at work an account runs out
 (`--out one`, the default) or every account does (`--out every`), the daemon restarts
-as `--restart` says, and the channel of a run at work is deleted. `accounted_for` is
-how many of the ten the queue ends up telling the truth about and `ran_twice` how many
-were worked on by two runs; `items` has each one's story.
+as `--restart` says, and the channel of a run it cut into is deleted. It exits 1 unless
+all ten end as they should with nothing run twice, and lists what didn't in `wrong`;
+it also fails if one of those disturbances didn't happen. `items` has each one's story.
 
 ## An offline GitHub
 

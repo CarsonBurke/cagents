@@ -127,15 +127,18 @@ out (`--out one`), or every account does (`--out every`) until after the restart
 the daemon restarts, as --restart says, the channel of a run that is at work is deleted,
 and the rest is let go on. The person answers the question and does nothing else.
 
-  accounted_for   of ten, those whose place in the queue ends as what really became of
-                  them, with a reason where it isn't plain "Finished"
+It exits 1 unless all ten end as they should, which `ENDS` lists, or if a step above
+didn't happen, such as nothing being at work when the daemon ended. Eight end done, the
+two to be merged really merged; the one that fails and the one that is gone end failed.
+Work that cagents gives back to the person because of the day counts as wrong.
+
+  wrong           what didn't end as it should, item by item; empty when the day passes
+  accounted_for   of ten, those that ended so and that the queue says so of, with a
+                  reason where it isn't plain "Finished"
   ran_twice       items more than one conversation worked on, or whose prompt was sent
                   more than once
-  needless        runs for an item that needed none
   shared_folder   times two agents were at work in one folder
   stuck           items still waiting or running at the end
-  stepped_in_for  the items the person would have to queue again: they were let down by
-                  the day, not by their own work
 
 `items` tells each one's story, as the queue, the automation's history and the agents'
 own ledger have it.
@@ -605,7 +608,7 @@ class Day:
         self.options = options
         self.steps, self.theirs, self.stuck = [], [], []
         self.words = set()
-        self.daemon, self.refusal = None, None
+        self.daemon, self.born, self.refusal = None, None, None
         self.consoles = {}
 
     def environment(self):
@@ -655,6 +658,11 @@ class Day:
             time.sleep(0.5)
         print(f"factory-day: still waiting after {seconds}s: {what}", file=sys.stderr)
         return False
+
+    def need(self, what, ready, seconds=60):
+        """Wait for what the rest of the day would prove nothing without."""
+        if not self.wait(what, ready, seconds):
+            fail(f"this day proves nothing, since it never came to this: {what}")
 
     def happened(self, event, thing):
         return any(row["event"] == event and row.get("thing") == thing for row in ledger(self.root))
@@ -770,6 +778,25 @@ class Day:
         fail("this root's daemon isn't running")
 
     def stop(self):
+        """End what this day started, even where cagents no longer answers."""
+        try:
+            # Without a daemon, a command would start one.
+            if self.daemon is not None:
+                self.ask_to_stop()
+        except subprocess.TimeoutExpired as late:
+            print(f"factory-day: {late}", file=sys.stderr)
+        finally:
+            for ending in (signal.SIGTERM, signal.SIGKILL):
+                for process in self.everything():
+                    print(f"factory-day: ending {process}, left behind", file=sys.stderr)
+                    try:
+                        os.kill(process, ending)
+                    except ProcessLookupError:
+                        pass  # It ended by itself.
+                if self.wait("everything ends", lambda: not list(self.everything()), 10):
+                    break
+
+    def ask_to_stop(self):
         # A provider outlives its daemon until its agent is closed.
         for thing in self.things:
             self.cagents("agent", "close", thing, check=False)
@@ -777,11 +804,7 @@ class Day:
         if allowed.returncode == 0:
             self.cagents("daemon", "stop", "--confirm",
                          json.dumps(json.loads(allowed.stdout)["data"]["capability"]), check=False)
-        if not self.wait("the daemon stops", lambda: not self.running(), 30) and self.running():
-            os.kill(self.daemon, signal.SIGTERM)
-        for process in self.everything():
-            print(f"factory-day: ending {process}, left behind", file=sys.stderr)
-            os.kill(process, signal.SIGTERM)
+            self.wait("the daemon stops", lambda: not self.running(), 30)
 
     def started(self):
         """When the daemon's process started, or nothing once it has ended."""
@@ -1412,7 +1435,11 @@ class Stewarded(Day):
 
     things = MARKED
     AT_ONCE = 3
-    ENDS = ("done", "failed", "needs_me")
+    # How each item has to end, whatever the day did: what the queue says, and how many
+    # runs it took. Only the one whose agent fails and the one whose branch is gone
+    # may end otherwise than done.
+    ENDS = {**{item: ("done", 1) for item in MARKED}, BREAKS: ("failed", 1),
+            MERGED_BEFORE: ("done", 0), GONE_BEFORE: ("failed", 0)}
 
     def build(self):
         super().build()
@@ -1443,9 +1470,9 @@ class Stewarded(Day):
 
     def entries(self):
         """The queue as cagents tells it, by branch."""
-        answer = self.read("work", "steward", check=False).get("data") or {}
+        answer = self.read("work", "steward")["data"]
         found = {}
-        for entry in answer.get("items", []):
+        for entry in answer["items"]:
             key = entry["item"]["key"]
             name = str(next(iter(key.values())) if isinstance(key, dict) else key)
             found[name.rsplit("/", 1)[-1]] = entry
@@ -1453,9 +1480,9 @@ class Stewarded(Day):
 
     def history(self):
         """The automation's runs, by item."""
-        answer = self.read("automation", "history", self.automation, check=False)
+        answer = self.read("automation", "history", self.automation)
         runs = {}
-        for firing in ((answer.get("data") or {}).get("history") or {}).get("firings", []):
+        for firing in answer["data"]["history"]["firings"]:
             work = (firing["trigger"].get("steward_queue") or {}).get("work")
             runs.setdefault(work, []).append(firing)
         return runs
@@ -1472,7 +1499,7 @@ class Stewarded(Day):
 
     def evening(self):
         self.cagents("project", "open", str(self.project))
-        self.wait("the second account is linked", lambda: self.cagents(
+        self.need("the second account is linked", lambda: self.cagents(
             "account", "link", "claude", str(self.home / ".claude-second"),
             check=False).returncode == 0)
         self.accounts = [account["id"] for account in self.read("account", "list")["data"]["accounts"]
@@ -1492,7 +1519,7 @@ class Stewarded(Day):
         for item in MARKED:
             if item not in ("item-1", ASKS):
                 (self.root / "gates" / item).touch()
-        self.wait("the board lists all ten", lambda: set(MARKED) <= {
+        self.need("the board lists all ten", lambda: set(MARKED) <= {
             card["card"] for card in (self.read("work", "list", "--fresh", "--limit", "0", check=False)
                                       .get("data") or {}).get("cards", [])})
         soft = [item for item in MARKED if item not in TO_MERGE]
@@ -1502,8 +1529,8 @@ class Stewarded(Day):
             self.cagents("work", "steward", "move", item, "--last")
         self.cagents("automation", "enable", made["id"], "--revision", str(made["revision"]),
                      "--confirm")
-        self.wait("the first is finished", lambda: self.happened("done", "item-1"))
-        self.wait("three are at work", lambda: len(self.working()) == self.AT_ONCE)
+        self.need("the first is finished", lambda: self.happened("done", "item-1"))
+        self.need("three are at work", lambda: len(self.working()) == self.AT_ONCE)
 
         # Two end before their turn comes.
         merge_pull_request(self.root, MERGED_BEFORE)
@@ -1519,13 +1546,15 @@ class Stewarded(Day):
             (self.home / home / "used-up").touch()
         self.limited = [item for item, account in self.working().items()
                         if account in self.out and item != ASKS]
+        if not self.limited:
+            fail("this day proves nothing: no account ran out under work")
         for item in self.limited:
             (self.root / "gates" / item).unlink()
-            self.wait(f"{item} meets the limit", lambda: self.happened("limit", item))
+            self.need(f"{item} meets the limit", lambda: self.happened("limit", item))
             if self.options.out == "one":
                 (self.root / "gates" / item).touch()
         if self.options.out == "one":
-            self.wait("they go on elsewhere", lambda: all(
+            self.need("they go on elsewhere", lambda: all(
                 item in self.working() for item in self.limited), 60)
         time.sleep(3)
 
@@ -1535,26 +1564,39 @@ class Stewarded(Day):
 
     def restart(self):
         self.before = {item: entry["state"] for item, entry in self.entries().items()}
+        # Those stopped by a limit have no turn open, but their runs aren't over.
+        self.cut = [item for item, state in self.before.items() if state == "running"]
+        if not self.cut or "queued" not in self.before.values():
+            fail(f"this day proves nothing: nothing was at work and waiting: {self.before}")
+        ended = (self.daemon, self.born)
         self.end_daemon()
+        if self.running():
+            fail("the daemon didn't end")
         self.start()
+        if (self.daemon, self.born) == ended:
+            fail("the daemon that answers is the one that was ended")
         time.sleep(10)
 
-    def delete_channel(self):
-        """Delete the channel a run at work is shown in."""
-        self.channel_of = None
-        for item, runs in self.history().items():
-            if runs[0]["state"] in ("running", "accepted"):
-                detail = self.read("automation", "run", runs[0]["id"], check=False)
-                channel = self.channel_in(detail)
-                if channel:
-                    done = self.cagents("channel", "close", channel, check=False)
-                    self.channel_of = {"item": item, "refused": done.stderr.strip() or None}
-                    return
+    def channels(self):
+        return {channel["id"] for channel in self.read("channel", "list")["data"]["channels"]}
 
-    @staticmethod
-    def channel_in(detail):
-        agent = ((detail.get("data") or {}).get("run") or {}).get("agent") or {}
-        return (agent.get("placement") or {}).get("Channel")
+    def delete_channel(self):
+        """Delete the channel of a run that the restart cut into and that isn't over."""
+        self.channel_of, seen = None, {}
+        entries, runs = self.entries(), self.history()
+        for item in self.cut:
+            if entries[item].get("finished_at_unix_ms"):
+                continue
+            detail = self.read("automation", "run", runs[item][0]["id"])["data"]
+            placement = seen[item] = detail["run"]["agent"]["placement"]
+            channel = placement.get("Channel")
+            if channel in self.channels():
+                self.cagents("channel", "close", channel)
+                if channel in self.channels():
+                    fail(f"the channel of {item} is still there")
+                self.channel_of = {"item": item, "run": runs[item][0]["state"]}
+                return
+        fail(f"this day proves nothing: no run at work has a channel to delete: {seen}")
 
     def finish(self):
         for home in self.out:
@@ -1565,7 +1607,8 @@ class Stewarded(Day):
             gate.unlink()
 
         def settled():
-            asked = self.entries().get(ASKS, {})
+            entries = self.entries()
+            asked = entries.get(ASKS, {})
             if asked.get("state") == "needs_me" and not asked.get("finished_at_unix_ms") and \
                     asked.get("agent"):
                 answer = self.read("agent", "requests", asked["agent"], check=False)
@@ -1574,11 +1617,13 @@ class Stewarded(Day):
                     self.theirs.append({"thing": ASKS, "command": "cagents agent answer"})
                     self.cagents("agent", "answer", asked["agent"], request["id"], "allow", "--field",
                                  f"{field['id']}={field['choices'][0]['label']}", check=False)
-            entries = self.entries()
             return len(entries) == len(MARKED) and all(
                 entry.get("finished_at_unix_ms") for entry in entries.values())
 
+        # What is still open then is reported as stuck.
         self.wait("the queue is worked through", settled, self.options.night or 120)
+        # A second run of a finished item would come after it.
+        time.sleep(15)
 
     def report(self):
         events, entries, runs = ledger(self.root), self.entries(), self.history()
@@ -1590,34 +1635,43 @@ class Stewarded(Day):
                 open_folders[row["thing"]] = row["folder"]
             elif row["event"] in ("done", "broke"):
                 open_folders.pop(row["thing"], None)
-        for item in MARKED:
-            entry = entries.get(item, {})
+        merged = {row["headRefName"] for row in seeds(self.root) if row["state"] == "MERGED"}
+        wrong = []
+        for item, (end, count) in self.ENDS.items():
+            entry, ran = entries.get(item, {}), runs.get(item, [])
             did = [row["event"] for row in events if row.get("thing") == item]
-            if item == MERGED_BEFORE or "done" in did:
-                really = "done"
-            else:
-                really = "failed" if item == GONE_BEFORE or "broke" in did else "needs_me"
             state, why = entry.get("state"), entry.get("note")
-            plain = state == "done" and item != MERGED_BEFORE
+            ended = bool(entry.get("finished_at_unix_ms"))
+            # What the agents and the forge say, not what the queue does.
+            really = "done" in did if end == "done" and count else \
+                "broke" in did if item == BREAKS else not did
+            told = state == end and ended and bool(why or (end == "done" and count))
+            again = did[did.index("done") + 1:] if "done" in did else []
+            for what, stands in {
+                    f"the queue says {state}, not {end} with a reason where one is due": told,
+                    f"its agent's ledger tells otherwise: {did}": really,
+                    f"{len(ran)} runs, not {count}": len(ran) == count,
+                    f"it was worked on after it was done: {again}": not again,
+                    "whether it was merged isn't what was asked":
+                        (item in merged) == (item in (*TO_MERGE, MERGED_BEFORE)),
+                    "it was committed or merged twice":
+                        max(did.count("commit"), did.count("merged")) <= 1}.items():
+                if not stands:
+                    wrong.append(f"{item}: {what}")
             items[item] = {
-                "queue": state, "why": why, "really": really, "did": did,
-                "ended": bool(entry.get("finished_at_unix_ms")),
-                "accounted": state == really and bool(entry.get("finished_at_unix_ms"))
-                and bool(plain or why),
-                "runs": [{"state": run["state"], "why": run.get("diagnostic")}
-                         for run in runs.get(item, [])]}
+                "queue": state, "why": why, "did": did, "ended": ended,
+                "accounted": told and really,
+                "runs": [{"state": run["state"], "why": run.get("diagnostic")} for run in ran]}
         twice = self.twice(events)
-        # Only its own work may keep an item from being finished.
-        let_down = [item for item, told in items.items()
-                    if told["queue"] != "done" and item not in (GONE_BEFORE, BREAKS)]
+        wrong += [f"{item}: more than one conversation or start" for item in twice]
+        if shared:
+            wrong.append(f"two agents were at work in one folder, {shared} times")
         return {
-            "accounted_for": sum(told["accounted"] for told in items.values()),
-            "ran_twice": len(twice),
-            "needless": sum(item in (MERGED_BEFORE, GONE_BEFORE) and bool(told["runs"])
-                            for item, told in items.items()),
-            "shared_folder": shared, "stuck": [item for item, told in items.items() if not told["ended"]],
-            "stepped_in_for": let_down, "restart": self.options.restart, "out": self.out,
-            "limited": self.limited, "before": self.before, "channel_deleted": self.channel_of,
+            "wrong": wrong, "accounted_for": sum(told["accounted"] for told in items.values()),
+            "ran_twice": len(twice), "shared_folder": shared,
+            "stuck": [item for item, told in items.items() if not told["ended"]],
+            "restart": self.options.restart, "out": self.out, "limited": self.limited,
+            "before": self.before, "cut": self.cut, "channel_deleted": self.channel_of,
             "twice": twice, "theirs": self.theirs, "items": items, "ledger": events}
 
 
@@ -1663,9 +1717,9 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     day = (Spread if options.accounts else Stewarded if options.steward else Day)(options)
     print(f"factory-day: {day.root}", file=sys.stderr)
-    day.build()
-    day.start()
     try:
+        day.build()
+        day.start()
         day.evening()
         if options.accounts:
             day.middle()
@@ -1676,7 +1730,10 @@ def main():
             day.restart()
             day.delete_channel()
             day.finish()
-            print(json.dumps(day.report(), indent=1))
+            report = day.report()
+            print(json.dumps(report, indent=1))
+            if report["wrong"]:
+                sys.exit(1)
             return
         day.restart()
         day.night()
