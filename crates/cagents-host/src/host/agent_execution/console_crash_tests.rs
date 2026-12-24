@@ -506,6 +506,7 @@ impl Fixture {
                 shared: None,
                 until: std::time::Instant::now(),
                 withdrawn: &|| false,
+                chosen: false,
             }),
             Default::default(),
         );
