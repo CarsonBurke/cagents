@@ -694,7 +694,11 @@ fn command_variant(
             with_former(
                 permissions(variant),
                 former.map(permissions),
-                former.is_some_and(|former| former.permission_mode != variant.permission_mode),
+                // Two agents can give one mode different names.
+                former.is_some_and(|former| {
+                    former.permission_mode != variant.permission_mode
+                        || permissions(former) != permissions(variant)
+                }),
             )
         ),
     ]
@@ -3416,6 +3420,22 @@ mod tests {
         assert_eq!(
             command_change_summary(&edit, &[], true),
             "An agent asked to change a command that is gone."
+        );
+    }
+
+    /// One mode under two agents is two permissions when they name it apart.
+    #[test]
+    fn a_command_moved_to_another_agent_shows_what_its_permission_was() {
+        let variant = |provider| crate::commands::Variant {
+            provider,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: Some("auto".into()),
+        };
+        let summary = command_variant(&variant(Provider::Muse), Some(&variant(Provider::Claude)));
+        assert!(
+            summary.ends_with("Permissions: Ask on request (was Auto)"),
+            "{summary}"
         );
     }
 
