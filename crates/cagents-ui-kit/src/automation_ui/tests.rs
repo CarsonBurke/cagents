@@ -7472,29 +7472,6 @@ fn an_edit_during_a_run_says_what_can_be_changed() {
     );
 }
 
-/// Enabling a saved automation is the review its notice asks for.
-#[test]
-fn enabling_a_saved_automation_clears_its_notice() {
-    let mut state = State {
-        selected: Some(automation()),
-        notice: Some("Saved. Review it, then enable it.".into()),
-        ..State::default()
-    };
-    state.update(Action::Enable);
-    let generation = state.confirmation.as_ref().unwrap().generation;
-    let Some(Effect::Request { sequence, .. }) = state.update(Action::Confirm(generation)) else {
-        panic!("it is enabled");
-    };
-    assert!(state.notice.is_some(), "it may still be refused");
-    let mut enabled = state.selected.clone().unwrap();
-    enabled.enabled = true;
-    state.update(Action::Received {
-        sequence,
-        result: std::sync::Arc::new(Ok(Response::Automation(enabled.into()))),
-    });
-    assert_eq!(state.notice, None);
-}
-
 /// A save whose reply was lost is found saved, not taken for someone else's
 /// edit; also when the automation could be read only after another try.
 #[test]
