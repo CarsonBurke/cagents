@@ -179,7 +179,7 @@ fn a_request_cannot_redraw_the_terminal_and_an_answered_one_offers_no_answer() {
     proposal.definition.agent.permission_mode = None;
     let human = proposal_human(&proposal, "You", "Auto", &view(false, 120));
     assert!(
-        human.contains(r"  Safe\u{1b}[2K\rhidden\u{202e}"),
+        human.contains(r"  Safe\u{1b}[2K\u{d}hidden\u{202e}"),
         "{human}"
     );
     assert!(human.contains("Asked by: You, 1 min ago"), "{human}");
@@ -189,6 +189,90 @@ fn a_request_cannot_redraw_the_terminal_and_an_answered_one_offers_no_answer() {
     );
     assert!(human.contains("Approved as automation"), "{human}");
     assert!(!human.contains("--revision"), "{human}");
+}
+
+#[test]
+fn a_request_writes_out_what_does_not_show_and_says_so_once_above_it() {
+    let mut proposal = proposal(ProposalState::Pending);
+    let shown = |proposal: &Proposal| proposal_human(proposal, "You", "Auto", &view(false, 120));
+    assert!(!shown(&proposal).contains(NOTE));
+    proposal.definition.name = "Recap\u{200b}\nPermissions: Ask".into();
+    proposal.definition.prompt = "Read.\u{e0041}\n\tThen stop.\r\n".into();
+    proposal.definition.precheck = Some(Precheck {
+        command: "git\u{2060} fetch".into(),
+        timeout_seconds: 30,
+    });
+    let human = shown(&proposal);
+    assert_eq!(human.lines().nth(1), Some(NOTE), "{human}");
+    assert_eq!(human.matches(NOTE).count(), 1, "{human}");
+    for line in [
+        r"Name: Recap\u{200b}\u{a}Permissions: Ask",
+        r"  git\u{2060} fetch",
+        r"  Read.\u{e0041}",
+        r"  \tThen stop.",
+    ] {
+        assert!(human.lines().any(|shown| shown == line), "{line}: {human}");
+    }
+    // Hidden text in the prompt alone is said too.
+    proposal.definition.name = "Recap".into();
+    proposal.definition.precheck = None;
+    assert_eq!(shown(&proposal).lines().nth(1), Some(NOTE));
+}
+
+#[test]
+fn the_listing_writes_out_names_and_keeps_json_raw() {
+    let mut daemon = stub(|_| {
+        Ok(Response::Proposals(
+            ["Tag\u{e0041}", "Second\u{200b}"]
+                .into_iter()
+                .zip(1..)
+                .map(|(name, id)| ProposalSummary {
+                    id: Uuid::from_u128(id),
+                    revision: 1,
+                    repository: "/work/project/.git".into(),
+                    name: name.into(),
+                })
+                .collect(),
+        ))
+    });
+    daemon.projects = vec!["/work/project/.git".into()];
+    let output = list_from(&mut daemon).unwrap();
+    assert_eq!(output.data["proposals"][0]["name"], "Tag\u{e0041}");
+    assert!(output.human.contains(r"Tag\u{e0041}"), "{}", output.human);
+    assert!(output.human.contains(r"Second\u{200b}"), "{}", output.human);
+    assert_eq!(output.human.matches(NOTE).count(), 1, "{}", output.human);
+    assert!(
+        output.human.contains(&format!("\n{NOTE}\nhint: ")),
+        "{}",
+        output.human
+    );
+}
+
+#[test]
+fn an_answer_notes_only_a_name_that_was_written_out() {
+    for (accept, state) in [(true, approved()), (false, ProposalState::Declined)] {
+        let mut proposal = proposal(state);
+        proposal.definition.prompt = "Read.\u{200b}".into();
+        let answered = |proposal: &Proposal| {
+            resolve_with(
+                proposal.id,
+                2,
+                accept,
+                &mut stub(|_| Ok(Response::Proposal(Box::new(proposal.clone())))),
+            )
+            .unwrap()
+        };
+        assert!(!answered(&proposal).human.contains(NOTE));
+        proposal.definition.name = "Recap\u{200b}".into();
+        let output = answered(&proposal);
+        assert!(
+            output.human.contains(r"“Recap\u{200b}”"),
+            "{}",
+            output.human
+        );
+        assert_eq!(output.human.matches(NOTE).count(), 1, "{}", output.human);
+        assert_eq!(output.data["proposal"], json!(proposal));
+    }
 }
 
 #[test]

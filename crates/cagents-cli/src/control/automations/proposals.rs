@@ -7,7 +7,9 @@ use cagents::{
     },
     automations::{MAX_HISTORY_PAGE, Proposal, ProposalState, When, cadence},
     chat::permission_mode,
+    hidden_text::{NOTE, reveal, reveal_line},
 };
+use std::cell::Cell;
 use uuid::Uuid;
 
 /// What these commands ask of the daemon.
@@ -128,6 +130,7 @@ fn list_from(daemon: &mut impl Daemon) -> Result<CommandOutput, AppError> {
             }
         }
     }
+    let written_out = Cell::new(false);
     let mut human = super::super::format::table(
         ["PROPOSAL", "REVISION", "NAME", "PROJECT"],
         proposals
@@ -136,13 +139,17 @@ fn list_from(daemon: &mut impl Daemon) -> Result<CommandOutput, AppError> {
                 [
                     proposal.id.to_string(),
                     proposal.revision.to_string(),
-                    one_line(&proposal.name),
+                    one_line(&proposal.name, &written_out),
                     super::super::format::project_location(&proposal.repository),
                 ]
             })
             .collect(),
         "No requests to schedule work",
     );
+    if written_out.get() {
+        human.push('\n');
+        human.push_str(NOTE);
+    }
     if let Some(first) = proposals.first() {
         human.push('\n');
         human.push_str(&super::super::format::hint(&[(
@@ -222,16 +229,22 @@ fn resolve_with(
         }
         Err(error) => return Err(protocol_error(error)),
     };
-    let name = one_line(&proposal.definition.name);
+    let written_out = Cell::new(false);
+    let name = one_line(&proposal.definition.name, &written_out);
+    let note = if written_out.get() {
+        format!("\n{NOTE}")
+    } else {
+        String::new()
+    };
     // An answered request keeps its first answer, which the daemon returns
     // whatever is asked for now.
     let human = match (approved, proposal.state) {
         (true, ProposalState::Approved { target, .. }) => format!(
-            "Approved “{name}” as automation {target}.\n{}",
+            "Approved “{name}” as automation {target}.{note}\n{}",
             super::super::format::hint(&[(command("show", target), "shows it")])
         ),
         (false, ProposalState::Declined) => {
-            format!("Declined “{name}”. Nothing was scheduled.")
+            format!("Declined “{name}”. Nothing was scheduled.{note}")
         }
         (true, ProposalState::Declined) => {
             return Err(decided(
@@ -294,9 +307,13 @@ fn decided(proposal: &Proposal, message: String) -> AppError {
 }
 
 /// `text` an agent wrote, as one line that can't redraw the terminal or push
-/// its end out of sight.
-fn one_line(text: &str) -> String {
-    printable(text)
+/// its end out of sight. Sets `written_out` where it held what doesn't show.
+fn one_line(text: &str, written_out: &Cell<bool>) -> String {
+    let shown = reveal_line(text);
+    written_out.set(written_out.get() || shown.is_some());
+    shown
+        .as_deref()
+        .unwrap_or(text)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -315,8 +332,12 @@ struct View {
 fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) -> String {
     let definition = &proposal.definition;
     let agent = &definition.agent;
+    let written_out = Cell::new(false);
     let fact = |label: &str, value: &str| {
-        super::super::budget::folded(&format!("{label}: {}", one_line(value)), view.width)
+        super::super::budget::folded(
+            &format!("{label}: {}", one_line(value, &written_out)),
+            view.width,
+        )
     };
     let state = match proposal.state {
         ProposalState::Pending if view.by_agent => "Waiting for the user's answer".to_owned(),
@@ -389,7 +410,9 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
     ];
     let mut quote = |heading: String, text: &str| {
         lines.push(heading);
-        lines.extend(text.lines().map(|line| {
+        let shown = reveal(text);
+        written_out.set(written_out.get() || shown.is_some());
+        lines.extend(shown.as_deref().unwrap_or(text).lines().map(|line| {
             super::super::budget::folded(&format!("  {}", printable(line)), view.width)
         }));
     };
@@ -403,6 +426,9 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
         );
     }
     quote("Instructions:".into(), &definition.prompt);
+    if written_out.get() {
+        lines.insert(1, super::super::budget::folded(NOTE, view.width));
+    }
     if proposal.state.is_pending() && !view.by_agent {
         let answer = |verb: &str| {
             format!(
