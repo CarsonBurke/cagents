@@ -594,6 +594,8 @@ pub struct SettingsContext<'a> {
     /// How CEF browser frames are currently drawn, if a CEF host has reported it.
     pub browser_frames: Option<Cow<'a, str>>,
     pub testing_notification: bool,
+    /// Where the notifications of the device this window works with appear.
+    pub device_notifications: Option<String>,
     pub dictation: DictationSettings<'a>,
     /// How wide the workspace's panes are laid out, for saying how many fit
     /// side by side; zero before it is measured.
@@ -642,14 +644,26 @@ fn settings_category_controls<'a>(
                 settings_group(
                     "",
                     "",
-                    vec![
+                    std::iter::once(
                         toggle(
                             SettingsField::Notifications(Field::Enabled),
                             "Also while every cagents window is closed.",
                             on,
                         )
                         .keywords("system notifications desktop alerts"),
-                    ],
+                    )
+                    .chain(context.device_notifications.clone().map(|explanation| {
+                        setting_field(
+                            "Where they appear",
+                            "",
+                            design::body(explanation)
+                                .wrapping(iced::widget::text::Wrapping::Word)
+                                .width(Length::Fill)
+                                .into(),
+                        )
+                        .keywords("device computer desktop")
+                    }))
+                    .collect(),
                 ),
                 settings_group(
                     "Notify me when",
@@ -3156,6 +3170,7 @@ mod keyboard_table_tests {
             },
             browser_frames: None,
             testing_notification: false,
+            device_notifications: None,
             dictation,
             workspace_width: 0.0,
         }
@@ -3221,6 +3236,28 @@ mod keyboard_table_tests {
             .iter()
             .find(|control| control.name == name)
             .unwrap_or_else(|| panic!("no control named {name:?} in {controls:#?}"))
+    }
+
+    /// A window that works with a device says where the device's
+    /// notifications appear; one that works with this computer doesn't ask.
+    #[test]
+    fn a_device_window_says_where_its_notifications_appear() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let labels = |device: Option<String>| {
+            let mut context = test_context(&invalid, DictationSettings::default());
+            context.device_notifications = device;
+            let group = settings_category_controls(
+                SettingsCategory::Notifications,
+                &draft,
+                &context,
+                false,
+            )
+            .remove(0);
+            group.view("Notifications", "where they appear").is_some()
+        };
+        assert!(!labels(None));
+        assert!(labels(Some("On this computer.".into())));
     }
 
     /// While the sidebar's checkouts experiment is off, Settings offers

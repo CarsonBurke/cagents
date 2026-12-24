@@ -1084,7 +1084,7 @@ fn a_channel_row_shows_its_live_agents_then_its_shells() {
 #[test]
 fn a_channel_row_is_led_by_its_leftmost_agent_pane() {
     use crate::agent::{Activity, ActivityState, Provider};
-    use crate::sidebar::{ChannelMember, ChannelMemberState};
+    use crate::sidebar::{ChannelMember, Standing};
     let mut app = super::super::tests::context_inspector_test_app(true);
     let project = ProjectId::new();
     let durable = Arc::make_mut(&mut app.durable);
@@ -1129,10 +1129,7 @@ fn a_channel_row_is_led_by_its_leftmost_agent_pane() {
     let row = &app.sidebar_model.projects[0].channels[0];
     assert_eq!(
         row.members.lead(),
-        Some(ChannelMember::Agent(
-            Provider::Antigravity,
-            ChannelMemberState::Idle
-        )),
+        Some(ChannelMember::Agent(Provider::Antigravity, Standing::Idle)),
         "the leftmost agent leads though another works and a shell is further left"
     );
     assert_eq!(row.members.len(), 3, "the badge counts every member");
@@ -1143,10 +1140,7 @@ fn a_channel_row_is_led_by_its_leftmost_agent_pane() {
     app.refresh_sidebar_channels();
     assert_eq!(
         app.sidebar_model.projects[0].channels[0].members.lead(),
-        Some(ChannelMember::Agent(
-            Provider::Claude,
-            ChannelMemberState::Working
-        ))
+        Some(ChannelMember::Agent(Provider::Claude, Standing::Working))
     );
 
     // With no agent left, the shell is all there is to show.
@@ -1183,10 +1177,7 @@ fn a_channel_row_is_led_by_its_leftmost_agent_pane() {
     let row = &app.sidebar_model.projects[0].channels[0];
     assert_eq!(
         row.members.lead(),
-        Some(ChannelMember::Agent(
-            Provider::Claude,
-            ChannelMemberState::Working
-        ))
+        Some(ChannelMember::Agent(Provider::Claude, Standing::Working))
     );
     assert!(
         row.members
