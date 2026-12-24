@@ -266,6 +266,7 @@ impl SidebarState {
             controls_expanded: self.nav.controls_expanded,
             collapsed_projects: self.nav.collapsed_projects.clone(),
             expanded_worktree_groups: self.nav.expanded_worktree_groups.clone(),
+            folded_elsewhere: self.nav.folded_elsewhere.clone(),
             selection: self.nav.selection,
             expanded_directories: self.expanded_directories.clone(),
             collapsed_change_directories: self
@@ -314,6 +315,7 @@ impl SidebarState {
             nav.filter = view.filter;
             nav.collapsed_projects = view.collapsed_projects;
             nav.expanded_worktree_groups = view.expanded_worktree_groups;
+            nav.folded_elsewhere = view.folded_elsewhere;
             nav.selection = view.selection;
             nav.in_progress_open = view.in_progress_open;
         }
@@ -2437,6 +2439,9 @@ impl SidebarState {
             SidebarAction::ToggleProject(project_id) => {
                 toggle_membership(&mut self.nav.collapsed_projects, *project_id);
             }
+            SidebarAction::ToggleElsewhere(key) => {
+                toggle_membership(&mut self.nav.folded_elsewhere, key.clone());
+            }
             SidebarAction::OpenRepository { project_id, .. }
             | SidebarAction::BrowsePullRequests { project_id } => {
                 self.select_checkout_row(SelectionRow::Project(*project_id));
@@ -2730,6 +2735,7 @@ impl SidebarState {
             | SidebarAction::RefreshProject { .. }
             | SidebarAction::RetryUnavailableProject(_)
             | SidebarAction::RemoveUnavailableProject(_)
+            | SidebarAction::OpenElsewhere { .. }
             | SidebarAction::RefreshWorktree { .. }
             | SidebarAction::CreatePullRequest { .. }
             | SidebarAction::OpenSettings

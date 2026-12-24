@@ -5,8 +5,8 @@
 //! device, B, lives in B's registry, so the window keeps a copy of each:
 //! one observer per device, watching B's daemon if it is running and never
 //! starting it, and one [`RegistryCopy`] per device, which the window's own
-//! model and fences never touch. Nothing here changes what the window
-//! shows yet; the device's layout follows its copy (`device_layouts`).
+//! model and fences never touch. The sidebar lists what the copies hold
+//! after the window's own projects ([`super::elsewhere_ui`]).
 //!
 //! Copies are keyed by endpoint rather than device ID: a saved profile has
 //! no ID until its daemon first answers, and this computer's only once its
@@ -40,6 +40,8 @@ pub(super) struct State {
     /// until they have been. A failed read keeps the last.
     endpoints: Option<Vec<DeviceEndpoint>>,
     copies: HashMap<DeviceEndpoint, RegistryCopy>,
+    /// What the agents on each are doing.
+    activity: HashMap<DeviceEndpoint, device_activity::Activity>,
 }
 
 impl State {
@@ -64,7 +66,7 @@ impl State {
 
     /// The endpoints observed now: each listed one, unless it reaches the
     /// primary's device or one listed before it does.
-    fn observed(&self) -> Vec<DeviceEndpoint> {
+    pub(super) fn observed(&self) -> Vec<DeviceEndpoint> {
         distinct(
             self.endpoints.as_deref().unwrap_or_default(),
             crate::device::registry().primary(),
@@ -212,8 +214,12 @@ impl Cagents {
         }
         let listing = Subscription::run_with(Listing(state.listing), listing_stream)
             .map(Message::DeviceMirrorsListed);
-        let mirrors = state.observed().into_iter().map(|endpoint| {
-            Subscription::run_with(Source(endpoint), device_stream).map(Message::DeviceModelArrived)
+        let mirrors = state.observed().into_iter().flat_map(|endpoint| {
+            [
+                Subscription::run_with(Source(endpoint), device_stream)
+                    .map(Message::DeviceModelArrived),
+                device_activity::subscription(endpoint),
+            ]
         });
         Some(Subscription::batch(std::iter::once(listing).chain(mirrors)))
     }
@@ -225,6 +231,7 @@ impl Cagents {
             Ok(endpoints) => {
                 self.device_mirrors.endpoints = Some(endpoints);
                 self.forget_unobserved_copies();
+                self.sync_elsewhere();
             }
             Err(error) => {
                 tracing::debug!(%error, "the saved devices could not be read to observe them");
@@ -238,13 +245,34 @@ impl Cagents {
         self.device_mirrors
             .copies
             .retain(|endpoint, _| observed.contains(endpoint));
+        self.device_mirrors
+            .activity
+            .retain(|endpoint, _| observed.contains(endpoint));
+    }
+
+    /// A device said what its agents are doing, or stopped answering.
+    pub(super) fn device_activity_arrived(&mut self, arrived: device_activity::Arrived) {
+        let device_activity::Arrived { endpoint, told } = arrived;
+        if !self.watches_devices() || !self.device_mirrors.observed().contains(&endpoint) {
+            return;
+        }
+        self.device_mirrors
+            .activity
+            .entry(endpoint)
+            .or_default()
+            .hear(told);
+        self.sync_elsewhere_state(Some(endpoint));
+    }
+
+    /// What the agents on `endpoint`'s device were last heard doing.
+    pub(super) fn device_activity(
+        &self,
+        endpoint: DeviceEndpoint,
+    ) -> Option<&device_activity::Activity> {
+        self.device_mirrors.activity.get(&endpoint)
     }
 
     /// The registry of `endpoint`'s device, as this window last observed it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "device layouts read it next (#5592)")
-    )]
     pub(super) fn device_registry(&self, endpoint: DeviceEndpoint) -> Option<&WorkspaceModel> {
         if !self.watches_devices() || !self.device_mirrors.observed().contains(&endpoint) {
             return None;
@@ -260,6 +288,8 @@ impl Cagents {
         // the primary's, and one the window stopped showing, keeps nothing.
         if !self.watches_devices() || !self.device_mirrors.observed().contains(&endpoint) {
             self.device_mirrors.copies.remove(&endpoint);
+            self.device_mirrors.activity.remove(&endpoint);
+            self.relist_elsewhere(|_| false);
             for update in updates {
                 answer_publisher(&update, None);
             }
@@ -280,6 +310,7 @@ impl Cagents {
         // Answering showed whose daemon this is: if it is one the window
         // already observes, stop observing it twice.
         self.forget_unobserved_copies();
+        self.relist_elsewhere(|one| changed && one == endpoint);
         Task::none()
     }
 }

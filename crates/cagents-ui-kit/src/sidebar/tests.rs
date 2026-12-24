@@ -10983,6 +10983,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     data_state: data_state.clone(),
                     projects: projects.into(),
                     unavailable_projects: SharedRevisioned::default(),
+                    elsewhere: SharedRevisioned::default(),
                     project_ranks: SharedRevisioned::default(),
                     source_control: None,
                     external_editors: SharedRevisioned::default(),
@@ -21205,4 +21206,49 @@ fn attention_decisions_bar_shows_count_refresh_and_holds_height_under_hover() {
         "{:?}",
         names(&state)
     );
+}
+
+/// A row for another computer's channel says which computer it is on, says
+/// why it is dimmed while that computer is away, and offers nothing under a
+/// dialog. Without any, the list is as it was.
+#[test]
+fn another_computers_rows_name_their_computer() {
+    let renderer = headless_renderer();
+    let state = SidebarState::default();
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let alone = accessible_names(&renderer, project_list(&model, &state, false, false));
+    let mut elsewhere = ElsewhereProject {
+        device: "studio".into(),
+        target: "studio".into(),
+        repository: "/home/user/cagents".into(),
+        name: "cagents".into(),
+        channels: vec![ElsewhereChannel {
+            id: ChannelId::new(),
+            title: "fix the build".into(),
+            open: true,
+            attention: AttentionSummary::card(Some(ActivityState::Question), false, None),
+        }],
+        away: None,
+    };
+    model.elsewhere = vec![Arc::new(elsewhere.clone())].into();
+    let names = accessible_names(&renderer, project_list(&model, &state, false, false));
+    assert_eq!(names[..alone.len()], alone[..], "after this window's own");
+    let named = |names: &[String], start: &str| {
+        names
+            .iter()
+            .find(|name| name.starts_with(start))
+            .cloned()
+            .unwrap_or_else(|| panic!("{start} in {names:?}"))
+    };
+    named(&names, "Collapse project cagents on studio, 1 channel");
+    let asks = "waiting for your answer";
+    assert!(named(&names, "Channel fix the build on studio").contains(asks));
+
+    elsewhere.away = Some("studio isn’t answering.".into());
+    model.elsewhere = vec![Arc::new(elsewhere)].into();
+    for compact in [false, true] {
+        let names = accessible_names(&renderer, project_list(&model, &state, compact, false));
+        let row = named(&names, "Channel fix the build on studio");
+        assert!(row.contains("isn’t answering") && !row.contains(asks));
+    }
 }

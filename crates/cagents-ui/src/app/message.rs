@@ -524,6 +524,12 @@ pub enum Message {
         notice: uuid::Uuid,
         token: Option<String>,
     },
+    /// Another window sent the person here for one of this one's channels.
+    ActivateChannel {
+        channel: ChannelId,
+        token: Option<String>,
+    },
+    ChannelActivationExpired(u64),
     OpenBrowserFromPage(Url),
     /// Opens what the page in pane `opener` asked for beside it: the window
     /// it has open at that address, or a pane that opens the address afresh.
@@ -854,6 +860,15 @@ pub enum Message {
     DeviceMirrorsListed(Result<Vec<crate::device::DeviceEndpoint>, String>),
     /// A run of another device's shared model updates.
     DeviceModelArrived(device_mirrors::Arrived),
+    /// What another device's agents are doing changed (#5592).
+    DeviceActivityArrived(device_activity::Arrived),
+    /// The window of the computer a row is on opened, or couldn't.
+    ElsewhereOpened(elsewhere_ui::Opened),
+    /// That window was asked to show the row's channel, or couldn't be.
+    ElsewhereShown {
+        device: String,
+        shown: Result<(), String>,
+    },
     /// This computer woke after sleeping this long (see `computer_wake`).
     ComputerWoke(std::time::Duration),
     /// The desktop's text-cursor blink and reduced-motion preferences.

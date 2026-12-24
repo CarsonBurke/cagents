@@ -1786,8 +1786,7 @@ fn committed_exit_stops_accepting_activations() {
         activations
             .send_blocking(instance::UiActivation {
                 token: None,
-                session: None,
-                notice: None,
+                place: None,
                 update: None,
             })
             .is_err()
@@ -16337,6 +16336,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         attention_focus_epoch: 0,
         daemon_health_ui: daemon_health_ui::State::default(),
         device_mirrors: Default::default(),
+        elsewhere_ui: Default::default(),
         session: None,
         save_health: None,
         session_recovery: session_recovery::State::default(),

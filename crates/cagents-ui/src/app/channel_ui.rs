@@ -1408,6 +1408,7 @@ impl Cagents {
         intent: TerminalStartIntent,
         change: DurableChange,
     ) -> Task<Message> {
+        self.stop_awaiting_channel();
         let scope = self.show_channel(id, change);
         if self.durable.active_channel != Some(id) {
             return scope;

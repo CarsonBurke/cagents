@@ -2200,6 +2200,16 @@ impl Cagents {
                 ])
             }
             Message::ActivateNotice { notice, token } => self.open_device_notice(notice, token),
+            Message::ActivateChannel { channel, token } => {
+                Task::batch([
+                    self.await_channel(channel),
+                    self.activate_main_window(token),
+                ])
+            }
+            Message::ChannelActivationExpired(generation) => {
+                self.channel_activation_expired(generation);
+                Task::none()
+            }
             Message::OpenBrowserFromPage(url) => self.add_browser(url),
             #[cfg(target_os = "linux")]
             Message::OpenPageWindow {
@@ -3274,6 +3284,15 @@ impl Cagents {
                 Task::none()
             }
             Message::DeviceModelArrived(arrived) => self.device_model_arrived(arrived),
+            Message::DeviceActivityArrived(arrived) => {
+                self.device_activity_arrived(arrived);
+                Task::none()
+            }
+            Message::ElsewhereOpened(opened) => self.elsewhere_opened(opened),
+            Message::ElsewhereShown { device, shown } => {
+                self.elsewhere_shown(&device, shown);
+                Task::none()
+            }
             Message::DaemonHealth(health) => {
                 // A daemon that went away or speaks another protocol may have
                 // been replaced by an install, which is when a stale window
@@ -3762,7 +3781,15 @@ impl Cagents {
             self.notification_ui.scope_changed();
         }
         projection_stage!("pull_request_labels", self.sync_pull_request_labels());
-        let activation = self.retry_notification_activation();
+        // Turning the experiment off takes the rows with it, however it was
+        // turned off.
+        if !self.sidebar_model.elsewhere.is_empty() && !self.watches_devices() {
+            self.sync_elsewhere();
+        }
+        let activation = Task::batch([
+            self.retry_notification_activation(),
+            self.show_awaited_channel(),
+        ]);
         let visibility = projection_stage!("visible_attention", self.sync_visible_attention());
         projection_stage!("notification_presence", self.sync_notification_presence());
         let keyboard = self.settle_owed_keyboard();

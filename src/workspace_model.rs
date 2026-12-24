@@ -737,8 +737,9 @@ impl WorkspaceModel {
             .unwrap_or_default();
         // A saved channel that was deleted or became internal since shows
         // nowhere.
+        let listed: std::collections::HashSet<_> = fallback.iter().collect();
         order.retain(|item| match item {
-            NavigationItem::Channel(_) => fallback.contains(item),
+            NavigationItem::Channel(_) => listed.contains(item),
             NavigationItem::Worktree(_) => true,
         });
         merge_navigation_fallback(&mut order, &fallback);
@@ -748,10 +749,14 @@ impl WorkspaceModel {
     /// A project's channels in the order its sidebar lists them; see
     /// [`Self::sidebar_navigation`].
     pub fn sidebar_channels(&self, repository: &Path) -> Vec<&ModelChannel> {
+        let channels: std::collections::HashMap<_, _> = self
+            .project_channels(repository)
+            .map(|channel| (channel.id, channel))
+            .collect();
         self.sidebar_navigation(repository)
             .into_iter()
             .filter_map(|item| match item {
-                NavigationItem::Channel(id) => self.channel(id),
+                NavigationItem::Channel(id) => channels.get(&id).copied(),
                 NavigationItem::Worktree(_) => None,
             })
             .collect()

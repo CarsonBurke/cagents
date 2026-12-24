@@ -2123,10 +2123,19 @@ impl ApplicationLease {
 #[derive(Debug, Clone)]
 pub struct UiActivation {
     pub token: Option<String>,
-    pub session: Option<crate::model::TerminalId>,
-    /// A clicked notice of the device this window works with.
-    pub notice: Option<uuid::Uuid>,
+    /// What to show in it, when the caller named something.
+    pub place: Option<UiPlace>,
     pub update: Option<UiUpdateRequest>,
+}
+
+/// Something in a window that another window can send the person to.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiPlace {
+    Session(crate::model::TerminalId),
+    Channel(crate::model::ChannelId),
+    /// A clicked notice of the device this window works with.
+    Notice(uuid::Uuid),
 }
 
 #[cfg(feature = "ui")]
@@ -2277,22 +2286,50 @@ pub fn activate_window_session(
     session: crate::model::TerminalId,
     token: Option<&str>,
 ) -> io::Result<bool> {
-    activate_window_session_in(&runtime_directory()?, slot, session, token)
-}
-
-fn activate_window_session_in(
-    runtime: &Path,
-    slot: &str,
-    session: crate::model::TerminalId,
-    token: Option<&str>,
-) -> io::Result<bool> {
-    validate_window_slot(slot)?;
-    request_activation(
-        runtime,
-        slot_socket_name(slot),
+    activate_window_place_in(
+        &runtime_directory()?,
+        slot,
         &format!("session {session}"),
         token,
     )
+}
+
+/// Asks the window to show this channel, as [`activate_window_session`] asks
+/// for a session. Channel IDs are unique across computers, so a window of
+/// another one finds nothing to show. `None` when no window takes requests
+/// there, and `Some(false)` when it is one from before this request.
+#[cfg(feature = "ui")]
+pub fn activate_window_channel(
+    slot: &str,
+    channel: crate::model::ChannelId,
+    token: Option<&str>,
+) -> io::Result<Option<bool>> {
+    ask_window_for_place(
+        &runtime_directory()?,
+        slot,
+        &format!("channel {channel}"),
+        token,
+    )
+}
+
+fn activate_window_place_in(
+    runtime: &Path,
+    slot: &str,
+    place: &str,
+    token: Option<&str>,
+) -> io::Result<bool> {
+    Ok(ask_window_for_place(runtime, slot, place, token)? == Some(true))
+}
+
+/// Whether the window at `slot` accepted, or `None` when none answers there.
+fn ask_window_for_place(
+    runtime: &Path,
+    slot: &str,
+    place: &str,
+    token: Option<&str>,
+) -> io::Result<Option<bool>> {
+    validate_window_slot(slot)?;
+    request_activation(runtime, slot_socket_name(slot), place, token)
 }
 
 /// Asks a device's window to open what one of the device's notices is about.
@@ -2303,19 +2340,9 @@ pub fn activate_window_notice(
     notice: uuid::Uuid,
     token: Option<&str>,
 ) -> io::Result<bool> {
-    activate_window_notice_in(&runtime_directory()?, slot, notice, token)
-}
-
-fn activate_window_notice_in(
-    runtime: &Path,
-    slot: &str,
-    notice: uuid::Uuid,
-    token: Option<&str>,
-) -> io::Result<bool> {
-    validate_window_slot(slot)?;
-    request_activation(
-        runtime,
-        slot_socket_name(slot),
+    activate_window_place_in(
+        &runtime_directory()?,
+        slot,
         &format!("notice {notice}"),
         token,
     )
@@ -2511,17 +2538,17 @@ fn activate_socket_with_token(
     socket: String,
     token: Option<&str>,
 ) -> io::Result<bool> {
-    request_activation(runtime_directory, socket, "activate", token)
+    Ok(request_activation(runtime_directory, socket, "activate", token)? == Some(true))
 }
 
-/// Sends one activation line and waits for the window to take it. `false`
+/// Sends one activation line and says whether the window took it, or `None`
 /// when no window is listening.
 fn request_activation(
     runtime_directory: &Path,
     socket: String,
     request: &str,
     token: Option<&str>,
-) -> io::Result<bool> {
+) -> io::Result<Option<bool>> {
     require_owned_runtime_directory(runtime_directory)?;
     let socket_path = runtime_directory.join(socket);
     let mut stream = match connect_activation_socket(&socket_path) {
@@ -2532,7 +2559,7 @@ fn request_activation(
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
-            return Ok(false);
+            return Ok(None);
         }
         Err(error) => return Err(error),
     };
@@ -2542,7 +2569,7 @@ fn request_activation(
         Some(token) => writeln!(stream, "{request} {token}")?,
         None => writeln!(stream, "{request}")?,
     }
-    Ok(read_capped_line(&stream)? == "ok")
+    Ok(Some(read_capped_line(&stream)? == "ok"))
 }
 
 /// Connects to a window's activation socket. Its full path can exceed a Unix
@@ -2672,8 +2699,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                 if events
                     .send_blocking(UiActivation {
                         token,
-                        session: None,
-                        notice: None,
+                        place: None,
                         update: None,
                     })
                     .is_err()
@@ -2683,27 +2709,11 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                 }
                 let _ = writeln!(&stream, "ok");
             }
-            Ok(ActivationRequest::Session(session, token)) => {
+            Ok(ActivationRequest::Show(place, token)) => {
                 if events
                     .send_blocking(UiActivation {
                         token,
-                        session: Some(session),
-                        notice: None,
-                        update: None,
-                    })
-                    .is_err()
-                {
-                    let _ = writeln!(&stream, "error: window is no longer accepting activations");
-                    break;
-                }
-                let _ = writeln!(&stream, "ok");
-            }
-            Ok(ActivationRequest::Notice(notice, token)) => {
-                if events
-                    .send_blocking(UiActivation {
-                        token,
-                        session: None,
-                        notice: Some(notice),
+                        place: Some(place),
                         update: None,
                     })
                     .is_err()
@@ -2718,8 +2728,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                 if events
                     .send_blocking(UiActivation {
                         token: None,
-                        session: None,
-                        notice: None,
+                        place: None,
                         update: Some(UiUpdateRequest { action, response }),
                     })
                     .is_err()
@@ -2757,8 +2766,7 @@ fn recheck_cutover_ready(
             if events
                 .try_send(UiActivation {
                     token: None,
-                    session: None,
-                    notice: None,
+                    place: None,
                     update: Some(UiUpdateRequest {
                         action: UiUpdateAction::Recheck(job),
                         response,
@@ -2889,8 +2897,7 @@ fn wait_for_cutover_window(
 #[cfg(feature = "ui")]
 enum ActivationRequest {
     Activate(Option<String>),
-    Session(crate::model::TerminalId, Option<String>),
-    Notice(uuid::Uuid, Option<String>),
+    Show(UiPlace, Option<String>),
     Shutdown,
     UpdateReady,
     Update(UiUpdateAction),
@@ -2954,9 +2961,11 @@ fn parse_activation_request(line: &str) -> io::Result<ActivationRequest> {
         None if line == "update-cancel" => Ok(ActivationRequest::Update(UiUpdateAction::Cancel)),
         None if line == "update-commit" => Ok(ActivationRequest::Update(UiUpdateAction::Commit)),
         Some(("session", identity)) => activation_identity(identity)
-            .map(|(session, token)| ActivationRequest::Session(session, token)),
+            .map(|(id, token)| ActivationRequest::Show(UiPlace::Session(id), token)),
+        Some(("channel", identity)) => activation_identity(identity)
+            .map(|(id, token)| ActivationRequest::Show(UiPlace::Channel(id), token)),
         Some(("notice", identity)) => activation_identity(identity)
-            .map(|(notice, token)| ActivationRequest::Notice(notice, token)),
+            .map(|(id, token)| ActivationRequest::Show(UiPlace::Notice(id), token)),
         Some(("activate", token)) if !token.is_empty() => {
             Ok(ActivationRequest::Activate(Some(token.to_owned())))
         }
@@ -3487,9 +3496,7 @@ mod startup_update_tests {
         assert!(activate_window_at_with_token(runtime.path(), PRIMARY_WINDOW, None).unwrap());
         let activation = receiver.recv_blocking().unwrap();
         assert!(
-            activation.update.is_none()
-                && activation.session.is_none()
-                && activation.token.is_none()
+            activation.update.is_none() && activation.place.is_none() && activation.token.is_none()
         );
         assert!(
             private_lock_is_held(
