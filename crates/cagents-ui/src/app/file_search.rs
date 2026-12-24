@@ -653,7 +653,11 @@ mod tests {
         assert_eq!(app.workspace.order().count(), 3);
         assert_eq!(text(&app, preview).as_deref(), Some("first\nT two\n"));
         let notice = &app.notices.recent().next().unwrap().notice;
-        assert!(notice.text.contains("two.txt changed"), "{}", notice.text);
+        assert!(
+            notice.message.contains("two.txt changed"),
+            "{}",
+            notice.text
+        );
         assert_eq!(
             std::fs::read_to_string(root.join("two.txt")).unwrap(),
             "first\ntide two\n"
