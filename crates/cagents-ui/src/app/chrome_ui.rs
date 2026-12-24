@@ -3036,16 +3036,13 @@ impl Cagents {
                 .into(),
             Some(TabMark::Own) | None => match attention.state().filter(|_| compact) {
                 Some(state) => {
-                    trailing_attention =
-                        attention
-                            .failure()
-                            .filter(|_| state.waits_on_user())
-                            .map(|_| {
-                                sidebar::attention_mark(
-                                    AttentionState::Failed,
-                                    design::ROW_ICON_SIZE,
-                                )
-                            });
+                    let failed_too = state.waits_on_user() && attention.failure().is_some();
+                    trailing_attention = failed_too.then(|| {
+                        sidebar::attention_mark(
+                            crate::sidebar::AttentionState::Failed,
+                            design::ROW_ICON_SIZE,
+                        )
+                    });
                     sidebar::attention_mark(state, design::ROW_ICON_SIZE)
                 }
                 None => self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into(),
