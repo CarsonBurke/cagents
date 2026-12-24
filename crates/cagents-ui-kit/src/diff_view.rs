@@ -1519,6 +1519,13 @@ pub fn build_document_diff(
     Some(model)
 }
 
+/// The lines of two short texts compared, without syntax colors or widths,
+/// for a surface that wraps them as prose.
+pub fn compare_text(before: &str, after: &str) -> DiffModel {
+    build_diff_rows(&before.into(), &after.into(), &CancellationToken::new())
+        .unwrap_or_else(|_| unreachable!("a fresh token is never cancelled"))
+}
+
 #[inline]
 fn is_printable_ascii(text: &str) -> bool {
     text.bytes().all(|byte| (0x20..=0x7E).contains(&byte))
