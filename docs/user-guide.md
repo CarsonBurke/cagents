@@ -1967,9 +1967,14 @@ or run on the account whose usage resets soonest.
 **New command…** and **Manage commands** in the palette open the **Commands**
 view of the Automations pane. There you write a command's name, instructions
 and what it runs on, and choose its agents in order of preference, each
-with its own model, reasoning effort and permissions. **Automatic**
+with its own model, reasoning effort and permissions. The instructions can be
+plain words: the agent is also given the pull request or issue it runs on and
+what you typed for it. To place those yourself, as a slash command needs,
+write a name such as `{{pr.url}}` or `{{input}}`; the editor lists the ones a
+command can use. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead.
+A command's page lists its recent runs; press one to open its agent.
 Commands an agent asks to save wait under **Waiting for approval** until you
 approve or decline them.
 
