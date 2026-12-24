@@ -8405,7 +8405,7 @@ fn a_device_file_menu_offers_neither_this_computers_editors_nor_its_file_manager
     };
     model.external_editors.push(SidebarEditor {
         id: "code".into(),
-        name: "Open in Code".into(),
+        name: "Code".into(),
         icon: "code".into(),
     });
     let menus = FileMenus::of(&model);
@@ -8462,7 +8462,7 @@ fn the_main_checkout_offers_no_deletion() {
 fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
     let editors = [SidebarEditor {
         id: "code".into(),
-        name: "Open in Code".into(),
+        name: "Code".into(),
         icon: "code".into(),
     }];
     let worktree = Some(WorktreeId::from_uuid(Uuid::from_u128(2)));
@@ -8496,6 +8496,10 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
         );
     }
     assert!(local.contains(&("Show in file manager".into(), ProjectCommand::Reveal)));
+    assert!(local.contains(&(
+        "Open in Code".into(),
+        ProjectCommand::OpenEditor("code".into())
+    )));
     for github_ready in [false, true] {
         for row in [worktree, None] {
             let device = labels(row, github_ready, Some("amd"));

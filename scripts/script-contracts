@@ -203,7 +203,7 @@ JOBS = (
               sources=("scripts/check-lane-isolation", "scripts/lane_manifest.py", "mise.toml")),
         Suite("lane manifest", "tests/lane_manifest.py",
               sources=(*SENTINEL, "scripts/check-lane-isolation", "scripts/test-lib", "scripts/rust_modules.py",
-                       "scripts/rust-ci", "scripts/script_reads.py"),
+                       "scripts/rust-ci", "scripts/script_reads.py", "scripts/warm_target.py"),
               reads=(*MANIFESTS, ".github/workflows/rust.yml")),
         # Reads every script and Python test as text.
         Suite("script loader", "tests/script_loader.py", sources=LANDING, scans=("scripts/**", "tests/**")),
@@ -414,7 +414,7 @@ JOBS = (
                      "src/terminal/ipc/named.rs", "crates/cagents-host/src/host/client/older_clients.rs",
                      "tests/fixtures/protocol-contract/*", "tests/fixtures/wire-formats/**")),
         Suite("Rust lanes in CI", "tests/rust_ci.py",
-              sources=(*LANDING, "scripts/rust-ci", ".github/workflows/rust.yml", "scripts/cargo-lane")),
+              sources=(*LANDING, "scripts/rust-ci", "scripts/warm_target.py", ".github/workflows/rust.yml", "scripts/cargo-lane")),
         Suite("merge train", "tests/merge_train.py",
               sources=(*LANDING, "scripts/merge-train", "scripts/rust-ci", ".github/workflows/rust.yml",
                        "scripts/cargo-offload", "scripts/cargo_build_layout.py", "scripts/cargo_lease_timing.py",

@@ -747,6 +747,38 @@ fn the_composers_controls_reach_the_daemon_when_the_conversation_offers_them() {
 }
 
 #[test]
+fn a_paused_conversation_takes_what_an_idle_one_does() {
+    let paused = chat::Snapshot {
+        exited: true,
+        provider_parked: true,
+        ..idle()
+    };
+    let model = chat::Command::SetModel {
+        model: "haiku".into(),
+        reasoning: None,
+    };
+    assert_eq!(answerable(&paused, model.clone()).unwrap(), model);
+    let state = translate::conversation_state(&paused);
+    assert!(state.ready && !state.exited);
+    assert_eq!(state.activity, api::Activity::Idle);
+
+    // One that ended, or only shows its history, stays read-only.
+    for ended in [
+        chat::Snapshot {
+            provider_parked: false,
+            ..paused.clone()
+        },
+        chat::Snapshot {
+            read_only_reason: Some("Open elsewhere".into()),
+            ..paused
+        },
+    ] {
+        assert!(translate::conversation_state(&ended).exited);
+        refusal(&ended, model.clone());
+    }
+}
+
+#[test]
 fn a_control_the_provider_lacks_is_refused_before_the_daemon_sees_it() {
     use chat::Command;
     let lacking = chat::Snapshot {

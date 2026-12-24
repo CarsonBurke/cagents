@@ -6,8 +6,9 @@ use std::{
     process::{Command, Stdio},
 };
 
-use crate::model::ProjectKind;
+use crate::{git_requirement, model::ProjectKind};
 
+use cagents_repository::git_read;
 pub(crate) use cagents_repository::project_location::GIT_REPOSITORY_ENVIRONMENT;
 pub use cagents_repository::project_location::{GitDirectories, git_directories};
 
@@ -88,6 +89,12 @@ pub enum DiscoverError {
     RunGit {
         error: io::Error,
     },
+    /// The folder is a repository, and this computer has no Git to read it.
+    GitMissing,
+    /// Git can't read projects as cagents does; `version` as it says it.
+    GitTooOld {
+        version: String,
+    },
     InvalidGitPath(&'static str),
     ResolveGitDirectory {
         key: String,
@@ -115,6 +122,8 @@ impl std::fmt::Display for DiscoverError {
             }
             Self::NotADirectory { path } => write!(f, "`{}` is not a directory", path.display()),
             Self::RunGit { error } => write!(f, "could not run git: {error}"),
+            Self::GitMissing => f.write_str(git_requirement::missing()),
+            Self::GitTooOld { version } => f.write_str(&git_requirement::too_old(version)),
             Self::InvalidGitPath(message) => f.write_str(message),
             Self::ResolveGitDirectory { key, error } => {
                 write!(f, "could not resolve Git directory {key}: {error}")
@@ -165,20 +174,29 @@ fn discover_with_context(
         return Err(DiscoverError::NotADirectory { path: directory });
     }
     let mut command = Command::new("git");
+    command.args(git_read::locating(&directory));
     if !inherit_git_context {
-        command.args(["-c", "core.fsmonitor=false"]);
         for variable in GIT_REPOSITORY_ENVIRONMENT {
             command.env_remove(variable);
         }
     }
-    let output = command
+    let output = match command
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .env("LC_ALL", "C")
         .current_dir(&directory)
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| DiscoverError::RunGit { error })?;
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return without_git(directory, inherit_git_context);
+        }
+        Err(error) => return Err(DiscoverError::RunGit { error }),
+    };
     if output.status.success() {
+        if let Some(version) = git_requirement::outdated(Path::new("git")) {
+            return Err(DiscoverError::GitTooOld { version });
+        }
         let key = String::from_utf8(output.stdout).map_err(|_| {
             DiscoverError::InvalidGitPath("git reported a repository path that is not valid UTF-8")
         })?;
@@ -207,20 +225,38 @@ fn discover_with_context(
             && diagnostic.ends_with(
                 ")\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).",
             ));
+    if git_requirement::is_macos_stand_in(diagnostic) {
+        return without_git(directory, inherit_git_context);
+    }
     if missing && !has_git_metadata(&directory, inherit_git_context)? {
-        // Verify that the selected folder is readable as well as searchable.
-        fs::read_dir(&directory).map_err(|error| DiscoverError::ReadFolder {
-            path: directory.clone(),
-            error,
-        })?;
-        return Ok(ProjectLocation {
-            key: directory,
-            kind: ProjectKind::Folder,
-        });
+        return plain_folder(directory);
     }
     Err(DiscoverError::GitDiscoveryFailed {
         directory,
         diagnostic: diagnostic.to_owned(),
+    })
+}
+
+/// A plain folder needs no Git, so it opens on a computer that has none.
+fn without_git(
+    directory: PathBuf,
+    inherit_git_context: bool,
+) -> Result<ProjectLocation, DiscoverError> {
+    if has_git_metadata(&directory, inherit_git_context)? {
+        return Err(DiscoverError::GitMissing);
+    }
+    plain_folder(directory)
+}
+
+fn plain_folder(directory: PathBuf) -> Result<ProjectLocation, DiscoverError> {
+    // Verify that the selected folder is readable as well as searchable.
+    fs::read_dir(&directory).map_err(|error| DiscoverError::ReadFolder {
+        path: directory.clone(),
+        error,
+    })?;
+    Ok(ProjectLocation {
+        key: directory,
+        kind: ProjectKind::Folder,
     })
 }
 
@@ -345,21 +381,20 @@ pub fn primary_git_checkout(
     let is_primary = |directories: &GitDirectories| {
         directories.private == repository && directories.common == repository
     };
-    let mut command = CommandSpec::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "rev-parse",
-            "--path-format=absolute",
-            "--show-toplevel",
-        ])
-        .output_limits(64 * 1024, 64 * 1024);
+    let mut command = CommandSpec::new("git").output_limits(64 * 1024, 64 * 1024);
     for variable in GIT_REPOSITORY_ENVIRONMENT {
         command = command.env_remove(variable);
     }
     let verified_root = |from: &Path| {
         let output = SystemProcessExecutor
-            .execute(&command.clone().cwd(from), cancellation)
+            .execute(
+                &command
+                    .clone()
+                    .cwd(from)
+                    .args(git_read::locating(from))
+                    .args(["rev-parse", "--path-format=absolute", "--show-toplevel"]),
+                cancellation,
+            )
             .ok()?;
         if !output.success {
             return None;
@@ -506,6 +541,95 @@ mod tests {
                 .env("GIT_DIR", root.join("ambient/.git"))
                 .env("GIT_WORK_TREE", root.join("ambient")),
         ));
+    }
+
+    /// Git's own trace shows the settings of each way to locate a repository,
+    /// and each still locates a linked worktree and a bare project.
+    #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
+    #[test]
+    fn locating_a_repository_only_reads_it() {
+        const FIXTURE: &str = "CAGENTS_PROJECT_LOCATION_SETTINGS_FIXTURE";
+        if let Some(root) = std::env::var_os(FIXTURE).map(PathBuf::from) {
+            let (linked, project) = (root.join("linked"), root.join("project.git"));
+            for directory in [&linked, &project] {
+                assert_eq!(discover(directory).unwrap().key, project);
+                assert_eq!(discover_checkout(directory).unwrap().key, project);
+                assert_eq!(crate::control::repository_key(directory).unwrap(), project);
+                assert_eq!(
+                    crate::git_lock::common_dir(directory, &CancellationToken::new()).unwrap(),
+                    project
+                );
+            }
+            // A bare project has no primary checkout to find.
+            assert_eq!(
+                primary_git_checkout(&linked, &project, &CancellationToken::new()),
+                None
+            );
+            assert_eq!(
+                crate::linear::context::resolve_at(&linked)
+                    .unwrap_err()
+                    .kind,
+                "linear_issue_required"
+            );
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let project = root.join("project.git");
+        git(
+            &root,
+            &["init", "--quiet", "--bare", "--template=", "project.git"].map(AsRef::as_ref),
+        );
+        // Written into the bare project without a checkout to commit from.
+        let made = |arguments: &[&str]| {
+            let output = execute_fixture(
+                fixture_command("git")
+                    .args([
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.test",
+                    ])
+                    .args(arguments.iter().copied())
+                    .cwd(&project),
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let tree = made(&["mktree"]);
+        let commit = made(&["commit-tree", "-m", "initial", &tree]);
+        made(&[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "topic",
+            "../linked",
+            &commit,
+        ]);
+        let trace = root.join("trace");
+        assert!(isolated_git_case_with(
+            concat!(module_path!(), "::locating_a_repository_only_reads_it"),
+            |command| command
+                .env(FIXTURE, root.as_os_str())
+                .env("GIT_TRACE2_EVENT", trace.as_os_str()),
+        ));
+        let started = fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
+            .filter(|event| event["event"] == "start")
+            .map(|event| event["argv"].to_string())
+            // Asking Git for its version opens no repository.
+            .filter(|arguments| arguments != r#"["git","version"]"#)
+            .collect::<Vec<_>>();
+        assert!(started.len() >= 10, "{started:#?}");
+        for arguments in started {
+            assert!(
+                arguments.contains("\"core.fsmonitor=false\""),
+                "{arguments}"
+            );
+            assert!(arguments.contains("\"safe.bareRepository="), "{arguments}");
+        }
     }
 
     #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
@@ -745,6 +869,57 @@ mod tests {
         }
         assert_eq!(discover(&main).unwrap().key, main.join(".git"));
         assert_eq!(discover(&bare).unwrap().key, bare);
+    }
+
+    #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
+    #[test]
+    fn a_missing_or_old_git_is_named_with_what_to_do() {
+        const FIXTURE: &str = "CAGENTS_PROJECT_LOCATION_NO_GIT_FIXTURE";
+        if let Some(root) = std::env::var_os(FIXTURE).map(PathBuf::from) {
+            // Without Git, a plain folder still opens and a repository says why not.
+            assert_eq!(
+                discover_checkout(&root.join("folder")).unwrap(),
+                ProjectLocation {
+                    key: root.join("folder"),
+                    kind: ProjectKind::Folder,
+                }
+            );
+            let error = discover_checkout(&root.join("repository")).unwrap_err();
+            assert!(matches!(error, DiscoverError::GitMissing), "{error}");
+            // The directory is on the search path, so this is what Git is now.
+            use std::os::unix::fs::PermissionsExt;
+            let git = root.join("bin/git");
+            fs::write(
+                &git,
+                format!(
+                    "#!/bin/sh\ncase $* in version) echo 'git version 2.34.1' ;; *) echo '{}' ;; esac\n",
+                    root.join("repository/.git").display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+            let error = discover_checkout(&root.join("repository")).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                crate::git_requirement::too_old("git version 2.34.1")
+            );
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        for directory in ["bin", "folder", "repository/.git"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        fs::write(root.join("repository/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(isolated_git_case_with(
+            concat!(
+                module_path!(),
+                "::a_missing_or_old_git_is_named_with_what_to_do"
+            ),
+            |command| command
+                .env(FIXTURE, root.as_os_str())
+                .env("PATH", root.join("bin")),
+        ));
     }
 
     #[test]

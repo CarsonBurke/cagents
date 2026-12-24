@@ -483,13 +483,19 @@ one's changed files with their GitHub **viewed** marks under a header that shows
 progress and links to GitHub. To open one that has merged or closed, search for
 its number, such as `#123`, and choose **Open #123**.
 
-A pull request opens on its description. Its start is shown whole, and each
-section below as one line, the heading and the first sentence, which opens in
-place when you press it. **Expand all sections**, above the description, opens
+A pull request opens on its description. Its start is shown whole, and so is a
+section of a few lines of text. A longer one is a single line, the heading and the first
+sentence, which opens in place when you press it. **Expand all sections**, above the description, opens
 them all, and descriptions you read later start the way you left it. Choosing a
 file shows its diff instead; **Description**, above the files, leads back.
 Pictures are links, and a description with parts written in HTML, which aren't
 shown, says so and links to GitHub.
+
+The box beneath a description takes a comment, or what an agent should do. Once
+the pull request has loaded, typing while the pane is focused goes into it, so
+nothing needs pressing first. **Ask an
+agent** puts the text in a chat, where you send it, and **Comment on GitHub**
+posts it.
 
 A pull request pane stays in the worktree or channel where you opened it.
 Worktree discovery and background GitHub refreshes update metadata without
@@ -1385,9 +1391,10 @@ overlapping deadline is skipped rather than queued behind it.
 You get a notification on this computer when a scheduled run is skipped, whether
 cagents could not start it in time or the run before it hadn't finished. It opens
 the automation, whose history says which, and where **Run now** makes up for it.
-There is at most one a day for each automation; its history lists every skipped
-run. A precheck that says no is not a skipped run in this sense, and sends
-nothing.
+A scheduled run that fails before its agent starts, as when its first command
+times out, is told of the same way. There is at most one a day for each
+automation; its history lists every such run. A precheck that says no is not a
+skipped run in this sense, and sends nothing.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory with a bounded timeout.
@@ -1676,11 +1683,17 @@ Each merge starts an automation once, and only a merge from after you turned it
 on counts, so turning one on doesn't start it on worktrees that merged before.
 A merge that arrives while its last run is still going waits for that run to
 finish. With no window open, cagents reads pull requests less often, so a run
-may start up to about ten minutes after the merge. A run that fails to launch,
-for example because its account was removed, still counts as the merge's run:
-its history shows the failure. Like one that answers prompts, it can't be run by hand, and only you can
-set one up. One that covers every project runs in an open project and reaches
-other projects' worktrees by their paths.
+may start up to about ten minutes after the merge. When it stops by itself, for
+example because its account was removed or a run was cut off, it catches up once
+you enable it again: with the merges since then, and with the one it stopped at
+if nothing had been sent for it, unless its first command was cut off, since
+what that did is unknown. Pause it yourself, or move one that counts only its
+own project's merges to another project, and it listens from when you next enable
+it. A merge whose run couldn't start and
+didn't stop the automation isn't tried again; its history says why. Like one that
+answers prompts, it can't be run by hand, and only you can set one up. One that
+covers every project runs in an open project and reaches other projects'
+worktrees by their paths.
 
 ### Automations that work through the steward queue
 
@@ -1785,7 +1798,7 @@ or run on the account whose usage resets soonest.
 
 **New command…** and **Manage commands** in the palette open the **Commands**
 view of the Automations pane. There you write a command's name, instructions
-and what it runs on, and choose its providers in order of preference, each
+and what it runs on, and choose its agents in order of preference, each
 with its own model, reasoning effort and permissions. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead.
@@ -1965,7 +1978,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   the affected text. They stay visible while you edit and follow inserted or
   removed lines until the server publishes a new set. **F8** / **Shift+F8**
   move to the next or previous diagnostic and show its message; the command
-  palette offers the same actions. **Ctrl+Space** requests completion; arrow keys choose a
+  palette offers the same actions. **Ctrl+Space** requests completion, on a Mac too
+  unless macOS uses it to switch input sources; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
 - **Alt+Left**, or the mouse's back button, returns to where you were before a
@@ -2080,7 +2094,8 @@ conversation from disk. Missing ownership evidence within the same boot keeps
 the conversation available and explains the refusal without starting a writer.
 
 A Claude or Codex chat that isn't connected, as after the computer restarts,
-still shows its saved conversation. Send a message to continue it: the chat
+still shows its saved conversation, as does one you open once its agent has
+ended, such as a finished automation run. Send a message to continue it: the chat
 connects first, then the message goes, once. If it can't connect, the message
 stays in the composer and a card says why. Conversations with other agents
 appear once they connect.

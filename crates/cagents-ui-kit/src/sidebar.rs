@@ -1862,6 +1862,14 @@ pub struct SidebarEditor {
     pub icon: String,
 }
 
+impl SidebarEditor {
+    /// How a menu offers the editor among other commands, where its name
+    /// alone wouldn't say what choosing it does.
+    pub fn open_label(&self) -> String {
+        format!("Open in {}", self.name)
+    }
+}
+
 /// Worktree presentation data derived from a worktree record and its optional
 /// status snapshot. A missing status is represented rather than guessed.
 #[derive(Debug, Clone, PartialEq, Eq)]
