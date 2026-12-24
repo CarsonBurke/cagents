@@ -900,6 +900,9 @@ impl Cagents {
             if let Some(task) = self.return_to_review_row() {
                 return (task, Projection::Full);
             }
+            if let Some(task) = self.return_to_file_search() {
+                return (task, Projection::Full);
+            }
         }
         if let Some(backwards) = is_tab_press(&event)
             && self.dialogs.dirty_repository_close.is_some()
@@ -1108,7 +1111,7 @@ impl Cagents {
     /// goes into the box beneath, which answers it. A space alone begins
     /// nothing.
     pub(super) fn type_into_answer(&mut self, event: &keyboard::Event) -> Option<Task<Message>> {
-        let text = typed(event).filter(|text| !text.trim().is_empty())?;
+        let text = typed(event)?;
         let card = self.workspace.focused()?;
         if !self.card_holds_keyboard(card) {
             return None;
@@ -1117,6 +1120,11 @@ impl Cagents {
             return None;
         };
         let answer = pane.review.answer_id()?.clone();
+        // One typed right after a word, before the box has the keyboard, is
+        // part of it.
+        if text.trim().is_empty() && pane.review.answer_is_empty() {
+            return None;
+        }
         let mut tasks: Vec<Task<Message>> = text
             .chars()
             .map(|character| {

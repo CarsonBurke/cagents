@@ -4826,7 +4826,7 @@ impl Runtime {
         }
         // Observe any replacement already published by the client before
         // validating the worker lineage; provider and UI events may interleave.
-        self.refresh();
+        self.refresh_if_published();
         let Some(prepared) = self.preparation.accept(target, id, run, ready) else {
             return;
         };

@@ -1351,7 +1351,6 @@ dependencies = [
  "crossbeam-channel",
  "directories",
  "foldhash 0.2.0",
- "glob",
  "iced",
  "iced_accessibility",
  "image",

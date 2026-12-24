@@ -4859,6 +4859,21 @@ fn a_row_without_focus_pointer_or_menu_leaves_keys_alone() {
     }
     assert_eq!(walks(), before, "an idle row walked its controls for a key");
 
+    // Nor does a shortcut, which moves focus to no control of a row's.
+    let mut shortcut = press(
+        keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+        keyboard::key::Code::ArrowDown,
+    );
+    if let Event::Keyboard(keyboard::Event::KeyPressed { modifiers, .. }) = &mut shortcut {
+        *modifiers = keyboard::Modifiers::ALT;
+    }
+    dispatch(&mut element, &mut tree, shortcut, away);
+    assert_eq!(
+        walks(),
+        before,
+        "an idle row walked its controls for Alt+Down"
+    );
+
     // A key that moves focus still reaches its controls: the tooltip of the
     // one it moves focus to watches for it, to open for a key's focus.
     let down = press(
@@ -7650,6 +7665,7 @@ fn a_comparisons_row_takes_the_keyboard_back_in_view() {
         key: main_key(),
         scope: ChangeTreeScope::Area(ChangeArea::Unstaged),
         path: repo_path("src"),
+        innermost: repo_path("src"),
     });
     let kind = |path: &str| back(&state, &panel, &unstaged, path).map(|row| row.mark.kind);
     assert_eq!(kind(&names[30]), Some(crate::interaction::RowKind::Folder));
@@ -16824,6 +16840,49 @@ fn branch_only_changes_keep_historical_paths_and_accent() {
 }
 
 #[test]
+fn a_folded_folder_stays_folded_as_its_neighbours_leave_and_return() {
+    let rows =
+        |paths: &[&str]| change_rows(&paths.iter().map(|path| repo_path(path)).collect::<Vec<_>>());
+    let shown = |rows: &[FileRow], folded: &BTreeSet<RepoPath>| {
+        visible_change_rows(rows, Some(folded), false)
+            .0
+            .iter()
+            .map(|row| row.innermost.display().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let toggle = |row: &FileRow, folded: &mut BTreeSet<RepoPath>| {
+        toggle_folded(folded, &row.path, &row.innermost);
+    };
+    let both = rows(&["crates/a/src/lib.rs", "crates/b/x.rs"]);
+    let one = rows(&["crates/a/src/lib.rs"]);
+
+    // The folder above both.
+    let mut folded = BTreeSet::new();
+    toggle(&both[0], &mut folded);
+    assert_eq!(shown(&both, &folded), ["crates"]);
+    assert_eq!(shown(&one, &folded), ["crates/a/src"]);
+
+    // One of the two, which then shares the row above it, and the other way
+    // around: what comes back beside it shows.
+    let mut within = BTreeSet::new();
+    toggle(&both[1], &mut within);
+    let mut joined = BTreeSet::new();
+    toggle(&one[0], &mut joined);
+    for folded in [&within, &joined] {
+        assert_eq!(shown(&one, folded), ["crates/a/src"]);
+        assert_eq!(
+            shown(&both, folded),
+            ["crates", "crates/a/src", "crates/b", "crates/b/x.rs"]
+        );
+    }
+
+    // Unfolding the shared row leaves none of its folders folded.
+    folded.append(&mut within);
+    toggle(&one[0], &mut folded);
+    assert!(folded.is_empty(), "{folded:?}");
+}
+
+#[test]
 fn change_folders_fold_independently_and_survive_view_restore() {
     let source = source_control();
     let mut state = SidebarState::default();
@@ -16847,6 +16906,7 @@ fn change_folders_fold_independently_and_survive_view_restore() {
         key: main_key(),
         scope,
         path: repo_path("src"),
+        innermost: repo_path("src"),
     });
     assert_eq!(paths(&state, scope, false), ["src", "README.md"]);
     assert_eq!(
@@ -21210,4 +21270,19 @@ fn attention_decisions_bar_shows_count_refresh_and_holds_height_under_hover() {
         "{:?}",
         names(&state)
     );
+}
+
+#[test]
+fn paths_told_apart_by_their_ends_compare_as_paths_do() {
+    let paths = [
+        "/", "/..", "a", "/a", "/a/", "/a/.", "/a//.//", "/a/..", "/a/b", "/a//b", "/a/./b",
+        "/a/b/", "/a/b/.", "/a/ab", "/a/b.", "/a/b/..", "/ab", "/a/.b", "b", "",
+    ]
+    .map(std::path::Path::new);
+    for path in paths {
+        let is_path = super::same_path_as(path);
+        for other in paths {
+            assert_eq!(is_path(other), other == path, "{other:?} and {path:?}");
+        }
+    }
 }
