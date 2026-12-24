@@ -17,6 +17,10 @@ fn summary(name: &str, accepts: Accepts, input_label: Option<&str>) -> Summary {
     }
 }
 
+fn open(kind: SubjectKind, value: &str) -> Subject {
+    Subject::parse(kind, value).unwrap()
+}
+
 fn chosen(name: &str, accepts: Accepts, input_label: Option<&str>) -> Chosen {
     Chosen::from_summary(&summary(name, accepts, input_label))
 }
@@ -49,11 +53,19 @@ fn a_row_says_what_the_command_runs_on_or_asks_for() {
         project: Some("/work/app".into()),
         repository: None,
         label: Some("app · main".into()),
-        pull_request: Some(42),
+        subject: Some(open(SubjectKind::PullRequest, "42")),
     };
     let review = summary("Review", Accepts::PullRequest, None);
     assert_eq!(detail(&review, &here), "PR #42");
     assert_eq!(detail(&review, &Context::default()), "Needs a pull request");
+    let linked = Context {
+        subject: Some(open(
+            SubjectKind::PullRequest,
+            "https://github.com/acme/other/pull/9/files",
+        )),
+        ..here.clone()
+    };
+    assert_eq!(detail(&review, &linked), "PR acme/other#9");
     let triage = summary("Triage", Accepts::Issue, Some("Focus"));
     assert_eq!(
         detail(&triage, &here),
@@ -88,7 +100,7 @@ fn a_command_on_the_worktrees_pull_request_runs_without_asking() {
         project: Some("/work/app".into()),
         repository: None,
         label: None,
-        pull_request: Some(42),
+        subject: Some(open(SubjectKind::PullRequest, "42")),
     };
     let flow = Flow::new(
         chosen("Review", Accepts::PullRequest, None),
@@ -106,6 +118,69 @@ fn a_command_on_the_worktrees_pull_request_runs_without_asking() {
     );
     assert!(flow.asks());
     assert!(matches!(flow.stage, Stage::Asking(None)));
+}
+
+/// The pull request open in the focused pane is what a command runs on, and
+/// can be changed before it starts.
+#[test]
+fn a_command_takes_the_pull_request_open_in_the_focused_pane() {
+    let review = summary("Review", Accepts::PullRequest, None);
+    let mut app = app_with(vec![review.clone()]);
+    let repository = PathBuf::from("/work/app/.git");
+    *app.sidebar_model.projects = vec![SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "app".into(),
+        repository.clone(),
+        Vec::new(),
+        Vec::new(),
+    )];
+    let (card, task) = app.add_pull_requests_card(repository.clone());
+    drop(task);
+    assert_eq!(app.workspace.focused(), Some(card));
+    assert_eq!(app.command_subject(review.id), None, "none is chosen there");
+    if let CardKind::PullRequests(view) = &mut app.card_state_mut(card).unwrap().kind {
+        view.selected_number = Some(48);
+    }
+    let context = app.command_context(Accepts::PullRequest);
+    assert_eq!(context.subject, Some(open(SubjectKind::PullRequest, "48")));
+    assert_eq!(context.repository, Some(repository));
+    assert_eq!(app.command_context(Accepts::Issue).subject, None);
+    assert_eq!(
+        app.command_subject(review.id),
+        Some(SubjectKind::PullRequest)
+    );
+
+    let _ = app.update_command_run(Action::Ask(review.id));
+    assert!(matches!(flow(&app).stage, Stage::Asking(None)));
+    assert_eq!(flow(&app).subject, "48");
+    let _ = app.update_command_run(Action::Subject("51".into()));
+    let request = flow(&app).request().unwrap();
+    assert_eq!(request.subject.unwrap().number, 51);
+    assert_eq!(request.project, context.project);
+}
+
+/// A link taken from a browser stays while its project is opened, whatever
+/// has the focus then.
+#[test]
+fn an_open_link_waits_for_its_project() {
+    let review = summary("Review", Accepts::PullRequest, None);
+    let mut app = app_with(vec![review.clone()]);
+    let link = "https://github.com/acme/other/pull/9";
+    let context = Context {
+        subject: Some(open(SubjectKind::PullRequest, link)),
+        ..app.command_context(Accepts::PullRequest)
+    };
+    let mut refused = Flow::new(Chosen::from_summary(&review), context);
+    assert!(!refused.typed());
+    refused.stage = Stage::Refused(RunError::UnknownRepository {
+        repository: GitHubRepoKey::new("github.com", None, "acme", "other").unwrap(),
+    });
+    app.palette.command_run = Some(refused);
+    let _ = app.update_command_run(Action::OpenProject);
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    assert!(matches!(flow(&app).stage, Stage::Asking(None)));
+    assert_eq!(flow(&app).subject, link);
 }
 
 #[test]
@@ -498,7 +573,7 @@ fn a_link_from_another_repository_is_not_sent_with_the_selected_project() {
         project: Some("/work/app".into()),
         repository: None,
         label: None,
-        pull_request: None,
+        subject: None,
     };
     let mut flow = Flow::new(
         chosen("Review", Accepts::PullRequest, None),
@@ -983,7 +1058,7 @@ fn the_commands_shortcut_keeps_an_argument_being_typed() {
     let _ = app.update_palette(Palette::Close);
     let aside = app.palette.runs_aside.last().expect("set aside");
     let mut moved = aside.context.clone();
-    moved.pull_request = Some(7);
+    moved.subject = Some(open(SubjectKind::PullRequest, "7"));
     assert!(aside.still_applies(&moved), "a new pull request keeps it");
     moved.project = Some("/elsewhere".into());
     assert!(!aside.still_applies(&moved), "another project does not");
@@ -1068,7 +1143,7 @@ fn a_number_typed_in_one_worktree_is_there_in_another_of_its_project() {
                 project: Some(project.into()),
                 repository: Some(repository.into()),
                 label: None,
-                pull_request: None,
+                subject: None,
             },
         )
     };
@@ -1080,9 +1155,12 @@ fn a_number_typed_in_one_worktree_is_there_in_another_of_its_project() {
     assert_eq!(beside.take_up(unsent.clone()), None);
     assert_eq!(beside.subject, "42");
 
-    let mut elsewhere = on("/work/other", "/work/other/.git");
-    assert_eq!(elsewhere.take_up(unsent.clone()), Some(unsent));
-    assert_eq!(elsewhere.subject, "");
+    typed.subject = "#42".into();
+    for unsent in [unsent, typed.unsent()] {
+        let mut elsewhere = on("/work/other", "/work/other/.git");
+        assert_eq!(elsewhere.take_up(unsent.clone()), Some(unsent));
+        assert_eq!(elsewhere.subject, "");
+    }
 }
 
 /// A run nobody had confirmed when its window went is sent again as the same
@@ -1199,7 +1277,7 @@ fn an_argument_is_kept_until_its_run_starts() {
     let _ = app.update_command_run(Action::OpenProject);
     let aside = app.palette.runs_aside.last_mut().expect("set aside");
     aside.context.project = Some("/elsewhere".into());
-    let here = app.command_context();
+    let here = app.command_context(Accepts::Nothing);
     let _ = app.update_palette(Palette::OpenCommands);
     assert_eq!(flow(&app).input, "why is CI red");
     assert_eq!(flow(&app).context, here);
@@ -1264,7 +1342,7 @@ fn a_filled_in_pull_request_stays_with_its_project() {
             project: Some("/work/closed".into()),
             repository: None,
             label: None,
-            pull_request: Some(42),
+            subject: Some(open(SubjectKind::PullRequest, "42")),
         },
     );
     flow_there.input = "the parser".into();
@@ -1273,7 +1351,7 @@ fn a_filled_in_pull_request_stays_with_its_project() {
     });
     flow_there.ask_again();
     app.palette.runs_aside.push(flow_there);
-    let now = app.command_context();
+    let now = app.command_context(Accepts::PullRequest);
     let _ = app.update_palette(Palette::OpenCommands);
     assert_eq!(flow(&app).input, "the parser");
     assert_eq!(

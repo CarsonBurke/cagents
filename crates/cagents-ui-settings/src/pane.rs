@@ -70,6 +70,8 @@ pub enum Action {
 pub struct DefaultChoice {
     pub id: account::AccountId,
     pub label: String,
+    /// Its plan and what it has left, or why it can't be chosen.
+    pub standing: Option<String>,
     pub selected: bool,
 }
 
@@ -548,7 +550,10 @@ fn default_account_choice<'a>(
             .map_or(0, |index| index + 1),
     );
     let labels = std::iter::once("Automatic".to_owned())
-        .chain(choices.iter().map(|choice| choice.label.clone()))
+        .chain(choices.iter().map(|choice| match &choice.standing {
+            Some(standing) => format!("{} · {standing}", choice.label),
+            None => choice.label.clone(),
+        }))
         .collect::<Vec<_>>();
     let ids = std::iter::once(None)
         .chain(choices.iter().map(|choice| Some(choice.id.clone())))

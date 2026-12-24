@@ -591,11 +591,8 @@ impl Editor {
             .and_then(|navigation| navigation.editor);
         tab.carried_text = tab
             .runtime
-            .is_dirty()
-            .then(|| tab.runtime.editor_text())
-            .flatten()
-            .filter(|_| tab.runtime.abandon_unsaved_changes())
-            .map(|text| (path.clone(), text));
+            .take_unsaved_text()
+            .map(|unsaved| (path.clone(), unsaved));
         let task = repository_task(
             tab.runtime
                 .update(RepositoryAction::BackToFiles { card: tab.id }),
@@ -1453,11 +1450,11 @@ impl Editor {
             return Task::none();
         }
         if tab.runtime.selected_path() == Some(path.as_path()) {
-            let (path, text) = tab.carried_text.take().expect("checked above");
-            if tab.runtime.carry_unsaved_text(&path, &text) {
+            let (path, unsaved) = tab.carried_text.take().expect("checked above");
+            if tab.runtime.carry_unsaved_text(&path, &unsaved) {
                 return Task::none();
             }
-            tab.carried_text = Some((path, text));
+            tab.carried_text = Some((path, unsaved));
         }
         self.keep_carried_text(id)
             .map_or_else(Task::none, |opened| self.add(opened, false))
@@ -1466,14 +1463,14 @@ impl Editor {
     /// Writes tab `id`'s carried edits to a new untitled note, answering the
     /// note to open, and tells the reader where they went.
     pub(super) fn keep_carried_text(&mut self, id: CardId) -> Option<Opened> {
-        let (path, text) = self.tab_mut(id)?.carried_text.take()?;
+        let (path, unsaved) = self.tab_mut(id)?.carried_text.take()?;
         let name = path.display().to_string();
         let kept = self
             .untitled_root()
             .ok_or_else(|| "ceditor configuration directory is unavailable".to_owned())
             .and_then(|directory| {
                 let note = allocate_untitled_path(&directory)?;
-                std::fs::write(&note, &text).map_err(|error| error.to_string())?;
+                std::fs::write(&note, &unsaved.text).map_err(|error| error.to_string())?;
                 Ok((directory, note))
             });
         match kept {

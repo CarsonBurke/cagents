@@ -11,6 +11,7 @@ pub mod compose;
 pub mod coordination;
 #[cfg(any(test, feature = "ui", feature = "host"))]
 pub mod cut_markdown;
+pub mod draft_model;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod draft_permission;
 pub mod edit_preview;
