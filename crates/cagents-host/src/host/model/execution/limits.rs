@@ -786,13 +786,16 @@ impl Registry {
         Ok(true)
     }
 
-    /// Ends the held `run` as the usage limit stopped it. False where it
-    /// ended, or went on, meanwhile.
+    /// Ends the held `run` as the usage limit stopped it, or as cancelled where
+    /// the person put its agent away. False where it ended, or went on,
+    /// meanwhile.
     pub(in crate::host) fn give_up_held_run(
         &mut self,
         run: RunId,
         now_ms: u64,
     ) -> Result<bool, String> {
+        let agent = read_agent(&self.db, super::read_agent_run(&self.db, run)?.agent)?;
+        let put_away = self.how_put_away(&agent)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -800,17 +803,29 @@ impl Registry {
         if !is_held(&tx, run)? {
             return Ok(false);
         }
+        // One cut off mid-work still needs someone to look at what it did.
+        let put_away = match stopped(&tx, run)? {
+            Some(stopped) if stopped.cut => None,
+            _ => put_away,
+        };
         let revision = super::read_agent_run(&tx, run)?.revision;
+        let (state, settler) = match put_away {
+            Some(_) => (State::Cancelled, Settler::PutAway),
+            None => (State::Failed, Settler::Daemon),
+        };
         advance_agent_run_in(
             &tx,
             run,
             revision,
             Update::Finished {
-                state: State::Failed,
-                result: ResultSummary::default(),
+                state,
+                result: ResultSummary {
+                    diagnostic: put_away.map(Into::into),
+                    ..Default::default()
+                },
             },
             now_ms,
-            Settler::Daemon,
+            settler,
         )?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
