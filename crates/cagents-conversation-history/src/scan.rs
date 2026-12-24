@@ -48,7 +48,8 @@ pub struct Summary {
     /// Messages the reader wrote, and replies the provider gave.
     pub prompts: u32,
     pub replies: u32,
-    /// What the reader asked across the conversation, bounded, for search.
+    /// What the reader asked across the conversation, a message to a line,
+    /// bounded, for search.
     pub asked: String,
 }
 
@@ -769,7 +770,13 @@ impl<'a> Records<'a> {
             if !found.asked.is_empty() {
                 found.asked.push('\n');
             }
-            found.asked.extend(prompt.chars().take(room.min(240)));
+            // A prompt to a line, so that a search tells them apart.
+            let mut prompt = prompt.split_whitespace();
+            let first = prompt.next().unwrap_or_default().chars();
+            let rest = prompt.flat_map(|word| std::iter::once(' ').chain(word.chars()));
+            found
+                .asked
+                .extend(first.chain(rest).take(room.min(240)));
         }
         found.last_prompt = Some(excerpt);
     }

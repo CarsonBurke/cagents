@@ -25,12 +25,15 @@ use std::{
 
 /// What a query is matched against, lowercased once: the title and place
 /// first, each on its own so that where a word falls in one does not depend on
-/// the other, then everything else a reader may remember a conversation by.
+/// the other, then what was said, then the other facts a reader may remember a
+/// conversation by.
 #[derive(Debug, Clone, Default)]
 pub struct Keys {
     title: String,
     place: String,
-    content: String,
+    /// A message to a line, so that no phrase runs from one into the next.
+    said: String,
+    facts: String,
 }
 
 impl Keys {
@@ -45,7 +48,15 @@ impl Keys {
         Self {
             title: title.to_lowercase(),
             place: place.to_lowercase(),
-            content: [
+            said: summary
+                .into_iter()
+                .flat_map(said)
+                // On one line, as a query of several words is.
+                .map(one_line)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .to_lowercase(),
+            facts: [
                 provider.label(),
                 summary
                     .and_then(|summary| summary.model.as_deref())
@@ -55,13 +66,6 @@ impl Keys {
                     .unwrap_or_default(),
                 account,
                 &directory.to_string_lossy(),
-                // On one line, as a query of several words is.
-                &one_line(summary.map_or("", |summary| summary.asked.as_str())),
-                &one_line(
-                    summary
-                        .and_then(|summary| summary.last_reply.as_deref())
-                        .unwrap_or_default(),
-                ),
             ]
             .join("\n")
             .to_lowercase(),
@@ -88,8 +92,10 @@ pub enum Fit {
     Named,
     /// What was said in it has the query as typed.
     Said,
-    /// Every word is somewhere in it.
+    /// Its title, place and what was said in it have every word.
     Words,
+    /// Some word is only its agent, model, account, branch or folder.
+    Facts,
     /// Its title or place has the letters of the query's one word, in order.
     Loose,
 }
@@ -129,13 +135,20 @@ impl Query {
         if self.words.iter().all(|word| keys.name(word)) {
             return Some(Fit::Named);
         }
-        let said = |text: &str| memmem::find(keys.content.as_bytes(), text.as_bytes()).is_some();
-        if self.words.iter().all(|word| keys.name(word) || said(word)) {
-            return Some(if said(&self.whole) {
-                Fit::Said
-            } else {
-                Fit::Words
-            });
+        let has = |key: &str, text: &str| memmem::find(key.as_bytes(), text.as_bytes()).is_some();
+        if has(&keys.said, &self.whole) {
+            return Some(Fit::Said);
+        }
+        let told = |word: &String| keys.name(word) || has(&keys.said, word);
+        if self.words.iter().all(told) {
+            return Some(Fit::Words);
+        }
+        if self
+            .words
+            .iter()
+            .all(|word| told(word) || has(&keys.facts, word))
+        {
+            return Some(Fit::Facts);
         }
         let [word] = self.words.as_slice() else {
             return None;
@@ -146,15 +159,29 @@ impl Query {
             .then_some(Fit::Loose)
     }
 
-    /// What `said` holds around what the title and place don't already show
-    /// of the query, in one line: around the query as typed where that was
-    /// said, else around the first word they lack. About `lead` characters
-    /// come before it.
-    pub fn passage(&self, keys: &Keys, said: &[&str], lead: usize) -> Option<String> {
+    /// What one of the messages in `said` holds around what the title, the
+    /// place and the messages `shown` beside it don't already show of the
+    /// query, in one line: around the query as typed where that was said, else
+    /// around the first word they lack. About `lead` characters come before it.
+    pub fn passage(
+        &self,
+        keys: &Keys,
+        said: &[&str],
+        shown: &[&str],
+        lead: usize,
+    ) -> Option<String> {
         let mut lacking = self.words.iter().filter(|word| !keys.name(word)).peekable();
         lacking.peek()?;
+        let shown: Vec<_> = shown
+            .iter()
+            .map(|text| one_line(text).to_lowercase())
+            .collect();
+        let seen = |text: &String| shown.iter().any(|shown| shown.contains(text.as_str()));
+        if seen(&self.whole) {
+            return None;
+        }
         let find = |text: &String| said.iter().find_map(|said| around(said, text, lead));
-        find(&self.whole).or_else(|| lacking.find_map(find))
+        find(&self.whole).or_else(|| lacking.filter(|word| !seen(word)).find_map(find))
     }
 }
 
@@ -167,7 +194,14 @@ const LOOSE: usize = 4_000;
 pub const LEAD: usize = 40;
 const PASSAGE: usize = 200;
 
-/// The line of words around the first `found`, which is lowercase, in `text`.
+/// The messages kept of a conversation for search: what the reader asked, then
+/// the last reply.
+pub fn said(summary: &Summary) -> impl Iterator<Item = &str> {
+    summary.asked.lines().chain(summary.last_reply.as_deref())
+}
+
+/// The line of words around `found`, which is lowercase, in `text`: the first
+/// that starts a word, which is the one a reader sees marked, or the first.
 fn around(text: &str, found: &str, lead: usize) -> Option<String> {
     let line = one_line(text);
     // Lowercasing can change a character's length, so the match is placed by
@@ -178,11 +212,20 @@ fn around(text: &str, found: &str, lead: usize) -> Option<String> {
         .flat_map(|(index, c)| c.to_lowercase().map(move |c| (index, c)))
         .collect();
     let found: Vec<char> = found.chars().collect();
-    let at = lower
+    let mut matches = lower
         .windows(found.len())
-        .find(|window| window.iter().map(|(_, c)| c).eq(found.iter()))?
-        .first()?
-        .0;
+        .enumerate()
+        .filter(|(_, window)| window.iter().map(|(_, c)| c).eq(found.iter()))
+        .map(|(at, _)| at)
+        .peekable();
+    let first = *matches.peek()?;
+    let at = matches
+        .find(|at| {
+            at.checked_sub(1)
+                .is_none_or(|before| !lower[before].1.is_alphanumeric())
+        })
+        .unwrap_or(first);
+    let at = lower[at].0;
     let start = at.saturating_sub(lead);
     let mut passage: String = line.chars().skip(start).take(PASSAGE).collect();
     if start > 0 {
@@ -340,10 +383,7 @@ impl Index {
     fn hit(&self, found: &Found, place: Option<usize>, keys: &Keys, query: &Query) -> Hit {
         let account = &self.accounts[found.seed];
         let summary = &found.summary;
-        let said = [
-            summary.last_reply.as_deref().unwrap_or_default(),
-            summary.asked.as_str(),
-        ];
+        let said: Vec<_> = said(summary).collect();
         Hit {
             provider: account.provider,
             account: account.id(),
@@ -359,7 +399,7 @@ impl Index {
             messages: summary.messages(),
             last_prompt: shown(summary.last_prompt.as_deref()),
             last_reply: shown(summary.last_reply.as_deref()),
-            passage: query.passage(keys, &said, LEAD),
+            passage: query.passage(keys, &said, &[], LEAD),
         }
     }
 }
@@ -511,8 +551,17 @@ mod tests {
             keys("Fix invoice rounding", "shop", ""),
             keys("Fix preinvoice rounding", "shop", ""),
             keys("Rounding of an invoice", "shop", ""),
-            keys("Tidy up", "shop", "why is invoice\nrounding off"),
-            keys("Tidy up", "shop", "rounding is off in an invoice"),
+            keys("Tidy up", "shop", "why is invoice rounding off"),
+            // One message ends as the next begins.
+            keys("Tidy up", "shop", "check the invoice\nrounding is off"),
+            Keys::new(
+                "Invoice list",
+                "",
+                Provider::Claude,
+                "Rounding",
+                Path::new("/work"),
+                None,
+            ),
         ]
         .map(|keys| query.fit(&keys).unwrap());
         assert_eq!(
@@ -523,7 +572,8 @@ mod tests {
                 Fit::InTitle,
                 Fit::Named,
                 Fit::Said,
-                Fit::Words
+                Fit::Words,
+                Fit::Facts
             ]
         );
         assert!(fits.is_sorted());
@@ -546,8 +596,33 @@ mod tests {
     fn a_passage_prefers_the_words_together() {
         let query = Query::new("invoice rounding");
         let said = "rounding first, then the invoice\n rounding itself";
-        let passage = query.passage(&keys("Tidy up", "", said), &[said], 9);
-        assert_eq!(passage.as_deref(), Some("…the invoice rounding itself"));
+        let keys = keys("Tidy up", "", said);
+        let beside = |shown: &str| query.passage(&keys, &[said], &[shown], 9);
+        let together = Some("…the invoice rounding itself".to_owned());
+        assert_eq!(beside(""), together);
+        // Messages shown with it say only one of the words, or both apart.
+        assert_eq!(beside("send the invoice"), together);
+        assert_eq!(beside("rounding the invoice"), together);
+        assert_eq!(beside("is Invoice\nrounding off?"), None);
+    }
+
+    #[test]
+    fn a_passage_is_about_the_word_the_messages_beside_it_lack() {
+        let query = Query::new("invoice rounding");
+        let said = "the invoice is late, and its rounding is off";
+        let passage = query.passage(&keys("Tidy up", "", said), &[said], &["Invoice"], 5);
+        assert_eq!(passage.as_deref(), Some("…its rounding is off"));
+    }
+
+    /// The row marks the match that starts a word, so its line is around that.
+    #[test]
+    fn a_passage_is_around_a_whole_word_before_a_part_of_one() {
+        let passage = |said| Query::new("port").passage(&keys("", "", said), &[said], &[], 6);
+        assert_eq!(
+            passage("an important fix, then port it").as_deref(),
+            Some("…then port it")
+        );
+        assert_eq!(passage("so important").as_deref(), Some("so important"));
     }
 
     #[test]
@@ -559,7 +634,7 @@ mod tests {
             "a ".repeat(60),
             "b ".repeat(200)
         );
-        let passage = query.passage(&keys, &["nothing", &said], LEAD).unwrap();
+        let passage = query.passage(&keys, &["nothing", &said], &[], LEAD).unwrap();
         assert!(
             passage.starts_with('…') && passage.ends_with('…'),
             "{passage}"
@@ -567,7 +642,7 @@ mod tests {
         assert!(passage.contains("office in İzmir sends"), "{passage}");
         assert!(passage.chars().count() <= PASSAGE + 2);
         assert_eq!(
-            Query::new("invoice").passage(&keys, &["the invoice"], LEAD),
+            Query::new("invoice").passage(&keys, &["the invoice"], &[], LEAD),
             None
         );
     }

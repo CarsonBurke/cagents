@@ -9,7 +9,7 @@ use crate::model::{ConfirmedQueueSource, ExitedQueueKey};
 use crate::persistence::SavedConversation;
 use cagents_conversation_history::{
     self as history, catalog, scan,
-    search::{Fit, Keys, LEAD, Query},
+    search::{Fit, Keys, LEAD, Query, said},
 };
 use cosmic::iced::futures::StreamExt;
 use std::collections::HashSet;
@@ -1947,7 +1947,7 @@ impl Cagents {
                     let account = self.resume_account_label(&entry.session);
                     let place =
                         self.resume_place(&entry.session.launch.recipe.working_directory, None);
-                    let elsewhere = self.conversation_open_elsewhere(&entry);
+                    let elsewhere = self.open_outside_window(&entry);
                     let mut row = Row::saved(entry, account, place);
                     row.elsewhere = elsewhere;
                     // The store keeps the conversation's own title; show the
@@ -2399,14 +2399,23 @@ impl Cagents {
 
     /// Whether `entry` is open where this window can't go to it, so that
     /// resuming it here is refused.
-    fn conversation_open_elsewhere(&self, entry: &SavedConversation) -> bool {
+    fn open_outside_window(&self, entry: &SavedConversation) -> bool {
         entry.open
             && self
                 .existing_conversation_card(&entry.session, None)
                 .is_none()
             && self.refused_close_of(&entry.session).is_none()
-            && !self.chat_awaiting_admission(entry.card)
+            && !self.pending_here(entry)
+            // Its own closed pane, kept out of sight while it goes, is not
+            // the conversation open elsewhere.
             && !self.returned_close_is_hidden(entry.card)
+    }
+
+    /// Whether this window has a pane for `entry` that awaits its admission.
+    fn pending_here(&self, entry: &SavedConversation) -> bool {
+        self.chat_awaiting_admission(entry.card)
+            && matches!(self.card_state(entry.card).map(|card| &card.kind),
+                Some(CardKind::Chat(session)) if session == &entry.session)
     }
 
     /// The open pane, other than `except`, that already holds the
@@ -2887,9 +2896,7 @@ impl Cagents {
         }) {
             return self.reveal_resume_card(card, &entry.session);
         }
-        let local_pending = self.chat_awaiting_admission(entry.card)
-            && matches!(self.card_state(entry.card).map(|card| &card.kind),
-                Some(CardKind::Chat(session)) if session == &entry.session);
+        let local_pending = self.pending_here(&entry);
         // Its own closed pane, kept out of sight while it goes, is not the
         // conversation open elsewhere.
         let returned = self.returned_close_is_hidden(entry.card);

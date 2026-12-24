@@ -474,16 +474,21 @@ impl Cagents {
         let passage = search.and_then(|search| search.passage(row));
         let marks =
             |text: &str| search.map_or_else(Vec::new, |search| written_ranges(text, search.text));
-        let title_marks = match search {
-            // Its title has only the letters.
-            Some(search) if search.query.fit(&row.keys) == Some(Fit::Loose) => {
-                highlighted_ranges(&row.title, search.text, 0)
-            }
-            _ => marks(&row.title),
-        };
         let accent = || cosmic::theme::Text::Custom(design::accent_text);
         let about = passage.unwrap_or_else(|| row.place.clone());
-        let about_marks = marks(&about);
+        let (title_marks, about_marks) = match search {
+            // Its title or place has only the letters.
+            Some(search) if search.query.fit(&row.keys) == Some(Fit::Loose) => {
+                let title = highlighted_ranges(&row.title, search.text, 0);
+                let place = if title.is_empty() {
+                    highlighted_ranges(&about, search.text, 0)
+                } else {
+                    Vec::new()
+                };
+                (title, place)
+            }
+            _ => (marks(&row.title), marks(&about)),
+        };
         // An agent need not say when a conversation was last active.
         let when: Option<Element<'a, Message>> = (row.updated_at_unix_ms > 0)
             .then(|| {
@@ -639,7 +644,7 @@ impl Cagents {
             && (state.indexing.is_some() || !state.asking.is_empty())
         {
             format!(
-                "No chats match “{}” yet. Still reading older chats…",
+                "No chats match “{}” yet. Still looking…",
                 state.query.trim()
             )
         } else if !state.query.trim().is_empty() {
@@ -778,9 +783,9 @@ impl Cagents {
         shown += usize::from(last.is_some()) + usize::from(reply.is_some());
         // What the search found it by, unless the messages around it show that.
         let passage = Search::of(state).and_then(|search| {
-            let said = |said: &[&str]| search.query.passage(&row.keys, said, LEAD);
+            let asked: Vec<_> = summary.asked.lines().collect();
             let shown = [first, last, reply].map(Option::unwrap_or_default);
-            said(&[&summary.asked]).filter(|_| said(&shown).is_none())
+            search.query.passage(&row.keys, &asked, &shown, LEAD)
         });
         shown += usize::from(passage.is_some());
         let between = (summary.messages() as usize).saturating_sub(shown);
@@ -907,15 +912,21 @@ impl<'a> Search<'a> {
         })
     }
 
-    /// What was said in `row` that the search found it by, when its title
-    /// and place don't say why it is listed.
+    /// What was said in `row`, or else which of its facts, the search found
+    /// it by, when its title and place don't say why it is listed.
     fn passage(&self, row: &Row) -> Option<String> {
-        let summary = row.summary.as_deref()?;
-        let said = [
-            summary.asked.as_str(),
-            summary.last_reply.as_deref().unwrap_or_default(),
-        ];
-        self.query.passage(&row.keys, &said, ROW_LEAD)
+        let passage = |texts: &[&str]| self.query.passage(&row.keys, texts, &[], ROW_LEAD);
+        let summary = row.summary.as_deref();
+        let said: Vec<_> = summary.into_iter().flat_map(said).collect();
+        passage(&said).or_else(|| {
+            passage(&[
+                &resume_identity(row).join(" · "),
+                summary
+                    .and_then(|summary| summary.branch.as_deref())
+                    .unwrap_or_default(),
+                &row.directory.to_string_lossy(),
+            ])
+        })
     }
 }
 
