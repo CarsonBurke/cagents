@@ -259,7 +259,9 @@ impl State {
             }
             let file = self.files.len() - 1;
             self.files[file].count += 1;
-            self.rows.push(Row::Match { file, index });
+            if !self.folded.contains(&found.path) {
+                self.rows.push(Row::Match { file, index });
+            }
             self.matches.push(found);
         }
     }
@@ -1025,6 +1027,23 @@ mod tests {
         // Another search's answers are never taken for this one's.
         let other = State::default().search_for("f(x)".into());
         assert_ne!(other, [Effect::Search(state.ticket)]);
+    }
+
+    #[test]
+    fn a_file_folded_while_its_matches_arrive_stays_folded() {
+        let mut state = State::default();
+        state.search_for("needle".into());
+        let ticket = state.ticket;
+        state.update(Action::Found(ticket, vec![found("a.rs", 0)]));
+        state.update(Action::Fold("a.rs".into()));
+        state.update(Action::Found(
+            ticket,
+            vec![found("a.rs", 9), found("b.rs", 1)],
+        ));
+        let shown = [Row::File(0), Row::File(1), Row::Match { file: 1, index: 2 }];
+        assert_eq!(state.rows, shown);
+        state.update(Action::Fold("a.rs".into()));
+        assert_eq!(state.rows.len(), 5, "unfolding shows them all");
     }
 
     #[test]
