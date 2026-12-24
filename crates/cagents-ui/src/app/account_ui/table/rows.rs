@@ -1099,21 +1099,27 @@ pub(super) fn archived_row<'a>(
                 .into_owned(),
         );
     }
+    // A sign-out that was interrupted is finished from here.
+    if archive == Some(ArchiveState::SignOutPending) {
+        details.insert(0, "Not signed out yet".into());
+    }
+    let finish = archive == Some(ArchiveState::SignOutPending);
     let blocked = match archive {
-        Some(ArchiveState::SignOutPending) => Some("Still being signed out"),
+        _ if state.removing.contains(&account.id) => Some("Being signed out"),
         // Another device changes only its own record of a sign-out.
         Some(ArchiveState::SignedOut) if crate::device::is_remote() => {
             Some("Signed out on that device, so restore it there")
         }
         _ => None,
     };
-    let restore = crate::ui_controls::button::secondary("Restore")
-        .name(format!("Restore {name}"))
-        .on_press_maybe(
-            blocked
-                .is_none()
-                .then(|| Message::AccountUi(Action::Unarchive(account.id.clone()))),
-        );
+    let (label, press) = if finish {
+        ("Sign out", Action::RemoveConfirm(account.id.clone()))
+    } else {
+        ("Restore", Action::Unarchive(account.id.clone()))
+    };
+    let restore = crate::ui_controls::button::secondary(label)
+        .name(format!("{label} {name}"))
+        .on_press_maybe(blocked.is_none().then(|| Message::AccountUi(press)));
     let restore = match blocked {
         Some(reason) => restore.disabled_reason(reason),
         None => restore,
@@ -1349,14 +1355,90 @@ pub(super) fn in_use_warning<'a>(cards: usize, linked: bool) -> Element<'a, Mess
                 if count == 1 { "card uses" } else { "cards use" }
             )
         } else {
-            format!(
-                "{count} open {} this account. Its processes, login and files are kept; managed account removal is unavailable.",
-                if count == 1 { "card uses" } else { "cards use" },
-            )
+            let (panes, them) = if count == 1 {
+                ("pane uses", "it")
+            } else {
+                ("panes use", "them")
+            };
+            format!("{count} open {panes} this account. Close {them} first.")
         })
         .wrapping(cosmic::iced::widget::text::Wrapping::Word)
         .into(),
     }
+}
+
+/// Where the saved chats of a managed account being removed go.
+fn saved_chats<'a>(state: &'a State, account: &'a AccountState) -> Element<'a, Message> {
+    let caption = |text: String| -> Element<'a, Message> {
+        design::caption(text)
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            .into()
+    };
+    let count = match state.table.confirm_chats {
+        SavedChats::Counting => return caption("Counting its saved chats…".into()),
+        SavedChats::Unknown => {
+            return caption("Its saved chats couldn't be counted. They stay with it.".into());
+        }
+        SavedChats::Counted(0) => return caption("It has no saved chats.".into()),
+        SavedChats::Counted(count) => count,
+    };
+    let chats = if count == 1 {
+        "1 saved chat".to_owned()
+    } else {
+        format!("{count} saved chats")
+    };
+    let choices: Vec<_> = state.copy_targets(account).collect();
+    let chosen = state.table.confirm_copy_to.as_ref();
+    if choices.is_empty() && chosen.is_none() {
+        return caption(format!(
+            "Its {chats} {} with it, and can't go on until you restore it.",
+            if count == 1 { "stays" } else { "stay" }
+        ));
+    }
+    let choice = |label: String, target: Option<AccountId>| -> Element<'a, Message> {
+        let press = Message::AccountUi(Action::RemoveCopyTo(target.clone()));
+        let mark = if chosen == target.as_ref() {
+            crate::ui_controls::Choice::Chosen
+        } else {
+            crate::ui_controls::Choice::Off
+        };
+        widget::row::with_children(vec![
+            crate::ui_controls::choice_radio(mark, label.clone(), Some(press.clone())),
+            widget::mouse_area(
+                widget::container(crate::ui_controls::fade_text(label)).width(Length::Fill),
+            )
+            .on_press(press)
+            .into(),
+        ])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .into()
+    };
+    let mut rows = vec![
+        caption(format!(
+            "It has {chats}. To go on with them, copy them to another account."
+        )),
+        choice("Leave them with it".into(), None),
+    ];
+    rows.extend(choices.iter().map(|target| {
+        choice(
+            format!("Copy to {}", state.referred_name(target)),
+            Some(target.id.clone()),
+        )
+    }));
+    if let Some(target) = choices.iter().find(|target| Some(&target.id) == chosen) {
+        rows.push(caption(format!(
+            "Close the chats and terminals that use {} first, plain shells too.",
+            state.referred_name(target)
+        )));
+    } else if chosen.is_some() {
+        rows.push(caption(
+            "The account you chose is gone. Choose again.".into(),
+        ));
+    }
+    widget::column::with_children(rows)
+        .spacing(space::XXS)
+        .into()
 }
 
 pub(super) fn menu<'a>(
@@ -1369,37 +1451,56 @@ pub(super) fn menu<'a>(
     let action = |action| Message::AccountUi(action);
     let id = &account.id;
     let content: Element<'a, Message> = if state.table.confirm_remove.as_ref() == Some(id) {
+        let forget = account.account.can_forget();
+        // The account chosen for the chats may have gone meanwhile. Leaving
+        // them instead is for the person to choose.
+        let settled = state.table.confirm_copy_to.as_ref().is_none_or(|chosen| {
+            state
+                .copy_targets(account)
+                .any(|target| target.id == *chosen)
+        });
         let question = widget::column::with_children(vec![
-            design::body(if account.account.can_forget() {
+            design::body(if forget {
                 format!("Forget {}?", state.display_name(account))
             } else {
-                "Managed account removal is unavailable".into()
+                format!("Remove {}?", state.display_name(account))
             })
             .into(),
-            design::caption(if account.account.can_forget() {
+            design::caption(if forget {
                 format!(
                     "This only removes the {} from cagents. Its login, sessions and files stay where they are.",
                     forget_noun(&account.account)
                 )
             } else {
-                "Managed accounts can't be removed yet. This one stays, with its login, chats and files unchanged.".to_owned()
+                format!(
+                    "It is signed out and moves to Archived. Its files stay on {} computer, where you can restore it and sign in again.",
+                    if crate::device::is_remote() { "that" } else { "this" }
+                )
             })
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .into(),
-            in_use_warning(state.table.confirm_in_use, account.account.can_forget()),
+            if forget {
+                iced::widget::Space::new().into()
+            } else {
+                saved_chats(state, account)
+            },
+            in_use_warning(state.table.confirm_in_use, forget),
             widget::row::with_children(vec![
                 iced::widget::Space::new().width(Length::Fill).into(),
                 crate::ui_controls::button::secondary("Cancel")
                     .id(forget_cancel_id(id))
                     .on_press(action(Action::RemoveCancel))
                     .into(),
-                crate::ui_controls::button::destructive(if account.account.can_forget() {
+                crate::ui_controls::button::destructive(if forget {
                     forget_label(&account.account)
                 } else {
-                    "Removal unavailable"
+                    "Remove account"
                 })
                     .id(forget_confirm_id(id))
-                    .on_press_maybe(account.account.can_forget().then(|| action(Action::RemoveConfirm(id.clone()))))
+                    .on_press_maybe(
+                        (forget || (settled && state.table.confirm_chats != SavedChats::Counting))
+                            .then(|| action(Action::RemoveConfirm(id.clone()))),
+                    )
                     .into(),
             ])
             .spacing(space::S)
@@ -1529,23 +1630,12 @@ pub(super) fn menu<'a>(
                     if account.account.can_forget() {
                         format!("{}…", forget_label(&account.account))
                     } else {
-                        "Removal unavailable".to_owned()
+                        "Remove account…".to_owned()
                     },
-                    if account.account.can_forget() {
-                        String::new()
-                    } else {
-                        "Managed accounts can't be removed yet; its login, chats and files are kept"
-                            .to_owned()
-                    },
+                    String::new(),
                     action(Action::Remove(id.clone())),
                 )
                 .id(forget_item_id(id))
-                .on_press_maybe(
-                    account
-                        .account
-                        .can_forget()
-                        .then(|| action(Action::Remove(id.clone()))),
-                )
                 .into(),
             );
         }

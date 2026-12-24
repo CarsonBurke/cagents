@@ -661,6 +661,12 @@ is uncertain, inspect the account list before retrying.
 
 ## Archiving a managed account
 
+In the app, open the account's menu in the Accounts pane and choose **Remove
+account…**. It counts the saved chats and asks whether to copy them to another
+account of the same provider. The account then appears under **Archived**, where
+**Restore** lists it again and **Sign out** finishes a sign-out that was
+interrupted. From a terminal:
+
 Use `account removal-plan` to count saved transcripts on the selected device.
 Then use one of the `account archive` commands from your own system terminal.
 Replace the example IDs with names or IDs from `account list`; `--move-to` is
@@ -687,7 +693,9 @@ sign-out. Codex transfers use the default SQLite location inside each account's
 home. Archive without `--move-to` to sign out while keeping that history
 in its original home.
 
-An identical copy can be reused, and a compatible shorter copy can be extended.
+Claude's subagent transcripts and saved tool output go with their chat. An
+identical copy can be reused, a compatible shorter copy can be extended, and a
+chat that went on at the target account stays as it is there.
 A divergent target stops the move while keeping the source history and login.
 If publishing copies fails partway through, the source transcripts remain
 available for a retry.
@@ -701,5 +709,5 @@ chat can use its account recovery action to pick that account. For a
 thread that Codex had archived, run `codex unarchive THREAD-ID` on the owning
 device with `CODEX_HOME` set to the target account's home, then resume it.
 
-To put an archived home back on the account list, sign in to that home with the
-provider's CLI on the owning device, then link the home again.
+To put an archived home back on the account list, choose **Restore** under
+**Archived** in the Accounts pane, then sign in to it again.

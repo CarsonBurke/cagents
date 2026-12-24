@@ -2472,7 +2472,8 @@ impl Cagents {
                         .account_ui
                         .account(&id)
                         .is_some_and(|state| state.account.can_forget());
-                    return iced::widget::operation::focus(
+                    // One that is archived first has its chats counted.
+                    let focus = iced::widget::operation::focus(
                         dialog_ui::Question::ForgetHome.initial_focus_if(
                             removable,
                             table::forget_cancel_id(&id),
@@ -2480,6 +2481,7 @@ impl Cagents {
                         ),
                     )
                     .map(cosmic::Action::App);
+                    return Task::batch([focus, self.count_saved_chats(id)]);
                 }
                 Task::none()
             }
@@ -2489,7 +2491,80 @@ impl Cagents {
                     .map(cosmic::Action::App),
                 None => Task::none(),
             },
-            Action::RemoveConfirm(id) => self.remove_account(id),
+            Action::RemovalPlanned { id, result } => {
+                let table = &mut self.account_ui.table;
+                if table.confirm_remove.as_ref() == Some(&id) {
+                    table.confirm_chats = match result {
+                        Ok(plan) => table::SavedChats::Counted(plan.conversations),
+                        Err(error) => {
+                            tracing::warn!(%error, "couldn't count an account's saved chats");
+                            table::SavedChats::Unknown
+                        }
+                    };
+                }
+                Task::none()
+            }
+            Action::RemoveCopyTo(target) => {
+                self.account_ui.table.confirm_copy_to = target;
+                Task::none()
+            }
+            Action::RemoveConfirm(id) => {
+                if self
+                    .account_ui
+                    .account(&id)
+                    .is_some_and(|state| state.account.can_archive())
+                {
+                    self.archive_account(id)
+                } else {
+                    self.remove_account(id)
+                }
+            }
+            Action::Archived {
+                id,
+                copied_to,
+                result,
+            } => {
+                self.account_ui.removing.remove(&id);
+                let name = self.account_ui.account(&id).map_or_else(
+                    || "The account".to_owned(),
+                    |state| self.account_ui.display_name(state),
+                );
+                let notice = match result {
+                    Ok(archived) => {
+                        let copied = match (archived.moved, copied_to) {
+                            (0, _) | (_, None) => String::new(),
+                            (count, Some(target)) => format!(
+                                " {} now also on {target}.",
+                                if count == 1 {
+                                    "Its saved chat is".to_owned()
+                                } else {
+                                    format!("Its {count} saved chats are")
+                                }
+                            ),
+                        };
+                        TransientNotice::success(
+                            Raised::Asked,
+                            format!("{name} is signed out and in Archived.{copied}"),
+                        )
+                    }
+                    Err(RequestError::Refused(refusal)) => TransientNotice::warning(
+                        Raised::Asked,
+                        format!(
+                            "{}, so {name} was not removed. Try again in a moment.",
+                            refusal.cause()
+                        ),
+                    ),
+                    // It may be archived with its sign-out unfinished, which
+                    // the list read again below shows.
+                    Err(RequestError::Failed(error)) => TransientNotice::failure(
+                        Raised::Asked,
+                        format!("Couldn't finish removing {name}."),
+                        error,
+                    ),
+                };
+                self.status = Some(notice.with_key(NoticeKey::AccountRemove(id)));
+                self.reload_registry()
+            }
             Action::ArchiveDuplicate(id) => {
                 let Some((key, retained)) = self.account_ui.account(&id).and_then(|account| {
                     Some((
@@ -4267,8 +4342,9 @@ impl Cagents {
     }
 
     /// Uses the same scoped daemon lifecycle operation on this device and
-    /// remote devices. Managed deletion is unsupported; linked forget keeps
-    /// all files and still requires the daemon's live-owner reservation.
+    /// remote devices. It keeps all files and still requires the daemon's
+    /// live-owner reservation. A managed Claude or Codex account is archived
+    /// instead, by [`Self::archive_account`].
     pub(super) fn remove_account(&mut self, id: AccountId) -> Task<Message> {
         self.remove_account_via(id, remote_lifecycle::<(Registry, Option<String>)>)
     }
@@ -4302,6 +4378,78 @@ impl Cagents {
             Message::AccountUi(Action::Removed {
                 id,
                 result: result.map(Box::new),
+            })
+        })
+    }
+
+    /// Asks the daemon how many saved chats the account being removed has,
+    /// where they are the person's to place.
+    fn count_saved_chats(&mut self, id: AccountId) -> Task<Message> {
+        let table = &mut self.account_ui.table;
+        table.confirm_chats = table::SavedChats::default();
+        table.confirm_copy_to = None;
+        if !self
+            .account_ui
+            .account(&id)
+            .is_some_and(|state| state.account.can_archive())
+        {
+            return Task::none();
+        }
+        cosmic::task::future(async move {
+            let counted = id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                remote_lifecycle(account::remote::Operation::RemovalPlan { id: counted })
+            })
+            .await
+            .map_err(|error| RequestError::Failed(error.to_string()))
+            .and_then(|result| result);
+            Message::AccountUi(Action::RemovalPlanned { id, result })
+        })
+    }
+
+    /// Signs a managed account out and archives it, after copying its saved
+    /// chats where the question says to. Also finishes a sign-out that was
+    /// interrupted, whose chats are copied already.
+    fn archive_account(&mut self, id: AccountId) -> Task<Message> {
+        self.archive_account_via(id, remote_lifecycle)
+    }
+
+    pub(super) fn archive_account_via(
+        &mut self,
+        id: AccountId,
+        request: impl FnOnce(
+            account::remote::Operation,
+        ) -> Result<account::remote::Archived, RequestError>
+        + Send
+        + 'static,
+    ) -> Task<Message> {
+        let table = &mut self.account_ui.table;
+        let asked = table.confirm_remove.as_ref() == Some(&id);
+        let move_to = table.confirm_copy_to.take().filter(|_| asked);
+        table.close_popups();
+        let state = &mut self.account_ui;
+        if state.account(&id).is_none() || !state.removing.insert(id.clone()) {
+            return Task::none();
+        }
+        let copied_to = move_to
+            .as_ref()
+            .and_then(|target| state.account(target))
+            .map(|target| state.referred_name(target));
+        cosmic::task::future(async move {
+            let archived = id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                request(account::remote::Operation::Archive {
+                    id: archived,
+                    move_to,
+                })
+            })
+            .await
+            .map_err(|error| RequestError::Failed(error.to_string()))
+            .and_then(|result| result);
+            Message::AccountUi(Action::Archived {
+                id,
+                copied_to,
+                result,
             })
         })
     }
