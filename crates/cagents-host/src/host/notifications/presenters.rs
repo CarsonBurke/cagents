@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use super::super::state::ClientId;
 use crate::{
-    notifications::{Kind, Notice, Preferences, Presence, Snapshot, Target},
+    notifications::{Event, Kind, Notice, Preferences, Presence, Snapshot, Target},
     terminal_ipc::named::{CarriedNotice, MAX_CARRIED_NOTICES},
 };
 
@@ -32,6 +32,10 @@ pub(super) const CONFIRMATION: Duration =
 /// Requests about one use of a window can differ by this much, since each says
 /// how long ago it was and takes its own time to arrive.
 const SAME_USE: Duration = Duration::from_secs(1);
+
+/// How long after this daemon starts a window that turns up may be one from
+/// before it, whose keyboard says nothing about when it was last used.
+pub(super) const RETURN: Duration = Duration::from_secs(60);
 
 /// What a window on another computer says of its desktop.
 pub(in crate::host) struct Offered {
@@ -74,9 +78,45 @@ pub(super) struct Handover {
     pub to: Option<Presenter>,
     /// See [`Presenters::kept`].
     pub kept: BTreeSet<Uuid>,
+    /// See [`Presenters::attended`].
+    pub attended: Option<Side>,
+}
+
+/// Which windows are the ones in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Side {
+    /// This computer's own.
+    Here,
+    /// Those that work with this computer from another one.
+    Away,
+}
+
+impl Side {
+    fn of(window: &Presence) -> Self {
+        // The slots of windows that work with another computer from theirs.
+        if window.window.starts_with("device-") {
+            Self::Away
+        } else {
+            Self::Here
+        }
+    }
 }
 
 impl Handover {
+    /// Whether someone has what `event` is about in front of them. A window
+    /// left in front where nobody sits doesn't count.
+    pub(super) fn read(&self, windows: &BTreeMap<ClientId, Presence>, event: &Event) -> bool {
+        windows
+            .values()
+            .filter(|window| self.attended.is_none_or(|side| side == Side::of(window)))
+            .any(|window| {
+                event
+                    .source_session()
+                    .is_some_and(|session| window.focused == Some(session))
+                    || window.focused_target.as_ref() == Some(&event.target)
+            })
+    }
+
     /// The computer `notice` goes to, if not this one. Each computer's own
     /// settings say which kinds it wants, so one the other leaves out stays
     /// here, by this one's.
@@ -275,20 +315,26 @@ impl Presenters {
         self.offers.remove(&client).is_some()
     }
 
-    /// Follows the use of this computer's own windows.
-    pub(super) fn attend(&mut self, presence: &BTreeMap<ClientId, Presence>, now: Instant) {
+    /// Follows the use of this computer's own windows. While windows are
+    /// `returning` to a new daemon, one that turns up with the keyboard may
+    /// have had it for hours, so its next change is its first known use.
+    pub(super) fn attend(
+        &mut self,
+        presence: &BTreeMap<ClientId, Presence>,
+        now: Instant,
+        returning: bool,
+    ) {
         self.here.retain(|client, _| presence.contains_key(client));
         for (client, presence) in presence {
-            // The slots of windows that work with another computer from
-            // theirs, as this one's do from there; see `offer`.
-            if presence.window.starts_with("device-") {
+            // Those say when they were used themselves; see `offer`.
+            if Side::of(presence) == Side::Away {
                 self.here.remove(client);
                 continue;
             }
             let focus = (presence.focused, presence.focused_target.clone());
             let used = match self.here.get(client) {
                 Some((old, used)) if *old == focus => *used,
-                None if focus == (None, None) => None,
+                None if returning || focus == (None, None) => None,
                 _ => Some(now),
             };
             self.here.insert(*client, (focus, used));
@@ -306,6 +352,15 @@ impl Presenters {
                 client: *client,
                 preferences: offer.preferences,
             })
+    }
+
+    /// Whose windows are in use, once another computer offers its desktop.
+    /// Without an offer nothing says which are.
+    pub(super) fn attended(&self) -> Option<Side> {
+        (!self.offers.is_empty()).then(|| match self.elected() {
+            Some(_) => Side::Away,
+            None => Side::Here,
+        })
     }
 
     /// This desktop shows `notice`, so no other is to show it again.
@@ -491,6 +546,53 @@ mod tests {
         presenters.elected().map(|presenter| presenter.client)
     }
 
+    /// A chat left in front at home isn't being read by whoever works from
+    /// the laptop, and the other way round.
+    #[test]
+    fn only_a_window_in_use_counts_as_reading() {
+        let start = Instant::now();
+        let mut presenters = Presenters::default();
+        let mut handover = Handover::default();
+        let at_home = presence("main", true);
+        let mut event = notice(Kind::Success).event;
+        event.target = Target::Session(at_home.focused.unwrap());
+        let mut windows = BTreeMap::from([(OWN, at_home.clone())]);
+        presenters.attend(&windows, start, false);
+        handover.attended = presenters.attended();
+        assert!(handover.read(&windows, &event), "nobody else offered");
+
+        offer(&mut presenters, LAPTOP, start + Duration::from_secs(10));
+        handover.attended = presenters.attended();
+        assert!(!handover.read(&windows, &event));
+        let on_laptop = Presence {
+            window: "device-home-primary".into(),
+            ..at_home
+        };
+        windows.insert(LAPTOP, on_laptop);
+        assert!(handover.read(&windows, &event));
+
+        // They come home, and the laptop is what was left in front.
+        windows.insert(OWN, presence("main", true));
+        presenters.attend(&windows, start + Duration::from_secs(20), false);
+        handover.attended = presenters.attended();
+        assert!(!handover.read(&windows, &event));
+    }
+
+    #[test]
+    fn a_window_that_returns_to_a_new_daemon_was_not_just_used() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut presenters = Presenters::default();
+        offer(&mut presenters, LAPTOP, start);
+        let mut windows = BTreeMap::from([(OWN, presence("main", true))]);
+        presenters.attend(&windows, at(5), true);
+        presenters.attend(&windows, at(90), false);
+        assert_eq!(elected(&presenters), Some(LAPTOP));
+        windows.insert(OWN, presence("main", true));
+        presenters.attend(&windows, at(100), false);
+        assert_eq!(elected(&presenters), None, "they moved to another chat");
+    }
+
     #[test]
     fn notices_go_to_the_computer_last_used() {
         let start = Instant::now();
@@ -500,22 +602,22 @@ mod tests {
         assert_eq!(elected(&presenters), None, "nobody offered");
         offer(&mut presenters, LAPTOP, at(0));
         windows.insert(OWN, presence("main", false));
-        presenters.attend(&windows, at(1));
+        presenters.attend(&windows, at(1), false);
         assert_eq!(elected(&presenters), Some(LAPTOP), "nobody used one here");
 
         // Someone sits down here, leaves the window in front, and goes on at
         // the laptop, whose window then loses the keyboard to a browser.
         windows.insert(OWN, presence("main", true));
-        presenters.attend(&windows, at(10));
+        presenters.attend(&windows, at(10), false);
         assert_eq!(elected(&presenters), None);
         offer(&mut presenters, LAPTOP, at(20));
         assert_eq!(elected(&presenters), Some(LAPTOP));
         offer(&mut presenters, LAPTOP, at(30));
         // A republished presence is no use of the window.
-        presenters.attend(&windows, at(40));
+        presenters.attend(&windows, at(40), false);
         assert_eq!(elected(&presenters), Some(LAPTOP));
         windows.insert(OWN, presence("main", false));
-        presenters.attend(&windows, at(50));
+        presenters.attend(&windows, at(50), false);
         assert_eq!(elected(&presenters), None, "they were back here");
 
         // A laptop that only reconnects was not used just then.
@@ -566,6 +668,7 @@ mod tests {
         presenters.attend(
             &BTreeMap::from([(OWN, presence("device-0123456789abcdef", true))]),
             now + Duration::from_secs(1),
+            false,
         );
         assert_eq!(elected(&presenters), Some(LAPTOP));
     }

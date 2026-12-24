@@ -7246,7 +7246,7 @@ fn only_the_person_moves_notices_between_desktops() {
     let shown = person.show_device_notices(show.clone()).unwrap().unwrap();
     assert_eq!(
         shown.problem.as_deref(),
-        Some("This daemon has no notification service")
+        Some("The background service here can't show notifications")
     );
     let notice = CarriedNotice {
         id: uuid::Uuid::new_v4(),

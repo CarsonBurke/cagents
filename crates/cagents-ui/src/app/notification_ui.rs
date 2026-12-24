@@ -805,6 +805,7 @@ impl Cagents {
         let raise = self.activate_main_window(token);
         let Some(target) = target else {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "That notification was already read or replaced.",
             ));
             return raise;

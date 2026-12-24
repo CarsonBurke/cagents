@@ -88,9 +88,12 @@ appears once.
 **Settings → Notifications** in a device's window changes the settings of the
 computer you are at, and says where the device's notifications appear. Those
 settings choose which of them appear there; the device shows the others by its
-own settings. Previews also need **Show what was
-said** turned on for the device itself, in its own cagents. If you turn
-notifications off here, the device shows all of its own.
+own settings. Previews also need **Show what was said** turned on for the
+device itself, in its own cagents. On one you only reach from here, set
+`message_previews = true` under `[notifications]` in its
+[settings file](configuration.md) instead, which its background service reads
+when it next starts. If you turn notifications off here,
+the device shows all of its own.
 
 Both computers need a version of cagents that can do this. When the device's is
 older, its notifications appear only on its own desktop; run `cagents device

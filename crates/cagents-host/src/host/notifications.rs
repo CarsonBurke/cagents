@@ -1613,10 +1613,7 @@ fn apply_review_updates(
         match &mut queued.update {
             ReviewUpdate::Observed(observed) => {
                 while let Some((event, point)) = observed.front() {
-                    let focused = delivery
-                        .presence
-                        .values()
-                        .any(|window| window.focused_target.as_ref() == Some(&event.target));
+                    let focused = delivery.handover.read(delivery.presence, event);
                     let suppressed = !delivery.handover.allows_new(
                         delivery.policy,
                         event.evidence.kind,
@@ -2658,7 +2655,13 @@ async fn run(
             presence = current;
         }
         handover.to = presenters(&shared, |presenters| {
-            presenters.attend(&presence, Instant::now());
+            // Windows that were open before this daemon come back to it.
+            presenters.attend(
+                &presence,
+                Instant::now(),
+                started.elapsed() < presenters::RETURN,
+            );
+            handover.attended = presenters.attended();
             presenters.elected()
         })
         .flatten();
@@ -2696,13 +2699,7 @@ async fn run(
             // published desktop group. Attention remains in the journal;
             // preferences never manufacture an acknowledgement.
             for notice in &snapshot.notices {
-                let focused = presence.values().any(|window| {
-                    notice
-                        .event
-                        .source_session()
-                        .is_some_and(|session| window.focused == Some(session))
-                        || window.focused_target.as_ref() == Some(&notice.event.target)
-                });
+                let focused = handover.read(&presence, &notice.event);
                 if !policy.allows(notice.event.evidence.kind, focused) {
                     withdraw_notice(&mut withdrawals, notice);
                 }
@@ -2851,12 +2848,7 @@ async fn run(
             }
             let (mut event, receipt) = pending.next_event().expect("checked that an event remains");
             name_conversation(&host, &mut event);
-            let focused = presence.values().any(|window| {
-                event
-                    .source_session()
-                    .is_some_and(|session| window.focused == Some(session))
-                    || window.focused_target.as_ref() == Some(&event.target)
-            });
+            let focused = handover.read(&presence, &event);
             let suppressed = !handover.allows_new(&policy, event.evidence.kind, focused);
             let resolved = receipt.as_ref().is_some_and(|receipt| receipt.resolved);
             let direct_session = receipt.is_none() && matches!(event.target, Target::Session(_));
@@ -2983,6 +2975,7 @@ async fn run(
             handover.kept.clone_from(presenters.kept());
             // One that didn't answer in time isn't handed anything now.
             handover.to = presenters.elected();
+            handover.attended = presenters.attended();
             // A window that reconnects can hold what this desktop took over
             // meanwhile, or was about to.
             for notice in &snapshot.notices {
@@ -3018,13 +3011,7 @@ async fn run(
         // A delayed completion stops being a desktop alert once the user has
         // returned to that pane or disabled its category.
         delivery.retain(|_, notice| {
-            let focused = presence.values().any(|window| {
-                notice
-                    .event
-                    .source_session()
-                    .is_some_and(|session| window.focused == Some(session))
-                    || window.focused_target.as_ref() == Some(&notice.event.target)
-            });
+            let focused = handover.read(&presence, &notice.event);
             handover.allows(&policy, notice, focused)
         });
         let handed = |notice: &Notice| handover.presenter(notice).is_some();
