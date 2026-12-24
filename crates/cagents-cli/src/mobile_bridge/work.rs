@@ -387,9 +387,7 @@ fn started(
         .as_deref()
         .is_some_and(|effort| !valid_reasoning_effort(effort))
     {
-        return Err(bad_request(
-            "Name the reasoning effort as the agent does.",
-        ));
+        return Err(bad_request("Name the reasoning effort as the agent does."));
     }
     Ok(Request::StartSession {
         channel: channel_id(channel)?,
