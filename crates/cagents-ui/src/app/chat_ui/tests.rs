@@ -13938,6 +13938,40 @@ fn a_message_being_written_is_saved_without_anything_else_happening() {
     assert_eq!(loaded.unwrap().chat_drafts[&card], "a long message");
 }
 
+/// Saving what is typed in one chat keeps what waits in the others, and text
+/// typed while a save is on its way replaces what that save held.
+#[test]
+fn a_draft_save_keeps_every_draft_and_the_newest_text() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("drafts.sqlite3");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let quiet = draft_chat(&mut app);
+    let typed = draft_chat(&mut app);
+    assert_ne!(quiet, typed);
+    open_session_at(&mut app, path.clone(), "drafts");
+    write(&mut app, quiet, "left for later");
+    app.persist();
+
+    write(&mut app, typed, "first");
+    drop(app.update(Message::NavigationSaveDue(app.navigation_save_generation)));
+    assert_eq!(app.durable.chat_drafts[&typed], "first");
+    // Not flushed: the writer may still hold that save.
+    write(&mut app, typed, " and more");
+    assert!(
+        app.navigation_save.is_some(),
+        "the later text owes its own save"
+    );
+    drop(app.update(Message::NavigationSaveDue(app.navigation_save_generation)));
+    flush_session(&app);
+
+    drop(app);
+    let (_writer, loaded) =
+        crate::session::SessionRuntime::open(path, crate::model::BootId::new("drafts")).unwrap();
+    let loaded = loaded.unwrap();
+    assert_eq!(loaded.chat_drafts[&quiet], "left for later");
+    assert_eq!(loaded.chat_drafts[&typed], "first and more");
+}
+
 /// Entering an empty worktree from the sidebar opens a placeholder, and
 /// leaving discards it. Neither is ever saved, so both wait for the
 /// navigation's own deferred save; a placeholder someone typed into is
