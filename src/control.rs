@@ -396,7 +396,7 @@ impl Refusal {
     pub fn cause(self) -> &'static str {
         use crate::account::remote::ListHeld;
         match self {
-            Self::Busy => "The cagents daemon was busy finishing another operation",
+            Self::Busy => "The background service was busy finishing another operation",
             Self::AccountList(ListHeld::Registry) => "Another window was saving the account list",
             Self::AccountList(ListHeld::Lifecycle) => {
                 "Another window was changing accounts, or an agent was starting on one"
@@ -1555,7 +1555,7 @@ impl ControlClient {
             Some(terminal::ipc::named::ChatAnswerPendingReply) => Ok(()),
             None => Err(ControlError::Remote {
                 code: ProtocolErrorCode::InvalidRequest,
-                message: "This computer's cagents daemon can't take an answer outside its conversation; update it".into(),
+                message: "The cagents background service there can't take an answer outside its chat; update it".into(),
                 retryable: false,
             }),
         }
@@ -2676,7 +2676,7 @@ impl ControlClient {
         if self.protocol() < terminal::ipc::UNCONFIRMED_TERMINAL_CLEANUP {
             return Err(ControlError::Remote {
                 code: ProtocolErrorCode::InvalidRequest,
-                message: "This daemon predates leaving exited terminal processes running; restart the daemon after updating".into(),
+                message: "This background service predates leaving exited terminal processes running; restart it after updating".into(),
                 retryable: false,
             });
         }
@@ -4733,39 +4733,53 @@ impl Drop for StartPolicy {
 /// What the tray and the stop confirmation say when the daemon refused a
 /// stop, or the count before it, because it was busy: nothing was stopped
 /// and the same stop may be asked again.
-pub const STOP_REFUSED_BUSY: &str = "The cagents daemon was busy finishing another operation, so nothing was stopped. Try again in a moment.";
+pub const STOP_REFUSED_BUSY: &str = "The background service was busy finishing another operation, so nothing was stopped. Try again in a moment.";
+
+/// `count` of the chats and terminals a background service runs, together.
+pub fn chats_and_terminals(count: u64) -> String {
+    match count {
+        1 => "1 chat or terminal".to_owned(),
+        count => format!("{count} chats and terminals"),
+    }
+}
 
 /// One plain line about a shutdown outcome, for the tray menu and the stop
 /// confirmation, which have room for a sentence rather than the CLI's full
 /// account of what was and was not requested.
 pub fn shutdown_outcome_summary(outcome: &ShutdownOutcome) -> String {
-    let sessions = |count: u64| match count {
-        1 => "1 hosted session".to_owned(),
-        count => format!("{count} hosted sessions"),
-    };
     match *outcome {
         ShutdownOutcome::Accepted {
             live_terminals_before: 0,
             ..
-        } => "Stopping the daemon…".into(),
+        } => "Stopping the background service…".into(),
         ShutdownOutcome::Accepted {
             live_terminals_before,
             ..
-        } => format!("Stopping… {} will close", sessions(live_terminals_before)),
+        } => format!(
+            "Stopping… {} will close",
+            chats_and_terminals(live_terminals_before)
+        ),
         ShutdownOutcome::EmptyRequired { current_count }
         | ShutdownOutcome::ConfirmationRequired { current_count } => {
-            format!("Stop needs confirmation: {} open", sessions(current_count))
+            format!(
+                "Stop needs confirmation: {} open",
+                chats_and_terminals(current_count)
+            )
         }
         ShutdownOutcome::InventoryChanged { current_count } => format!(
-            "Not stopped: hosted sessions or background tasks changed ({} sessions now). Refresh and try again.",
-            current_count
+            "Not stopped: chats, terminals or background tasks changed ({} open now). Refresh and try again.",
+            chats_and_terminals(current_count)
         ),
         ShutdownOutcome::Expired => "Not stopped: the confirmation expired. Try again.".into(),
-        ShutdownOutcome::DaemonRestarted => "Not stopped: the daemon restarted. Try again.".into(),
+        ShutdownOutcome::DaemonRestarted => {
+            "Not stopped: the background service restarted. Try again.".into()
+        }
         ShutdownOutcome::InvalidCapability => {
             "Not stopped: the confirmation was not accepted. Try again.".into()
         }
-        ShutdownOutcome::AlreadyShuttingDown => "The daemon is already stopping…".into(),
+        ShutdownOutcome::AlreadyShuttingDown => {
+            "The background service is already stopping…".into()
+        }
     }
 }
 

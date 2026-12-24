@@ -97,11 +97,12 @@ fn wait_with_observers(
             Ok(result) => {
                 let lease = result
                     .and_then(|lease| {
-                        lease
-                            .ok_or_else(|| io::Error::other("daemon lease waiter cancelled").into())
+                        lease.ok_or_else(|| {
+                            io::Error::other("background service lease waiter cancelled").into()
+                        })
                     })
                     .map_err(|error| {
-                        eprintln!("Could not acquire daemon descriptor: {error}");
+                        eprintln!("Could not acquire background service descriptor: {error}");
                         invalid(SERVICE_NOT_STOPPED)
                     })?;
                 // The lease is free while the source is still exiting. Hand
@@ -109,7 +110,7 @@ fn wait_with_observers(
                 // successor's store maintenance never sees a live source.
                 if !source.exited_within(exit_after_release)? {
                     eprintln!(
-                        "Source {pid} released the daemon descriptor but did not exit within {}s",
+                        "Source {pid} released the background service descriptor but did not exit within {}s",
                         exit_after_release.as_secs()
                     );
                     return Err(invalid(SERVICE_NOT_STOPPED));
@@ -117,7 +118,7 @@ fn wait_with_observers(
                 return Ok(lease);
             }
             Err(RecvTimeoutError::Disconnected) => {
-                eprintln!("Daemon descriptor waiter exited unexpectedly");
+                eprintln!("Background service descriptor waiter exited unexpectedly");
                 return Err(invalid(SERVICE_NOT_STOPPED));
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -136,7 +137,7 @@ fn wait_with_observers(
             && Some(holder) != source.locker_pid
             && stopping != Some(holder)
         {
-            eprintln!("Daemon handoff contender {holder}, source {pid}");
+            eprintln!("Background service handoff contender {holder}, source {pid}");
             contenders += 1;
             if contenders > 3 {
                 return Err(invalid(ANOTHER_SERVICE));
@@ -150,7 +151,7 @@ fn wait_with_observers(
             && source_exited_at.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5)
         {
             eprintln!(
-                "Source {pid} exited without releasing the daemon descriptor; holder {:?}",
+                "Source {pid} exited without releasing the background service descriptor; holder {:?}",
                 holder_pid(&paths)?
             );
             return Err(invalid(SERVICE_NOT_STOPPED));

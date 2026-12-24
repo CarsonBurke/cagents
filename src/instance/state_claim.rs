@@ -146,8 +146,8 @@ impl std::fmt::Display for StateInUse {
             Claimant::Daemon => {
                 write!(
                     formatter,
-                    "Another cagents daemon{process} is already using this cagents data{runtime}. \
-                     Two daemons on the same data overwrite each other's chats, so cagents did \
+                    "Another cagents background service{process} is already using this cagents data{runtime}. \
+                     Two background services on the same data overwrite each other's chats, so cagents did \
                      not start another one here."
                 )?;
                 // The runtime directory is the session's XDG_RUNTIME_DIR
@@ -158,7 +158,7 @@ impl std::fmt::Display for StateInUse {
                     Some(session) => write!(
                         formatter,
                         " Use cagents in the session that started it (XDG_RUNTIME_DIR={}), or \
-                         stop that daemon there to use cagents here.",
+                         stop that background service there to use cagents here.",
                         session.display()
                     )?,
                     None => write!(formatter, " Stop {holder} to use cagents here.")?,
@@ -171,12 +171,12 @@ impl std::fmt::Display for StateInUse {
             }
             Claimant::Maintenance => write!(
                 formatter,
-                "Another cagents daemon{process} is using this cagents data{runtime}, so its \
+                "Another cagents background service{process} is using this cagents data{runtime}, so its \
                  saved data can't be changed now. Stop {holder} first."
             ),
             Claimant::Window => write!(
                 formatter,
-                "This cagents window is already open in another session{process}{runtime}. Two \
+                "This cagents window is already open in another login session{process}{runtime}. Two \
                  copies of one window overwrite each other's saved layout, so this one did not \
                  open. Use the open window, or close it first."
             ),
@@ -344,7 +344,7 @@ pub(crate) fn require_idle_for_installation() -> io::Result<()> {
             Ok(_) => (),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 let message = if daemon {
-                    "the cagents daemon is running and using saved work; stop it before installing or removing cagents"
+                    "the cagents background service is running and using saved work; stop it before installing or removing cagents"
                 } else {
                     "a cagents window is using saved work; close it before installing or removing cagents"
                 };

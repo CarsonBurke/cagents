@@ -1,3 +1,5 @@
+mod tall_rows;
+
 fn sidebar_props(model: &SidebarModel, state: &SidebarState) -> SidebarProjectsProps {
     SidebarProjectsProps::capture(model, state, false, false)
 }
@@ -3295,6 +3297,7 @@ fn rail_cells_keep_one_size_and_their_badges_inside_it() {
             Some(1),
             "",
             false,
+            None,
         );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
@@ -3341,6 +3344,7 @@ fn channel_hover_delete_targets_its_row_and_the_rail_cell_opens_it() {
             Some(1),
             "",
             false,
+            None,
         );
         let mut tree = Tree::new(&element);
         let width = if compact { rail::CELL_WIDTH } else { 240.0 };
@@ -3575,6 +3579,7 @@ fn channel_row_layout(channel: &SidebarChannel, width: f32, hovered: bool) -> Ch
         Some(1),
         "",
         false,
+        None,
     );
     let renderer = headless_renderer();
     let mut tree = Tree::new(&element);
@@ -3946,6 +3951,7 @@ fn a_row_offers_to_settle_and_read_what_it_shows() {
             Some(1),
             "",
             false,
+            None,
         );
         (channel.id, chosen_in_menu(element, MARK_DONE_LABEL))
     };
@@ -4099,6 +4105,7 @@ fn a_channels_tooltip_and_name_list_every_member() {
             Some(1),
             "",
             false,
+            None,
         ),
     );
     assert!(names.iter().any(|name| name.contains(members)), "{names:?}");
@@ -4291,6 +4298,7 @@ fn row_quick_delete_centers_its_glyph_in_the_whole_hit_area() {
             Some(1),
             "",
             false,
+            None,
         ),
         Size::new(width, WORKTREE_ROW_HEIGHT),
         hover,
@@ -5094,6 +5102,7 @@ fn project_filters_restore_native_scroll_without_viewport_messages() {
                 .into(),
             filter,
             row_interaction::StickyViewport::default(),
+            Default::default(),
         )
     };
     let mut element = make(SidebarFilter::All, 1_000.0);
@@ -5431,6 +5440,7 @@ fn navigation_rows_share_one_content_grid() {
                 None,
                 false,
                 row_interaction::StickyViewport::default(),
+                &Default::default(),
             ),
             width,
         )
@@ -5783,6 +5793,7 @@ fn idle_rows_keep_full_strength_names() {
             None,
             "",
             false,
+            None,
         )
     };
     // How much ink the name lays down: its pixels' departure from the
@@ -5970,6 +5981,7 @@ fn row_indicators_end_the_label_without_moving_it() {
             Some(1),
             "",
             false,
+            None,
         );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
@@ -11210,6 +11222,7 @@ fn project_section(
         state.drawn_selection(),
         false,
         row_interaction::StickyViewport::default(),
+        &Default::default(),
     )
 }
 
@@ -13567,6 +13580,7 @@ fn rows_out_of_view_of_the_project_scroll_let_frame_broadcasts_pass() {
         logs.rows(100),
         SidebarFilter::All,
         row_interaction::StickyViewport::default(),
+        Default::default(),
     );
     let renderer = headless_renderer();
     let mut tree = Tree::new(&list);
