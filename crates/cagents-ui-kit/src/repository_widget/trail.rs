@@ -128,6 +128,11 @@ impl RepositoryRuntime {
     pub(super) fn place(&self) -> Option<Place> {
         let view = if let Some((basis, old_path)) = &self.committed_selection {
             View::Committed(basis.clone(), old_path.clone())
+        } else if let Some(followed) = self.followed()
+            && self.shows_diff()
+            && followed.basis.is_immutable()
+        {
+            View::Committed(followed.basis.clone(), followed.old_path.clone())
         } else if self.shows_diff()
             && matches!(
                 self.diff_basis,

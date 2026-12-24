@@ -77,3 +77,18 @@ atomic box without changing the line's height. A change of tokens or font
 re-attributes every line; otherwise only unshaped lines around the viewport
 are, so typing costs one line. `inline_boxes` reads each box's first glyph
 from the drawn runs. Remove it with the core extension.
+
+# Whole-text hits
+
+`Paragraph::hit_test` adds the start of the line it hit
+(vendor/iced-core/README.cagents.md).
+
+# Highlighting lines that are not laid out
+
+`Editor::highlight` expected a layout of every row that the editor's height
+divided by the row height gives. Layout adds up row heights instead, and in
+`f32` that can come to a row fewer at a fractional row height; the window
+closed at such a height. It now stops at the first line without a layout, which
+nothing draws, and forgets the cached caret afterwards, since its last layout
+may scroll. Covered by `every_pane_height_draws_at_a_fractional_line_height`
+in cagents-ui-kit.

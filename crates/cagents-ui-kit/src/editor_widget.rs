@@ -1193,16 +1193,24 @@ pub enum HistoryCommand {
 /// Letters are read through the physical key as well, so the chords stay
 /// where they are on a non-Latin keyboard layout.
 pub fn history_command(press: &KeyPress) -> Option<HistoryCommand> {
-    if !matches!(press.status, Status::Focused { .. })
-        || !press.modifiers.command()
-        || press.modifiers.alt()
-    {
+    matches!(press.status, Status::Focused { .. })
+        .then(|| history_chord(&press.key, press.physical_key, press.modifiers))
+        .flatten()
+}
+
+/// The same chords, for a surface that shows a buffer without its editor.
+pub fn history_chord(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> Option<HistoryCommand> {
+    if !modifiers.command() || modifiers.alt() {
         return None;
     }
-    match crate::interaction::latin_key(&press.key, press.physical_key)? {
-        'z' if press.modifiers.shift() => Some(HistoryCommand::Redo),
+    match crate::interaction::latin_key(key, physical_key)? {
+        'z' if modifiers.shift() => Some(HistoryCommand::Redo),
         'z' => Some(HistoryCommand::Undo),
-        'y' if !press.modifiers.shift() => Some(HistoryCommand::Redo),
+        'y' if !modifiers.shift() => Some(HistoryCommand::Redo),
         _ => None,
     }
 }

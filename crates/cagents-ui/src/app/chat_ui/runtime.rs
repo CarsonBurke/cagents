@@ -135,7 +135,7 @@ impl Runtime {
     pub(in crate::app) fn named_in_draft(&mut self) {
         self.completion = completion::State::default();
         self.revision = self.revision.wrapping_add(1);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         // The caret moved with the name, onto or off an image's reference.
         self.follow_caret_reference();
     }
@@ -186,7 +186,7 @@ impl Runtime {
                 self.revision = self.revision.wrapping_add(1);
                 let previous_typing = self.completion_typing.take();
                 let typed = matches!(edit, text_editor::Edit::Insert(_));
-                self.end_history_walk();
+                self.adopt_recalled_prompt();
                 // An edit takes an image's reference whole or not at all.
                 // Undo returns to the cursor as the edit found it once whole,
                 // not to the reference a Backspace beside it selects.
@@ -550,7 +550,7 @@ impl Runtime {
         self.reconcile_references(inline, place);
         self.completion.restart(true);
         self.revision = self.revision.wrapping_add(1);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         self.settle_restored_notice();
         self.aim_empty_draft();
         self.follow_caret_reference();
@@ -625,7 +625,7 @@ impl Runtime {
             std::time::Instant::now(),
         );
         self.reconcile_references(inline, TrayPlace::BesideReferences);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         true
     }
 
@@ -663,7 +663,7 @@ impl Runtime {
             std::time::Instant::now(),
         );
         // Like any edit, it makes the message shown the draft.
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         self.dismiss_suggestion();
         self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         self.completion.restart(true);
@@ -696,7 +696,7 @@ impl Runtime {
                 std::time::Instant::now(),
             );
             // Like any edit, it makes the message shown the draft.
-            self.end_history_walk();
+            self.adopt_recalled_prompt();
             self.forget_unused_reference_counts();
         }
         self.mutate_attachment_draft(draft_input::Mutation::Attachments);
@@ -835,15 +835,7 @@ impl Runtime {
         };
         let mut composer = text_editor::Content::with_text(&combined);
         // The caret lands where revising the message continues from.
-        let last = text.lines().next_back().unwrap_or_default();
-        composer.move_to(text_editor::Cursor {
-            position: text_editor::Position {
-                line: text.lines().count().saturating_sub(1),
-                // A column counts bytes of its line.
-                column: last.len(),
-            },
-            selection: None,
-        });
+        pending_admission::move_caret_to(&mut composer, text.len());
         if keep_selection && !draft_empty {
             let unsent = self.unsent_composer();
             let flat = unsent.flat();
@@ -1034,15 +1026,8 @@ impl Runtime {
                     draft.insert(end, '\n');
                 }
             }
-            let before_caret = &draft[..end];
             let mut composer = text_editor::Content::with_text(&draft);
-            composer.move_to(text_editor::Cursor {
-                position: text_editor::Position {
-                    line: before_caret.bytes().filter(|byte| *byte == b'\n').count(),
-                    column: before_caret.rsplit('\n').next().unwrap_or_default().len(),
-                },
-                selection: None,
-            });
+            pending_admission::move_caret_to(&mut composer, end);
             let unsent = self.unsent_composer();
             let flat = unsent.flat();
             pending_admission::keep_selection_after_insert(
@@ -1092,6 +1077,7 @@ impl Runtime {
     /// An update stops turns of its own accord, and what waits for it goes
     /// once it is done.
     pub(super) fn observe_stopped_followups(&mut self, snapshot: &Snapshot) {
+        let waited = self.followups_stopped;
         if self.followups.is_empty() {
             self.followups_stopped = false;
         } else if !snapshot.busy
@@ -1102,6 +1088,10 @@ impl Runtime {
             && !self.update_holds
         {
             self.followups_stopped = true;
+        }
+        if self.followups_stopped != waited {
+            // The daemon waits only for what goes by itself.
+            let _ = self.present();
         }
     }
 
@@ -1140,6 +1130,7 @@ impl Runtime {
             }
         }
         self.release_followups(self.snapshot.turn_generation);
+        let _ = self.present();
     }
 
     /// What this window holds that goes without the reader sending it: all
@@ -1575,15 +1566,8 @@ impl Runtime {
             .unwrap_or_default();
         batch.prefix = draft[..caret].to_owned();
         batch.prefix_files = files[..last_file].to_vec();
-        let before_caret = &draft[..caret];
         let mut composer = text_editor::Content::with_text(&draft);
-        composer.move_to(text_editor::Cursor {
-            position: text_editor::Position {
-                line: before_caret.bytes().filter(|byte| *byte == b'\n').count(),
-                column: before_caret.rsplit('\n').next().unwrap_or_default().len(),
-            },
-            selection: None,
-        });
+        pending_admission::move_caret_to(&mut composer, caret);
         self.insert_in_draft(composer, bytes, attachment_draft::Side::After);
         self.end_history_walk();
         self.replace_attachments(files);
@@ -1791,8 +1775,8 @@ impl Runtime {
     }
 
     /// The composer's text and attachments, after `queued`, the messages on
-    /// their way the provider has not taken yet, and the held follow-ups,
-    /// each part on its own line, every attachment once.
+    /// their way the provider has not taken yet, the held follow-ups and the
+    /// drafts set aside, each part on its own line, every attachment once.
     pub(super) fn unsent_with_held(&self, queued: Option<&Queued>) -> (String, Vec<Attachment>) {
         self.unsent_with(queued, commands::Leaving::Chat, |_| true)
     }
@@ -1828,6 +1812,12 @@ impl Runtime {
                 followups
                     .iter()
                     .map(|(text, attachments)| (text.as_str(), attachments.as_slice())),
+            )
+            .chain(
+                self.history
+                    .set_aside()
+                    .iter()
+                    .map(|draft| (draft.text.as_str(), draft.attachments.as_slice())),
             );
         let draft = self.unsent_text();
         let mut text = String::new();
@@ -2081,6 +2071,7 @@ impl Runtime {
             presentation_revision: 0,
             presentation_evicted: false,
             last_presented_tail: None,
+            last_presented_start: None,
             preview_request: None,
             preview_gallery: Vec::new(),
             syntax_theme,
@@ -2148,6 +2139,7 @@ impl Runtime {
             child_unfolded: HashMap::new(),
             unfolded: Revised::default(),
             answers: HashMap::new(),
+            saved_answers: Vec::new(),
             denial_notes: HashSet::new(),
             request_cards: request_card::Cards::default(),
             keyboard_card: None,
@@ -2232,6 +2224,7 @@ impl Runtime {
         self.kept_children.clear();
         self.presentation_evicted = false;
         self.last_presented_tail = None;
+        self.last_presented_start = None;
         self.turns = Revised::default();
         self.settled_folds.clear();
         self.reports.clear();

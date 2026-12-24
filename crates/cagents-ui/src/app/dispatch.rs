@@ -88,10 +88,11 @@ impl Cagents {
                         self.update_device(device_ui::Action::ChooseProject),
                     );
                 }
-                // Project and worktree management reads this computer's
+                // The rest of project management reads this computer's
                 // Git; a device's is in Device files. A repository pane's
-                // actions pass, since the pane works on the device's files.
-                Message::ProjectUi(_) | Message::SubmitWorktree => {
+                // actions pass, since the pane works on the device's files,
+                // and so does the worktree dialog, which asks the device.
+                Message::ProjectUi(_) => {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
                         "Manage a device's projects and worktrees from the device menu",
@@ -417,23 +418,28 @@ impl Cagents {
             Message::NewEditor => self.add_editor(),
             Message::TerminalHandoffsCommitted { result } => {
                 self.terminal_recovery.handoff_commit_inflight = false;
+                let since = std::mem::take(&mut self.terminal_recovery.handoffs_since_commit);
                 let notice = match result {
                     Ok(results) => {
                         let mut failures = Vec::new();
                         for (terminal, result) in results {
+                            // Recorded again meanwhile, so the flush may not hold it.
+                            if since.contains(&terminal) {
+                                continue;
+                            }
                             // The flush came first, so these are saved even
                             // when the daemon has yet to take the receipt.
-                            if let Some(card) = self.terminal_recovery.unsaved_chat_returns.remove(&terminal.id) {
+                            if let Some(card) = self.terminal_recovery.unsaved_chat_returns.remove(&terminal) {
                                 self.resolve_notice(NoticeKey::ChatReturn(card));
                             }
-                            if self.terminal_recovery.pending_handoffs.get(&terminal.id) != Some(&terminal) {
+                            if !self.terminal_recovery.pending_handoffs.contains_key(&terminal) {
                                 continue;
                             }
                             match result {
                                 Ok(()) => {
-                                    self.terminal_recovery.pending_handoffs.remove(&terminal.id);
+                                    self.terminal_recovery.pending_handoffs.remove(&terminal);
                                 }
-                                Err(error) => failures.push((terminal.id, error)),
+                                Err(error) => failures.push((terminal, error)),
                             }
                         }
                         failures.first().map(|(_, error)| {
@@ -693,6 +699,10 @@ impl Cagents {
             Message::DeviceGitHubRead { project_id, result } => {
                 self.device_github_read(project_id, result)
             }
+            Message::DeviceStatusesRead { project_id, result } => {
+                self.device_statuses_read(project_id, result);
+                Task::none()
+            }
             Message::RepositoryIdentified {
                 project_id,
                 repository,
@@ -878,21 +888,15 @@ impl Cagents {
                 if self.modal_is_open() {
                     return Task::none();
                 }
-                let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+                let Some(key) = self.staging_worktree(card, stage) else {
                     return Task::none();
                 };
-                let Some(source) = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
-                    .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)
-                else {
+                let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
                     return Task::none();
                 };
                 let Some(selection) = runtime.selected_staging_selection(stage) else {
                     return Task::none();
                 };
-                let key = source.key.clone();
                 self.dispatch(Message::Sidebar(if stage {
                     SidebarAction::Stage {
                         key,
@@ -909,16 +913,10 @@ impl Cagents {
                 if self.modal_is_open() {
                     return Task::none();
                 }
-                let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+                let Some(key) = self.staging_worktree(card, stage) else {
                     return Task::none();
                 };
-                let Some(key) = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
-                    .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)
-                    .map(|source| source.key.clone())
-                else {
+                let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
                     return Task::none();
                 };
                 match runtime.hunk_staging(&hunk, stage) {
@@ -2574,15 +2572,11 @@ impl Cagents {
                     .map_or_else(Task::none, |dialog| dialog.pick_branch(field, name));
                 Task::batch([picked, self.compare_worktree_base()])
             }
-            Message::WorktreeRefsLoaded {
-                project_id,
-                repository,
-                result,
-            } => self.finish_worktree_refs_load(project_id, &repository, result),
+            Message::WorktreeRefsLoaded { dialog, result } => {
+                self.finish_worktree_refs_load(dialog, result)
+            }
             Message::WorktreeBaseCompared { copy, counts } => {
-                if let Some(dialog) = &mut self.dialogs.worktree {
-                    dialog.compared.insert(*copy, counts);
-                }
+                self.finish_worktree_base_comparison(*copy, counts);
                 Task::none()
             }
             Message::WorktreeDestinationChanged(value) => {
@@ -2597,13 +2591,16 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Message::WorktreeSetupLoaded {
-                project_id,
-                repository,
-                result,
-            } => {
-                self.finish_worktree_setup_load(project_id, repository, result);
-                Task::none()
+            Message::DeviceWorktreeLost {
+                operation,
+                generation,
+                reason,
+            } => self.lose_device_worktree(operation, generation, &reason),
+            Message::DeviceWorktreesListed { settled, result } => {
+                self.restore_device_worktrees(settled, result)
+            }
+            Message::WorktreeProjectLoaded { dialog, result } => {
+                self.finish_worktree_project_load(dialog, result.map(|project| *project))
             }
             Message::ToggleWorktreeSetupSkip => {
                 if let Some(dialog) = &mut self.dialogs.worktree {
@@ -2613,11 +2610,11 @@ impl Cagents {
             }
             Message::TrustWorktreeSetup => self.trust_worktree_setup(),
             Message::WorktreeSetupTrusted {
-                project_id,
+                dialog,
                 fingerprint,
                 result,
             } => {
-                self.finish_worktree_setup_trust(project_id, fingerprint, result);
+                self.finish_worktree_setup_trust(dialog, fingerprint, result);
                 Task::none()
             }
             Message::WorktreeSetupPrepared { worktree, result } => {
@@ -2668,6 +2665,13 @@ impl Cagents {
                 worktree,
                 warnings,
             } => {
+                if crate::device::is_remote() {
+                    return self.enter_created_device_worktree(
+                        project_id,
+                        worktree.path,
+                        &warnings,
+                    );
+                }
                 if let Some(session) = &self.session {
                     session.save_worktrees([WorktreeState {
                         id: worktree.id,
@@ -2693,9 +2697,12 @@ impl Cagents {
                     .iter_mut()
                     .find(|project| project.id == project_id)
                 {
-                    project
-                        .worktrees
-                        .push(SidebarWorktree::from_repository(&worktree, None));
+                    // A read of the repository can list it first.
+                    if project.worktrees.iter().all(|row| row.id != worktree.id) {
+                        project
+                            .worktrees
+                            .push(SidebarWorktree::from_repository(&worktree, None));
+                    }
                 }
                 // The new row, its channel and that channel's first pane
                 // are projected after this update.
@@ -2714,19 +2721,19 @@ impl Cagents {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.base = value;
                 }
-                Task::none()
+                self.pull_request_edited()
             }
             Message::PullRequestHeadChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.head = value;
                 }
-                Task::none()
+                self.pull_request_edited()
             }
             Message::PullRequestTitleChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.title = value;
                 }
-                Task::none()
+                self.pull_request_edited()
             }
             Message::PullRequestBodyCursor(cursor) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
@@ -2735,20 +2742,22 @@ impl Cagents {
                 Task::none()
             }
             Message::PullRequestBodyChanged(action) => {
+                let is_edit = action.is_edit();
                 if let Some(dialog) = &mut self.dialogs.pull_request {
-                    let is_edit = action.is_edit();
                     dialog.body.0.perform(action);
-                    if is_edit {
-                        self.pull_request_dictation_edited();
-                    }
                 }
-                Task::none()
+                if is_edit {
+                    self.pull_request_dictation_edited();
+                    self.pull_request_edited()
+                } else {
+                    Task::none()
+                }
             }
             Message::PullRequestDraftChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.draft = value;
                 }
-                Task::none()
+                self.pull_request_edited()
             }
             Message::PullRequestRetryConfirmed(confirmed) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request
@@ -2771,7 +2780,9 @@ impl Cagents {
                 mut dialog,
                 generation,
                 result,
-            } => match result {
+            } => {
+                let saved = self.pull_request_answered(&dialog, &result);
+                let answered = match result {
                 Ok(PullRequestCreationOutcome::Created { url, .. }) => {
                     self.status = Some(TransientNotice::success(Raised::Asked, format!(
                         "Created pull request {url}"
@@ -2808,7 +2819,9 @@ impl Cagents {
                     self.status = Some(not_sent.notice());
                     self.restore_pull_request_dialog(*dialog, generation)
                 }
-            },
+                };
+                Task::batch([saved, answered])
+            }
             Message::RestorePullRequestDialog { dialog, generation } => {
                 self.restore_pull_request_dialog(dialog, generation)
             }
@@ -2816,7 +2829,7 @@ impl Cagents {
             Message::KeyEvent { event, captured } => {
                 #[cfg(any(test, feature = "development"))]
                 let check = key_filter::take().map(|label| self.key_filter_check(label));
-                let answered = captured && is_enter_press(&event);
+                let answered = captured && (is_enter_press(&event) || is_space_press(&event));
                 let (task, key_projection) = self.key_event(event, captured);
                 #[cfg(any(test, feature = "development"))]
                 if let Some(check) = check {
@@ -3020,6 +3033,13 @@ impl Cagents {
             Message::AgentAsked { card, ask, workers } => {
                 self.put_in_agents_chat(card, *ask, &workers)
             }
+            Message::LinesAsked {
+                card,
+                focused,
+                quote,
+                target,
+                workers,
+            } => self.put_lines_in_agents_chat(card, focused, quote, *target, &workers),
             Message::ReviewStepFile { card, forward } => {
                 if self.modal_is_open() {
                     return Task::none();
@@ -3847,6 +3867,7 @@ impl Cagents {
         let sign_in_return = self.settle_sign_in_return();
         let settled_sign_ins = self.tidy_settled_sign_ins();
         projection_stage!("automation_accounts", self.sync_automation_accounts());
+        let installs = projection_stage!("installs", self.sync_installs());
         let start_page = projection_stage!("start_page", self.sync_start_page());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
@@ -3868,6 +3889,7 @@ impl Cagents {
             sign_in_return,
             settled_sign_ins,
             saved_views,
+            installs,
             start_page,
         ])
     }

@@ -124,7 +124,8 @@ impl Unavailable {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Standing {
     /// One of its accounts has been seen signed in, or its CLI answers
-    /// without saying who is, as Codex does on an API key.
+    /// without saying who is, as Codex does with a model provider of its
+    /// own.
     Proven,
     /// Nothing says it can't, and nothing has shown it can.
     Unproven,

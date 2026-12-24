@@ -1231,7 +1231,7 @@ impl Runtime {
         self.follow_caret_reference();
         self.revision = self.revision.wrapping_add(1);
         self.completion.restart(true);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         match applied {
             Some(change) => draft_input::AppliedInput::Text(change),
             None if self.attachments.len() != attachment_count => {
@@ -1247,11 +1247,16 @@ impl Runtime {
         if self.attachment_inserts.count() == 0 {
             return None;
         }
+        let sends_after = self.attachment_inserts.admission.has_pending_send();
         let Some(percent) = self.attachment_inserts.transfers.percent() else {
-            return Some("Pasting…".into());
+            return Some(if sends_after {
+                "Pasting… Your message sends when it's done.".into()
+            } else {
+                "Pasting…".into()
+            });
         };
         let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
-        Some(if self.attachment_inserts.admission.has_pending_send() {
+        Some(if sends_after {
             format!("Sending to {device}… {percent}%. Your message sends when it's done.")
         } else {
             format!("Sending to {device}… {percent}%")

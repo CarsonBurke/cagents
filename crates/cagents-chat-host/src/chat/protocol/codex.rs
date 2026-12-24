@@ -25,10 +25,15 @@ use std::{
 };
 
 mod adapter;
+mod auto_review;
+mod errors;
 mod events;
 mod hooks;
 mod images;
+mod outage;
+mod recorded_agents;
 mod reports;
+mod reroute;
 pub mod rollout;
 mod session;
 mod terminals;
@@ -765,7 +770,6 @@ fn create_inner(
             effective_model: None,
             effective_reasoning: None,
             running_model: None,
-            reroute_notice: None,
             running_reasoning: None,
             model_turn: None,
             model_turn_settled: false,
@@ -823,6 +827,8 @@ fn create_inner(
             branch_points: Vec::new(),
             is_child: false,
             child_failure: None,
+            outage: None,
+            reroute: None,
             child_buffer: BTreeMap::new(),
             reports: reports::Reports::default(),
             waiting_child_resumes: BTreeMap::new(),
@@ -995,6 +1001,13 @@ enum Pending {
     Other,
     /// A `thread/settings/update` for permissions, until Codex answers.
     PermissionMode,
+    /// The model and effort asked for the rest of `turn`, whose answer says
+    /// whether Codex took them into it.
+    TurnModel {
+        turn: String,
+        model: String,
+        reasoning: Option<String>,
+    },
     /// The person's steer of the turn, whose answer says whether Codex took
     /// the message.
     Steer,
@@ -1286,9 +1299,6 @@ struct Codex {
     effective_model: Option<String>,
     effective_reasoning: Option<String>,
     running_model: Option<String>,
-    /// What this turn said of its move to another model, until the warning
-    /// Codex sends with it completes it.
-    reroute_notice: Option<Item>,
     running_reasoning: Option<String>,
     /// Exact turn owning the displayed model, independent of the pricing
     /// estimator's provisional request matching.
@@ -1388,6 +1398,10 @@ struct Codex {
     /// The turn and message of the last final error a child reported, which
     /// Codex repeats in that turn's failed completion: one failure, one item.
     child_failure: Option<(String, String)>,
+    /// The latest outage told of, whose row its next attempt updates.
+    outage: Option<outage::Outage>,
+    /// The latest reroute told of, until the warning that explains it comes.
+    reroute: Option<reroute::Reroute>,
     child_buffer: BTreeMap<String, ChildFrameBuffer>,
     /// What this conversation's subagents reported back, for its report rows.
     reports: reports::Reports,
@@ -1552,31 +1566,11 @@ fn unloaded_notice_id(child: &str) -> String {
 }
 
 /// Advisory provider messages belong to the transcript, at their arrival
-/// position. Each occurrence has its own identity so later work and retries
-/// cannot move an old notice to the end or overwrite a previous one.
+/// position. Each occurrence has its own identity so later work cannot move an
+/// old notice to the end or overwrite a previous one.
 fn session_notice(text: String) -> Event {
-    transcript_notice("codex-notice", text)
-}
-
-/// How to get the chosen model back, with its link, from the warning Codex
-/// sends right after it moved a turn to another model. The rest says again
-/// that it moved, naming models that are fixed in its text rather than the
-/// ones it used. `None` for any other text.
-fn regain_access(warning: &str) -> Option<&str> {
-    let (used, access) = warning
-        .strip_prefix(
-            "Your account was flagged for potentially high-risk cyber activity and this request was routed to ",
-        )?
-        .split_once(" as a fallback. ")?;
-    (!used.contains(char::is_whitespace)
-        && access.starts_with("To regain access to ")
-        && access.contains("https://"))
-    .then_some(access)
-}
-
-fn transcript_notice(id_prefix: &str, text: String) -> Event {
     Event::Item(Item {
-        id: format!("{id_prefix}:{}", uuid::Uuid::new_v4()),
+        id: format!("codex-notice:{}", uuid::Uuid::new_v4()),
         role: Role::System,
         content: ItemContent::Text {
             text,

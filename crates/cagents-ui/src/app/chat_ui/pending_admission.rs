@@ -138,6 +138,16 @@ fn editor_text(composer: &text_editor::Content) -> crate::editor_history::Excerp
     attachment_draft::excerpt(composer, 0, composer.line_count().saturating_sub(1))
 }
 
+/// Puts the caret at a byte of the text `composer` holds, on the line the
+/// editor has it on: a lone carriage return begins one too.
+pub(super) fn move_caret_to(composer: &mut text_editor::Content, offset: usize) {
+    let position = editor_text(composer).position(offset);
+    composer.move_to(text_editor::Cursor {
+        position,
+        selection: None,
+    });
+}
+
 /// Keeps placement on the original draft as an automatic queue receipt adds text.
 pub(super) fn keep_selection_after_insert(
     old: &text_editor::Content,
@@ -380,6 +390,7 @@ impl Runtime {
         !self.unsent_attachments().is_empty()
             || self.attachment_inserts.owes_device()
             || !self.unsent_text().trim().is_empty()
+            || !self.history.set_aside().is_empty()
     }
 
     pub(super) fn pending_admission_view(
@@ -1223,6 +1234,15 @@ impl Cagents {
         }
     }
 
+    /// Whether the chat `card`, which awaits admission, is on its way: not a
+    /// copy, not fenced, and not waiting for the reader to try again.
+    pub(in crate::app) fn chat_opens_by_itself(&self, card: CardId) -> bool {
+        matches!(
+            self.pending_pane(card),
+            PendingPane::Waiting { retry: false, .. }
+        )
+    }
+
     /// Stashes what the chat `card` shows and takes away its runtime, so the
     /// pane reopens as `session` with the same draft, attachments, queued
     /// prompts and model, and with its caret and selection where they were.
@@ -1612,12 +1632,11 @@ impl Cagents {
             saved_copy = Some(retained);
             let position = self.workspace.order().position(|id| id == pane.id);
             if let Some(index) = position {
-                let card = WorkspaceCard::new(
+                let card = WorkspaceCard::from_saved(
                     retained,
-                    local_card.title,
-                    CardWidth::Fraction(local_card.width_fraction),
-                )
-                .expect("saved pane is valid");
+                    &local_card.title,
+                    local_card.width_fraction,
+                );
                 let update = self
                     .workspace
                     .add_card(card, index + 1, false)

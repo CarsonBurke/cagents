@@ -54,6 +54,8 @@ impl Failure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Standing {
     Working,
+    /// At work still, on a turn it was asked to stop.
+    Stopping,
     /// Waiting for the user to allow or refuse an action.
     Approval,
     /// Waiting for the user to review the plan it made.
@@ -82,8 +84,9 @@ pub enum Standing {
 }
 
 impl Standing {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Working,
+        Self::Stopping,
         Self::Approval,
         Self::Plan,
         Self::Question,
@@ -104,6 +107,7 @@ impl Standing {
     pub const fn words(self) -> &'static str {
         match self {
             Self::Working => "Working",
+            Self::Stopping => "Stopping",
             Self::Approval => "Waiting for your permission",
             Self::Plan => "Waiting for you to review a plan",
             Self::Question => "Waiting for your answer",
@@ -124,6 +128,35 @@ impl Standing {
         let mut words = self.words().to_owned();
         words[..1].make_ascii_lowercase();
         words
+    }
+
+    /// Its name in what the daemon sends, which never changes.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Stopping => "stopping",
+            Self::Approval => "approval",
+            Self::Plan => "plan",
+            Self::Question => "question",
+            Self::Waiting => "waiting",
+            Self::Failed(Failure::Failed) => "failed",
+            Self::Failed(Failure::Crashed) => "crashed",
+            Self::Failed(Failure::CutOff) => "cut_off",
+            Self::Limited => "limited",
+            Self::Background => "background",
+            Self::Starting => "starting",
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::NotConnected => "not_connected",
+            Self::NotRunning => "not_running",
+        }
+    }
+
+    /// The standing `name` names, or `None` for one a later daemon knows.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|standing| standing.name() == name)
     }
 
     /// Whether the agent is held up until the user does something it asks.
@@ -148,6 +181,8 @@ pub struct Evidence {
     pub failure: Option<Failure>,
     /// A usage limit stops it. Its failure, if it has one, is that limit.
     pub limited: bool,
+    /// The turn it works on was asked to stop.
+    pub stopping: bool,
     /// It is being started or reopened.
     pub starting: bool,
     /// Whoever would know what it does can't be asked.
@@ -174,7 +209,11 @@ impl Evidence {
         }
         // One at work again was tried again.
         if activity == ActivityState::Working {
-            return Standing::Working;
+            return if self.stopping {
+                Standing::Stopping
+            } else {
+                Standing::Working
+            };
         }
         if let Some(failure) = self.failure {
             return Standing::Failed(failure);
@@ -254,6 +293,14 @@ mod tests {
     }
 
     #[test]
+    fn every_standing_is_known_by_its_name() {
+        for standing in Standing::ALL {
+            assert_eq!(Standing::named(standing.name()), Some(standing));
+        }
+        assert_eq!(Standing::named("of a later daemon"), None);
+    }
+
+    #[test]
     fn a_stopped_agent_is_not_what_it_last_reported() {
         for activity in [ActivityState::Idle, ActivityState::Unknown] {
             assert_eq!(
@@ -295,6 +342,36 @@ mod tests {
             .standing(),
             Standing::Working,
             "it was tried again"
+        );
+    }
+
+    /// A stop is over with the turn it was for, and hides nothing the user
+    /// can act on.
+    #[test]
+    fn only_an_agent_at_work_is_stopping() {
+        for (activity, expected) in [
+            (ActivityState::Working, Standing::Stopping),
+            (ActivityState::Approval, Standing::Approval),
+            (ActivityState::Background, Standing::Background),
+            (ActivityState::Idle, Standing::Idle),
+        ] {
+            assert_eq!(
+                Evidence {
+                    stopping: true,
+                    ..reported(activity)
+                }
+                .standing(),
+                expected
+            );
+        }
+        assert_eq!(
+            Evidence {
+                stopping: true,
+                limited: true,
+                ..reported(ActivityState::Working)
+            }
+            .standing(),
+            Standing::Limited
         );
     }
 

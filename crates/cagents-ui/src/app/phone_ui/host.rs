@@ -9,6 +9,7 @@ use std::net::Ipv4Addr;
 use cagents::{
     control::ControlClient,
     mobile::{
+        access::Allowed,
         pairing::{AuthorizedKeys, Phone},
         phones::{self, Paired},
         reach::{
@@ -65,7 +66,7 @@ pub(crate) fn probe(network: bool) -> Status {
     let (phones, unknown) = match phones {
         Ok(phones) => {
             let (phones, unknown) = allowed(phones);
-            (Ok(phones), unknown)
+            (Ok(one_per_key(phones)), unknown)
         }
         Err(error) => (Err(error), None),
     };
@@ -110,6 +111,31 @@ fn allowed(phones: Vec<Phone>) -> (Vec<Paired>, Option<String>) {
             (unknown.collect(), Some(error))
         }
     }
+}
+
+/// One row for each key, since every action is on a key: a file merged by hand
+/// can hold two lines for one. The line shown is the one with most to warn of.
+fn one_per_key(phones: Vec<Paired>) -> Vec<Paired> {
+    let concern = |paired: &Paired| {
+        let allowed = paired.allowed.as_ref();
+        (
+            !paired.phone.restricted,
+            paired.phone.missing_executable.is_some(),
+            !allowed.is_some_and(|allowed| allowed.includes(&Allowed::asked())),
+        )
+    };
+    let mut rows: Vec<Paired> = Vec::with_capacity(phones.len());
+    for paired in phones {
+        let listed = rows
+            .iter()
+            .position(|row| row.phone.key == paired.phone.key);
+        match listed {
+            Some(row) if concern(&paired) > concern(&rows[row]) => rows[row] = paired,
+            Some(_) => {}
+            None => rows.push(paired),
+        }
+    }
+    rows
 }
 
 fn read_connections(network: Option<&Network>) -> Vec<Connection> {
@@ -188,5 +214,24 @@ mod tests {
             .map(|connection| connection.route)
             .collect();
         assert_eq!(routes, [Route::Lan, Route::Tailscale]);
+    }
+
+    #[test]
+    fn two_lines_for_one_key_are_one_row_with_the_warning() {
+        use cagents::mobile::{access::Claim, pairing::PublicKey};
+        let paired = |key: u8, restricted: bool| Paired {
+            phone: Phone {
+                name: "Phone".into(),
+                key: PublicKey::ed25519(&[key; 32]),
+                restricted,
+                missing_executable: None,
+                claim: Claim::Unnamed(Allowed::asked()),
+            },
+            allowed: Some(Allowed::asked()),
+        };
+        let rows = one_per_key(vec![paired(1, true), paired(2, true), paired(1, false)]);
+        assert_eq!(rows, [paired(1, false), paired(2, true)]);
+        let rows = one_per_key(vec![paired(1, false), paired(1, true)]);
+        assert_eq!(rows, [paired(1, false)]);
     }
 }

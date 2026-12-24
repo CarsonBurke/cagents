@@ -838,17 +838,29 @@ impl DaemonImpact {
             })
     }
 
-    /// An idle approval can outlive new warnings about interrupting a turn.
-    /// A separate choice to interrupt still has to show those warnings.
+    /// An idle approval can outlive a turn that starts, new warnings about
+    /// interrupting one, and new background tasks an interruption would stop.
+    /// A separate choice to interrupt still has to show them.
     pub(super) fn expands_interruption_warning(&self, observed: &Self) -> bool {
+        let works = |session: &SessionImpact| {
+            session.kind == SessionKind::NativeChat
+                && session.wait_reason() == Some(WaitReason::FinishingTurn)
+        };
         observed.sessions.iter().any(|current| {
+            let previous = self
+                .sessions
+                .iter()
+                .find(|previous| previous.id == current.id && previous.kind == current.kind);
             current.disposition == Disposition::WaitsForIdle
-                && current.reason.unconfirmed_agent_run()
-                && !self.sessions.iter().any(|previous| {
-                    previous.id == current.id
-                        && previous.kind == current.kind
-                        && previous.reason.permits_agent_run_warning(&current.reason)
-                })
+                && (works(current) && !previous.is_some_and(works)
+                    || current.reason.unconfirmed_agent_run()
+                        && !previous.is_some_and(|previous| {
+                            previous.reason.permits_agent_run_warning(&current.reason)
+                        })
+                    || current.interrupted_subagents.iter().any(|task| {
+                        !previous
+                            .is_some_and(|previous| previous.interrupted_subagents.contains(task))
+                    }))
         })
     }
 
@@ -884,6 +896,42 @@ impl DaemonImpact {
             }
         }
         observed
+    }
+
+    /// This confirmed wait, covering as well what only makes it longer in
+    /// `observed`: a reviewed conversation that was idle and works again,
+    /// because its turn started before the update held new ones or its
+    /// provider or a message on its way started it since, and background
+    /// tasks a turn it waits for started. The person chose to let turns
+    /// finish, and waiting stops nothing. Only the wait itself may widen so:
+    /// a step past it takes a working conversation as a change, and choosing
+    /// to interrupt instead needs a review that lists the new tasks.
+    pub fn waiting_again(&self, observed: &Self) -> Self {
+        let mut waits = self.clone();
+        if self.policy != Policy::WhenIdle {
+            return waits;
+        }
+        for session in &mut waits.sessions {
+            if session.kind == SessionKind::NativeChat
+                && matches!(
+                    session.disposition,
+                    Disposition::WaitsForIdle | Disposition::Resumes | Disposition::Continues
+                )
+                && let Some(current) = observed.sessions.iter().find(|current| {
+                    current.id == session.id
+                        && current.kind == session.kind
+                        && current.disposition == Disposition::WaitsForIdle
+                })
+            {
+                session.disposition = Disposition::WaitsForIdle;
+                // Whether a message is still on its way or its turn runs.
+                session.reason.clone_from(&current.reason);
+                session
+                    .interrupted_subagents
+                    .clone_from(&current.interrupted_subagents);
+            }
+        }
+        waits
     }
 
     /// Whether this confirmed impact still covers what the source reports
@@ -2560,6 +2608,15 @@ impl Preview {
             observed.daemon = Some(reviewed.keeping_waits(daemon));
         }
         observed
+    }
+
+    /// See [`DaemonImpact::waiting_again`].
+    pub fn waiting_again(&self, observed: &Self) -> Self {
+        let mut waits = self.clone();
+        if let (Some(reviewed), Some(current)) = (&self.daemon, &observed.daemon) {
+            waits.daemon = Some(reviewed.waiting_again(current));
+        }
+        waits
     }
 
     pub(super) fn keeping_input_consent(&self, mut observed: Self, granted: bool) -> Self {

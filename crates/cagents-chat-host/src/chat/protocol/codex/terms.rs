@@ -24,6 +24,8 @@ pub(super) enum Asked {
     Other,
     /// To fill in a form, or to answer questions.
     Form,
+    /// To finish something on a web page.
+    Page,
 }
 
 /// Answers that approve an MCP tool's call and its later ones, by what Codex
@@ -107,6 +109,7 @@ fn decision_label(asked: Asked, id: &str, value: &Value) -> String {
         _ => id,
     };
     match name {
+        "accept" if asked == Asked::Page => "Submit",
         "accept" => "Allow once",
         chat::ALLOW_TOOL_IN_CHAT => "Allow in this chat",
         chat::ALLOW_TOOL_ALWAYS => chat::ALLOW_AND_REMEMBER,
@@ -117,7 +120,9 @@ fn decision_label(asked: Asked, id: &str, value: &Value) -> String {
                 _ => "Allow in this chat".into(),
             };
         }
+        "decline" if asked == Asked::Page => "Decline",
         "decline" | "deny" => "Deny",
+        "cancel" if asked == Asked::Page => "Cancel",
         "cancel" if asked == Asked::Form => "Deny and cancel",
         "cancel" => "Deny and stop the turn",
         "grant-turn" => "Allow for this turn",
@@ -188,9 +193,11 @@ fn offered(id: &str) -> bool {
 }
 
 /// Where Codex keeps a rule it saves for good, which is also where it can be
-/// taken back: Codex appends it to this file in the account's own folder and
-/// reads that file as each chat starts.
-const TAKE_BACK: &str = "in this chat and every new one on this Codex account. \
+/// taken back: Codex appends it to this file in the account's folder and reads
+/// that file as each chat starts. The `rules` folder may be shared with other
+/// accounts through a link, or be this account's alone.
+const TAKE_BACK: &str = "in this chat and every new one on this Codex account, and on any other account \
+     that shares its rules. \
      To take it back, remove it from rules/default.rules in the account's Codex folder.";
 
 /// What a decision does beyond answering this request, how long that lasts
@@ -233,7 +240,7 @@ fn decision_terms(asked: Asked, id: &str, value: &Value) -> String {
                     "Allows any further change to these files, and may allow any change in that \
                      folder, until this chat closes."
                 }
-                Asked::Other | Asked::Form => {
+                Asked::Other | Asked::Form | Asked::Page => {
                     "Allows the same request again until this chat closes."
                 }
             }
@@ -321,13 +328,15 @@ pub(super) fn subject_details(
     for (key, value) in details {
         match key.as_str() {
             "networkApprovalContext" => match network_access(&value) {
-                Some(access) => subject.detail("Network", access),
-                None => subject.detail("Network", crate::chat::readable::value(&value)),
+                Some(access) => subject.detail(chat::subject::NETWORK, access),
+                None => {
+                    subject.detail(chat::subject::NETWORK, crate::chat::readable::value(&value))
+                }
             },
             "additionalPermissions" => {
                 subject.detail("Extra access", permissions_in_words(&value));
             }
-            "cwd" => subject.detail("Folder", crate::chat::readable::value(&value)),
+            "cwd" => subject.detail(chat::subject::FOLDER, crate::chat::readable::value(&value)),
             "environmentId" => subject.detail("Environment", crate::chat::readable::value(&value)),
             "kind" if value == "writeStdin" => subject
                 .notes

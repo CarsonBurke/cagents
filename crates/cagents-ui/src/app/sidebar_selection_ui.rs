@@ -1,7 +1,7 @@
 //! Confirm one explicit group action, then reuse each row's existing lifecycle.
 use super::*;
 use crate::{
-    model::WorktreeId,
+    model::{ChannelId, WorktreeId},
     sidebar::{SelectionIntent, SelectionRow},
 };
 
@@ -95,6 +95,73 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
+    fn the_keyboard_goes_on_to_the_row_beside_a_deleted_channel() {
+        let (app, project, _) = fixture();
+        let rows = app.visible_sidebar_rows();
+        let channels: Vec<ChannelId> = rows
+            .iter()
+            .filter_map(|row| match row {
+                SelectionRow::Channel(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(channels.len(), 3);
+        let beside = |ids: &[ChannelId]| app.sidebar_row_beside(ids.iter().copied());
+        assert_eq!(
+            beside(&channels[..1]),
+            Some(SelectionRow::Channel(channels[1])),
+            "the next one"
+        );
+        assert_eq!(
+            beside(&channels[..2]),
+            Some(SelectionRow::Channel(channels[2])),
+            "past those that go with it"
+        );
+        assert_eq!(
+            beside(&channels[2..]),
+            Some(SelectionRow::Channel(channels[1])),
+            "from the last, the one before"
+        );
+        assert_eq!(
+            beside(&channels),
+            Some(SelectionRow::Project(project)),
+            "from the only ones, their project"
+        );
+        assert_eq!(beside(&[ChannelId::new()]), None, "one not listed");
+    }
+
+    /// It goes on from the row that leaves, or from nowhere, and never from
+    /// where it was moved meanwhile.
+    #[test]
+    fn a_leaving_row_hands_on_only_the_keyboard_it_has() {
+        let (leaving, next) = (ChannelId::new(), SelectionRow::Channel(ChannelId::new()));
+        let row = sidebar::selection_row_focus_id(SelectionRow::Channel(leaving));
+        let beside = sidebar::selection_row_focus_id(next);
+        let composer = widget::Id::new("composer");
+        for (holder, expected) in [
+            (Some(&row), &beside),
+            (None, &beside),
+            (Some(&composer), &composer),
+        ] {
+            let controls = [&row, &beside, &composer]
+                .map(|id| widget::text_input("", "").id(id.clone()).into());
+            let holds = holder.map_or_else(Task::none, |id| {
+                iced::widget::operation::focus(id.clone()).map(cosmic::Action::App)
+            });
+            let task = holds
+                .chain(sidebar::hand_on_from_channels([leaving], next).map(cosmic::Action::App));
+            assert_eq!(
+                super::super::tests::focused_element(
+                    widget::column::with_children(Vec::from(controls)).into(),
+                    task,
+                ),
+                Some(expected.clone()),
+                "from {holder:?}"
+            );
+        }
+    }
+
+    #[test]
     fn compact_keyboard_navigation_skips_idle_children_and_stale_focus() {
         use keyboard::key::Named;
         let (mut app, project, ids) = fixture();
@@ -132,6 +199,11 @@ pub(in crate::app) mod tests {
             Some(header)
         );
         assert_eq!(app.sidebar_keyboard_neighbor(idle, Named::ArrowDown), None);
+        assert_eq!(
+            app.sidebar_row_heading(active),
+            Some(sidebar::selection_row_focus_id(header))
+        );
+        assert_eq!(app.sidebar_row_heading(idle), None, "one not drawn");
         app.sidebar_state
             .apply(&SidebarAction::ToggleProject(project));
         assert_eq!(
@@ -929,6 +1001,50 @@ impl Cagents {
             _ => return None,
         };
         rows.get(target).copied()
+    }
+
+    /// The control of the heading `row` is listed under: its project's, or that
+    /// of the Attention list's Working section.
+    pub(super) fn sidebar_row_heading(&self, row: SelectionRow) -> Option<widget::Id> {
+        let rows = self.visible_sidebar_rows();
+        let index = rows.iter().position(|candidate| *candidate == row)?;
+        let place = sidebar::pane_row_place(
+            &self.sidebar_model,
+            &self.sidebar_state,
+            self.projects_sidebar_mode() == SidebarMode::Compact,
+            row,
+        );
+        if place == Some(sidebar::PaneRowPlace::InProgress) {
+            return Some(sidebar::in_progress_focus_id());
+        }
+        rows[..index]
+            .iter()
+            .rev()
+            .find(|row| matches!(row, SelectionRow::Project(_)))
+            .map(|project| sidebar::selection_row_focus_id(*project))
+    }
+
+    /// The row the keyboard goes on to as the rows of `channels` leave the
+    /// sidebar: the one after them, or else the one before.
+    pub(super) fn sidebar_row_beside(
+        &self,
+        channels: impl Iterator<Item = ChannelId>,
+    ) -> Option<SelectionRow> {
+        let leaving: Vec<ChannelId> = channels.collect();
+        let stays = |row: &&SelectionRow| match **row {
+            SelectionRow::Channel(id) => !leaving.contains(&id) && !self.channel_ui.is_deleting(id),
+            SelectionRow::Card(_) => false,
+            SelectionRow::Project(_) | SelectionRow::Worktree(..) => true,
+        };
+        let rows = self.visible_sidebar_rows();
+        let first = rows
+            .iter()
+            .position(|row| matches!(row, SelectionRow::Channel(id) if leaving.contains(id)))?;
+        rows[first..]
+            .iter()
+            .find(stays)
+            .or_else(|| rows[..first].iter().rev().find(stays))
+            .copied()
     }
 
     pub(super) fn select_sidebar_rows(&mut self, row: SelectionRow, intent: SelectionIntent) {

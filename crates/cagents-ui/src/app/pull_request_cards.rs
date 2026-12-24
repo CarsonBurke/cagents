@@ -38,6 +38,12 @@ impl Cagents {
                     card,
                 }))
             }
+            GlobalShortcut::ReviewNextFile
+                if matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+                    if runtime.selected_path().is_none()) =>
+            {
+                self.open_first_review_file(card)
+            }
             GlobalShortcut::ReviewNextFile => self.step_review_file(card, true),
             GlobalShortcut::ReviewPreviousFile => self.step_review_file(card, false),
             _ => Task::none(),
@@ -421,7 +427,9 @@ impl Cagents {
             pane.project(&self.sidebar_model)
                 .map(|project| (project, target))
         });
-        let checkout_open = applied.open_checkout;
+        let checkout_open = applied
+            .open_checkout
+            .map(|path| (pane.project(&self.sidebar_model), path));
         let descriptions_open = applied.descriptions_open;
         if let Some(asked) = applied.merge {
             tasks.push(self.ask_merge(asked));
@@ -466,8 +474,11 @@ impl Cagents {
         for url in links {
             tasks.push(self.open_clicked_link_from(Some(card), url));
         }
-        if let Some(path) = checkout_open {
-            tasks.push(self.open_checkout(path, false, DurableChange::Navigation).1);
+        if let Some((project, path)) = checkout_open {
+            tasks.push(match project.filter(|_| crate::device::is_remote()) {
+                Some(project) => self.open_device_pull_request_checkout(project, path),
+                None => self.open_checkout(path, false, DurableChange::Navigation).1,
+            });
         }
         if let Some((project, target)) = checkout {
             tasks.push(self.prepare_pr_checkout(card, project, target));
@@ -722,6 +733,7 @@ impl Cagents {
         } else {
             None
         };
+        self.pull_request_sending(&dialog);
         let creation = cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || match device_request {
                 Some(device_request) => device_github::create_on_device(device_request),
@@ -783,7 +795,8 @@ fn attends(action: &pull_request_review::Action) -> bool {
             | Action::PreviousChange
             | Action::ToggleViewed(_)
             | Action::SetDirectoryViewed { .. }
-            | Action::ToggleViewedAndAdvance
+            | Action::MarkViewedAndAdvance
+            | Action::ShowWhole { .. }
     )
 }
 
@@ -848,9 +861,30 @@ impl PullRequestNotSent {
     }
 }
 
-/// What `gh` said when it created no pull request. Exit status 4 is how it
-/// says it isn't signed in, which only signing in fixes.
+/// What `gh` said when it created no pull request: what GitHub refused, with
+/// what to do about it. Exit status 4 is how it says it isn't signed in,
+/// which only signing in fixes.
 pub(super) fn not_created_notice(failure: &crate::process::ProcessFailure) -> TransientNotice {
+    use crate::github::CreationRefusal;
+    if let Some(refusal) = CreationRefusal::of(failure) {
+        let message = match refusal {
+            CreationRefusal::AlreadyOpen { url: Some(url) } => {
+                format!("This branch already has an open pull request: {url}")
+            }
+            CreationRefusal::AlreadyOpen { url: None } => {
+                "This branch already has an open pull request. Refresh to see it.".into()
+            }
+            CreationRefusal::HeadMissing => "GitHub doesn't have this head branch. Check its name, or publish it from Changes, then try again.".into(),
+            CreationRefusal::BaseMissing => {
+                "GitHub doesn't have this base branch. Check its name, then try again.".into()
+            }
+            CreationRefusal::NothingToMerge => "The head branch has no commits that the base doesn't have. Commit and push your changes, then try again.".into(),
+            CreationRefusal::NotAllowed => {
+                "This GitHub sign-in isn't allowed to create pull requests here. Check its access.".into()
+            }
+        };
+        return TransientNotice::failure(Raised::Asked, message, failure);
+    }
     if failure.exit_code == Some(4) {
         TransientNotice::failure(
             Raised::Asked,
@@ -1364,14 +1398,17 @@ mod tests {
         );
         assert_eq!(refused.details.as_deref(), Some("rate limited until 12:00"));
 
-        let mut signed_out = crate::process::process_failure(
-            &crate::process::CommandSpec::new("gh"),
-            crate::process::ProcessFailureKind::Exit,
-            "authentication required",
-            true,
-        );
-        signed_out.exit_code = Some(4);
-        let signed_out = not_created_notice(&signed_out);
+        let signed_out_failure = || {
+            let mut failure = crate::process::process_failure(
+                &crate::process::CommandSpec::new("gh"),
+                crate::process::ProcessFailureKind::Exit,
+                "authentication required",
+                true,
+            );
+            failure.exit_code = Some(4);
+            failure
+        };
+        let signed_out = not_created_notice(&signed_out_failure());
         assert!(
             signed_out.message.contains("Run gh auth login"),
             "{}",
@@ -1387,6 +1424,24 @@ mod tests {
             .message
             .contains("gh auth login")
         );
+
+        let mut refused = signed_out_failure();
+        refused.exit_code = Some(1);
+        for (stderr, says) in [
+            (
+                "a pull request for branch \"topic\" into branch \"main\" already exists:\nhttps://github.com/o/r/pull/7\n",
+                "already has an open pull request: https://github.com/o/r/pull/7",
+            ),
+            (
+                "pull request create failed: GraphQL: Head ref must be a branch (createPullRequest)",
+                "publish it from Changes",
+            ),
+        ] {
+            refused.stderr = stderr.into();
+            let notice = not_created_notice(&refused);
+            assert!(notice.message.contains(says), "{}", notice.message);
+            assert!(notice.details.is_some(), "gh's own words stay beneath");
+        }
 
         let outdated = PullRequestNotSent::DeviceOutdated(None).notice();
         assert_eq!(

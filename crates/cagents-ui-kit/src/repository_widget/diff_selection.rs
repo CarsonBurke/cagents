@@ -307,6 +307,9 @@ impl RepositoryRuntime {
             }
             DiffBasis::CommitToParent { oid, .. } => format!("commit {}", oid.short()),
             DiffBasis::PullRequest { number, .. } => format!("pull request #{number}"),
+            DiffBasis::PullRequestSince { number, viewed, .. } => {
+                format!("pull request #{number} since commit {}", viewed.short())
+            }
         };
         if self
             .diff_model()
@@ -507,7 +510,7 @@ impl Document for RepositoryRuntime {
     }
 
     fn row_id(&self, side: Side, row: usize) -> widget::Id {
-        widget::Id::new(format!("{:?}.{side}.{row}", self.diff_scroll_id))
+        crate::ui_controls::listbox::option_id(format!("{:?}.{side}.{row}", self.diff_scroll_id))
     }
 
     fn neighbour(&self, row: usize, forward: bool) -> Option<usize> {

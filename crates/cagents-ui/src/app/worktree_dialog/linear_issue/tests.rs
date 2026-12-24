@@ -1,5 +1,5 @@
 use super::*;
-use crate::repository::test_fixture::git::git;
+use crate::repository::{WorktreeCreationOutcome, WorktreeOperationReport, test_fixture::git::git};
 
 fn issue(branch: &str) -> IssuePreview {
     IssuePreview {
@@ -269,7 +269,7 @@ fn a_created_worktree_is_linked_or_says_it_is_not() {
     };
 
     let mut report = created(directory.path());
-    link_created(&mut report, &issue);
+    worktree_creation::link(&mut report, &(&issue).into());
     assert!(warnings(&report).is_empty());
     assert_eq!(
         linear::context::resolve_at(directory.path())
@@ -283,7 +283,7 @@ fn a_created_worktree_is_linked_or_says_it_is_not() {
         unreachable!()
     };
     worktree.path = directory.path().join("gone");
-    link_created(&mut gone, &issue);
+    worktree_creation::link(&mut gone, &(&issue).into());
     let [warning] = &warnings(&gone)[..] else {
         panic!("expected one warning");
     };

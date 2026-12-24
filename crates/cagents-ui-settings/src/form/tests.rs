@@ -235,6 +235,36 @@ fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
             "Font must be at most 128 bytes.",
         ),
         (
+            SettingsField::EditorFontSize,
+            "100",
+            "Font size must be 8–40, or empty to follow the terminal.",
+        ),
+        (
+            SettingsField::EditorFontSize,
+            "big",
+            "Font size must be 8–40, or empty to follow the terminal.",
+        ),
+        (
+            SettingsField::EditorFontFamily,
+            long_family.as_str(),
+            "Font must be at most 128 bytes.",
+        ),
+        (
+            SettingsField::BrowserSearchUrl,
+            "https://example.com/search",
+            "Enter an address that starts with https:// or http:// and has {query} where the search words go.",
+        ),
+        (
+            SettingsField::BrowserSearchUrl,
+            "example.com/search?q={query}",
+            "Enter an address that starts with https:// or http:// and has {query} where the search words go.",
+        ),
+        (
+            SettingsField::BrowserSearchUrl,
+            "file:///{query}",
+            "Enter an address that starts with https:// or http:// and has {query} where the search words go.",
+        ),
+        (
             SettingsField::ManagedWorktreeDirectory,
             " ",
             "Enter a folder for worktrees.",
@@ -452,7 +482,6 @@ fn every_choice_saved_by_0_2_19_keeps_its_value() {
         (SettingsField::DefaultWorktreePane, "terminal"),
         (SettingsField::DefaultChannelPane, "terminal"),
         (SettingsField::EditorAutoSave, "false"),
-        (SettingsField::EditorAutoClose, "false"),
         (SettingsField::EditorFontFamily, "Iosevka"),
         (SettingsField::EditorFontSize, "13.5"),
         (SettingsField::ConfirmMultilinePaste, "false"),

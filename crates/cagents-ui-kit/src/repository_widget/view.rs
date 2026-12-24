@@ -17,6 +17,11 @@ pub fn view_with_review<'a>(
     // browser: a loading or failed list must stay visible with its retry.
     let body = if runtime.selected.is_some() {
         selected_file_view(card, runtime, review, tab)
+    } else if review.is_some_and(crate::pull_request_review::State::waits_to_open) {
+        information_state(
+            "The pull request changed",
+            "Reading what’s new in this file since you viewed it…",
+        )
     } else {
         match &runtime.files {
             FileListState::Loading => loading(),
@@ -605,7 +610,7 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
         }
         if runtime.source_surface == SourceSurface::Diff {
             controls.push(
-                widget::row::with_children(diff_review_controls(card, runtime, chords))
+                widget::row::with_children(diff_review_controls(card, runtime, chords, [false; 2]))
                     .spacing(crate::design::TOOLBAR_GROUP_SPACING)
                     .align_y(Alignment::Center)
                     .into(),
@@ -938,7 +943,11 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
         if !runtime.directory_only && !runtime.reviews_pull_request() {
             comparison.push(diff_basis_controls(card, runtime));
         }
-        comparison.extend(diff_review_controls(card, runtime, &chords));
+        // Past the file's last change is the next file.
+        let files = (review.stepper.as_ref()).map_or([false; 2], |files| {
+            [files.previous.is_some(), files.next.is_some()]
+        });
+        comparison.extend(diff_review_controls(card, runtime, &chords, files));
         comparison.extend(
             hidden_whitespace_note(runtime).map(|note| whitespace_note(card, runtime, note)),
         );
@@ -1375,8 +1384,64 @@ fn selected_file_view<'a>(
 ) -> Element<'a, RepositoryAction> {
     match runtime.source_surface {
         SourceSurface::Editor => editor_surface(card, runtime, tab),
-        SourceSurface::Diff => diff_surface(card, runtime, review),
+        SourceSurface::Diff => {
+            let surface = diff_surface(card, runtime, review);
+            match review.and_then(|review| shown_part_strip(card, runtime, review)) {
+                Some(strip) => widget::column::with_children([strip, surface]).into(),
+                None => surface,
+            }
+        }
     }
+}
+
+/// Says that a file under review was viewed before, and which of its changes
+/// are shown, with the way to the others.
+fn shown_part_strip<'a>(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+    review: &crate::pull_request_review::State,
+) -> Option<Element<'a, RepositoryAction>> {
+    use crate::pull_request_review::{Action, ShownPart};
+    let path = &runtime.selected.as_ref()?.path;
+    let shown = review.shown_part(path, &runtime.diff_basis)?;
+    let path = RepoPath::parse(path).ok()?;
+    let (said, offer) = match shown {
+        ShownPart::Comparing => ("The pull request changed. Reading what’s new…", None),
+        ShownPart::SinceViewed => (
+            "Showing only what changed since you viewed this file.",
+            Some(("Show all changes", Action::ShowWhole { path, whole: true })),
+        ),
+        ShownPart::Whole => (
+            "Changed since you viewed it.",
+            Some((
+                "Show only what changed",
+                Action::ShowWhole { path, whole: false },
+            )),
+        ),
+        ShownPart::OnlyWhole(why) => (why, None),
+        ShownPart::Earlier => (
+            "The pull request has changed since this version.",
+            Some(("Show the current one", Action::SelectFile(path))),
+        ),
+    };
+    Some(
+        widget::container(
+            widget::row::with_children(std::iter::once(crate::design::caption(said).into()).chain(
+                offer.map(|(offer, action)| {
+                    crate::ui_controls::button::secondary(offer)
+                        .compact()
+                        .on_press(RepositoryAction::Review { card, action })
+                        .into()
+                }),
+            ))
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .wrap(),
+        )
+        .padding([space::XS, crate::design::TOOLBAR_INSET])
+        .width(Length::Fill)
+        .into(),
+    )
 }
 
 pub(super) fn local_file_error_detail(path: &Path, error: impl std::fmt::Display) -> String {
@@ -2879,7 +2944,12 @@ fn diff_review_controls<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     chords: &crate::shortcut_hints::EditorChords,
+    [previous_file, next_file]: [bool; 2],
 ) -> Vec<Element<'a, RepositoryAction>> {
+    let steps = |forward: bool, file: bool| {
+        (runtime.can_navigate_diff() && runtime.change_target(forward).is_some())
+            || (file && runtime.ends_changes(forward))
+    };
     let model = match runtime.displayed_diff_state() {
         Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)) => Some(model),
         _ => None,
@@ -2889,6 +2959,7 @@ fn diff_review_controls<'a>(
         crate::interaction::tooltip(
             widget::container(
                 if runtime.mutation_refresh_pending
+                    || runtime.finds_change()
                     || (runtime.stale_diff.is_some()
                         && matches!(
                             runtime.diff_state(&runtime.diff_basis),
@@ -2949,8 +3020,7 @@ fn diff_review_controls<'a>(
             icon_button(Icon::ChevronUp, "Previous change")
                 .chord(chords.previous_change.clone())
                 .on_press_maybe(
-                    (runtime.can_navigate_diff() && runtime.change_target(false).is_some())
-                        .then(|| RepositoryAction::PreviousChange { card }),
+                    steps(false, previous_file).then(|| RepositoryAction::PreviousChange { card }),
                 )
                 .into(),
             crate::interaction::tooltip(
@@ -2973,8 +3043,7 @@ fn diff_review_controls<'a>(
             icon_button(Icon::ChevronDown, "Next change")
                 .chord(chords.next_change.clone())
                 .on_press_maybe(
-                    (runtime.can_navigate_diff() && runtime.change_target(true).is_some())
-                        .then(|| RepositoryAction::NextChange { card }),
+                    steps(true, next_file).then(|| RepositoryAction::NextChange { card }),
                 )
                 .into(),
         ]),
@@ -3047,6 +3116,10 @@ pub(super) fn diff_surface<'a>(
             information_state("Comparison unavailable", message.clone())
         }
         None => match runtime.displayed_diff_state() {
+            None if runtime.lost_change() => information_state(
+                "No changes left",
+                "This file has no uncommitted changes any more.",
+            ),
             None if runtime.diff_basis == DiffBasis::IndexToWorktree
                 && runtime.subject_has_changes(true)
                 && !runtime.subject_has_changes(false) =>
@@ -3339,13 +3412,7 @@ pub(super) fn diff_model_view<'a>(
             let palette = DiffPalette::new(&cosmic::theme::active());
             let context = review.and_then(|review| {
                 let path = runtime.selected.as_ref()?.path.to_str()?;
-                Some(DiffReviewContext {
-                    card,
-                    runtime,
-                    review,
-                    path,
-                    line_counts: model.line_counts,
-                })
+                Some(DiffReviewContext::new(card, runtime, review, path, model))
             });
             // Only mounted rows and the sparse set of previously measured
             // annotations are inspected; large unchanged files stay virtual.
@@ -3358,16 +3425,14 @@ pub(super) fn diff_model_view<'a>(
                     };
                     context.is_some_and(|ctx| {
                         let (old, new) = diff_row_lines(model, runtime.diff_mode, row);
-                        ctx.review.has_annotation(ctx.path, old, new, false)
+                        ctx.has_annotation(old, new)
                     })
                 })
                 .map(|(row, height)| (*row, *height))
                 .collect();
             let mut children = Vec::with_capacity(visible.end - visible.start + 3);
             let mut slots = Vec::new();
-            if let Some(ctx) =
-                context.filter(|ctx| ctx.review.has_leading_annotation(ctx.path, ctx.line_counts))
-            {
+            if let Some(ctx) = context.filter(|ctx| ctx.has_leading_annotation()) {
                 slots.push((children.len(), None));
                 children.push(ctx.annotation(None, None, true));
             }
@@ -3383,10 +3448,12 @@ pub(super) fn diff_model_view<'a>(
                                 diff_row_lines(model, runtime.diff_mode, hidden.start),
                                 diff_row_lines(model, runtime.diff_mode, hidden.end - 1),
                             );
+                            let [first_old, first_new] = ctx.lines(first.0, first.1);
+                            let [last_old, last_new] = ctx.lines(last.0, last.1);
                             ctx.review.discussions_within(
                                 ctx.path,
-                                first.0.unwrap_or(0)..=last.0.unwrap_or(0),
-                                first.1.unwrap_or(0)..=last.1.unwrap_or(0),
+                                first_old.unwrap_or(0)..=last_old.unwrap_or(0),
+                                first_new.unwrap_or(0)..=last_new.unwrap_or(0),
                             )
                         });
                         let wash = crate::text_selection::document::wash(
@@ -3447,9 +3514,7 @@ pub(super) fn diff_model_view<'a>(
                     Some(hunk) => hunk_controls(card, runtime, hunk, code, typography),
                     None => code,
                 };
-                if let Some(ctx) =
-                    context.filter(|ctx| ctx.review.has_annotation(ctx.path, old, new, false))
-                {
+                if let Some(ctx) = context.filter(|ctx| ctx.has_annotation(old, new)) {
                     slots.push((children.len(), Some((index, rows.code_height(index)))));
                     children.push(
                         widget::column::with_children([code, ctx.annotation(old, new, false)])
@@ -3597,7 +3662,7 @@ fn hunk_controls<'a>(
         actions.push(
             explained(icon_button(
                 Icon::Undo,
-                "Revert this change in the file · Undo in the editor restores it",
+                "Revert this change in the file · Undo restores it",
             ))
             .compact()
             .on_press_maybe(
@@ -3659,14 +3724,71 @@ fn hunk_controls<'a>(
 
 #[derive(Clone, Copy)]
 pub(super) struct DiffReviewContext<'a> {
-    pub(super) card: CardId,
-    pub(super) runtime: &'a RepositoryRuntime,
-    pub(super) review: &'a crate::pull_request_review::State,
-    pub(super) path: &'a str,
-    pub(super) line_counts: [usize; 2],
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    review: &'a crate::pull_request_review::State,
+    path: &'a str,
+    line_counts: [usize; 2],
+    /// Not while a review read offline waits for GitHub to verify it, nor
+    /// where the lines are an earlier version's or another comparison's.
+    takes_comments: bool,
 }
 
 impl<'a> DiffReviewContext<'a> {
+    pub(super) fn new(
+        card: CardId,
+        runtime: &'a RepositoryRuntime,
+        review: &'a crate::pull_request_review::State,
+        path: &'a str,
+        model: &DiffModel,
+    ) -> Self {
+        Self {
+            card,
+            runtime,
+            review,
+            path,
+            line_counts: Self::line_counts(runtime, review, model),
+            takes_comments: review.has_discussion_authority()
+                && review.is_current(&runtime.diff_basis)
+                && !runtime.shows_earlier_rows(),
+        }
+    }
+
+    /// How many lines of each side can hold a comment. GitHub knows a file's
+    /// old lines as the base has them, which a comparison with the version
+    /// viewed before doesn't show, and an earlier version has other lines
+    /// altogether: their discussions go above the diff.
+    fn line_counts(
+        runtime: &RepositoryRuntime,
+        review: &crate::pull_request_review::State,
+        model: &DiffModel,
+    ) -> [usize; 2] {
+        let [old, new] = model.line_counts;
+        if !review.is_current(&runtime.diff_basis) {
+            return [0, 0];
+        }
+        match runtime.diff_basis {
+            DiffBasis::PullRequestSince { .. } => [0, new],
+            _ => [old, new],
+        }
+    }
+
+    /// The lines of a row, old and new, that can hold a comment.
+    fn lines(self, old: Option<u32>, new: Option<u32>) -> [Option<u32>; 2] {
+        let [olds, news] = self.line_counts;
+        [old.filter(|_| olds > 0), new.filter(|_| news > 0)]
+    }
+
+    pub(super) fn has_annotation(self, old: Option<u32>, new: Option<u32>) -> bool {
+        let [old, new] = self.lines(old, new);
+        self.review.has_annotation(self.path, old, new, false)
+    }
+
+    pub(super) fn has_leading_annotation(self) -> bool {
+        self.review
+            .has_leading_annotation(self.path, self.line_counts)
+    }
+
     pub(super) fn annotation(
         self,
         old: Option<u32>,
@@ -3676,6 +3798,7 @@ impl<'a> DiffReviewContext<'a> {
         let annotation = if leading {
             self.review.leading_annotation(self.path, self.line_counts)
         } else {
+            let [old, new] = self.lines(old, new);
             self.review.annotation(self.path, old, new, false)
         };
         annotation.map(move |action| RepositoryAction::Review {
@@ -3690,14 +3813,12 @@ impl<'a> DiffReviewContext<'a> {
         new: Option<u32>,
     ) -> Option<RepositoryAction> {
         use crate::github::ReviewDiffSide;
-        // A cached review read offline is read-only until GitHub verifies it.
-        if !self.review.has_discussion_authority() {
+        if !self.takes_comments {
             return None;
         }
-        let (side, line) = if let Some(line) = new {
-            (ReviewDiffSide::Right, line)
-        } else {
-            (ReviewDiffSide::Left, old?)
+        let (side, line) = match self.lines(old, new) {
+            [_, Some(line)] => (ReviewDiffSide::Right, line),
+            [old, None] => (ReviewDiffSide::Left, old?),
         };
         let anchor = crate::pull_request_review::discussion::Anchor {
             path: self.path.to_owned(),
@@ -5198,8 +5319,8 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffHorizonta
 
         let child_layout = layout.children().next().expect("diff content");
         let mut accessible = if let Some(text) = &self.accessible_text {
-            // The pinned native Rich widget draws spans but emits no nodes.
-            // Keep the source label separate from its old/new line context.
+            // The text's own node knows nothing of its place in the diff. This
+            // one stands for it, with the line numbers apart from the source.
             let mut node = Node::new(Role::Paragraph);
             node.set_label(text.text);
             match text.lines {

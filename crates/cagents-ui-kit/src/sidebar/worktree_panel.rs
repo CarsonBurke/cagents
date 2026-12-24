@@ -2579,7 +2579,7 @@ fn changes_section<'a>(
                 // as nothing left to do.
                 "No changes in the working tree."
             } else {
-                "Working tree clean."
+                "Nothing to commit."
             },
         ));
         // With nothing to commit the commit box is gone, but the last commit
@@ -2833,7 +2833,7 @@ fn branch_changes_section<'a>(
                 depth: file.depth,
                 directory: true,
                 element: RowInteraction::listed(
-                    panel_row(
+                    panel_folder_row(
                         format!(
                             "{} folder {}",
                             if folded { "Expand" } else { "Collapse" },
@@ -2848,13 +2848,12 @@ fn branch_changes_section<'a>(
                         ])
                         .spacing(space::XS)
                         .align_y(Alignment::Center),
-                        Some(SidebarAction::ToggleChangeDirectory {
+                        SidebarAction::ToggleChangeDirectory {
                             key: source.key.clone(),
                             scope,
                             path: file.path.clone(),
                             innermost: file.innermost.clone(),
-                        }),
-                        false,
+                        },
                         modal_open,
                     ),
                     review_row_mark(
@@ -2965,7 +2964,7 @@ fn change_group_view<'a>(
                 depth: file.depth,
                 directory: true,
                 element: RowInteraction::listed(
-                    panel_row(
+                    panel_folder_row(
                         format!(
                             "{} folder {}",
                             if folded { "Expand" } else { "Collapse" },
@@ -2980,13 +2979,12 @@ fn change_group_view<'a>(
                         ])
                         .spacing(space::XS)
                         .align_y(Alignment::Center),
-                        Some(SidebarAction::ToggleChangeDirectory {
+                        SidebarAction::ToggleChangeDirectory {
                             key: source.key.clone(),
                             scope,
                             path: file.path.clone(),
                             innermost: file.innermost.clone(),
-                        }),
-                        false,
+                        },
                         modal_open,
                     ),
                     change_row_mark(
@@ -3534,7 +3532,7 @@ fn row_commands_scoped<'a>(
         "{}.{:?}.{}",
         key.worktree_id,
         area,
-        row.entry.path.as_path().display()
+        path_key(&row.entry.path)
     );
     if source.pending_index_change(area, &row.entry.path).is_some() {
         return Vec::new();
@@ -4207,7 +4205,7 @@ fn changes_footer<'a>(
     };
     let kind = source.operation.as_ref().map(|operation| operation.kind);
     let commit_hint = if !has_subject && !continues_without_commit {
-        "Enter a commit summary"
+        "Enter a commit subject"
     } else if source.busy() {
         "Git operation in progress"
     } else if continuing && source.conflict_count() > 0 {
@@ -4316,7 +4314,10 @@ fn changes_footer<'a>(
         .push(commit);
     let mut buttons = buttons.push(widget::Space::new().width(Length::Fill));
     if let Some(amend) = amend {
-        buttons = buttons.push(amend);
+        buttons = buttons.push(crate::interaction::tooltip(
+            amend,
+            "Replace the last commit instead of adding one",
+        ));
     }
     column = column.push(buttons);
     column.into()
@@ -4666,8 +4667,48 @@ fn panel_row<'a>(
     name: impl Into<Cow<'a, str>>,
     depth: usize,
     content: impl Into<Element<'a, SidebarAction>>,
+    action: Option<SidebarAction>,
+    selected: bool,
+    modal_open: bool,
+) -> Element<'a, SidebarAction> {
+    styled_panel_row(
+        name,
+        depth,
+        content,
+        action,
+        sidebar_button_style(selected),
+        selected,
+        modal_open,
+    )
+}
+
+/// A folder's [`panel_row`] in a tree that pins the folders it is scrolled
+/// into to its top.
+fn panel_folder_row<'a>(
+    name: impl Into<Cow<'a, str>>,
+    depth: usize,
+    content: impl Into<Element<'a, SidebarAction>>,
+    action: SidebarAction,
+    modal_open: bool,
+) -> Element<'a, SidebarAction> {
+    styled_panel_row(
+        name,
+        depth,
+        content,
+        Some(action),
+        pinning_row_style(false),
+        false,
+        modal_open,
+    )
+}
+
+fn styled_panel_row<'a>(
+    name: impl Into<Cow<'a, str>>,
+    depth: usize,
+    content: impl Into<Element<'a, SidebarAction>>,
     // `None` renders an inert hierarchy label.
     action: Option<SidebarAction>,
+    style: theme::Button,
     selected: bool,
     modal_open: bool,
 ) -> Element<'a, SidebarAction> {
@@ -4683,7 +4724,7 @@ fn panel_row<'a>(
             .align_y(Alignment::Center)
             .height(Length::Fill),
         )
-        .class(sidebar_button_style(selected))
+        .class(style)
         .name(name)
         .selected(selected)
         .padding([0.0, space::XS])

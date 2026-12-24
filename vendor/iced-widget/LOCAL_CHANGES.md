@@ -147,6 +147,21 @@ The result message in the Worktrees pane was silent for the same reason.
 Coverage: `tab_strip::tests::a_strip_built_for_its_width_names_its_tabs` in
 crates/cagents-ui-kit. Remove this when upstream's `Sensor` forwards them.
 
+## Accessibility through keyed columns, pins, responsive content and rich text
+
+`keyed::Column`, `Pin` and `Responsive` report their content's accessibility
+nodes (`a11y_nodes`), and `Rich` reports its spans' text as one paragraph.
+Upstream all four kept the trait's empty default. `Pin` also hands its content
+the virtual offset it is given, as every other container does.
+
+Why: the review of an automation and the notice about an unhealthy daemon are
+keyed columns, so a screen reader found neither their words nor their buttons.
+The text of the inspector's values, of highlighted setting names and of finished
+plan steps was silent. `Rich` does not report its links as controls; nothing in
+the app gives this one links.
+Coverage: `ui_controls::accessible_bounds::tests` in crates/cagents-ui-kit.
+Remove this when upstream reports them.
+
 ## A scrollable's content may draw past its edges (cagents #8824)
 
 `Scrollable::overhang` lets the content draw a little outside each side it
