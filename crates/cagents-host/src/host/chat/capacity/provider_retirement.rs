@@ -571,6 +571,39 @@ mod tests {
         broker
     }
 
+    /// Sweeps until the outdated provider of chat `id` has stopped. A run can be
+    /// recorded as finished before its conversation is at rest, and the helper
+    /// refuses one that moved on; the app then sweeps again later.
+    fn stop_outdated(host: &SharedHost, id: TerminalId, handle: &Handle) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut met = Vec::new();
+        loop {
+            let mut sweep = Sweep::default();
+            let started = Instant::now();
+            sweep.collect(host, agent_execution::now());
+            if handle.is_completed() {
+                return;
+            }
+            let state = host.lock().unwrap();
+            let found = if sweep.retry_at.contains_key(&id) {
+                "its helper refused"
+            } else if idle_candidate(&state, id, &state.chats[&id]).is_none() {
+                "it was not at rest"
+            } else {
+                "it came to rest during the sweep, or a start held it"
+            };
+            drop(state);
+            if met.last().is_none_or(|(last, _)| *last != found) {
+                met.push((found, started.elapsed()));
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the outdated provider never stopped: {met:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn retires_at_cache_expiry_or_after_thirty_minutes_without_an_estimate() {
         let finished = 90_000;
@@ -1818,7 +1851,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         // Rotating at the current timestamp (no 30-minute idle wait) stops the
         // provider, exits the outdated helper process, and records deliberate close.
         assert!(!handle.is_completed());
-        Sweep::default().collect(&host, agent_execution::now());
+        stop_outdated(&host, source.id, &handle);
         assert!(handle.is_completed());
         assert!(
             provider.reaped(),
@@ -1887,7 +1920,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
 
         // Even while visible to a subscriber, the outdated provider stops and
         // frees its capacity slot; the helper stays attached until detach.
-        Sweep::default().collect(&host, agent_execution::now());
+        stop_outdated(&host, source.id, &handle);
         assert!(
             provider.reaped(),
             "visible outdated provider must still stop"
@@ -1982,7 +2015,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
 
         // Exercises the `!supports_provider_retirement()` (`try_stop_if_idle`)
         // branch used for 0.2.9-era helpers, then reaps the helper process.
-        Sweep::default().collect(&host, agent_execution::now());
+        stop_outdated(&host, source.id, &handle);
         assert!(handle.is_completed());
         assert!(!handle.provider_parked());
         assert!(
