@@ -289,7 +289,7 @@ async fn external_image_open_checks_the_exact_file_before_launching_a_viewer() {
             path,
             "literal metacharacters are preserved"
         );
-        Ok(())
+        Ok(crate::file_manager::Opened::WithApplication)
     })
     .await
     .unwrap();

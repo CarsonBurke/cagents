@@ -8,6 +8,8 @@
 
 pub mod commands;
 pub mod git;
+pub mod git_read;
+pub mod git_requirement;
 // The CLI links it for the phone's bridge; its tests run in the other lanes.
 #[cfg(any(feature = "host", feature = "ui", not(test)))]
 pub mod github;

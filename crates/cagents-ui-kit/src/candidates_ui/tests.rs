@@ -1778,10 +1778,8 @@ fn a_failure_report_goes_beneath_the_notice_not_into_its_line() {
     assert_eq!(details.as_deref(), Some("database is locked"));
 }
 
-#[test]
-fn a_review_sent_keeps_drafts_written_meanwhile_and_the_one_being_edited() {
-    let mut state = page_on(candidate(1, "Fix", 100), Vec::new());
-    let comparison = git::Comparison {
+fn one_changed_file() -> git::Comparison {
+    git::Comparison {
         head: "a".repeat(40),
         merge_base: "b".repeat(40),
         base_ref: "main".into(),
@@ -1794,9 +1792,14 @@ fn a_review_sent_keeps_drafts_written_meanwhile_and_the_one_being_edited() {
             removed_lines: Some(0),
         }],
         omitted: 0,
-    };
+    }
+}
+
+#[test]
+fn a_review_sent_keeps_drafts_written_meanwhile_and_the_one_being_edited() {
+    let mut state = page_on(candidate(1, "Fix", 100), Vec::new());
     state.update(Action::Page(page::Action::Compared(Ok(Arc::new(
-        comparison,
+        one_changed_file(),
     )))));
     let draft = |state: &mut State, line: u32, text: &str| {
         state.update(Action::Page(page::Action::Comment(0, line)));
@@ -2099,6 +2102,23 @@ fn escape_closes_a_page_menu_before_leaving_the_page() {
     assert!(matches!(
         state.key(&escape),
         Some(Action::Page(page::Action::Dismiss(_)))
+    ));
+    state.update(state.key(&escape).unwrap());
+    assert!(matches!(state.key(&escape), Some(Action::Back)));
+}
+
+/// It does with the keyboard anywhere on the page, not only in the comment.
+#[test]
+fn escape_closes_a_line_comment_before_leaving_the_page() {
+    let mut state = page_on(candidate(1, "Fix", 100), Vec::new());
+    state.update(Action::Page(page::Action::Compared(Ok(Arc::new(
+        one_changed_file(),
+    )))));
+    state.update(Action::Page(page::Action::Comment(0, 3)));
+    let escape = pressing("Escape", Modifiers::empty());
+    assert!(matches!(
+        state.key(&escape),
+        Some(Action::Page(page::Action::CloseDraft))
     ));
     state.update(state.key(&escape).unwrap());
     assert!(matches!(state.key(&escape), Some(Action::Back)));

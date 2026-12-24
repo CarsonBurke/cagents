@@ -74,6 +74,13 @@ pub(super) fn delete_landed(
         .map_err(|failure| failure.to_string())
 }
 
+/// [`git_command`] for one that only reads the repository.
+pub(super) fn git_read_command(repository: &std::path::Path) -> crate::repository::CommandSpec {
+    crate::repository::RepositoryService::system("git")
+        .git_read(repository, std::iter::empty::<std::ffi::OsString>())
+        .timeout(std::time::Duration::from_secs(30))
+}
+
 /// `branch` is always an exact local branch name, never a full ref.
 /// A force confirmation can bind its consent to the branch commit it showed.
 /// Forced deletion validates the shown OID inside Git's prepared reference
@@ -109,8 +116,12 @@ pub(super) fn delete_branch_checked_at(
     };
     checked_out()?;
     let read_oid = |revision: &str| -> Result<Oid, BranchDeleteFailure> {
-        let command =
-            git_command(repository).args(["rev-parse", "--verify", "--end-of-options", revision]);
+        let command = git_read_command(repository).args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            revision,
+        ]);
         let output = SystemProcessExecutor
             .execute(&command, cancellation)
             .and_then(|output| output.require_success(&command.program))
@@ -131,7 +142,7 @@ pub(super) fn delete_branch_checked_at(
     }
     if !force {
         let upstream_revision = format!("{}@{{upstream}}", branch.as_str());
-        let upstream_command = git_command(repository).args([
+        let upstream_command = git_read_command(repository).args([
             "rev-parse",
             "--verify",
             "--quiet",
@@ -155,7 +166,7 @@ pub(super) fn delete_branch_checked_at(
                 "Could not determine the branch's merge target; it was retained".into(),
             ));
         };
-        let command = git_command(repository).args([
+        let command = git_read_command(repository).args([
             "merge-base",
             "--is-ancestor",
             observed.as_str(),

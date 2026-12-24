@@ -1794,6 +1794,35 @@ fn git_operations_and_worktrees_target_the_daemon_directory() {
     assert!(
         matches!(invoke(GitOperation::Diff {staged:false}).unwrap(),Reply::Text(text) if text.contains("+changed"))
     );
+    // A submodule's own patch would be made by the program its repository names.
+    let ran = directory.path().join(".git/ran");
+    run(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        root.to_str().unwrap(),
+        "module",
+    ]);
+    run(&["config", "diff.submodule", "diff"]);
+    let external = format!("touch '{}'; :", ran.display());
+    run(&["-C", "module", "config", "diff.external", &external]);
+    std::fs::write(root.join("module/-option"), "elsewhere\n").unwrap();
+    assert!(
+        matches!(invoke(GitOperation::Diff {staged:false}).unwrap(),Reply::Text(text) if text.contains("-dirty"))
+    );
+    assert!(!ran.exists());
+    run(&["diff"]);
+    assert!(
+        ran.exists(),
+        "the setting runs a program where it is followed"
+    );
+    run(&["rm", "-qf", "--cached", "module", ".gitmodules"]);
+    run(&["config", "--unset", "diff.submodule"]);
+    std::fs::remove_file(root.join(".gitmodules")).unwrap();
+    std::fs::remove_dir_all(root.join("module")).unwrap();
+    std::fs::remove_dir_all(root.join(".git/modules")).unwrap();
     std::fs::write(root.join(".gitignore"), "!/.worktrees/\n").unwrap();
     assert!(
         invoke(GitOperation::CreateWorktree {
@@ -2305,4 +2334,37 @@ fn writes_remote_file_and_refuses_conflicts_and_escape() {
         })
         .is_err()
     );
+}
+
+/// A device's repository is read as any other: with the shared settings, and
+/// a bare one only when it is what was opened.
+#[cfg(feature = "host")]
+#[test]
+fn repository_reads_carry_the_shared_settings() {
+    use cagents_repository::git_read;
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let settings = |root: &Path| {
+        let command = git_read_command(root);
+        let last = |setting: &str| {
+            command
+                .arguments
+                .iter()
+                .rev()
+                .filter_map(|argument| argument.to_str())
+                .find(|argument| argument.starts_with(setting))
+                .unwrap_or_else(|| panic!("no {setting} in {:?}", command.arguments))
+                .to_owned()
+        };
+        assert_eq!(command.timeout, Some(DEVICE_GIT_TIMEOUT));
+        assert_eq!(last("core.fsmonitor="), git_read::NO_MONITOR);
+        last("safe.bareRepository=")
+    };
+    assert_eq!(
+        settings(directory.path()),
+        git_read::NO_FOUND_BARE_REPOSITORY
+    );
+    let bare = directory.path().join("bare.git");
+    crate::repository::test_fixture::git::git(directory.path(), &["init", "--bare", "bare.git"]);
+    assert_eq!(settings(&bare), git_read::bare_repositories(&bare));
+    assert_ne!(settings(&bare), git_read::NO_FOUND_BARE_REPOSITORY);
 }

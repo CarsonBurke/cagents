@@ -1520,6 +1520,7 @@ fn scoped_history_prune_work_does_not_grow_with_unrelated_inventory() {
                 diagnostic: None,
                 skipped_occurrences: None,
                 account: None,
+                said: None,
             };
             insert_firing(tx, &firing, &occurrence_key(1, &firing.trigger), None).unwrap();
         }

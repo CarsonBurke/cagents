@@ -144,7 +144,7 @@ fn refuse_losing_record(
     cancellation: &CancellationToken,
 ) -> Result<(), String> {
     use crate::process::ProcessExecutor;
-    let command = branch::git_command(repository)
+    let command = branch::git_read_command(repository)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .output_limits(64 * 1024, 64 * 1024);
     let output = crate::process::SystemProcessExecutor
@@ -168,7 +168,7 @@ fn refuse_losing_record(
 fn unpushed(repository: &Path, head: &str, cancellation: &CancellationToken) -> Option<u32> {
     use crate::process::ProcessExecutor;
     let read = |arguments: &[&str]| {
-        let command = branch::git_command(repository)
+        let command = branch::git_read_command(repository)
             .args(arguments)
             .output_limits(64 * 1024, 64 * 1024);
         crate::process::SystemProcessExecutor

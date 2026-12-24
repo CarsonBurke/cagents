@@ -32,6 +32,8 @@ pub(super) fn schedule_phrase(pattern: &SchedulePattern) -> String {
 pub(super) fn launch_description<'a>(
     automation: &'a Automation,
     mut accounts: impl Iterator<Item = &'a AccountChoice>,
+    calendar: &Calendar,
+    now: bool,
 ) -> Element<'a, Action> {
     let definition = &automation.definition;
     let account = match &definition.agent.account {
@@ -42,49 +44,21 @@ pub(super) fn launch_description<'a>(
                 account.label.as_str()
             }),
     };
-    let description = format!(
-        "Provider: {}\nAccount: {}\nProject: {}\nDirectory: {}\nModel: {}\nReasoning effort: {}\nPermissions: {}\nSession: {}\n{}\nRevision: {}",
-        provider_index(definition.agent.provider)
-            .map_or(definition.agent.provider.label(), |index| {
-                AUTOMATION_PROVIDERS[index].label()
-            }),
-        account,
-        crate::ui_controls::display_path(crate::workspace_model::primary_checkout(
-            &definition.agent.target.repository,
-        )),
-        crate::ui_controls::display_path(&definition.agent.target.directory),
-        definition
-            .agent
-            .model
-            .as_deref()
-            .unwrap_or("The agent's default"),
-        definition
-            .agent
-            .reasoning_effort
-            .as_deref()
-            .unwrap_or("The agent's default"),
-        definition
-            .agent
-            .permission_mode
-            .as_deref()
-            .unwrap_or("The agent's default"),
-        match (definition.session_mode, definition.reuse_minutes) {
-            (SessionMode::Fresh, _) => "Fresh".to_owned(),
-            (SessionMode::Reuse, None) => "Reuse this automation's agent".to_owned(),
-            (SessionMode::Reuse, Some(minutes)) => format!(
-                "Reuse this automation's agent, starting a new one after {} idle",
-                reuse_time_label(Some(minutes))
-            ),
-        },
-        match &definition.when {
-            When::Schedule(schedule) => format!(
-                "Schedule: {} ({})",
-                schedule
-                    .pattern
-                    .expression()
-                    .unwrap_or_else(|_| "Invalid schedule".into()),
-                schedule.timezone
-            ),
+    let agent = &definition.agent;
+    let checkout = crate::workspace_model::primary_checkout(&agent.target.repository);
+    let directory = crate::ui_controls::display_path(&agent.target.directory);
+    let place = if checkout == agent.target.directory {
+        directory
+    } else {
+        format!("{directory}, a worktree of {}", folder_name(checkout)).into()
+    };
+    let mut lines = Vec::new();
+    // One started by hand starts now, whatever starts the others.
+    if !now {
+        lines.push(match &definition.when {
+            When::Schedule(_) => {
+                format!("Starts: {}", when_description(&definition.when, calendar))
+            }
             When::PermissionPrompt { scope }
             | When::PullRequestMerged { scope }
             | When::StewardQueue { scope, .. } => format!(
@@ -92,11 +66,60 @@ pub(super) fn launch_description<'a>(
                 definition.when.event_summary().unwrap_or_default(),
                 scope.label().to_lowercase()
             ),
+        });
+    }
+    lines.extend([
+        match &definition.when {
+            // As the automation's page says it.
+            When::StewardQueue { scope, .. } => format!(
+                "Runs in: Each item's worktree. One without a worktree runs in {place}{}",
+                match scope {
+                    PromptScope::Everywhere => ", or in its own project's folder",
+                    PromptScope::Project => "",
+                }
+            ),
+            _ => format!("Runs in: {place}"),
         },
-        automation.revision
-    );
+        format!(
+            "Agent: {}{} · Account: {account}",
+            provider_index(agent.provider).map_or(agent.provider.label(), |index| {
+                AUTOMATION_PROVIDERS[index].label()
+            }),
+            // Its own defaults go without saying.
+            [&agent.model, &agent.reasoning_effort]
+                .into_iter()
+                .flatten()
+                .map(|chosen| format!(" · {chosen}"))
+                .collect::<String>(),
+        ),
+        format!(
+            "Permissions: {}. {}",
+            permission_label(agent.provider, agent.permission_mode.as_deref()),
+            if definition.when.answers_prompts() {
+                "It can read files and run commands that change nothing.".to_owned()
+            } else {
+                permission_effect(
+                    agent.provider,
+                    agent.permission_mode.as_deref(),
+                    while_asking(
+                        definition.when.stewards(),
+                        matches!(definition.when, When::PullRequestMerged { .. }),
+                    ),
+                )
+            }
+        ),
+    ]);
+    if definition.session_mode == SessionMode::Reuse {
+        lines.push(match definition.reuse_minutes {
+            None => "Runs continue in the same agent.".to_owned(),
+            Some(minutes) => format!(
+                "Runs continue in the same agent, starting a new one after {} idle.",
+                reuse_time_label(Some(minutes))
+            ),
+        });
+    }
     let mut column = widget::column::with_children(vec![
-        crate::design::body(description).into(),
+        crate::design::body(lines.join("\n")).into(),
         crate::design::body(definition.prompt.as_str()).into(),
     ])
     .spacing(space::S);
@@ -108,6 +131,65 @@ pub(super) fn launch_description<'a>(
     }
     column.into()
 }
+
+/// What an agent of `provider` started with permission `mode` is said to have.
+pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
+    mode.map_or("The agent's default", |mode| {
+        match (provider, mode) {
+            // An approval policy alone leaves the sandbox to Codex's settings.
+            (Provider::Codex, "never") => "Never ask",
+            (Provider::Codex, "on-request") => "Ask when the agent requests it",
+            (Provider::Codex, "on-failure") => "Ask on failure",
+            (Provider::Codex, "untrusted") => "Ask before unknown commands",
+            (Provider::Omp, "always-ask") => "Always ask",
+            (Provider::Omp, "write") => "Allow writes",
+            _ => permission_mode::label(provider, permission_mode::meaning(provider, mode)),
+        }
+    })
+}
+
+/// What becomes of the work after a run that waits for an answer: what the
+/// steward queue holds goes to other runs, a merge waits, and a scheduled run
+/// is skipped.
+pub(super) fn while_asking(stewards: bool, merges: bool) -> &'static str {
+    if stewards {
+        "while other items go on"
+    } else if merges {
+        "and later merges wait until then"
+    } else {
+        "and later runs are skipped until then"
+    }
+}
+
+/// What a run whose agent has `mode` may do with nobody there, and what
+/// becomes of it when it has to ask, and `meanwhile` of the runs after it.
+pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhile: &str) -> String {
+    let allows = match mode {
+        None => format!("What {}'s own settings allow", provider.label()),
+        Some(mode) => match (provider, mode) {
+            (Provider::Codex, "never" | "on-request" | "on-failure" | "untrusted") => {
+                "What Codex's own sandbox setting allows".to_owned()
+            }
+            (Provider::Omp, "always-ask") => "Review every tool request".to_owned(),
+            (Provider::Omp, "write") => "Allow file changes; review other tool requests".to_owned(),
+            _ => permission_mode::description(provider, permission_mode::meaning(provider, mode))
+                .to_owned(),
+        },
+    };
+    if mode.is_some_and(|mode| permission_mode::never_asks(provider, mode)) {
+        format!("{allows}. A run never stops for approval.")
+    } else {
+        format!("{allows}. A run that has to ask stops until you answer it, {meanwhile}.")
+    }
+}
+
+/// The name of the folder at `path`.
+pub(super) fn folder_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy())
+        .into_owned()
+}
+
 /// What the header's progress says a command in flight is doing.
 /// What was read of why the system paused an automation; see
 /// [`State::pause_cause`].
