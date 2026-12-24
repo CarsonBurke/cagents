@@ -76,7 +76,14 @@ impl Cagents {
                     && shown.pull_request.number == target.pull_request.number
             });
         }
-        if !still_there || self.workspace.focused() != focused {
+        let working = self.chat_working_on(&target, workers);
+        let to = working
+            .as_ref()
+            .map(|(chat, _)| *chat)
+            .or_else(|| self.chat_beside(card, &target.worktree));
+        let now = self.workspace.focused();
+        let went_on = now != focused && (now.is_none() || now != to);
+        if !still_there || went_on {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 format!(
@@ -86,9 +93,8 @@ impl Cagents {
             ));
             return Task::none();
         }
-        let Some((chat, session)) = self.chat_working_on(&target, workers) else {
-            let beside = self.chat_beside(card, &target.worktree);
-            return self.quote_beside(card, beside, target.worktree, quote);
+        let Some((chat, session)) = working else {
+            return self.quote_beside(card, to, target.worktree, quote);
         };
         let (revealed, shown) = self.reveal_conversation_card(chat, &session);
         if !revealed {
@@ -484,13 +490,10 @@ mod tests {
         let maker = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("maker"));
         let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
         write(&mut app, maker, "First this.");
-        let put = |app: &mut Cagents, workers: &[TerminalId]| {
-            drop(app.workspace.focus(card));
-            let target = ask.target.clone();
-            drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), target, workers));
-        };
+        app.workspace.focus(card).unwrap();
         let workers = [session(&app, maker)];
-        put(&mut app, &workers);
+        let target = ask.target.clone();
+        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), target, &workers));
         assert_eq!(
             chat_runtime(&app, maker).composer.text().trim_end(),
             format!("{LINES}First this.")
@@ -498,10 +501,26 @@ mod tests {
         assert_eq!(chat_runtime(&app, other).composer.text().trim(), "");
         assert_eq!(chats(&app), 2);
 
-        // Nobody here made it, and no chat is in its project.
-        put(&mut app, &[TerminalId::new()]);
+        // More lines asked about before that took the person to the chat
+        // still follow.
+        app.workspace.focus(maker).unwrap();
+        let more = LINES.replace(":6", ":9");
+        drop(app.put_lines_in_agents_chat(card, Some(card), more, ask.target, &workers));
+        let written = chat_runtime(&app, maker).composer.text();
+        assert!(written.contains("a.rs:6") && written.contains("a.rs:9"));
+    }
+
+    #[test]
+    fn lines_begin_a_new_chat_when_no_chat_made_the_pull_request() {
+        const LINES: &str = "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n";
+        let (mut app, card, ask) = asking("");
+        let folder = tempfile::tempdir().unwrap();
+        let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
+        app.workspace.focus(card).unwrap();
+        let workers = [TerminalId::new()];
+        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &workers));
         assert_eq!(chat_runtime(&app, other).composer.text().trim(), "");
-        assert_eq!(chats(&app), 3);
+        assert_eq!(chats(&app), 2);
     }
 
     #[test]
@@ -512,7 +531,7 @@ mod tests {
         let maker = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("maker"));
         let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
         let workers = [session(&app, maker)];
-        drop(app.workspace.focus(card));
+        app.workspace.focus(card).unwrap();
         // Pressed twice, they are on their way once.
         for _ in 0..2 {
             drop(app.ask_about_lines(card, LINES.into()));

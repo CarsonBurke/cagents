@@ -2141,7 +2141,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   An entry that can't be used says why beneath its name.
 - **Ask an agent** puts the selected lines, and where they
   are, in the message box of the chat you used last among the panes beside the
-  diff that work in the same folder. With no such chat it opens a new one. They
+  diff that work in the same folder. Lines of a pull request go to the chat that
+  made it, if one is open. With no such chat it opens a new one. They
   stand folded above what you write, each quote as one chip: press it to see the
   lines, and its **×** or Delete to take it off. Several can go in one message,
   and so can lines without a question. Nothing is sent until you send it, and
