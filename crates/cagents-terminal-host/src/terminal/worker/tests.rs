@@ -6319,7 +6319,7 @@ fn a_full_transcript_keeps_the_newest_output_and_outlives_pruning() {
     reopened.finish();
     assert_eq!(
         fs::read(&path).unwrap(),
-        [&content, &b"after\r\n"[..]].concat()
+        [content.as_slice(), b"after\r\n"].concat()
     );
 }
 
@@ -6345,6 +6345,31 @@ fn a_transcript_over_its_size_makes_room_for_new_output() {
         String::from_utf8(fs::read(&path).unwrap()).unwrap(),
         String::from_utf8(expected).unwrap()
     );
+}
+
+/// The size output was printed at outlives what named it.
+#[test]
+fn a_full_transcript_still_says_how_wide_its_terminal_was() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("terminal.log");
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 4096).unwrap();
+    writer
+        .send_size(TerminalSize {
+            columns: 180,
+            rows: 50,
+            cell_width_px: 1,
+            cell_height_px: 1,
+        })
+        .unwrap();
+    for line in 0..1000 {
+        writer.send(numbered_lines(line..line + 1)).unwrap();
+    }
+    writer.finish();
+    let content = fs::read(&path).unwrap();
+    let kept = content.strip_prefix(TRANSCRIPT_TRUNCATED_MARKER).unwrap();
+    let (length, size) = transcript::opening_size(kept).unwrap();
+    assert_eq!(size, (180, 50));
+    assert!(numbered_lines(0..1000).ends_with(&kept[length..]));
 }
 
 /// A shell session whose transcript is `directory`'s, in place of `other`.
@@ -6427,8 +6452,19 @@ fn earlier_output_leaves_out_what_was_cleared_and_full_screen_programs() {
         shown.contains("$ vim") && !shown.contains("drawn"),
         "{shown:?}"
     );
+    // It has drawn more than is read again.
+    let drawn = b"drawn\r\n".repeat(100_000);
+    let shown = earlier(&[b"$ htop\r\n\x1b[?1049h", drawn.as_slice()].concat()).unwrap();
+    assert!(
+        shown.contains("$ htop") && !shown.contains("drawn"),
+        "{shown:?}"
+    );
+    // One that leaves a screen it never entered draws nothing of its own.
+    let shown = earlier(b"$ reset\r\n\x1b[?1049l$ ls\r\n").unwrap();
+    assert!(shown.contains("$ reset") && shown.contains("$ ls"));
     // Its start is no longer recorded.
-    let shown = earlier(b"drawn\x1b[?1049l$ ls\r\n").unwrap();
+    let shown =
+        earlier(&[TRANSCRIPT_TRUNCATED_MARKER, b"drawn\x1b[?1049l$ ls\r\n"].concat()).unwrap();
     assert!(
         shown.contains("$ ls") && !shown.contains("drawn"),
         "{shown:?}"
@@ -6447,6 +6483,35 @@ fn earlier_output_leaves_out_what_was_cleared_and_full_screen_programs() {
     );
     assert_eq!(earlier(b"old\r\n\x1b[H\x1b[2J\x1b[3J"), None);
     assert_eq!(earlier(b""), None);
+}
+
+/// It wraps to the width of the pane it is shown in.
+#[test]
+fn earlier_output_from_a_wider_pane_keeps_its_lines() {
+    let root = tempdir().unwrap();
+    let other = recorded_session("exit", root.path(), None);
+    let line = "0123456789".repeat(11);
+    let log = other.transcript_path.clone().unwrap();
+    let writer = TranscriptWriter::start(log, other.id, 1 << 20).unwrap();
+    let size = |columns| TerminalSize {
+        columns,
+        rows: 5,
+        cell_width_px: 1,
+        cell_height_px: 1,
+    };
+    writer.send_size(size(120)).unwrap();
+    // The end of a line is past the width it is drawn at first.
+    writer
+        .send(format!("{line}\r\nleft\x1b[100Gright\r\n").into_bytes())
+        .unwrap();
+    writer.send_size(size(60)).unwrap();
+    writer.send(b"narrower\r\n".to_vec()).unwrap();
+    writer.finish();
+    let shown = prior(&recorded_session("exit", root.path(), Some(&other))).unwrap();
+    assert!(shown.contains(&line), "{shown:?}");
+    let right = shown.lines().find(|line| line.contains("right")).unwrap();
+    assert_eq!(right.find("right"), Some(99), "{shown:?}");
+    assert!(shown.contains("narrower"), "{shown:?}");
 }
 
 #[test]

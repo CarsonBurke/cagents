@@ -548,8 +548,11 @@ impl Worker {
                 None,
             )
         };
-        if let (Some(transcript), Some(prior)) = (&transcript, unrecorded) {
-            let _ = transcript.send(prior);
+        if let Some(transcript) = &transcript {
+            let _ = transcript.send_size(current_size);
+            if let Some(prior) = unrecorded {
+                let _ = transcript.send(prior);
+            }
         }
         let visibility = if config.initially_visible {
             Visibility::Visible
@@ -716,7 +719,10 @@ impl Worker {
             }
             if let Some(options) = effects.transcript {
                 match options.start(self.terminal_id, &self.published) {
-                    Ok(transcript) => self.transcript = Some(transcript),
+                    Ok(transcript) => {
+                        let _ = transcript.send_size(self.applied_parser_size);
+                        self.transcript = Some(transcript);
+                    }
                     Err(error) => self.error("open transcript", error),
                 }
             }
@@ -2158,6 +2164,9 @@ impl Worker {
                     self.applied_parser_size = size;
                     if let Some(recorder) = &self.crash_history {
                         recorder.resize(size);
+                    }
+                    if let Some(transcript) = &self.transcript {
+                        let _ = transcript.send_size(size);
                     }
                     // The parser ends an update when it resizes; the next one
                     // gets its own full hold.

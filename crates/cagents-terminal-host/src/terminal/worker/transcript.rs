@@ -44,6 +44,60 @@ struct Pending {
     skipped: bool,
 }
 
+impl Pending {
+    fn add(&mut self, bytes: Vec<u8>, max_bytes: usize) {
+        if self.bytes.is_empty() {
+            self.bytes = bytes;
+        } else {
+            self.bytes.extend_from_slice(&bytes);
+        }
+        if self.bytes.len() > max_bytes {
+            self.bytes = end_of(&self.bytes, max_bytes / 2);
+            self.skipped = true;
+        }
+    }
+}
+
+/// Opens the size of the terminal the output after it was printed on, which is
+/// how that is drawn again. An OSC string of our own, which terminals ignore.
+const SIZE: &[u8] = b"\x1b]7717;cagents-size=";
+
+/// Reads the size that `printed` opens with, and how long it is in there.
+pub(super) fn opening_size(printed: &[u8]) -> Option<(usize, (u16, u16))> {
+    let size = printed.strip_prefix(SIZE)?;
+    let end = size.iter().take(12).position(|&byte| byte == b'\x07')?;
+    let (columns, rows) = std::str::from_utf8(&size[..end]).ok()?.split_once('x')?;
+    let within = |text: &str| text.parse().ok().filter(|size| (1..=2000).contains(size));
+    Some((SIZE.len() + end + 1, (within(columns)?, within(rows)?)))
+}
+
+/// The last size `printed` names, as it names it.
+pub(super) fn last_size(printed: &[u8]) -> &[u8] {
+    printed
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|&(_, &byte)| byte == b'\x1b')
+        .find_map(|(at, _)| {
+            let (length, _) = opening_size(&printed[at..])?;
+            Some(&printed[at..at + length])
+        })
+        .unwrap_or_default()
+}
+
+/// The last `keep` bytes of `printed`, from a line's start, after the size
+/// they were printed at.
+pub(super) fn end_of(printed: &[u8], keep: usize) -> Vec<u8> {
+    let mut start = printed.len().saturating_sub(keep);
+    if start == 0 {
+        return printed.to_vec();
+    }
+    if let Some(end) = printed[start..].iter().position(|&byte| byte == b'\n') {
+        start += end + 1;
+    }
+    [last_size(&printed[..start]), &printed[start..]].concat()
+}
+
 impl TranscriptWriter {
     pub(super) fn start(
         path: PathBuf,
@@ -64,6 +118,7 @@ impl TranscriptWriter {
         let pending = Arc::new(Mutex::new(Pending::default()));
         let (wake, woken) = crossbeam_channel::bounded(1);
         let given = Arc::clone(&pending);
+        let keep = usize::try_from(max_bytes).unwrap_or(usize::MAX);
         let worker = thread::Builder::new()
             .name("terminal-transcript-writer".into())
             .spawn(move || {
@@ -72,39 +127,59 @@ impl TranscriptWriter {
                     written,
                     max_bytes,
                 };
-                let mut next: Option<Instant> = None;
                 let mut spaced = false;
                 let mut failed = false;
+                let mut unwritten = false;
+                let mut next = Instant::now();
                 // Ends once the terminal has let go and its last output is
                 // written.
-                while woken.recv().is_ok() {
+                loop {
+                    if !unwritten && woken.recv().is_err() {
+                        break;
+                    }
                     // What wakes it meanwhile is written along, and at once
                     // when the terminal lets go.
-                    if let Some(next) = next {
-                        while woken.recv_deadline(next).is_ok() {}
-                    }
+                    let ended = spaced
+                        && loop {
+                            match woken.recv_deadline(next) {
+                                Ok(()) => {}
+                                Err(error) => break error == RecvTimeoutError::Disconnected,
+                            }
+                        };
                     // Never held during a write, which would stall the PTY.
                     let Pending { bytes, skipped } =
                         std::mem::take(&mut *given.lock().unwrap_or_else(|p| p.into_inner()));
-                    match log.add(&bytes, skipped) {
+                    let added = log.add(&bytes, skipped);
+                    unwritten = added.is_err();
+                    match added {
                         Ok(full) => spaced |= full,
-                        // Such as a full disk. Later output is recorded once
-                        // there is room.
+                        // Such as a full disk. It is written once there is
+                        // room.
                         Err(error) => {
                             spaced = true;
                             if !std::mem::replace(&mut failed, true) {
                                 tracing::warn!(%error, %terminal, "could not record terminal output");
                             }
+                            let mut pending = given.lock().unwrap_or_else(|p| p.into_inner());
+                            let since = std::mem::replace(
+                                &mut *pending,
+                                Pending { bytes, skipped },
+                            );
+                            pending.add(since.bytes, keep);
+                            pending.skipped |= since.skipped;
                         }
                     }
-                    next = spaced.then(|| Instant::now() + FULL_INTERVAL);
+                    next = Instant::now() + FULL_INTERVAL;
+                    if ended {
+                        break;
+                    }
                 }
             })
             .map_err(|error| format!("start transcript writer: {error}"))?;
         Ok(Self {
             location,
             pending,
-            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+            max_bytes: keep,
             wake,
             worker,
         })
@@ -113,24 +188,21 @@ impl TranscriptWriter {
     /// Hands output over without waiting for the disk. Only a dead writer
     /// thread reports an error.
     pub(super) fn send(&self, bytes: Vec<u8>) -> Result<(), ()> {
-        {
-            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            if pending.bytes.is_empty() {
-                pending.bytes = bytes;
-            } else {
-                pending.bytes.extend_from_slice(&bytes);
-            }
-            if pending.bytes.len() > self.max_bytes {
-                let older = pending.bytes.len() - self.max_bytes / 2;
-                pending.bytes.drain(..older);
-                pending.skipped = true;
-            }
-        }
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .add(bytes, self.max_bytes);
         match self.wake.try_send(()) {
             // The wake already waiting covers this output too.
             Ok(()) | Err(TrySendError::Full(())) => Ok(()),
             Err(TrySendError::Disconnected(())) => Err(()),
         }
+    }
+
+    /// Notes the size what follows is printed at.
+    pub(super) fn send_size(&self, size: TerminalSize) -> Result<(), ()> {
+        let size = format!("{}x{}\x07", size.columns, size.rows);
+        self.send([SIZE, size.as_bytes()].concat())
     }
 
     pub(super) fn finish(self) {
@@ -159,20 +231,18 @@ impl Log<'_> {
         let earlier = if skipped {
             0
         } else {
-            self.written.min(keep.saturating_sub(bytes.len()) as u64)
+            self.written.min(self.max_bytes)
         };
-        let mut kept = vec![0; earlier as usize];
-        self.file.read_exact_at(&mut kept, self.written - earlier)?;
-        kept.extend_from_slice(&bytes[bytes.len().saturating_sub(keep)..]);
-        // From a line's start.
-        let start = kept
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(0, |end| end + 1);
-        let recorded = [TRANSCRIPT_TRUNCATED_MARKER, &kept[start..]].concat();
+        let mut printed = vec![0; earlier as usize];
+        self.file
+            .read_exact_at(&mut printed, self.written - earlier)?;
+        printed.extend_from_slice(bytes);
+        let recorded = [TRANSCRIPT_TRUNCATED_MARKER, &end_of(&printed, keep)].concat();
         // In place: a file that replaced it would not be the one others
-        // opened, and one cut first would be empty after a power cut.
+        // opened. The newest output is on the disk before its older copy goes,
+        // or a power cut could take both.
         self.file.write_all_at(&recorded, 0)?;
+        self.file.sync_data()?;
         self.written = recorded.len() as u64;
         self.file.set_len(self.written)?;
         Ok(true)
