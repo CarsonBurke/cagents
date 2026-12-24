@@ -189,14 +189,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var handovers = emptyList<Handover>()
 
     /**
-     * [target]'s sheet goes on with on [computer], with what was written in
-     * it, which stays here until it is kept there. Null when that computer is
-     * no longer on the phone.
+     * [target]'s sheet goes on with in [project] on [computer], with what was
+     * written in it, which stays here until it is kept there. Null when that
+     * computer is no longer on the phone.
      */
-    internal fun startOn(target: NewWorkTarget, computer: String): NewWorkTarget? {
+    internal fun startOn(target: NewWorkTarget, computer: String, project: String): NewWorkTarget? {
         val to = byId(computer) ?: return null
         val from = byId(target.computer)
-        val next = NewWorkTarget.of(to.projectToStartIn(), kind = target.kind, computer = computer)
+        val next = NewWorkTarget.of(project, computer = computer)
         val left = from?.newWork(target)
         val run = to.newWork(next)
         // Back where a message hasn't left yet, it stays there.
@@ -235,14 +235,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         graph.conversationLinks.request(computer, session)
     }
 
+    /** [projectToBeginIn] on the computers that can start a chat now, [first] before the others, or on that one [alone]. */
+    internal fun projectToBeginIn(first: String, alone: Boolean = false): PlacedProject? = projectToBeginIn(
+        computers.value.filter { vm -> (!alone || vm.id == first) && vm.standing.value.run { link.canStartChat && !away } }
+            .map { vm -> vm.remote.value.let { OpenWork(vm.id, it.projects.orEmpty(), it.sessions.orEmpty()) } },
+        first,
+    )
+
     /**
-     * A new chat on [computer] whose first message has the words and files of [shared];
+     * A new chat whose first message has the words and files of [shared], on
+     * [computer] or on another where it has no project to start in;
      * null when the last one's message is still on its way there, or the
      * computer is no longer on the phone.
      */
     internal suspend fun startWithShared(shared: Shared, computer: String): NewWorkTarget? {
-        val vm = byId(computer) ?: return null
-        val target = NewWorkTarget.of(vm.projectToStartIn(), computer = computer)
+        val used = byId(computer) ?: return null
+        val last = used.projectToStartIn()
+        val place = if (last != null) PlacedProject(computer, last) else projectToBeginIn(computer)
+        val vm = place?.let { byId(it.computer) } ?: used
+        val target = NewWorkTarget.of(place?.project, computer = vm.id)
         val run = vm.newWork(target)
         if (!run.take(shared.text)) return null
         run.attached.addFiles(getApplication(), shared.files.map(Uri::parse), MAX_UPLOAD_IMAGES) { rest ->
