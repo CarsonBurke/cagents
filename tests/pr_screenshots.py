@@ -290,6 +290,7 @@ class PrScreenshots(unittest.TestCase):
         self.assertIn(f"| Before | After |\n| --- | --- |\n| ![Before](https://github.com/owner/repo/blob/{commit}"
                       f"/pr-screenshots/before-channel-prs.webp?raw=true) | ![After]({link}) |\n\nchannel-prs",
                       result.stdout)
+        self.assertIn("in your last answer too", result.stdout.splitlines()[-1])
         self.assertEqual(self.git(self.remote, "log", "-1", "--format=%s", commit), "chore: add screenshots for feature")
         # The checkout, its index and its branch are left alone.
         self.assertEqual(self.git(self.work, "rev-parse", "HEAD"), head)

@@ -79,6 +79,9 @@ const BUNDLED: &[&str] = &[
     "8adb1476f72c8690cc8225b13ef08a6df437d2e7b681d1b83cffa909e176be14",
     // #5542: a name an agent gives aims at about 30 characters.
     "2d472552eedca7a3747b99952a9beaa9d344161b7e430f89590ed4e8e9cd2086",
+    // The description itself says to show pictures: agents that finish
+    // ordinary work never open the skill.
+    "ac402a34ec68f1ecc3c65436108072214b324a97e85e999503c61ee3660e14fc",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its
