@@ -189,6 +189,11 @@ pwd -P >> "$HOME/../directories"
 printf '%s\n' "$@" > "$HOME/../claude-arguments"
 # Refuses to run under an account a test spoils, or waits there.
 [ ! -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/refuse-start" ] || exit 4
+# As above, but only the first time.
+if [ -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/refuse-start-once" ]; then
+  rm "$CLAUDE_CONFIG_DIR/refuse-start-once"
+  exit 4
+fi
 n=0
 held=0
 lifecycles=0
