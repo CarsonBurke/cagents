@@ -564,7 +564,7 @@ fn orders_stale_and_missing_fallbacks_by_preference() {
         (
             Some(UsageSnapshot {
                 observed_at: NOW - schedule::DISPLAY_STALE_AFTER - 1,
-                ..reading([window(WindowKind::Session, 1.0, Some(HOUR))])
+                ..reading([window(WindowKind::Session, 0.9, Some(HOUR))])
             }),
             UsageGap::Stale,
         ),
@@ -593,6 +593,19 @@ fn orders_stale_and_missing_fallbacks_by_preference() {
             RoutingAlternative::LowerPreference
         );
     }
+
+    // One known to be spent until a reset still to come is the last resort,
+    // whichever the person put first.
+    let spent = UsageSnapshot {
+        observed_at: NOW - schedule::DISPLAY_STALE_AFTER - 1,
+        ..reading([window(WindowKind::Session, 1.0, Some(HOUR))])
+    };
+    let accounts = [
+        account(&claude, Provider::Claude, Some(&spent)),
+        account(&muse, Provider::Muse, None),
+    ];
+    let decision = route(&variants, &accounts, None, NOW);
+    assert_eq!(decision.chosen().unwrap().account, muse);
 
     let almost_stale = UsageSnapshot {
         observed_at: NOW - schedule::DISPLAY_STALE_AFTER,
