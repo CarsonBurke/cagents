@@ -79,7 +79,10 @@ impl Pace {
         while let Ok(wake) = self.receiver.try_recv() {
             self.keep(wake);
         }
-        self.due = self.due.max(Instant::now() - INTERVAL) + INTERVAL;
+        // One handed over early, for a lost connection, doesn't put the next
+        // off any further than one handed over now.
+        let now = Instant::now();
+        self.due = self.due.clamp(now - INTERVAL, now) + INTERVAL;
         Some(())
     }
 
@@ -182,6 +185,18 @@ mod tests {
             .try_send((chats[1], Wake::Disconnected("gone".into())))
             .unwrap();
         assert_eq!(ready(&mut stream), chats);
+
+        // However many are lost, the next wake is due as soon as ever.
+        for _ in 0..5 {
+            sender
+                .try_send((chats[1], Wake::Disconnected("gone".into())))
+                .unwrap();
+            assert_eq!(ready(&mut stream), [chats[1]]);
+        }
+        sender.try_send((chats[0], Wake::Changed)).unwrap();
+        assert_eq!(ready(&mut stream), []);
+        tokio::time::advance(INTERVAL).await;
+        assert_eq!(ready(&mut stream), [chats[0]]);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
