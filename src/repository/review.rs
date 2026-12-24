@@ -238,6 +238,12 @@ pub enum ReviewOperation {
         viewed: bool,
     },
     MatchRemote(GitHubRepoKey),
+    /// A comment on the pull request itself, outside any review. Appended.
+    AddComment {
+        repository: GitHubRepoKey,
+        pull_request_id: String,
+        body: String,
+    },
 }
 
 /// What a [`ReviewOperation`] returned.
@@ -347,6 +353,7 @@ impl ReviewOperation {
             | Self::AddThread { repository, .. }
             | Self::Reply { repository, .. }
             | Self::UpdateComment { repository, .. }
+            | Self::AddComment { repository, .. }
             | Self::DeleteComment { repository, .. }
             | Self::Submit { repository, .. }
             | Self::Discard { repository, .. }
@@ -452,6 +459,14 @@ impl ReviewOperation {
                 comment_id, body, ..
             } => {
                 github(validate_node_id("comment_id", comment_id))?;
+                github(validate_comment_body(body))
+            }
+            Self::AddComment {
+                pull_request_id,
+                body,
+                ..
+            } => {
+                github(validate_node_id("pull_request_id", pull_request_id))?;
                 github(validate_comment_body(body))
             }
             Self::DeleteComment { comment_id, .. } => {
@@ -608,6 +623,11 @@ impl ReviewOperation {
                 comment_id,
                 body,
             } => ReviewAnswer::Comment(api.update_comment(&repository, &comment_id, &body, c)?),
+            Self::AddComment {
+                repository,
+                pull_request_id,
+                body,
+            } => ReviewAnswer::Done(api.add_comment(&repository, &pull_request_id, &body, c)?),
             Self::DeleteComment {
                 repository,
                 comment_id,

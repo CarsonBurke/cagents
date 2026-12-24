@@ -97,6 +97,7 @@ pub enum SettingsField {
     TerminalScrollSize,
     TerminalScrollSpeed,
     TerminalScrollOnInput,
+    TerminalClipboardWrite,
     TerminalCursorStyle,
     TerminalTheme,
     TerminalMinimumContrast,
@@ -137,6 +138,7 @@ pub enum SettingsField {
     AccountUsageDisplay,
     ContextUsageDisplay,
     ShowWorktreeChangesIcons,
+    SidebarTitles,
     ShowMentionedPullRequests,
     PullRequestCopyFormat,
     InspectorOpenByDefault,
@@ -370,6 +372,7 @@ impl SettingsField {
             Self::BrowserSearchUrl => "Search with",
             Self::ConfirmMultilinePaste => "Ask before pasting several lines",
             Self::TerminalScrollOnInput => "Return to the prompt when you type",
+            Self::TerminalClipboardWrite => "Let programs copy to the clipboard",
             Self::ShortcutToggleProjects => "Toggle Projects sidebar",
             Self::ShortcutRenamePane => "Rename focused pane",
             Self::ShortcutCommandPalette => "Command palette",
@@ -426,6 +429,7 @@ impl SettingsField {
             Self::AccountUsageDisplay => "Usage limits show",
             Self::ContextUsageDisplay => "The context meter shows",
             Self::ShowWorktreeChangesIcons => "Mark worktrees with uncommitted changes",
+            Self::SidebarTitles => "Long titles in the sidebar",
             Self::ShowMentionedPullRequests => "Mentioned pull requests",
             Self::PullRequestCopyFormat => "Copy pull requests as",
             Self::InspectorOpenByDefault => "Show it with each pane",
@@ -484,6 +488,7 @@ impl SettingsField {
             | Self::UiScale
             | Self::ShowStatusBar
             | Self::ShowWorktreeChangesIcons
+            | Self::SidebarTitles
             | Self::DefaultColumnFraction
             | Self::PanesSideBySide
             | Self::FocusFollowsMouse
@@ -494,6 +499,7 @@ impl SettingsField {
             | Self::TerminalScrollSize
             | Self::TerminalScrollSpeed
             | Self::TerminalScrollOnInput
+            | Self::TerminalClipboardWrite
             | Self::TerminalCursorStyle
             | Self::TerminalTheme
             | Self::TerminalMinimumContrast
@@ -763,6 +769,7 @@ pub struct SettingsDraft {
     pub(crate) terminal_scroll_size: String,
     pub(crate) terminal_scroll_speed: String,
     pub(crate) terminal_scroll_on_input: bool,
+    pub(crate) terminal_clipboard_write: bool,
     pub(crate) terminal_cursor_style: String,
     pub(crate) terminal_theme: String,
     pub(crate) terminal_minimum_contrast: String,
@@ -806,6 +813,7 @@ pub struct SettingsDraft {
     pub(crate) account_usage_display: settings::AccountUsageDisplay,
     pub(crate) context_usage_display: settings::AccountUsageDisplay,
     pub(crate) show_worktree_changes_icons: bool,
+    pub(crate) sidebar_titles: settings::SidebarTitles,
     pub(crate) show_mentioned_pull_requests: bool,
     pub(crate) pull_request_copy_format: settings::PullRequestCopyFormat,
     pub(crate) inspector_open_by_default: bool,
@@ -903,6 +911,7 @@ impl SettingsDraft {
             terminal_scroll_size: settings.terminal_scroll_size.to_string(),
             terminal_scroll_speed: settings.terminal_scroll_speed.to_string(),
             terminal_scroll_on_input: settings.terminal_scroll_on_input,
+            terminal_clipboard_write: settings.terminal_clipboard_write,
             terminal_cursor_style: match settings.terminal_cursor_style {
                 TerminalCursorStyle::Application => "application",
                 TerminalCursorStyle::Block => "block",
@@ -962,6 +971,7 @@ impl SettingsDraft {
             account_usage_display: settings.account_usage_display,
             context_usage_display: settings.context_usage_display,
             show_worktree_changes_icons: settings.show_worktree_changes_icons,
+            sidebar_titles: settings.sidebar_titles,
             show_mentioned_pull_requests: settings.show_mentioned_pull_requests,
             pull_request_copy_format: settings.pull_request_copy_format,
             inspector_open_by_default: settings.inspector_open_by_default,
@@ -993,6 +1003,9 @@ impl SettingsDraft {
             SettingsField::TerminalScrollSpeed => self.terminal_scroll_speed = value,
             SettingsField::TerminalScrollOnInput => {
                 self.terminal_scroll_on_input = value == "true";
+            }
+            SettingsField::TerminalClipboardWrite => {
+                self.terminal_clipboard_write = value == "true";
             }
             SettingsField::TerminalTheme => self.terminal_theme = value,
             SettingsField::TerminalMinimumContrast => self.terminal_minimum_contrast = value,
@@ -1064,6 +1077,11 @@ impl SettingsDraft {
             }
             SettingsField::ShowWorktreeChangesIcons => {
                 self.show_worktree_changes_icons = value == "true"
+            }
+            SettingsField::SidebarTitles => {
+                if let Some(titles) = settings::SidebarTitles::from_key(&value) {
+                    self.sidebar_titles = titles;
+                }
             }
             SettingsField::ShowMentionedPullRequests => {
                 self.show_mentioned_pull_requests = value == "true"
@@ -1456,6 +1474,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|value| next.terminal_scroll_on_input = value)
             .map_err(|_| "Choose whether typing returns to the prompt.".to_owned()),
+        SettingsField::TerminalClipboardWrite => value
+            .parse::<bool>()
+            .map(|value| next.terminal_clipboard_write = value)
+            .map_err(|_| "Choose whether programs may copy to the clipboard.".to_owned()),
         SettingsField::ConfirmMultilinePaste => value
             .parse::<bool>()
             .map(|value| next.confirm_multiline_paste = value)
@@ -1515,6 +1537,9 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.show_worktree_changes_icons = enabled)
             .map_err(|_| "Choose whether worktree changes icons are shown.".to_owned()),
+        SettingsField::SidebarTitles => settings::SidebarTitles::from_key(value)
+            .map(|titles| next.sidebar_titles = titles)
+            .ok_or_else(|| "Choose two lines or one line.".to_owned()),
         SettingsField::ShowMentionedPullRequests => value
             .parse::<bool>()
             .map(|enabled| next.show_mentioned_pull_requests = enabled)

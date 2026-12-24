@@ -6,7 +6,8 @@
 //! composer, never as a failure. How long it stays depends on what it
 //! describes. A refusal of one try answers the draft as the try left it, and
 //! goes once the draft changes in any way: typed, recalled, taken back or
-//! replaced. A state of the pane that outlasts any one try stays until the
+//! replaced. One about a waiting message isn't about the draft, so typing
+//! leaves it. A state of the pane that outlasts any one try stays until the
 //! reader sends, puts it away, or the state ends; one put away isn't raised
 //! again while that state lasts.
 
@@ -16,8 +17,8 @@ use super::*;
 pub(super) const MAY_HAVE_ARRIVED: &str = "This was being sent when it was last open, so it may have arrived. Check the chat before you send it again.";
 
 /// The composer's notes: one about the last try, which is shown while it
-/// lasts, that the draft may have been sent already, and one about a lasting
-/// state of the pane, each shown when those before it have nothing to say.
+/// lasts, that the draft may have been sent already, and those about lasting
+/// states of the pane, each shown when those before it have nothing to say.
 #[derive(Debug, Default)]
 pub(super) struct Notes {
     /// Why the last thing tried here didn't happen, and the draft it
@@ -29,8 +30,9 @@ pub(super) struct Notes {
     /// The message in the draft that the conversation may have. Kept apart
     /// from `standing`, so that nothing else said of the pane forgets it.
     sent: Option<MaybeSent>,
-    /// A state of the pane that outlasts any one try.
-    standing: Option<(Standing, String)>,
+    /// The states of the pane that outlast any one try, the newest first and
+    /// one of each kind: a note about one never takes another's place.
+    standing: Vec<(Standing, String)>,
     /// The states whose notes the reader put away, one of each kind.
     dismissed: Vec<Standing>,
 }
@@ -56,9 +58,25 @@ enum Answers {
     Settling,
     /// The draft at this revision.
     Revision(u64),
-    /// No draft: Stop pressed again while the first stop is on its way. The
-    /// note goes once that stop has reached the provider.
+    /// No draft: a message that waits, which stayed as it was. Typing
+    /// doesn't change that, so it stays until the next try, a send or
+    /// Dismiss.
+    Waiting,
+    /// No draft: something under way or in the way, which the note goes with.
+    While(Cause),
+}
+
+/// What a note that answers no draft describes, while it lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cause {
+    /// The first stop is on its way.
     Stopping,
+    /// A waiting message is leaving the queue.
+    Recalling,
+    /// The held follow-up with this id is being sent.
+    Sending(u64),
+    /// The provider isn't running.
+    ProviderStopped,
 }
 
 /// A state of the pane the composer tells of until it ends.
@@ -88,6 +106,33 @@ pub(super) enum Standing {
     },
 }
 
+impl Standing {
+    const REPLACED_RANK: u8 = 1;
+
+    /// The order the states are told in. Those that share a rank are told
+    /// together.
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Unshared | Self::Held(_) | Self::SendAgain => 0,
+            Self::Replaced(_) => Self::REPLACED_RANK,
+            Self::Unlisted { .. } => 2,
+        }
+    }
+
+    fn same_kind(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+}
+
+impl Notes {
+    /// `note` is what is said of `state`, in place of what was said of the
+    /// last state of its kind.
+    fn stand(&mut self, state: Standing, note: String) {
+        self.standing.retain(|(held, _)| !held.same_kind(&state));
+        self.standing.insert(0, (state, note));
+    }
+}
+
 /// Whether `line`, found in `text` at `at`, is there as it was sent. One word,
 /// such as "yes", can also be part of another, as in "yesterday". More than a
 /// word isn't there by accident, and may have been written on from since.
@@ -108,17 +153,39 @@ pub(super) const STOP_CAME_LATE: &str =
 impl Runtime {
     /// What the composer says now, if anything.
     pub(super) fn composer_note(&self) -> Option<&str> {
-        if let Some(note) = self.attempt_note() {
-            return Some(note);
-        }
-        if self.shows_maybe_sent() {
-            return Some(MAY_HAVE_ARRIVED);
-        }
+        self.composer_note_lines().next()
+    }
+
+    /// All the composer says now. Only states of the pane that hold together
+    /// are told together, each its own line.
+    pub(super) fn composer_note_lines(&self) -> impl Iterator<Item = &str> {
+        let alone = self
+            .attempt_note()
+            .or_else(|| self.shows_maybe_sent().then_some(MAY_HAVE_ARRIVED));
+        let standing = alone.is_none().then(|| self.shown_standing());
+        alone.into_iter().chain(
+            standing
+                .into_iter()
+                .flatten()
+                .map(|(_, note)| note.as_str()),
+        )
+    }
+
+    /// The lasting states the composer tells of once nothing goes before
+    /// them. What the person has to act on is told together; what a new chat
+    /// starts with waits for that, and what its account lacks for both.
+    fn shown_standing(&self) -> impl Iterator<Item = &(Standing, String)> {
+        let first = self
+            .composer_notes
+            .standing
+            .iter()
+            .filter(|(state, _)| self.still(state))
+            .map(|(state, _)| state.rank())
+            .min();
         self.composer_notes
             .standing
-            .as_ref()
-            .filter(|(state, _)| self.still(state))
-            .map(|(_, note)| note.as_str())
+            .iter()
+            .filter(move |(state, _)| Some(state.rank()) == first && self.still(state))
     }
 
     /// Runs `finish`, the change to the draft that completes attachment
@@ -150,7 +217,8 @@ impl Runtime {
             .filter(|(_, answers)| match answers {
                 Answers::Settling => true,
                 Answers::Revision(revision) => *revision == self.revision,
-                Answers::Stopping => self.commands.stopping(),
+                Answers::Waiting => true,
+                Answers::While(cause) => self.lasts(*cause),
             })
             .map(|(note, _)| note.as_str())
     }
@@ -163,11 +231,26 @@ impl Runtime {
         self.composer_notes.insert = None;
     }
 
-    /// Says Stop, pressed again, has nothing to add while the first stop
-    /// is on its way, until that stop has gone.
-    pub(super) fn note_still_stopping(&mut self, note: impl Into<String>) {
-        self.composer_notes.attempt = Some((note.into(), Answers::Stopping));
+    /// Says why a try got nothing done because of `cause`, for as long as
+    /// that lasts: Stop pressed again while the first stop is on its way.
+    pub(super) fn note_while(&mut self, cause: Cause, note: impl Into<String>) {
+        self.composer_notes.attempt = Some((note.into(), Answers::While(cause)));
         self.composer_notes.insert = None;
+    }
+
+    /// Says why a waiting message stayed as it was. It isn't about the draft,
+    /// so what is typed meanwhile leaves it to be read.
+    pub(super) fn note_waiting_message(&mut self, note: impl Into<String>) {
+        self.composer_notes.attempt = Some((note.into(), Answers::Waiting));
+        self.composer_notes.insert = None;
+    }
+
+    /// Something else is tried with the waiting messages, which what was said
+    /// of the last try no longer answers.
+    pub(super) fn drop_waiting_message_note(&mut self) {
+        self.composer_notes
+            .attempt
+            .take_if(|(_, answers)| *answers == Answers::Waiting);
     }
 
     /// Says that a Stop stopped nothing, until the draft changes or Stop is
@@ -204,8 +287,11 @@ impl Runtime {
     pub(super) fn settle_composer_note(&mut self) {
         match &mut self.composer_notes.attempt {
             Some((_, answers @ Answers::Settling)) => *answers = Answers::Revision(self.revision),
-            Some((_, Answers::Stopping)) if !self.commands.stopping() => {
-                self.composer_notes.attempt = None;
+            Some((_, Answers::While(cause))) => {
+                let cause = *cause;
+                if !self.lasts(cause) {
+                    self.composer_notes.attempt = None;
+                }
             }
             _ => {}
         }
@@ -220,9 +306,8 @@ impl Runtime {
     /// Says what holds of the pane while `state` lasts, unless the reader
     /// already put away what it said about the same state.
     pub(super) fn note_standing(&mut self, state: Standing, note: impl Into<String>) {
-        let notes = &mut self.composer_notes;
-        if !notes.dismissed.contains(&state) {
-            notes.standing = Some((state, note.into()));
+        if !self.composer_notes.dismissed.contains(&state) {
+            self.composer_notes.stand(state, note.into());
         }
     }
 
@@ -231,7 +316,7 @@ impl Runtime {
     pub(super) fn renew_standing(&mut self, state: Standing, note: impl Into<String>) {
         let notes = &mut self.composer_notes;
         notes.dismissed.retain(|dismissed| *dismissed != state);
-        notes.standing = Some((state, note.into()));
+        notes.stand(state, note.into());
     }
 
     /// Updates a note that is still owed without bringing a dismissed one back.
@@ -240,25 +325,22 @@ impl Runtime {
         state: Standing,
         note: impl Into<String>,
     ) -> bool {
-        if let Some((held, text)) = &mut self.composer_notes.standing
-            && *held == state
-        {
-            *text = note.into();
-            return true;
-        }
-        false
+        let held = self
+            .composer_notes
+            .standing
+            .iter_mut()
+            .find(|(held, _)| *held == state);
+        let Some((_, text)) = held else {
+            return false;
+        };
+        *text = note.into();
+        true
     }
 
     /// `state` no longer holds, so what was said of it goes.
     pub(super) fn end_standing(&mut self, state: &Standing) {
         let notes = &mut self.composer_notes;
-        if notes
-            .standing
-            .as_ref()
-            .is_some_and(|(held, _)| held == state)
-        {
-            notes.standing = None;
-        }
+        notes.standing.retain(|(held, _)| held != state);
         notes.dismissed.retain(|dismissed| dismissed != state);
     }
 
@@ -323,43 +405,33 @@ impl Runtime {
     /// Says what stands in here for the person's choices for new chats, or
     /// that nothing does any longer. What else holds of the pane is told
     /// first, except that the account doesn't list its model: that can wait,
-    /// and what is said here can be what the draft can't start without. It appears only over an empty composer, so it never moves the
-    /// text someone is writing.
+    /// and what is said here can be what the draft can't start without. It
+    /// appears only over an empty composer, so it never moves the text
+    /// someone is writing.
     pub(super) fn note_replaced(&mut self, replaced: Vec<crate::new_agents::Replaced>) {
         let is_replaced = |state: &Standing| matches!(state, Standing::Replaced(_));
-        let shown = self
-            .composer_notes
-            .standing
-            .as_ref()
-            .is_some_and(|(state, _)| is_replaced(state));
+        let notes = &mut self.composer_notes;
         if replaced.is_empty() {
-            if shown {
-                self.composer_notes.standing = None;
-            }
-            self.composer_notes
-                .dismissed
-                .retain(|state| !is_replaced(state));
+            notes.standing.retain(|(state, _)| !is_replaced(state));
+            notes.dismissed.retain(|state| !is_replaced(state));
             return;
         }
+        let told = notes.standing.iter().any(|(state, _)| is_replaced(state));
         let told_first = self.may_have_arrived()
             || self
-                .composer_notes
-                .standing
-                .as_ref()
-                .is_some_and(|(state, _)| {
-                    !is_replaced(state)
-                        && !matches!(state, Standing::Unlisted { .. })
-                        && self.still(state)
-                });
-        if told_first || !shown && self.composer_has_draft() {
+                .shown_standing()
+                .any(|(state, _)| state.rank() < Standing::REPLACED_RANK);
+        if !told && (told_first || self.composer_has_draft()) {
             return;
         }
         let note = replaced
             .iter()
-            .map(|replaced| replaced.sentence(crate::new_agents::Subject::ThisOne))
+            .map(|replaced| replaced.sentence())
             .collect::<Vec<_>>()
             .join(" ");
-        self.composer_notes.standing = None;
+        self.composer_notes
+            .standing
+            .retain(|(state, _)| !is_replaced(state));
         self.note_standing(Standing::Replaced(replaced), note);
     }
 
@@ -370,7 +442,7 @@ impl Runtime {
         if self.attempt_note().is_some() || self.shows_maybe_sent() {
             return None;
         }
-        let (Standing::Replaced(replaced), _) = self.composer_notes.standing.as_ref()? else {
+        let (Standing::Replaced(replaced), _) = self.shown_standing().next()? else {
             return None;
         };
         replaced
@@ -397,48 +469,35 @@ impl Runtime {
     /// Says that the draft's account doesn't list its model, or that it no
     /// longer lacks it. What else holds of the pane is told first.
     pub(super) fn note_unlisted_model(&mut self, unlisted: Option<(Standing, String)>) {
+        if let Some((state, note)) = unlisted {
+            self.note_standing(state, note);
+            return;
+        }
         let is_unlisted = |state: &Standing| matches!(state, Standing::Unlisted { .. });
         let notes = &mut self.composer_notes;
-        match unlisted {
-            Some((state, note)) => {
-                let told = notes.standing.take();
-                if let Some((held, _)) = &told
-                    && !is_unlisted(held)
-                    && self.still(held)
-                {
-                    self.composer_notes.standing = told;
-                } else {
-                    self.note_standing(state, note);
-                }
-            }
-            None => {
-                if notes
-                    .standing
-                    .as_ref()
-                    .is_some_and(|(held, _)| is_unlisted(held))
-                {
-                    notes.standing = None;
-                }
-                notes.dismissed.retain(|state| !is_unlisted(state));
-            }
-        }
+        notes.standing.retain(|(state, _)| !is_unlisted(state));
+        notes.dismissed.retain(|state| !is_unlisted(state));
     }
 
-    /// Puts away the note shown, without what it said happening again for
-    /// the same state.
+    /// Puts away everything shown, without what it said happening again for
+    /// the same states.
     pub(super) fn dismiss_composer_note(&mut self) {
         if self.attempt_note().is_some() {
             self.composer_notes.attempt = None;
         } else if self.shows_maybe_sent() {
             self.composer_notes.sent = None;
-        } else if self.composer_note().is_some()
-            && let Some((state, _)) = self.composer_notes.standing.take()
-        {
-            // Held follow-ups put away before are no longer these.
-            let dismissed = &mut self.composer_notes.dismissed;
-            dismissed
-                .retain(|other| std::mem::discriminant(other) != std::mem::discriminant(&state));
-            dismissed.push(state);
+        } else {
+            let shown: Vec<Standing> = self
+                .shown_standing()
+                .map(|(state, _)| state.clone())
+                .collect();
+            let notes = &mut self.composer_notes;
+            for state in shown {
+                notes.standing.retain(|(held, _)| *held != state);
+                // Held follow-ups put away before are no longer these.
+                notes.dismissed.retain(|other| !other.same_kind(&state));
+                notes.dismissed.push(state);
+            }
         }
     }
 
@@ -457,6 +516,16 @@ impl Runtime {
     /// the model or launch it was tried against, leaving lasting states.
     pub(super) fn drop_attempt_note(&mut self) {
         self.composer_notes.attempt = None;
+    }
+
+    /// Whether what a note about `cause` says is still so.
+    fn lasts(&self, cause: Cause) -> bool {
+        match cause {
+            Cause::Stopping => self.commands.stopping(),
+            Cause::Recalling => !self.recalling.is_empty(),
+            Cause::Sending(id) => self.followup_sending(id),
+            Cause::ProviderStopped => self.provider_stopped(),
+        }
     }
 
     /// Whether `state` still holds of this pane.

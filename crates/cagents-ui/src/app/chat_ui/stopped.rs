@@ -577,10 +577,36 @@ impl Runtime {
                 "Restore the folder this chat ran in, press {label} above, then {then}."
             ));
         }
-        Some(if enabled {
-            format!("Press {label} above, then {then}.")
+        Some(match self.offer_waits_for() {
+            _ if enabled => format!("Press {label} above, then {then}."),
+            Some(first) => format!("{first}, press {label} above, then {then}."),
+            None => format!("When {label} above becomes available, press it, then {then}."),
+        })
+    }
+
+    /// What the stopped pane's buttons wait for, as the first step of the way
+    /// back to its provider.
+    fn offer_waits_for(&self) -> Option<&'static str> {
+        if self.choosing_attachments() {
+            Some("Finish or cancel the file chooser")
+        } else if self.attachment_inserts.count() > 0 {
+            Some("Once the attachments have loaded")
+        } else if !self.commands.only_reads_history() {
+            Some("Once the last thing you asked for has finished")
+        } else if !self.commands.is_idle() || self.snapshot.history_loading {
+            Some("Once the saved chat has loaded")
         } else {
-            format!("When {label} above becomes available, press it, then {then}.")
+            None
+        }
+    }
+
+    /// Why Resume, pressed on a saved chat, can't start it yet.
+    pub(super) fn resume_saved_refusal(&self) -> Option<String> {
+        let first = self.offer_waits_for()?;
+        Some(if self.choosing_attachments() {
+            format!("{first}, then try again.")
+        } else {
+            format!("{first}, try again.")
         })
     }
 

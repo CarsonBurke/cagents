@@ -189,6 +189,35 @@ fn leaving_releases_the_keys_still_held() {
     assert_eq!(keys(&peer), [pressed, released]);
 }
 
+/// Shift with Num Lock on makes a keypad 4 a Left. When Shift comes up first,
+/// the same key repeats and comes up as a 4, which the program never had: it
+/// would take Left for held.
+#[test]
+fn a_keypad_key_comes_up_as_it_went_down() {
+    use cagents::terminal::KeypadKey;
+    use keyboard::key::{Code, Named};
+    let left = keyboard::Key::Named(Named::ArrowLeft);
+    let four = keyboard::Key::Character("4".into());
+    let mut terminal = Mounted::new();
+    terminal.send(down(left, Code::Numpad4, keyboard::Modifiers::SHIFT, false));
+    terminal.send(down(
+        four.clone(),
+        Code::Numpad4,
+        keyboard::Modifiers::empty(),
+        true,
+    ));
+    terminal.send(up(four, Code::Numpad4));
+    let key = TerminalKey::Keypad(KeypadKey::ArrowLeft);
+    assert_eq!(
+        keys(&terminal.peer),
+        [
+            (KeyAction::Press, key),
+            (KeyAction::Repeat, key),
+            (KeyAction::Release, key),
+        ]
+    );
+}
+
 /// Typing brings a view scrolled into the history back to the prompt. A
 /// modifier on its own types nothing, an alternate screen has no history, and
 /// the reader can turn this off.

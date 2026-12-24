@@ -208,8 +208,11 @@ pub(super) fn tally(mut counts: Vec<(String, usize)>, others: &str) -> String {
     phrase
 }
 
+/// What [`more`] calls the rows of a listing of chats and terminals.
+pub(super) const CHATS_AND_TERMINALS: [&str; 2] = ["chat or terminal", "chats and terminals"];
+
 /// The line that ends a listing which left out `omitted` of what it lists,
-/// such as "+12 more sessions (idle 10, exited 2)"; None when it left out
+/// such as "+12 more chats and terminals (idle 10, exited 2)"; None when it left out
 /// nothing. `what` names one of them, then several.
 pub(super) fn more(omitted: usize, [one, several]: [&str; 2], detail: &str) -> Option<String> {
     (omitted > 0).then(|| {
@@ -385,12 +388,14 @@ mod tests {
 
     #[test]
     fn only_a_listing_cut_short_says_what_it_left_out() {
-        const SESSIONS: [&str; 2] = ["session", "sessions"];
-        assert_eq!(more(0, SESSIONS, "idle 3"), None);
+        assert_eq!(more(0, CHATS_AND_TERMINALS, "idle 3"), None);
         assert_eq!(
-            more(3, SESSIONS, "idle 3").as_deref(),
-            Some("+3 more sessions (idle 3)")
+            more(3, CHATS_AND_TERMINALS, "idle 3").as_deref(),
+            Some("+3 more chats and terminals (idle 3)")
         );
-        assert_eq!(more(1, SESSIONS, "").as_deref(), Some("+1 more session"));
+        assert_eq!(
+            more(1, CHATS_AND_TERMINALS, "").as_deref(),
+            Some("+1 more chat or terminal")
+        );
     }
 }

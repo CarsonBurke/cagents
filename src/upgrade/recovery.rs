@@ -411,10 +411,10 @@ impl Bound {
         // Approved interruptions may already have ended turns, so say only
         // what holds either way.
         format!(
-            "This daemon has {chats} open chats, more than an update can record safely: even with \
+            "This background service has {chats} open chats, more than an update can record safely: even with \
              their saved transcript pages left empty, their recovery evidence needs {} KiB of its \
              {} KiB limit. {advice}, then run the update again. Nothing was prepared and no chat \
-             was closed; the running daemon keeps serving them.",
+             was closed; the running background service keeps serving them.",
             self.reserved().div_ceil(1024),
             self.limit / 1024,
         )
@@ -557,7 +557,7 @@ pub(crate) fn acknowledged_conversation_census(
         || !matches!(capture.producer, Some(CaptureProducer::Acknowledged {job: captured, request_hash: hash})
             if captured == job && hash == request_hash)
     {
-        return Err("The original conversation census belongs to a different update".into());
+        return Err("The original chat census belongs to a different update".into());
     }
     capture.census.validate_capture(source)?;
     Ok(Some(capture.census))
@@ -1096,7 +1096,7 @@ impl PendingRecovery {
             return Err("Invalid explicit recovery job".into());
         }
         if self.has_recovery_claim()? {
-            return Err("This checkpoint already has a recovery claim. Keep its evidence and inspect the serving daemon; a partial claim cannot be retried or overwritten".into());
+            return Err("This checkpoint already has a recovery claim. Keep its evidence and inspect the serving background service; a partial claim cannot be retried or overwritten".into());
         }
         let bytes =
             read_checkpoint(&self.checkpoint_path)?.ok_or("Recovery checkpoint disappeared")?;
@@ -1114,7 +1114,8 @@ impl PendingRecovery {
             || target != layout.version_root.join("bin/cagentsd")
         {
             return Err(
-                "Explicit recovery requires the selected candidate's matched daemon".into(),
+                "Explicit recovery requires the selected candidate's matched background service"
+                    .into(),
             );
         }
         let worker = worker.try_clone().map_err(|e| e.to_string())?;
@@ -1135,7 +1136,7 @@ impl PendingRecovery {
             || crate::descriptor::connect_settled(&paths.socket).is_ok()
         {
             return Err(
-                "Another daemon is serving or starting; explicit recovery did not replace it"
+                "Another background service is serving or starting; explicit recovery did not replace it"
                     .into(),
             );
         }
@@ -1445,7 +1446,10 @@ impl CapturedPreparation {
                 .components()
                 .any(|part| matches!(part, std::path::Component::ParentDir))
         {
-            return Err("Recovery needs the verified daemon's absolute installation path".into());
+            return Err(
+                "Recovery needs the verified background service's absolute installation path"
+                    .into(),
+            );
         }
         preparation.authority.target = target_daemon.to_owned();
         preparation.authority.target_hash = match verified_digest {
@@ -1457,7 +1461,7 @@ impl CapturedPreparation {
             {
                 hash.into()
             }
-            Some(_) => return Err("Recovery daemon digest is invalid".into()),
+            Some(_) => return Err("Recovery background service digest is invalid".into()),
             None => executable_hash(target_daemon)?,
         };
         let daemon = handoff
@@ -1989,7 +1993,7 @@ impl Receipt {
             &self.worker,
             &self.fence,
             self.daemon.as_ref().ok_or_else(|| {
-                io::Error::other("Recovery daemon reservation was already released")
+                io::Error::other("Recovery background service reservation was already released")
             })?,
             &self.legacy,
         ])
@@ -2077,10 +2081,9 @@ impl Receipt {
         executable: &Path,
     ) -> io::Result<(&Authority, [&File; STANDBY_RECEIPT_DESCRIPTORS])> {
         validate_authority_target(executable, &self.authority)?;
-        let daemon = self
-            .daemon
-            .as_ref()
-            .ok_or_else(|| io::Error::other("Recovery daemon reservation was already released"))?;
+        let daemon = self.daemon.as_ref().ok_or_else(|| {
+            io::Error::other("Recovery background service reservation was already released")
+        })?;
         validate_lock(daemon, &self.authority.daemon_path)?;
         encoded_size(&self.authority, STANDBY_RECEIPT_LIMIT).map_err(io::Error::other)?;
         Ok((&self.authority, [&self.worker, &self.fence, &self.legacy]))
@@ -2147,7 +2150,8 @@ fn read_verified_record_identity(
     serving: &HostSessionProof,
 ) -> Result<RecoveryRecord, String> {
     let path = checkpoint_path.with_file_name(recovery_name(checkpoint_hash));
-    let bytes = read_checkpoint(&path)?.ok_or("The recovery daemon has no durable outcome")?;
+    let bytes =
+        read_checkpoint(&path)?.ok_or("The recovery background service has no durable outcome")?;
     let record = decode_recovery_record(checkpoint_path, &bytes)?;
     let checkpoint = read_settled_checkpoint(checkpoint_path, checkpoint_hash, &digest(&bytes))?;
     validate_settled_record(&record, &checkpoint, checkpoint_path, target)?;
@@ -2174,7 +2178,9 @@ fn read_verified_record_identity(
         || record.successor.as_ref() != Some(serving)
         || !serving.is_complete()
     {
-        return Err("The serving daemon has not verified this exact recovery outcome".into());
+        return Err(
+            "The serving background service has not verified this exact recovery outcome".into(),
+        );
     }
     let evidence = PendingRecovery {
         source: source.clone(),
@@ -2528,8 +2534,7 @@ fn validate_checkpoint(authority: &Authority, bytes: &[u8]) -> Result<Phase, Str
                 .any(|known| same_chat(known, source, &item.launch))
         {
             return Err(
-                "The prepared conversation inventory does not match the acknowledged source census"
-                    .into(),
+                "The prepared chat inventory does not match the acknowledged source census".into(),
             );
         }
     }
@@ -2684,7 +2689,7 @@ fn checkpoint_custody(
 
 fn unfinished_checkpoint_claim(custody: &Path) -> String {
     format!(
-        "An earlier checkpoint remains in retirement custody at {}. Its bytes were preserved; inspect that evidence and the serving daemon before another preparation",
+        "An earlier checkpoint remains in retirement custody at {}. Its bytes were preserved; inspect that evidence and the serving background service before another preparation",
         custody.display()
     )
 }
@@ -2700,7 +2705,7 @@ fn open_recovery_executable(path: &Path) -> Result<File, String> {
         || !crate::install_guard::trusted_executable_owner(metadata.uid())
         || metadata.len() > 512 * 1024 * 1024
     {
-        return Err("The recovery daemon executable is not trusted".into());
+        return Err("The recovery background service executable is not trusted".into());
     }
     Ok(file)
 }
@@ -3004,13 +3009,13 @@ fn validate_authority_target(selected: &Path, authority: &Authority) -> io::Resu
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Update recovery may only be forwarded to its verified daemon executable",
+            "Update recovery may only be forwarded to its verified background service executable",
         ));
     }
     if executable_hash(selected).map_err(io::Error::other)? != authority.target_hash {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "The recovery daemon executable changed after verification",
+            "The recovery background service executable changed after verification",
         ));
     }
     Ok(())
@@ -3155,7 +3160,7 @@ fn validate_settled_identity(
         || target.file_name().is_none_or(|name| name != "cagentsd")
         || executable_hash(target)? != record.target_hash
     {
-        return Err("Prepared checkpoint has no exact settled recovery for this daemon; evidence was preserved".into());
+        return Err("Prepared checkpoint has no exact settled recovery for this background service; evidence was preserved".into());
     }
     validate_private_directory(
         checkpoint_path
@@ -3413,9 +3418,7 @@ impl RecoveryRecord {
                 .iter()
                 .any(|chat| chat.id == *id)
         }) {
-            return Err(
-                "Recovery lacks the exact issued descriptor for an adopted conversation".into(),
-            );
+            return Err("Recovery lacks the exact issued descriptor for an adopted chat".into());
         }
         Ok(())
     }
@@ -3540,11 +3543,15 @@ impl Inherited {
                 )
                 .map_err(|e| e.to_string())?
         {
-            return Err("Update recovery receipt names a different daemon executable".into());
+            return Err(
+                "Update recovery receipt names a different background service executable".into(),
+            );
         }
         #[cfg(target_os = "linux")]
         if executable_hash(&authority.target)? != authority.target_hash {
-            return Err("Update recovery receipt names a different daemon executable".into());
+            return Err(
+                "Update recovery receipt names a different background service executable".into(),
+            );
         }
         #[cfg(target_os = "macos")]
         {
@@ -3566,7 +3573,9 @@ impl Inherited {
             if mapped != (selected.dev(), selected.ino())
                 || hash_open_executable(&executable)? != authority.target_hash
             {
-                return Err("Prepared authority targets a different mapped daemon image".into());
+                return Err(
+                    "Prepared authority targets a different mapped background service image".into(),
+                );
             }
         }
         for (file, path) in [
@@ -3580,7 +3589,7 @@ impl Inherited {
             .map_err(|e| e.to_string())?;
         let paths = crate::daemon::RuntimePaths::discover().map_err(|e| e.to_string())?;
         if !same_authority_path(&authority.daemon_path, &paths.lock) {
-            return Err("Recovery inherited a different daemon namespace".into());
+            return Err("Recovery inherited a different background service namespace".into());
         }
         validate_received_checkpoint(authority, phase)
     }

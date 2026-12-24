@@ -1290,6 +1290,7 @@ impl Cagents {
         let mut review = pull_request_review::State::with_git(api, git)
             .with_merging()
             .with_descriptions(self.settings.expand_description_sections)
+            .with_pictures(Arc::new(pull_request_cards::read_picture))
             .with_cache(self.session.as_ref().map(|session| {
                 session.operation_store() as Arc<dyn pull_request_review::cache::Store>
             }));

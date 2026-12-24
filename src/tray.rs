@@ -567,7 +567,7 @@ mod service {
             let stdout = format!("{report}\n");
             assert_eq!(
                 confirmation_outcome(false, stdout.as_bytes(), b"Gdk-WARNING: noise\n"),
-                Err("Not stopped: hosted sessions or background tasks changed (4 sessions now). Refresh and try again.".into())
+                Err("Not stopped: chats, terminals or background tasks changed (4 chats and terminals open now). Refresh and try again.".into())
             );
             assert_eq!(
                 confirmation_outcome(true, stdout.as_bytes(), b"noise\n"),
@@ -591,7 +591,7 @@ mod service {
                         termination_requested: true,
                     },
                 })),
-                Ok("Stopping… 3 hosted sessions will close".into())
+                Ok("Stopping… 3 chats and terminals will close".into())
             );
             assert_eq!(
                 confirmation_result(&line(StopReport::Cancelled)),
@@ -601,7 +601,7 @@ mod service {
                 confirmation_result(&line(StopReport::Finished {
                     outcome: ShutdownOutcome::InventoryChanged { current_count: 4 },
                 })),
-                Err("Not stopped: hosted sessions or background tasks changed (4 sessions now). Refresh and try again.".into())
+                Err("Not stopped: chats, terminals or background tasks changed (4 chats and terminals open now). Refresh and try again.".into())
             );
             // No outcome is worded with the CLI's field names.
             for outcome in [
