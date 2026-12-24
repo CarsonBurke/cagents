@@ -441,14 +441,16 @@ impl<'a> View<'a> {
             } else {
                 placeholder(format!("Nothing matches “{query}”")).icon(Icon::Search.handle())
             };
-            if !query.is_empty() && hidden {
+            if !query.is_empty() && state.misses_pull_requests() {
+                nothing = nothing.detail(if hidden {
+                    "The pull requests couldn’t be read, and your filters hide work that matches."
+                } else {
+                    "The pull requests couldn’t be read."
+                });
+            } else if !query.is_empty() && hidden {
                 nothing = nothing.detail(match state.filter.pull_requests {
                     PullRequestFilter::With if !state.filter.narrows_otherwise() => {
-                        if state.misses_pull_requests() {
-                            "The pull requests couldn’t be read. Some branches match."
-                        } else {
-                            "Branches without a pull request are left out."
-                        }
+                        "Branches without a pull request are left out."
                     }
                     _ => "Your filters hide work that matches.",
                 });
@@ -490,7 +492,7 @@ impl<'a> View<'a> {
         let state = self.state;
         let nothing = match (state.filter.worked_on, state.filter.pull_requests) {
             (false, PullRequestFilter::Any) => "Nothing",
-            (false, PullRequestFilter::With) if state.misses_pull_requests() => {
+            (_, PullRequestFilter::With) if state.misses_pull_requests() => {
                 "Couldn’t read the pull requests"
             }
             (false, PullRequestFilter::With) => "Nothing with a pull request",
