@@ -846,6 +846,11 @@ pub(super) fn filtered_projects<'a>(
                         .iter()
                         .filter_map(|card| card.search_rank(project.project, &query)),
                 )
+                .chain(
+                    nav.project_requests(project.project.id)
+                        .iter()
+                        .filter_map(|request| search_score(&fold(&request.name), &query)),
+                )
                 .min()
                 .unwrap_or(usize::MAX)
         });
