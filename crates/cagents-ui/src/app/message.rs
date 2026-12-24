@@ -864,6 +864,15 @@ pub enum Message {
         target: Box<pull_request_review::ReviewTarget>,
         workers: Vec<TerminalId>,
     },
+    /// The same for `quote`, lines of a comparison in `worktree` shown on
+    /// `card`: whose work that worktree's branch is.
+    DiffLinesAsked {
+        card: CardId,
+        focused: Option<CardId>,
+        quote: String,
+        worktree: PathBuf,
+        workers: Vec<TerminalId>,
+    },
     NativeWindowAction(cosmic::app::Action),
     ChatUi(chat_ui::Action),
     UpdateUi(update_ui::Action),
