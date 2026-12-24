@@ -31,6 +31,8 @@ pub enum Action {
         selection: crate::terminal::SearchMatch,
         intent: Intent,
     },
+    /// A selection was finished: its text goes to the primary selection.
+    Selected(CardId, Option<crate::terminal::SearchMatch>),
     PasteClipboard(CardId),
     Paste(CardId, String),
     ConfirmPaste(CardId, bool),
@@ -944,9 +946,21 @@ pub(super) struct State {
     pub(super) paste: Option<(CardId, String)>,
     pub(super) paste_input: Option<PendingInput>,
     pub(super) transfers: HashMap<uuid::Uuid, terminal_transfer::Transfer>,
+    /// The finished selections whose text terminals were asked for, and the one
+    /// of them that no later selection in any terminal replaced.
+    primary_requests: std::collections::HashSet<uuid::Uuid>,
+    primary: Option<uuid::Uuid>,
 }
 
 impl State {
+    /// Takes `request` if it asked for a selection's text, and says whether
+    /// that is still the latest selection.
+    pub(super) fn take_primary(&mut self, request: uuid::Uuid) -> Option<bool> {
+        self.primary_requests
+            .remove(&request)
+            .then(|| self.primary.take_if(|latest| *latest == request).is_some())
+    }
+
     pub(super) fn set_review_owner(
         &mut self,
         owner: Option<CardId>,
@@ -1281,6 +1295,7 @@ impl Cagents {
             | Action::Context(card, ..)
             | Action::Copy(card, _)
             | Action::CopySelection { card, .. }
+            | Action::Selected(card, _)
             | Action::PasteClipboard(card)
             | Action::Paste(card, _)
             | Action::ConfirmPaste(card, _)
@@ -1346,6 +1361,19 @@ impl Cagents {
                     });
                 }
                 find.pending_copy = Some(PendingCopy { request, intent });
+                return Task::none();
+            }
+            Action::Selected(_, selection) => {
+                self.terminal_ui.primary = None;
+                let request = uuid::Uuid::new_v4();
+                // Nobody asked for a copy, so one that can't be had is not
+                // reported.
+                if let Some(selection) = selection
+                    && handle.copy_selection(request, selection).is_ok()
+                {
+                    self.terminal_ui.primary = Some(request);
+                    self.terminal_ui.primary_requests.insert(request);
+                }
                 return Task::none();
             }
             Action::PasteClipboard(_) => {

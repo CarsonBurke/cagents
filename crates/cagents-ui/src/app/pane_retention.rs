@@ -222,6 +222,7 @@ pub(super) fn build_terminal_content(
                 Message::TerminalTransfer(terminal_transfer::Action::Requested(id, request))
             })
             .on_copy(move |range| terminal_ui::copy_selection(id, range))
+            .on_select(move |range| Message::TerminalFind(terminal_ui::Action::Selected(id, range)))
             .find_matches(
                 props
                     .find
