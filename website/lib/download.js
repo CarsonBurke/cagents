@@ -17,7 +17,7 @@ const FILES = {
     sums: "SHA256SUMS",
     files: [
       { name: () => "cagents-x86_64.AppImage", label: "AppImage", action: "Download the AppImage", detail: "Open it and it installs cagents for your account. Updates arrive in the app." },
-      { name: (v) => `cagents_${v}_amd64.deb`, label: "Debian package", detail: "For Debian and Ubuntu. Install it, and each later release, with apt; it doesn't update in the app." },
+      { name: (v) => `cagents_${v}_amd64.deb`, label: "Debian package", detail: "For Debian and Ubuntu. Install it, and each later release, with apt; it doesn't update in the app. On Ubuntu 24.04 or newer, it also lets the built-in browser use its sandbox." },
       { name: (v) => `cagents-${v}-x86_64-unknown-linux-gnu.tar.gz`, label: "Portable archive", detail: "Unpack it and run bin/cagents, or hand it to the verified installer." },
       { name: (v) => `ceditor-${v}-x86_64-unknown-linux-gnu.tar.gz`, label: "Ceditor on its own", detail: "The editor without cagents. cagents already includes it." },
     ],
@@ -87,7 +87,7 @@ const PLATFORMS = {
   linux: {
     id: "linux",
     name: "Linux",
-    summary: "For x86_64 computers with glibc 2.35 or newer and a Wayland session.",
+    summary: "For x86_64 computers with glibc 2.35 or newer, Git 2.36 or newer and a Wayland session. Ubuntu 22.04 needs a newer Git than the one it comes with.",
     steps: [
       "Download the AppImage.",
       "In your file manager, allow it to run as a program, then open it.",

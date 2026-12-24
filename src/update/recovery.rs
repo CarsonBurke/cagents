@@ -2696,6 +2696,7 @@ mod tests {
                 unfinished: false,
                 at_ms: None,
                 detail: Some("the console did not start.".into()),
+                restarted_at_ms: None,
                 pull_request: None,
             },
         };

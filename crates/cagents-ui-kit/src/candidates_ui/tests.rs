@@ -817,6 +817,7 @@ fn cut_off(at_ms: Option<u64>) -> Halt {
         unfinished: true,
         at_ms,
         detail: Some("1 command was still running: Run the tests".into()),
+        restarted_at_ms: None,
         pull_request: None,
     })
 }

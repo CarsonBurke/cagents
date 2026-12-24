@@ -60,7 +60,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// branch view compares with that anyway: it was started from the default
     /// branch, from a commit rather than a branch, or from its own remote
     /// branch.
-    #[cfg(feature = "ui")]
     pub(super) fn record_base(
         &self,
         request: &CreateWorktreeRequest,
@@ -88,7 +87,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
     }
 
-    #[cfg(feature = "ui")]
     fn base_to_record(
         &self,
         request: &CreateWorktreeRequest,

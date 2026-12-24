@@ -233,6 +233,7 @@ impl Runtime {
                     "Press {again} again to cancel the turn and stop {at_stake} background {subagents}"
                 ))
                 .size(design::TEXT_CAPTION)
+                .live(Live::Polite)
                 .class(cosmic::theme::Text::Custom(design::destructive_text)),
             )
             .padding(iced::Padding::from([space::XS, COMPOSER_PADDING]))

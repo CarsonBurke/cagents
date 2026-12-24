@@ -130,7 +130,7 @@ impl State {
                 .and_then(|selected| selected.blocked.as_deref());
             reasons.push(
                 crate::design::body(stuck.unwrap_or(
-                    "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
+                    "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.",
                 ))
                 .into(),
             );
