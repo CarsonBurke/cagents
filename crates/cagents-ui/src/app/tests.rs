@@ -16025,6 +16025,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         replica_capture: ReplicaCapture::default(),
         navigation_save_generation: 0,
         pending_repository_reconciliation: Vec::new(),
+        shared_projection: projection_state::SharedProjection::for_window(),
         observed_run: None,
         released_repository_navigation: HashMap::new(),
         input_focus: keyboard_focus::State::default(),

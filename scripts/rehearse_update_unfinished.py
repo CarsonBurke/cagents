@@ -197,9 +197,11 @@ def painted(rehearsal, window, phrase, visible, timeout=20):
     while True:
         # Away from the composer, whose tooltips cover its text.
         rehearsal.call('drive', 'hover', '620,450', '--settle', '0', timeout=30, check=False)
+        # OCR misreads the letter beside the text cursor, which a reopened
+        # window leaves at either end: put it before the first, so that the
+        # last word, the likeliest one lost, always has to be there.
+        rehearsal.call('drive', 'key', 'Home', timeout=30, check=False)
         observation = rehearsal.observe_window(window)
-        # OCR misreads the letter beside the text cursor, which is the first
-        # once a window reopens.
         found = observation is not None and visible(words(observation), phrase.split(' ', 1)[1])
         if found or time.monotonic() >= deadline:
             return found, observation

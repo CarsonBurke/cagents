@@ -282,7 +282,7 @@ impl Cagents {
         runtime.permission_controls(
             !self.chat_start_pending(runtime.target.card)
                 && !runtime.disconnected
-                && (!runtime.snapshot.exited || runtime.silently_parked())
+                && (!runtime.snapshot.exited || runtime.can_send_after_idle_resume())
                 && runtime.queued.is_none(),
         )
     }

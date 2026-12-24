@@ -3877,6 +3877,70 @@ fn frozen_viewport_keeps_the_row_of_an_unresolved_absolute_anchor() {
 }
 
 #[test]
+fn a_view_goes_from_prompt_to_prompt() {
+    use super::super::ipc::TerminalScroll::{self, Lines, Prompts};
+    use ghostty_vt::terminal::ScrollViewport;
+
+    let (mut worker, _) = capture_worker();
+    let rows = worker.current_size.rows;
+    let mut output = String::new();
+    for command in 0..3 {
+        output += &format!("\x1b]133;A\x07$ \x1b]133;B\x07run {command}\r\n\x1b]133;C\x07");
+        output += &format!("output of {command}\r\n").repeat(usize::from(rows) * 2);
+        output += "\x1b]133;D;0\x07";
+    }
+    worker.process_output(output.into_bytes());
+    let block = u64::from(rows) * 2 + 1;
+    let bottom = read_worker_viewport(&mut worker, None, rows, false);
+    let maximum = bottom.scroll.max_offset();
+
+    let mut view = None;
+    let mut go = |worker: &mut _, moves: &[TerminalScroll]| {
+        for scroll in moves {
+            view =
+                ViewportAnchor::for_scroll(view.as_deref(), *scroll, maximum, None).map(Arc::new);
+        }
+        let anchor = view.as_ref().unwrap();
+        let offset = read_anchored_viewport(worker, anchor, rows).scroll.offset;
+        (offset, anchor.follows())
+    };
+    assert_eq!(go(&mut worker, &[Prompts(-1)]), (block * 2, false));
+    // Presses between two frames each count.
+    assert_eq!(go(&mut worker, &[Prompts(-1), Prompts(-1)]), (0, false));
+    assert_eq!(go(&mut worker, &[Prompts(-1)]), (0, false), "the first");
+    // Back and at once forward again is where it was, not the bottom.
+    assert_eq!(go(&mut worker, &[Prompts(-1), Prompts(1)]), (0, false));
+    assert_eq!(go(&mut worker, &[Prompts(1)]), (block, false));
+    // So does the wheel, in the order it was turned.
+    assert_eq!(
+        go(&mut worker, &[Prompts(1), Lines(-3)]),
+        (block * 2 - 3, false)
+    );
+    assert_eq!(
+        go(&mut worker, &[Prompts(-1), Lines(-3), Prompts(-1)]),
+        (0, false)
+    );
+    assert_eq!(go(&mut worker, &[Prompts(2)]), (block * 2, false));
+    assert_eq!(
+        go(&mut worker, &[Prompts(1)]),
+        (maximum, true),
+        "past the last is the bottom"
+    );
+
+    // The grid's own view is only lent, wherever it is.
+    for own in [ScrollViewport::Bottom, ScrollViewport::Row(5)] {
+        worker.terminal.scroll_viewport(own);
+        let before = worker.terminal.scrollbar().unwrap().offset;
+        let anchor =
+            Arc::new(ViewportAnchor::for_scroll(None, Prompts(-1), maximum, None).unwrap());
+        let shown = read_anchored_viewport(&mut worker, &anchor, rows);
+        assert_eq!(shown.scroll.offset, block * 2);
+        assert_eq!(worker.terminal.scrollbar().unwrap().offset, before);
+    }
+    worker.run();
+}
+
+#[test]
 fn frozen_viewport_clamps_a_pending_relative_target_in_omitted_history() {
     let (mut worker, events) = capture_worker();
     let rows = 1;

@@ -100,9 +100,23 @@ fn shifted_paging_keys_move_the_viewport_and_nothing_else_does() {
     assert_eq!(
         viewport_scroll(
             &named(keyboard::key::Named::PageUp),
-            shift | keyboard::Modifiers::CTRL,
+            shift | keyboard::Modifiers::ALT,
             24
         ),
+        None
+    );
+    // With Ctrl they go from prompt to prompt.
+    let prompts = shift | keyboard::Modifiers::CTRL;
+    assert_eq!(
+        viewport_scroll(&named(keyboard::key::Named::PageUp), prompts, 24),
+        Some(ViewportScroll::Prompts(-1))
+    );
+    assert_eq!(
+        viewport_scroll(&named(keyboard::key::Named::PageDown), prompts, 24),
+        Some(ViewportScroll::Prompts(1))
+    );
+    assert_eq!(
+        viewport_scroll(&named(keyboard::key::Named::Home), prompts, 24),
         None
     );
     assert_eq!(

@@ -53,6 +53,34 @@ impl ConsoleStartup {
         })
     }
 
+    /// The daemon `client` reached, for as long as it runs.
+    fn serving(socket: &Path, client: &ControlClient) -> Self {
+        let attempt_timeout = cagents::control::io_timeout();
+        Self {
+            deadline: Instant::now() + attempt_timeout,
+            owner: Some((
+                socket.with_file_name("cagentsd.lock"),
+                client.proof().clone(),
+            )),
+            attempt_timeout,
+        }
+    }
+
+    /// A new connection after a request that ran out of time, while the same
+    /// daemon still runs: a busy machine, as after an update, must not end the
+    /// console. The old connection may yet carry the late reply, which would
+    /// answer the wrong request. The caller decides whether to ask again.
+    fn after_timeout(
+        &self,
+        socket: &Path,
+        error: &ControlError,
+    ) -> Result<Option<ControlClient>, ControlError> {
+        if !cagents::control::is_timeout_error(error) || !self.pending() {
+            return Ok(None);
+        }
+        self.connect(socket).map(Some)
+    }
+
     fn pending(&self) -> bool {
         self.owner.as_ref().map_or_else(
             || Instant::now() < self.deadline,
@@ -133,6 +161,7 @@ pub(super) fn run(agent: AgentId) -> Result<CommandOutput, AppError> {
         println!("Reconnecting to the agent console…");
     }
     let mut client = startup.connect(&socket).map_err(protocol_error)?;
+    let serving = ConsoleStartup::serving(&socket, &client);
     let (sender, input) = std::sync::mpsc::sync_channel(8);
     thread::Builder::new()
         .name("console-input".into())
@@ -247,7 +276,11 @@ pub(super) fn run(agent: AgentId) -> Result<CommandOutput, AppError> {
                 client = startup.connect(&socket).map_err(protocol_error)?;
                 continue;
             }
-            Err(error) => return Err(protocol_error(error)),
+            Err(error) => match serving.after_timeout(&socket, &error) {
+                Ok(Some(reconnected)) => client = reconnected,
+                Ok(None) => return Err(protocol_error(error)),
+                Err(error) => return Err(protocol_error(error)),
+            },
         }
         match input.recv_timeout(Duration::from_millis(250)) {
             Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -270,7 +303,19 @@ pub(super) fn run(agent: AgentId) -> Result<CommandOutput, AppError> {
                 match client.agent(authority.clone(), Operation::Console { agent, command }) {
                     Ok(Reply::Accepted(_)) => println!("Prompt accepted."),
                     Ok(_) => {}
-                    Err(error) => eprintln!("{}", console_refusal(&error)),
+                    Err(error) => {
+                        eprintln!("{}", console_refusal(&error));
+                        // Never sent again: the daemon may have taken it.
+                        if let Some(reconnected) = serving
+                            .after_timeout(&socket, &error)
+                            .map_err(protocol_error)?
+                        {
+                            eprintln!(
+                                "It may still arrive. Look for it here before sending it again."
+                            );
+                            client = reconnected;
+                        }
+                    }
                 }
                 generation = None;
             }
