@@ -851,6 +851,7 @@ impl Runtime {
                 && !self.snapshot.compacting
                 && !self.snapshot.stopping()
                 && !self.snapshot.waits_on_background_work()
+                && !chat::is_trying_again(&self.snapshot.detail)
                 && !self.snapshot.detail.is_empty() =>
             {
                 Some(self.snapshot.detail.as_str())

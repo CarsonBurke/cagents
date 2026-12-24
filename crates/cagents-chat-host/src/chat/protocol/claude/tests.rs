@@ -20715,6 +20715,7 @@ fn a_reset_forgets_the_discarded_conversations_correlations() {
         ready: true,
         awaiting_courier: true,
         compaction_failed: true,
+        trying_again: Some("Can't reach Claude".into()),
         history_error: Some("unreadable".into()),
         refused_calls: vec![ScopedId::new(None, "call")],
         addressed_agents: HashSet::from(["agent-call".into()]),
@@ -20737,6 +20738,7 @@ fn a_reset_forgets_the_discarded_conversations_correlations() {
     assert!(!adapter.awaiting_courier);
     assert!(!adapter.busy_only_for_courier());
     assert!(!adapter.compaction_failed);
+    assert!(adapter.trying_again.is_none());
     assert!(adapter.history_error.is_none());
     assert!(adapter.refused_calls.is_empty());
     assert!(adapter.addressed_agents.is_empty());
