@@ -13,7 +13,27 @@ pub struct Found {
     profile: Profile,
     sites: Vec<Site>,
     selected: BTreeSet<String>,
-    error: Option<String>,
+    error: Option<cagents_browser_import::Error>,
+}
+
+impl Found {
+    fn select(&mut self, host: &str, selected: bool) {
+        if selected {
+            self.selected.insert(host.to_owned());
+        } else {
+            self.selected.remove(host);
+        }
+    }
+
+    /// Leaves out the sites that were left out of `before`, an earlier scan of
+    /// the same profile.
+    fn keep_choice(&mut self, before: &Self) {
+        for site in &before.sites {
+            if !before.selected.contains(&site.host) {
+                self.selected.remove(&site.host);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -51,6 +71,7 @@ mod tests {
             skipped,
             undecryptable,
             unread: false,
+            may_pass: false,
         };
         let one = summary(report(1, 1, 0, 0));
         assert_eq!(one.title, "Browser logins imported");
@@ -76,10 +97,19 @@ mod tests {
         assert!(undecryptable.imported && undecryptable.again);
         let partial = summary(Summary {
             unread: true,
+            may_pass: true,
             ..report(12, 3, 0, 0)
         });
         assert_eq!(partial.title, "Some browser logins imported");
         assert!(partial.imported && partial.again);
+        // A profile this app can't read stays that way.
+        for cookies in [0, 12] {
+            let unsupported = summary(Summary {
+                unread: true,
+                ..report(cookies, 3, 0, 0)
+            });
+            assert!(!unsupported.again);
+        }
 
         let none = summary(report(0, 0, 0, 0));
         assert_eq!(none.title, "No browser logins imported");
@@ -138,6 +168,7 @@ mod tests {
                 skipped: 936,
                 undecryptable,
                 unread: false,
+                may_pass: false,
             })
         };
         app.browser_import.phase = Phase::Finished(report(0));
@@ -177,19 +208,54 @@ mod tests {
             (outcome.title, app.browser_import.errors.clone())
         };
         let unreadable = Found {
-            error: Some("Locked.".into()),
+            error: Some(cagents_browser_import::Error::Busy),
             ..profile(0)
         };
         let title = unreadable.profile.title();
         assert_eq!(
             scan(vec![unreadable, profile(0)]),
-            (IMPORT_FAILED, vec![format!("{title}: Locked.")])
+            (
+                IMPORT_FAILED,
+                vec![format!("{title}: {}", cagents_browser_import::Error::Busy)]
+            )
         );
+        for (error, again) in [
+            (cagents_browser_import::Error::Busy, true),
+            (cagents_browser_import::Error::UnsupportedSchema, false),
+        ] {
+            let found = Found {
+                error: Some(error),
+                ..profile(0)
+            };
+            assert_eq!(Outcome::no_sites(&[found]).again, again);
+        }
         assert_eq!(
             scan(vec![profile(0)]),
             ("No browser logins found", Vec::new())
         );
         assert_eq!(scan(Vec::new()).0, "No browser profiles found");
+    }
+
+    /// The box above the list takes every site the filter shows, on every
+    /// page, and a new scan keeps what was left out.
+    #[test]
+    fn a_few_sites_are_picked_without_unticking_each_profile() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_browser_import(Action::Open));
+        app.browser_import.phase = Phase::Scanning;
+        let generation = app.browser_import.generation;
+        drop(app.update_browser_import(Action::Scanned(generation, Ok(vec![profile(85)]))));
+        let selected = |app: &Cagents| app.browser_import.found[0].selected.len();
+        assert_eq!(selected(&app), 85);
+        drop(app.update_browser_import(Action::Shown(false)));
+        assert_eq!(selected(&app), 0);
+        drop(app.update_browser_import(Action::Filter("site-01".into())));
+        drop(app.update_browser_import(Action::Shown(true)));
+        assert_eq!(selected(&app), 10);
+
+        app.browser_import.phase = Phase::Scanning;
+        drop(app.update_browser_import(Action::Scanned(generation, Ok(vec![profile(86)]))));
+        assert_eq!(selected(&app), 11, "those, and the site that is new");
     }
 
     #[test]
@@ -336,6 +402,7 @@ mod tests {
             skipped: 0,
             undecryptable: 0,
             unread: true,
+            may_pass: true,
         }));
         assert_only_the_list_scrolls(&app);
         reachable(
@@ -586,6 +653,8 @@ pub struct Transfer {
     skipped: usize,
     undecryptable: usize,
     errors: Vec<String>,
+    /// Whether another try may read what these errors kept out.
+    may_pass: bool,
 }
 
 impl std::fmt::Debug for Transfer {
@@ -609,6 +678,8 @@ pub enum Action {
     Scanned(u64, Result<Vec<Found>, String>),
     Site(usize, String, bool),
     Profile(usize, bool),
+    /// Selects, or not, every site the filter shows.
+    Shown(bool),
     Filter(String),
     Page(usize),
     Import,
@@ -636,6 +707,7 @@ pub(super) struct State {
     skipped: usize,
     undecryptable: usize,
     errors: Vec<String>,
+    errors_may_pass: bool,
     query: String,
     page: usize,
     rows: Vec<SelectionRow>,
@@ -721,11 +793,15 @@ impl Outcome {
 
     /// A scan that found profiles but no site in any of them.
     fn no_sites(found: &[Found]) -> Self {
-        if found.iter().any(|found| found.error.is_some()) {
-            Self::failed(
-                IMPORT_FAILED,
-                "None of your browser profiles could be read.",
-            )
+        let mut errors = found.iter().filter_map(|found| found.error).peekable();
+        if errors.peek().is_some() {
+            Self {
+                again: errors.any(cagents_browser_import::Error::may_pass),
+                ..Self::failed(
+                    IMPORT_FAILED,
+                    "No sites could be read from your browser profiles.",
+                )
+            }
         } else {
             Self::failed(
                 "No browser logins found",
@@ -807,6 +883,8 @@ struct Summary {
     undecryptable: usize,
     /// A selected profile couldn't be read.
     unread: bool,
+    /// Another try may read it.
+    may_pass: bool,
 }
 
 /// The finished import's result: what was imported and what to do next, with
@@ -853,7 +931,10 @@ fn summary(report: Summary) -> Outcome {
         },
         details,
         imported,
-        again: report.cancelled || !imported || report.unread || report.undecryptable > 0,
+        again: report.cancelled
+            || report.may_pass
+            || report.undecryptable > 0
+            || (!imported && !report.unread),
     }
 }
 
@@ -883,7 +964,7 @@ fn scan_profiles(
                     profile,
                     sites: Vec::new(),
                     selected: BTreeSet::new(),
-                    error: Some(error.to_string()),
+                    error: Some(error),
                 },
             }
         })
@@ -1016,13 +1097,21 @@ impl Cagents {
                             self.browser_import.errors = found
                                 .iter()
                                 .filter_map(|found| {
-                                    let error = found.error.as_ref()?;
+                                    let error = found.error?;
                                     Some(format!("{}: {error}", found.profile.title()))
                                 })
                                 .collect();
                             self.browser_import.phase = Phase::Finished(Outcome::no_sites(&found));
                         }
-                        Ok(found) => {
+                        Ok(mut found) => {
+                            for found in &mut found {
+                                let before = self.browser_import.found.iter().find(|before| {
+                                    before.profile.database == found.profile.database
+                                });
+                                if let Some(before) = before {
+                                    found.keep_choice(before);
+                                }
+                            }
                             self.browser_import.rows = selection_rows(&found, "");
                             self.browser_import.query.clear();
                             self.browser_import.page = 0;
@@ -1042,11 +1131,7 @@ impl Cagents {
                 if let Some(found) = self.browser_import.found.get_mut(index)
                     && found.sites.iter().any(|site| site.host == host)
                 {
-                    if selected {
-                        found.selected.insert(host);
-                    } else {
-                        found.selected.remove(&host);
-                    }
+                    found.select(&host, selected);
                 }
             }
             Action::Profile(index, selected)
@@ -1058,6 +1143,15 @@ impl Cagents {
                     } else {
                         BTreeSet::new()
                     };
+                }
+            }
+            Action::Shown(selected) if matches!(self.browser_import.phase, Phase::Selection) => {
+                let State { rows, found, .. } = &mut self.browser_import;
+                for row in rows.iter() {
+                    if let SelectionRow::Site(index, site) = *row {
+                        let host = found[index].sites[site].host.clone();
+                        found[index].select(&host, selected);
+                    }
                 }
             }
             Action::Filter(query) if matches!(self.browser_import.phase, Phase::Selection) => {
@@ -1093,6 +1187,7 @@ impl Cagents {
                         let mut skipped = 0;
                         let mut undecryptable = 0;
                         let mut errors = Vec::new();
+                        let mut may_pass = false;
                         let now = unix_millis() / 1000;
                         for found in selected {
                             if cancel.load(Ordering::Relaxed) {
@@ -1121,16 +1216,16 @@ impl Cagents {
                                             bytes = bytes.saturating_add(cookie.value.len() + cookie.name.len() + cookie.path.len());
                                             if bytes > 64 * 1024 * 1024 || cookies.len() >= 80_000 {
                                                 errors.push("The selected profiles exceed the import size limit. Import fewer profiles at a time.".into());
-                                                return Transfer {cookies: Mutex::new(None), profiles: 0, skipped: 0, undecryptable: 0, errors};
+                                                return Transfer {cookies: Mutex::new(None), profiles: 0, skipped: 0, undecryptable: 0, errors, may_pass: true};
                                             }
                                             cookies.push(cookie);
                                         }
                                     }
                                 }
-                                Err(error) => errors.push(format!(
-                                    "{}: {error}",
-                                    found.profile.title()
-                                )),
+                                Err(error) => {
+                                    may_pass |= error.may_pass();
+                                    errors.push(format!("{}: {error}", found.profile.title()));
+                                }
                             }
                         }
                         Transfer {
@@ -1139,6 +1234,7 @@ impl Cagents {
                             skipped,
                             undecryptable,
                             errors,
+                            may_pass,
                         }
                     })
                     .await
@@ -1150,6 +1246,7 @@ impl Cagents {
                         errors: vec![
                             "Reading the selected cookies stopped before it finished.".into(),
                         ],
+                        may_pass: true,
                     });
                     message(Action::Extracted(generation, Arc::new(extracted)))
                 });
@@ -1161,6 +1258,7 @@ impl Cagents {
                 self.browser_import.skipped = transfer.skipped;
                 self.browser_import.undecryptable = transfer.undecryptable;
                 self.browser_import.errors = transfer.errors.clone();
+                self.browser_import.errors_may_pass = transfer.may_pass;
                 let asking = std::mem::take(&mut self.browser_import.confirm_cancel);
                 let cookies = transfer
                     .cookies
@@ -1224,6 +1322,7 @@ impl Cagents {
                         skipped: report.skipped + self.browser_import.skipped,
                         undecryptable: self.browser_import.undecryptable,
                         unread: !self.browser_import.errors.is_empty(),
+                        may_pass: self.browser_import.errors_may_pass,
                     }),
                     Err(error) if self.browser_import.cancel.load(Ordering::Relaxed) => {
                         Outcome::failed(IMPORT_STOPPED, error)
@@ -1386,6 +1485,33 @@ impl Cagents {
                             .on_input(|query| message(Action::Filter(query)))
                             .into(),
                     );
+                    let shown = || {
+                        state.rows.iter().filter_map(|row| match *row {
+                            SelectionRow::Site(index, site) => Some((index, site)),
+                            _ => None,
+                        })
+                    };
+                    let sites = shown().count();
+                    if sites > 1 {
+                        let selected = shown()
+                            .filter(|(index, site)| {
+                                let found = &state.found[*index];
+                                found.selected.contains(&found.sites[*site].host)
+                            })
+                            .count();
+                        content.push(
+                            crate::ui_controls::field::checkbox(
+                                crate::ui_controls::CheckState::of(selected, sites),
+                            )
+                            .label(if state.query.is_empty() {
+                                format!("All sites · {selected} selected")
+                            } else {
+                                format!("All matching sites · {selected} selected")
+                            })
+                            .on_toggle(|selected| message(Action::Shown(selected)))
+                            .into(),
+                        );
+                    }
                     let mut rows: Vec<Element<'_, Message>> = Vec::new();
                     for row in state
                         .rows
@@ -1421,10 +1547,10 @@ impl Cagents {
                                 );
                             }
                             SelectionRow::Error(index) => {
-                                if let Some(error) = &state.found[index].error {
+                                if let Some(error) = state.found[index].error {
                                     rows.push(
                                         widget::container(
-                                            crate::design::body(error.clone()).class(
+                                            crate::design::body(error.to_string()).class(
                                                 cosmic::theme::Text::Custom(
                                                     crate::design::warning_text,
                                                 ),
