@@ -387,8 +387,9 @@ discard it.
 To read each change before staging it, click a file. Above its diff are where it
 is in the list, arrows to the files before and after it, and **Stage file**, or
 `Ctrl+Shift+S`, which stages it and opens the next one. If you edited the file
-there, the button is **Save and stage**. After the last file the diff stays open.
-In a diff opened from **Staged**, the button is **Unstage file**.
+there, the button is **Save and stage**. New files come after the changed ones,
+and after the last file the diff stays open. For a file with conflicts the button
+is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file**.
 
 The Source control and Files views:
 
