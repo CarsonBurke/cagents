@@ -37,6 +37,9 @@ const LAUNCHER_MARGIN: Duration = Duration::from_secs(5);
 /// leaves room for the line's prefix.
 const MAX_REPORT_BYTES: usize = crate::control::MAX_UI_LAUNCH_HANDSHAKE_BYTES - 128;
 const DETAILS_LABEL: &str = " Details: ";
+/// What [`crate::workspace_model::REGISTRY_UNAVAILABLE`], which only programs
+/// compare, means to a person.
+pub(super) const REGISTRY_UNREAD: &str = "the background service could not open its record of them";
 
 #[derive(Default)]
 pub(super) struct State {
@@ -452,8 +455,7 @@ impl Cagents {
         }
         if scan.registry_unavailable {
             return Err(StartupReport::Incomplete(format!(
-                "recovery-incomplete: saved panes reconnected, but the shared workspace could not be restored because {}. This window remains available with its own saved layout.",
-                crate::workspace_model::REGISTRY_UNAVAILABLE
+                "recovery-incomplete: saved panes reconnected, but your projects and channels could not be restored because {REGISTRY_UNREAD}. This window remains available with its own saved layout.",
             )));
         }
         Ok(None)
@@ -652,7 +654,7 @@ impl Cagents {
         if self.shared_views.registry_unavailable {
             if !needs_registry.is_empty() {
                 sentences.push(format!(
-                    "{} cannot reopen while the shared workspace is unavailable: {}.",
+                    "{} cannot reopen until your projects can load: {}.",
                     saved_panes(needs_registry.len()),
                     self.startup_pane_names(&needs_registry),
                 ));
@@ -663,7 +665,7 @@ impl Cagents {
         if !out_of_step.is_empty() {
             let them = pronoun(out_of_step.len());
             sentences.push(format!(
-                "{} reconnected and can be used in this window, but the shared workspace lists {them} under a different background service: {}.",
+                "{} reconnected and can be used in this window, but your channels still list {them} under a different background service: {}.",
                 saved_panes(out_of_step.len()),
                 self.startup_pane_names(out_of_step),
             ));
@@ -681,8 +683,7 @@ impl Cagents {
         }
         if self.shared_views.registry_unavailable {
             sentences.push(format!(
-                "The shared workspace could not be restored because {}.",
-                crate::workspace_model::REGISTRY_UNAVAILABLE
+                "Your projects and channels could not be restored because {REGISTRY_UNREAD}."
             ));
         }
         sentences.join(" ")
@@ -703,7 +704,7 @@ impl Cagents {
                 _ => "each reconnects when you open it",
             };
             sentences.push(format!(
-                "{} {} waiting for the shared workspace: {}. Nothing is needed from you now; once the workspace is ready, {reconnects}.",
+                "{} {} waiting for your projects to load: {}. Nothing is needed from you now; once they have loaded, {reconnects}.",
                 saved_panes(terminals.len()),
                 is_or_are(terminals.len()),
                 self.startup_pane_names(&terminals),
@@ -715,7 +716,7 @@ impl Cagents {
                 _ => ("They reopen on their own", "them"),
             };
             sentences.push(format!(
-                "{} {} waiting for the shared workspace: {}. {reopens} once the workspace is ready; until then, opening {them} shows any unsent text.",
+                "{} {} waiting for your projects to load: {}. {reopens} once they have loaded; until then, opening {them} shows any unsent text.",
                 saved_panes(chats.len()),
                 is_or_are(chats.len()),
                 self.startup_pane_names(&chats),
@@ -1203,7 +1204,7 @@ impl Cagents {
         let settled = self.startup_settled_alongside(&scan);
         if pending.panes.is_empty() {
             return StartupReport::Incomplete(format!(
-                "recovery-incomplete: this window's shared workspace did not finish loading in time. The window and its saved panes remain available.{settled} The update has not been verified.{detail}"
+                "recovery-incomplete: this window's projects did not finish loading in time. The window and its saved panes remain available.{settled} The update has not been verified.{detail}"
             ));
         }
         let waiting =
@@ -1217,7 +1218,7 @@ impl Cagents {
         let settled = self.startup_settled_alongside(&scan);
         if pending.panes.is_empty() {
             return StartupReport::Incomplete(format!(
-                "recovery-incomplete: this window's shared workspace made no progress loading for {} seconds. The window and its saved panes remain available.{settled} The update has not been verified.{detail}",
+                "recovery-incomplete: this window's projects made no progress loading for {} seconds. The window and its saved panes remain available.{settled} The update has not been verified.{detail}",
                 NO_PROGRESS.as_secs()
             ));
         }
@@ -1235,8 +1236,7 @@ impl Cagents {
         if let Some((scope, reason)) = self.shared_views_active_scope_hold_detail() {
             if self.shared_views.registry_unavailable {
                 return StartupReport::Incomplete(format!(
-                    "recovery-incomplete: the shared workspace could not be restored because {}. {notes}",
-                    crate::workspace_model::REGISTRY_UNAVAILABLE
+                    "recovery-incomplete: your projects and channels could not be restored because {REGISTRY_UNREAD}. {notes}"
                 ));
             }
             if !self.workspace_write_held()
@@ -1736,7 +1736,7 @@ impl Cagents {
             (PaneConcern::Refused, "could not reconnect"),
             (
                 PaneConcern::DifferentOwner,
-                "await confirmation from the shared workspace",
+                "have yet to be confirmed by the background service",
             ),
             (PaneConcern::Unverified, "still need verification"),
         ] {
@@ -1749,7 +1749,7 @@ impl Cagents {
                 let description = match (concern, cards.len()) {
                     (PaneConcern::Reconnecting, 1) => "has yet to reconnect",
                     (PaneConcern::DifferentOwner, 1) => {
-                        "awaits confirmation from the shared workspace"
+                        "has yet to be confirmed by the background service"
                     }
                     (PaneConcern::Unverified, 1) => "still needs verification",
                     _ => description,
@@ -1879,7 +1879,7 @@ impl Cagents {
         let settings = settings.map(|settings| self.acknowledge_settings_save(settings));
         if let Err(error) = settings.and(saved) {
             return self.finish_startup_with_notice(StartupReport::Incomplete(format!(
-                "recovery-incomplete: saved panes reconnected, but the recovered workspace could not be saved: {error}. This window remains available; retry saving before updating again."
+                "recovery-incomplete: saved panes reconnected, but what was recovered could not be saved: {error}. This window remains available; retry saving before updating again."
             )));
         }
         match self.inspect_startup_panes() {
@@ -1935,7 +1935,7 @@ fn terminal_surface_ready(
 /// The report for a view this window shows that was never admitted.
 fn views_incomplete(hold: &str) -> String {
     format!(
-        "recovery-incomplete: this window's shared workspace did not finish restoring: {hold}. Nothing was closed or restarted, and this window stays available. The update has not been verified."
+        "recovery-incomplete: this window's projects did not finish loading: {hold}. Nothing was closed or restarted, and this window stays available. The update has not been verified."
     )
 }
 
@@ -1973,10 +1973,10 @@ pub(super) fn unavailable_terminal_caption(reason: Option<&str>) -> String {
 pub(super) fn held_terminal_caption(reason: Option<&str>) -> String {
     match reason {
         Some(reason) => format!(
-            "This terminal reconnects here once the shared workspace is ready. {}. Nothing was closed or restarted.",
+            "This terminal reconnects here once your projects have loaded. {}. Nothing was closed or restarted.",
             reason_sentence(reason)
         ),
-        None => "This terminal reconnects here once the shared workspace is ready. Nothing was closed or restarted.".to_owned(),
+        None => "This terminal reconnects here once your projects have loaded. Nothing was closed or restarted.".to_owned(),
     }
 }
 

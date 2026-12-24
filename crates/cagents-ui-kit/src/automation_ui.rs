@@ -4789,7 +4789,7 @@ impl State {
                 );
                 if run.firing.state.is_active() && run.chat_detached {
                     content = content.push(crate::design::caption(
-                        "This chat is now managed from the workspace.",
+                        "This chat is now managed from its own pane.",
                     ));
                 }
                 if let Err(Some(reason)) = open_agent {

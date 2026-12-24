@@ -1821,7 +1821,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 existing_daemon_client(&socket, ControlClient::connect(&socket), protocol_error)?;
                 socket
             } else {
-                terminal::ensure_daemon_ready().map_err(|e| AppError::new("daemon_start", e))?
+                terminal::start_daemon().map_err(|e| AppError::new("daemon_start", e))?
             };
             let mut data = json!({ "instance": instance::NAME, "running": true, "socket": socket });
             // Installers discard a successful start's output, but a daemon that

@@ -58,9 +58,11 @@ impl Cagents {
             .iter()
             .filter(|&(_, state)| !state.unavailable())
             .filter_map(|(device, _)| match previous.get(device) {
-                None | Some(State::Unreachable { .. } | State::Incompatible { .. }) => {
-                    Some((*device, true))
-                }
+                // One that was stopping comes back as another service.
+                None
+                | Some(
+                    State::Unreachable { .. } | State::Incompatible { .. } | State::Stopping { .. },
+                ) => Some((*device, true)),
                 Some(State::Unresponsive { .. }) => Some((*device, false)),
                 Some(State::Responsive) => None,
             })

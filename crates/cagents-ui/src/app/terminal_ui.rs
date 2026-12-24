@@ -31,6 +31,8 @@ pub enum Action {
         selection: crate::terminal::SearchMatch,
         intent: Intent,
     },
+    /// A selection was finished: its text goes to the primary selection.
+    Selected(CardId, Option<crate::terminal::SearchMatch>),
     PasteClipboard(CardId),
     Paste(CardId, String),
     ConfirmPaste(CardId, bool),
@@ -929,9 +931,22 @@ impl Find {
     }
 }
 
+/// The end of a program whose terminal has yet to end.
+pub(super) struct ProgramExit {
+    pub(super) worker: Option<uuid::Uuid>,
+    /// Something the program started has kept the terminal past its end, and
+    /// may still read what is typed.
+    pub(super) left: bool,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) working_directories: HashMap<CardId, PathBuf>,
+    /// Terminals whose program ended while something it started still runs,
+    /// by the worker that said so: a relaunch is another worker.
+    pub(super) left_running: HashMap<CardId, Option<uuid::Uuid>>,
+    /// Terminals whose program ended and that have yet to end themselves.
+    pub(super) program_exits: HashMap<CardId, ProgramExit>,
     pub(super) find: HashMap<CardId, Find>,
     pub(super) review_card: Option<CardId>,
     pub(super) review_revision: u64,
@@ -941,9 +956,21 @@ pub(super) struct State {
     pub(super) paste: Option<(CardId, String)>,
     pub(super) paste_input: Option<PendingInput>,
     pub(super) transfers: HashMap<uuid::Uuid, terminal_transfer::Transfer>,
+    /// The finished selections whose text terminals were asked for, and the one
+    /// of them that no later selection in any terminal replaced.
+    primary_requests: std::collections::HashSet<uuid::Uuid>,
+    primary: Option<uuid::Uuid>,
 }
 
 impl State {
+    /// Takes `request` if it asked for a selection's text, and says whether
+    /// that is still the latest selection.
+    pub(super) fn take_primary(&mut self, request: uuid::Uuid) -> Option<bool> {
+        self.primary_requests
+            .remove(&request)
+            .then(|| self.primary.take_if(|latest| *latest == request).is_some())
+    }
+
     pub(super) fn set_review_owner(
         &mut self,
         owner: Option<CardId>,
@@ -966,6 +993,8 @@ impl State {
 
     pub(super) fn retain_cards(&mut self, keep: impl Fn(&CardId) -> bool) {
         self.working_directories.retain(|card, _| keep(card));
+        self.left_running.retain(|card, _| keep(card));
+        self.program_exits.retain(|card, _| keep(card));
         self.find.retain(|card, _| keep(card));
     }
 
@@ -984,6 +1013,8 @@ impl State {
 
     pub(super) fn retire_card(&mut self, card: CardId) {
         self.working_directories.remove(&card);
+        self.left_running.remove(&card);
+        self.program_exits.remove(&card);
         self.find.remove(&card);
         if self.context.as_ref().is_some_and(|ctx| ctx.card == card) {
             self.context = None;
@@ -1164,7 +1195,7 @@ impl Cagents {
         text: String,
         input: Option<&PendingInput>,
     ) -> Task<Message> {
-        if self.ended_terminal(card).is_some() || self.terminal_close_pending(card) {
+        if !self.terminal_takes_input(card) {
             return Task::none();
         }
         let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
@@ -1213,9 +1244,7 @@ impl Cagents {
             if let Some((target, text)) = pending {
                 let current = self.cards.get(card).and_then(|runtime| match runtime {
                     CardRuntime::Terminal(handle)
-                        if target == *card
-                            && self.ended_terminal(*card).is_none()
-                            && !self.terminal_close_pending(*card) =>
+                        if target == *card && self.terminal_takes_input(*card) =>
                     {
                         Some(handle)
                     }
@@ -1278,6 +1307,7 @@ impl Cagents {
             | Action::Context(card, ..)
             | Action::Copy(card, _)
             | Action::CopySelection { card, .. }
+            | Action::Selected(card, _)
             | Action::PasteClipboard(card)
             | Action::Paste(card, _)
             | Action::ConfirmPaste(card, _)
@@ -1343,6 +1373,19 @@ impl Cagents {
                     });
                 }
                 find.pending_copy = Some(PendingCopy { request, intent });
+                return Task::none();
+            }
+            Action::Selected(_, selection) => {
+                self.terminal_ui.primary = None;
+                let request = uuid::Uuid::new_v4();
+                // Nobody asked for a copy, so one that can't be had is not
+                // reported.
+                if let Some(selection) = selection
+                    && handle.copy_selection(request, selection).is_ok()
+                {
+                    self.terminal_ui.primary = Some(request);
+                    self.terminal_ui.primary_requests.insert(request);
+                }
                 return Task::none();
             }
             Action::PasteClipboard(_) => {
@@ -1491,6 +1534,7 @@ impl Cagents {
         if !self.settings.terminal_clipboard_write
             || !self.refresh_ui.focused
             || self.workspace.focused() != Some(card)
+            || self.exposure(card) != Exposure::Visible
             || text.is_empty()
         {
             return Task::none();

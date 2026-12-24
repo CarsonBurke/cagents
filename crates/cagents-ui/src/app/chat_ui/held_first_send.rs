@@ -189,7 +189,7 @@ impl Cagents {
             }) else {
                 tasks.push(self.unhold_first_send(
                     target,
-                    "The workspace changed before this message was sent. Nothing was started; your message is kept, so send it again when ready.",
+                    "Your projects changed before this message was sent. Nothing was started; your message is kept, so send it again when ready.",
                 ));
                 continue;
             };

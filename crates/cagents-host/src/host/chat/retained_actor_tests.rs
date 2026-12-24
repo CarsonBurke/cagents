@@ -1758,7 +1758,10 @@ for line in sys.stdin:
             # Claude Code's live background tasks, which it reports when they change.
             send({'type':'system','subtype':'background_tasks_changed','uuid':'level-'+received,'session_id':session,'tasks':json.loads(level.read_text())})
             level.unlink()
-        if (root/'without-turn-result').exists():
+        if (root/'fail-turn').exists():
+            (root/'fail-turn').unlink()
+            send({'type':'result','uuid':f'final-{received}','subtype':'error_during_execution','is_error':True,'result':'The fixture turn failed','session_id':session})
+        elif (root/'without-turn-result').exists():
             send({'type':'system','subtype':'session_state_changed','state':'idle','session_id':session})
         else:
             send({'type':'result','uuid':f'final-{received}','subtype':'success','is_error':False,'session_id':session,'usage':{'input_tokens':7,'output_tokens':40}})

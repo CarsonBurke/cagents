@@ -213,6 +213,18 @@ pub enum Error {
     Cancelled,
 }
 
+impl Error {
+    /// Whether another import of the same profile may go better, once the
+    /// person has done what the message says.
+    #[must_use]
+    pub fn may_pass(self) -> bool {
+        !matches!(
+            self,
+            Self::UnsupportedSchema | Self::UnsupportedEncryption | Self::TooLarge
+        )
+    }
+}
+
 /// Each message says what happened and what to do, without technical
 /// detail. None may include a path, a value, or a keyring secret.
 impl std::fmt::Display for Error {

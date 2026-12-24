@@ -1754,7 +1754,7 @@ fn a_device_discovery_cannot_open_its_result_in_a_replacement_registry() {
         assert_eq!(app.device_ui.choosing, choosing);
         assert_eq!(
             app.device_ui.notice.as_deref(),
-            Some("The workspace changed. Open the project again.")
+            Some("Your projects changed meanwhile. Open the project again.")
         );
         if choosing {
             assert_eq!(app.device_ui.path, "/remote/project");
@@ -5426,7 +5426,7 @@ fn a_workspace_change_while_held_drops_the_device_project_entry() {
     assert_eq!(app.active_workspace, workspace_before);
     assert!(noticed(
         &app,
-        "The workspace changed. Open the project again."
+        "Your projects changed meanwhile. Open the project again."
     ));
 }
 

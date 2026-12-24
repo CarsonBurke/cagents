@@ -1150,7 +1150,7 @@ fn connect_shutdown_can_retry_but_an_exact_other_host_is_blocked() {
         failure.message
     );
     assert!(
-        failure.message.contains("shutdown is committed"),
+        failure.message.contains("stopping or updating"),
         "{}",
         failure.message
     );

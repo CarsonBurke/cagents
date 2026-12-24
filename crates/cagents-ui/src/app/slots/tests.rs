@@ -260,6 +260,46 @@ fn entering_shows_the_panes_on_screen_and_opening_a_channel_replaces_the_marked_
     assert_eq!(app.slots_target(), Some(a1));
 }
 
+/// A chat opened from a pane that isn't the marked one, as a control in it
+/// can ask for, belongs with that pane.
+#[test]
+fn a_chat_opened_beside_a_pane_is_filed_in_that_panes_channel() {
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.placement_anchor(), Some(b1));
+    let CardKind::Terminal(terminal) = app.card_state(a1).unwrap().kind.clone() else {
+        panic!("a terminal pane");
+    };
+    let session = crate::chat::Session {
+        id: TerminalId::new(),
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe: terminal.launch,
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: crate::chat::NativeContinuity::ReconnectOnly,
+    };
+    drop(app.insert_chat_card(session, Some(a1), None));
+    let opened = app.workspace.focused().unwrap();
+    assert_eq!(channel_cards(&app, first), [a1, a2, opened]);
+    assert_eq!(channel_cards(&app, second), [b1]);
+}
+
 #[test]
 fn removing_a_slot_leaves_the_pane_open_in_its_channel() {
     let Fixture {

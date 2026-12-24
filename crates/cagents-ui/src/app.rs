@@ -96,6 +96,7 @@ mod lifecycle_reconcile;
 mod live_panes;
 mod lsp_ui;
 mod message;
+mod notice_details;
 mod notice_row;
 mod notices;
 mod projection_state;
@@ -377,7 +378,6 @@ const NOTICE_ROW_HEIGHT: f32 = design::ROW_HEIGHT;
 const BROWSER_TOOLBAR_HEIGHT: f32 = design::ROW_HEIGHT;
 #[cfg(target_os = "linux")]
 const BROWSER_PROGRESS_HEIGHT: f32 = 2.0;
-const ICON_CONTROL_SIZE: f32 = design::PRIMARY_CONTROL_SIZE;
 const DIALOG_TRANSITION_DURATION: Duration = Duration::from_millis(160);
 /// How long an exit waits once its window is gone: a frame, which lets winit
 /// finish its pass and flush the window's destruction before iced tears down.
@@ -905,7 +905,7 @@ impl Cagents {
             }
             Err(error) => {
                 if strict {
-                    return Err(format!("could not restore workspace: {error}"));
+                    return Err(format!("could not restore this window: {error}"));
                 }
                 let save_health = SaveHealthState::writer_unavailable(default_database_path);
                 (

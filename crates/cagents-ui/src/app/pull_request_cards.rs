@@ -84,11 +84,29 @@ impl Cagents {
                 .map(GitHubAvailability::guidance)
                 .or_else(|| self.device_outdated_reason(id))
         });
+        // Until gh answers, a fork's checkout reads the fork its remote names,
+        // which hasn't the pull request a restored pane was left on.
+        let sought = pane
+            .review
+            .source()
+            .zip(source.as_ref())
+            .filter(|(held, named)| {
+                held.worktree == named.worktree
+                    && !held.repository.same_repository(&named.repository)
+            })
+            .and_then(|_| pane.review.unfound());
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
             pane.review.set_unavailable_reason(reason);
             pane.review.set_unavailable_link(None);
         }
-        self.apply_pull_request_review(card, pull_request_review::Action::SetSource(source))
+        let read =
+            self.apply_pull_request_review(card, pull_request_review::Action::SetSource(source));
+        if sought.is_some()
+            && let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card)
+        {
+            pane.pending_number = sought;
+        }
+        read
     }
 
     /// Drops fetched ranges of pull requests the project's GitHub state no
@@ -251,9 +269,7 @@ impl Cagents {
             return workspace_widget::FocusedPane::None;
         };
         match self.cards.get(&card) {
-            Some(CardRuntime::Terminal(_))
-                if self.ended_terminal(card).is_none() && !self.terminal_close_pending(card) =>
-            {
+            Some(CardRuntime::Terminal(_)) if self.terminal_takes_input(card) => {
                 workspace_widget::FocusedPane::Terminal {
                     keeps_shell_keys: self.settings.terminal_keeps_shell_keys
                         && !self.finding_in_terminal(card),

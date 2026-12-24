@@ -1903,6 +1903,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
     };
+    // Before anything that starts work: it goes by what these say.
+    agent_execution::account_selection::recall_reported_limits(&host);
     let mut automation_broker = if recovery_only || workspace_reopening(&host) {
         None
     } else {

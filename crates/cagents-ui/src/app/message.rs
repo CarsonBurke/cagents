@@ -129,7 +129,15 @@ pub enum Message {
     RetainedTerminalAttached {
         card: CardId,
         terminal: TerminalId,
-        result: Result<Option<TerminalSurface>, String>,
+        result: Result<Option<TerminalSurface>, terminal_end_ui::NoRetainedOutput>,
+    },
+    /// A card whose final screen could not be had may ask for it again.
+    RetainedOutputDue(CardId),
+    /// A terminal's program finished a moment ago, and what still used the
+    /// terminal then has had time to end too.
+    TerminalProgramExited {
+        card: CardId,
+        worker: Option<uuid::Uuid>,
     },
     /// A background restore either attached a terminal or checked that its
     /// saved recipe is available to relaunch when someone opens the card.

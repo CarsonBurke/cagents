@@ -17,8 +17,8 @@
 //! ends the wait: each changes the row only as they last read it.
 
 use super::{
-    Asked, Attempt, Continuations, Kept, Lineage, MODE_NOT_SAVED, Outcome, RECENT, RECHECK, RETRY,
-    Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn, Who,
+    Asked, Attempt, Continuations, Kept, Lineage, MODE_NOT_SAVED, NEAR_RESET, Outcome, RECENT,
+    RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn, Who,
     account_selection::{self, AccountSelection},
     after, conversation_of, give_up, lineage_of, mailbox, now, owed_modes, resume, runtime, sooner,
     unfinished, with_registry,
@@ -1022,7 +1022,7 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
         return Ok(true);
     };
     let provider = wait.session.launch.provider;
-    let accounts = AccountSelection::current(host)?.for_conversation();
+    let accounts = AccountSelection::current(host)?.unattended(wait.run.is_some());
     let model = super::super::settings::normalize_recorded_model(provider, wait.kept.model.clone());
     let (model, effort) = (model.as_deref(), wait.kept.reasoning.as_deref());
     if let Some(own) = wait
@@ -1054,9 +1054,19 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     })?;
     left.insert(on.clone());
     left.extend(barred.iter().map(Account::id));
+    // Close to the reset, an agent isn't moved by an old reading alone.
+    let near = waits
+        .until_ms
+        .is_some_and(|until| until <= after(accounts.now(), NEAR_RESET));
+    let accounts = accounts.unattended(wait.run.is_some() && !near);
     Ok(accounts
-        .select_elsewhere(provider, &left, model, effort)
-        .is_some())
+        .decide(&account_selection::Work::GoOn {
+            provider,
+            left: &left,
+            model,
+            reasoning_effort: effort,
+        })
+        .is_ok())
 }
 
 /// Whether the usage `wait` is for has been back so long that starting the old

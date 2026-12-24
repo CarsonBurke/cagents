@@ -5960,7 +5960,7 @@ fn active_detached_chat_disables_cancellation_in_run_history() {
         ..Default::default()
     };
     assert!(buttons(&state, 900.0).contains(&("Cancel run".into(), false)));
-    Outline::of(&state, 900.0, 700.0).text("This chat is now managed from the workspace.");
+    Outline::of(&state, 900.0, 700.0).text("This chat is now managed from its own pane.");
     assert!(state.update(cancelled).is_none());
     assert!(state.pending.is_none());
 }

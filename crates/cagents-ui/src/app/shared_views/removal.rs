@@ -685,9 +685,7 @@ impl Cagents {
         self.notices.record(
             TransientNotice::warning(
                 Raised::Asked,
-                format!(
-                    "{subject} closed here, but the workspace couldn't close it in other windows."
-                ),
+                format!("{subject} closed here, but cagents couldn't close it in other windows."),
             )
             .with_key(NoticeKey::SharedWorktreeClose(card))
             .with_details(error),

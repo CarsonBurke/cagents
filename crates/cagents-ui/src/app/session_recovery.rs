@@ -398,7 +398,7 @@ impl Cagents {
             rows.push(notice_detail("Verifying the saved closed owner…"));
         }
         if state.pending {
-            rows.push(notice_detail("Saving the recovered workspace…"));
+            rows.push(notice_detail("Saving what was recovered…"));
         }
         if let Some(error) = &state.error {
             rows.push(notice_detail(error));

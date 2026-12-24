@@ -534,6 +534,47 @@ fn an_agent_that_moved_to_another_account_keeps_a_console_through_a_killed_daemo
     fixture.close(daemon);
 }
 
+/// The process it left ended after a turn that failed, as at a usage limit. The
+/// next daemon finds that one's helper too, which holds nothing any more.
+#[test]
+fn an_agent_that_moved_after_a_failed_turn_goes_on_through_a_killed_daemon() {
+    let Some((mut fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    fs::write(fixture.root.join("fail-turn"), "").unwrap();
+    let last = fixture.last.take().unwrap();
+    let run = submit_after(&daemon.host, fixture.agent, "Fails", &last);
+    let ended = run_ended(&daemon.registry, &fixture.root, run);
+    assert_eq!(ended.state, State::Failed, "{ended:?}");
+    fixture.last = Some(ended);
+    fixture.prompts += 1;
+    let (original, handle) = daemon.chat(fixture.agent);
+    let left = handle.actor_identity().unwrap().record;
+    drop(handle);
+    fixture.moves(&daemon);
+    // Whichever helper the next daemon happens to find first, this one claims
+    // nothing.
+    let proof = daemon.host.lock().unwrap().proof().clone();
+    let left = Handle::inspect_remote(&left, proof).unwrap().state;
+    assert!(left.close.exited);
+    assert!(!left.owns_work);
+    let (successor, handle) = daemon.chat(fixture.agent);
+    let actor = handle.actor_identity().unwrap();
+    drop(handle);
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "two");
+    let (session, handle) = daemon.chat(fixture.agent);
+    assert_eq!(session.id, successor.id);
+    assert_eq!(handle.actor_identity().unwrap(), actor);
+    drop(handle);
+    let state = daemon.host.lock().unwrap();
+    assert!(!state.chats.contains_key(&original.id));
+    drop(state);
+    fixture.goes_on(&daemon, 2);
+    fixture.close(daemon);
+}
+
 /// Closing an agent needs no prompt first when everything of it was killed.
 #[test]
 fn an_agent_killed_with_its_provider_and_console_can_be_closed() {

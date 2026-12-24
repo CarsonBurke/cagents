@@ -260,7 +260,7 @@ mod service {
         if error.is_daemon_busy() {
             STOP_REFUSED_BUSY.to_owned()
         } else {
-            stop_failed(error)
+            stop_failed(error.reason())
         }
     }
 
@@ -536,7 +536,7 @@ mod service {
                 STOP_REFUSED_BUSY
             );
             let other = remote(ProtocolErrorCode::Internal, "registry is unavailable", true);
-            let shown = other.to_string();
+            let shown = other.reason();
             assert_eq!(
                 stop_refused(other),
                 format!("Could not stop the background service: {shown}")
