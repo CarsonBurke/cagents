@@ -280,11 +280,14 @@ later), then:
    the app is open and connected it doesn't check, since it shows the
    computer live; open but still connecting, it checks as it would in the
    background.
-5. If the check fails after a wake that said someone is needed, and the
-   app's own connection still holds the computer's list, as for a while
-   after it goes to the background, that list is shown instead. Otherwise
-   one notification says an agent needs you, without naming which. It goes
-   once the app has the computer's list again.
+5. If the check fails and the app's own connection holds the computer's list,
+   that list is shown instead. Otherwise, after a wake that said someone is
+   needed, one notification says an agent needs you, without naming which; it
+   goes once the app has the computer's list again. The check is then tried
+   again once there is a network, with growing pauses for about an hour,
+   unless only the person can mend what failed. Until one works, the
+   notifications already showing stay. A new wake is checked at once
+   meanwhile.
 
 Turning it off, or blocking the app's notifications or the "Agents need you"
 channel, unsubscribes and tells the computer with `notifications.unregister`
