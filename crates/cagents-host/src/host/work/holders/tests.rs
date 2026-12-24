@@ -146,6 +146,37 @@ impl Daemon {
         )
     }
 
+    /// A Claude chat in `conversation` whose helper process a script plays. It
+    /// is up and idle, and can be told what cagents itself sends.
+    pub(in crate::host::work) fn scripted(
+        &self,
+        conversation: &str,
+    ) -> (Chat, crate::chat::runtime::ScriptedHelper) {
+        let source = crate::chat::Session {
+            id: TerminalId::new(),
+            proof: Some(self.host.proof().clone()),
+            terminal: None,
+            native_continuity: crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+            owned_codex_listener: None,
+            launch: crate::chat::Launch {
+                provider: Provider::Claude,
+                recipe: LaunchRecipe::shell("/".into()).unwrap(),
+                session_id: Some(conversation.to_owned()),
+                draft_model: None,
+            },
+        };
+        let (mut chat, helper) =
+            Chat::fixture_scripted(&source, Err("fixture has no account".into()));
+        chat.fixture_opens_frames();
+        {
+            let mut script = helper.script.lock().unwrap();
+            script.confirmed_session = Some(conversation.to_owned());
+            script.session_id = Some(conversation.to_owned());
+        }
+        chat.refresh_retained_state().unwrap();
+        (chat, helper)
+    }
+
     pub(in crate::host::work) fn host_chat(
         &self,
         provider: Provider,
@@ -804,6 +835,34 @@ fn a_session_that_started_another_conversation_has_moved_on() {
     let holder = daemon.holder();
     assert_eq!((holder.moved_on, holder.last_at_unix_ms), (false, at(3)));
     assert_eq!(daemon.makers(), [session]);
+}
+
+/// Its provider reports a chat idle before it has come up and after it failed
+/// all the same.
+#[test]
+fn a_holder_is_idle_only_when_nothing_says_otherwise() {
+    let mut daemon = Daemon::new();
+    let (chat, helper) = daemon.scripted(FIRST);
+    let reports = |starting, failure: Option<&str>| {
+        let mut script = helper.script.lock().unwrap();
+        script.starting = starting;
+        script.failure = failure.map(str::to_owned);
+        drop(script);
+        chat.refresh_retained_state().unwrap();
+    };
+    let session = daemon.host_chat(
+        Provider::Claude,
+        FIRST,
+        &daemon.root.join("app"),
+        chat.clone(),
+    );
+    append(&daemon.claude(FIRST), &pushed(1));
+    daemon.turn(session);
+    assert_eq!(daemon.holder().state, Standing::Idle);
+    reports(true, None);
+    assert_eq!(daemon.holder().state, Standing::Starting);
+    reports(false, Some("The provider refused the request"));
+    assert_eq!(daemon.holder().state, Standing::Failed);
 }
 
 #[test]

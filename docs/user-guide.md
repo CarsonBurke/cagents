@@ -1014,8 +1014,11 @@ Its `holder` is the [session that holds it](#who-holds-a-card): `id`, `provider`
 `title` and `state`, `limit` and `cache` as `cagents ls --json` reports them,
 `last_action` (`created`, `pushed` or `edited`) with `last_at` and `first_at`,
 `by_subagent` where only its subagents did the work, and `moved_on`. Its
-`state` is `working`, `waiting` for the user, `background` while something it
-started still runs, `scheduled` when it goes on by itself later, `idle`,
+`state` is `working`, `stopping` on a turn it was told to stop, `starting` until
+its provider has come up, `waiting` for the user, `background` while something it
+started still runs, `left_running` when it finished and something it started goes on,
+`scheduled` when it goes on by itself later, `idle`, `failed`, `crashed` or `cut_off`
+when its last run went wrong and it was not tried again since,
 `limited`, `exited` when its agent has ended, `closed` when you closed it, its tab
 or its channel, or `unknown`. Its `sent_back` says what became of its pull request's
 [problems](#problems-go-back-to-the-agent): a `label` in words, and `needs_you`
