@@ -507,6 +507,18 @@ fn every_published_version_preserves_nonempty_model_identity_and_ordinals() {
     }
 }
 
+/// Identical text is admitted without being tokenized, so a published
+/// definition that has no tokens would no longer be refused.
+#[test]
+fn every_published_definition_has_tokens() {
+    for version in OLDEST_PUBLISHED..=SCHEMA_VERSION {
+        let (published, open) = published_layouts(version).unwrap();
+        for layout in [published, open] {
+            require_tokens(layout).unwrap_or_else(|e| panic!("version {version}: {e}"));
+        }
+    }
+}
+
 #[test]
 fn console_schema24_preserves_published23_and_round_trips_through22() {
     let directory = fixture_dir();
