@@ -1,5 +1,6 @@
 //! A fake old console exits on daemon EOF while a real retained actor keeps
 //! its slow fixture provider running. The replacement never resends its turn.
+#[cfg(target_os = "linux")]
 pub(in crate::host) use super::console_relaunch::fail_after_for_test;
 use super::*;
 use crate::digest::sha256_hex;

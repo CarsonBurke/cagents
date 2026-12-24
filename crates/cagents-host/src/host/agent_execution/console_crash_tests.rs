@@ -320,7 +320,6 @@ impl Fixture {
 
 /// The helper gave the console up, and nothing saved that.
 #[test]
-#[cfg(target_os = "linux")]
 fn a_daemon_killed_before_it_saved_that_a_console_ended_leaves_an_agent_that_goes_on() {
     let Some((mut fixture, daemon)) = Fixture::start() else {
         return;
@@ -339,7 +338,6 @@ fn a_daemon_killed_before_it_saved_that_a_console_ended_leaves_an_agent_that_goe
 
 /// Its next prompt opens a console, which its pane shows again.
 #[test]
-#[cfg(target_os = "linux")]
 fn a_daemon_killed_before_the_next_console_leaves_a_pane_that_shows_it_once_it_opens() {
     let Some((mut fixture, daemon)) = Fixture::start() else {
         return;
@@ -356,7 +354,6 @@ fn a_daemon_killed_before_the_next_console_leaves_a_pane_that_shows_it_once_it_o
 
 /// The next console started, and neither the helper nor the agent has it.
 #[test]
-#[cfg(target_os = "linux")]
 fn a_console_its_daemon_never_paired_gives_way_to_one_that_is() {
     let Some((mut fixture, daemon)) = Fixture::start() else {
         return;
@@ -392,7 +389,6 @@ fn a_console_its_daemon_never_paired_gives_way_to_one_that_is() {
 
 /// The helper has the next console, and the agent's record doesn't.
 #[test]
-#[cfg(target_os = "linux")]
 fn a_console_its_daemon_never_recorded_is_the_agents_again() {
     let Some((mut fixture, daemon)) = Fixture::start() else {
         return;
@@ -417,7 +413,6 @@ fn a_console_its_daemon_never_recorded_is_the_agents_again() {
 
 /// The daemon goes on, and what it does next saves what it couldn't.
 #[test]
-#[cfg(target_os = "linux")]
 fn a_console_whose_end_was_not_saved_is_dropped_by_the_next_step() {
     let Some((mut fixture, daemon)) = Fixture::start() else {
         return;
@@ -445,7 +440,6 @@ fn a_console_whose_end_was_not_saved_is_dropped_by_the_next_step() {
 /// Everything was killed while a daemon replaced the console. The process that
 /// goes on has its own, which a later daemon can replace in turn.
 #[test]
-#[cfg(target_os = "linux")]
 fn a_replacement_that_was_cut_short_leaves_the_next_console_replaceable() {
     let Some((mut fixture, daemon)) = Fixture::start() else {
         return;
@@ -519,7 +513,6 @@ impl Fixture {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn an_agent_that_moved_to_another_account_keeps_a_console_through_a_killed_daemon() {
     let Some((mut fixture, daemon)) = Fixture::start() else {
         return;
@@ -543,7 +536,6 @@ fn an_agent_that_moved_to_another_account_keeps_a_console_through_a_killed_daemo
 
 /// Closing an agent needs no prompt first when everything of it was killed.
 #[test]
-#[cfg(target_os = "linux")]
 fn an_agent_killed_with_its_provider_and_console_can_be_closed() {
     let Some((fixture, daemon)) = Fixture::start() else {
         return;
