@@ -93,7 +93,7 @@ const SPELLED_OUT: &str = "It has hidden characters, shown here as codes";
 /// A file's change as the card draws it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Drawn {
-    Rows(patch_view::PatchModel),
+    Rows(Box<patch_view::PatchModel>),
     /// Not a patch this can read, and shown as the text it is.
     Text(Arc<str>),
     /// No lines change, and the file's name and what happens to it say
@@ -150,7 +150,7 @@ impl Drawn {
         if model.counts().is_none() {
             return Self::Unseen;
         }
-        Self::Rows(model)
+        Self::Rows(Box::new(model))
     }
 
     fn lines(&self) -> usize {
