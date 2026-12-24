@@ -2128,6 +2128,7 @@ impl Runtime {
             dictation: None,
             dictation_progress: None,
             capacity_refusal: None,
+            identity_refusal: None,
             view_refused: None,
             close_refusal: None,
             resume_failed: false,
@@ -3089,6 +3090,13 @@ impl Runtime {
     pub(in crate::app) fn capacity_refused(&self) -> bool {
         self.capacity_refusal.is_some() && self.capacity_refusal == self.error
     }
+
+    /// Whether storage's refusal of this pane's identity is still what it
+    /// shows, so its draft can only be sent from another chat.
+    pub(super) fn identity_refused(&self) -> bool {
+        self.identity_refusal.is_some() && self.identity_refusal == self.error
+    }
+
     /// The draft's own model and effort, once chosen or restored. A draft
     /// still on its provider's remembered choice keeps following that.
     pub(in crate::app) fn draft_model(&self) -> Option<ChatDraftModel> {

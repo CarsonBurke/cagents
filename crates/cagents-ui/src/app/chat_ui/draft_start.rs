@@ -1328,7 +1328,7 @@ impl Cagents {
             // The storage rule and category stay in the log: "saved state is
             // invalid" would suggest the reader's data is damaged.
             PaneSaveRefusal::Identity { .. } => format!(
-                "{LEAD} Copy it into a new chat and send it there. Storage won't let this pane start one, so sending here fails again."
+                "{LEAD} Move it to a new chat and send it there. Storage won't let this pane start one, so sending here fails again."
             ),
             PaneSaveRefusal::Refused { pane, category, .. } => {
                 let label = category.label();
@@ -1564,6 +1564,9 @@ impl Cagents {
             tracing::warn!(card = %target.card, %error, "First chat checkpoint did not complete");
             let message = self.draft_start_save_failure(target.card, &error);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                runtime.identity_refusal =
+                    matches!(error, crate::session::PaneSaveRefusal::Identity { .. })
+                        .then(|| message.clone());
                 runtime.error = Some(message);
             }
             return self.restore_failed_draft_start_focus(target, &source);

@@ -221,6 +221,7 @@ pub(super) use pull_request_links::Board as PullRequestBoard;
 mod plan_text;
 mod reattach;
 mod refused;
+mod refused_draft;
 mod request_card;
 mod request_keys;
 pub(super) use closed_draft::closed_draft_source_matches;
@@ -4654,6 +4655,9 @@ pub(super) struct Runtime {
     /// message is still its error, so a later failure that replaces it is
     /// never guided as a refusal.
     capacity_refusal: Option<String>,
+    /// The message of a first save storage refused for this pane's identity,
+    /// kept as `capacity_refusal` is.
+    identity_refusal: Option<String>,
     /// A first message came back because the shared workspace refused to
     /// load this channel or project; Retry loads it and sends again.
     view_refused: Option<crate::workspace_model::views::Scope>,
