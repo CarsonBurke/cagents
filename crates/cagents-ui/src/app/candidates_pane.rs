@@ -9,7 +9,7 @@ use super::*;
 use crate::agent_execution::{Operation, Reply, directory::Scope};
 use crate::candidates::{
     self as wire, CandidateId, Request, Response,
-    items::{ItemRef, ItemRequest, MAX_ITEMS},
+    items::{ItemRef, ItemRequest, Look, MAX_ITEMS},
 };
 use crate::candidates_ui::{
     Action, Dismissals, Effect, Halt, LIST_ID, Listed, Looks, MAX_LISTED, Read, Session,
@@ -482,9 +482,13 @@ impl Cagents {
         if pane.read.as_ref() == Some(&now) {
             return Task::none();
         }
+        let look = Look {
+            at_unix_ms: crate::live_read::now_ms(),
+            head: Some(now.1.clone()),
+        };
         let item = ItemRef::of_pull_request(now.0.clone(), &pull_request.head_ref_name);
         let read = Read {
-            items: vec![(item, Some(now.1.clone()))],
+            items: vec![(item, look)],
             filed: Vec::new(),
         };
         pane.read = Some(now);
@@ -817,11 +821,11 @@ fn remember_read(read: Read) -> Task<Message> {
         transport::Purpose::Mutation,
         super::request_failure::Activity::ChangeCandidates,
         move |client, authority| {
-            for (item, head) in read.items {
+            for (item, look) in read.items {
                 let seen = ItemRequest::Seen {
                     item,
-                    head,
-                    at_unix_ms: None,
+                    head: look.head,
+                    at_unix_ms: Some(look.at_unix_ms),
                 };
                 client.candidate_items(authority.clone(), seen)?;
             }

@@ -312,6 +312,9 @@ impl Cagents {
                 | pull_request_review::Action::Close
         ) {
             pane.pending_number = None;
+            // Opened again, it is seen again, and one the daemon couldn't
+            // keep the last time is told once more.
+            pane.read = None;
         }
         let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
         let observed_reads = pane.review.take_observed_reads();

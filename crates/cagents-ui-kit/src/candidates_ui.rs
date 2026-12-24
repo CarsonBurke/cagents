@@ -220,8 +220,9 @@ pub type Looks = HashMap<ItemRef, Option<Look>>;
 /// Work the person has seen as it is now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Read {
-    /// Branches and pull requests, each with the commit it was at.
-    pub items: Vec<(ItemRef, Option<String>)>,
+    /// Branches and pull requests, each with the look that saw all the list
+    /// knew of it: its commit, and when that was last read.
+    pub items: Vec<(ItemRef, Look)>,
     /// What was filed, each with when it last changed.
     pub filed: Vec<(CandidateId, u64)>,
 }
@@ -259,10 +260,9 @@ fn shown_commit<'a>(row: &Row, item: &'a crate::work::Item) -> Option<&'a str> {
     }
 }
 
-/// A row's work as opening it now shows it.
-fn as_shown(row: &Row, item: &crate::work::Item) -> (ItemRef, Option<String>) {
-    let commit = shown_commit(row, item).map(str::to_owned);
-    (ItemRef::of(item), commit)
+/// When the newest change to an uncommitted file of `item` was made.
+fn last_edited(item: &crate::work::Item) -> Option<u64> {
+    item.dirty.as_ref()?.newest_modified_at_unix_ms
 }
 
 /// What a filed candidate's description says first.
@@ -505,6 +505,9 @@ pub struct State {
     unread: HashSet<CardRef>,
     /// Whether the board has work whose last look is yet to be read.
     unasked: bool,
+    /// The daemon refused to keep a look shown as taken, so its own account
+    /// stands.
+    look_refused: bool,
     facts: Facts,
     /// The facts' projects revision, so they are read again only when the
     /// projects change.
@@ -737,10 +740,11 @@ impl State {
             }
         }
         self.unread = unread;
-        self.unasked = unasked;
-        if unasked {
+        // Once is enough: where that read fails, the next is on schedule.
+        if unasked && !self.unasked {
             self.list.owe(Instant::now());
         }
+        self.unasked = unasked;
     }
 
     /// What was filed from a row's work, while opening the row opens its page.
@@ -757,17 +761,21 @@ impl State {
         let Some(look) = self.looks.as_ref()?.get(name)? else {
             return Some(false);
         };
+        // The page of a pull request can show a commit the board has not
+        // heard of yet.
+        if row.pull_request
+            && let Some(read) = item.pull_request.as_ref().and_then(|shown| shown.read)
+            && read.at_unix_ms <= look.at_unix_ms
+        {
+            return Some(true);
+        }
         let same_commit = look
             .head
             .as_deref()
             .zip(shown_commit(row, item))
             .is_none_or(|(seen, now)| seen == now);
-        let changed_since = !row.pull_request
-            && item
-                .dirty
-                .as_ref()
-                .and_then(|dirty| dirty.newest_modified_at_unix_ms)
-                .is_some_and(|at| at > look.at_unix_ms);
+        let changed_since =
+            !row.pull_request && last_edited(item).is_some_and(|at| at > look.at_unix_ms);
         Some(same_commit && !changed_since)
     }
 
@@ -778,14 +786,58 @@ impl State {
             .filter(move |row| self.unread.contains(&row.card))
     }
 
+    /// The look that sees all the list knows of a row's work. What changed
+    /// after the list last heard of it stays unseen.
+    fn as_listed(&self, row: &Row, item: &crate::work::Item) -> (ItemRef, Look) {
+        let read_at = if row.pull_request {
+            item.pull_request
+                .as_ref()
+                .and_then(|shown| shown.read)
+                .map(|read| read.at_unix_ms)
+        } else {
+            let projects = self.board.iter().flat_map(|board| &board.projects);
+            projects
+                .filter(|project| project.repository == item.project)
+                .find_map(|project| project.scanned_at_unix_ms)
+                // A file can be dated later than the scan that found it.
+                .max(last_edited(item))
+        };
+        let look = Look {
+            at_unix_ms: read_at.unwrap_or(self.now_ms),
+            head: shown_commit(row, item).map(str::to_owned),
+        };
+        (ItemRef::of(item), look)
+    }
+
+    /// Takes the daemon's account of the person's looks, or keeps the last
+    /// one where it couldn't be read. A look the daemon was only just told of
+    /// may not be in it yet, unless it refused one.
+    fn take_looks(&mut self, listed: Option<Looks>) {
+        let Some(mut listed) = listed else {
+            return;
+        };
+        self.unasked = false;
+        if !std::mem::take(&mut self.look_refused)
+            && let Some(known) = &mut self.looks
+        {
+            for (item, look) in &mut listed {
+                if let Some(Some(known)) = known.remove(item)
+                    && look
+                        .as_ref()
+                        .is_none_or(|look| look.at_unix_ms < known.at_unix_ms)
+                {
+                    *look = Some(known);
+                }
+            }
+        }
+        self.looks = Some(listed);
+    }
+
     /// Shows `read` as read at once. The daemon's own account of it follows.
     fn take_read(&mut self, read: &Read) {
-        let at_unix_ms = self.now_ms;
         if let Some(looks) = &mut self.looks {
-            looks.extend(read.items.iter().map(|(item, head)| {
-                let head = head.clone();
-                (item.clone(), Some(Look { at_unix_ms, head }))
-            }));
+            let read = read.items.iter().cloned();
+            looks.extend(read.map(|(item, look)| (item, Some(look))));
         }
         for (id, through_ms) in &read.filed {
             if let Some(candidate) = self.candidates.iter_mut().find(|filed| filed.id == *id) {
@@ -1220,11 +1272,14 @@ impl State {
                 // Unchanged since it was read, or failed, it leaves the list
                 // as it is; the view says when it failed.
                 if let Some(Some(listed)) = self.list.finish(ticket, now, result) {
-                    self.list.set_revision(listed.revision, now);
+                    // Without the looks it is asked for whole again.
+                    if listed.looks.is_some() || self.looks.is_none() {
+                        self.list.set_revision(listed.revision, now);
+                    }
                     self.candidates = listed.candidates;
                     self.summaries = listed.summaries;
                     self.sessions = listed.sessions;
-                    self.looks = listed.looks;
+                    self.take_looks(listed.looks);
                     if let Some(page) = &mut self.page {
                         page.set_sessions(self.sessions.clone());
                     }
@@ -1314,7 +1369,7 @@ impl State {
                 for row in self.selected_unread() {
                     match (self.filed_page(row), self.item(row)) {
                         (Some(filed), _) => read.filed.push((filed.id, filed.updated_ms)),
-                        (None, Some(item)) => read.items.push(as_shown(row, item)),
+                        (None, Some(item)) => read.items.push(self.as_listed(row, item)),
                         (None, None) => {}
                     }
                 }
@@ -1326,6 +1381,7 @@ impl State {
             }
             Action::MarkedRead(Ok(())) => Vec::new(),
             Action::MarkedRead(Err(error)) => {
+                self.look_refused = true;
                 let mut effects = self.update(Action::Refresh);
                 effects.push(Effect::Notice {
                     text: "The selected work couldn’t be marked as read.".to_owned(),
@@ -1863,10 +1919,14 @@ impl State {
             .iter()
             .find(|row| row.card == card && !row.pull_request)
             .and_then(|row| Some((row, self.item(row)?)))
-            .filter(|(row, item)| self.looked(row, item, &ItemRef::of(item)) == Some(false))
-            .map(|(row, item)| Read {
-                items: vec![as_shown(row, item)],
-                filed: Vec::new(),
+            .map(|(row, item)| {
+                let (name, mut look) = self.as_listed(row, item);
+                // It opens as it is now, not as it was listed.
+                look.at_unix_ms = look.at_unix_ms.max(self.now_ms);
+                Read {
+                    items: vec![(name, look)],
+                    filed: Vec::new(),
+                }
             });
         let mut effects = vec![Effect::Show(card)];
         if let Some(read) = opened {

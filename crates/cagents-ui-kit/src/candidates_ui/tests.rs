@@ -1262,6 +1262,9 @@ fn a_page_marks_its_candidate_seen_only_past_the_last_view() {
     );
 }
 
+/// When the project was last looked at, for a list that says so.
+const SCANNED: u64 = NOW - 60 * 1000;
+
 /// The titles of the unread rows, from top to bottom.
 fn unread(state: &State) -> Vec<&str> {
     let rows = state.lines.iter().filter_map(|line| match line {
@@ -1321,8 +1324,11 @@ fn work_is_unread_until_opened_and_again_once_it_changes() {
     else {
         panic!("{effects:?}");
     };
-    let commit = Some("a".repeat(40));
-    assert_eq!(read.items, [(ItemRef::of(&items[0]), commit)]);
+    let [(seen, look)] = &read.items[..] else {
+        panic!("{read:?}");
+    };
+    assert_eq!(*seen, ItemRef::of(&items[0]));
+    assert_eq!(look.head, Some("a".repeat(40)));
     let effects = state.update(Action::Click(CardRef::of(&items[1])));
     assert!(
         matches!(effects[..], [Effect::LeaveKeyboardOn(_), Effect::Show(_)]),
@@ -1365,6 +1371,75 @@ fn new_work_has_its_last_look_read_though_nothing_was_filed() {
 }
 
 #[test]
+fn a_pull_request_seen_since_the_board_read_it_is_read() {
+    let mut opened = branch("atlas", "b", "wip", 2);
+    let mut shown = pull_request(48, "Second");
+    shown.read = Some(work::Read::new("me", NOW - 2));
+    opened.pull_request = Some(shown);
+    let mut items = vec![opened];
+    let mut state = viewing(board(&["atlas"], items.clone()), Vec::new());
+    // Its page loaded a commit that the board has yet to hear of.
+    let newer = Look {
+        at_unix_ms: NOW - 1,
+        head: Some("b".repeat(40)),
+    };
+    let looks = HashMap::from([(ItemRef::of(&items[0]), Some(newer))]);
+    read_looks(&mut state, Vec::new(), looks);
+    assert!(unread(&state).is_empty());
+
+    let mut read_again = |head: &str| {
+        let shown = items[0].pull_request.as_mut().unwrap();
+        shown.read = Some(work::Read::new("me", NOW));
+        shown.head_oid = head.repeat(40);
+        show_items(&mut state, &items);
+        unread(&state).len()
+    };
+    assert_eq!(read_again("b"), 0);
+    assert_eq!(read_again("c"), 1);
+}
+
+#[test]
+fn work_opened_while_its_looks_are_unknown_is_still_recorded() {
+    let items = vec![branch("atlas", "a", "First", 1)];
+    let mut state = viewing(board(&["atlas"], items.clone()), Vec::new());
+    let effects = state.update(Action::Click(CardRef::of(&items[0])));
+    assert!(
+        matches!(effects[..], [_, _, Effect::Opened(_)]),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn a_look_outlives_answers_that_miss_it_but_not_a_refusal() {
+    let items = vec![branch("atlas", "a", "First", 1)];
+    let never = || HashMap::from([(ItemRef::of(&items[0]), None)]);
+    let mut state = viewing(board(&["atlas"], items.clone()), Vec::new());
+    read_looks(&mut state, Vec::new(), never());
+    state.update(Action::SelectAll);
+    state.update(Action::ReadSelected);
+    // This answer left the daemon before it was told.
+    read_looks(&mut state, Vec::new(), never());
+    assert!(unread(&state).is_empty());
+
+    // One without the looks says nothing about them.
+    let effects = state.update(Action::Refresh);
+    let [Effect::List(ticket, _), ..] = effects[..] else {
+        panic!("{effects:?}");
+    };
+    let listed = Listed::new(Vec::new(), Vec::new(), None);
+    state.update(Action::Listed(ticket, Ok(Some(listed))));
+    assert!(unread(&state).is_empty());
+
+    let effects = state.update(Action::MarkedRead(Err("gone".into())));
+    let [Effect::List(ticket, _), ..] = effects[..] else {
+        panic!("{effects:?}");
+    };
+    let listed = Listed::new(Vec::new(), Vec::new(), None).with_looks(Some(never()));
+    state.update(Action::Listed(ticket, Ok(Some(listed))));
+    assert_eq!(unread(&state), ["First"]);
+}
+
+#[test]
 fn a_selection_is_marked_as_read() {
     let items = vec![
         branch("atlas", "a", "First", 1),
@@ -1372,7 +1447,9 @@ fn a_selection_is_marked_as_read() {
     ];
     let mut fresh = candidate(1, "Filed", NOW);
     fresh.last_viewed_ms = None;
-    let mut state = viewing(board(&["atlas"], items.clone()), vec![fresh.clone()]);
+    let mut scanned = board(&["atlas"], items.clone());
+    scanned.projects[0].scanned_at_unix_ms = Some(SCANNED);
+    let mut state = viewing(scanned, vec![fresh.clone()]);
     let mut looks = looked_at(&items, "a");
     looks.insert(ItemRef::of(&items[1]), None);
     read_looks(&mut state, vec![fresh.clone()], looks);
@@ -1381,8 +1458,11 @@ fn a_selection_is_marked_as_read() {
     let [Effect::MarkRead(read)] = &effects[..] else {
         panic!("{effects:?}");
     };
-    let commit = Some("a".repeat(40));
-    assert_eq!(read.items, [(ItemRef::of(&items[1]), commit)]);
+    let look = Look {
+        at_unix_ms: SCANNED,
+        head: Some("a".repeat(40)),
+    };
+    assert_eq!(read.items, [(ItemRef::of(&items[1]), look)]);
     assert_eq!(read.filed, [(fresh.id, fresh.updated_ms)]);
     assert!(unread(&state).is_empty());
     assert!(state.update(Action::ReadSelected).is_empty());
