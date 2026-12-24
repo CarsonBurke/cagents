@@ -689,6 +689,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
                 spec: Some(&selected),
                 directory: Some(recorded),
                 attachments,
+                ..Default::default()
             },
             None,
             now(),
@@ -697,7 +698,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         reservation.bind(accepted.run.id);
         announce(host, &execution_registry);
         dispatch_accepted_with_options(host, accepted.clone(), Some(directory), inherit_sandbox)
-            .map_err(invalid)?;
+            .map_err(|error| invalid(unstarted(host, &accepted, error)))?;
     }
     Ok(Started { accepted, replaced })
 }
@@ -819,7 +820,7 @@ fn accept_with_acknowledgment(
         // A retry can start its waiting run, but the original request alone
         // can grant a stop. Work may have advanced in the meantime.
         let start = start_with_interrupt(host, &previous, false);
-        return Ok((previous, start));
+        return Ok((without_slot_taken(&registry, previous), start));
     }
     // One reading of the agent's usage limit both refuses the follow-up and
     // decides how the messages sent before it go.
@@ -867,7 +868,10 @@ fn accept_with_acknowledgment(
                 store.submit_agent_with_spec(
                     &origin,
                     &request,
-                    Selection::default(),
+                    Selection {
+                        waits_for_slot: true,
+                        ..Default::default()
+                    },
                     acknowledge_interrupted,
                     now(),
                 )
@@ -892,7 +896,22 @@ fn accept_with_acknowledgment(
     }
     announce(host, &registry);
     let start = start_with_interrupt(host, &accepted, interrupt && accepted.created);
+    let accepted = without_slot_taken(&registry, accepted);
     Ok((accepted, start))
+}
+
+/// `accepted` as it is after it was started: a run that waited for an agent
+/// slot may have taken one since, and must not go on saying it waits.
+fn without_slot_taken(registry: &SharedRegistry, mut accepted: Accepted) -> Accepted {
+    if accepted.run.result.diagnostic.as_deref() == Some(crate::agent_execution::WAITS_FOR_SLOT)
+        && let Ok(run) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_run(accepted.run.id)
+    {
+        accepted.run = run;
+    }
+    accepted
 }
 
 /// What an agent's provider can do with a prompt now.
@@ -1074,7 +1093,18 @@ fn start_with_interrupt(
     {
         announce(host, &registry);
     }
-    let (agent, run, queued, behind, dispatched_head, blocked, held, goes_on_in, resumes, cut_off) = {
+    let (
+        agent,
+        mut run,
+        queued,
+        behind,
+        dispatched_head,
+        blocked,
+        held,
+        goes_on_in,
+        resumes,
+        cut_off,
+    ) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let behind = store.run_ahead_of(id)?;
         let dispatched_head = match behind {
@@ -1116,9 +1146,17 @@ fn start_with_interrupt(
             )),
         };
     }
-    if behind.is_some() {
+    if let Some(ahead) = behind {
         let target = if let Some(head) = dispatched_head {
             Some(FollowUpInterrupt::Run(head))
+        } else if interrupt
+            && registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agent_run_waits_for_slot(ahead)?
+        {
+            // Neither can run yet, so nothing is stopped for them.
+            None
         } else if interrupt {
             // An unsent run ahead of one that interrupts is the agent's first
             // task, one that goes on past a usage limit, or a later one that
@@ -1176,16 +1214,30 @@ fn start_with_interrupt(
     if resumes && host.execution().reopening_waits(agent.id, id, now()) {
         return Ok((Start::Queued { behind: None }, None));
     }
+    // Before its conversation is opened again, which can fail.
+    if cut_off && let Some(HostedSession::Chat(session)) = &agent.session {
+        count_cut_turn(host, &registry, id, session);
+    }
+    let provider = provider(host, &registry, &agent, interrupt)?;
+    // One accepted without an agent slot takes one here, before anything of it
+    // starts or anything is stopped for it. The courier asks again whenever a
+    // run ends, and every so often.
+    if !matches!(
+        provider,
+        Some(Provider::Busy(None | Some(FollowUpInterrupt::Nothing(_))))
+    ) {
+        let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if !store.take_agent_slot(id)? {
+            return Ok((Start::Queued { behind: None }, None));
+        }
+        run = store.agent_run(id)?;
+    }
     let current = |agent| Accepted {
         agent,
         run: run.clone(),
         created: true,
     };
-    // Before its conversation is opened again, which can fail.
-    if cut_off && let Some(HostedSession::Chat(session)) = &agent.session {
-        count_cut_turn(host, &registry, id, session);
-    }
-    match provider(host, &registry, &agent, interrupt)? {
+    match provider {
         Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
         None | Some(Provider::Ready) => {
             // One queued before the limit was reached is refused as one sent
@@ -1247,8 +1299,9 @@ fn start_with_interrupt(
 /// Called by the mailbox courier whenever a conversation or a run changes,
 /// outside any client request, so it takes the upgrade barrier itself, one
 /// prompt at a time, except one `defers` holds back for now. Returns whether
-/// one failed to start, so the courier tries again later rather than waiting
-/// for the next edge.
+/// one failed to start or waits for an agent slot, so the courier tries again
+/// later rather than only at the next edge: a person can raise the limit, which
+/// changes no run.
 pub(super) fn start_queued(
     host: &SharedHost,
     mut defers: impl FnMut(&Accepted) -> bool,
@@ -1257,7 +1310,7 @@ pub(super) fn start_queued(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .queued_agent_runs()?;
-    let mut failed = false;
+    let mut again = false;
     for accepted in queued {
         if defers(&accepted) {
             continue;
@@ -1265,12 +1318,21 @@ pub(super) fn start_queued(
         let Some(started) = mailbox::with_control(host, || start(host, &accepted)) else {
             break;
         };
-        if let Err(error) = started {
-            tracing::warn!(%error, run = %accepted.run.id, "cannot start a queued agent prompt");
-            failed = true;
+        match started {
+            Ok(Start::Queued { behind: None }) => {
+                again |= registry(host)?
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .agent_run_waits_for_slot(accepted.run.id)?;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, run = %accepted.run.id, "cannot start a queued agent prompt");
+                again = true;
+            }
         }
     }
-    Ok(failed)
+    Ok(again)
 }
 
 /// Whether the courier tries again to open the conversation of `agent` for
@@ -4415,12 +4477,29 @@ fn control(
         }
         forgone.any()
     };
+    // Prompts that wait for an agent slot wait before their agent's
+    // conversation is opened again, so there may be no provider yet.
+    let waits_for_slot = matches!(command, Control::Interrupt { .. }) && {
+        let registry = registry(host)?;
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        match store.unfinished_agent_runs(id)?.first() {
+            Some(head) => store.agent_run_waits_for_slot(head.id)?,
+            None => false,
+        }
+    };
+    // Why the turn of a provider that still runs can't be stopped.
+    let mut unreachable = None;
     // With no provider live to interrupt, the interrupt still withdraws
-    // what the owner queued behind the run it ended.
+    // what the owner queued.
     let (agent, run, handle) = match answerable_provider(host, authority, id) {
         Ok((agent, run, handle)) => (agent, run, Some(handle)),
         Err(_) if forgone => {
             let (agent, run) = status(host, authority, id)?;
+            (agent, run, None)
+        }
+        Err(error) if waits_for_slot => {
+            let (agent, run) = status(host, authority, id)?;
+            unreachable = (!has_no_process(host, &agent)?).then_some(error);
             (agent, run, None)
         }
         Err(error) => return Err(error),
@@ -4582,7 +4661,11 @@ fn control(
                     stop_remaining_subagents(agent.spec.provider, handle, WAITING_CANCELLED)
                         .map_err(stopped)?;
                 }
-                (None, _) => {}
+                (None, _) => {
+                    if let Some(error) = unreachable {
+                        return Err(stopped(error));
+                    }
+                }
             }
             None
         }
@@ -4920,7 +5003,13 @@ fn console(
                 .unwrap_or_else(|p| p.into_inner())
                 .claim_agent_interaction(id, Some(accepted.run.id))?;
             super::unfinished::wrote(host, terminal.id, Who::Person, stops);
-            dispatch_accepted(host, accepted.clone())?;
+            // One that waits for an agent slot is the courier's to start, which
+            // may have begun to: a refused dispatch would call it unsent.
+            if accepted.run.result.diagnostic.as_deref()
+                != Some(crate::agent_execution::WAITS_FOR_SLOT)
+            {
+                dispatch_accepted(host, accepted.clone())?;
+            }
             Ok(Reply::Accepted(accepted))
         }
         ConsoleCommand::Interrupt {

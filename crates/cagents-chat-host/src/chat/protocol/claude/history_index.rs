@@ -107,6 +107,8 @@ pub(super) struct Gap {
     pub(super) at: u64,
     pub(super) damaged: usize,
     pub(super) oversized: usize,
+    /// The conversation goes further back than what was indexed.
+    pub(super) earlier: bool,
 }
 impl Link {
     pub(super) fn offset(&self) -> Option<u64> {
@@ -125,7 +127,7 @@ impl Gap {
         }
     }
     pub(super) fn is_empty(&self) -> bool {
-        self.damaged + self.oversized == 0
+        self.damaged + self.oversized == 0 && !self.earlier
     }
 }
 
@@ -151,7 +153,7 @@ impl PendingTail {
         gap_item(Gap {
             at: self.at,
             damaged: 1,
-            oversized: 0,
+            ..Gap::default()
         })
     }
 }
@@ -359,7 +361,7 @@ pub(super) enum HistoryUnavailable {
     /// an inaccessible or invalid location.
     Unconfirmed(super::super::SetupError),
     /// The transcript is there, but cagents cannot read it, for example
-    /// because it is too large to index. Claude Code may still resume from
+    /// because it is damaged. Claude Code may still resume from
     /// it.
     Unreadable(super::super::SetupError),
 }

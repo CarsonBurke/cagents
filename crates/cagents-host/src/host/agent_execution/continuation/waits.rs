@@ -543,6 +543,8 @@ impl Continuations {
             Some(false) => {}
             // Its owner waits for it, and learns from its answer.
             None if wait.run.is_some() => {}
+            // The person has already said to go on.
+            None if self.pressed(wait.lineage) => {}
             None if wait.phase == WaitPhase::Waiting => wait.phase = WaitPhase::Asking,
             None => {}
         }
@@ -1005,13 +1007,26 @@ fn arrived_in(
 /// `None` where its history doesn't tell.
 fn went_on(wait: &LimitWait, launch: &Launch, snapshot: Option<&Snapshot>) -> Option<bool> {
     let point = wait.point.as_ref()?;
-    if point.advanced_on_disk(launch) {
+    if snapshot.is_some_and(|snapshot| point.advanced_in(launch.provider, snapshot))
+        || point.advanced_on_disk(launch)
+    {
         return Some(true);
     }
-    let last = snapshot
-        .and_then(|snapshot| ResumePoint::capture(launch.provider, snapshot))
-        .or_else(|| ResumePoint::saved(launch))?;
-    Some(last != *point)
+    let live = snapshot.and_then(|snapshot| ResumePoint::capture(launch.provider, snapshot));
+    let from_disk = live.is_none();
+    if live.or_else(|| ResumePoint::saved(launch))? == *point {
+        return Some(false);
+    }
+    // Another turn is the last. That is a later one, unless the history lacks
+    // the turn the limit stopped: the provider may have refused its message
+    // before saving it, and then the last turn is an older one.
+    match point.is_saved(launch) {
+        Some(false) => None,
+        // It began no turn of its own, or it was found above: it was taken
+        // into one under way, and nothing tells whether that is the last.
+        Some(true) if from_disk => None,
+        _ => Some(true),
+    }
 }
 
 /// Whether what is known of the accounts now lets `wait` go on before what it
