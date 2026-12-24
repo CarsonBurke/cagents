@@ -2300,9 +2300,9 @@ pub(in crate::host) fn finish_exited_with_console(
         };
         let current = record.current_session();
         let put_away = current.terminal.is_none() && record.paired_terminal.is_none();
-        if !put_away && !record.owns_execution_console()
-            || !(record.handle().is_completed() || record.handle().lost_helper())
-        {
+        let ended = record.handle().is_completed() || record.handle().lost_helper();
+        let has_other_terminal = !put_away && !record.owns_execution_console();
+        if !ended || has_other_terminal {
             return Ok(None);
         }
         let alone = Session {

@@ -617,12 +617,13 @@ fn an_agent_whose_provider_ended_after_its_console_was_put_away_goes_on() {
     daemon.kill();
 
     let daemon = Daemon::start(&fixture.root, "two");
+    fixture.put_away(&daemon).unwrap();
     let agent = daemon.agent(fixture.agent);
+    assert!(agent.console.is_none());
     let Some(HostedSession::Chat(session)) = &agent.session else {
         panic!("the agent has no conversation: {agent:?}");
     };
-    assert!(session.terminal.is_some(), "its record names its console");
-    fixture.put_away(&daemon).unwrap();
+    assert!(session.terminal.is_some(), "its record names the console");
     let (_, handle) = daemon.chat(fixture.agent);
     let helper = handle.actor_identity().unwrap().record;
     stop_fixture_process(&helper.root);
