@@ -47,6 +47,7 @@ pub struct Status {
     pub connections: Vec<Connection>,
     /// Read only while the popover is open; `None` until then.
     pub network: Option<Network>,
+    pub devices: super::devices::Devices,
 }
 
 /// Read the status; the network too when `network`.
@@ -79,6 +80,7 @@ pub(crate) fn probe(network: bool) -> Status {
         unwritable,
         connections,
         network,
+        devices: super::devices::Devices::read(),
     }
 }
 
