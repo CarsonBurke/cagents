@@ -275,6 +275,14 @@ pub(super) fn look_after_exit(card: CardId, worker: Option<uuid::Uuid>) -> Task<
     })
 }
 
+/// Has `card` ask for its final screen again at `at`.
+fn ask_again(card: CardId, at: Instant) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep_until(at.into()).await;
+        Message::RetainedOutputDue(card)
+    })
+}
+
 /// Attaches to the final screen the daemon kept for an ended terminal, or
 /// `None` when it kept none. Attaching grants nothing: the daemon refuses
 /// input, resizing and scrolling for a terminal whose process has ended.
@@ -766,10 +774,13 @@ impl Cagents {
                 self.terminal_recovery
                     .retained_outputs
                     .insert(terminal, RetainedOutput::Missing { why, retry_at });
-                return cosmic::task::future(async move {
-                    tokio::time::sleep_until(retry_at.into()).await;
-                    Message::RetainedOutputDue(card)
-                });
+                // What still runs ends by itself, with nothing else happening
+                // in a pane left in view. A daemon out of reach is asked with
+                // the next sweep instead: asking may start one.
+                return match why {
+                    NoRetainedOutput::StillRunning => ask_again(card, retry_at),
+                    NoRetainedOutput::Unreachable => Task::none(),
+                };
             }
         };
         self.terminal_recovery
@@ -782,8 +793,16 @@ impl Cagents {
     /// Asks again for a final screen a card in view could not have. One out of
     /// view asks when it comes back.
     pub(super) fn retained_output_due(&mut self, card: CardId) -> Task<Message> {
-        if self.exposure(card) != Exposure::Visible {
+        // The strip's own visibility, as in a sweep: a card with nothing
+        // running has no exposure kept up to date.
+        if self.workspace.visibility(card) != Some(VisibilityClass::Visible)
+            && self.chrome_ui.workspace_switcher_preview != Some(card)
+        {
             return Task::none();
+        }
+        // The close may yet be called off.
+        if self.terminal_close_pending(card) {
+            return ask_again(card, Instant::now() + RETAINED_RETRY_INTERVAL);
         }
         self.attach_retained_outputs([card])
     }
@@ -1228,14 +1247,28 @@ mod tests {
             })
         ));
         let mut actions = cosmic::iced::runtime::task::into_stream(retry).expect("a retry");
-        let due = loop {
-            if let Some(cosmic::iced::runtime::Action::Output(cosmic::Action::App(message))) =
-                actions.next().await
-            {
-                break message;
+        let mut due = None;
+        while let Some(action) = actions.next().await {
+            if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                due = Some(message);
             }
-        };
-        assert!(matches!(due, Message::RetainedOutputDue(due) if due == card));
+        }
+        let due = due.expect("it asks again");
+        // The clock the pause is kept by isn't the paused one.
+        app.terminal_recovery.retained_outputs.insert(
+            terminal,
+            RetainedOutput::Missing {
+                why: NoRetainedOutput::StillRunning,
+                retry_at: Instant::now(),
+            },
+        );
+        drop(app.update(due));
+        assert_eq!(
+            app.terminal_recovery.retained_outputs.get(&terminal),
+            Some(&RetainedOutput::Attaching {
+                again: Some(NoRetainedOutput::StillRunning)
+            })
+        );
     }
 
     #[test]
