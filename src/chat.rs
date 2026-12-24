@@ -22,6 +22,7 @@ pub mod managed_permission;
 pub mod notification;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod omp_rpc;
+pub mod omp_task_result;
 pub mod permission_mode;
 #[cfg(any(test, feature = "ui", feature = "host", feature = "test-support"))]
 pub mod plan;
@@ -1726,6 +1727,12 @@ pub struct AgentAddress {
     pub address: String,
     /// The ID the conversation's snapshot lists the agent under.
     pub subagent: String,
+}
+
+/// The tool an Antigravity step ran. The ACP adapter shows its name, or the
+/// title Antigravity gives it, "Run send_message", where that came alone.
+pub fn antigravity_tool(name: &str) -> &str {
+    name.strip_prefix("Run ").unwrap_or(name)
 }
 
 /// The task a Codex agent was given, in words, as its agent path names it:
