@@ -525,13 +525,18 @@ fn an_agent_that_moved_to_another_account_keeps_a_console_through_a_killed_daemo
     };
     fixture.moves(&daemon);
     assert!(daemon.settled(fixture.agent).is_some());
-    fixture.goes_on(&daemon, 2);
     daemon.kill();
 
-    let daemon = Daemon::start(&fixture.root, "two");
+    // Killed right after the move, and again once it has worked there.
+    let mut daemon = Daemon::start(&fixture.root, "two");
+    for next in ["three", "four"] {
+        assert!(daemon.settled(fixture.agent).is_some());
+        fixture.one_console_runs();
+        fixture.goes_on(&daemon, 2);
+        daemon.kill();
+        daemon = Daemon::start(&fixture.root, next);
+    }
     assert!(daemon.settled(fixture.agent).is_some());
-    fixture.one_console_runs();
-    fixture.goes_on(&daemon, 2);
     fixture.close(daemon);
 }
 
