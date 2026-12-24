@@ -635,6 +635,7 @@ impl Draft {
             value.fill(&automation.definition);
         }
         value.preselect_account();
+        value.reveal_hidden_settings();
         value.refresh_timezone_matches();
         value.baseline = Some(value.values());
         value
@@ -649,8 +650,6 @@ impl Draft {
             definition.agent.reasoning_effort.as_deref(),
         );
         self.permission = definition.agent.permission_mode.clone().unwrap_or_default();
-        self.advanced = (!self.permission.is_empty() && !definition.when.answers_prompts())
-            || definition.precheck.is_some();
         self.provider = provider_index(definition.agent.provider).unwrap_or_default();
         self.account = self
             .accounts
@@ -737,6 +736,7 @@ impl Draft {
         self.provider = index;
         self.preselect_account();
         self.choose_model(ModelChoice::Default, models);
+        self.reveal_hidden_settings();
         self.baseline = Some(self.values());
     }
 
@@ -828,6 +828,7 @@ impl Draft {
         let target = targets.first()?.target.clone();
         draft.fill(&builtin::default(key, target)?);
         draft.preselect_account();
+        draft.reveal_hidden_settings();
         draft.baseline = Some(draft.values());
         Some(draft)
     }
@@ -863,6 +864,7 @@ impl Draft {
             self.reuse_minutes = minutes;
         }
         self.preselect_account();
+        self.reveal_hidden_settings();
         true
     }
 
@@ -899,13 +901,9 @@ impl Draft {
             .then(|| timezone_matches(query, 6));
     }
 
-    /// Unless the reader picked one, the account is the target's default for
-    /// the provider, as a new conversation there would use, or the provider's
-    /// only account.
-    fn preselect_account(&mut self) {
-        if self.account_chosen {
-            return;
-        }
+    /// The account a new conversation in the target would use: its default
+    /// for the provider, or else the provider's only one.
+    fn default_account(&self) -> Option<usize> {
         let provider = provider(self.provider);
         let default = self
             .target
@@ -917,11 +915,50 @@ impl Draft {
             .enumerate()
             .filter(|(_, account)| account.provider == provider);
         let only = candidates.clone().nth(1).is_none();
-        self.account = candidates
+        candidates
             .clone()
             .find(|(_, account)| Some(&account.id) == default)
             .or_else(|| candidates.next().filter(|_| only))
-            .map(|(index, _)| index);
+            .map(|(index, _)| index)
+    }
+
+    /// Unless the reader picked one, the account is the default one.
+    fn preselect_account(&mut self) {
+        if !self.account_chosen {
+            self.account = self.default_account();
+        }
+    }
+
+    /// Whether it can't be saved until something under "Show more settings"
+    /// is chosen.
+    fn needs_hidden_choice(&self) -> bool {
+        self.account.is_none()
+            || (self.answers_prompts()
+                && crate::automations::prompts::read_only_mode(provider(self.provider)).is_none())
+    }
+
+    /// Opens "Show more settings" when something there was chosen, so that it
+    /// is seen, or has to be. The name of a saved automation is in the trail.
+    fn reveal_hidden_settings(&mut self) {
+        self.advanced = self.needs_hidden_choice()
+            || self.provider != 0
+            || self.account != self.default_account()
+            || !self.launch.model.is_empty()
+            || self.launch.effort.is_some()
+            || (!self.permission.is_empty() && !self.answers_prompts())
+            || self.precheck
+            || self.reuse
+            || self.visibility != Visibility::default();
+    }
+
+    /// Whether a refusal to save is about something under "Show more
+    /// settings": a model's effort, or anything once what, when and where are
+    /// filled in.
+    fn refused_for_hidden_setting(&self, models: &Models) -> bool {
+        self.launch.check(provider(self.provider), models).is_err()
+            || (!self.prompt.text().trim().is_empty()
+                && self.target.is_some()
+                && (self.trigger != 0 || self.schedule().is_ok()))
     }
 
     #[cfg(test)]
@@ -3267,7 +3304,10 @@ impl State {
                         draft.account_chosen = false;
                         draft.preselect_account();
                         draft.choose_model(ModelChoice::Default, &self.models);
+                        // Its agent was changed for it, which is to be seen.
+                        draft.advanced = true;
                     }
+                    draft.advanced |= draft.needs_hidden_choice();
                 }
             }
             Action::Scope(index) => {
@@ -3331,7 +3371,14 @@ impl State {
                             };
                             return self.request(Pending::Save, request);
                         }
-                        Err(error) => self.set_error(error, true),
+                        Err(error) => {
+                            if draft.refused_for_hidden_setting(&self.models)
+                                && let Some(draft) = &mut self.draft
+                            {
+                                draft.advanced = true;
+                            }
+                            self.set_error(error, true);
+                        }
                     }
                 }
             }
@@ -3393,6 +3440,7 @@ impl State {
                 {
                     draft.target = Some(index);
                     draft.preselect_account();
+                    draft.advanced |= draft.needs_hidden_choice();
                 }
             }
             Action::Schedule(index) if index < SCHEDULES.len() => {
@@ -4025,7 +4073,6 @@ impl State {
                 &self.models,
                 &self.turned_off,
                 self.error.as_deref(),
-                width,
             ));
         } else {
             if self.run.is_none() {

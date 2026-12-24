@@ -1316,20 +1316,23 @@ showing that session. Closing a window leaves its processes running.
 ## Scheduled automations
 
 Open **Automations** from the clock button in the sidebar footer. Say what the
-agent should do, then when: every hour, day, weekday or week, or a cron
-expression. A time can be typed as `9`, `9:30`, `21:30` or `9:30 pm`. The
-timezone starts as the system's, and typing a city or region searches the known
-ones. The form shows when the schedule as entered runs next, in its timezone
-and, if that differs, in yours. Left empty, the name is made from how the
-instructions begin.
+agent should do, when, and in which project or worktree. It can start every
+hour, day, weekday or week, or on a cron expression. A time can be typed as `9`,
+`9:30`, `21:30` or `9:30 pm`. The timezone starts as the system's, and typing a
+city or region searches the known ones. The form shows when the schedule as
+entered runs next, in its timezone and, if that differs, in yours.
 
-Under **Where**, choose the project or worktree, the agent, its account, model
-and effort. The account starts as the one a new chat there would use, and
-follows the agent and project until you pick another. **Show more settings** has
-the permissions and a command to run first. New automations are paused. **Enable…** and **Run now…** show the
-exact saved launch settings before confirmation; changing those settings or the
-schedule pauses future runs until you confirm again. Renaming preserves the
-existing execution settings.
+**Show more settings** has the agent, its account, model, effort and
+permissions, the name, how runs are started and shown, and a command to run
+first. The account starts as the one a new chat there would use, and follows the
+agent and project until you pick another. Left empty, the name is made from how
+the instructions begin. It opens by itself when something in it was chosen or
+still has to be.
+
+New automations are paused. **Enable…** and **Run now…** show the exact saved
+launch settings before confirmation; changing those settings or the schedule
+pauses future runs until you confirm again. Renaming preserves the existing
+execution settings.
 
 ### Where an automation's runs appear
 

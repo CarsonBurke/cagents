@@ -2940,6 +2940,67 @@ fn the_form_asks_what_then_when_then_where() {
     }
 }
 
+/// A new automation asks for what, when and where; the rest has its defaults
+/// and waits under "Show more settings".
+#[test]
+fn a_new_automation_shows_what_when_and_where_first() {
+    let mut state = State::default();
+    state.set_choices(
+        vec![TargetChoice {
+            label: "Fixture".into(),
+            target: automation().definition.agent.target,
+            defaults: BTreeMap::new(),
+        }],
+        vec![AccountChoice {
+            label: "Claude".into(),
+            provider: Provider::Claude,
+            id: crate::account::Account::system(Provider::Claude).id(),
+        }],
+        Models::default(),
+    );
+    state.update(Action::New);
+    let hidden = ["Agent", "Account", "Name", "Continue in the same chat"];
+    let shown = |state: &State, label: &str| {
+        Outline::of(state, 1200.0, 2400.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text == label)
+    };
+    for label in hidden {
+        assert!(!shown(&state, label), "{label}");
+    }
+
+    state.update(Action::ToggleAdvanced);
+    for label in hidden {
+        assert!(shown(&state, label), "{label}");
+    }
+}
+
+/// A choice under "Show more settings" is open when the automation is edited,
+/// and so is one that has to be made before it can be saved.
+#[test]
+fn more_settings_open_for_what_was_chosen_or_is_missing() {
+    let open = |state: &State| state.draft.as_ref().unwrap().advanced;
+    let (state, _) = editing(Some("luna"), None);
+    assert!(open(&state));
+
+    // No account for the first provider: it has to be chosen.
+    let (mut state, _) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.update(Action::New);
+    assert!(open(&state));
+
+    // What is refused is under it.
+    state.update(Action::Provider(1));
+    state.update(Action::ToggleAdvanced);
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Insert('x'),
+    )));
+    state.update(Action::Field(Field::Name, "x".repeat(4096)));
+    assert!(state.update(Action::Save).is_none());
+    assert!(open(&state));
+}
+
 #[test]
 fn editing_visibility_tracks_unsaved_changes_and_saves_the_selected_mode() {
     for (saved, show, expected) in [
