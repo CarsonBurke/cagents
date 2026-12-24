@@ -793,6 +793,11 @@ vec![settings_group("", "", fields),            settings_group(
                 .filter(|(_, choices)| !choices.is_empty())
                 .map(|(provider, choices)| default_account_choice(*provider, choices))
                 .collect();
+            let explanation = if settings.is_empty() {
+                ""
+            } else {
+                "Automatic picks by what each account has left, and moves to another when one runs out. An account you choose comes first, and others stand in only while it is out. A project can choose its own, and keeps to it."
+            };
             settings.push(
                 setting_field(
                     "All accounts",
@@ -824,7 +829,7 @@ vec![settings_group("", "", fields),            settings_group(
             vec![
                 settings_group(
                     "New chats use",
-                    "Automatic picks by what each account has left, and moves to another when one runs out. An account you choose comes first, and others stand in only while it is out. A project can choose its own.",
+                    explanation,
                     settings,
                 )
                 .keywords("default accounts"),

@@ -137,7 +137,7 @@ pub(super) struct NewChatScope {
     /// `None` until one is chosen, where the project it was for isn't here.
     pub(super) project: Option<String>,
     /// `None` where there is nothing to choose: over the window, and while
-    /// this computer is the only one.
+    /// this computer is the only one and the status bar can connect others.
     pub(super) device: Option<String>,
     /// Whether the choices also offer a folder or a device not listed yet.
     pub(super) adds: bool,
@@ -246,10 +246,20 @@ impl Cagents {
         let device = current_device();
         // Over the window it is only written: the project is all it asks.
         let in_box = self.quick_chat.card(runtime.target.card).is_some();
+        // Naming the only computer there is says nothing. It stays where the
+        // status bar's device menu isn't there to connect another from, and
+        // while its choice is open, which reads the devices again.
+        let names_device = !in_box
+            && (device != "local"
+                || self.device_ui.devices.len() > 1
+                || !self.settings.show_status_bar
+                || runtime
+                    .scope_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.kind == ScopeKind::Device));
         Some(NewChatScope {
             project,
-            device: (!in_box && self.device_ui.devices.len() > 1)
-                .then(|| device_ui::device_label(device).to_owned()),
+            device: names_device.then(|| device_ui::device_label(device).to_owned()),
             adds: !in_box,
             local: device == "local",
             rows: runtime

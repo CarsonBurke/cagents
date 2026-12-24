@@ -208,21 +208,48 @@ fn a_project_is_shown_by_its_folder_not_its_git_directory() {
 
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     // Git lists a bare repository itself as its first worktree.
-    for (key, folder, listed) in [
-        ("/src/acme-api/.git", "/src/acme-api", false),
-        ("/src/acme-api/.git", "/src/acme-api", true),
-        ("/src/mirror.git", "/src/mirror.git", false),
-        ("/src/mirror.git", "/src/mirror.git", true),
+    // A search for the other worktree leaves the folder's row out.
+    let fix = || worktree("/src/acme-api-fix", "fix", 0);
+    let main = |folder| worktree(folder, "main", 0);
+    for (key, folder, worktrees, query, listed) in [
+        (
+            "/src/acme-api/.git",
+            "/src/acme-api",
+            vec![fix()],
+            "",
+            false,
+        ),
+        (
+            "/src/acme-api/.git",
+            "/src/acme-api",
+            vec![main("/src/acme-api"), fix()],
+            "",
+            true,
+        ),
+        (
+            "/src/acme-api/.git",
+            "/src/acme-api",
+            vec![main("/src/acme-api"), fix()],
+            "api-fix",
+            false,
+        ),
+        ("/src/mirror.git", "/src/mirror.git", vec![], "", false),
+        (
+            "/src/mirror.git",
+            "/src/mirror.git",
+            vec![main("/src/mirror.git"), fix()],
+            "",
+            true,
+        ),
     ] {
-        let mut worktrees = vec![worktree("/src/acme-api-fix", "fix", 0)];
-        if listed {
-            worktrees.insert(0, worktree(folder, "main", 0));
-        }
         let mut entity = project("acme-api", worktrees);
         entity.repository = key.into();
         assert_eq!(entity.folder(), std::path::Path::new(folder));
         let projects = [entity];
-        let state = State::default();
+        let state = State {
+            entries: list(&projects, query, PullRequestFilter::Any),
+            ..State::default()
+        };
         let view = View {
             state: &state,
             projects: &projects,

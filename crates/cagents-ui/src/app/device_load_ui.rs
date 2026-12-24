@@ -189,7 +189,7 @@ impl Gauge {
 /// [`WARNING_PERCENT`], where it became one.
 const CALM_PERCENT: u8 = WARNING_PERCENT - 5;
 /// The narrowest window whose bar always shows every figure. In a narrower
-/// one only a high figure is shown; the device popup always has them all.
+/// one only a high figure is shown; the device popup has them all then.
 const ALL_GAUGES_WIDTH: f32 = 1200.0;
 
 const GAUGE_LABELS: [&str; 3] = ["CPU", "RAM", "Disk"];
