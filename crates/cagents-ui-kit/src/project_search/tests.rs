@@ -159,7 +159,7 @@ fn reports_exact_count_byte_and_per_file_limits() {
             true,
         ),
     ] {
-        let (summary, matches) = run(root, "x", options, limits);
+        let (summary, matches) = run(root, "x", options.clone(), limits);
         assert_eq!(summary.truncated, truncated);
         assert_eq!(matches.len(), count);
         if limits.matches_per_file == 1 {
