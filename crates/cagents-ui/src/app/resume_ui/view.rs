@@ -440,6 +440,7 @@ impl Cagents {
             .filter_map(|&index| state.rows.get(index))
             .map(|row| {
                 widget::button::custom(self.resume_row_content(row, now))
+                    .id(widget::Id::new(format!("start.resume.{}", row.card)))
                     .name(format!("Resume {}", row.title))
                     .class(sidebar::navigation_row_style(false))
                     .padding(0)
