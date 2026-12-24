@@ -2134,11 +2134,12 @@ fn run_details_preserve_distinct_diagnostics_and_result_text_even_when_it_matche
         ..Default::default()
     };
     // The result is Markdown, whose text the outline doesn't hold: it takes a
-    // place of its own even where it repeats the summary.
-    let height = |state: &State| Outline::of(state, 900.0, 700.0).scrollables[0].1.height;
-    let without = height(&state);
+    // place of its own, above what else went wrong, even where it repeats the
+    // summary.
+    let below = |state: &State| Outline::of(state, 900.0, 700.0).text(extra).y;
+    let without = below(&state);
     state.run_result.show(summary);
-    assert!(height(&state) > without);
+    assert!(below(&state) > without);
     for width in [360.0, 900.0] {
         let outline = Outline::of(&state, width, 700.0);
         let messages: Vec<_> = outline
