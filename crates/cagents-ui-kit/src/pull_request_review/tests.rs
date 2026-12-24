@@ -2606,6 +2606,64 @@ fn directory_marks_tally_their_files() {
     assert_eq!(state.progress_label(), "1 of 3 viewed");
 }
 
+/// A file that changed after it was marked viewed says so until it is marked
+/// again, on whichever page of marks GitHub lists it.
+#[test]
+fn a_file_changed_since_it_was_viewed_says_so_until_marked_again() {
+    let changed = |name| crate::github::PullRequestFile {
+        viewer_viewed_state: FileViewedState::Dismissed,
+        ..remote_file(name, false)
+    };
+    let (mut state, _) = state();
+    open_with(
+        &mut state,
+        loaded(
+            ["a.rs", "b.rs", "c.rs"]
+                .map(|name| entry(name, ChangeKind::Modified))
+                .into(),
+            vec![
+                remote_file("a.rs", true),
+                changed("b.rs"),
+                remote_file("c.rs", false),
+            ],
+        ),
+    );
+    let marked = |state: &State| {
+        crate::ui_controls::accessibility_probe::control_bounds(
+            state.file_scrollable(false, 600.0, None),
+            320.0,
+        )
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name.contains("changed since"))
+        .collect::<Vec<_>>()
+    };
+    let one = Some("1 file changed since you viewed it".to_owned());
+    assert_eq!(state.updated_notice(), one);
+    assert_eq!(marked(&state), ["Review b.rs, changed since you viewed it"]);
+
+    // Refused, it is still to be looked at again.
+    for (outcome, notice) in [
+        (ViewedOutcome::NotApplied("GitHub refused.".into()), one),
+        (ViewedOutcome::Applied, None),
+    ] {
+        drop(state.update(Action::ToggleViewed(path("b.rs"))));
+        assert_eq!(state.updated_notice(), None);
+        assert!(marked(&state).is_empty());
+        let answer = viewed_answer(&state, vec![(path("b.rs"), true, outcome)]);
+        drop(state.update(answer));
+        assert_eq!(state.updated_notice(), notice);
+    }
+    drop(state.update(Action::ToggleViewed(path("b.rs"))));
+    assert_eq!(state.updated_notice(), None, "taken back by hand");
+
+    state.read_updated(&[changed("b.rs"), changed("c.rs")]);
+    assert_eq!(
+        state.updated_notice().as_deref(),
+        Some("2 files changed since you viewed them")
+    );
+}
+
 #[test]
 fn a_viewed_mark_says_what_it_is_of_and_how_much_of_it_was_viewed() {
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};

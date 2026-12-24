@@ -202,6 +202,7 @@ impl State {
                         file.sync = ViewedSync::Settled;
                     }
                 }
+                self.read_updated(&page.files);
                 // A successful page read settles the stale marks for its
                 // cursor even if GitHub no longer lists some of their paths.
                 self.pages.revalidate.retain(|_, origin| *origin != cursor);
