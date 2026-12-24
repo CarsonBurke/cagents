@@ -3880,6 +3880,24 @@ fn a_run_refused_before_it_began_moves_too() {
     assert_eq!(agent.chat.prompts().len(), 3);
 }
 
+/// The limit shows before the run is recorded as held. A look in between must
+/// not take the stop for one that nothing is left of.
+#[test]
+fn a_refused_run_that_is_yet_to_be_held_is_waited_for() {
+    if isolated("host::agent_execution::continuation::tests::a_refused_run_that_is_yet_to_be_held_is_waited_for").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent.chat.hold(true);
+    let run = agent.submit("USAGE_LIMIT_BEFORE_TURN");
+    eventually("the run being held", || agent.is_held(run));
+    let (host, chat) = (&agent.chat.host, agent.chat.chat.id);
+    let handle = host.chat_presentation().handle(chat).unwrap();
+    let stop = Stop::new(Turn::of(host, chat).unwrap(), handle.finished_at().unwrap());
+    let judged = Continuations::default().judge(host, chat, stop, None, now());
+    assert!(matches!(judged, Ok(Verdict::Wait(_))));
+}
+
 #[test]
 fn a_held_run_ends_when_it_is_too_old_to_start_by_itself() {
     if isolated("host::agent_execution::continuation::tests::a_held_run_ends_when_it_is_too_old_to_start_by_itself").is_some() {

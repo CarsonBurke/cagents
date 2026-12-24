@@ -716,14 +716,6 @@ impl Continuations {
                 Verdict::Leave
             });
         }
-        // A run it refused is sent its own prompt, and one refused as it was
-        // asked to go on still has what it was to go on with.
-        if run.is_none()
-            && refused_before_it_began(handle.failure().as_deref())
-            && !self.asked_lately(lineage_of(host, chat)?, now)
-        {
-            return Ok(Verdict::Leave);
-        }
         let session = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             let Some(record) = state.chats.get(&chat) else {
@@ -766,6 +758,15 @@ impl Continuations {
                     return Ok(Verdict::Leave);
                 }
             }
+        }
+        // Only now is it sure that no run is about to be held for this stop. A
+        // run the provider refused is sent its own prompt, and one refused as
+        // it was asked to go on still has what it was to go on with.
+        if run.is_none()
+            && refused_before_it_began(handle.failure().as_deref())
+            && !self.asked_lately(lineage_of(host, chat)?, now)
+        {
+            return Ok(Verdict::Leave);
         }
         if !handle.stops_schedule()
             && handle
