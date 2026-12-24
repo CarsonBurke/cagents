@@ -3446,6 +3446,60 @@ done
         assert_eq!(start.account.id(), other.id());
     }
 
+    /// Each use of an API key is billed, so work that every plan has run out
+    /// for waits for the first plan to be back. The key can be the system's own
+    /// sign-in, which nobody added to the accounts.
+    #[test]
+    fn work_at_a_limit_never_goes_on_under_an_api_key() {
+        if isolated("work_at_a_limit_never_goes_on_under_an_api_key").is_none() {
+            return;
+        }
+        let (host, ..) = fixture();
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        let key = Account::system(Accounts::PROVIDER);
+        accounts.edit(|registry| registry.set_automatic(Accounts::PROVIDER));
+        for account in [default, other] {
+            accounts.keep(account, UsageStatus::Limited, 1.0);
+        }
+        let left = BTreeSet::from([default.id()]);
+        let on = |unattended| {
+            let work = Work::GoOn {
+                provider: Accounts::PROVIDER,
+                left: &left,
+                model: None,
+                reasoning_effort: None,
+            };
+            take(&host, &work, unattended).map(|taken| taken.account.id())
+        };
+        for read_at in [accounts.now - 9 * 3_600_000, accounts.now] {
+            // What a probe makes of a login that is no plan's.
+            let entry = Entry {
+                identity: Some(Default::default()),
+                snapshot: UsageSnapshot::state(UsageStatus::Unavailable, "", read_at),
+                inventory_observed_at: None,
+            };
+            let cache = Cache::installation().unwrap();
+            cache.store_account(&key, entry).unwrap();
+            for unattended in [false, true] {
+                assert!(on(unattended).is_err(), "{read_at} {unattended}");
+            }
+        }
+        let selection = AccountSelection::current(&host).unwrap();
+        assert!(
+            selection
+                .of(Accounts::PROVIDER)
+                .any(|account| account == key)
+        );
+        assert!(selection.back(other, None, None).is_some());
+        assert_eq!(selection.back(&key, None, None), None);
+
+        accounts.keep(other, UsageStatus::Ok, 0.5);
+        for unattended in [false, true] {
+            assert_eq!(on(unattended), Ok(other.id()));
+        }
+    }
+
     /// Two accounts that refused work, and can't be read since, don't hand an
     /// agent back and forth on what each showed before, also after the daemon
     /// restarts.
