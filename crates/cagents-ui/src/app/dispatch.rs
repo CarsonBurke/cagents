@@ -3360,7 +3360,8 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([inspection, confirmation, reattach, rejoin, panes])
+                let release = self.check_device_release();
+                Task::batch([inspection, confirmation, reattach, rejoin, panes, release])
             }
             Message::AcknowledgeSessionRecovery => {
                 if let Some(health) = &mut self.save_health {
