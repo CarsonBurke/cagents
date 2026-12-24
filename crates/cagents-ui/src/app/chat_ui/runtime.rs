@@ -835,15 +835,7 @@ impl Runtime {
         };
         let mut composer = text_editor::Content::with_text(&combined);
         // The caret lands where revising the message continues from.
-        let last = text.lines().next_back().unwrap_or_default();
-        composer.move_to(text_editor::Cursor {
-            position: text_editor::Position {
-                line: text.lines().count().saturating_sub(1),
-                // A column counts bytes of its line.
-                column: last.len(),
-            },
-            selection: None,
-        });
+        pending_admission::move_caret_to(&mut composer, text.len());
         if keep_selection && !draft_empty {
             let unsent = self.unsent_composer();
             let flat = unsent.flat();
@@ -1034,15 +1026,8 @@ impl Runtime {
                     draft.insert(end, '\n');
                 }
             }
-            let before_caret = &draft[..end];
             let mut composer = text_editor::Content::with_text(&draft);
-            composer.move_to(text_editor::Cursor {
-                position: text_editor::Position {
-                    line: before_caret.bytes().filter(|byte| *byte == b'\n').count(),
-                    column: before_caret.rsplit('\n').next().unwrap_or_default().len(),
-                },
-                selection: None,
-            });
+            pending_admission::move_caret_to(&mut composer, end);
             let unsent = self.unsent_composer();
             let flat = unsent.flat();
             pending_admission::keep_selection_after_insert(
@@ -1575,15 +1560,8 @@ impl Runtime {
             .unwrap_or_default();
         batch.prefix = draft[..caret].to_owned();
         batch.prefix_files = files[..last_file].to_vec();
-        let before_caret = &draft[..caret];
         let mut composer = text_editor::Content::with_text(&draft);
-        composer.move_to(text_editor::Cursor {
-            position: text_editor::Position {
-                line: before_caret.bytes().filter(|byte| *byte == b'\n').count(),
-                column: before_caret.rsplit('\n').next().unwrap_or_default().len(),
-            },
-            selection: None,
-        });
+        pending_admission::move_caret_to(&mut composer, caret);
         self.insert_in_draft(composer, bytes, attachment_draft::Side::After);
         self.end_history_walk();
         self.replace_attachments(files);

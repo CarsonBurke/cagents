@@ -254,3 +254,13 @@ whole window, which said nothing about which. `iced_runtime` carries it in
 `user_interface::State`, the shell names it in its warning about repeated
 invalidation, and the application's UI trace counts relayouts by it. Remove this
 when the pinned dependency reports the same.
+
+## Selecting text over several lines
+
+`Paragraph::hit_test` answers with a byte of the whole text; the pinned
+renderer answered with a byte of the line hit, so pressing a later line of a
+selectable `Text` selected on the first, and panicked where that byte fell
+inside a character. `Text` also asks `Paragraph::highlight` for each selected
+line instead of the first alone. Covered by
+`plain_text_is_selected_on_the_line_that_was_pressed` in cagents-ui-kit.
+Remove both when upstream selects across lines.
