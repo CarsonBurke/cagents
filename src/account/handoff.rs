@@ -216,7 +216,7 @@ fn read_transcript(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// How much of `bytes` the open file already holds, or None if it diverges.
-/// A pending archive may accept an exact copy that the target has extended.
+/// An archive accepts an exact copy that the target has extended.
 fn existing_prefix(
     file: &mut fs::File,
     bytes: &[u8],
@@ -303,7 +303,7 @@ fn stage_transcript(source: PathBuf, destination: PathBuf, staging: Staging) -> 
     };
     Ok(Staged {
         source,
-        // A complete destination on a pending retry may hold newer work.
+        // A complete destination of an archive may hold newer work.
         // If it changes format before commit, never recreate an older copy.
         verification_reader: (complete && accept_extension)
             .then_some(read_transcript as TranscriptReader),

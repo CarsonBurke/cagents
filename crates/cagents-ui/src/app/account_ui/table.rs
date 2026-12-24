@@ -108,9 +108,6 @@ impl Table {
         if self.confirm_remove.as_ref().is_some_and(|id| !exists(id)) {
             self.confirm_remove = None;
         }
-        if self.confirm_copy_to.as_ref().is_some_and(|id| !exists(id)) {
-            self.confirm_copy_to = None;
-        }
         if self.rename.as_ref().is_some_and(|(id, _)| !exists(id)) {
             self.rename = None;
         }

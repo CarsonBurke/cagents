@@ -1413,12 +1413,18 @@ fn saved_chats<'a>(state: &'a State, account: &'a AccountState) -> Element<'a, M
         )),
         choice("Leave them with it".into(), None),
     ];
-    rows.extend(choices.into_iter().map(|target| {
+    rows.extend(choices.iter().map(|target| {
         choice(
             format!("Copy to {}", state.referred_name(target)),
             Some(target.id.clone()),
         )
     }));
+    if let Some(target) = choices.iter().find(|target| Some(&target.id) == chosen) {
+        rows.push(caption(format!(
+            "Close the chats and terminals that use {} first.",
+            state.referred_name(target)
+        )));
+    }
     widget::column::with_children(rows)
         .spacing(space::XXS)
         .into()
@@ -1435,6 +1441,13 @@ pub(super) fn menu<'a>(
     let id = &account.id;
     let content: Element<'a, Message> = if state.table.confirm_remove.as_ref() == Some(id) {
         let forget = account.account.can_forget();
+        // The account chosen for the chats may have gone meanwhile. Leaving
+        // them instead is for the person to choose.
+        let settled = state.table.confirm_copy_to.as_ref().is_none_or(|chosen| {
+            state
+                .copy_targets(account)
+                .any(|target| target.id == *chosen)
+        });
         let question = widget::column::with_children(vec![
             design::body(if forget {
                 format!("Forget {}?", state.display_name(account))
@@ -1474,7 +1487,7 @@ pub(super) fn menu<'a>(
                 })
                     .id(forget_confirm_id(id))
                     .on_press_maybe(
-                        (forget || state.table.confirm_chats != SavedChats::Counting)
+                        (forget || (settled && state.table.confirm_chats != SavedChats::Counting))
                             .then(|| action(Action::RemoveConfirm(id.clone()))),
                     )
                     .into(),

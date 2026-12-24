@@ -1329,17 +1329,26 @@ fn removal_menus_say_what_stays_and_send_the_confirmation() {
     let linked = Account::linked(Provider::Codex, linked_key, linked_home).id();
     let mut renderer = crate::app::tests::headless_renderer();
     for width in [700.0, 320.0] {
-        for (id, forget, enabled) in [
-            (managed.clone(), false, false),
-            (managed.clone(), false, true),
-            (linked.clone(), true, true),
-        ] {
+        let gone = Account::linked(Provider::Codex, uuid::Uuid::new_v4(), "/gone".into()).id();
+        for (id, forget, chats, copy_to, enabled) in [
             // Removing one waits until its chats are counted.
-            app.account_ui.table.confirm_chats = if enabled {
-                SavedChats::Counted(12)
-            } else {
-                SavedChats::Counting
-            };
+            (&managed, false, SavedChats::Counting, None, false),
+            (&managed, false, SavedChats::Counted(12), None, true),
+            (
+                &managed,
+                false,
+                SavedChats::Counted(12),
+                Some(&linked),
+                true,
+            ),
+            // Its chats aren't left behind because their new place is gone.
+            (&managed, false, SavedChats::Counted(12), Some(&gone), false),
+            (&linked, true, SavedChats::Counted(12), None, true),
+        ] {
+            let id = id.clone();
+            app.account_ui.table.confirm_chats = chats;
+            app.account_ui.table.confirm_copy_to = copy_to.cloned();
+            app.account_ui.table.forget_missing(|id| *id != gone);
             app.account_ui.table.confirm_remove = Some(id.clone());
             app.account_ui.table.confirm_in_use = 1;
             let account = app.account_ui.account(&id).unwrap();
@@ -1403,7 +1412,7 @@ fn removal_menus_say_what_stays_and_send_the_confirmation() {
             } else {
                 assert!(
                     messages.is_empty(),
-                    "nothing is removed before its chats are counted"
+                    "nothing is removed before it is settled where its chats go"
                 );
             }
         }
