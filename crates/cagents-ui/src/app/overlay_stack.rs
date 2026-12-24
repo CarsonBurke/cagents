@@ -80,6 +80,7 @@ pub(super) enum ModalLayer {
     DirtyRepositoryClose,
     SidebarSelection,
     CandidatesSelection,
+    MergePullRequest,
     Project,
     Channel,
     Worktree,
@@ -109,6 +110,7 @@ impl ModalLayer {
         Self::DirtyRepositoryClose,
         Self::SidebarSelection,
         Self::CandidatesSelection,
+        Self::MergePullRequest,
         Self::Project,
         Self::Channel,
         Self::Worktree,
@@ -135,6 +137,7 @@ impl ModalLayer {
             | Self::DirtyRepositoryClose
             | Self::SidebarSelection
             | Self::CandidatesSelection
+            | Self::MergePullRequest
             | Self::Project
             | Self::Channel => ModalKind::Blocking,
             #[cfg(target_os = "linux")]
@@ -176,6 +179,7 @@ impl Cagents {
             ModalLayer::DirtyRepositoryClose => self.dialogs.dirty_repository_close.is_some(),
             ModalLayer::SidebarSelection => self.sidebar_selection_ui.dialog.is_some(),
             ModalLayer::CandidatesSelection => self.candidates_selection_ui.dialog.is_some(),
+            ModalLayer::MergePullRequest => self.merge_pull_request.is_open(),
             ModalLayer::Project => self.project_ui.modal_open(),
             ModalLayer::Channel => self.channel_ui.modal_open(),
             ModalLayer::Worktree => self.dialogs.worktree.is_some(),
@@ -282,6 +286,7 @@ impl Cagents {
                 | ModalLayer::DirtyRepositoryClose
                 | ModalLayer::SidebarSelection
                 | ModalLayer::CandidatesSelection
+                | ModalLayer::MergePullRequest
                 | ModalLayer::Project
                 | ModalLayer::Channel => {}
                 #[cfg(target_os = "linux")]
@@ -420,6 +425,12 @@ impl Cagents {
                     Projection::Full,
                 )
             }),
+            ModalLayer::MergePullRequest => (!captured).then(|| {
+                (
+                    self.update_merge_pull_request(merge_pull_request::Action::Dismiss),
+                    Projection::Full,
+                )
+            }),
             ModalLayer::Project => (!captured).then(|| {
                 (
                     self.handle_project_action(project_ui::Action::Dismiss),
@@ -476,6 +487,7 @@ impl Cagents {
             None => match self.workspace.focused() {
                 Some(card) => {
                     self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+                    self.rest_composer_of(card);
                     Some(self.card_keyboard_focus(card))
                 }
                 // A button, which is ringed only for someone on the keyboard.
@@ -492,7 +504,7 @@ impl Cagents {
         })
     }
 
-    fn modal_focus_target(&self, layer: ModalLayer) -> Option<widget::Id> {
+    pub(super) fn modal_focus_target(&self, layer: ModalLayer) -> Option<widget::Id> {
         match layer {
             // The restart question moves its own focus: see
             // `focus_daemon_health_after_cover`.
@@ -516,7 +528,7 @@ impl Cagents {
                 .map(|close| dirty_close_control_id(close.card, close.focused)),
             ModalLayer::AutomationDraft => Some(crate::automation_ui::draft_dialog_focus_id()),
             #[cfg(target_os = "linux")]
-            ModalLayer::BrowserImport => Some(widget::Id::new("dialog.browser-import.cancel")),
+            ModalLayer::BrowserImport => Some(self.browser_import.focus()),
             ModalLayer::ChatClose => Some(self.chat_close_focus()),
             ModalLayer::TerminalClose => self.terminal_close_focus(),
             ModalLayer::SettingsResetConfirm => {
@@ -535,6 +547,7 @@ impl Cagents {
                 .map(sidebar::GitConfirmation::initial_focus),
             ModalLayer::SidebarSelection => self.sidebar_selection_focus(),
             ModalLayer::CandidatesSelection => self.candidates_dismissal_focus(),
+            ModalLayer::MergePullRequest => self.merge_pull_request_focus(),
             ModalLayer::Project => Some(self.project_dialog_focus()),
             ModalLayer::Channel => Some(self.channel_dialog_focus()),
             ModalLayer::Worktree => Some(worktree_dialog_focus_id()),
@@ -645,6 +658,15 @@ impl Cagents {
                     surface,
                     Some(Message::CandidatesSelection(
                         candidates_selection_ui::Action::Dismiss,
+                    )),
+                    1.0,
+                )
+            }),
+            ModalLayer::MergePullRequest => self.merge_pull_request_dialog().map(|surface| {
+                dialog_ui::overlay(
+                    surface,
+                    Some(Message::MergePullRequest(
+                        merge_pull_request::Action::Dismiss,
                     )),
                     1.0,
                 )
@@ -827,6 +849,8 @@ impl Cagents {
                 "Retry the save to close it. To keep the file as it is instead, choose Cancel, then Reload in the editor."
             } else if matches!(close.intent, DirtyCloseIntent::Channel(_)) {
                 "This editor has unsaved changes. Save them before the channel is deleted, discard them, or cancel to keep the channel."
+            } else if close.intent == DirtyCloseIntent::SelectedChannels {
+                "This editor has unsaved changes. Save them before the channels are deleted, discard them, or cancel to keep the channels."
             } else {
                 "This editor has unsaved changes. Save them before closing, discard them, or keep the repository open."
             })
@@ -850,7 +874,7 @@ impl Cagents {
         }
         let save_message = runtime
             .can_save()
-            .then_some(if runtime.has_save_conflict() {
+            .then_some(if runtime.save_replaces_disk() {
                 Message::OverwriteAndCloseRepository(card)
             } else {
                 Message::SaveAndCloseRepository(card)
@@ -871,7 +895,7 @@ impl Cagents {
         }
         controls.push(
             crate::ui_controls::button::primary("Save and close")
-                .instead("Overwrite and close", runtime.has_save_conflict())
+                .instead("Overwrite and close", runtime.save_replaces_disk())
                 .instead("Retry save and close", runtime.has_durability_warning())
                 .id(dirty_close_control_id(card, DirtyCloseControl::Save))
                 .on_press_maybe(save_message)

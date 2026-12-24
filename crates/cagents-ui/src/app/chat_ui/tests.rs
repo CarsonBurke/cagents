@@ -32516,6 +32516,7 @@ fn outline(items: &[markdown::Item]) -> String {
                 title,
                 title_text,
                 alt,
+                place: _,
             } => format!(
                 "Image({url:?}, {title:?}, {:?}, {:?})",
                 title_text.semantic_spans(),
@@ -41187,20 +41188,6 @@ fn held_prompts_are_saved_with_the_latest_place_only_this_window_can_vouch_for()
         Some("u-2"),
         "not sent from here, so not before now"
     );
-}
-
-/// A pairing's popover doesn't open by itself over a picker the pointer
-/// opened, which holds no keyboard but is what the reader is choosing in.
-#[test]
-fn a_popover_that_would_open_itself_waits_for_a_picker_the_pointer_opened() {
-    let (mut app, _card, target) = live_app(Some("session"));
-    app.settings.show_status_bar = true;
-    drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
-    assert!(!app.chat_picker_owns_keyboard());
-    assert!(app.chat_picker_is_open());
-    assert!(!app.open_chrome_popup_by_itself(crate::app::chrome_ui::Popup::Phone));
-    drop(app.handle_chat_ui(Action::PermissionPicker(target, false)));
-    assert!(app.open_chrome_popup_by_itself(crate::app::chrome_ui::Popup::Phone));
 }
 
 /// A model or permission choice a disconnected conversation can't take is

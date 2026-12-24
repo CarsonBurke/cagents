@@ -508,6 +508,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     suspend fun workChanges(item: String, range: String?) = controller.workChanges(item, range)
     suspend fun workFile(request: Call.ReadWorkFile) = controller.workFile(request)
     suspend fun workNext(item: String) = controller.workNext(item)
+    suspend fun mergeQuestion(item: String, shown: String?) = controller.mergeQuestion(item, shown)
     suspend fun takeStep(step: Call) = controller.takeStep(step)
 
     /** Why a step with a branch wasn't taken, or may not have been, for the person. */
@@ -515,6 +516,9 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         val lost = mayHaveBeenDone(e)
         return StepProblem(step, if (lost && e is ConnectionLost) "The answer was lost, so it may have been done." else explain(e), lost)
     }
+
+    /** Why asking about a merge, or the merge itself, came to nothing. */
+    internal fun mergeFailure(e: Exception): String = explain(e)
 
     private val workPrefs = app.getSharedPreferences("work", android.content.Context.MODE_PRIVATE)
     private val _sectionsOpen = MutableStateFlow(workPrefs.getBoolean("sections_open", false))
@@ -547,6 +551,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
      * ended. Its files go to the computer first, which [progress] follows; see
      * [RemoteController.sendFiles]. One that may have been sent before goes
      * again only once the person chose that, under [again], its key then.
+     * [held] is whether that is still what is written there.
      */
     internal fun send(
         computer: String,
@@ -555,6 +560,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         mode: SendMode,
         again: String?,
         progress: (Float?) -> Unit,
+        held: () -> Boolean,
         done: (Sending) -> Unit,
     ) = viewModelScope.launch {
         var key: String? = null
@@ -582,10 +588,12 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             val maybe = key?.let { unconfirmed.mayHaveArrived(it, e) } ?: false
             // Put away, the person is told once they are back; see [UnsentMessageDialog].
             val looking = graph.inForeground
-            key?.let { if (maybe) unconfirmed.lost(it, told = looking) else unconfirmed.ended(it) }
+            // The chat's own note says it where that shows.
+            val noted = looking && unconfirmed.noteIn == now(session) && held()
+            key?.let { if (maybe) unconfirmed.lost(it, told = looking, noted) else unconfirmed.ended(it) }
             done(Sending.Failed)
             when {
-                maybe && !looking -> {}
+                maybe && (!looking || noted) -> {}
                 maybe -> _messages.send(ShortMessage("Your message may have been sent: the computer didn’t confirm it. Check the chat before sending it again."))
                 draft.files.isNotEmpty() && e is RequestFailed && wentTo(session) != null ->
                     _messages.send(ShortMessage("The chat moved while your files were on their way, so your message wasn’t sent. Send it again."))

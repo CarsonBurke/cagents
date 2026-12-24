@@ -990,16 +990,41 @@ impl Runtime {
         if !self.snapshot.queue_can_go_early() {
             return held;
         }
-        held + self
-            .snapshot
-            .queued_messages
-            .iter()
-            .filter(|queued| {
-                !self.queue_taken_back(&queued.id)
-                    && !self.is_recalling(&queued.id)
-                    && queued.delivery != chat::QueueDelivery::WithAgent
-            })
-            .count()
+        held + self.provider_waiting().count()
+    }
+
+    /// The messages the provider holds that have yet to go anywhere: neither
+    /// with the agent nor on their way back to the composer.
+    fn provider_waiting(&self) -> impl Iterator<Item = &chat::QueuedMessage> {
+        self.snapshot.queued_messages.iter().filter(|queued| {
+            !self.queue_taken_back(&queued.id)
+                && !self.is_recalling(&queued.id)
+                && queued.delivery != chat::QueueDelivery::WithAgent
+        })
+    }
+
+    /// What becomes of what the provider holds once the turn being stopped
+    /// has, while one is. A stop leaves the queue to the reader, whom the
+    /// provider then says it holds it for; written since, it goes by itself.
+    pub(super) fn queue_after_stop(&self) -> Option<QueueTiming> {
+        self.snapshot.stopping().then(|| {
+            if self.snapshot.capabilities.queue_holds {
+                QueueTiming::HeldByStop
+            } else {
+                QueueTiming::AfterStop
+            }
+        })
+    }
+
+    /// [`Self::queue_after_stop`] for what this window holds.
+    pub(super) fn followups_after_stop(&self) -> Option<QueueTiming> {
+        self.snapshot.stopping().then(|| {
+            if self.followups_go_after(&self.snapshot) {
+                QueueTiming::AfterStop
+            } else {
+                QueueTiming::HeldByStop
+            }
+        })
     }
 
     /// Whether all that is queued is held here until the conversation's
@@ -1079,8 +1104,18 @@ impl Runtime {
         let send_now = self.send_now_count();
         let provider = self.session.launch.provider.label();
         let queued = |status: &str| ("Queued", Some(status.to_owned()));
+        let after_stop = if self.provider_waiting().next().is_some() {
+            self.queue_after_stop()
+        } else if !self.followups.is_empty() && !self.update_holds {
+            self.followups_after_stop()
+        } else {
+            None
+        };
         match self.snapshot.send_now {
-            _ if self.snapshot.stopping() && send_now > 0 => queued("waiting for the turn to stop"),
+            _ if after_stop == Some(QueueTiming::HeldByStop) => {
+                queued("waits for you after the stop")
+            }
+            _ if after_stop.is_some() => queued("goes after the stop"),
             Some(standing)
                 if standing.in_flight() && self.waiting_for_compaction() && send_now > 0 =>
             {
@@ -1141,9 +1176,17 @@ impl Runtime {
         };
         let provider = self.session.launch.provider.label();
         Some(match self.snapshot.send_now {
-            _ if self.snapshot.stopping() => {
-                format!("{provider} is stopping this turn; send {it} once it has stopped.").into()
-            }
+            _ if self.queue_after_stop() == Some(QueueTiming::HeldByStop) => format!(
+                "{provider} is stopping this turn. {} with your next message, even one you \
+                 write now, or with Send now once it has stopped.",
+                if one { "It goes" } else { "They go" }
+            )
+            .into(),
+            _ if self.snapshot.stopping() => format!(
+                "{provider} is stopping this turn; {} once it has stopped.",
+                if one { "it goes" } else { "they go" }
+            )
+            .into(),
             Some(standing) if standing.in_flight() && self.waiting_for_compaction() => format!(
                 "{} for {provider} to finish compacting the chat.",
                 if one { "It waits" } else { "They wait" }
@@ -3228,6 +3271,7 @@ impl Runtime {
                 selected.is_some(),
                 modes.first().copied(),
                 self.turn_running(),
+                snapshot.stopping(),
             )
         };
         let placeholder = match self.composer.quotes().len() {
@@ -3411,15 +3455,17 @@ impl Runtime {
                         ))));
                     }
                     // An Enter or Escape pressed twice on a card is no
-                    // message to send and no turn to stop.
-                    if (matches!(completion_key(&press), Some(CompletionKey::Dismiss))
-                        || submit_chord(
-                            &press,
-                            Some(PromptMode::Send),
-                            Some(PromptMode::Send),
-                            enter_sends,
-                        )
-                        .is_some())
+                    // message to send, line to break or turn to stop.
+                    if (matches!(
+                        completion_key(&press),
+                        Some(CompletionKey::Dismiss | CompletionKey::Confirm)
+                    ) || submit_chord(
+                        &press,
+                        Some(PromptMode::Send),
+                        Some(PromptMode::Send),
+                        enter_sends,
+                    )
+                    .is_some())
                         && self.composer_keys_rest()
                     {
                         return Some(text_editor::Binding::Custom(action(
@@ -3634,8 +3680,13 @@ impl Runtime {
                             self.submit_action(mode, true),
                         ));
                     }
-                    let (name, tooltip) =
-                        submit_control(shown, alternate, enter_sends, send_refusal.clone());
+                    let (name, tooltip) = submit_control(
+                        shown,
+                        alternate,
+                        enter_sends,
+                        snapshot.stopping(),
+                        send_refusal.clone(),
+                    );
                     let control = crate::ui_controls::icon_button(name, tooltip)
                         .id(card_control_id(target.card, "chat-submit-0"))
                         .on_press(action(if read_only {
@@ -3735,6 +3786,7 @@ impl Runtime {
             ))
             .width(Length::Fill),
             menu,
+            card_control_id(target.card, "chat-composer"),
             action(Action::ComposerActions(target, false)),
         ));
         let usage = &snapshot.usage;

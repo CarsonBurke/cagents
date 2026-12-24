@@ -92,7 +92,9 @@ mod description;
 pub mod discussion;
 pub mod discussion_ui;
 pub mod file_pages;
+mod merging;
 pub mod request_ui;
+mod viewed;
 
 /// Indent per tree level, matching the sidebar's file tree.
 const TREE_INDENT: u16 = 12;
@@ -188,6 +190,8 @@ pub struct Loaded {
     pub entries: Vec<DiffEntry>,
     /// A cheap unchanged refresh can leave the already loaded conversation intact.
     pub discussion_stamp: Option<String>,
+    /// Whether it can be merged and what stands against that, if GitHub said.
+    pub merging: Option<crate::github::merging::Standing>,
 }
 
 /// The state of the load that owns the file list.
@@ -338,6 +342,8 @@ pub enum Action {
     /// Shows the file a pull request's review was left on.
     ResumeReview(u64),
     Description(crate::github_markdown::Action),
+    /// Asks about merging the open pull request.
+    Merge(crate::github::merging::Asked),
     /// Opens every section of a description, or folds them.
     SetDescriptionsOpen(bool),
     SelectFile(RepoPath),
@@ -357,13 +363,11 @@ pub enum Action {
     /// Marks the selected file viewed and moves to the next one.
     ToggleViewedAndAdvance,
     ViewedApplied {
-        generation: u64,
-        authority_revision: u64,
+        sending: u64,
         results: Vec<(RepoPath, bool, ViewedOutcome)>,
     },
     ViewedBatchSummary {
-        generation: u64,
-        authority_revision: u64,
+        sending: u64,
         shortfall: ViewedShortfall,
         total: usize,
     },
@@ -422,6 +426,8 @@ pub enum Effect {
     /// Descriptions are to be shown with every section open, or folded, from
     /// now on.
     DescriptionsOpen(bool),
+    /// Ask the person about merging it.
+    Merge(crate::github::merging::Asked),
 }
 
 /// One row of the rendered tree: a directory or a file.
@@ -793,6 +799,8 @@ pub struct State {
     /// out works this computer's worktrees, so the pane says where to do it
     /// instead of offering it.
     checkout_device: Option<String>,
+    /// Whether the shell merges pull requests, so the review offers it.
+    merges: bool,
     parked_discussions: Vec<(ReviewTarget, discussion_ui::DiscussionState)>,
     api: Arc<dyn GitHubReviewApi>,
     cache: Option<Arc<dyn cache::Store>>,
@@ -857,10 +865,13 @@ pub struct State {
     /// so repeated update ticks preserve one-shot subscription identity.
     host_ready_cache: Option<(String, u64, Instant)>,
     cancellation: CancellationToken,
-    viewed_cancellation: CancellationToken,
-    // A mutation can settle before an older refresh returns. Keep those
-    // acknowledged marks until a read started after their outcome can verify them.
-    viewed_after_load: BTreeSet<RepoPath>,
+    /// The open review's viewed marks that are on their way to GitHub.
+    viewed: viewed::Sending,
+    /// Those of reviews left before GitHub answered.
+    left_viewed: Vec<(GitHubRepoKey, u64, viewed::Sending)>,
+    /// Marks GitHub answered for since the running read started, which may
+    /// not have them yet. They hold until a read started later.
+    viewed_after_load: BTreeMap<RepoPath, (bool, ViewedSync)>,
     load: LoadState,
     /// True while a refresh runs behind an already listed set of files.
     refreshing: bool,
@@ -910,8 +921,8 @@ impl std::fmt::Debug for State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        // Viewed marks on their way go on without the review.
         self.cancellation.cancel();
-        self.viewed_cancellation.cancel();
         self.list_request.cancel();
         self.search_request.cancel();
     }
@@ -1081,6 +1092,7 @@ impl State {
             discussion: discussion_ui::DiscussionState::default(),
             existing_checkout: checkout_ui::Confirmation::default(),
             checkout_device: None,
+            merges: false,
             parked_discussions: Vec::new(),
             api,
             cache: None,
@@ -1122,8 +1134,9 @@ impl State {
             review_catch_up_due: None,
             host_ready_cache: None,
             cancellation: CancellationToken::new(),
-            viewed_cancellation: CancellationToken::new(),
-            viewed_after_load: BTreeSet::new(),
+            viewed: viewed::Sending::default(),
+            left_viewed: Vec::new(),
+            viewed_after_load: BTreeMap::new(),
             load: LoadState::Idle,
             refreshing: false,
             context: None,
@@ -1458,6 +1471,8 @@ pub struct AppliedRepositoryEffects {
     /// Whether descriptions are to be shown with their sections open, for
     /// shells that show and remember it (last wins).
     pub descriptions_open: Option<bool>,
+    /// The pull request the person asked to merge, if any (last wins).
+    pub merge: Option<crate::github::merging::Asked>,
 }
 
 impl State {
@@ -1482,6 +1497,7 @@ impl State {
             open_checkout: None,
             selection_changed: None,
             descriptions_open: None,
+            merge: None,
         };
         for effect in self.take_effects() {
             match effect {
@@ -1514,6 +1530,7 @@ impl State {
                 Effect::OpenCheckout(path) => applied.open_checkout = Some(path),
                 Effect::SelectionChanged(number) => applied.selection_changed = Some(number),
                 Effect::DescriptionsOpen(open) => applied.descriptions_open = Some(open),
+                Effect::Merge(asked) => applied.merge = Some(asked),
             }
         }
         applied
@@ -1876,6 +1893,10 @@ impl State {
                 self.update_description(action);
                 ActionTask::none()
             }
+            Action::Merge(asked) => {
+                self.effects.push(Effect::Merge(asked));
+                ActionTask::none()
+            }
             Action::SetDescriptionsOpen(open) => {
                 self.set_descriptions_open(open);
                 self.effects.push(Effect::DescriptionsOpen(open));
@@ -1959,82 +1980,16 @@ impl State {
                 }
                 task
             }
-            Action::ViewedApplied {
-                generation,
-                authority_revision,
-                results,
-            } => {
-                if generation != self.generation || authority_revision != self.authority_revision {
-                    return ActionTask::none();
-                }
-                let mut shortfall = ViewedShortfall::default();
-                for (_, _, outcome) in &results {
-                    shortfall.record(outcome);
-                }
-                let total = results.len();
-                let mut changed = None::<(bool, Vec<usize>)>;
-                for (path, viewed, outcome) in results {
-                    let Some(index) = self.file_index(&path) else {
-                        continue;
-                    };
-                    if self.refreshing || self.load == LoadState::Loading {
-                        self.viewed_after_load.insert(path.clone());
-                    }
-                    self.pages.revalidate.remove(&path);
-                    let file = &mut self.files[index];
-                    if file.viewed != viewed {
-                        // The user pressed it again since. A mark GitHub
-                        // didn't take leaves it as they want it now.
-                        file.sync = ViewedSync::Settled;
-                        if !matches!(outcome, ViewedOutcome::NotApplied(_)) {
-                            let wanted = std::mem::replace(&mut file.viewed, viewed);
-                            changed.get_or_insert((wanted, Vec::new())).1.push(index);
-                        }
-                        continue;
-                    }
-                    match outcome {
-                        ViewedOutcome::Applied => {
-                            file.sync = ViewedSync::Settled;
-                        }
-                        // The message may be a local refusal sent before
-                        // GitHub was asked, so the notice names no actor.
-                        ViewedOutcome::NotApplied(message) => {
-                            file.viewed = !viewed;
-                            file.sync = ViewedSync::Settled;
-                            self.notice = Some(format!(
-                                "Could not mark {} as {}. {message}",
-                                path.display(),
-                                if viewed { "viewed" } else { "not viewed" }
-                            ));
-                        }
-                        ViewedOutcome::Unknown(message) => {
-                            file.sync = ViewedSync::Unverified;
-                            self.notice = Some(format!(
-                                "The viewed mark on {} could not be confirmed yet and is checked again shortly. {message}",
-                                path.display()
-                            ));
-                        }
-                    }
-                }
-                if total > 1 && !shortfall.is_empty() {
-                    self.notice = Some(shortfall.summary(total));
-                }
-                self.cache_dirty = true;
-                match changed {
-                    Some((viewed, files)) => self.set_viewed(files, viewed),
-                    None => ActionTask::none(),
-                }
+            Action::ViewedApplied { sending, results } => {
+                self.viewed_applied(sending, results);
+                ActionTask::none()
             }
             Action::ViewedBatchSummary {
-                generation,
-                authority_revision,
+                sending,
                 shortfall,
                 total,
             } => {
-                if generation == self.generation
-                    && authority_revision == self.authority_revision
-                    && !shortfall.is_empty()
-                {
+                if sending == self.viewed.id() && !shortfall.is_empty() {
                     // One summary for the whole operation, replacing the
                     // notices of its batches.
                     self.notice = Some(shortfall.summary(total));
@@ -2263,6 +2218,7 @@ impl State {
         let read = reader.map(|reader| crate::work::Read {
             at_unix_ms: read_at,
             reader,
+            checks_at_unix_ms: read_at,
         });
         let incoming: Vec<Arc<PullRequest>> =
             page.pull_requests.into_iter().map(Arc::new).collect();
@@ -2326,6 +2282,7 @@ impl State {
         let read = reader.map(|reader| crate::work::Read {
             at_unix_ms: read_at,
             reader,
+            checks_at_unix_ms: read_at,
         });
         let incoming: Vec<Arc<PullRequest>> =
             page.pull_requests.into_iter().map(Arc::new).collect();
@@ -2484,6 +2441,7 @@ impl State {
             self.discussion.restyle(self.syntax_theme);
         }
         self.target = Some(target);
+        self.return_to_viewed();
         self.load = LoadState::Loading;
         self.effects.push(Effect::SelectionChanged(Some(number)));
         if let Some(cache) = self.cache.clone() {
@@ -2571,12 +2529,10 @@ impl State {
         }
         self.cancellation.cancel();
         self.cancellation = CancellationToken::new();
-        self.viewed_cancellation.cancel();
-        self.viewed_cancellation = CancellationToken::new();
+        self.leave_viewed();
         self.generation = self.generation.wrapping_add(1);
         self.load_generation = 0;
         self.notice_survives_load = None;
-        self.viewed_after_load.clear();
         self.last_refresh = None;
         self.load_started = None;
         self.review_read_ms = None;
@@ -2832,8 +2788,7 @@ impl State {
                 || previous.viewer != loaded.context.viewer
         });
         if authority_changed {
-            self.viewed_cancellation.cancel();
-            self.viewed_cancellation = CancellationToken::new();
+            self.keep_viewed_of(&loaded.context);
             self.pages = file_pages::Pages {
                 cursor: loaded.next_file_cursor.clone(),
                 offset: self.pages.offset,
@@ -2868,17 +2823,17 @@ impl State {
         }
         let mut verify_later_marks = false;
         for file in &mut self.files {
-            if !authority_changed
+            if let Some(viewed) = self.viewed.wanted(&file.entry.path) {
+                file.viewed = viewed;
+                file.sync = ViewedSync::Pending;
+            } else if let Some(answered) = self.viewed_after_load.get(&file.entry.path) {
+                (file.viewed, file.sync) = *answered;
+            } else if !authority_changed
                 && let Some((viewed, sync)) = previous.get(&file.entry.path)
-                && (*sync == ViewedSync::Pending
-                    || self.viewed_after_load.contains(&file.entry.path)
-                    || file.sync == ViewedSync::Unknown)
+                && (*sync == ViewedSync::Pending || file.sync == ViewedSync::Unknown)
             {
                 file.viewed = *viewed;
-                if *sync == ViewedSync::Unverified
-                    && file.sync == ViewedSync::Unknown
-                    && !self.viewed_after_load.contains(&file.entry.path)
-                {
+                if *sync == ViewedSync::Unverified && file.sync == ViewedSync::Unknown {
                     // A fresh first page cannot verify an uncertain write on
                     // a later page. Keep its optimistic mark while rereading
                     // pagination, including pages completed before the write.
@@ -2888,7 +2843,6 @@ impl State {
                     // recorded the page to reread now that they may be stale.
                     if file.sync == ViewedSync::Unknown
                         && *sync == ViewedSync::Settled
-                        && !self.viewed_after_load.contains(&file.entry.path)
                         && let Some(origin) = self.pages.origin.get(&file.entry.path)
                     {
                         self.pages
@@ -3090,146 +3044,6 @@ impl State {
         self.select_file(self.files[index].entry.path.clone());
     }
 
-    /// Optimistic marks settle one bounded aliased mutation chunk at a time.
-    /// Each chunk checks the captured authority and yields progress to the UI.
-    /// A file whose last mark is still on its way only changes its mark here,
-    /// and [`Action::ViewedApplied`] sends it, so two never race.
-    /// GitHub cannot make that read and the following mutation atomic.
-    fn set_viewed(&mut self, indices: Vec<usize>, viewed: bool) -> ActionTask {
-        if indices
-            .iter()
-            .any(|index| self.files[*index].sync == ViewedSync::Unknown)
-        {
-            self.notice = Some(
-                "Viewed state is still loading. Wait for the remaining files, then try again."
-                    .into(),
-            );
-            self.pages.error = None;
-            self.pages.hydrate_all = true;
-            return ActionTask::none();
-        }
-        let (Some(target), Some(context)) = (&self.target, &self.context) else {
-            return ActionTask::none();
-        };
-        let mut paths = Vec::new();
-        for index in indices {
-            let file = &mut self.files[index];
-            if file.viewed == viewed {
-                continue;
-            }
-            file.viewed = viewed;
-            self.cache_dirty = true;
-            if file.sync == ViewedSync::Pending {
-                continue;
-            }
-            file.sync = ViewedSync::Pending;
-            self.pages.revalidate.remove(&file.entry.path);
-            paths.push(file.entry.path.clone());
-        }
-        if paths.is_empty() {
-            return ActionTask::none();
-        }
-        let repository = target.repository.clone();
-        let pull_request_id = context.pull_request_id.clone();
-        let authority = discussion::Authority {
-            target: target.clone(),
-            context: context.clone(),
-            merge_base: self.range.as_ref().map(|range| range.merge_base.clone()),
-        };
-        let git = self.git.clone();
-        let api = Arc::clone(&self.api);
-        let cancellation = self.viewed_cancellation.clone();
-        let generation = self.generation;
-        let authority_revision = self.authority_revision;
-        let total = paths.len();
-        let chunks: Vec<Vec<RepoPath>> = paths
-            .chunks(crate::github::VIEWED_BATCH_SIZE)
-            .map(<[RepoPath]>::to_vec)
-            .collect();
-        let stream = iced::futures::stream::unfold(
-            (
-                chunks.into_iter(),
-                None::<String>,
-                ViewedShortfall::default(),
-                false,
-            ),
-            move |(mut chunks, refused, mut shortfall, finished)| {
-                let api = api.clone();
-                let git = git.clone();
-                let authority = authority.clone();
-                let cancellation = cancellation.clone();
-                let repository = repository.clone();
-                let pull_request_id = pull_request_id.clone();
-                async move {
-                    let paths = match chunks.next() {
-                        Some(paths) => paths,
-                        // A single file's own notice already says it all.
-                        None if total > 1 && !shortfall.is_empty() && !finished => {
-                            return Some((
-                                Action::ViewedBatchSummary {
-                                    generation,
-                                    authority_revision,
-                                    shortfall: shortfall.clone(),
-                                    total,
-                                },
-                                (chunks, refused, shortfall, true),
-                            ));
-                        }
-                        None => return None,
-                    };
-                    let lost = paths.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        let mut refused = refused;
-                        if cancellation.is_cancelled() { refused = Some("The review revision changed before this chunk was sent.".into()); }
-                        if refused.is_none()
-                            && let Err(failure) = discussion::verify_authority(api.as_ref(), git.as_ref(), &authority, &cancellation) {
-                                refused = Some(match failure {
-                                    discussion::Outcome::Refused(message) | discussion::Outcome::Unknown(message) => message,
-                                    discussion::Outcome::Applied => unreachable!(),
-                                });
-                            }
-                        if refused.is_none() && !api.polling_ready(&repository.authority(), false) {
-                            refused = Some("GitHub polling is paused after a failure or rate limit. Retry after the reset.".into());
-                        }
-                        let results: Vec<(RepoPath, bool, ViewedOutcome)> = if let Some(message) = &refused {
-                            paths.into_iter().map(|path| (path, viewed, ViewedOutcome::NotApplied(message.clone()))).collect()
-                        } else {
-                            let names: Vec<String> = paths.iter().map(|path| path.display().into_owned()).collect();
-                            let mut outcomes: HashMap<_, _> = api.set_files_viewed(&repository, &pull_request_id, &names, viewed, &cancellation).into_iter().collect();
-                            paths.into_iter().map(|path| {
-                                let outcome = outcomes.remove(path.display().as_ref()).map(viewed_outcome)
-                                    .unwrap_or_else(|| ViewedOutcome::Unknown("GitHub omitted this file from the batch response".into()));
-                                (path, viewed, outcome)
-                            }).collect()
-                        };
-                        (results, refused)
-                    }).await;
-                    let (results, refused) = result.unwrap_or_else(|error| {
-                        let message = error.to_string();
-                        (
-                            lost.into_iter()
-                                .map(|path| (path, viewed, ViewedOutcome::Unknown(message.clone())))
-                                .collect(),
-                            Some(message),
-                        )
-                    });
-                    for (_, _, outcome) in &results {
-                        shortfall.record(outcome);
-                    }
-                    Some((
-                        Action::ViewedApplied {
-                            generation,
-                            authority_revision,
-                            results,
-                        },
-                        (chunks, refused, shortfall, false),
-                    ))
-                }
-            },
-        );
-        ActionTask::run(stream, |action| action)
-    }
-
     /// The header row: which pull request is under review and the controls
     /// that act on it as a whole. It keeps the height of the toolbar beside
     /// it, so the title, which needs more room than a toolbar row has, reads
@@ -3396,20 +3210,22 @@ impl State {
             && self.pending_count() == 0;
         if !unread {
             rows.push(
-                widget::row::with_children(vec![
-                    crate::ui_controls::FadeText::caption(self.progress_label())
-                        .width(Length::Fill)
-                        .into(),
-                    self.review_control(modal_open),
-                ])
-                .spacing(space::M)
-                .align_y(Alignment::Center)
-                .padding(Padding {
-                    top: space::S,
-                    ..Padding::ZERO
-                })
-                .into(),
+                widget::row::with_capacity(3)
+                    .push(
+                        crate::ui_controls::FadeText::caption(self.progress_label())
+                            .width(Length::Fill),
+                    )
+                    .push_maybe(self.merge_control(modal_open))
+                    .push(self.review_control(modal_open))
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .padding(Padding {
+                        top: space::S,
+                        ..Padding::ZERO
+                    })
+                    .into(),
             );
+            rows.extend(self.merge_notes());
         }
         if let Some(confirmation) = self.existing_checkout_view(modal_open) {
             rows.push(confirmation);
@@ -4969,6 +4785,7 @@ fn load_review(
                 truncated: false,
             },
             next_file_cursor: page.next_cursor,
+            merging: initial.merging,
             ..previous.clone()
         });
     }
@@ -4983,7 +4800,7 @@ fn load_review(
             )
         })?;
     let mut attempts = 0;
-    let (pull_request, context, page, range, discussion_stamp) = loop {
+    let (pull_request, context, page, range, discussion_stamp, merging) = loop {
         let snapshot = match initial.take() {
             Some(snapshot) => snapshot,
             None => api
@@ -4992,6 +4809,7 @@ fn load_review(
         };
         let context = snapshot.context;
         let files = snapshot.files;
+        let merging = snapshot.merging;
         let discussion_stamp = snapshot.metadata.map(|metadata| metadata.updated_at);
         let pull_request = api.pull_request(&key, cancellation).map_err(read_failure)?;
         if !metadata_matches_context(&pull_request, &context) {
@@ -5022,7 +4840,16 @@ fn load_review(
             head: commit(&context.head_oid)?,
         };
         match git.fetch_pull_request_range(&target.worktree, &fetch, cancellation) {
-            Ok(range) => break (pull_request, context, files, range, discussion_stamp),
+            Ok(range) => {
+                break (
+                    pull_request,
+                    context,
+                    files,
+                    range,
+                    discussion_stamp,
+                    merging,
+                );
+            }
             Err(RepositoryError::PullRequestHeadMoved { .. }) if attempts == 0 => {
                 attempts += 1;
             }
@@ -5048,6 +4875,7 @@ fn load_review(
         range,
         entries,
         discussion_stamp,
+        merging,
     })
 }
 
@@ -5395,6 +5223,7 @@ pub mod test_support {
         let head = Oid::parse("a".repeat(40)).unwrap();
         Loaded {
             discussion_stamp: None,
+            merging: None,
             pull_request: pull_request(1),
             context: ReviewContext {
                 pull_request_id: "PR_1".into(),
@@ -5426,6 +5255,16 @@ pub mod test_support {
         let api = Arc::new(ScriptedApi::new());
         let state = State::new(api.clone(), RepositoryService::system("git"));
         (state, api)
+    }
+
+    /// GitHub's answers for viewed marks, as the task that sent them brings
+    /// them.
+    pub fn viewed_answer(state: &State, results: Vec<(RepoPath, bool, ViewedOutcome)>) -> Action {
+        state.viewed.settle(&results);
+        Action::ViewedApplied {
+            sending: state.viewed.id(),
+            results,
+        }
     }
 
     /// Answers the load the state is waiting on, as the worker would.

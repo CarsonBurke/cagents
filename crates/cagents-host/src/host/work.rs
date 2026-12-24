@@ -120,7 +120,8 @@ const CONFIRMED_AGAIN: Duration = Duration::from_secs(2 * 60);
 /// this long.
 const REPUBLISH_RETRY: Duration = Duration::from_secs(5);
 /// The longest the publisher sleeps: unwatched, it waits for a watcher's
-/// notification, and watched, for a change or the clock to move a card.
+/// notification, and watched, for a change, the clock to move a card or a
+/// size to be tried again.
 const UNWATCHED: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Default)]
@@ -1265,6 +1266,51 @@ impl Handle {
         self.0.scanner.notify();
     }
 
+    /// Asks GitHub about merging a pull request, or merges it. Only a request
+    /// admitted as the person's reaches this.
+    pub(super) fn merging(
+        &self,
+        request: crate::github::merging::Request,
+        asked: Instant,
+    ) -> crate::github::merging::Reply {
+        use crate::github::merging::{Reply, Request};
+        let key = match &request {
+            Request::Ask(asked) => asked.pull_request.clone(),
+            Request::Merge(confirmed) => confirmed.pull_request.clone(),
+        };
+        let reply = crate::github::GitHubService::system("gh").merging(
+            request,
+            asked,
+            &self.0.cancellation,
+        );
+        if let Reply::Merged { pull_request, read } = &reply {
+            self.pull_request_merged(&key, pull_request, *read);
+        }
+        reply
+    }
+
+    /// The person merged `key` here, so what shows it says so without waiting
+    /// for its next turn to be asked about.
+    fn pull_request_merged(
+        &self,
+        key: &crate::github::PullRequestKey,
+        merged: &crate::github::PullRequest,
+        read: Option<crate::work::Read>,
+    ) {
+        let key = crate::pull_request_signals::PullRequestKeyOrd::from(key);
+        self.conversation_pull_request_merged(&key, merged, read);
+        for tracked in self.shared().projects.values_mut() {
+            if tracked.snapshot.as_ref().is_some_and(|snapshot| {
+                crate::pull_request_signals::RepoKeyOrd::from(&snapshot.repository)
+                    == key.repository
+            }) {
+                tracked.poll_requested = true;
+                tracked.fresh_requested = true;
+            }
+        }
+        self.0.forge.notify();
+    }
+
     /// Associations from the last successful local and forge reads. Candidate
     /// paging does not start or wait for a Work scan.
     pub(super) fn candidate_pull_request_worktrees(
@@ -1857,16 +1903,17 @@ impl Handle {
                         REPUBLISH_RETRY
                     });
             drop(host);
-            // Only a change, a new watcher, the clock moving a card or a board
-            // held back wakes this thread.
+            // Only a change, a new watcher, the clock moving a card, a size to
+            // try again or a board held back wakes this thread.
             self.0.publisher.wait(observed, wait);
             std::thread::sleep(PUBLISH_FLOOR.saturating_sub(started.elapsed()));
         }
     }
 
     /// Sends watchers the board when it changed, and says how long it may
-    /// wait for the next change: until the clock moves a card or a board held
-    /// back is due, or, with nobody watching, until a watcher arrives.
+    /// wait for the next change: until the clock moves a card, or a size to
+    /// try again or a board held back is due, or, with nobody watching, until
+    /// a watcher arrives.
     fn republish(&self, host: &SharedHost) -> Duration {
         let mut publication = self.publication();
         publication
@@ -1908,6 +1955,7 @@ impl Handle {
                 Duration::from_millis(at.saturating_sub(now)).min(UNWATCHED)
             })
             .min(held.unwrap_or(UNWATCHED))
+            .min(sizes::retried_in(&self.shared().sizes).unwrap_or(UNWATCHED))
     }
 
     /// The one card on `board` named by `name`: its branch, its storage key or

@@ -25,6 +25,8 @@ import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.LimitWait
 import dev.cagents.mobile.protocol.LimitWaitChange
 import dev.cagents.mobile.protocol.LimitWaitState
+import dev.cagents.mobile.protocol.MergeOffer
+import dev.cagents.mobile.protocol.MergeWords
 import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.NextStep
 import dev.cagents.mobile.protocol.NextStepGroup
@@ -700,6 +702,9 @@ class RecordedMessagesTest {
         assertEquals("src/sum.rs" to "src/totals.rs", renamed.from to renamed.path)
         assertEquals("notes.md", changes.uncommitted.single().path)
         assertEquals(40, changes.moreFiles)
+        assertNull(changes.moreUncommitted)
+        val many = assertNotNull(assertIs<ServerLine.Ok>(server("ok changes with more not committed")).changes)
+        assertEquals(243 to 203, many.moreFiles to many.moreUncommitted)
         assertEquals(WorkChanges(), assertIs<ServerLine.Ok>(server("ok changes with none")).changes)
 
         val note = assertNotNull(assertIs<ServerLine.Ok>(server("ok page note")).page)
@@ -729,6 +734,8 @@ class RecordedMessagesTest {
         val push = assertNotNull(next.push)
         assertEquals("Total invoices by currency", push.commits.single().subject)
         assertTrue(push.moreCommits && push.creates)
+        assertNull(push.earlierCommits)
+        assertEquals(12, assertIs<ServerLine.Ok>(server("ok work next with a long push")).next?.push?.earlierCommits)
         assertEquals(listOf("origin", "github.com/acme/shop", "invoice-totals"), listOf(push.remote, push.address, push.remoteBranch))
         assertEquals(
             PullRequestOffer("6b7e5a109d2a1f0c", "github.com/acme/shop", "main", "invoice-totals", "Total invoices by currency", "Adding them as one was wrong."),
@@ -739,6 +746,23 @@ class RecordedMessagesTest {
 
         val done = assertIs<ServerLine.Ok>(server("ok work done")).done
         assertEquals(WorkDone("Opened pull request #12.", "https://github.com/acme/shop/pull/12"), done)
+    }
+
+    @Test
+    fun whatMergingWouldDo() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome merge withheld")).welcome.withholds(Feature.Merge))
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome merge")).welcome.supports(Feature.Merge))
+        val offer = assertIs<ServerLine.Ok>(server("ok work merge question")).merge
+        val words = MergeWords("Total invoices by currency (#12)", "Adding them as one was wrong.")
+        val expected = MergeOffer(
+            "9d2a1f0c6b7e5a10", 12, "Total invoices by currency", "acme/shop", "invoice-totals", "main", "b".repeat(40), "Squash and merge",
+            words, listOf("Assisted-by: GPT-5"), listOf("1 check is still running: test"),
+        )
+        assertEquals(expected, offer)
+        val held = assertNotNull(assertIs<ServerLine.Ok>(server("ok work merge question held")).merge)
+        assertNull(held.seen)
+        assertEquals("It's already merged.", held.held)
+        assertTrue(held.again && held.merged)
     }
 
     @Test
@@ -759,6 +783,11 @@ class RecordedMessagesTest {
             "work.push" to Call.PushWork(item, "9d2a1f0c6b7e5a10"),
             "work.open_pull_request" to
                 Call.OpenPullRequest(item, "9d2a1f0c6b7e5a10", "Total invoices by currency", "Adding them as one was wrong.", draft = true),
+            "work.merge_question" to Call.AskMerge(item, shown = "a".repeat(40)),
+            "work.merge" to Call.MergePullRequest(
+                item, "9d2a1f0c6b7e5a10", MergeWords("Total invoices by currency (#12)", "Adding them as one was wrong."), anyway = true,
+            ),
+            "work.merge without a commit of its own" to Call.MergePullRequest(item, "9d2a1f0c6b7e5a10"),
             "conversation.watch" to Call.WatchConversation(session),
             "conversation.unwatch" to Call.UnwatchConversation(session),
             "terminal.watch" to Call.WatchTerminal(session),

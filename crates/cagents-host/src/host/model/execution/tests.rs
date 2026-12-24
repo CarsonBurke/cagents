@@ -5564,7 +5564,7 @@ fn a_turn_an_update_stopped_carries_on_as_the_same_run() {
         )
         .unwrap();
     assert_eq!(done.state, State::Succeeded);
-    assert_eq!(done.result.text, "finished");
+    assert_eq!(done.result.text, "partial\n\nfinished");
     assert!(
         !registry
             .agent_run_resumes_after_update(head.run.id)

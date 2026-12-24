@@ -94,14 +94,16 @@ pub use pane_toolbar::{PaneToolbar, field_toolbar, pane_toolbar};
 pub use placeholder::{Placeholder, open_folder, placeholder};
 #[cfg(test)]
 pub(crate) use popover::focuses;
+pub(crate) use popover::popover_scope;
 pub(crate) use popover::whole_pixel_surface;
 pub use popover::{
     Close, FocusStep, InWindow, MenuItem, SCROLLING_FRAME, Steer, choice_mark, dialog_in_window,
-    enter_popover, escape_dismisses, focus_and_reveal, focus_within, focused_control, menu_anchor,
-    menu_choice, menu_divider, menu_frame, menu_frame_size, menu_item, menu_rows, overlay_surface,
-    popover, popover_choice, popover_item, popover_menu, popover_scroll, popover_surface,
-    return_focus, reveal_at_top, reveal_near_top, scrolling_popover, scrolling_popover_surface,
-    scrolling_width, surface_overlay_anchor, surface_popover,
+    enter_popover, escape_dismisses, focus_and_reveal, focus_within, focused_control,
+    keep_keyboard, menu_anchor, menu_choice, menu_divider, menu_frame, menu_frame_size, menu_item,
+    menu_rows, overlay_surface, popover, popover_choice, popover_item, popover_menu,
+    popover_scroll, popover_surface, return_focus, reveal_at_top, reveal_near_top,
+    scrolling_popover, scrolling_popover_surface, scrolling_width, surface_overlay_anchor,
+    surface_popover,
 };
 pub use pull_request_state::{
     CLOSED_HOLDS_FOR_MS, ChecksSummary, HeadMark, Holds, OPEN_HOLDS_FOR_MS, ReferenceKind,

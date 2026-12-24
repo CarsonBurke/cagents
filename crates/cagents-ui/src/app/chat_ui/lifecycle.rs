@@ -931,6 +931,23 @@ impl Cagents {
         Arc::new(saved)
     }
 
+    /// Runs `change` without its discarding any of `cards` as an unused
+    /// default chat. They are as disposable afterwards as they were before.
+    pub(in crate::app) fn sparing_default_chats<T>(
+        &mut self,
+        cards: &[CardId],
+        change: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let spared: Vec<CardId> = cards
+            .iter()
+            .copied()
+            .filter(|card| self.chat_ui.default_chats.remove(card))
+            .collect();
+        let result = change(self);
+        self.chat_ui.default_chats.extend(spared);
+        result
+    }
+
     /// Remove only automatic placeholders in the scope being left. This is
     /// synchronous: a delayed close message would target the replacement strip
     /// and could delete the channel rather than just its unused placeholder.
@@ -1560,6 +1577,7 @@ impl Cagents {
                             .request_cards
                             .subscriptions(runtime.target, runtime.syntax_theme),
                     );
+                    subscriptions.extend(runtime.composer_rest_subscription());
                 }
             }
         }

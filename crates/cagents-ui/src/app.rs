@@ -139,6 +139,7 @@ use worktree_pr_refresh::*;
 pub use worktree_pr_refresh::{ArchivedPrRefresh, ArchivedWorktreePr, LoadedRepository};
 #[cfg(target_os = "macos")]
 mod macos_window;
+mod merge_pull_request;
 mod notification_ui;
 mod operation_recovery_ui;
 mod overlay_stack;
@@ -551,6 +552,7 @@ pub struct Cagents {
     channel_ui: channel_ui::State,
     sidebar_selection_ui: sidebar_selection_ui::State,
     candidates_selection_ui: candidates_selection_ui::State,
+    merge_pull_request: merge_pull_request::State,
     chat_ui: chat_ui::State,
     resume_ui: resume_ui::State,
     update_ui: update_ui::State,
@@ -1383,9 +1385,10 @@ impl Application for Cagents {
         Some(Message::WindowCloseRequested(id))
     }
 
-    /// Tab brings the control it reaches into view, whichever list holds it.
+    /// Tab brings the control it reaches into view, whichever list or pane
+    /// holds it.
     fn on_focus_step(&mut self) -> Task<Message> {
-        crate::interaction::reveal_focused()
+        self.show_keyboard()
     }
 
     /// The shell's own theme changed under us.
@@ -1655,6 +1658,7 @@ impl Application for Cagents {
             channel_ui: channel_ui::State::with_saved_worktrees(&worktrees),
             sidebar_selection_ui: sidebar_selection_ui::State::default(),
             candidates_selection_ui: candidates_selection_ui::State::default(),
+            merge_pull_request: merge_pull_request::State::default(),
             chat_ui,
             resume_ui: resume_ui::State::default(),
             update_ui: update_ui::State::new(),
@@ -2354,9 +2358,10 @@ impl Application for Cagents {
         // Every press in the window, so that a popover dismissed by a press
         // its own surface never saw, such as on its toggle, still knows
         // whether the reader is on the keyboard: see `return_focus`.
-        let surface = crate::interaction::window_input(
+        let surface = crate::interaction::window_input_reporting_steps(
             crate::ui_trace::root(surface),
             self.core.keyboard_nav() && !self.modal_is_open(),
+            Message::FocusStepped,
         );
         #[cfg(feature = "latency-harness")]
         return latency_ui::instrument(
