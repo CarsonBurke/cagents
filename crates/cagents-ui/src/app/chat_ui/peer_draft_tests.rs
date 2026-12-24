@@ -1502,6 +1502,42 @@ fn a_working_chat_closed_behind_another_pane_says_what_it_waits_for() {
     assert_eq!(waiting(&app), None);
 }
 
+/// A chat waiting behind a removal nothing will finish can be closed again, as
+/// its notice says, and then asks its question.
+#[test]
+fn a_working_chat_closed_again_stops_waiting_for_a_stranded_removal() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let stranded = app.workspace.focused().unwrap();
+    let chat = super::tests::live_chat_for_provider(&mut app, Provider::Claude, Some("working"));
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&chat) else {
+        panic!("expected a chat runtime");
+    };
+    let handle = runtime.handle().unwrap();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.busy = true;
+    handle.publish_snapshot_for_test(snapshot);
+
+    app.workspace.request_close(stranded).unwrap();
+    drop(app.update(Message::EndCard(chat)));
+    assert!(!app.chat_close_asked(chat));
+    assert!(app.close_control_enabled(chat));
+    let said = |app: &Cagents| {
+        app.status
+            .iter()
+            .chain(app.notices.recent().map(|entry| &entry.notice))
+            .find(|notice| notice.key == Some(NoticeKey::CloseWaiting(chat)))
+            .map(|notice| notice.message.clone())
+    };
+    let notice = said(&app).expect("the wait is reported");
+    assert!(notice.contains("again to close it now"), "{notice}");
+
+    drop(app.update(Message::EndCard(chat)));
+    assert!(app.chat_close_asked(chat));
+    assert!(app.terminal_close_state.queued.is_empty());
+    assert_eq!(said(&app), None);
+    assert!(app.card_state(stranded).unwrap().existence.is_open());
+}
+
 /// Gives `peer` a store of its own holding the draft it shows, as each
 /// window's own sessions database does.
 fn with_own_store(peer: &mut Peer) -> Arc<crate::persistence::StateStore> {

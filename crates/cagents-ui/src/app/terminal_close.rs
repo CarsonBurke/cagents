@@ -557,7 +557,7 @@ impl Cagents {
 
     /// The pane whose close `card`'s has to wait for; see
     /// [`Self::another_close_under_way`].
-    pub(super) fn close_blocking(&self, card: CardId) -> Option<CardId> {
+    fn close_blocking(&self, card: CardId) -> Option<CardId> {
         let terminal = matches!(
             self.card_state(card).map(|state| &state.kind),
             Some(CardKind::Terminal(_))
@@ -591,6 +591,19 @@ impl Cagents {
                 .dirty_repository_close
                 .as_ref()
                 .is_some_and(|close| close.card == blocker || close.remaining.contains(&blocker))
+    }
+
+    /// The close `card`'s, just asked for, has to wait for. Asked again while it
+    /// waits on a reservation nothing will commit, as its notice says it may
+    /// be, it waits no longer: the stranded pane stays open.
+    pub(super) fn close_to_wait_for(&mut self, card: CardId) -> Option<CardId> {
+        let blocker = self.close_blocking(card)?;
+        if !self.terminal_close_state.queued.contains(card) || !self.removal_stranded(blocker) {
+            return Some(blocker);
+        }
+        tracing::warn!(%blocker, "gave up a pane removal that was never committed");
+        self.abandon_removal(blocker);
+        self.close_blocking(card)
     }
 
     /// Queues `card`'s close behind `blocker`'s and tells the reader what it
@@ -681,16 +694,21 @@ impl Cagents {
 
     /// Whether `card`'s close only waits its turn behind another pane's, with
     /// nothing of its own started. Its Close stays available: pressed again,
-    /// it says what it waits for, or stops waiting on a stranded removal. A
-    /// chat's close has its own question and queue, so it is left out.
+    /// it says what it waits for, or stops waiting on a stranded removal.
     pub(super) fn close_waiting_its_turn(&self, card: CardId) -> bool {
         self.terminal_close_state.queued.contains(card)
             && !self.closes_under_way().any(|running| running == card)
             && !self.chat_close_owned(card)
             && !self.chat_has_parked_runtime(card)
-            && !self
-                .card_state(card)
-                .is_some_and(|state| matches!(state.kind, CardKind::Chat(_)))
+    }
+
+    /// `card`'s close starts now, so it no longer waits its turn: the queue
+    /// must not start it a second time.
+    pub(super) fn stop_waiting_to_close(&mut self, card: CardId) {
+        self.terminal_close_state
+            .queued
+            .update(Transition::Withdraw(card));
+        self.resolve_notice(NoticeKey::CloseWaiting(card));
     }
 
     /// Whether the next queued pane has to wait: for a close under way, or for
@@ -1108,26 +1126,11 @@ impl Cagents {
         }
         // Wait for the close under way, rather than have it refuse this pane at
         // the end of its own close.
-        if let Some(blocker) = self.close_blocking(card) {
-            // Asked again while it waits on a reservation nothing will
-            // commit, the reader is told they may stop waiting: the stranded
-            // pane stays open and this close goes ahead.
-            let asked_again = self.terminal_close_state.queued.contains(card);
-            if asked_again && self.removal_stranded(blocker) {
-                tracing::warn!(%blocker, "gave up a pane removal that was never committed");
-                self.abandon_removal(blocker);
-            }
-            if let Some(blocker) = self.close_blocking(card) {
-                self.queue_card_close_behind(card, blocker, unasked);
-                return Task::none();
-            }
+        if let Some(blocker) = self.close_to_wait_for(card) {
+            self.queue_card_close_behind(card, blocker, unasked);
+            return Task::none();
         }
-        // Starting now, it no longer waits its turn: the queue must not start
-        // it a second time.
-        self.terminal_close_state
-            .queued
-            .update(Transition::Withdraw(card));
-        self.resolve_notice(NoticeKey::CloseWaiting(card));
+        self.stop_waiting_to_close(card);
         // This pane's own close is already running or asking, or the daemon has
         // answered and only its removal is left.
         if self
