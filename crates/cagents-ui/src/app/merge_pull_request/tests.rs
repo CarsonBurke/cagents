@@ -38,6 +38,7 @@ fn question(against: Vec<Against>, held: Option<Held>) -> Question {
             methods: vec![MergeMethod::Squash],
             against,
             held,
+            without_checks: false,
         },
         message: Some(MergeMessage {
             title: "Keep the cache warm (#1)".into(),
@@ -63,7 +64,11 @@ fn answer_with(app: &mut Cagents, question: Question) {
     drop(answer(app, Ok(Reply::Question(Box::new(question)))));
 }
 
+/// Does `action`, once the person has had the time to see what it does.
 fn send(app: &mut Cagents, action: Action) {
+    if let Some(dialog) = &mut app.merge_pull_request.dialog {
+        dialog.offered = None;
+    }
     drop(app.update_merge_pull_request(action));
 }
 
@@ -135,6 +140,48 @@ fn a_ready_one_opens_on_merging_and_a_held_enter_answers_nothing() {
     assert!(confirms(&typed(&app, confirm_focus_id(), enter(false))));
 }
 
+/// The answer arrives when it likes. It takes the keyboard to the merge only
+/// from a person who pressed nothing since the question opened, and a key
+/// already on its way to Cancel by then merges nothing.
+#[test]
+fn an_enter_meant_for_the_way_out_never_merges() {
+    let open = || {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        drop(app.open_merge_question(asking()));
+        app
+    };
+    let press = |app: &mut Cagents, repeat| {
+        app.merge_pull_request.note_key(&enter(repeat));
+    };
+    let long_ago = Instant::now().checked_sub(OPENING_KEY * 2).unwrap();
+
+    // The Enter that opened it arrives after it, and may still be held.
+    let mut app = open();
+    press(&mut app, false);
+    dialog(&mut app).opened = long_ago;
+    press(&mut app, true);
+    drop(answer_now(&mut app, question(Vec::new(), None)));
+    assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
+    // Too soon to be an answer to what the question now offers.
+    drop(app.update_merge_pull_request(Action::Confirm));
+    assert_eq!(dialog(&mut app).doing, Doing::Waiting);
+    send(&mut app, Action::Confirm);
+    assert_eq!(dialog(&mut app).doing, Doing::Merging);
+
+    // One pressed since keeps the keyboard where the person has it.
+    let mut app = open();
+    dialog(&mut app).opened = long_ago;
+    press(&mut app, false);
+    let arrives = answer_now(&mut app, question(Vec::new(), None));
+    assert_eq!(
+        crate::app::tests::focused_element(app.merge_pull_request_dialog().unwrap(), arrives),
+        None
+    );
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    // They may still go to the merge themselves.
+    assert!(confirms(&typed(&app, confirm_focus_id(), enter(false))));
+}
+
 #[test]
 fn enter_merges_nothing_while_something_stands_against_it() {
     let mut app = crate::app::tests::context_inspector_test_app(true);
@@ -164,6 +211,28 @@ fn enter_merges_nothing_while_something_stands_against_it() {
         "merging despite it is no answer to open on"
     );
     assert!(confirms(&typed(&app, confirm_focus_id(), enter(false))));
+}
+
+/// A push so recent that its checks may not have started is no ready one,
+/// while a repository without checks says so and is.
+#[test]
+fn checks_that_may_still_start_need_a_choice_and_no_checks_are_said() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(
+        &mut app,
+        question(vec![Against::ChecksMayStart], None),
+    ));
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    assert!(!confirms(&typed(&app, confirm_focus_id(), enter(false))));
+    assert_eq!(dialog(&mut app).checks_note(), None);
+
+    let mut unchecked = question(Vec::new(), None);
+    unchecked.standing.without_checks = true;
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(&mut app, unchecked));
+    assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
+    assert_eq!(dialog(&mut app).checks_note(), Some("No checks"));
 }
 
 /// Commits that came since the page was read stand against it, as does any
@@ -306,6 +375,45 @@ fn an_unclear_merge_whose_question_closed_is_looked_at_again() {
     assert_eq!(looked(None), "#1 isn't merged, as far as GitHub says now");
 }
 
+/// Closed only once it looks again, the question still says what became of
+/// the merge.
+#[test]
+fn a_look_after_a_lost_answer_outlives_its_question() {
+    let looking = || {
+        let mut app = asked(question(Vec::new(), None));
+        send(&mut app, Action::Confirm);
+        let ticket = dialog(&mut app).ticket;
+        merge_answer(&mut app, ticket, Ok(Reply::Unknown("Lost.".into())));
+        let ticket = dialog(&mut app).ticket;
+        send(&mut app, Action::Dismiss);
+        assert!(!app.merge_pull_request.is_open());
+        (app, ticket)
+    };
+    let looked = |answer| {
+        let (mut app, ticket) = looking();
+        send(&mut app, Action::Answered { ticket, answer });
+        assert!(app.merge_pull_request.under_way.is_empty());
+        app.status.as_ref().unwrap().message.clone()
+    };
+    let found = |held| Ok(Reply::Question(Box::new(question(Vec::new(), held))));
+    assert_eq!(looked(found(Some(Held::Merged))), "Merged #1 into main");
+    assert_eq!(
+        looked(found(None)),
+        "#1 isn't merged, as far as GitHub says now"
+    );
+    assert_eq!(looked(Err("Offline.".into())), "#1 may have merged");
+
+    // Asked about again meanwhile, it is the same question.
+    let (mut app, ticket) = looking();
+    drop(app.ask_merge(asking()));
+    assert_eq!(dialog(&mut app).ticket, ticket);
+    answer_with(&mut app, question(Vec::new(), None));
+    assert_eq!(dialog(&mut app).doing, Doing::Waiting);
+    // It has said how it stands, so closing it leaves nothing to tell.
+    send(&mut app, Action::Dismiss);
+    assert!(app.merge_pull_request.under_way.is_empty());
+}
+
 #[test]
 fn only_a_merge_that_may_have_reached_the_daemon_may_have_merged() {
     use crate::control::ControlError;
@@ -313,6 +421,23 @@ fn only_a_merge_that_may_have_reached_the_daemon_may_have_merged() {
     assert!(!may_have_arrived(&ControlError::NotSent(Box::new(
         ControlError::ConnectionClosed
     ))));
+    let remote = |code, retryable| ControlError::Remote {
+        code,
+        message: String::new(),
+        retryable,
+    };
+    use crate::terminal_ipc::ProtocolErrorCode;
+    assert!(may_have_arrived(&remote(
+        ProtocolErrorCode::Internal,
+        false
+    )));
+    for refused in [
+        remote(ProtocolErrorCode::Internal, true),
+        remote(ProtocolErrorCode::PermissionDenied, false),
+        remote(ProtocolErrorCode::TerminalUnavailable, true),
+    ] {
+        assert!(!may_have_arrived(&refused), "{refused:?}");
+    }
     let Reply::Unknown(said) = unknown("closed") else {
         panic!("it isn't known");
     };

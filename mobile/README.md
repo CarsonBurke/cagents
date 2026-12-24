@@ -17,9 +17,8 @@ What it does:
   chats and worktrees as you type, each in its place in the list, and the
   computer's saved conversations beneath them, by title and by what was said
   in them. The chips under it, **Needs you**, **Not finished**, **Working**
-  and **Done**, count the agents in each state as the desktop's Agents page
-  tells them apart; tap one to see only those, and what each asks or why it
-  stopped. Back clears both.
+  and **Done**, count the agents in each state; tap one to see only those,
+  and what each asks or why it stopped. Back clears both.
 - **Channels.** A channel's sessions as tabs, in the computer's order, as
   the desktop shows them, opening on the one that needs you. A chat tab is
   its conversation; a terminal agent's tab shows its screen as it changes,

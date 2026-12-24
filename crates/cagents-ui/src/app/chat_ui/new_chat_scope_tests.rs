@@ -12,7 +12,7 @@ use crate::repository::RepositoryId;
 const API: &str = "/workspace/acme-api";
 const SHOP: &str = "/workspace/web-shop";
 
-fn add_project(app: &mut Cagents, name: &str, root: &str) -> ProjectId {
+pub(super) fn add_project(app: &mut Cagents, name: &str, root: &str) -> ProjectId {
     let id = ProjectId::new();
     let root = PathBuf::from(root);
     app.sidebar_model.projects.push(SidebarProject::new(

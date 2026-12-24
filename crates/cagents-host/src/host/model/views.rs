@@ -1765,7 +1765,8 @@ fn show_in_pane(
 ///
 /// The scope's rows go with the channel through the foreign key's cascade; the
 /// recorder names the scope as deleted. A still-bound reusable automation
-/// was not closed with its channel; it can present the same agent elsewhere.
+/// was not closed with its channel, nor was one whose run isn't over; it
+/// can present the same agent elsewhere.
 pub(super) fn record_channel_removal(
     db: &Connection,
     channel: ChannelId,
@@ -1789,7 +1790,7 @@ fn record_scope_removal(
     db: &Connection,
     scope: &Scope,
     recorder: &mut Recorder,
-    keep_reused: bool,
+    keep_automations: bool,
 ) -> Result<(), String> {
     if db.is_autocommit() {
         return Err("Scope removal requires the canonical view transaction".into());
@@ -1799,7 +1800,7 @@ fn record_scope_removal(
     };
     recorder.revised(scope, Some(before.revision), None);
     for pane in before.panes {
-        if !keep_reused || !withdraw_reused_automation_pane(db, &pane)? {
+        if !keep_automations || !withdraw_automation_pane(db, &pane)? {
             recorder.closed.push(pane.id);
         }
     }
@@ -1808,14 +1809,16 @@ fn record_scope_removal(
 
 /// A window can delete an apparently empty channel just after the daemon
 /// publishes a pane there. Preserve the exact still-bound reusable agent,
-/// while fencing stale attempts to seed its withdrawn pane.
+/// while fencing stale attempts to seed its withdrawn pane. Preserve one whose
+/// run isn't over the same way: where it waits, as for its account, it goes on
+/// elsewhere. One a person took over is theirs, and closed with its channel.
 ///
-/// The hidden marker is that fence, and it lets the next firing publish the
-/// pane again where the agent is rehomed. Take the pane out of the scope
-/// first, so the scope's deletion does not also retire its identity as a
-/// closure (#6130); a pane the person removed is no longer in the scope and
-/// stays retired.
-fn withdraw_reused_automation_pane(
+/// The hidden marker is that fence, and it lets the next firing, or the run
+/// that goes on, publish the pane again where the agent is rehomed. Take the
+/// pane out of the scope first, so the scope's deletion does not also retire
+/// its identity as a closure (#6130); a pane the person removed is no longer in
+/// the scope and stays retired.
+fn withdraw_automation_pane(
     db: &Connection,
     pane: &crate::workspace_model::views::Pane,
 ) -> Result<bool, String> {
@@ -1825,12 +1828,21 @@ fn withdraw_reused_automation_pane(
         return Ok(false);
     }
     let record: Option<String> = db
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT a.record FROM live_agents a
              JOIN automations d ON d.id=json_extract(a.origin,'$.Automation.id')
              WHERE a.id=?1 AND d.deleted_ms IS NULL
-               AND json_extract(d.record,'$.reuse_agent')=a.id",
-        )
+               AND (json_extract(d.record,'$.reuse_agent')=a.id
+                 OR EXISTS(SELECT 1 FROM automation_firings f
+                     JOIN agent_runs r ON r.id=f.run_id
+                     WHERE f.id IN (SELECT held.firing FROM {HELD} WHERE held.automation=d.id)
+                       AND r.agent=a.id
+                       AND r.state IN ('accepted','running','waiting')
+                       AND NOT EXISTS(SELECT 1 FROM automation_detached_agents WHERE agent=a.id)
+                       AND NOT EXISTS(SELECT 1 FROM agent_policies
+                           WHERE agent=a.id AND interactive=1)))",
+            HELD = super::automations::HELD
+        ))
         .and_then(|mut query| {
             query
                 .query_row([pane.id.to_string()], |row| row.get(0))

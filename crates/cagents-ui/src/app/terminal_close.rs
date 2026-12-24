@@ -2408,7 +2408,7 @@ fn format_unconfirmed_exited_detail(
 /// Closing a terminal ends its processes, but the pane can be opened again:
 /// a routine question, unlike a report or Close anyway, which keep focus on
 /// keeping the pane.
-const QUESTION: settings::Confirmation = settings::Confirmation::CloseActiveTerminal;
+pub(super) const QUESTION: settings::Confirmation = settings::Confirmation::CloseActiveTerminal;
 
 fn cancel_id() -> widget::Id {
     widget::Id::new("dialog.terminal-close.cancel")

@@ -134,7 +134,8 @@ pub(super) struct ScopeRow {
 pub(super) struct NewChatScope {
     /// `None` until one is chosen, where the project it was for isn't here.
     pub(super) project: Option<String>,
-    pub(super) device: String,
+    /// `None` where only the project can change, among those already open.
+    pub(super) device: Option<String>,
     pub(super) local: bool,
     /// The open choice's rows; empty while neither is open.
     pub(super) rows: Vec<ScopeRow>,
@@ -238,9 +239,11 @@ impl Cagents {
             )
         });
         let device = current_device();
+        // Over the window it is only written: the project is all it asks.
+        let in_box = self.quick_chat.card(runtime.target.card).is_some();
         Some(NewChatScope {
             project,
-            device: device_ui::device_label(device).to_owned(),
+            device: (!in_box).then(|| device_ui::device_label(device).to_owned()),
             local: device == "local",
             rows: runtime
                 .scope_picker
@@ -292,7 +295,7 @@ impl Cagents {
         }
     }
 
-    fn project_takes_chats(&self, project: &SidebarProject) -> bool {
+    pub(super) fn project_takes_chats(&self, project: &SidebarProject) -> bool {
         project.unreachable.is_none() && !self.project_ui.removing.contains_key(&project.repository)
     }
 
@@ -313,7 +316,12 @@ impl Cagents {
                     .filter(|(_, row)| row.available)
                     .map(|(index, _)| scope_row_control(card, index)),
             )
-            .chain(std::iter::once(card_control_id(card, SCOPE_ADD_CONTROL)))
+            .chain(
+                self.quick_chat
+                    .card(card)
+                    .is_none()
+                    .then(|| card_control_id(card, SCOPE_ADD_CONTROL)),
+            )
             .collect()
     }
 
@@ -471,6 +479,9 @@ impl Cagents {
             self.say_in_chat(target.card, WAITING_FOR_WORKSPACE);
             return focus;
         }
+        if let Some(moved) = self.move_quick_chat(target, project) {
+            return Task::batch([focus, moved]);
+        }
         let Some(checkout) = self
             .sidebar_model
             .project(project)
@@ -533,7 +544,11 @@ impl Cagents {
     /// The draft in `target` as a new one in `directory`. It keeps its
     /// provider, model, permissions and an account chosen for it. One that
     /// nobody chose an account for takes the one its new folder starts on.
-    fn redraft_in(&self, target: Target, directory: PathBuf) -> Result<chat::Session, String> {
+    pub(super) fn redraft_in(
+        &self,
+        target: Target,
+        directory: PathBuf,
+    ) -> Result<chat::Session, String> {
         let source = &self
             .chat_runtime(target)
             .ok_or("This draft changed. Choose the project again.")?
@@ -889,7 +904,7 @@ impl Cagents {
 
     /// Closes `card`, whose chat is now somewhere else, whether or not its
     /// channel is still the one on screen.
-    fn let_moved_chat_go(&mut self, card: CardId) -> Task<Message> {
+    pub(super) fn let_moved_chat_go(&mut self, card: CardId) -> Task<Message> {
         if self.workspace.order().any(|shown| shown == card) {
             self.close_card_unasked(card)
         } else {
@@ -969,7 +984,7 @@ impl Cagents {
         let answer = iced::Task::future(async move {
             let answered = tokio::task::spawn_blocking(move || {
                 saved
-                    .ok_or("workspace storage is unavailable")?
+                    .ok_or("this window has nowhere to save")?
                     .map_err(|refusal| refusal.to_string())?
                     .recv_timeout(SAVE_WAIT)
                     .map_err(|error| error.to_string())?

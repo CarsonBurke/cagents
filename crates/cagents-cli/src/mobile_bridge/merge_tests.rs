@@ -52,6 +52,7 @@ fn question(against: Vec<Against>, held: Option<Held>) -> Question {
             methods: vec![MergeMethod::Squash, MergeMethod::Merge],
             against,
             held,
+            without_checks: false,
         },
         left_out: vec!["Assisted-by: GPT-5".into()],
     }

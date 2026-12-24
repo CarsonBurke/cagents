@@ -142,7 +142,8 @@ update_providers_automatically = true
 provider_cli_storage_limit_mib = 8192
 work_stale_after_days = 7
 candidates_enabled = true
-shortcut_defaults_revision = 10
+terminal_keeps_shell_keys = true
+shortcut_defaults_revision = 11
 preference_defaults_revision = 4
 
 [keyboard_shortcuts]
@@ -154,7 +155,7 @@ chat_permissions = ["Ctrl+O"]
 dictate = ["Ctrl+Shift+Space"]
 new_channel = ["Ctrl+Shift+G"]
 clone_pane = ["Ctrl+Shift+D"]
-close_focused_column = ["Ctrl+W"]
+close_focused_column = ["Ctrl+W", "Ctrl+Shift+W"]
 search_projects = ["Ctrl+Shift+F"]
 find_in_pane = ["Ctrl+F"]
 filter_attention = ["Alt+A"]
@@ -177,6 +178,7 @@ toggle_tab_focus = ["Ctrl+Shift+M"]
 next_decision = ["Alt+Shift+A"]
 end_chat = []
 previous_decision = ["Alt+Shift+Z"]
+quick_chat = ["Ctrl+Shift+A"]
 
 [notifications]
 enabled = true
@@ -274,13 +276,14 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `candidates_enabled` | boolean | `true` | Offers [candidates](user-guide.md#candidates), your open pull requests and branches in progress as one list to go through. When `false`, the window removes the Candidates view, its header button, its links on worktrees and pull request conversations, the **Open candidates** palette entry and shortcut, and stops reading candidates from the daemon. The `open_candidates` chords then go to any other action you bind them to, and come back when candidates are turned on if they are still free. The `cagents candidates` commands still work. Set it under **Settings → Projects → Work** |
 | `work_pull_request_filter` | string | `"any"` | Which work the Worktrees view lists by its pull request: `"any"`, `"with"` or `"without"` |
 | `candidates_pull_request_filter` | string | `"with"` | The same for the Candidates view |
+| `terminal_keeps_shell_keys` | boolean | `true` | While a terminal has focus, gives the program in it the default shortcuts that shells and terminal programs use too. When `false`, those shortcuts act in cagents. Set it under **Settings → Keyboard**; see [Keys a terminal keeps](#keys-a-terminal-keeps) |
 | `check_for_updates` | boolean | `true` | Looks for a new release at startup, every six hours, and on opening **Settings → About** when the last check is over 15 minutes old. A check that cannot reach the release server is retried with backoff, and About offers **Try again**. With this off, About's **Check for updates** checks on request |
 | `update_providers_automatically` | boolean | `true` | Lets the daemon check enrolled provider CLIs at startup and every four hours. Run `cagents provider status` for the last result |
 | `provider_cli_storage_limit_mib` | integer | `8192` | Capacity in MiB for published managed provider executables. An update that would exceed the limit is deferred. Lowering the limit preserves existing versions |
 | `lsp_idle_timeout_seconds` | integer | `600` | Idle language-server lifetime after its final document closes (1 second to 7 days) |
 | `lsp_max_sessions` | integer | `8` | Global language-server limit (1–64); idle servers are evicted in least recently used order, active documents are preserved |
 | `language_servers` | array of tables | built-in list | See [Language servers](#language-servers). An empty list turns off language servers |
-| `shortcut_defaults_revision` | integer | `10` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
+| `shortcut_defaults_revision` | integer | `11` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `palette_recents` | array of strings | `[]` | What was last run from the command palette. Written by cagents |
 | `preference_defaults_revision` | integer | `4` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `keyboard_shortcuts.*` | array of strings | shown above | See [Keyboard shortcuts](#keyboard-shortcuts) |
@@ -343,12 +346,13 @@ modifiers, joined by `+`. Names are case-insensitive.
   `PageDown`, punctuation, or `F1`–`F12`. Use `Comma` and `Plus` for separator
   keys, for example `Ctrl+Comma`.
 - No chord can appear twice, even under different actions.
-- A chord you bind here is not passed to the program running in a pane.
+- A chord you bind here is not passed to the program running in a pane, except
+  for the [keys a terminal keeps](#keys-a-terminal-keeps).
   For that reason, bare `Ctrl+C`, `Ctrl+D`, `Ctrl+Z`, `Ctrl+S`, and `Ctrl+Q`
   cannot be bound. Versions with more modifiers, such as `Ctrl+Shift+C`, can
-  be bound. Other keys a shell uses, such as `Ctrl+W`, `Ctrl+T`, and `Alt`
-  with a letter or arrow, can be bound but then no longer reach a terminal.
-  The defaults bind **Ctrl+W** to close the focused pane, **Alt+Q** and
+  be bound. Other keys a shell uses, such as `Ctrl+K` and `Alt` with a letter
+  or arrow, can be bound but then no longer reach a terminal.
+  The defaults bind **Ctrl+W** and **Ctrl+Shift+W** to close the focused pane, **Alt+Q** and
   **Alt+R** to move to the previous and next pane, **Alt+W** to cycle pane
   width, **Alt+I** to toggle the inspector, **Alt+Shift+I** to show or hide every
   pane's inspector at once, **Alt+A** to show only projects
@@ -356,7 +360,8 @@ modifiers, joined by `+`. Names are case-insensitive.
   previous agent waiting, failed or unread, and **Ctrl+T** to create a native
   thread tab.
 - `find_in_pane` (**Ctrl+F**) finds in the focused editor, chat transcript or
-  terminal scrollback. `search_projects` (**Ctrl+Shift+F**) searches projects.
+  terminal scrollback, and searches projects from a pane without Find.
+  `search_projects` (**Ctrl+Shift+F**) searches projects.
   File and hunk navigation also works in local diff panes. Viewed-file commands
   act only in a pull request pane. The chords reach terminals outside that scope.
 - `chat_account`, `chat_model`, and `chat_permissions` apply only to the
@@ -369,12 +374,30 @@ modifiers, joined by `+`. Names are case-insensitive.
 - **Ctrl+A**, **Ctrl+Z**, **Ctrl+Shift+Z** and **Ctrl+Y** go to a focused
   text field or editor first, as Select All, undo and redo, even when an
   action is bound to them; the action runs only when nothing there takes the
-  chord.
+  chord. A text field in the sidebar or an inspector always keeps them.
+- In a text field in the sidebar or an inspector, `find_in_pane` searches
+  projects rather than the pane.
 - `new_terminal`, `close_focused_column`, `search_projects`,
   `previous_column`, and `next_column` need at least one chord. The rest
   including the command palette, pane actions and the six `review_*` actions
   can be empty lists (`[]`), which leaves
   them unbound.
+
+### Keys a terminal keeps
+
+While a terminal has focus and `terminal_keeps_shell_keys` is `true`, these
+default chords go to the program in it: `Ctrl+W`, `Ctrl+F`, `Ctrl+T`, `F2`,
+`Alt+R` and `Alt+1` through `Alt+9`. On macOS that is only `F2`, as the other
+defaults use `Cmd`.
+
+- An action keeps acting on its other default chords: `Ctrl+Shift+W` closes the
+  terminal, `Ctrl+Shift+N` starts a chat and `Ctrl+PageDown` goes to the next
+  pane.
+- `Ctrl+Shift+F` finds in the terminal instead of searching projects, unless
+  you changed `find_in_pane` or chose `Ctrl+Shift+F` for something yourself.
+- An action whose chords you changed acts on all of them in a terminal too. To
+  close terminals with `Ctrl+W` and leave the other keys to them, set
+  `close_focused_column = ["Ctrl+W"]`.
 
 ## Inspector width
 
@@ -546,7 +569,7 @@ them back as version 3 the next time it saves.
   | `new_terminal` | `Ctrl+T` | `Ctrl+Shift+T` |
   | `new_channel` | `Alt+G` | `Ctrl+Shift+G` |
   | `clone_pane` | `Alt+E` | `Ctrl+Shift+D` |
-  | `close_focused_column` | `Ctrl+Shift+W` (revisions 2–3) | `Ctrl+W` |
+  | `close_focused_column` | `Ctrl+Shift+W` (revisions 2–3), `Ctrl+W` (revisions 1 and 4–10) | `Ctrl+W`, `Ctrl+Shift+W` |
   | `previous_column` | `Alt+Q`, `Alt+Left`; `Ctrl+PageUp` (revisions 2–6) | `Alt+Q`, `Ctrl+PageUp` |
   | `next_column` | `Alt+W`, `Alt+Right`; `Ctrl+PageDown` (revisions 2–6) | `Alt+R`, `Ctrl+PageDown` |
   | `cycle_pane_width` | `Alt+R` (revisions 1 and 4–6), `Ctrl+Shift+R` (revisions 2–3), `Alt+Shift+R` (revision 7) | `Alt+W` |
@@ -560,7 +583,7 @@ them back as version 3 the next time it saves.
   changed, extended, or emptied keeps your chords. A new chord
   another action already uses is not taken from it; if that leaves an action
   with no new chord, it keeps its old default. The next save records
-  `shortcut_defaults_revision = 10`, after which an old default you choose
+  `shortcut_defaults_revision = 11`, after which an old default you choose
   again is kept.
 - **New preference defaults:** a file at an older `preference_defaults_revision`
   (one without it is at revision 1) may hold a preference cagents wrote out
@@ -579,9 +602,10 @@ them back as version 3 the next time it saves.
   `review_previous_file` (Alt+Up), `review_next_unviewed` (Alt+Shift+Down),
   `review_next_change` (Alt+J), `review_previous_change` (Alt+K),
   `fit_panes` (Alt+Shift+W), `toggle_tab_focus` (Ctrl+Shift+M),
-  `next_decision` (Alt+Shift+A), and `previous_decision` (Alt+Shift+Z). If
-  another action already uses that chord, the existing binding is kept and the
-  new action stays unbound (`[]`) until you give it a free chord.
+  `next_decision` (Alt+Shift+A), `previous_decision` (Alt+Shift+Z), and
+  `quick_chat` (Ctrl+Shift+A). If another action already uses that chord, the
+  existing binding is kept and the new action stays unbound (`[]`) until you
+  give it a free chord.
 - **Your bindings:** any binding you set yourself is kept, including an empty
   list. A conflicting binding that you set yourself is still an error.
 

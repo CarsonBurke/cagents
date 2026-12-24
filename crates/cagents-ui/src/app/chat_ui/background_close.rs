@@ -1496,7 +1496,7 @@ impl Cagents {
                 } else if self.reopen_awaits_stop(card) {
                     tasks.push(self.fail_reopening(
                         card,
-                        "The shared workspace changed. Review this chat before reopening it.",
+                        "Your projects changed meanwhile. Review this chat before reopening it.",
                     ));
                 }
             }

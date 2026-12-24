@@ -301,6 +301,13 @@ fn notes(report: &Report, at_ms: i64, now: u64) -> Vec<String> {
             short(report.total.unpriced_tokens)
         ));
     }
+    if report.total.reported_microusd.is_some() {
+        notes.push(
+            "Reported cost is what an agent's own program said, which it may say on a \
+             subscription too. Turns with one are left out of the cost at API prices."
+                .into(),
+        );
+    }
     if report.total.estimated_microusd.is_some() {
         notes.push(
             "What use would cost at API prices is an estimate: a subscription isn't charged it."

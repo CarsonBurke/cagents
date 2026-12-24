@@ -102,7 +102,6 @@ fn minute(calendar: &Calendar) -> Minute {
 #[derive(PartialEq)]
 pub(super) struct AutomationsKey {
     rows: u64,
-    waits: u64,
     unseen_pauses: u64,
     search: String,
     minute: Minute,
@@ -165,7 +164,6 @@ impl State {
     pub(super) fn automation_rows(&self, calendar: &Calendar) -> Rc<Vec<AutomationRow>> {
         let key = AutomationsKey {
             rows: self.rows.version,
-            waits: self.waits.version,
             unseen_pauses: self.unseen_pauses.version,
             search: self.search.clone(),
             minute: minute(calendar),
@@ -202,8 +200,13 @@ impl State {
                 (false, Some(_)) => "Paused · Built-in",
             },
             scope: scope_label(row).into_owned(),
-            // An event says what starts it; a schedule, when.
+            // An event says what starts it; a schedule, when. Pausing ends
+            // the run that waits then, so one waiting under a paused
+            // automation was started by hand since, and goes on.
             next: match row.event.as_ref().and_then(When::event_summary) {
+                _ if !row.enabled && row.waiting.is_some() => {
+                    "Next: its waiting run, started by hand".to_owned()
+                }
                 Some(event) => event.to_owned(),
                 None => format!(
                     "Next: {}",
@@ -212,7 +215,7 @@ impl State {
                         .map_or_else(|| "—".to_owned(), |next| moment(calendar, next.due_ms))
                 ),
             },
-            last: format!("Last: {}", self.last_label(row)),
+            last: format!("Last: {}", last_label(row)),
             blocked: row.blocked.clone(),
         }
     }
@@ -239,6 +242,15 @@ impl State {
     }
 }
 
+/// How an automation's newest run reads: one that waits says what for.
+pub(super) fn last_label(row: &Summary) -> &str {
+    match (&row.waiting, row.last_state) {
+        (Some(waiting), _) => waiting,
+        (None, Some(state)) => state.label(),
+        (None, None) => "No runs",
+    }
+}
+
 fn run_label(firing: &Firing, named: bool, calendar: &Calendar) -> String {
     use crate::automations::Trigger;
     let origin = match &firing.trigger {
@@ -260,6 +272,11 @@ fn run_label(firing: &Firing, named: bool, calendar: &Calendar) -> String {
         } => format!(
             "{} · {repository}#{number} merged",
             ago(calendar, firing.created_ms)
+        ),
+        Trigger::StewardQueue { work, mode, .. } => format!(
+            "{} · {}: {work}",
+            ago(calendar, firing.created_ms),
+            mode.label()
         ),
         Trigger::RetiredCandidateSteward { .. } => {
             format!("{} · Candidate steward", ago(calendar, firing.created_ms))
@@ -425,6 +442,7 @@ mod tests {
             skip: None,
             diagnostic: None,
             skipped_occurrences: None,
+            account: None,
         }
     }
 

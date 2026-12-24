@@ -3008,3 +3008,91 @@ fn the_tabs_chat_switch_says_why_it_is_unavailable() {
     let (app, card, _directory) = super::super::tests::live_codex_view_app();
     assert_eq!(switch(&app, card), (true, None));
 }
+
+/// A chat's tab says that it is out of usage only where neither its
+/// channel's row in the sidebar nor the line above its composer does.
+#[test]
+fn a_tab_marks_a_usage_limit_only_where_nothing_else_in_sight_does() {
+    use super::super::chat_ui::{
+        limit_wait::SaidOut,
+        tests::{draft_chat, live_chat_for_provider},
+    };
+    use crate::agent::{Activity, ActivityState, Provider};
+    use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel, ProjectId};
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, None);
+    let beside = draft_chat(&mut app);
+    let _ = app.workspace.resize_viewport(1_200.0);
+    let _ = app.workspace.focus(card);
+    app.sidebar_state
+        .set_card_activity(card, Activity::new(Provider::Claude, ActivityState::Idle));
+    app.sidebar_state.set_card_limited(card, true);
+    let marked = |app: &Cagents| app.tab_attention(card).limited != 0;
+    Arc::make_mut(&mut app.durable).channels.clear();
+    app.set_projects_collapsed(false);
+    assert!(marked(&app), "a chat in no channel has no row");
+
+    let project = ProjectId::new();
+    app.sidebar_model
+        .projects
+        .push(crate::sidebar::SidebarProject::new(
+            project,
+            crate::repository::RepositoryId::new(),
+            "project".into(),
+            "/w".into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(ProjectChannel {
+            id: ChannelId::new(),
+            project_id: project,
+            title: "Webhook retries".into(),
+            title_source: ChannelTitleSource::Manual,
+            ordinal: 0,
+            shared: false,
+            focused: Some(card),
+            cards: vec![card, beside],
+            checkout: None,
+        });
+    app.refresh_sidebar_channels();
+    assert!(!marked(&app), "its row says it");
+
+    let report = |app: &mut Cagents, state| {
+        app.sidebar_state
+            .set_card_activity(beside, Activity::new(Provider::Codex, state));
+        app.refresh_sidebar_channels();
+    };
+    report(&mut app, ActivityState::Question);
+    assert!(marked(&app), "its row marks the other chat's question");
+    report(&mut app, ActivityState::Idle);
+    assert!(!marked(&app));
+
+    let fold = SidebarAction::ToggleProject(project);
+    app.sidebar_state.apply(&fold);
+    assert!(marked(&app), "a folded project draws no row for it");
+    app.sidebar_state.apply(&fold);
+    assert!(!marked(&app));
+
+    for (query, listed) in [("webhook", true), ("invoices", false), ("", true)] {
+        app.sidebar_state
+            .apply(&SidebarAction::SearchChanged(query.into()));
+        assert_eq!(marked(&app), !listed, "searching for {query:?}");
+    }
+
+    app.set_projects_collapsed(true);
+    assert!(marked(&app), "the folded sidebar doesn't say which chat");
+
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+        panic!("a chat");
+    };
+    runtime.wait_for_usage_for_test(SaidOut::Own);
+    assert!(!marked(&app), "the line above its composer says it");
+    assert_ne!(
+        app.sidebar_state.card_attention(card).limited,
+        0,
+        "the sidebar keeps its mark"
+    );
+}

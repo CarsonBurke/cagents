@@ -523,6 +523,16 @@ impl NoticeLog {
         }
     }
 
+    /// Takes `key`'s answer out of the status bar because the row it is about
+    /// has shown it: one thing is told in one place. It stays in Notices, and
+    /// one with details says more than the row does, so it stays in both.
+    pub(super) fn shown_on_row(&mut self, key: NoticeKey) {
+        for entry in &mut self.entries {
+            entry.put_away |=
+                entry.notice.details.is_none() && entry.notice.key.as_ref() == Some(&key);
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.entries.clear();
     }
@@ -1163,14 +1173,15 @@ pub(super) fn quarantined_write_line<'a>(
         unix_time_label(write.refused_at_unix_ms),
     );
     // Changing the card cannot supersede a refusal of the card
-    // itself, so name the remedy the generic guidance only implies.
+    // itself, so name the remedy the generic guidance only implies, and
+    // what it costs.
     if matches!(
         write.subject,
         WriteSubject::CardIdentity { .. }
             | WriteSubject::Workspace { card: Some(_) }
             | WriteSubject::Pane { .. }
     ) {
-        line.push_str(" · closing the pane clears it");
+        line.push_str(" · closing the pane clears this, without saving what was refused");
     }
     match write.held_back {
         0 => {}
@@ -1193,6 +1204,13 @@ pub(super) fn save_quarantine_view<'a>(
         return None;
     }
     let title = match health.quarantined.len() {
+        _ if health
+            .quarantined
+            .iter()
+            .any(|write| write.subject.is_whole_window()) =>
+        {
+            "Changes in this window aren't being saved — storage refused them".to_owned()
+        }
         1 => "A change cannot be saved — storage refused it".to_owned(),
         count => format!("{count} changes cannot be saved — storage refused them"),
     };
@@ -1208,10 +1226,11 @@ pub(super) fn save_quarantine_view<'a>(
     // A requested retry keeps its button, busy, so the recovery action
     // beside it stays put and the button itself says the retry is under
     // way; with the retry on the lane's notice, this one says so.
+    let guidance = quarantine_guidance(&health.quarantined);
     let guidance = if health.retry_requested && lane_offers_retry {
-        "Retry requested; waiting for the session writer."
+        format!("Retry requested. {guidance}").into()
     } else {
-        QUARANTINE_GUIDANCE
+        std::borrow::Cow::Borrowed(guidance)
     };
     let action =
         ((health.offers_retry() || health.retry_requested) && !lane_offers_retry).then(|| {

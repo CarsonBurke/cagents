@@ -1,0 +1,719 @@
+//! The steward queue: what the person marked, in order, and how each item's
+//! run went. It shares the automations' database, so an item is handed to its
+//! run in the transaction that creates the run: a daemon that stops at any
+//! point leaves the item either waiting or with exactly that run.
+
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use uuid::Uuid;
+
+use super::Registry;
+use crate::{
+    automations::{Automation, Firing, FiringState, PromptScope, When},
+    candidates::{
+        items::ItemRef,
+        steward::{Entry, Mode, Queue, State, Taker, name},
+    },
+};
+
+/// Finished items are kept this long, and at most this many, so the queue
+/// says what became of what was marked without growing for good.
+const FINISHED_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+const FINISHED_KEPT: usize = 200;
+
+/// Schema 71. `attempt` names one try at an item: the run that gets it carries
+/// it, and an item queued again has another. A row with a `firing` and no
+/// `finished_ms` is that run's.
+pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE automation_steward_queue (
+             id TEXT PRIMARY KEY,
+             item TEXT NOT NULL,
+             mode TEXT NOT NULL,
+             position INTEGER NOT NULL,
+             state TEXT NOT NULL,
+             queued_ms INTEGER NOT NULL,
+             attempt TEXT NOT NULL UNIQUE,
+             automation TEXT,
+             firing TEXT,
+             finished_ms INTEGER,
+             note TEXT
+         ) STRICT;",
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Undoes [`migrate`] for an older daemon, which knows no steward queue. As
+/// the merges' conversion does, each automation the queue starts becomes a
+/// removed one, its history kept, with a schedule it never runs on, and its
+/// runs read as runs started by hand.
+pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
+    let stewards = |column: &str, path: &str| {
+        format!("json_valid({column}) AND json_type({column}, '{path}.steward_queue') = 'object'")
+    };
+    let mut batch = format!(
+        "DROP TABLE automation_steward_queue;
+         UPDATE automation_firings SET record = json_set(json_remove(record, '$.trigger'),
+             '$.trigger', json_object('manual', json_object('request',
+                 json_extract(record, '$.trigger.steward_queue.attempt'))))
+             WHERE json_valid(record)
+               AND json_type(record, '$.trigger.steward_queue') IS NOT NULL;
+         UPDATE automations SET enabled = 0, next_due_ms = NULL, active_firing = NULL,
+             deleted_ms = COALESCE(deleted_ms, updated_ms),
+             record = json_remove(json_set(record, '$.enabled', json('false'), '$.next', NULL,
+                 '$.active_firing', NULL), '$.also_active'),
+             summary = CASE WHEN json_valid(summary) THEN json_set(summary,
+                 '$.enabled', json('false'), '$.next', NULL, '$.active_firing', NULL)
+                 ELSE summary END
+             WHERE {};
+         UPDATE automations SET summary = json_remove(summary, '$.event')
+             WHERE json_valid(summary)
+               AND json_type(summary, '$.event.steward_queue') IS NOT NULL;",
+        stewards("record", "$.definition"),
+    );
+    for (table, column, path) in super::automations::DEFINITIONS {
+        batch.push_str(&format!(
+            "UPDATE {table} SET {column} = json_remove(json_set({column}, '{path}.schedule',
+                 json('{never}')), '{path}.steward_queue')
+                 WHERE {};",
+            stewards(column, path),
+            never = super::automations::NEVER,
+        ));
+    }
+    tx.execute_batch(&batch).map_err(|error| error.to_string())
+}
+
+/// What an item whose project was closed waits for.
+pub(crate) const PROJECT_CLOSED: &str = "Its project is closed. It goes on once you open it again";
+
+/// An automation that works through the queue now: on, and not removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Steward {
+    pub(crate) id: Uuid,
+    pub(crate) name: String,
+    pub(crate) execution_revision: u64,
+    /// Its own project.
+    pub(crate) repository: std::path::PathBuf,
+    /// Where it works on what has no worktree in that project.
+    pub(crate) directory: std::path::PathBuf,
+    pub(crate) scope: PromptScope,
+    pub(crate) created_ms: u64,
+    /// Whether it may start another run beside those it has.
+    pub(crate) has_room: bool,
+}
+
+/// Which of `stewards` takes an item of `project`: one for that project
+/// before one for every project, then the oldest. It is the same one whether
+/// it has room or not, so an item waits for the prompt meant for it.
+pub(crate) fn taker<'a>(stewards: &'a [Steward], project: &std::path::Path) -> Option<&'a Steward> {
+    stewards
+        .iter()
+        .filter(|steward| match steward.scope {
+            PromptScope::Everywhere => true,
+            PromptScope::Project => steward.repository == project,
+        })
+        .min_by_key(|steward| (steward.scope, steward.created_ms, steward.id))
+}
+
+/// An item that waits for a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Waiting {
+    pub(crate) attempt: Uuid,
+    pub(crate) item: ItemRef,
+    pub(crate) mode: Mode,
+}
+
+struct Row {
+    id: String,
+    entry: Entry,
+    attempt: Uuid,
+}
+
+fn word<T: serde::Serialize>(value: T) -> Result<String, String> {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(word)) => Ok(word),
+        other => Err(format!("not a word: {other:?}")),
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(word: String) -> Result<T, String> {
+    serde_json::from_value(serde_json::Value::String(word))
+        .map_err(|error| format!("The steward queue holds something unknown: {error}"))
+}
+
+/// Every row in the order a reader is given them: what runs, what waits, and
+/// what is finished, newest first.
+fn rows(db: &Connection) -> Result<Vec<Row>, String> {
+    db.prepare_cached(
+        "SELECT q.id, q.item, q.mode, q.state, q.queued_ms, q.finished_ms, q.note, q.attempt,
+                q.firing, q.automation, json_extract(a.record, '$.definition.name'),
+                json_extract(f.record, '$.agent')
+         FROM automation_steward_queue q
+         LEFT JOIN automations a ON a.id = q.automation
+         LEFT JOIN automation_firings f ON f.id = q.firing
+         ORDER BY q.finished_ms IS NOT NULL, q.firing IS NULL, q.finished_ms DESC, q.position",
+    )
+    .and_then(|mut query| {
+        query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    (row.get::<_, String>(2)?, row.get::<_, String>(3)?),
+                    (row.get::<_, u64>(4)?, row.get::<_, Option<u64>>(5)?),
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    (
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, Option<String>>(10)?,
+                    ),
+                    row.get::<_, Option<String>>(11)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    })
+    .map_err(|error| error.to_string())?
+    .into_iter()
+    .map(
+        |(id, item, (mode, state), (queued, finished), note, attempt, firing, taker, agent)| {
+            let automation = match taker {
+                (Some(id), Some(name)) => Some(Taker {
+                    id: parse(id)?,
+                    name,
+                }),
+                _ => None,
+            };
+            Ok(Row {
+                entry: Entry {
+                    id: parse(id.clone())?,
+                    item: serde_json::from_str(&item).map_err(|error| {
+                        format!("An item of the steward queue can't be read: {error}")
+                    })?,
+                    mode: parse(mode)?,
+                    state: parse(state)?,
+                    queued_at_unix_ms: queued,
+                    finished_at_unix_ms: finished,
+                    automation,
+                    firing: firing.map(parse).transpose()?,
+                    agent: agent.map(parse).transpose()?,
+                    note,
+                },
+                id,
+                attempt: parse(attempt)?,
+            })
+        },
+    )
+    .collect()
+}
+
+fn next_position(tx: &Transaction<'_>) -> Result<i64, String> {
+    tx.query_row(
+        "SELECT COALESCE(max(position), 0) + 1 FROM automation_steward_queue",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Whether `attempt` is still an item that waits. The claim of its run asks in
+/// its own transaction.
+pub(super) fn waits(tx: &Transaction<'_>, attempt: Uuid) -> Result<bool, String> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM automation_steward_queue
+             WHERE attempt = ?1 AND firing IS NULL AND finished_ms IS NULL)",
+        [attempt.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Hands the item waiting as `attempt` to `firing`, in the transaction that
+/// claims that run.
+pub(super) fn claim(tx: &Transaction<'_>, attempt: Uuid, firing: &Firing) -> Result<(), String> {
+    let claimed = tx
+        .execute(
+            "UPDATE automation_steward_queue
+                 SET state = 'running', automation = ?2, firing = ?3, note = NULL
+                 WHERE attempt = ?1 AND firing IS NULL AND finished_ms IS NULL",
+            params![
+                attempt.to_string(),
+                firing.automation.to_string(),
+                firing.id.to_string()
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    if claimed != 1 {
+        return Err("The item left the steward queue before its run started".into());
+    }
+    Ok(())
+}
+
+/// Has the items `automation` runs say how their runs stand. Called whenever
+/// it is saved, which every change of one of its runs ends with.
+pub(super) fn settle(tx: &Connection, automation: &Automation) -> Result<(), String> {
+    let held = serde_json::to_string(&automation.held().collect::<Vec<_>>())
+        .map_err(|error| error.to_string())?;
+    let rows: Vec<(String, String, Option<String>)> = tx
+        .prepare_cached(
+            "SELECT q.id, q.firing, f.record FROM automation_steward_queue q
+             LEFT JOIN automation_firings f ON f.id = q.firing
+             WHERE q.automation = ?1 AND q.firing IS NOT NULL
+               AND (q.finished_ms IS NULL OR q.firing IN (SELECT value FROM json_each(?2)))",
+        )
+        .and_then(|mut query| {
+            query
+                .query_map(params![automation.id.to_string(), held], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .map_err(|error| error.to_string())?;
+    for (id, _, record) in rows {
+        let firing: Option<Firing> = record
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let standing = firing.as_ref().map_or_else(
+            || Standing::Ended {
+                state: State::NeedsMe,
+                note: Some("Its run is no longer in the automation's history".into()),
+                finished_ms: automation.updated_ms,
+            },
+            |firing| Standing::of(automation, firing),
+        );
+        standing.save(tx, &id)?;
+    }
+    Ok(())
+}
+
+/// What a run leaves its item as.
+enum Standing {
+    /// The run goes on.
+    Held { state: State, note: Option<String> },
+    Ended {
+        state: State,
+        note: Option<String>,
+        finished_ms: u64,
+    },
+    /// Nothing ran, because the automation was turned off, changed or stopped
+    /// first. The item keeps its place and waits for one that takes it.
+    Back { note: Option<String> },
+}
+
+impl Standing {
+    fn of(automation: &Automation, firing: &Firing) -> Self {
+        let note = firing.diagnostic.clone();
+        let finished_ms = firing.finished_ms.unwrap_or(automation.updated_ms);
+        let ended = |state, note| Self::Ended {
+            state,
+            note,
+            finished_ms,
+        };
+        match firing.state {
+            FiringState::Prechecking | FiringState::Accepted | FiringState::Running => Self::Held {
+                state: State::Running,
+                note,
+            },
+            FiringState::Waiting => Self::Held {
+                state: State::NeedsMe,
+                note,
+            },
+            FiringState::Succeeded => ended(State::Done, None),
+            FiringState::Interrupted => ended(
+                State::NeedsMe,
+                Some(note.unwrap_or_else(|| {
+                    "Its run was cut off. See how far it came, then queue it again".into()
+                })),
+            ),
+            FiringState::Skipped | FiringState::Failed | FiringState::Cancelled => {
+                let unwanted = !automation.enabled
+                    || automation.blocked.is_some()
+                    || automation.execution_revision != firing.revision;
+                // One cancelled as it started may have been sent its prompt.
+                let sent = firing.state == FiringState::Cancelled && firing.run.is_some();
+                if firing.started_ms.is_none()
+                    && (firing.state == FiringState::Skipped || unwanted && !sent)
+                {
+                    Self::Back { note }
+                } else {
+                    let note = note.or_else(|| {
+                        (firing.state == FiringState::Cancelled)
+                            .then(|| "Its run was stopped".into())
+                    });
+                    ended(State::Failed, note)
+                }
+            }
+        }
+    }
+
+    fn save(self, tx: &Connection, id: &str) -> Result<(), String> {
+        let (state, note, finished_ms, attempt) = match self {
+            Self::Held { state, note } => (state, note, None, None),
+            Self::Ended {
+                state,
+                note,
+                finished_ms,
+            } => (state, note, Some(finished_ms), None),
+            Self::Back { note } => (State::Queued, note, None, Some(Uuid::new_v4().to_string())),
+        };
+        // Left alone where it says so already, as most saves of an automation
+        // change nothing about its items.
+        tx.execute(
+            "UPDATE automation_steward_queue SET state = ?2, note = ?3, finished_ms = ?4,
+                 attempt = COALESCE(?5, attempt),
+                 firing = CASE WHEN ?5 IS NULL THEN firing END,
+                 automation = CASE WHEN ?5 IS NULL THEN automation END
+             WHERE id = ?1 AND (state, note, finished_ms) IS NOT (?2, ?3, ?4)",
+            params![id, word(state)?, note, finished_ms, attempt],
+        )
+        .map(drop)
+        .map_err(|error| error.to_string())
+    }
+}
+
+impl Registry {
+    /// The whole queue, each item that waits with the automation that would
+    /// take it now.
+    pub(crate) fn steward_queue(&self) -> Result<Queue, String> {
+        let stewards = self.stewards()?;
+        let entries = rows(&self.db)?
+            .into_iter()
+            .map(|row| {
+                let mut entry = row.entry;
+                if entry.state == State::Queued {
+                    entry.automation = taker(&stewards, &entry.item.project).map(|steward| Taker {
+                        id: steward.id,
+                        name: steward.name.clone(),
+                    });
+                }
+                entry
+            })
+            .collect();
+        Ok(Queue { entries })
+    }
+
+    /// Every automation that works through the queue now.
+    pub(crate) fn stewards(&self) -> Result<Vec<Steward>, String> {
+        let records: Vec<String> = self
+            .db
+            .prepare_cached(
+                "SELECT record FROM automations WHERE deleted_ms IS NULL AND enabled = 1
+                     AND json_type(record, '$.definition.steward_queue') = 'object'",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(records
+            .into_iter()
+            .filter_map(|record| {
+                let automation = serde_json::from_str::<Automation>(&record).ok()?;
+                let When::StewardQueue { scope, .. } = automation.definition.when else {
+                    return None;
+                };
+                Some(Steward {
+                    id: automation.id,
+                    has_room: automation.has_room() && automation.blocked.is_none(),
+                    execution_revision: automation.execution_revision,
+                    created_ms: automation.created_ms,
+                    scope,
+                    name: automation.definition.name,
+                    repository: automation.definition.agent.target.repository,
+                    directory: automation.definition.agent.target.directory,
+                })
+            })
+            .collect())
+    }
+
+    /// The items that wait, in the order they are taken.
+    pub(crate) fn waiting_for_steward(&self) -> Result<Vec<Waiting>, String> {
+        Ok(rows(&self.db)?
+            .into_iter()
+            .filter(|row| row.entry.state == State::Queued)
+            .map(|row| Waiting {
+                attempt: row.attempt,
+                item: row.entry.item,
+                mode: row.entry.mode,
+            })
+            .collect())
+    }
+
+    /// Queues `items` in this order; see
+    /// [`Request::Mark`](crate::candidates::steward::Request::Mark).
+    pub(crate) fn mark_for_steward(
+        &mut self,
+        items: &[ItemRef],
+        mode: Mode,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        self.change_steward_queue(|tx| {
+            let mut known = rows(tx)?;
+            let mut changed = false;
+            for item in items {
+                let found = known.iter().position(|row| row.entry.is(item));
+                if let Some(at) = found {
+                    let row = &mut known[at];
+                    if row.entry.is_held() {
+                        continue;
+                    }
+                    if row.entry.state == State::Queued {
+                        row.entry.mode = mode;
+                        tx.execute(
+                            "UPDATE automation_steward_queue SET mode = ?2, item = ?3 WHERE id = ?1",
+                            params![row.id, word(mode)?, encode(item)?],
+                        )
+                        .map_err(|error| error.to_string())?;
+                        changed = true;
+                        continue;
+                    }
+                    delete(tx, &row.id)?;
+                    known.remove(at);
+                }
+                let id = Uuid::new_v4();
+                let attempt = Uuid::new_v4();
+                tx.execute(
+                    "INSERT INTO automation_steward_queue(
+                         id, item, mode, position, state, queued_ms, attempt)
+                     VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)",
+                    params![
+                        id.to_string(),
+                        encode(item)?,
+                        word(mode)?,
+                        next_position(tx)?,
+                        now_ms,
+                        attempt.to_string(),
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+                known.push(Row {
+                    id: id.to_string(),
+                    entry: Entry {
+                        id,
+                        item: item.clone(),
+                        mode,
+                        state: State::Queued,
+                        queued_at_unix_ms: now_ms,
+                        finished_at_unix_ms: None,
+                        automation: None,
+                        firing: None,
+                        agent: None,
+                        note: None,
+                    },
+                    attempt,
+                });
+                changed = true;
+            }
+            if !changed && !items.is_empty() {
+                return Err("An automation has already taken it. Stop its run to queue it again".into());
+            }
+            tx.execute(
+                "DELETE FROM automation_steward_queue WHERE finished_ms IS NOT NULL
+                     AND (finished_ms < ?1 OR id NOT IN (
+                         SELECT id FROM automation_steward_queue WHERE finished_ms IS NOT NULL
+                         ORDER BY finished_ms DESC LIMIT ?2))",
+                params![now_ms.saturating_sub(FINISHED_KEPT_MS), FINISHED_KEPT],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+        })
+    }
+
+    /// Moves an item that waits in front of `before`, or to the end.
+    pub(crate) fn move_in_steward_queue(
+        &mut self,
+        id: Uuid,
+        before: Option<Uuid>,
+    ) -> Result<(), String> {
+        const STARTED: &str = "That item no longer waits, so it has no place to move";
+        self.change_steward_queue(|tx| {
+            let mut order: Vec<Uuid> = rows(tx)?
+                .into_iter()
+                .filter(|row| row.entry.state == State::Queued)
+                .map(|row| row.entry.id)
+                .collect();
+            if before == Some(id) {
+                return Ok(());
+            }
+            let from = order.iter().position(|queued| *queued == id);
+            order.remove(from.ok_or(STARTED)?);
+            let to = match before {
+                Some(before) => order
+                    .iter()
+                    .position(|queued| *queued == before)
+                    .ok_or("The item to move it in front of no longer waits")?,
+                None => order.len(),
+            };
+            order.insert(to, id);
+            let first = next_position(tx)?;
+            for (position, id) in (first..).zip(&order) {
+                tx.execute(
+                    "UPDATE automation_steward_queue SET position = ?2 WHERE id = ?1",
+                    params![id.to_string(), position],
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Takes items off the queue, all or, where a run has one, none. One that
+    /// is gone already stays gone.
+    pub(crate) fn remove_from_steward_queue(&mut self, ids: &[Uuid]) -> Result<(), String> {
+        self.change_steward_queue(|tx| {
+            for row in rows(tx)?.iter().filter(|row| ids.contains(&row.entry.id)) {
+                if row.entry.is_held() {
+                    return Err(format!(
+                        "An automation has taken {}. Stop its run, in the automation's history, before taking it off the queue",
+                        name(&row.entry.item)
+                    ));
+                }
+                delete(tx, &row.id)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The folders the queue's runs work in, until each is let go of: no two
+    /// work in one at a time.
+    pub(crate) fn steward_folders(&self) -> Result<Vec<std::path::PathBuf>, String> {
+        let held: Vec<(String, String)> = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT f.record, a.record FROM {HELD}
+                 JOIN automation_firings f ON f.id = held.firing
+                 JOIN automations a ON a.id = held.automation
+                 WHERE json_type(f.record, '$.trigger.steward_queue') = 'object'",
+                HELD = super::automations::HELD
+            ))
+            .and_then(|mut query| {
+                query
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|error| error.to_string())?;
+        let mut folders = Vec::with_capacity(held.len());
+        for (firing, automation) in held {
+            let read = |error: serde_json::Error| error.to_string();
+            let firing: Firing = serde_json::from_str(&firing).map_err(read)?;
+            let automation: Automation = serde_json::from_str(&automation).map_err(read)?;
+            let own = &automation.definition.agent.target;
+            if let Some(work) = work_of(&self.db, &firing)? {
+                folders.push(work.folder(&own.repository, &own.directory).to_path_buf());
+            }
+        }
+        Ok(folders)
+    }
+
+    /// Has the item waiting as `attempt` say what keeps it from its run, or
+    /// nothing any more.
+    pub(crate) fn steward_item_says(
+        &mut self,
+        attempt: Uuid,
+        note: Option<&str>,
+    ) -> Result<(), String> {
+        // Looked at time and again, so left alone where it says so already.
+        self.db
+            .execute(
+                "UPDATE automation_steward_queue SET note = ?2
+                     WHERE attempt = ?1 AND firing IS NULL AND finished_ms IS NULL
+                       AND note IS NOT ?2",
+                params![attempt.to_string(), note],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Takes back any of `notes` that [`steward_item_says`] had an item still
+    /// waiting say, or only the one waiting as `only`.
+    ///
+    /// [`steward_item_says`]: Self::steward_item_says
+    pub(crate) fn steward_items_unsay(
+        &mut self,
+        notes: &[&str],
+        only: Option<Uuid>,
+    ) -> Result<(), String> {
+        let notes = serde_json::to_string(notes).map_err(|error| error.to_string())?;
+        self.db
+            .execute(
+                "UPDATE automation_steward_queue SET note = NULL
+                     WHERE firing IS NULL AND finished_ms IS NULL
+                       AND note IN (SELECT value FROM json_each(?1))
+                       AND (?2 IS NULL OR attempt = ?2)",
+                params![notes, only.map(|attempt| attempt.to_string())],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Ends the item waiting as `attempt` without a run. Nothing changes if it
+    /// got one, or was taken off, meanwhile.
+    pub(crate) fn finish_unstarted_steward_item(
+        &mut self,
+        attempt: Uuid,
+        state: State,
+        note: &str,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        self.change_steward_queue(|tx| {
+            tx.execute(
+                "UPDATE automation_steward_queue SET state = ?2, note = ?3, finished_ms = ?4
+                     WHERE attempt = ?1 AND firing IS NULL AND finished_ms IS NULL",
+                params![attempt.to_string(), word(state)?, note, now_ms],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+        })
+    }
+
+    fn change_steward_queue(
+        &mut self,
+        change: impl FnOnce(&Transaction<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        change(&tx)?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+}
+
+/// The work the run of `firing` is about, where the queue started it.
+pub(super) fn work_of(
+    db: &Connection,
+    firing: &Firing,
+) -> Result<Option<crate::candidates::steward::Work>, String> {
+    if !matches!(
+        firing.trigger,
+        crate::automations::Trigger::StewardQueue { .. }
+    ) {
+        return Ok(None);
+    }
+    let input: Option<String> = db
+        .query_row(
+            "SELECT input FROM automation_firings WHERE id = ?1",
+            [firing.id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .flatten();
+    input
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| format!("What the run is about can't be read: {error}"))
+}
+
+fn delete(tx: &Transaction<'_>, id: &str) -> Result<(), String> {
+    tx.execute("DELETE FROM automation_steward_queue WHERE id = ?1", [id])
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+fn encode(item: &ItemRef) -> Result<String, String> {
+    serde_json::to_string(item).map_err(|error| error.to_string())
+}

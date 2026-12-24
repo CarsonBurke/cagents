@@ -544,9 +544,6 @@ fn withdraw_own(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .withdraw_cagents_messages(recipient, super::WITHDRAWN, super::now())?;
-    if let Some(work) = host.services().work() {
-        work.news_unsaid(&withdrawn.unsaid);
-    }
     if withdrawn.runs > 0 {
         super::announce(host, registry);
     }
@@ -558,8 +555,8 @@ fn withdraw_own(
 }
 
 /// Whether `message`, about to be handed to `session` of `recipient`, is
-/// cagents' own and stays unsaid, since the person stopped that conversation or
-/// it has read meanwhile all the message tells. Any other message may set it to work again, and what cagents wrote does not
+/// cagents' own and stays unsaid, since the person stopped that conversation.
+/// Any other message may set it to work again, and what cagents wrote does not
 /// follow it there. Where nothing tells who was stopped, cagents says nothing.
 fn stays_unsaid(
     host: &SharedHost,
@@ -574,7 +571,7 @@ fn stays_unsaid(
         session,
     );
     let withdrawn = match halted {
-        Ok(Some(false)) => return already_read(host, registry, message, recipient, session),
+        Ok(Some(false)) => return Ok(false),
         Ok(_) => withdraw_own(host, registry, recipient),
         Err(error) => Err(error),
     };
@@ -586,34 +583,6 @@ fn stays_unsaid(
             Ok(false)
         }
     }
-}
-
-/// Whether `message` tells `recipient` only what it has read itself since. It
-/// then counts as read.
-fn already_read(
-    host: &SharedHost,
-    registry: &SharedRegistry,
-    message: &Message,
-    recipient: Lineage,
-    session: TerminalId,
-) -> Result<bool, String> {
-    if !message.from.is_cagents()
-        || !host
-            .services()
-            .work()
-            .is_some_and(|work| work.news_is_read(message.id))
-    {
-        return Ok(false);
-    }
-    let receipt = Receipt {
-        ids: vec![message.id],
-    };
-    registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .acknowledge_messages(Some(recipient), Some(session), &receipt, super::now())
-        .map_err(|error| error.to_string())?;
-    Ok(true)
 }
 
 /// Whether the run `request` asks for, about to reach the provider of
@@ -2128,6 +2097,8 @@ impl Handle {
             let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
             state.delivery_retry_at.take_if(|at| *at <= super::now());
         }
+        // From the first pass on, something starts what was cut off.
+        crate::host::unfinished::runs_changed(host);
         let (queued_failed, deferred) = self.start_queued(host);
         let compaction_due = self.deliver_compactions(host, &limits);
         let continuation_due = self.0.continuations.step(self, host, &limits, super::now());

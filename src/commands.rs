@@ -444,7 +444,7 @@ pub enum RunError {
     Unsupported,
     #[error("{0}")]
     InvalidRequest(String),
-    #[error("This command was removed or renamed")]
+    #[error("This command was removed")]
     CommandUnavailable { command: Uuid },
     #[error("The command changed since it was listed (current revision {current_revision})")]
     CommandChanged { current_revision: u64 },
@@ -658,6 +658,59 @@ impl RoutingReason {
             reset_ms: score.reset_ms,
         }
     }
+
+    /// How the run's account was chosen, in a reader's words.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::SelectedAccount => "the default account for this project".into(),
+            Self::PaceSurplus {
+                remaining_basis_points,
+                window_remaining_basis_points,
+                ..
+            } => format!(
+                "most usage to spare: {}% left with {}% of its window to go",
+                remaining_basis_points / 100,
+                window_remaining_basis_points / 100
+            ),
+            Self::MissingUsage { .. } => "no usage reported yet to compare".into(),
+            Self::UserOverride => "chosen for this run".into(),
+            Self::Capacity {
+                remaining_basis_points,
+                committed_basis_points,
+                risk_basis_points,
+                risk_window,
+                safe,
+                ..
+            } => {
+                let percent = |basis_points: &u16| (basis_points + 50) / 100;
+                let mut reason = if *safe {
+                    format!(
+                        "most allowance likely to go unused: {}% left",
+                        percent(remaining_basis_points)
+                    )
+                } else {
+                    format!(
+                        "every account may run out; this one stalls the least work: {}% left",
+                        percent(remaining_basis_points)
+                    )
+                };
+                if *committed_basis_points >= 50 {
+                    reason.push_str(&format!(
+                        ", about {}% expected for work in progress",
+                        percent(committed_basis_points)
+                    ));
+                }
+                if !*safe {
+                    reason.push_str(&format!(
+                        ", {}% likely to run out before {} resets",
+                        percent(risk_basis_points),
+                        risk_window.allowance()
+                    ));
+                }
+                reason
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -690,6 +743,6 @@ mod tests {
         let error = RunError::CommandUnavailable {
             command: Uuid::new_v4(),
         };
-        assert_eq!(error.to_string(), "This command was removed or renamed");
+        assert_eq!(error.to_string(), "This command was removed");
     }
 }

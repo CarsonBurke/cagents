@@ -12,7 +12,12 @@ setup = ["pnpm install", "pnpm build"]
 
 The new worktree dialog then shows a **Worktree setup** section with what it will
 copy and run. Choose **Trust commands** once you have read them; they run in a
-terminal in the new worktree. **Skip setup** leaves both out for that worktree.
+terminal in the new worktree. Until you do, only the files are copied. **Skip
+setup** leaves both out for that worktree.
+
+The Worktrees pane shows how it went on the worktree's row while that terminal is
+open: **Setting up**, **Setup finished** or **Setup failed**. Choose it to go to
+the terminal.
 
 ## CLI commands
 
@@ -45,8 +50,9 @@ cagents work setup prepare .worktrees/my-feature --skip
   sessions are refused.
 - `cagents work setup prepare <WORKTREE>` copies approved untracked files safely
   with permission and ACL preservation and outputs the prepared shell recipe
-  without running repository commands implicitly.
-- `cagents work setup run <WORKTREE>` performs the same trusted copy and
+  without running repository commands implicitly. Without trust it copies the
+  files and leaves the recipe out.
+- `cagents work setup run <WORKTREE>` requires trust, performs the same copy and
   executes the prepared setup commands inside `<WORKTREE>` with inherited Git
   override variables cleared, keeping the worktree and completed copies intact
   if a command fails.
@@ -59,7 +65,7 @@ order and stop after the first failure in the returned shell recipe.
 The first command launch requires explicit trust for the project. Trust is saved
 in this clone's local Git configuration and applies to the exact contents of the
 setup file. Editing the file requires reviewing it again. A file cannot grant
-trust to itself. Copy-only configurations do not require command trust.
+trust to itself. Copying files does not require trust.
 
 Copies come from the main checkout, preserve ordinary permission bits, and
 never overwrite tracked files (even deleted tracked files), existing untracked

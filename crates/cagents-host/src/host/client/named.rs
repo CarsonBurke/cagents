@@ -7,17 +7,18 @@ use crate::terminal_ipc::named::{
     AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
     AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
     CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
-    ChatAutomations, ChatChildren, ChatFind, ChatFindReply, ChatLatest, ChatLatestReply,
-    ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply,
-    ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop,
-    ChatStopReply, ChatUnfinished, ChatUnfinishedReply, CheckoutChannel, LimitWaits,
-    MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2,
-    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
-    PrepareTerminalTranscript, Recorded, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
-    SessionListingV2, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
-    TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
+    ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply, ChatLatest,
+    ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
+    ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
+    ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
+    CheckoutChannel, InterruptAgent, LimitWaits, MergePullRequest, MergePullRequestReply,
+    MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine,
+    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal,
+    RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
+    RoutingUsage, SessionListing, SessionListingV2, StartAgent, StartAgentReply, StartAttached,
+    StartAttachedReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
+    UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders, WorkHoldersReply,
+    WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
     WorkspaceSequenceReply,
 };
 
@@ -199,12 +200,14 @@ fn dispatch(
             accounts::route_chat(host, client_id, stream, frame, proof)
         }
         Some(LimitWaits::CAPABILITY) => chats::limit_waits(host, client_id, frame, proof),
+        Some(ChatContinueOn::CAPABILITY) => chats::continue_on(host, client_id, frame, proof),
         Some(ChatChildren::CAPABILITY) => agents::chat_children(host, client_id, frame, proof),
         Some(crate::device_trust::Relay::CAPABILITY) => {
             device::relay(host, client_id, frame, proof)
         }
         Some(AgentSchedule::CAPABILITY) => agents::schedule(host, client_id, frame, proof),
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
+        Some(InterruptAgent::CAPABILITY) => agents::interrupt(host, client_id, frame, proof),
         Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),
         Some(StartAttached::CAPABILITY) => {
             agents::start_attached(host, client_id, stream, frame, proof)
@@ -218,6 +221,7 @@ fn dispatch(
         Some(CandidateRevision::CAPABILITY) => candidates::revision(host, client_id, frame, proof),
         Some(CandidateList::CAPABILITY) => candidates::list(host, client_id, frame, proof),
         Some(CandidateItems::CAPABILITY) => candidates::items(host, client_id, frame, proof),
+        Some(StewardQueue::CAPABILITY) => candidates::steward(host, client_id, frame, proof),
         Some(WorkHolders::CAPABILITY) => work::holders(host, client_id, frame, proof),
         Some(WorkSentBack::CAPABILITY) => work::sent_back(host, client_id, frame, proof),
         Some(MergePullRequest::CAPABILITY) => work::merge(host, client_id, frame, proof),

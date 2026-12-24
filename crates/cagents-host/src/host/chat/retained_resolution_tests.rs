@@ -17,7 +17,7 @@ fn wait(mut predicate: impl FnMut() -> bool, reason: &str) {
     }
 }
 
-pub(super) fn stop_fixture_process(process: &crate::daemon::holder_registry::Process) {
+pub(in crate::host) fn stop_fixture_process(process: &crate::daemon::holder_registry::Process) {
     if process.pid == std::process::id() as i32 || !process.is_current() {
         return;
     }

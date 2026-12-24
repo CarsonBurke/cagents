@@ -5015,25 +5015,23 @@ fn resident_parent_turn_defaults_to_none_for_older_helpers_and_round_trips() {
     assert_eq!(older.parent_turn, None);
 }
 
+/// A helper that can't stop only one turn says nothing of it, so it is never
+/// sent the stop it doesn't know.
 #[test]
-fn resident_background_ends_default_to_none_for_older_helpers_and_round_trip() {
-    let dir = tempfile::tempdir().unwrap();
-    let actor = RemoteActor::fixture_at(dir.path().join("actor.sock"));
-    let mut state = (*actor.state()).clone();
-    let ends = vec![crate::agent::background::End {
-        id: "turn/build".into(),
-        label: "cargo build".into(),
-        failed: true,
-        at: 7,
-        ..Default::default()
-    }];
-    state.background_ends = ends.clone();
-    let mut encoded = serde_json::to_value(&state).unwrap();
-    let decoded: Resident = serde_json::from_value(encoded.clone()).unwrap();
-    assert_eq!(decoded.background_ends, ends);
-    encoded.as_object_mut().unwrap().remove("background_ends");
-    let older: Resident = serde_json::from_value(encoded).unwrap();
-    assert!(older.background_ends.is_empty());
+fn an_older_helper_is_not_taken_to_stop_only_one_turn() {
+    let actor = RemoteActor::fixture();
+    let mut encoded = serde_json::to_value(actor.state().as_ref()).unwrap();
+    assert_eq!(encoded["stops_one_turn"], json!(true));
+    encoded.as_object_mut().unwrap().remove("stops_one_turn");
+    assert!(
+        !serde_json::from_value::<Resident>(encoded)
+            .unwrap()
+            .stops_one_turn
+    );
+    assert_eq!(
+        serde_json::to_value(InputPayload::InterruptTurn { generation: 3 }).unwrap(),
+        json!({"InterruptTurn": {"generation": 3}})
+    );
 }
 
 #[test]

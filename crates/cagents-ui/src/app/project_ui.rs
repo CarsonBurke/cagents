@@ -445,6 +445,8 @@ struct Costs {
     reviewed: worktree_deletion::Consequences,
     lost: Vec<String>,
     closed: Option<String>,
+    /// Whether terminals are among what closes.
+    terminals: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2530,7 +2532,7 @@ impl Cagents {
                 || held.capture.device != removal_device_key()
             {
                 Some(Failure::reconfirm(
-                    "The workspace changed while the deletion waited, so nothing was deleted.",
+                    "Your projects changed while the deletion waited, so nothing was deleted.",
                 ))
             } else {
                 let original = self.original_removal_cards(&held.target, &held.capture);
@@ -2989,12 +2991,11 @@ impl Cagents {
 
     /// What the deletion of `worktrees` keeps, saves, closes and loses;
     /// `None` until every review is in. Several are counted, one is spelled
-    /// out, and `branch_offered` leaves its branch to the control that asks
-    /// about it.
+    /// out as `telling` has it.
     fn worktree_deletion_costs(
         &self,
         worktrees: &[(WorktreeId, &Path)],
-        branch_offered: bool,
+        telling: worktree_deletion::Telling,
     ) -> Option<Costs> {
         let answers = worktrees
             .iter()
@@ -3007,7 +3008,7 @@ impl Cagents {
         let paths = worktrees.iter().map(|(_, path)| *path).collect::<Vec<_>>();
         let (reviewed, place) = match reviews.as_slice() {
             [review] if worktrees.len() == 1 => (
-                worktree_deletion::consequences(review, branch_offered),
+                worktree_deletion::consequences(review, telling),
                 "this worktree",
             ),
             reviews => (
@@ -3033,17 +3034,26 @@ impl Cagents {
             reviewed,
             lost,
             closed: sessions.closed,
+            terminals: sessions.terminals,
         })
     }
 
     /// [`Self::worktree_deletion_costs`], as the question about one worktree
-    /// shows them.
+    /// shows them: what is lost, what stops and what stays. A chat that closes
+    /// loses nothing, and one at work is named among what stops.
     fn worktree_deletion_rows(
         &self,
         worktree: (WorktreeId, &Path),
         branch_offered: bool,
     ) -> Vec<Element<'_, Message>> {
-        Self::cost_rows(self.worktree_deletion_costs(&[worktree], branch_offered))
+        let telling = worktree_deletion::Telling::Alone { branch_offered };
+        let mut costs = self.worktree_deletion_costs(&[worktree], telling);
+        if let Some(costs) = &mut costs
+            && !costs.terminals
+        {
+            costs.closed = None;
+        }
+        Self::cost_rows(costs)
     }
 
     /// [`Self::worktree_deletion_costs`], beneath a list that says of each
@@ -3054,7 +3064,7 @@ impl Cagents {
         worktrees: &[(WorktreeId, &Path)],
         listed: usize,
     ) -> Vec<Element<'_, Message>> {
-        let mut costs = self.worktree_deletion_costs(worktrees, false);
+        let mut costs = self.worktree_deletion_costs(worktrees, worktree_deletion::Telling::Listed);
         if let Some(costs) = &mut costs
             && listed <= LISTED_WHOLE
         {
@@ -3085,7 +3095,7 @@ impl Cagents {
     pub(super) fn worktree_deletion_expected(&self, worktrees: &[(WorktreeId, &Path)]) -> bool {
         !self.worktree_deletion_refused(worktrees.iter().map(|(id, _)| *id))
             && self
-                .worktree_deletion_costs(worktrees, false)
+                .worktree_deletion_costs(worktrees, worktree_deletion::Telling::Listed)
                 .is_none_or(|costs| costs.reviewed.lost.is_empty() && costs.lost.is_empty())
     }
 
@@ -3126,7 +3136,9 @@ impl Cagents {
             .answer(worktree)
             .and_then(Answer::review)
             .filter(|review| review.refusal().is_none())
-            .map(|review| worktree_deletion::consequences(review, false))
+            .map(|review| {
+                worktree_deletion::consequences(review, worktree_deletion::Telling::Listed)
+            })
             .unwrap_or_default()
     }
 
@@ -3534,13 +3546,15 @@ fn projects_for_session_close(
         format!("Could not verify project ownership before closing sessions: {error}")
     })?;
     if !registry.is_nil() && identity != registry {
-        return Err("The workspace registry changed before session cleanup finished.".into());
+        return Err(
+            "Your projects changed before this project's chats and terminals had closed.".into(),
+        );
     }
     if projects
         .iter()
         .any(|project| project.repository == repository)
     {
-        return Err("The project was reopened before session cleanup finished.".into());
+        return Err("The project was reopened before its chats and terminals had closed.".into());
     }
     Ok(projects)
 }
@@ -3712,7 +3726,7 @@ fn remove_project_from_cagents(
         && client.workspace_registry_identity().map_err(failed)? != removal.registry
     {
         return Err(ProjectRemovalError::Failed(
-            "The workspace registry changed. Try removing the project again.".into(),
+            "Your projects changed meanwhile. Try removing the project again.".into(),
         ));
     }
     match client.apply_workspace_edit(crate::workspace_model::ModelEdit::CloseConfirmedProject {

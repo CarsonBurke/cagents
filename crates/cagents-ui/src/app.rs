@@ -1,6 +1,5 @@
 mod account_ui;
 mod agent_ui;
-mod agents_pane;
 mod automation_approval;
 mod automation_pane;
 mod automation_ui;
@@ -184,6 +183,7 @@ mod source_control_ui;
 mod start_ui;
 mod startup_gate;
 mod startup_restore;
+mod steward_ui;
 mod terminal_adoption;
 mod terminal_close;
 mod terminal_end_ui;
@@ -294,8 +294,8 @@ use crate::{
     },
     repository_widget::{self, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime},
     session::{
-        QUARANTINE_GUIDANCE, QuarantinedWrite, ReplacedIdentity, SessionRuntime, SessionSaveHealth,
-        SessionSaveHealthEvent, WriteSubject,
+        QuarantinedWrite, ReplacedIdentity, SessionRuntime, SessionSaveHealth,
+        SessionSaveHealthEvent, WriteSubject, quarantine_guidance,
     },
     settings::{
         self, AppSettings, KeyboardShortcuts, LinkOpenDestination, LinkOpenGesture,
@@ -427,6 +427,7 @@ pub struct Cagents {
     /// blocks to name a pane's place without scanning every project.
     place_index: inspector_place::PlaceIndex,
     palette: palette_ui::State,
+    quick_chat: chat_ui::composer_box::State,
     recently_closed: Vec<(CardState, Option<WorkspaceDestination>)>,
     /// Where each open pane is on screen and what its runtime holds. Both
     /// describe this window's run only, so they live here rather than in the
@@ -553,6 +554,7 @@ pub struct Cagents {
     sidebar_selection_ui: sidebar_selection_ui::State,
     candidates_selection_ui: candidates_selection_ui::State,
     merge_pull_request: merge_pull_request::State,
+    steward: steward_ui::State,
     chat_ui: chat_ui::State,
     resume_ui: resume_ui::State,
     update_ui: update_ui::State,
@@ -574,6 +576,9 @@ pub struct Cagents {
     /// after every frame.
     sign_ins: account_ui::SignIns,
     automation_ui: crate::automation_ui::State,
+    /// The [`account_ui::Accounts`] revision the Automations pane last took
+    /// its account names from.
+    automation_accounts: u64,
     automation_reads_ahead: automation_ui::ReadsAhead,
     commands: command_ui::Commands,
     prompt_answering: crate::prompt_answering_ui::State,
@@ -583,7 +588,6 @@ pub struct Cagents {
     /// Whether this window opens again by itself once closed, with what it
     /// saved: see [`instance::window_comes_back`].
     window_comes_back: bool,
-    agents_ui: crate::agents_ui::State,
     automation_approval: automation_approval::State,
     chrome_ui: chrome_ui::State,
     pull_request_inspector: pull_request_ui::State,
@@ -911,7 +915,7 @@ impl Cagents {
             }
             Err(error) => {
                 if strict {
-                    return Err(format!("could not restore workspace: {error}"));
+                    return Err(format!("could not restore this window: {error}"));
                 }
                 let save_health = SaveHealthState::writer_unavailable(default_database_path);
                 (
@@ -1592,6 +1596,7 @@ impl Application for Cagents {
             card_indices: card_index::CardIndex::default(),
             place_index: inspector_place::PlaceIndex::default(),
             palette: palette_ui::State::default(),
+            quick_chat: Default::default(),
             recently_closed: Vec::new(),
             presence: HashMap::new(),
             lifecycle: LifecycleManager::new(LifecycleBudget {
@@ -1670,6 +1675,7 @@ impl Application for Cagents {
             sidebar_selection_ui: sidebar_selection_ui::State::default(),
             candidates_selection_ui: candidates_selection_ui::State::default(),
             merge_pull_request: merge_pull_request::State::default(),
+            steward: steward_ui::State::default(),
             chat_ui,
             resume_ui: resume_ui::State::default(),
             update_ui: update_ui::State::new(),
@@ -1692,6 +1698,7 @@ impl Application for Cagents {
             account_ui: account_ui::State::installation().into(),
             sign_ins: account_ui::SignIns::default(),
             automation_ui: crate::automation_ui::State::default(),
+            automation_accounts: 0,
             automation_reads_ahead: automation_ui::ReadsAhead::default(),
             commands: command_ui::Commands::default(),
             prompt_answering: crate::prompt_answering_ui::State::default(),
@@ -1699,7 +1706,6 @@ impl Application for Cagents {
             worktrees_ui: crate::worktrees_ui::State::default(),
             candidates_ui: crate::candidates_ui::State::default(),
             window_comes_back: instance::window_comes_back(),
-            agents_ui: crate::agents_ui::State::default(),
             automation_approval: automation_approval::State::default(),
             chrome_ui: chrome_ui::State::default()
                 .with_user_titles(
@@ -1996,7 +2002,6 @@ impl Application for Cagents {
             part!("prompt answering", self.prompt_answering_subscription()),
             part!("work", self.work_subscription()),
             part!("candidates", self.candidates_subscription()),
-            part!("agents", self.agents_subscription()),
             part!("device copies", self.device_copy_subscription()),
             part!(
                 "chat pull request",
@@ -2219,7 +2224,7 @@ impl Application for Cagents {
         )
         .map(Message::Sidebar);
         drop(sidebar_part);
-        let sidebar = crate::ui_trace::region("sidebar", sidebar);
+        let sidebar = crate::input_trace::sidebar(crate::ui_trace::region("sidebar", sidebar));
         let workspace_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "workspace");
 
         // The focused card's own name and path are the card header's job, and
@@ -2339,6 +2344,19 @@ impl Application for Cagents {
         let click_away = self.palette.is_open().then(|| {
             (!self.modal_is_open()).then_some(Message::Palette(palette_ui::Action::Dismiss))
         });
+        let quick_chat = self.quick_chat_surface().map(|surface| {
+            // In the middle, with room for its menus above and below.
+            let placed: Element<'_, Message> =
+                widget::container(crate::interaction::opaque(surface))
+                    .center(Length::Fill)
+                    .into();
+            crate::interaction::click_away::<Message>(
+                placed,
+                (!self.modal_is_open()).then_some(Message::QuickChat(
+                    chat_ui::composer_box::BoxAction::Dismiss,
+                )),
+            )
+        });
         let switcher = overlay_place
             .or_else(|| self.palette_surface().map(crate::interaction::opaque))
             .or_else(|| self.pane_rename_surface())
@@ -2352,6 +2370,7 @@ impl Application for Cagents {
                     None => placed.into(),
                 }
             })
+            .or(quick_chat)
             .or_else(|| {
                 #[cfg(target_os = "linux")]
                 return self.window_switcher();
@@ -2359,10 +2378,13 @@ impl Application for Cagents {
                 self.workspace_switcher()
             })
             .unwrap_or_else(|| iced::widget::Space::new().into());
-        // The keyboard stays with the palette or a rename, wherever it is
-        // drawn: a press beneath it gives no control there the focus.
-        let surface =
-            crate::interaction::focus_holding_layer(surface, switcher, self.window_overlay_open());
+        // The keyboard stays with the palette, a rename or the box, wherever it
+        // is drawn: a press beneath it gives no control there the focus.
+        let surface = crate::interaction::focus_holding_layer(
+            surface,
+            switcher,
+            self.window_overlay_open() || self.quick_chat.is_shown(),
+        );
         drop(bars_part);
         let surface = crate::interaction::drive_animation(
             surface,
@@ -2389,7 +2411,7 @@ impl Application for Cagents {
         // its own surface never saw, such as on its toggle, still knows
         // whether the reader is on the keyboard: see `return_focus`.
         let surface = crate::interaction::window_input_reporting_steps(
-            crate::ui_trace::root(surface),
+            crate::interaction::window_key(crate::ui_trace::root(surface), self.quick_chat_keys()),
             self.core.keyboard_nav() && !self.modal_is_open(),
             Message::FocusStepped,
         );
@@ -2461,6 +2483,9 @@ impl Application for Cagents {
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
+        if self.dispatching == 0 && !moves_only_camera && self.note_refused_starts() {
+            self.owe_projection(OwedProjection::full());
+        }
         // Whatever the update did to the strip, once every handler it ran
         // has finished, the workspace's slots follow it, and the strip
         // follows the mode. Scrolling and frames change neither.

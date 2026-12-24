@@ -310,36 +310,6 @@ impl Memory {
             .filter(|held| now.saturating_sub(held.listed_at) < KEPT_FOR_MS)
     }
 
-    /// The pull request `conversation` last worked on most, when it opened,
-    /// pushed or edited one. Only a finished one's state still holds without
-    /// a later read.
-    pub(in crate::app) fn worked_on(
-        &self,
-        conversation: TerminalId,
-        now: u64,
-    ) -> Option<crate::agents_ui::PullRequest> {
-        use crate::{ui_controls::WorktreePullRequestState as State, work::Relation};
-        let row = self
-            .list(conversation, now)?
-            .list
-            .pull_requests
-            .iter()
-            .find(|row| {
-                matches!(
-                    row.relation,
-                    Relation::Created | Relation::Pushed | Relation::Edited
-                )
-            })?;
-        Some(crate::agents_ui::PullRequest {
-            number: row.number,
-            state: row
-                .pull_request
-                .as_ref()
-                .map(State::from_work)
-                .filter(|state| matches!(state, State::Merged | State::Closed)),
-        })
-    }
-
     /// How `conversation` works on the pull request, when it wrote its changes
     /// or has its branch checked out.
     pub(in crate::app) fn works_on(
@@ -1219,34 +1189,6 @@ mod tests {
                 _ => unreachable!(),
             }
         }
-    }
-
-    #[test]
-    fn a_conversation_worked_on_what_it_opened_rather_than_what_it_named() {
-        let mut memory = Memory::default();
-        let conversation = TerminalId::new();
-        let mut mentioned = row(7, "https://github.com/owner/repo/pull/7");
-        assert!(memory.remember(conversation, &list(1, vec![mentioned.clone()])));
-        assert_eq!(memory.worked_on(conversation, 2), None);
-
-        mentioned.relation = Relation::Reviewed;
-        let mut opened = row(8, "https://github.com/owner/repo/pull/8");
-        opened.relation = Relation::Created;
-        assert!(memory.remember(
-            conversation,
-            &list(2, vec![mentioned.clone(), opened.clone()])
-        ));
-        let on = memory.worked_on(conversation, 3).unwrap();
-        assert_eq!(
-            (on.number, on.state),
-            (8, Some(WorktreePullRequestState::Merged))
-        );
-
-        // An open one may have closed since.
-        opened.pull_request.as_mut().unwrap().state = PullRequestState::Open;
-        assert!(memory.remember(conversation, &list(3, vec![mentioned, opened])));
-        let on = memory.worked_on(conversation, 4).unwrap();
-        assert_eq!((on.number, on.state), (8, None));
     }
 
     #[test]

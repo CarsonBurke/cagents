@@ -82,7 +82,6 @@ CASES = (
     Case("provider-stdout-noise.py", "HOME", "omp-pipe", name="stdout_noise_omp_home"),
     Case("provider-stdout-noise.py", "CODEX_HOME", "codex-pipe", name="stdout_noise_codex_config"),
     Case("factory-day.py", "CLAUDE_CONFIG_DIR", "day-work"),
-    Case("agents-done.py", "CLAUDE_CONFIG_DIR", "day-work"),
     Case("browser-import-profiles.py", "HOME"),
     Case("claude-long-history.py", "HOME", "long-history"),
     Case("claude-damaged-history.py", "HOME", "damaged-history"),
@@ -100,13 +99,14 @@ CASES = (
 )
 
 SCENES = (
-    "account-continue-scene.sh", "agents-view-scene.sh",
+    "account-continue-scene.sh",
     "account-forecast-scene.sh", "account-route-scene.sh", "accounts-pane-scene.sh",
     "activity-timeline-scene.sh", "agent-arrange-scene.sh", "agent-file-open-scene.sh",
     "account-switch-busy-scene.sh",
     "busy-workspace-scene.sh",
     "artifact-card-scene.sh",
     "chat-loop-scene.sh", "chat-names-scene.sh", "inspector-activity-scene.sh", "inspector-started-scene.sh",
+    "automation-account-scene.sh", "automation-channel-scene.sh", "automation-missed-scene.sh",
     "automation-request-scene.sh", "account-usage-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh",
     "live-agent-status-scene.sh",
     "message-card-scene.sh", "mobile-scene.sh", "nested-agents-scene.sh", "owner-message-scene.sh",
@@ -116,11 +116,11 @@ SCENES = (
     "spawn-placement-scene.sh", "stranded-agent-scene.sh", "streaming-chats-scene.sh",
     "transcript-rhythm-scene.sh",
     "unnamed-agent-thread-scene.sh",
-    "update-resume-scene.sh", "waiting-agent-scene.sh", "worked-fold-scene.sh",
+    "update-resume-scene.sh", "waiting-agent-scene.sh", "waiting-automation-scene.sh",
+    "worked-fold-scene.sh",
 )
 
 NOT_APPLICABLE = {
-    "agents-done-scene.sh": "all writes go through native-evidence env/cli",
     "agent-browser-scene.sh": "all writes go through native-evidence env, behind the shared guard",
     "agent-browser-pages.py": "loopback page server; writes only in the directory the guarded scene gives it",
     "agent-browser-drive.py": "CDP client an agent runs; writes only the output path the guarded scene gives it",
@@ -131,6 +131,7 @@ NOT_APPLICABLE = {
     "declined-send-scene.sh": "all writes go through native-evidence env/cli",
     "delivery-notices-scene.sh": "all writes go through native-evidence env/cli",
     "inspector-summary-scene.sh": "all writes go through native-evidence env/cli",
+    "worktree-base-scene.sh": "all writes go through native-evidence env/cli",
     "pending-terminal-save-scene.sh": "all writes go through native-evidence env/cli",
     "usage-reset-scene.sh": "all writes go through native-evidence env/cli",
     "saved-commands-scene.sh": "all writes go through native-evidence env",
@@ -179,6 +180,7 @@ EXTERNAL_GUARDED = {
     "resumed-helper-scene.sh": "NewWriterContracts",
     "step-failures-scene.sh": "NewWriterContracts",
     "candidates-triage-scene.sh": "NewWriterContracts",
+    "steward-queue-scene.sh": "NewWriterContracts",
     "work-board-scene.sh": "NewWriterContracts",
     "mobile-computers-scene.sh": "NewWriterContracts",
     "website-scene.py": "NewWriterContracts",
@@ -1549,6 +1551,7 @@ class NewWriterContracts(Home):
             ("resumed-helper", [], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
             ("step-failures", ["theme", "dark"], "HOME", self.home / "home"),
             ("candidates-triage", ["live"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
+            ("steward-queue", ["queue"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
             ("work-board", ["live"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
             ("website", ["live"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude"),
         ):

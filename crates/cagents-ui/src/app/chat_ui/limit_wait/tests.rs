@@ -1,7 +1,7 @@
 use super::{
     super::{
         test_support::{a11y_nodes, button_bounds, laid_out},
-        tests::{chat_runtime, limited_automatic_chat, live_chat},
+        tests::{chat_runtime, limited_automatic_chat, live_chat, live_chat_for_provider},
     },
     *,
 };
@@ -362,4 +362,76 @@ fn the_line_says_a_reset_only_the_provider_named() {
     assert!(words.contains("It should reset today at 15:30."), "{words}");
     let (words, _) = notice(&app, target, "2026-12-02T15:31:00Z", 700.0).unwrap();
     assert!(words.contains("When it resets isn’t known"), "{words}");
+}
+
+/// While the chat goes on by itself nothing about it reads as failed. Once
+/// the person calls that off, it says again how the turn ended.
+#[test]
+fn a_turn_cut_short_by_a_limit_only_stopped_while_the_chat_goes_on_by_itself() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("limited"));
+    let target = chat_runtime(&app, card).target;
+    app.chat_runtime_mut(target).unwrap().show(true);
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    super::super::tests::publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.turn_generation = 1;
+        snapshot.finished_at = chat::now_ms();
+        snapshot.detail = chat::TURN_FAILED.into();
+        snapshot.items = vec![
+            said_item("ask", chat::Role::User, "Carry on"),
+            said_item("answer", chat::Role::Assistant, "Halfway there"),
+        ];
+    });
+    let says = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        (
+            runtime.closing_outcome().label(),
+            runtime.conversation_status(false).1,
+            runtime.unexplained_failure().is_some(),
+        )
+    };
+    let failed = ("Failed", "Failed".to_owned(), true);
+    assert_eq!(says(&app), failed);
+
+    drop(app.ask_limit_wait(target));
+    let waiting = view(&app, target);
+    answer(&mut app, target, Ok(vec![waiting.clone()]));
+    assert_eq!(says(&app), ("Stopped", "Out of usage".to_owned(), false));
+
+    drop(app.ask_limit_wait(target));
+    let ended = LimitWaitView {
+        state: LimitWaitState::Ended,
+        ..waiting
+    };
+    answer(&mut app, target, Ok(vec![ended]));
+    assert_eq!(says(&app), failed);
+}
+
+/// The ring under the composer doesn't say a second time that the account is
+/// out, and comes back where the line says something else or isn't drawn.
+#[test]
+fn the_composers_ring_makes_way_for_the_line() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let target = asked(&mut app);
+    let ring = |app: &Cagents| {
+        app.composer_accounts(chat_runtime(app, target.card))
+            .expect("two accounts")
+            .gauge
+            .is_some()
+    };
+    assert!(ring(&app), "nothing else says it");
+    let waiting = view(&app, target);
+    answer(&mut app, target, Ok(vec![waiting.clone()]));
+    assert!(!ring(&app));
+    app.chat_runtime_mut(target).unwrap().selected_subagent = Some("child".into());
+    assert!(ring(&app), "a subagent's transcript has no line");
+    app.chat_runtime_mut(target).unwrap().selected_subagent = None;
+    drop(app.ask_limit_wait(target));
+    let overdue = LimitWaitView {
+        state: LimitWaitState::Overdue,
+        ..waiting
+    };
+    answer(&mut app, target, Ok(vec![overdue]));
+    assert!(ring(&app), "the line says that usage came back");
 }

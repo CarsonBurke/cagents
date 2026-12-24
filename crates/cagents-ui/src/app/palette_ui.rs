@@ -266,7 +266,6 @@ enum EntryIdentity {
     Workboard,
     NextFailed,
     MarkAllRead,
-    Agents,
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
     Diagnostic(CardId, bool),
@@ -297,7 +296,6 @@ impl EntryIdentity {
             Message::Sidebar(SidebarAction::OpenWork) => Self::Workboard,
             Message::Sidebar(SidebarAction::NextFailed) => Self::NextFailed,
             Message::Sidebar(SidebarAction::MarkAllRead) => Self::MarkAllRead,
-            Message::AgentsUi(crate::agents_ui::Action::Open) => Self::Agents,
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
             Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
             Message::Repository(RepositoryAction::Language {
@@ -331,7 +329,6 @@ impl EntryIdentity {
             (Self::Workboard, Message::Sidebar(SidebarAction::OpenWork)) => true,
             (Self::NextFailed, Message::Sidebar(SidebarAction::NextFailed)) => true,
             (Self::MarkAllRead, Message::Sidebar(SidebarAction::MarkAllRead)) => true,
-            (Self::Agents, Message::AgentsUi(crate::agents_ui::Action::Open)) => true,
             (Self::ResumeConversation, Message::ResumeConversation(resume_ui::Action::Open)) => {
                 true
             }
@@ -438,7 +435,8 @@ fn search_label(label: &str, moving: bool) -> &str {
     }
     [
         "Focus pane: ",
-        "Open workspace: ",
+        "Open project: ",
+        "Open worktree: ",
         "Open channel: ",
         "Settings: ",
     ]
@@ -482,7 +480,6 @@ enum RecentKey {
     OpenWork,
     NextFailed,
     MarkAllRead,
-    OpenAgents,
     SavedCommand(uuid::Uuid),
     NewSavedCommand,
     ManageSavedCommands,
@@ -510,7 +507,6 @@ impl RecentKey {
             Self::OpenWork => "command:open_work".into(),
             Self::NextFailed => "command:next_failed".into(),
             Self::MarkAllRead => "command:mark_all_read".into(),
-            Self::OpenAgents => "command:open_agents".into(),
             Self::SavedCommand(id) => format!("saved-command:{id}"),
             Self::NewSavedCommand => "command:new_saved_command".into(),
             Self::ManageSavedCommands => "command:manage_saved_commands".into(),
@@ -538,7 +534,6 @@ impl RecentKey {
             Message::Sidebar(SidebarAction::OpenWork) => Some(Self::OpenWork),
             Message::Sidebar(SidebarAction::NextFailed) => Some(Self::NextFailed),
             Message::Sidebar(SidebarAction::MarkAllRead) => Some(Self::MarkAllRead),
-            Message::AgentsUi(crate::agents_ui::Action::Open) => Some(Self::OpenAgents),
             Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
                 Some(Self::SavedCommand(*id))
             }
@@ -566,7 +561,6 @@ impl RecentKey {
                 "open_work" => Some(Self::OpenWork),
                 "next_failed" => Some(Self::NextFailed),
                 "mark_all_read" => Some(Self::MarkAllRead),
-                "open_agents" => Some(Self::OpenAgents),
                 "new_saved_command" => Some(Self::NewSavedCommand),
                 "manage_saved_commands" => Some(Self::ManageSavedCommands),
                 "commit" => Some(Self::Commit),
@@ -741,7 +735,7 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
         Command::ToggleCheckouts | Command::OpenWorktrees => Icon::Worktree,
         Command::OpenProject => Icon::OpenFolder,
         Command::RenamePane => Icon::Rename,
-        Command::NewThread => Icon::Chat,
+        Command::NewThread | Command::QuickChat => Icon::Chat,
         Command::ChatAccount => Icon::Avatar,
         Command::ChatModel => Icon::Agent,
         Command::ChatPermissions => Icon::Permission,
@@ -2317,9 +2311,10 @@ impl Cagents {
             .map(|(descriptor, label)| {
                 (
                     label,
-                    Detail::shortcut(workspace_widget::shortcut_keys(
+                    Detail::shortcut(&workspace_widget::shortcut_keys_in(
                         descriptor.action,
                         &self.settings.keyboard_shortcuts,
+                        self.focused_pane(),
                     )),
                     Message::RunCommand(descriptor.action),
                 )
@@ -2393,11 +2388,6 @@ impl Cagents {
             "Every worktree and branch in progress".into(),
             Message::Sidebar(SidebarAction::OpenWork),
         ));
-        entries.push((
-            "Open Agents".into(),
-            "Who needs you, what stopped, what is running and what is done".into(),
-            Message::AgentsUi(crate::agents_ui::Action::Open),
-        ));
         let context = self.command_context();
         entries.extend(self.commands.rows.iter().map(|command| {
             (
@@ -2427,7 +2417,7 @@ impl Cagents {
         for project in &self.sidebar_model.projects {
             if project.kind == ProjectKind::Folder {
                 entries.push((
-                    format!("Open workspace: {}", project.name),
+                    format!("Open project: {}", project.name),
                     String::new().into(),
                     open(Current::Project(project)),
                 ));
@@ -2441,7 +2431,7 @@ impl Cagents {
             }
             for worktree in &project.worktrees {
                 entries.push((
-                    format!("Open workspace: {} · {}", worktree.label(), project.name),
+                    format!("Open worktree: {} · {}", worktree.label(), project.name),
                     String::new().into(),
                     open(Current::Worktree(project, worktree)),
                 ));
@@ -2770,7 +2760,7 @@ impl Cagents {
                 "Move pane to another project's channel…".into()
             }
             None if self.palette.move_pane.is_some() => "Move pane to channel…".into(),
-            None => "Search everything: / commands, > actions, @ panes, # workspaces".into(),
+            None => "Search everything: / commands, > actions, @ panes, # channels".into(),
         };
         let input = crate::ui_controls::field::search(placeholder, query)
             .id(widget::Id::new("palette.query"))
@@ -2996,7 +2986,6 @@ impl Cagents {
             Message::Sidebar(SidebarAction::OpenWork) => Icon::Board,
             Message::Sidebar(SidebarAction::NextFailed) => Icon::Warning,
             Message::Sidebar(SidebarAction::MarkAllRead) => Icon::Check,
-            Message::AgentsUi(crate::agents_ui::Action::Open) => Icon::Agent,
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),
             Message::ContextSection(context_sections::Action::Commit(_)) => Icon::Changes,
@@ -3315,6 +3304,7 @@ impl Cagents {
             Command::NewThread => {
                 self.update_chrome(chrome_ui::Action::Launch(chrome_ui::NewTab::Thread))
             }
+            Command::QuickChat => self.open_quick_chat(),
             Command::ToggleInspector => self.dispatch(Message::ToggleContextInspector),
             Command::ToggleAllInspectors => self.dispatch(Message::ToggleAllInspectors),
             Command::OpenSettings => self.dispatch(Message::Sidebar(SidebarAction::OpenSettings)),
@@ -3344,6 +3334,10 @@ impl Cagents {
                 _ => Task::none(),
             },
             Command::FocusProjectSearch => self.dispatch(Message::FocusProjectSearch),
+            // As in a browser, the shortcut searches something everywhere.
+            Command::FindInPane if !self.focused_pane_can_find() => {
+                self.dispatch(Message::FocusProjectSearch)
+            }
             Command::FindInPane => {
                 if self.settings_card_focused() {
                     return iced::widget::operation::focus(crate::settings_widgets::search_id())
@@ -3355,8 +3349,6 @@ impl Cagents {
                         self.update_worktrees_ui(crate::worktrees_ui::Action::Filter(open))
                     } else if self.work_ui.shows_candidates() {
                         self.update_candidates_ui(crate::candidates_ui::Action::Find)
-                    } else if self.work_ui.shows_agents() {
-                        self.update_agents_ui(crate::agents_ui::Action::Filter(open))
                     } else {
                         self.update_work_ui(crate::work_ui::Action::Filter(open))
                     };

@@ -504,7 +504,7 @@ impl Cagents {
         let flush = self
             .session
             .as_ref()
-            .ok_or_else(|| "workspace storage unavailable".to_owned())?
+            .ok_or_else(|| "this window has nowhere to save".to_owned())?
             .request_flush()?;
         Ok(WorkspaceSave {
             settings: self.capture_settings_save()?,

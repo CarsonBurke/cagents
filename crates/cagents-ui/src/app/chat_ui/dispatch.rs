@@ -257,6 +257,7 @@ impl Cagents {
         for runtime in shown.chain(parked) {
             runtime.settle_composer_note();
         }
+        self.forget_answered_move_notes();
     }
 
     pub(in crate::app) fn reconcile_chat_failure_presentations(&mut self) {
@@ -2024,6 +2025,33 @@ impl Cagents {
                         .map(cosmic::Action::App),
                 ]);
             }
+            Action::FindArrow(target, forward) => return self.find_arrow(target, forward),
+            Action::FindEnter(target) => return self.find_enter(target),
+            // The list is pressed with the pointer, and the keyboard stays in
+            // the field for the same reason.
+            Action::FindChoose(target, item) => {
+                return Task::batch([
+                    self.find_choose(target, &item),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
+            Action::FindSteps(target) => {
+                return Task::batch([
+                    self.find_steps(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
+            Action::FindListScrolled(target, delta) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.scroll_find_list(delta);
+                }
+            }
+            Action::FindRoomChanged(target, room, list) => {
+                return self.find_room_changed(target, room, list);
+            }
+            Action::FindRoomSettled(target) => return self.find_room_settled(target),
             Action::FindRetry(target) => return self.retry_find(target),
             Action::FindTryAgain(target) => return self.try_whole_find_again(target),
             Action::FindWhole(target, epoch, ask, found) => {
@@ -2070,19 +2098,20 @@ impl Cagents {
             Action::CloseFind(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.keep_find_place();
-                    runtime.find_navigation.cancel_all();
-                    runtime.cancel_find_jump();
-                    runtime.find_navigation.whole.clear();
-                    runtime.restore_find_disclosures();
-                    runtime.find = None;
-                    runtime.refresh_failure_previews();
-                    runtime.find_matches.edit().clear();
+                    runtime.close_find();
                 }
                 return iced::widget::operation::focus(card_control_id(
                     target.card,
                     "chat-composer",
                 ))
                 .map(cosmic::Action::App);
+            }
+            Action::LeaveFind(target) => {
+                return Task::batch([
+                    self.leave_find(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
+                        .map(cosmic::Action::App),
+                ]);
             }
             Action::HistoryNewer(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -3558,6 +3587,11 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && let Some(item) = runtime.action_item(&row)
                 {
+                    if let Some(index) = prompt::quote_index(&part) {
+                        let item = item.clone();
+                        runtime.toggle_quote(&item, index);
+                        return Task::none();
+                    }
                     let step_part_toggled = coordination::is_step_open_part(&part);
                     if requires_row_identity(&runtime.colliding_row_ids, &item.id) {
                         let choice = (runtime.row_target(item), part);
@@ -3569,13 +3603,7 @@ impl Cagents {
                         let removed_find = runtime.find_unfolded_rows.contains(&choice)
                             && runtime.find_unfolded_rows.edit().remove(&choice);
                         if !removed_find && !runtime.row_unfolded.edit().remove(&choice) {
-                            let unfolded = runtime.row_unfolded.edit();
-                            if prompt::is_quote_part(&choice.1) {
-                                unfolded.retain(|(row, part)| {
-                                    row != &choice.0 || !prompt::is_quote_part(part)
-                                });
-                            }
-                            unfolded.insert(choice);
+                            runtime.row_unfolded.edit().insert(choice);
                         }
                         runtime.note_disclosure_item(&item);
                         if step_part_toggled {
@@ -3601,23 +3629,16 @@ impl Cagents {
                         if let Some(disclosure) = runtime.child_find_disclosure.get_mut(child) {
                             disclosure.manual_part(&key);
                         }
-                        runtime.child_unfolded.entry(child.clone()).or_default()
+                        runtime
+                            .child_unfolded
+                            .entry(child.clone())
+                            .or_default()
+                            .edit()
                     } else {
                         runtime.find_disclosure.manual_part(&key);
                         runtime.unfolded.edit()
                     };
                     if !unfolded.remove(&key) {
-                        // A message shows one of its quotes at a time.
-                        if let Some(row) = key
-                            .rsplit_once('#')
-                            .and_then(|(row, part)| prompt::is_quote_part(part).then_some(row))
-                        {
-                            unfolded.retain(|open| {
-                                open.rsplit_once('#').is_none_or(|(other, part)| {
-                                    other != row || !prompt::is_quote_part(part)
-                                })
-                            });
-                        }
                         unfolded.insert(key);
                     }
                     runtime.note_disclosure_item(&item);

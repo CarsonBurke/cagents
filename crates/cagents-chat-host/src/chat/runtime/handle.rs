@@ -23,7 +23,7 @@ pub enum ProviderState {
 
 /// The observed parent turn on one exact actor, used by delayed interrupts.
 pub struct InteractiveTurn {
-    actor: LocalHandle,
+    actor: Handle,
     generation: u64,
 }
 
@@ -138,48 +138,6 @@ impl Handle {
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_waiting_remote() -> Self {
         Self(Owner::Remote(RemoteActor::open_waiting_fixture()))
-    }
-    /// A chat at rest that takes messages from cagents.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn fixture_idle_remote() -> Self {
-        Self(Owner::Remote(RemoteActor::current_fixture(Vec::new())))
-    }
-    /// One whose last turn the provider refused with `failure`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn fixture_refused_remote(failure: &str) -> Self {
-        Self(Owner::Remote(RemoteActor::refused_fixture(failure)))
-    }
-    /// One at rest in whose background `ends` came.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn fixture_ends_remote(ends: Vec<crate::agent::background::End>) -> Self {
-        Self(Owner::Remote(RemoteActor::ends_fixture(ends)))
-    }
-    /// `ends` came in its background, and subagents of it still work if
-    /// `subagents_work`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn fixture_background_ends(
-        &self,
-        ends: Vec<crate::agent::background::End>,
-        subagents_work: bool,
-    ) {
-        match &self.0 {
-            Owner::Remote(remote) => remote.publish_ends_fixture(ends, subagents_work),
-            Owner::Local(_) => panic!("background ends fixture requires a retained actor"),
-        }
-    }
-    /// The daemon stopped its idle provider: `parked`, to open it again for
-    /// the next message, or to make room for another chat.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn fixture_stop_idle(&self, parked: bool) {
-        match &self.0 {
-            Owner::Remote(remote) => remote.stop_idle_fixture(parked),
-            Owner::Local(_) => panic!("idle stop fixture requires a retained actor"),
-        }
-    }
-    /// One whose provider waits for the answers to `requests`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn fixture_asking_remote(requests: Vec<chat::Request>) -> Self {
-        Self(Owner::Remote(RemoteActor::current_fixture(requests)))
     }
     /// Model the provider naming its conversation after it started, as a new
     /// one does.
@@ -742,26 +700,39 @@ impl Handle {
             Owner::Remote(remote) => remote.interrupt(run, including_subagents, by_owner),
         }
     }
+    /// The conversation's turn under way, for [`Self::interrupt_interactive_turn`].
+    /// `None` also for a retained helper too old to stop only that turn: its
+    /// stop reaches whatever runs when it is read, which after reconnecting
+    /// can be a later turn.
     pub fn interactive_turn(&self) -> Option<InteractiveTurn> {
-        // Retained Claude helpers only expose a session-scoped stop, which
-        // would let a queued turn inherit the stop after reconnecting.
-        let Owner::Local(local) = &self.0 else {
-            return None;
+        let generation = match &self.0 {
+            Owner::Local(local) => {
+                super::active_parent_turn(&local.0.state.lock().unwrap_or_else(|p| p.into_inner()))?
+            }
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                if !state.stops_one_turn || state.parent_turn != Some(true) {
+                    return None;
+                }
+                state.close.turn_generation
+            }
         };
-        let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
         Some(InteractiveTurn {
-            actor: local.clone(),
-            generation: super::active_parent_turn(&state)?,
+            actor: self.clone(),
+            generation,
         })
     }
-    /// A superseded turn or actor leaves the follow-up in its queue.
-    pub fn interrupt_interactive_turn(&self, turn: &InteractiveTurn) -> Result<(), String> {
-        if let Owner::Local(local) = &self.0
-            && local.same_actor(&turn.actor)
-        {
-            return local.interrupt_turn(turn.generation);
+    /// Stops `turn` if it is still under way. One that ended, or whose actor
+    /// was replaced, needs no stop: the follow-up can go. A turn that began
+    /// after it is left alone, and refused with [`super::ANOTHER_TURN`].
+    pub fn interrupt_interactive_turn(&self, turn: &InteractiveTurn) -> Result<(), Rejection> {
+        if !self.same_actor(&turn.actor) {
+            return Ok(());
         }
-        Ok(())
+        match &self.0 {
+            Owner::Local(local) => local.interrupt_turn(turn.generation),
+            Owner::Remote(remote) => remote.interrupt_turn(turn.generation),
+        }
     }
     pub fn update_native_source(
         &self,
@@ -1468,14 +1439,6 @@ impl Handle {
             Owner::Remote(remote) => remote.state().background_commands.clone(),
         }
     }
-    /// See [`chat::Snapshot::background_ends`]. A helper that predates
-    /// reporting them reports none.
-    pub fn background_ends(&self) -> Vec<crate::agent::background::End> {
-        match &self.0 {
-            Owner::Local(local) => local.background_ends(),
-            Owner::Remote(remote) => remote.state().background_ends.clone(),
-        }
-    }
     /// See [`chat::Snapshot::worked_at_exit`]. A helper that predates
     /// reporting it reports `None` of an ended provider too.
     pub fn worked_at_exit(&self) -> Option<bool> {
@@ -1813,6 +1776,25 @@ mod tests {
         let handle = Handle::fixture_waiting_remote();
         assert!(!handle.is_idle());
         assert!(handle.interactive_turn().is_none());
+    }
+
+    #[test]
+    fn a_retained_actor_offers_its_turn_only_when_its_helper_can_stop_just_that_one() {
+        let remote = RemoteActor::fixture();
+        let handle = Handle(Owner::Remote(remote.clone()));
+        assert!(handle.interactive_turn().is_none(), "no turn is under way");
+        remote.begin_turn_fixture(7, false);
+        assert!(
+            handle.interactive_turn().is_none(),
+            "an older helper's stop reaches whatever turn runs by then"
+        );
+        remote.begin_turn_fixture(7, true);
+        let turn = handle.interactive_turn().unwrap();
+        assert_eq!(turn.generation, 7);
+        // Another actor took the conversation over, so that turn is gone.
+        let other = Handle(Owner::Remote(RemoteActor::fixture()));
+        assert!(!other.same_actor(&handle));
+        other.interrupt_interactive_turn(&turn).unwrap();
     }
 
     #[test]

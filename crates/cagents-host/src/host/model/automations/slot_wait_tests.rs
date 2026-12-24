@@ -480,6 +480,76 @@ fn a_run_answering_prompts_starts_though_others_hold_every_slot() {
     );
 }
 
+/// An agent is stopped until its prompt is answered, so a run that would wait
+/// for its account fails instead, and the next prompt is tried afresh.
+#[test]
+fn a_run_answering_prompts_does_not_wait_for_an_account() {
+    use crate::automations::{PromptScope, Trigger, When};
+    let (mut registry, _directory, mut definition) = fixture();
+    let scheduled = registry
+        .create_automation(definition.clone(), 100, test_identity())
+        .unwrap();
+    definition.when = When::PermissionPrompt {
+        scope: PromptScope::Everywhere,
+    };
+    definition.agent.provider = Provider::Codex;
+    definition.agent.permission_mode =
+        crate::automations::prompts::read_only_mode(Provider::Codex).map(str::to_owned);
+    let answering = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let answering = registry
+        .set_event_automation_enabled(answering.id, answering.revision, true, true, 150)
+        .unwrap();
+    let out = AccountRoute::Wait {
+        wait: AccountWait {
+            why: "Waiting for a sign-in: Work is signed out.".into(),
+            sign_in: Some(crate::account::Account::system(Provider::Codex).id()),
+        },
+        refusal: "Could not start: Work is signed out.".into(),
+    };
+    let mut claim = |owner: &Automation, trigger, route: &AccountRoute, now_ms| {
+        registry
+            .claim_automation_routed(
+                owner.id,
+                owner.execution_revision,
+                None,
+                trigger,
+                None,
+                true,
+                None,
+                route,
+                now_ms,
+            )
+            .unwrap()
+    };
+    let prompt = || Trigger::PermissionPrompts {
+        request: Uuid::new_v4(),
+        prompts: 1,
+    };
+    let refused = claim(&answering, prompt(), &out, 200);
+    assert!(refused.accepted.is_none());
+    assert_eq!(refused.firing.state, FiringState::Failed);
+    assert_eq!(
+        refused.firing.diagnostic.as_deref(),
+        Some("Could not start: Work is signed out.")
+    );
+    assert!(
+        claim(&answering, prompt(), &AccountRoute::Saved, 210)
+            .accepted
+            .is_some()
+    );
+    // Any other automation waits.
+    let manual = Trigger::Manual {
+        request: Uuid::new_v4(),
+    };
+    assert_eq!(
+        claim(&scheduled, manual, &out, 220).firing.waits_for(),
+        Some(crate::automations::AWAITING_SIGN_IN)
+    );
+    assert!(registry.automation(answering.id).unwrap().enabled);
+}
+
 #[test]
 fn a_waiting_firing_says_which_limit_it_waits_on() {
     use crate::agent_execution::concurrency::{LimitReached, Scope};
@@ -500,4 +570,98 @@ fn a_waiting_firing_says_which_limit_it_waits_on() {
             "Waiting for an agent slot: 2 of the 2 agent runs allowed at once are active or unconfirmed."
         )
     );
+}
+
+/// A trigger that refuses each new run with `why`.
+fn slot_wait_refuse(registry: &Registry, why: &str) {
+    registry
+        .db
+        .execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS temp.refuse_run;
+             CREATE TEMP TRIGGER refuse_run BEFORE INSERT ON main.agent_runs
+             BEGIN SELECT RAISE(ABORT, '{why}'); END;"
+        ))
+        .unwrap();
+}
+
+/// What refuses a run may need the person, who hears of each cause once, and
+/// not of one that passes within a minute.
+#[test]
+fn a_refused_run_is_tried_again_and_makes_one_notice_for_each_cause() {
+    let (mut registry, _directory, definition) = fixture();
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    slot_wait_refuse(&registry, "first cause");
+    let refused = slot_wait_claim(&mut registry, automation.id, 1_000);
+    let id = refused.firing.id;
+    assert_eq!(
+        refused.firing.state_label(),
+        crate::automations::AWAITING_RETRY
+    );
+    assert_eq!(refused.firing.retry_cause(), Some("first cause"));
+    // A free agent slot is not what it waits for.
+    assert!(!registry.automation_slot_retry_due(id, true).unwrap());
+
+    assert_eq!(registry.untold_wait(60_999).unwrap(), None);
+    let first = registry.untold_wait(61_000).unwrap().expect("a notice");
+    assert_eq!(first.automation, automation.id);
+    assert_eq!(
+        first.evidence_key(),
+        format!("automation:{}:start:{id}:1000", automation.id)
+    );
+    registry.told_of_wait(&first).unwrap();
+    assert!(matches!(
+        registry.retry_automation_slot(id, 70_000).unwrap(),
+        SlotRetry::Waiting
+    ));
+    assert_eq!(registry.untold_wait(200_000).unwrap(), None);
+    assert!(registry.wait_notices_over().unwrap().is_empty());
+
+    slot_wait_refuse(&registry, "second cause");
+    assert!(matches!(
+        registry.retry_automation_slot(id, 200_000).unwrap(),
+        SlotRetry::Waiting
+    ));
+    assert_eq!(
+        registry.wait_notices_over().unwrap(),
+        [(automation.id.to_string(), first.sequence)]
+    );
+    assert_eq!(registry.untold_wait(259_999).unwrap(), None);
+    let second = registry.untold_wait(260_000).unwrap().expect("a notice");
+    assert_ne!(second.evidence_key(), first.evidence_key());
+    registry.told_of_wait(&second).unwrap();
+
+    registry
+        .db
+        .execute_batch("DROP TRIGGER temp.refuse_run")
+        .unwrap();
+    let SlotRetry::Started(accepted) = registry.retry_automation_slot(id, 270_000).unwrap() else {
+        panic!("the run starts once nothing refuses it");
+    };
+    assert_eq!(slot_wait_rows(&registry, "agent_runs"), 1);
+    let started = registry.automation_firing(id).unwrap();
+    assert_eq!(started.run, Some(accepted.run.id));
+    assert_eq!(started.diagnostic, None);
+    assert_eq!(registry.wait_notices_over().unwrap().len(), 1);
+    assert_eq!(registry.untold_wait(900_000).unwrap(), None);
+}
+
+#[test]
+fn a_refused_run_can_be_cancelled_before_it_starts() {
+    let (mut registry, _directory, definition) = fixture();
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    slot_wait_refuse(&registry, "a cause");
+    let refused = slot_wait_claim(&mut registry, automation.id, 1_000);
+    let cancelled = registry
+        .cancel_unstarted_automation_firing(automation.id, refused.firing.id, 2_000)
+        .unwrap();
+    assert_eq!(cancelled.state, FiringState::Cancelled);
+    assert_eq!(
+        cancelled.diagnostic.as_deref(),
+        Some("Cancelled before it could start")
+    );
+    assert_eq!(registry.untold_wait(900_000).unwrap(), None);
 }

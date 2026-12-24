@@ -54,6 +54,8 @@ With CODEX_HOME/fixture-user-items present, each prompt and steer is reported
 as a userMessage item of its turn, as Codex reports them.
 With CODEX_HOME/fixture-rate-limits-update.json present, a normal turn also
 reports its contents as the params of an account/rateLimits/updated event.
+With CODEX_HOME/fixture-signed-out present, the home's login is revoked: its
+account and usage reads say so, and a turn fails with Codex's words for it.
 With CODEX_HOME/fixture-enforce-usage present, a turn fails with Codex's
 usageLimitExceeded error when fixture-rate-limits.json denies ordinary usage.
 CODEX_HOME/fixture-rate-limits-delay may hold seconds, up to 30, to slow
@@ -89,6 +91,9 @@ them, waits for both to report, then answers. The thread listing names each
 child, with its agent path, once its turn has started.
 With CODEX_HOME/fixture-running-child-past-window present, thread/list exposes
 33 active children, with the oldest on the second page. Their turns stay open.
+With CODEX_HOME/fixture-exit.json present, the socket server ends once a
+turn has begun, as Codex does when it crashes: it prints the file's "stderr"
+text and exits with its "status".
 With CODEX_HOME/fixture-command-pid present, the socket server starts one
 sleeping command and writes its PID there for the native memory-stop fixture.
 With CODEX_HOME/fixture-many-settled-children present, the conversation opens
@@ -132,6 +137,13 @@ transport = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(transport)
 
 PAUSE = float(os.environ.get("CAGENTS_TOOL_ROWS_PAUSE", "6"))
+SIGNED_OUT = ("Your access token could not be refreshed because your refresh token was revoked. "
+              "Please log out and sign in again.")
+
+
+def signed_out(codex_home):
+    """Whether the home's login is gone, as the provider revoking it leaves it."""
+    return (Path(codex_home) / "fixture-signed-out").is_file()
 
 
 def long_history():
@@ -1091,11 +1103,15 @@ class Scenario:
             # CODEX_HOME/fixture-account-email gives an account home its own
             # login, so a second linked home is a different account.
             email = Path(codex_home) / "fixture-account-email"
+            if signed_out(codex_home):
+                return [{"id": identifier, "result": {"account": None, "requiresOpenaiAuth": True}}]
             result = {"account": {"type": "chatgpt", "planType": "free",
                                   "email": email.read_text().strip() if email.is_file() else "fixture@invalid"}}
         elif method == "account/rateLimits/read":
             # Optional usage: CODEX_HOME/fixture-rate-limits.json holds the
             # result, such as fixtures/accounts/codex-rate-limits-read.json's.
+            if signed_out(codex_home):
+                return [{"id": identifier, "error": {"code": -32603, "message": SIGNED_OUT}}]
             limits = Path(codex_home) / "fixture-rate-limits.json"
             if not limits.is_file():
                 return [{"id": identifier, "error": {"code": -32601, "message": "The fixture reports no usage"}}]
@@ -1144,20 +1160,24 @@ class Scenario:
             self._set_latest(result["turn"])
             self._advance(self.thread)
             home = Path(codex_home)
-            if (home / "fixture-enforce-usage").is_file():
+            error = None
+            if signed_out(home):
+                error = {"message": SIGNED_OUT, "codexErrorInfo": "unauthorized"}
+            elif (home / "fixture-enforce-usage").is_file():
                 limits = json.loads((home / "fixture-rate-limits.json").read_text())
                 if limits.get("ordinaryUsageAllowed") is False:
                     error = {"message": "You've hit your usage limit",
                              "codexErrorInfo": "usageLimitExceeded"}
-                    return [{"id": identifier, "result": result},
-                            {"method": "turn/started", "params": {
-                                "threadId": self.thread, "turn": result["turn"]}},
-                            {"_sleep": pause},
-                            {"method": "turn/completed", "params": {
-                                "threadId": self.thread, "turn": {
-                                    "id": turn, "status": "failed", "items": [], "error": error}}},
-                            {"method": "thread/status/changed", "params": {
-                                "threadId": self.thread, "status": {"type": "idle"}}}]
+            if error:
+                return [{"id": identifier, "result": result},
+                        {"method": "turn/started", "params": {
+                            "threadId": self.thread, "turn": result["turn"]}},
+                        {"_sleep": pause},
+                        {"method": "turn/completed", "params": {
+                            "threadId": self.thread, "turn": {
+                                "id": turn, "status": "failed", "items": [], "error": error}}},
+                        {"method": "thread/status/changed", "params": {
+                            "threadId": self.thread, "status": {"type": "idle"}}}]
             if self.v2:
                 for index, child in enumerate((self.child, self.second)):
                     self._store(child, {"id": f"{turn}-child-{index}", "status": "inProgress", "items": []})
@@ -1290,6 +1310,13 @@ class Scenario:
                           "displayName": "Fixture Codex"}], "nextCursor": None}
 
 
+def crash(ending):
+    """Ends this server the way a crash does: its last words, then its status."""
+    sys.stderr.write(ending["stderr"])
+    sys.stderr.flush()
+    os._exit(ending["status"])
+
+
 def serve(connection, codex_home, scenario, request_lock, notifications=None):
     header = bytearray()
     while b"\r\n\r\n" not in header:
@@ -1323,6 +1350,11 @@ def serve(connection, codex_home, scenario, request_lock, notifications=None):
             with request_lock:
                 responses = scenario.request(request, codex_home)
                 generations = scenario.playback(responses)
+            ending = Path(codex_home) / "fixture-exit.json"
+            if request.get("method") == "turn/start" and ending.is_file():
+                begun = next((index for index, frame in enumerate(responses) if "_sleep" in frame), len(responses))
+                scenario.play(responses[:begun], send_response, request_lock, generations)
+                crash(json.loads(ending.read_text()))
             # A turn's later frames follow its pause on their own thread, so the
             # client's requests in the meantime are still answered.
             def play(responses=responses, generations=generations):

@@ -21,13 +21,23 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
         .filter(|value| !value.is_empty());
     let outcome = match event.evidence.kind {
         Kind::Succeeded => "Response ready",
+        Kind::Failed if matches!(event.target, Target::Automation { .. }) => {
+            "Scheduled run skipped"
+        }
         Kind::Failed => "Run failed",
         // A turn the person stopped, in the words the transcript uses.
         Kind::Cancelled => "Run stopped",
         // Its work may have finished, partly or not at all, in the words
         // the transcript uses.
         Kind::Interrupted => "Outcome unknown",
-        Kind::Waiting if matches!(event.target, Target::Automation { .. }) => "Sign-in needed",
+        Kind::Waiting if matches!(event.target, Target::Automation { .. }) => {
+            // An automation's key says what it waits for, after its identity.
+            if event.evidence.key.split(':').nth(2) == Some("start") {
+                "Could not start"
+            } else {
+                "Sign-in needed"
+            }
+        }
         Kind::Waiting => match content.and_then(|content| content.request) {
             Some(RequestType::Approval) => "Approval needed",
             Some(RequestType::Question) => "Question for you",
@@ -462,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn an_automation_waiting_for_a_sign_in_says_so() {
+    fn an_automation_waiting_for_the_reader_says_what_for() {
         use crate::notifications::{Event, Evidence, Kind, Target};
         let id = uuid::Uuid::new_v4();
         let mut event = Event {
@@ -478,10 +488,23 @@ mod tests {
             content: None,
         };
         event.validate().unwrap();
-        let message = message(&event, false);
-        assert_eq!(message.title, "Sign-in needed");
-        assert_eq!(message.action, "Open automation");
-        assert!(message.needs_input);
+        let sign_in = message(&event, false);
+        assert_eq!(sign_in.title, "Sign-in needed");
+        assert_eq!(sign_in.action, "Open automation");
+        assert!(sign_in.needs_input);
+        event.evidence.key = format!("automation:{id}:start:firing:1");
+        event.validate().unwrap();
+        let start = message(&event, false);
+        assert_eq!(start.title, "Could not start");
+        assert!(start.needs_input);
+        event.evidence.key = format!("automation:{id}:skipped:firing:1");
+        assert!(event.validate().is_err());
+        event.evidence.kind = Kind::Failed;
+        event.validate().unwrap();
+        let skipped = message(&event, false);
+        assert_eq!(skipped.title, "Scheduled run skipped");
+        assert_eq!(skipped.action, "Open history");
+        assert!(!skipped.needs_input);
         event.evidence.key = format!("automation:{id}:lifecycle:17");
         assert!(event.validate().is_err());
     }

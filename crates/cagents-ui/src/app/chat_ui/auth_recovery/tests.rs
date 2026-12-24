@@ -1,11 +1,16 @@
 //! An expired Claude sign-in, from the failure to the message sent again.
 use super::super::blocked_recovery_tests::buttons;
 use super::super::tests::{
-    chat_runtime, history_app_for, item, presentation_text, publish, republish, text, visible_text,
+    chat_runtime, history_app_for, item, presentation_text, publish, report_codex_quota, republish,
+    text, visible_text,
 };
 use super::*;
-use crate::account::UsageStatus;
-use crate::app::terminal_close::CompletedCloseOutcome;
+use crate::{
+    account::UsageStatus,
+    app::terminal_close::CompletedCloseOutcome,
+    terminal_ipc::named::{ChatContinueOnReply, LastMessage, Unsaved},
+};
+use continue_on::NoAnswer;
 
 const EXPIRED: &str = "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again";
 
@@ -644,6 +649,325 @@ fn a_reading_that_says_nothing_of_a_new_sign_in_does_not_use_up_its_check() {
         assert!(!checking(&app, card), "earlier: {earlier}");
         read(&mut app, &id, UsageStatus::Ok);
         assert!(checking(&app, card), "earlier: {earlier}");
+    }
+}
+
+/// Adds an account with usage left beside the one that is signed out.
+fn another_account(app: &mut Cagents) -> (account::AccountId, String) {
+    let other = app.account_ui.add_managed_fixture(Provider::Claude, 105);
+    report_codex_quota(app, &other, true);
+    let label = app.account_label(&other).unwrap();
+    (other, label)
+}
+
+fn offers(app: &Cagents, card: CardId, wanted: &str) -> bool {
+    labels(app, card).iter().any(|label| label == wanted)
+}
+
+/// Signing in isn't the only way on, whether or not the chat keeps its
+/// account, and nothing moves until the person says so.
+#[test]
+fn a_chat_whose_sign_in_expired_can_continue_on_another_account() {
+    use account::routing::Hold;
+
+    for hold in [Hold::Pinned, Hold::Preferred] {
+        let (mut app, card, target, ..) = expired();
+        hold.record(&mut app.chat_runtime_mut(target).unwrap().session.launch.recipe);
+        assert!(
+            !labels(&app, card)
+                .iter()
+                .any(|label| label.starts_with("Continue on"))
+        );
+        let (other, label) = another_account(&mut app);
+        let go = format!("Continue on {label}");
+        assert!(offers(&app, card, "Sign in again"));
+        assert!(offers(&app, card, &go));
+        assert!(app.chat_ui.continuing_on.is_empty());
+
+        drop(app.handle_chat_ui(Action::ContinueOn(target, other)));
+        assert!(offers(&app, card, &format!("Continuing on {label}…")));
+        assert!(!offers(&app, card, &go));
+        assert!(!app.chat_ui.continuing_on.is_empty());
+
+        // On its way, it can still be called off.
+        assert!(offers(&app, card, "Cancel"));
+        let stop = crate::terminal_ipc::named::LimitWaitChange::Stop;
+        drop(app.handle_chat_ui(Action::ChangeLimitWait(target, stop)));
+        assert!(!offers(&app, card, "Cancel"));
+        assert!(offers(&app, card, "Cancelling…"));
+    }
+}
+
+/// Signed in again, the chat stays on its account, also while nothing says
+/// whether that can be used.
+#[test]
+fn a_chat_signed_in_again_is_not_offered_another_account() {
+    let (mut app, card, target, _, id) = expired();
+    let (_, label) = another_account(&mut app);
+    let go = format!("Continue on {label}");
+    assert!(offers(&app, card, &go));
+
+    let sign_in = open_sign_in(&mut app, target, &id);
+    end_sign_in(&mut app, sign_in, 0);
+    let again = account_ui::Action::ReadSignInAgain {
+        id: id.clone(),
+        owner: app.account_ui.probe_owner(&id).unwrap(),
+    };
+    let failed = failed_reading(&mut app, &id);
+    drop(app.update(Message::AccountUi(failed)));
+    drop(app.update(Message::AccountUi(again)));
+    let failed = failed_reading(&mut app, &id);
+    drop(app.update(Message::AccountUi(failed)));
+    let said = visible_text(&app, card).join("\n");
+    assert!(said.contains("couldn't be checked"), "{said}");
+    assert!(!said.contains("another account"), "{said}");
+    assert!(offers(&app, card, "Resume chat"));
+    assert!(!offers(&app, card, &go));
+}
+
+/// The chat may be on the other account, with the refused message on screen,
+/// before it is asked to go on with it.
+#[test]
+fn a_message_is_not_sent_again_while_its_chat_moves() {
+    let (mut app, card, target, handle, id) = expired();
+    let (other, _) = another_account(&mut app);
+    drop(app.handle_chat_ui(Action::ContinueOn(target, other)));
+    publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+    read(&mut app, &id, UsageStatus::Ok);
+    drop(app.card_view(card, true, false));
+    assert!(!offers_to_send_again(&app, card));
+    drop(app.handle_chat_ui(Action::SendUnanswered(target)));
+    assert_eq!(chat_runtime(&app, card).commands.outgoing().count(), 0);
+
+    let reply = ChatContinueOnReply::Withdrawn { moved: false };
+    drop(app.handle_chat_ui(Action::ContinuedOn(card, Ok(reply))));
+    drop(app.card_view(card, true, false));
+    assert!(offers_to_send_again(&app, card));
+}
+
+/// What names the messages of [`moving`] in every process of their chat.
+const FIRST: &str = "11111111-1111-4111-8111-111111111111";
+const SECOND: &str = "22222222-2222-4222-8222-222222222222";
+
+fn unsaved(known: LastMessage, messages: &[&str]) -> Unsaved {
+    Unsaved {
+        known,
+        messages: messages.iter().map(|&id| id.to_owned()).collect(),
+    }
+}
+
+/// The person asks for the chat to go on elsewhere, and writes `draft` while
+/// it moves.
+fn moving(draft: &str) -> (Cagents, CardId, Target, Arc<ClientHandle>) {
+    moving_with(
+        vec![asked(FIRST, "Tidy the notes"), refused("refused")],
+        draft,
+    )
+}
+
+/// [`moving`], where the chat showed `items`.
+fn moving_with(
+    items: Vec<Arc<chat::Item>>,
+    draft: &str,
+) -> (Cagents, CardId, Target, Arc<ClientHandle>) {
+    let (mut app, card, target, handle, _) = expired();
+    publish(&mut app, target, &handle, |snapshot| snapshot.items = items);
+    let (other, _) = another_account(&mut app);
+    drop(app.handle_chat_ui(Action::ContinueOn(target, other)));
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text(draft));
+    (app, card, target, handle)
+}
+
+/// Its answer to the move arrives.
+fn answer(app: &mut Cagents, card: CardId, result: Result<ChatContinueOnReply, NoAnswer>) {
+    drop(app.handle_chat_ui(Action::ContinuedOn(card, result)));
+}
+
+fn composer(app: &Cagents, card: CardId) -> (String, String) {
+    let runtime = chat_runtime(app, card);
+    assert_eq!(runtime.commands.outgoing().count(), 0, "nothing is sent");
+    (
+        runtime.composer.text().trim().to_owned(),
+        runtime.composer_note().unwrap_or_default().to_owned(),
+    )
+}
+
+/// A conversation that may not have the refused message can't go on with it,
+/// so the person has it back to send, ahead of what they wrote meanwhile.
+#[test]
+fn a_message_the_chat_does_not_have_any_more_is_back_in_the_composer() {
+    let stayed = |known, why: Option<&str>| ChatContinueOnReply::Stayed {
+        unsaved: unsaved(known, &[FIRST]),
+        why: why.map(str::to_owned),
+    };
+    for (reply, says) in [
+        (
+            ChatContinueOnReply::Moved(unsaved(LastMessage::Missing, &[FIRST])),
+            "now. It doesn't have your last message, which is back here to send.",
+        ),
+        (
+            ChatContinueOnReply::Moved(unsaved(LastMessage::Unknown, &[FIRST])),
+            "now. It may not have your last message, which is back here. Check before",
+        ),
+        (
+            stayed(LastMessage::Missing, Some("It couldn't move.")),
+            "It couldn't move. It doesn't have your last message",
+        ),
+        (
+            stayed(LastMessage::Missing, None),
+            "This chat stays on the account it had. It doesn't have your last message",
+        ),
+    ] {
+        for (draft, left) in [
+            ("", "Tidy the notes"),
+            ("Something else", "Tidy the notes\nSomething else"),
+        ] {
+            let (mut app, card, ..) = moving(draft);
+            answer(&mut app, card, Ok(reply.clone()));
+            let (text, note) = composer(&app, card);
+            assert_eq!(text, left);
+            assert!(note.contains(says), "{note}");
+            assert!(app.chat_ui.kept_messages.is_empty());
+        }
+    }
+}
+
+/// Two in a row were refused. What comes back is what the daemon names, in
+/// the order it was sent.
+#[test]
+fn only_the_messages_the_chat_lost_come_back_and_in_order() {
+    for (lost, left, says) in [
+        (
+            &[FIRST, SECOND][..],
+            "Tidy the notes\nSort them too\nMore",
+            "doesn't have your last messages, which are back here",
+        ),
+        (
+            &[SECOND][..],
+            "Sort them too\nMore",
+            "doesn't have your last message, which is back here",
+        ),
+        // The one refused last never showed in the chat, and the ones that
+        // did are saved.
+        (&[][..], "More", "now. Send your message again to go on."),
+    ] {
+        let items = vec![
+            asked(FIRST, "Tidy the notes"),
+            refused("refused"),
+            asked(SECOND, "Sort them too"),
+            refused("refused again"),
+        ];
+        let (mut app, card, ..) = moving_with(items, "More");
+        let reply = ChatContinueOnReply::Moved(unsaved(LastMessage::Missing, lost));
+        answer(&mut app, card, Ok(reply));
+        let (text, note) = composer(&app, card);
+        assert_eq!(text, left);
+        assert!(note.contains(says), "{note}");
+    }
+}
+
+/// Called off once the chat had moved, it is on the other account all the
+/// same.
+#[test]
+fn a_move_called_off_too_late_says_where_the_chat_is() {
+    for (moved, says) in [(true, "It wasn't asked to go on."), (false, "")] {
+        let (mut app, card, target, _) = moving("");
+        let stop = crate::terminal_ipc::named::LimitWaitChange::Stop;
+        drop(app.handle_chat_ui(Action::ChangeLimitWait(target, stop)));
+        answer(&mut app, card, Ok(ChatContinueOnReply::Withdrawn { moved }));
+        let (text, note) = composer(&app, card);
+        assert_eq!(text, "");
+        assert_eq!(note.is_empty(), !moved, "{note}");
+        assert!(note.ends_with(says), "{note}");
+    }
+}
+
+/// "Go on" was said before, which doesn't show that the chat has the last one.
+#[test]
+fn the_same_words_sent_earlier_do_not_stand_for_a_lost_message() {
+    let earlier = || {
+        vec![
+            asked("earlier", "Go on"),
+            item("answer", chat::Role::Assistant, text("Done.")),
+        ]
+    };
+    let mut items = earlier();
+    items.extend([asked(FIRST, "Go on"), refused("refused")]);
+    let (mut app, card, target, handle) = moving_with(items, "");
+    let unknown = NoAnswer {
+        why: "Couldn't continue this chat on another account.".into(),
+        may_have_moved: true,
+    };
+    answer(&mut app, card, Err(unknown));
+    assert_eq!(composer(&app, card).0, "", "the chat still shows both");
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.items = earlier();
+        snapshot.error = None;
+    });
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    assert_eq!(composer(&app, card).0, "Go on");
+}
+
+/// The daemon's own refusal leaves the message where it is, also for a second
+/// window that asked for the same move.
+#[test]
+fn a_refused_move_leaves_the_message_in_the_chat() {
+    let (mut app, card, target, handle) = moving("");
+    let refusal = NoAnswer {
+        why: "This chat is already changing accounts.".into(),
+        may_have_moved: false,
+    };
+    answer(&mut app, card, Err(refusal));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items.clear();
+        snapshot.error = None;
+    });
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    assert_eq!(composer(&app, card).0, "");
+}
+
+/// Where the daemon's answer never came, the chat shows whether it still has
+/// the message.
+#[test]
+fn a_message_lost_without_an_answer_comes_back_once_the_chat_shows_that() {
+    let unknown = || NoAnswer {
+        why: "Couldn't continue this chat on another account.".into(),
+        may_have_moved: true,
+    };
+    for settled in [false, true] {
+        let (mut app, card, target, handle) = moving("");
+        answer(&mut app, card, Err(unknown()));
+        let (text, note) = composer(&app, card);
+        assert_eq!((text.as_str(), note), ("", unknown().why));
+        assert_eq!(app.chat_ui.kept_messages.len(), 1, "it still shows it");
+
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.ready = true;
+            snapshot.history_loading = true;
+            snapshot.items.clear();
+            snapshot.error = None;
+        });
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        assert_eq!(composer(&app, card).0, "", "nothing is read yet");
+
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.history_loading = false;
+            if settled {
+                snapshot.items = vec![asked("ask", "Tidy the notes"), asked("next", "Go on")];
+            }
+        });
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        assert!(app.chat_ui.kept_messages.is_empty());
+        let (text, note) = composer(&app, card);
+        if settled {
+            assert_eq!(text, "");
+        } else {
+            assert_eq!(text, "Tidy the notes");
+            assert!(note.contains("may not have your last message"), "{note}");
+        }
     }
 }
 

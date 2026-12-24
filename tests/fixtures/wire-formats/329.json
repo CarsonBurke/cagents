@@ -4879,6 +4879,33 @@
               ]
             ]
           }
+        ],
+        [
+          "steward_queue",
+          {
+            "Struct": [
+              [
+                "attempt",
+                "Bytes"
+              ],
+              [
+                "work",
+                "Str"
+              ],
+              [
+                "pull_request",
+                {
+                  "Option": "Str"
+                }
+              ],
+              [
+                "mode",
+                {
+                  "Container": "cagents::candidates::steward::Mode"
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -6148,6 +6175,18 @@
           {
             "Option": "U64"
           }
+        ]
+      ]
+    },
+    "cagents::candidates::steward::Mode": {
+      "Enum": [
+        [
+          "soft",
+          "Unit"
+        ],
+        [
+          "merge",
+          "Unit"
         ]
       ]
     },

@@ -913,7 +913,10 @@ fn a_refused_card_is_named_with_its_remedy() {
         line.starts_with("Window layout and panes (pane “build” was refused)"),
         "{line}"
     );
-    assert!(line.contains("closing the pane clears it"), "{line}");
+    assert!(
+        line.contains("closing the pane clears this, without saving"),
+        "{line}"
+    );
     let line = quarantined_write_line(&snapshot, &untitled);
     assert!(line.contains("(one pane was refused)"), "{line}");
 
@@ -923,10 +926,16 @@ fn a_refused_card_is_named_with_its_remedy() {
         line.starts_with("Latest changes to pane “build” (storage keeps its last saved state) —"),
         "{line}"
     );
-    assert!(line.contains("closing the pane clears it"), "{line}");
+    assert!(
+        line.contains("closing the pane clears this, without saving"),
+        "{line}"
+    );
     let line = quarantined_write_line(&pane, &untitled);
     assert!(line.starts_with("Latest changes to a pane ("), "{line}");
-    assert!(line.contains("— saved state is invalid · since"), "{line}");
+    assert!(
+        line.contains("— storage refused the change · since"),
+        "{line}"
+    );
     assert!(
         line.ends_with("\nRule: chat card … changed conversation identity (identity)"),
         "the rule storage refused it for is named on its own line: {line}"
@@ -938,7 +947,10 @@ fn a_refused_card_is_named_with_its_remedy() {
     });
     let line = quarantined_write_line(&relaunch, &titled);
     assert!(line.starts_with("Relaunched terminal “build”"), "{line}");
-    assert!(line.contains("closing the pane clears it"), "{line}");
+    assert!(
+        line.contains("closing the pane clears this, without saving"),
+        "{line}"
+    );
 
     let line = quarantined_write_line(&write(WriteSubject::Workspace { card: None }), &titled);
     assert!(line.starts_with("Window layout and panes —"), "{line}");
@@ -9869,6 +9881,86 @@ fn project_search_shortcut_does_not_redirect_to_focused_settings_find() {
     assert_eq!(app.workspace.focused(), Some(card));
 }
 
+/// Ctrl+F in a pane with nothing to find in searches projects, and the
+/// palette, which offers Find only where it finds, still leaves it out.
+#[test]
+fn find_in_a_pane_without_find_searches_projects() {
+    let mut app = context_inspector_test_app(true);
+    app.sidebar_model.projects.push(restored_sidebar_project(
+        ProjectId::new(),
+        "Fixture",
+        Path::new("/fixture"),
+    ));
+    let card = app.workspace.focused().unwrap();
+    app.cards.remove(&card);
+    assert!(!app.sidebar_state.controls_expanded());
+    drop(app.run_workspace_command(
+        workspace_widget::GlobalShortcut::FindInPane,
+        keyboard::Modifiers::empty(),
+    ));
+    assert!(app.sidebar_state.controls_expanded());
+    assert_eq!(app.workspace.focused(), Some(card));
+}
+
+/// Whether a focused terminal keeps the keys shells use follows the setting,
+/// except while the terminal's own find field has the keyboard.
+#[test]
+fn a_focused_terminal_keeps_shell_keys_as_the_setting_says() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(unconnected_surface(directory.path(), TerminalId::new())),
+    );
+    let terminal = |keeps_shell_keys| workspace_widget::FocusedPane::Terminal { keeps_shell_keys };
+    assert_eq!(app.focused_pane(), terminal(true));
+
+    // The press closes the pane from the setting's other side only.
+    #[cfg(target_os = "linux")]
+    {
+        let close = KeyPress::character("w")
+            .code(keyboard::key::Code::KeyW)
+            .modifiers(keyboard::Modifiers::CTRL)
+            .event();
+        assert_eq!(app.offered_global_shortcut(&close), None);
+        app.settings.terminal_keeps_shell_keys = false;
+        assert_eq!(
+            app.offered_global_shortcut(&close),
+            Some(workspace_widget::GlobalShortcut::CloseFocusedCard)
+        );
+        app.settings.terminal_keeps_shell_keys = true;
+    }
+
+    drop(app.update(Message::TerminalFind(terminal_ui::Action::Open(card))));
+    drop(app.update(Message::TerminalFind(terminal_ui::Action::Focus(
+        card, true,
+    ))));
+    assert_eq!(app.focused_pane(), terminal(false), "its find field");
+    // The chord that opened the field finds there again.
+    #[cfg(target_os = "linux")]
+    for (character, code, modifiers, runs) in [
+        (
+            "f",
+            keyboard::key::Code::KeyF,
+            keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+            workspace_widget::GlobalShortcut::FindInPane,
+        ),
+        (
+            "w",
+            keyboard::key::Code::KeyW,
+            keyboard::Modifiers::CTRL,
+            workspace_widget::GlobalShortcut::CloseFocusedCard,
+        ),
+    ] {
+        let press = KeyPress::character(character)
+            .code(code)
+            .modifiers(modifiers)
+            .event();
+        assert_eq!(app.offered_global_shortcut(&press), Some(runs));
+    }
+}
+
 #[test]
 fn find_in_pane_opens_the_focused_work_boards_card_filter() {
     let mut app = context_inspector_test_app(true);
@@ -14536,6 +14628,100 @@ pub(super) fn focused_element(
     run_over(element, task).0
 }
 
+/// Presses a key with `id` holding the keyboard in what `app` draws, as the
+/// window does: the widgets see it first, and then the application.
+fn press_at(app: &mut Cagents, id: widget::Id, event: keyboard::Event) -> Task<Message> {
+    use cosmic::iced::advanced::widget::{Tree, operation::focusable};
+    use cosmic::iced::advanced::{Layout, Shell, clipboard, layout};
+
+    let captured = {
+        let renderer = headless_renderer();
+        let viewport = iced::Rectangle::with_size(iced::Size::new(1600.0, 1200.0));
+        let mut window = cosmic::Application::view(app);
+        let mut tree = Tree::new(&window);
+        let node = window.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        window.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut focusable::focus::<()>(id),
+        );
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        window.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Keyboard(event.clone()),
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        shell.is_event_captured()
+    };
+    app.update(Message::KeyEvent { event, captured })
+}
+
+/// In the sidebar's search, Ctrl+Shift+Z reopens no pane and Ctrl+F leaves
+/// the terminal behind it alone; from the terminal both still act on panes.
+#[test]
+fn shortcuts_in_the_sidebar_search_leave_the_pane_behind_it_alone() {
+    use workspace_widget::GlobalShortcut;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(true);
+    app.sidebar_model.projects.push(restored_sidebar_project(
+        ProjectId::new(),
+        "Fixture",
+        Path::new("/fixture"),
+    ));
+    let card = app.workspace.focused().unwrap();
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(unconnected_surface(directory.path(), TerminalId::new())),
+    );
+    app.settings.terminal_keeps_shell_keys = false;
+    let mut closed = app.card_state(card).unwrap().clone();
+    closed.id = CardId::new();
+    app.recently_closed.push((closed, None));
+    drop(app.update(Message::FocusProjectSearch));
+
+    let press = |character: &str, code, shift: bool| {
+        let mut modifiers = keyboard::Modifiers::COMMAND;
+        if shift {
+            modifiers |= keyboard::Modifiers::SHIFT;
+        }
+        KeyPress::character(character)
+            .code(code)
+            .modifiers(modifiers)
+            .event()
+    };
+    let redo = press("z", keyboard::key::Code::KeyZ, true);
+    let find = press("f", keyboard::key::Code::KeyF, false);
+    let search = sidebar::search_focus_id();
+    assert_eq!(
+        app.offered_global_shortcut(&redo),
+        Some(GlobalShortcut::ReopenPane)
+    );
+
+    drop(press_at(&mut app, search.clone(), redo.clone()));
+    assert_eq!(app.recently_closed.len(), 1, "redo is the field's");
+    let task = press_at(&mut app, search.clone(), find.clone());
+    assert!(!app.terminal_ui.find.contains_key(&card));
+    assert_eq!(focused(&app, task), Some(search));
+
+    let terminal = workspace_widget::card_focus_id(card);
+    drop(press_at(&mut app, terminal.clone(), find));
+    assert!(app.terminal_ui.find[&card].open);
+    drop(app.update(Message::TerminalFind(terminal_ui::Action::Close(card))));
+    drop(press_at(&mut app, terminal, redo));
+    assert!(app.recently_closed.is_empty(), "the closed pane is back");
+}
+
 /// The messages `task` sends once its widget operations have run over what
 /// `app` draws.
 fn messages_over(app: &Cagents, task: Task<Message>) -> Vec<Message> {
@@ -14643,12 +14829,32 @@ impl<'a> Keyboard<'a> {
     /// Presses `key` on what is drawn, and returns the messages of the
     /// control that took it and the one the window hears of the key by.
     pub(super) fn deliver(&mut self, key: keyboard::key::Named) -> (Vec<Message>, Message) {
-        let event = KeyPress::named(key).event();
-        let (messages, captured) = self.events(
-            &[iced::Event::Keyboard(event.clone())],
-            iced::mouse::Cursor::Unavailable,
-        );
-        (messages, Message::KeyEvent { event, captured })
+        self.deliver_event(KeyPress::named(key).event())
+    }
+
+    /// As [`Self::deliver`], for any key press.
+    pub(super) fn deliver_event(&mut self, event: keyboard::Event) -> (Vec<Message>, Message) {
+        let (messages, mut heard) = self.deliver_together(vec![event]);
+        (messages, heard.remove(0))
+    }
+
+    /// As [`Self::deliver_event`], for keys that come before the window has
+    /// answered the first of them.
+    pub(super) fn deliver_together(
+        &mut self,
+        events: Vec<keyboard::Event>,
+    ) -> (Vec<Message>, Vec<Message>) {
+        let delivered: Vec<_> = events.iter().cloned().map(iced::Event::Keyboard).collect();
+        let (messages, statuses) = self.events(&delivered, iced::mouse::Cursor::Unavailable);
+        let heard = events
+            .into_iter()
+            .zip(statuses)
+            .map(|(event, status)| Message::KeyEvent {
+                event,
+                captured: status == iced::event::Status::Captured,
+            })
+            .collect();
+        (messages, heard)
     }
 
     /// Clicks `control`.
@@ -14701,7 +14907,9 @@ impl<'a> Keyboard<'a> {
         let executor = self.executor.handle().clone();
         let mut ready = || {
             let _entered = executor.enter();
-            stream.next().now_or_never().flatten()
+            // Iced answers a mapped widget result one turn after its
+            // operation has run.
+            (0..4).find_map(|_| stream.next().now_or_never().flatten())
         };
         while let Some(action) = ready() {
             match action {
@@ -14736,10 +14944,10 @@ impl<'a> Keyboard<'a> {
         &mut self,
         events: &[iced::Event],
         cursor: iced::mouse::Cursor,
-    ) -> (Vec<Message>, bool) {
+    ) -> (Vec<Message>, Vec<iced::event::Status>) {
         use cosmic::iced::advanced::clipboard;
         let mut published = Vec::new();
-        let captured = self.window(|ui, renderer| {
+        let statuses = self.window(|ui, renderer| {
             let (_, statuses) = ui.update(
                 events,
                 cursor,
@@ -14747,7 +14955,7 @@ impl<'a> Keyboard<'a> {
                 &mut clipboard::Null,
                 &mut published,
             );
-            statuses.contains(&iced::event::Status::Captured)
+            statuses
         });
         let messages = published
             .into_iter()
@@ -14756,7 +14964,7 @@ impl<'a> Keyboard<'a> {
                 _ => None,
             })
             .collect();
-        (messages, captured)
+        (messages, statuses)
     }
 
     /// Does `work` in the frame `app` draws now, over what the last one left.
@@ -15718,6 +15926,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         card_indices: card_index::CardIndex::default(),
         place_index: inspector_place::PlaceIndex::default(),
         palette: palette_ui::State::default(),
+        quick_chat: Default::default(),
         commands: command_ui::Commands::default(),
         recently_closed: Vec::new(),
         presence: HashMap::new(),
@@ -15816,6 +16025,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         sidebar_selection_ui: sidebar_selection_ui::State::default(),
         candidates_selection_ui: super::candidates_selection_ui::State::default(),
         merge_pull_request: super::merge_pull_request::State::default(),
+        steward: super::steward_ui::State::default(),
         chat_ui: chat_ui::State::default(),
         resume_ui: resume_ui::State::default(),
         update_ui: update_ui::State::default(),
@@ -15841,13 +16051,13 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         account_ui: account_ui::Accounts::default(),
         sign_ins: account_ui::SignIns::default(),
         automation_ui: crate::automation_ui::State::default(),
+        automation_accounts: 0,
         automation_reads_ahead: Default::default(),
         prompt_answering: crate::prompt_answering_ui::State::default(),
         work_ui: crate::work_ui::State::default(),
         worktrees_ui: crate::worktrees_ui::State::default(),
         candidates_ui: crate::candidates_ui::State::default(),
         window_comes_back: true,
-        agents_ui: crate::agents_ui::State::default(),
         automation_approval: automation_approval::State::default(),
         active_workspace: None,
         read_only_history_workspace: None,
@@ -19393,6 +19603,46 @@ pub(super) fn deletable_worktree_app() -> (Cagents, tempfile::TempDir, ProjectId
     (app, directory, project, worktree)
 }
 
+/// The question about a worktree says what stops: a terminal's program does,
+/// while a chat that is at rest only closes and isn't worth a line.
+#[test]
+fn deleting_a_worktree_says_what_closes_only_when_a_terminal_would() {
+    use crate::worktree_deletion::{Session, SessionKind};
+    use worktree_deletion::Answer;
+    let renderer = headless_renderer();
+    for (kind, line) in [
+        (SessionKind::Chat, None),
+        (
+            SessionKind::Terminal,
+            Some("This closes 1 terminal in this worktree."),
+        ),
+    ] {
+        let (mut app, _directory, project_id, worktree_id) = deletable_worktree_app();
+        let _ = app.update(Message::Sidebar(SidebarAction::ProjectCommand {
+            project_id,
+            worktree_id: Some(worktree_id),
+            command: sidebar::ProjectCommand::Delete,
+        }));
+        let Answer::Reviewed(review) = Answer::clean() else {
+            unreachable!()
+        };
+        let mut review = std::sync::Arc::unwrap_or_clone(review);
+        review.sessions = vec![Session {
+            id: crate::model::TerminalId::new(),
+            kind,
+            working: false,
+        }];
+        app.project_ui
+            .answer_deletion_check(worktree_id, Answer::Reviewed(std::sync::Arc::new(review)));
+        let labels = dialog_labels(&app, &renderer);
+        assert_eq!(
+            labels.iter().find(|label| label.starts_with("This closes")),
+            line.map(str::to_owned).as_ref(),
+            "{labels:?}"
+        );
+    }
+}
+
 /// "Delete worktree…" is a request for a confirmation, and a confirmation
 /// nobody can answer is the same as no command at all: the dialog the
 /// runtime mounts has to carry the question and its confirming button,
@@ -20414,6 +20664,8 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                 number: 20,
                 title: github_pr.title.clone(),
                 url: pr_url.parse().unwrap(),
+                author: None,
+                is_draft: false,
                 viewer_latest_review_request: Some(current),
             }],
             next_cursor: None,
@@ -20583,6 +20835,7 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                 &app.sidebar_model.external_editors,
                 None,
                 None,
+                false,
                 false,
                 &app.settings.keyboard_shortcuts,
             ),
@@ -20768,6 +21021,45 @@ fn a_sidebar_pull_request_opens_one_review_pane_per_repository() {
     let _ = app.update(open_pull_request(project, 9));
     assert_eq!(pull_request_cards(&app)[0], (card, Some(8)));
     assert_eq!(reviewed_number(&app, card), Some(8));
+}
+
+/// The panel that holds a review's files holds the pull requests to choose
+/// from once it closes, so hiding the files doesn't leave those hidden.
+#[test]
+fn closing_a_review_shows_the_pull_requests_its_hidden_files_covered() {
+    let (mut app, project) = pull_request_test_app(&[7, 8]);
+    drop(app.update(open_pull_request(project, 7)));
+    let card = pull_request_cards(&app)[0].0;
+    drop(app.update(Message::ReviewFilePanelToggle {
+        card,
+        collapsed: true,
+    }));
+    let choice = |app: &Cagents| {
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+            panic!("a pull request pane")
+        };
+        let saved = app.durable.cards.iter().find(|state| state.id == card);
+        let Some(CardKind::PullRequests(view)) = saved.map(|state| &state.kind) else {
+            panic!("a saved pull request pane")
+        };
+        assert_eq!(pane.file_panel_collapsed, view.file_panel_collapsed);
+        pane.file_panel_collapsed
+    };
+
+    drop(app.update(open_pull_request(project, 8)));
+    assert_eq!(reviewed_number(&app, card), Some(8));
+    assert_eq!(
+        choice(&app),
+        Some(true),
+        "the next review keeps its files hidden"
+    );
+
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: crate::pull_request_review::Action::Close,
+    }));
+    assert_eq!(reviewed_number(&app, card), None);
+    assert_eq!(choice(&app), None);
 }
 
 #[test]

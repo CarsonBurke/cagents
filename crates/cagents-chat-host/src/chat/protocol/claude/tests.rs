@@ -685,6 +685,30 @@ fn multiple_referenced_images_keep_caret_mapping_and_base64_order() {
     });
 }
 
+/// The new-chat box names its pictures on a line before the words, or after
+/// a command.
+#[test]
+fn pictures_named_beside_the_message_go_as_images() {
+    crate::chat::attachment_assets::with_test_image(|attachment| {
+        let token = attachment.reference.as_ref().unwrap().token();
+        for text in [
+            format!("{token}\nFix the checkout"),
+            format!("/review the checkout {token}"),
+        ] {
+            let mut adapter = Claude {
+                ready: true,
+                ..Default::default()
+            };
+            let sent = adapter
+                .send_prompt(text.clone(), vec![attachment.clone()], PromptMode::Send)
+                .unwrap();
+            let content = &sent.writes[0]["message"]["content"];
+            assert_eq!(content[0]["text"], text);
+            assert_eq!(content[2]["type"], "image");
+        }
+    });
+}
+
 #[test]
 fn referenced_image_only_and_foreign_attachment_failures_preserve_transport_rules() {
     crate::chat::attachment_assets::with_test_image(|attachment| {
@@ -13408,6 +13432,35 @@ fn notification_callback_sees_the_failed_result_diagnosis() {
     );
     assert_eq!(evidence.kind, crate::notifications::Kind::Failed);
     assert_eq!(content.preview, "The provider rejected this request");
+}
+
+/// A follow-up that interrupts stops a turn no run started, but not while a
+/// message the person queued could be what Claude Code's stop reaches.
+#[test]
+fn a_follow_up_stops_the_turn_under_way_unless_the_person_queued_a_message() {
+    let mut adapter = Claude {
+        ready: true,
+        async_input: true,
+        ..Claude::default()
+    };
+    assert!(adapter.interrupt_interactive_turn().is_err());
+    let prompt = adapter
+        .send_prompt("begin".into(), Vec::new(), PromptMode::Send)
+        .unwrap();
+    let id = prompt.writes[0]["uuid"].clone();
+    adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"started"}))
+        .unwrap();
+    adapter
+        .send_prompt("and then".into(), Vec::new(), PromptMode::Queue)
+        .unwrap();
+    assert_eq!(
+        adapter.interrupt_interactive_turn().unwrap_err(),
+        crate::chat::protocol::PERSON_QUEUED
+    );
+    adapter.queued.clear();
+    let stop = adapter.interrupt_interactive_turn().unwrap();
+    assert_eq!(stop.writes[0]["request"]["subtype"], "interrupt");
 }
 
 #[test]

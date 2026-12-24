@@ -671,6 +671,7 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             visibility: None,
             session_mode: SessionMode::Reuse,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
         },
         100,
@@ -847,6 +848,7 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             "automation_builtins_added",
             "automation_merge_arms",
             "automation_merge_starts",
+            "automation_steward_queue",
             "automation_merge_arm_added",
             "automation_merge_arm",
             "automation_merge_disarm",
@@ -906,6 +908,7 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             "automation_builtins_added",
             "automation_merge_arms",
             "automation_merge_starts",
+            "automation_steward_queue",
         ]
         .into_iter()
         .chain(command_tables)

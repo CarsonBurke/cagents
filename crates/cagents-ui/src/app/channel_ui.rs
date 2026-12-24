@@ -1041,7 +1041,7 @@ impl Removal {
         match self {
             Self::Here | Self::Elsewhere => "channel deleted by user",
             Self::Unused => "empty channel removed by cagents",
-            Self::Missing => "channel no longer in the workspace",
+            Self::Missing => "channel no longer exists",
         }
     }
 }
@@ -1977,7 +1977,7 @@ impl Cagents {
         }
         let mut tasks = Vec::new();
         for (id, write) in std::mem::take(&mut self.channel_ui.deferred_writes) {
-            let changed = "The channel changed while waiting for the shared workspace. Review it before deleting again.";
+            let changed = "The channel changed while your projects were loading. Review it before deleting again.";
             match write {
                 DeferredChannelWrite::CloseAccepted(operation) => tasks
                     .push(self.handle_channel_ui(Action::SessionsClosed(id, operation, Ok(())))),
@@ -2032,7 +2032,7 @@ impl Cagents {
             } else {
                 self.fail_channel_reopen(
                     id,
-                    "The workspace changed. Reopen this pane again if it is still available.",
+                    "Your projects changed meanwhile. Reopen this pane again if it is still available.",
                 );
             }
         }
@@ -4091,7 +4091,7 @@ impl Cagents {
             .set_channel_selected(self.durable.active_channel.is_some());
         self.sync_failures();
         self.refresh_attention_projection();
-        let limited_cards = self.limited_cards();
+        let window_facts = self.window_facts();
         let registry = self.workspace_model.identity;
         let durable = &self.durable;
         let mut cards = HashMap::new();
@@ -4243,7 +4243,7 @@ impl Cagents {
                         chats += 1;
                     }
                     unfinished.extend(self.notification_ui.unfinished.fact(card));
-                    unfinished.extend(limited_cards.get(&card.id));
+                    unfinished.extend(window_facts.get(&card.id));
                     backgrounds.extend(state.card_background(*id));
                     let attention = state.card_attention(*id);
                     // Only a chat's connection reports a schedule, so one
@@ -4475,14 +4475,14 @@ impl Cagents {
         }
         self.sidebar_state.set_row_schedules(row_schedules);
         self.channel_ui.row_schedule_changes_at = changes_at;
-        let limited_cards = self.limited_cards();
+        let window_facts = self.window_facts();
         let unfinished = self
             .sidebar_state
             .chat_rows(
                 &self.durable,
                 &self.sidebar_model.projects,
                 self.unfinished_cards()
-                    .chain(limited_cards.iter().map(|(card, fact)| (*card, fact))),
+                    .chain(window_facts.iter().map(|(card, fact)| (*card, fact))),
             )
             .into_iter()
             .filter_map(|(row, facts)| Some((row, sidebar::Unfinished::of(facts)?)))

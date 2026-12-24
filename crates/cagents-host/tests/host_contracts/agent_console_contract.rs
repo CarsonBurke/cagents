@@ -389,14 +389,14 @@ fn acp_spawn_applies_settings_before_prompt_and_preserves_plan_for_followup() {
     }
 }
 
-pub(super) struct ChatWire {
+struct ChatWire {
     stream: UnixStream,
-    pub(super) proof: Option<HostSessionProof>,
+    proof: Option<HostSessionProof>,
     sequence: u64,
 }
 
 impl ChatWire {
-    pub(super) fn connect(socket: &Path) -> Self {
+    fn connect(socket: &Path) -> Self {
         let stream = UnixStream::connect(socket).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
@@ -419,7 +419,7 @@ impl ChatWire {
         wire
     }
 
-    pub(super) fn request(&mut self, request: ClientRequest) -> ServerResponse {
+    fn request(&mut self, request: ClientRequest) -> ServerResponse {
         self.try_request(request).unwrap()
     }
 
@@ -455,7 +455,7 @@ impl ChatWire {
         }
     }
 
-    pub(super) fn attach_visible(&mut self, session: Session) {
+    fn attach_visible(&mut self, session: Session) {
         let chat_id = session.id;
         assert!(matches!(
             self.request(ClientRequest::ChatAttach { session }),

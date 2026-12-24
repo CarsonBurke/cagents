@@ -54,7 +54,7 @@ impl Adapter for Codex {
         if self.confirmed_turn().is_some() {
             self.command(Command::Interrupt)
         } else {
-            Ok(Step::default())
+            Err("Codex is only starting its turn".into())
         }
     }
 

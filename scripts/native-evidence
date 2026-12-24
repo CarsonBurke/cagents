@@ -917,7 +917,8 @@ fixture_env() {
     [ ! -f "$fixture/device-stats" ] || stats=$(<"$fixture/device-stats")
     # And its name, which is no more anyone else's business.
     [ ! -f "$state/neutral-host-name.so" ] || passed+=("LD_PRELOAD=$state/neutral-host-name.so")
-    env -i "${passed[@]}" \
+    # Times show in UTC, not in this machine's zone.
+    env -i "${passed[@]}" TZ=UTC \
         CAGENTS_DEVELOPMENT_DEVICE_STATS="$stats" \
         HOME="$fixture/home" XDG_RUNTIME_DIR="$runtime" \
         CLAUDE_CONFIG_DIR="$fixture/home/.claude" CODEX_HOME="$fixture/home/.codex" \

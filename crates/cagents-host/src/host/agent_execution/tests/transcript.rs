@@ -481,6 +481,86 @@ fn transcript_reads_a_sessions_saved_conversation_compactly_and_pages_back() {
     assert_eq!(mine.entries, page.entries);
 }
 
+/// Reading is all a peer gets: a status it is refused names the transcript,
+/// and nothing it reads there lets it prompt, answer, stop or close the agent.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn an_agent_reads_a_peer_it_cannot_control() {
+    if isolated("host::agent_execution::tests::transcript::an_agent_reads_a_peer_it_cannot_control")
+        .is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let [caller, peer] = ["caller", "peer"].map(|key| {
+        let mut request = request.clone();
+        request.idempotency_key = key.into();
+        let accepted = submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        accepted
+    });
+    let id = peer.agent.id;
+    let session = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(id)
+        .unwrap()
+        .session
+        .unwrap()
+        .id();
+    save_claude_transcript(&host, session, root);
+    let authority = agent_authority(&host, caller.agent.id);
+
+    for operation in [Operation::Status(id), Operation::Run(peer.run.id)] {
+        let refused = process(&host, authority.clone(), operation).unwrap_err();
+        assert!(refused.contains("does not own"), "{refused}");
+        assert!(
+            refused.contains(&format!("cagents transcript {id}")),
+            "{refused}"
+        );
+    }
+    let page = read(&host, &authority, query(&id.to_string(), None, 1)).unwrap();
+    assert_eq!(page.session.session.id, session);
+    // The compaction notice before the last message comes along.
+    assert!(
+        matches!(&page.entries.last().unwrap().content, Content::User(text) if text.text == "Now open a PR")
+    );
+
+    let mut follow_up = request;
+    follow_up.destination = Destination::Existing(id);
+    follow_up.idempotency_key = "follow-up".into();
+    let prompted = submit(&host, &authority, follow_up)
+        .unwrap_err()
+        .to_string();
+    let controlled = [
+        Control::Interrupt {
+            including_subagents: false,
+        },
+        Control::Answer {
+            request_id: "approval".into(),
+            action: "allow".into(),
+            answers: Vec::new(),
+        },
+    ]
+    .map(|command| {
+        let operation = Operation::Control { agent: id, command };
+        process(&host, authority.clone(), operation).unwrap_err()
+    });
+    let closed = close(&host, &authority, id).unwrap_err();
+    for refused in controlled.into_iter().chain([prompted, closed]) {
+        assert!(refused.contains("does not own"), "{refused}");
+    }
+    let registry = registry(&host).unwrap();
+    let registry = registry.lock().unwrap();
+    assert!(!registry.agent(id).unwrap().closed);
+    assert_eq!(registry.latest_agent_run(id).unwrap().id, peer.run.id);
+}
+
 #[test]
 fn channel_directory_lists_members_with_activity_including_an_exited_chat() {
     use crate::{
@@ -1480,12 +1560,16 @@ fn a_shell_keeps_a_conversation_its_agent_let_go_of_before_leaving() {
         eventually(|| shows(&conversation), "agy never showed its conversation");
 
         say("/release");
-        eventually(|| !shows(&conversation), "agy never let go");
-        // It still runs, and is not in it now.
+        // It still runs, and a look finds that it is not in it now.
         eventually(
-            || read(&host, &Authority::default(), query(&conversation, None, 10)).is_err(),
-            "the conversation agy let go of still names it",
+            || {
+                terminal.observe_conversation().unwrap();
+                read(&host, &Authority::default(), query(&conversation, None, 10)).is_err()
+            },
+            "agy never let go",
         );
+        // Resuming it never goes back to the one it was started with.
+        assert!(!shows(launched));
 
         say("/exit");
         for handle in [&session, &conversation] {

@@ -54,22 +54,24 @@ impl Runtime {
             .as_ref()
             .filter(|_| !transitioning)
             .map(|picker| picker.kind);
+        let adds = device.is_some();
         let mut rows = Some(rows);
         let mut chooser = |kind: ScopeKind, icon: Icon, name: String| {
             let rows = (open == Some(kind)).then(|| rows.take().unwrap_or_default());
-            self.scope_chooser(kind, icon, name, rows, transitioning)
+            self.scope_chooser(kind, icon, name, rows, adds, transitioning)
         };
         let project = chooser(
             ScopeKind::Project,
             Icon::Folder,
             project.unwrap_or_else(|| "Choose a project".into()),
         );
-        let device = chooser(ScopeKind::Device, device_icon, device);
+        let device = device.map(|device| chooser(ScopeKind::Device, device_icon, device));
         widget::container(
-            widget::row::with_children([
-                crate::ui_controls::shrinkable(project),
-                crate::ui_controls::shrinkable(device),
-            ])
+            widget::row::with_children(
+                std::iter::once(project)
+                    .chain(device)
+                    .map(crate::ui_controls::shrinkable),
+            )
             .spacing(step::GAP_S)
             .align_y(Alignment::Center),
         )
@@ -83,6 +85,7 @@ impl Runtime {
         icon: Icon,
         name: String,
         rows: Option<Vec<ScopeRow>>,
+        adds: bool,
         transitioning: bool,
     ) -> Element<'a, Message> {
         let target = self.target;
@@ -116,7 +119,7 @@ impl Runtime {
         .on_press_maybe((!transitioning).then(|| action(Action::ScopePicker(target, kind, !open))));
         crate::ui_controls::popover(
             anchor,
-            rows.map(|rows| self.scope_choices(kind, &rows)),
+            rows.map(|rows| self.scope_choices(kind, &rows, adds)),
             widget::popover::Position::Top,
             self.picker_close(
                 match kind {
@@ -128,7 +131,12 @@ impl Runtime {
         )
     }
 
-    fn scope_choices<'a>(&'a self, kind: ScopeKind, rows: &[ScopeRow]) -> Element<'a, Message> {
+    fn scope_choices<'a>(
+        &'a self,
+        kind: ScopeKind,
+        rows: &[ScopeRow],
+        adds: bool,
+    ) -> Element<'a, Message> {
         let target = self.target;
         let query = self
             .scope_picker
@@ -235,13 +243,15 @@ impl Runtime {
             .max_height(design::MODEL_POPUP_CEILING)
             .into(),
         );
-        content.push(
-            crate::ui_controls::list_row(Some(add_icon), add)
-                .menu()
-                .id(card_control_id(target.card, SCOPE_ADD_CONTROL))
-                .on_press(action(add_action))
-                .into(),
-        );
+        if adds {
+            content.push(
+                crate::ui_controls::list_row(Some(add_icon), add)
+                    .menu()
+                    .id(card_control_id(target.card, SCOPE_ADD_CONTROL))
+                    .on_press(action(add_action))
+                    .into(),
+            );
+        }
         widget::column::with_children(content)
             .spacing(space::XXS)
             .width(design::MODEL_POPUP_WIDTH)

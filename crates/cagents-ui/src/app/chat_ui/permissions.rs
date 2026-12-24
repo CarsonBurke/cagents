@@ -112,7 +112,7 @@ impl Runtime {
                 }
                 controls.push(denial_control_id(card, &denial.tool_use_id, false));
             }
-            if !(self.session.launch.provider == Provider::Codex && self.snapshot.busy) {
+            if !self.permission_change_waits_for_turn() {
                 controls.extend(
                     self.snapshot
                         .capabilities
@@ -342,6 +342,16 @@ impl Runtime {
                     })
                     .into(),
             );
+            let waits_for_turn = self.permission_change_waits_for_turn();
+            if waits_for_turn {
+                content.push(
+                    widget::container(
+                        design::caption(self.permission_change_turn_refusal()).width(Length::Fill),
+                    )
+                    .padding([0.0, design::POPOVER_ROW_INSET_X])
+                    .into(),
+                );
+            }
             let chosen = self.chosen_permission_mode();
             let modes = snapshot.capabilities.permission_modes.iter().map(|mode| {
                 let current = chosen == Some(mode.as_str());
@@ -359,8 +369,7 @@ impl Runtime {
                 ))
                 .selected(current)
                 .on_press_maybe(
-                    (enabled
-                        && !(self.session.launch.provider == Provider::Codex && snapshot.busy))
+                    (enabled && !waits_for_turn)
                         .then(|| action(Action::PermissionMode(target, mode.clone()))),
                 )
                 .into()

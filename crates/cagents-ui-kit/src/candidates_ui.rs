@@ -38,13 +38,15 @@ use crate::{
     agent::{ActivityState, Provider},
     candidates::{
         Candidate, CandidateId, FeedbackDelivery, FeedbackReceipt, Revision,
-        State as CandidateState, UnsentFeedback,
+        State as CandidateState, UnsentFeedback, items::ItemRef, steward,
     },
+    chat::unfinished::{CUT_OFF, Fact},
     design,
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
     settings::PullRequestFilter,
     sidebar::{AttentionState, SidebarProject},
+    steward_ui,
     ui_controls::{Icon, listbox::option_id},
     work::{Board, Forge, WorkSession as _},
     work_ui::{self, CardRef},
@@ -105,11 +107,22 @@ impl Seen {
 /// person.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Halt {
-    /// Its account has no usage left, as [`crate::agents_ui::out_of_usage`]
-    /// says it.
+    /// Its account has no usage left, as
+    /// [`crate::usage_limit::out_of_usage`] says it.
     OutOfUsage(String),
     /// It stopped before it was done, and nobody asked it to.
-    Stopped(crate::chat::unfinished::Fact),
+    Stopped(Fact),
+}
+
+impl Halt {
+    /// Orders halts from the one that matters least: a usage limit, then the
+    /// agents that stopped, by when.
+    fn stopped_at(&self) -> (bool, Option<u64>) {
+        match self {
+            Self::OutOfUsage(_) => (false, None),
+            Self::Stopped(fact) => (true, fact.at_ms),
+        }
+    }
 }
 
 /// A pull request the window knows a candidate's worktree has.
@@ -303,6 +316,10 @@ pub enum Action {
     OpenChat(TerminalId),
     /// The person says the selected rows' stopped agents left nothing to do.
     SettleSelected,
+    /// Puts the selected rows in the steward queue.
+    StewardSelected(steward::Mode),
+    /// What a row's menu offers for the steward queue.
+    Steward(steward_ui::Command),
     /// The person confirmed dismissing these candidates.
     DismissConfirmed {
         ids: Vec<CandidateId>,
@@ -386,6 +403,8 @@ pub enum Effect {
     OpenChat(TerminalId),
     /// Tell the daemon the person is done with what these chats left.
     Settle(Vec<TerminalId>),
+    /// Change the steward queue, or open the agent that works on it.
+    Steward(steward_ui::Command),
     /// Dismiss each candidate, answering [`Action::Dismissed`].
     Discard {
         ids: Vec<CandidateId>,
@@ -430,6 +449,10 @@ pub struct State {
     sessions: Vec<Session>,
     /// What keeps each chat's agent from finishing, by the chat.
     halts: HashMap<TerminalId, Halt>,
+    /// The steward queue, where the daemon has one, and which of its entries
+    /// each row's work is.
+    steward: steward_ui::Shared,
+    stewarded: HashMap<CardRef, usize>,
     facts: Facts,
     /// The facts' projects revision, so they are read again only when the
     /// projects change.
@@ -504,6 +527,7 @@ impl State {
             visit: self.visit,
             unsent,
             halts: std::mem::take(&mut self.halts),
+            steward: self.steward.take(),
             ..Self::default()
         };
     }
@@ -605,6 +629,75 @@ impl State {
         self.halts = halts;
     }
 
+    /// Takes the steward queue as it is now, or `None` where the daemon has
+    /// none, which hides all there is of it here.
+    pub fn set_steward(&mut self, queue: steward_ui::Shared) {
+        self.steward = queue;
+        self.find_stewarded();
+    }
+
+    /// Finds each row's work in the steward queue.
+    fn find_stewarded(&mut self) {
+        self.stewarded = match &self.steward {
+            Some(queue) if !queue.entries.is_empty() => {
+                let entries = steward_ui::Lookup::new(queue);
+                self.rows
+                    .iter()
+                    .filter_map(|row| {
+                        let item = ItemRef::of(self.item(row)?);
+                        Some((row.card.clone(), entries.find(&item)?))
+                    })
+                    .collect()
+            }
+            _ => HashMap::new(),
+        };
+    }
+
+    /// The branch or pull request a row is, while the board has it.
+    fn item(&self, row: &Row) -> Option<&crate::work::Item> {
+        self.board.as_ref()?.items.get(row.item?)
+    }
+
+    /// The steward queue's entry of this work, if it is there.
+    fn stewarded(&self, card: &CardRef) -> Option<&steward::Entry> {
+        self.steward
+            .as_ref()?
+            .entries
+            .get(*self.stewarded.get(card)?)
+    }
+
+    /// The selected rows the steward queue can take: one that isn't work any
+    /// more would have it refuse them all.
+    fn stewardable(&self) -> impl Iterator<Item = &crate::work::Item> {
+        let projects = self.board.as_ref().map(|board| &board.projects);
+        self.selected_rows()
+            .into_iter()
+            .filter_map(move |row| self.item(row))
+            .filter(move |item| {
+                projects
+                    .into_iter()
+                    .flatten()
+                    .any(|project| project.repository == item.project && item.is_candidate(project))
+            })
+    }
+
+    /// What the menu of `item`'s row offers for the steward queue: opened on
+    /// one of several selected, it is about them all.
+    fn steward_choices(
+        &self,
+        queue: &steward::Queue,
+        item: &crate::work::Item,
+        selected: bool,
+    ) -> Vec<steward_ui::Choice> {
+        if selected {
+            let all: Vec<_> = self.stewardable().map(ItemRef::of).collect();
+            if all.len() > 1 {
+                return steward_ui::choices_for_all(&all);
+            }
+        }
+        steward_ui::choices(queue, &ItemRef::of(item))
+    }
+
     /// What keeps the agents on `row` from finishing, by their chats: those in
     /// its worktree, and the one that filed it unless it has gone on to other
     /// work, as the board no longer lists it once it exits. Nothing while an
@@ -616,32 +709,14 @@ impl State {
             .into_iter()
             .flat_map(|item| &item.sessions)
             .filter(|session| session.is_agent());
-        let goes_on = |session: &crate::work::Session| {
-            let state = AttentionState::of_activity(session.state);
-            state.is_some_and(AttentionState::waits_on_user)
-                || match self.halts.get(&session.id) {
-                    // Its provider can still call this work.
-                    Some(Halt::OutOfUsage(_)) => false,
-                    // It is being tried again, which the daemon says next.
-                    Some(Halt::Stopped(_)) => matches!(
-                        session.state,
-                        ActivityState::Working | ActivityState::Background
-                    ),
-                    None => session.is_live(),
-                }
-        };
-        if agents.clone().any(goes_on) {
+        if agents.clone().any(|session| self.goes_on(session)) {
             return HashMap::new();
         }
         let filed_by = row
             .filed
             .and_then(|filed| self.candidates.get(filed))
             .filter(|candidate| candidate.state != CandidateState::Discarded)
-            .and_then(|candidate| Some((candidate, candidate.author.as_ref()?.session)))
-            .filter(|(candidate, chat)| {
-                self.halts.contains_key(chat) && !self.went_on(candidate, *chat)
-            })
-            .map(|(_, chat)| chat);
+            .and_then(|candidate| self.halted_author(candidate));
         agents
             .map(|session| session.id)
             .chain(filed_by)
@@ -649,28 +724,130 @@ impl State {
             .collect()
     }
 
-    /// Whether `chat`, which filed `candidate`, is known to have worked
-    /// elsewhere since: it is in another worktree now, or filed later work
-    /// from one. The main checkout says nothing, as agents file work of other
-    /// worktrees from there.
-    fn went_on(&self, candidate: &Candidate, chat: TerminalId) -> bool {
-        let is_elsewhere = self.board.as_ref().is_some_and(|board| {
-            board.items.iter().any(|item| {
-                item.worktree
-                    .as_ref()
-                    .is_some_and(|tree| !tree.primary && tree.path != candidate.worktree)
-                    && item.sessions.iter().any(|session| session.id == chat)
-            })
+    /// Whether the agent of `session` is at work or waits for the person,
+    /// whatever stopped it before.
+    fn goes_on(&self, session: &crate::work::Session) -> bool {
+        AttentionState::of_activity(session.state).is_some_and(AttentionState::waits_on_user)
+            || match self.halts.get(&session.id) {
+                // Its provider can still call this work.
+                Some(Halt::OutOfUsage(_)) => false,
+                // It is being tried again, which the daemon says next.
+                Some(Halt::Stopped(_)) => matches!(
+                    session.state,
+                    ActivityState::Working | ActivityState::Background
+                ),
+                None => session.is_live(),
+            }
+    }
+
+    /// The chat of the agent that filed `candidate`, where that has stopped
+    /// and this is the work it was last on. The agent can have gone on in
+    /// another session since it filed this.
+    fn halted_author(&self, candidate: &Candidate) -> Option<TerminalId> {
+        let author = candidate.author.as_ref()?;
+        let is_author = |chat: TerminalId| {
+            chat == author.session
+                || self
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == chat && session.lineage == author.lineage.0)
+        };
+        let (&chat, halt) = self
+            .halts
+            .iter()
+            .filter(|(chat, _)| is_author(**chat))
+            // Of two that tell the same, the session it went on in.
+            .max_by_key(|(chat, halt)| (halt.stopped_at(), **chat != author.session, **chat))?;
+        let goes_on = self.board.as_ref().is_some_and(|board| {
+            board
+                .items
+                .iter()
+                .flat_map(|item| &item.sessions)
+                .any(|session| is_author(session.id) && self.goes_on(session))
         });
-        is_elsewhere
-            || self.candidates.iter().any(|later| {
-                later.created_ms > candidate.created_ms
-                    && later.worktree != candidate.worktree
-                    && later
-                        .author
-                        .as_ref()
-                        .is_some_and(|author| author.session == chat)
+        (!goes_on && self.last_worked_in(is_author, halt) == Some(&candidate.worktree))
+            .then_some(chat)
+    }
+
+    /// The worktree the agent whose sessions `is_agent` knows last filed or
+    /// changed work in before `halt`. The board lists a chat where it started,
+    /// which alone doesn't say that it worked there.
+    fn last_worked_in(
+        &self,
+        is_agent: impl Fn(TerminalId) -> bool,
+        halt: &Halt,
+    ) -> Option<&PathBuf> {
+        let items = self
+            .board
+            .as_ref()
+            .map(|board| board.items.as_slice())
+            .unwrap_or_default();
+        let until = match halt {
+            // The time of one cut off can be from before its last changes.
+            Halt::Stopped(fact) if fact.kind != CUT_OFF => fact.at_ms,
+            Halt::Stopped(_) | Halt::OutOfUsage(_) => None,
+        };
+        let changed = |item: &crate::work::Item| {
+            let others = item
+                .sessions
+                .iter()
+                .any(|session| session.is_agent() && !is_agent(session.id));
+            if others {
+                // Theirs, for all that is known.
+                return None;
+            }
+            let own_commits = item
+                .comparison
+                .as_ref()
+                .is_some_and(|comparison| comparison.ahead > 0);
+            let committed = item
+                .head
+                .as_ref()
+                .filter(|_| own_commits)
+                .and_then(|head| head.committed_at_unix_ms);
+            let written = item
+                .dirty
+                .as_ref()
+                .and_then(|dirty| dirty.newest_modified_at_unix_ms);
+            [committed, written]
+                .into_iter()
+                .flatten()
+                .filter(|at| until.is_none_or(|until| *at <= until))
+                .max()
+        };
+        let filed = self
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                candidate
+                    .author
+                    .as_ref()
+                    .is_some_and(|author| is_agent(author.session))
             })
+            .map(|candidate| {
+                let changed = items
+                    .iter()
+                    .find(|item| {
+                        item.worktree
+                            .as_ref()
+                            .is_some_and(|tree| tree.path == candidate.worktree)
+                    })
+                    .and_then(changed);
+                (changed.max(Some(candidate.created_ms)), &candidate.worktree)
+            });
+        // Agents file work of other worktrees from the main checkout, so
+        // being there says nothing.
+        let listed = items
+            .iter()
+            .filter(|item| item.sessions.iter().any(|session| is_agent(session.id)))
+            .filter_map(|item| {
+                let tree = item.worktree.as_ref().filter(|tree| !tree.primary)?;
+                Some((changed(item), &tree.path))
+            });
+        listed
+            .chain(filed)
+            .max_by_key(|(at, _)| *at)
+            .map(|(_, worktree)| worktree)
     }
 
     /// The one of [`Self::halts`] that `row` tells of: the latest to stop,
@@ -678,10 +855,7 @@ impl State {
     fn halt(&self, row: &Row) -> Option<(TerminalId, &Halt)> {
         self.halts(row)
             .into_iter()
-            .max_by_key(|(chat, halt)| match halt {
-                Halt::OutOfUsage(_) => (false, None, *chat),
-                Halt::Stopped(fact) => (true, fact.at_ms, *chat),
-            })
+            .max_by_key(|(chat, halt)| (halt.stopped_at(), *chat))
     }
 
     /// Every chat that stopped on each selected row that has one, so that a
@@ -993,6 +1167,16 @@ impl State {
                 }
                 vec![Effect::Settle(stopped)]
             }
+            Action::StewardSelected(mode) => {
+                let items: Vec<_> = self.stewardable().map(ItemRef::of).collect();
+                if self.steward.is_none() || items.is_empty() {
+                    return Vec::new();
+                }
+                vec![Effect::Steward(steward_ui::Command::Ask(
+                    steward::Request::Mark { items, mode },
+                ))]
+            }
+            Action::Steward(command) => vec![Effect::Steward(command)],
             Action::DismissConfirmed {
                 ids,
                 delete_worktrees,
@@ -1052,6 +1236,11 @@ impl State {
                     page::Action::Sent(id, result) => {
                         self.settle_unsent(id, result).into_iter().collect()
                     }
+                    page::Action::StewardFailed(error) => vec![Effect::Notice {
+                        text: "The steward queue couldn’t be changed.".to_owned(),
+                        details: Some(design::failure_cause(&error).to_owned()),
+                        warning: true,
+                    }],
                     _ => Vec::new(),
                 }
             }
@@ -1244,6 +1433,12 @@ impl State {
             .map(|row| row.card.clone())
     }
 
+    /// The branch or pull request a candidate was filed from, likewise.
+    fn filed_item(&self, id: CandidateId) -> Option<&crate::work::Item> {
+        let filed = self.candidates.iter().position(|filed| filed.id == id)?;
+        self.item(self.rows.iter().find(|row| row.filed == Some(filed))?)
+    }
+
     /// Takes one candidate as the daemon now has it.
     fn replace(&mut self, candidate: Candidate) {
         if let Some(index) = self
@@ -1295,6 +1490,7 @@ impl State {
                 .retain(&self.rows.iter().map(|row| &row.card).collect());
         }
         self.arrange(standing);
+        self.find_stewarded();
         // The keyboard stays where it was when its row leaves the board.
         if self.cursor.is_some() && self.cursor_line().is_none() {
             self.cursor = was_at
@@ -1660,9 +1856,10 @@ impl State {
 
     /// The key the view answers while it has the keyboard and nothing in it
     /// took the key. The arrows, Home and End walk the list, selecting with
-    /// Shift; Enter opens the row, Space selects it, Ctrl+A selects every
-    /// row listed and Escape clears the selection. On a candidate's page,
-    /// Escape goes back and `c` writes feedback.
+    /// Shift; Enter opens the row, `c` the chat of its agent that stopped,
+    /// Space selects it, Ctrl+A selects every row listed and Escape clears the
+    /// selection. On a candidate's page, Escape goes back and `c` writes
+    /// feedback.
     pub fn key(&self, event: &iced::keyboard::Event) -> Option<Action> {
         use iced::keyboard::{Event, Key, key::Named};
         let Event::KeyPressed { key, modifiers, .. } = event else {
@@ -1713,6 +1910,13 @@ impl State {
         match key {
             Key::Character(" ") => Some(Action::ToggleCurrent),
             Key::Named(Named::Enter) => Some(Action::OpenCurrent),
+            Key::Character(c) if c.eq_ignore_ascii_case(CHAT_KEY) => match self.current() {
+                Some((_, Line::Row(row))) => {
+                    let (chat, _) = self.halt(&self.rows[row])?;
+                    Some(Action::OpenChat(chat))
+                }
+                _ => None,
+            },
             Key::Named(Named::Escape) if !self.selection.is_empty() => Some(Action::ClearSelection),
             _ => None,
         }
@@ -1734,6 +1938,7 @@ impl State {
                 now_ms: self.now_ms.max(1),
                 local: self.local,
                 daemon_health,
+                steward: self.steward.as_deref().zip(self.filed_item(page.id())),
             };
             return page.view(context).map(Action::Page);
         }
@@ -1758,6 +1963,10 @@ fn row_id(card: &CardRef) -> widget::Id {
 fn old_id() -> widget::Id {
     option_id("candidates.old")
 }
+
+/// The key that opens the chat of the agent that stopped on the row the
+/// keyboard is on.
+const CHAT_KEY: &str = "C";
 
 /// The identity of the old rows' line among the list's widgets.
 const OLD_KEY: u64 = 0;

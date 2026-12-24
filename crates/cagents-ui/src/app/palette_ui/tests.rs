@@ -733,7 +733,7 @@ fn the_keyboard_scrolls_the_results_it_builds_to_the_selection() {
         .map(|index| {
             app.palette_entry(
                 (
-                    format!("Open workspace: {index}"),
+                    format!("Open worktree: {index}"),
                     Detail::Text(String::new()),
                     // Each its own result, as panes are.
                     Message::Palette(Action::FocusPane(CardId::new())),
@@ -845,7 +845,7 @@ fn many_results_build_only_the_rows_in_and_near_view() {
         .map(|index| {
             app.palette_entry(
                 (
-                    format!("Open workspace: {index}"),
+                    format!("Open worktree: {index}"),
                     Detail::Text(String::new()),
                     Message::RunCommand(Command::NewTerminal),
                 ),
@@ -1222,10 +1222,13 @@ fn what_is_typed_finds_what_it_means_first() {
         ("find", "Find in pane"),
         ("resume", "Resume chat"),
         ("history", "Resume chat"),
-        ("add project", "New project"),
+        ("add project", "Open project folder"),
+        ("new project", "Open project folder"),
+        ("next workspace", "Next channel or worktree"),
+        ("previous workspace", "Previous channel or worktree"),
         ("fix login", "Open channel: Fix the login page · cagents"),
         ("onboard", "Open channel: New onboarding · cagents"),
-        ("fix-sidebar", "Open workspace: fix-sidebar · cagents"),
+        ("fix-sidebar", "Open worktree: fix-sidebar · cagents"),
     ] {
         drop(app.update_palette(Action::Query(query.into())));
         let found = app
@@ -1306,12 +1309,12 @@ fn a_command_is_offered_only_while_it_would_do_something() {
         "Find in pane",
         "Cycle pane width",
         "Commit changes",
-        "Next workspace",
+        "Next channel or worktree",
         "Show projects needing attention",
     ] {
         assert!(!offers(&empty, idle), "{idle}: nothing is open");
     }
-    assert!(offers(&empty, "New project"));
+    assert!(offers(&empty, "Open project folder"));
 }
 
 /// A page of Settings opens on the page, whichever was shown last.
@@ -1325,6 +1328,25 @@ fn a_settings_result_opens_its_page() {
     assert!(matches!(app.cards.get(&front), Some(CardRuntime::Settings)));
     assert_eq!(app.settings_ui.category, SettingsCategory::Appearance);
     assert_eq!(app.settings.palette_recents[0], "settings:Appearance");
+}
+
+/// The settings of a window that had the Agents page may still name its
+/// command among the recent ones.
+#[test]
+fn a_recent_command_that_is_gone_leaves_the_others_ranked() {
+    let gone = "command:open_agents";
+    assert_eq!(RecentKey::parse(gone), None);
+    let (mut app, _directory) = ranked_app();
+    let settings = AppSettings {
+        palette_recents: vec![gone.into(), "command:open_settings".into()],
+        ..AppSettings::default()
+    };
+    app.settings.palette_recents = settings.validate().unwrap().palette_recents;
+    drop(app.update_palette(Action::Open));
+    assert!(matches!(
+        app.palette_entries()[0].2,
+        Message::RunCommand(Command::OpenSettings)
+    ));
 }
 
 /// Commit changes shows the worktree's changes and, once they are read, puts

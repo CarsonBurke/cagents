@@ -9,6 +9,7 @@ pub enum Message {
     DeviceUpdate(device_update_ui::Action),
     Phone(phone_ui::Action),
     Start(start_ui::Action),
+    QuickChat(chat_ui::composer_box::BoxAction),
     ReviewFilePanelToggle {
         card: CardId,
         collapsed: bool,
@@ -629,6 +630,17 @@ pub enum Message {
     WorktreeBaseChanged(String),
     WorktreeDestinationChanged(String),
     ToggleWorktreeAdvanced,
+    /// Start the new worktree from this base instead.
+    UseWorktreeBase(String),
+    WorktreeRefsLoaded {
+        project_id: ProjectId,
+        repository: PathBuf,
+        result: Result<Box<crate::repository::WorktreeRefs>, String>,
+    },
+    WorktreeBaseCompared {
+        copy: Box<crate::repository::LocalCopy>,
+        counts: Option<(u64, u64)>,
+    },
     WorktreeSetupLoaded {
         project_id: ProjectId,
         repository: PathBuf,
@@ -776,6 +788,7 @@ pub enum Message {
     SidebarSelection(sidebar_selection_ui::Action),
     CandidatesSelection(candidates_selection_ui::Action),
     MergePullRequest(merge_pull_request::Action),
+    Steward(steward_ui::Action),
     BranchUi(branch_ui::Action),
     CommitUi(history_ui::Action),
     RefreshUi(refresh_ui::Action),
@@ -797,6 +810,14 @@ pub enum Message {
     AutomationUi(crate::automation_ui::Action),
     AutomationPaneOpened(automation_pane::Opened),
     AutomationPaneHoverReady(CardId),
+    /// Whether the automation keeps the run whose pane came into view.
+    AutomationPaneSeen {
+        card: CardId,
+        registry: uuid::Uuid,
+        kept: bool,
+    },
+    /// The person left a background run's pane that was held only for them.
+    AutomationPaneLeft,
     /// The saved commands: their cached list and the pane's Commands view.
     Commands(command_ui::Action),
     PromptAnswering(crate::prompt_answering_ui::Action),
@@ -815,7 +836,6 @@ pub enum Message {
     DeviceLoadTransition,
     WorktreesUi(crate::worktrees_ui::Action),
     CandidatesUi(crate::candidates_ui::Action),
-    AgentsUi(crate::agents_ui::Action),
     DecisionInbox(decision_inbox::Way),
     AutomationApproval(automation_approval::Action),
     /// The shell's light or dark mode changed, so a rendered document page no

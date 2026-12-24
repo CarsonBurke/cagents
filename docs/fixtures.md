@@ -22,21 +22,25 @@ person.
 | The website's screenshots, in both themes from one state | [The website scene](#the-website-scene) |
 | A project of 256 worktrees whose main checkout holds over 80 open chats, some under placeholder titles, for the Worktrees view (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) | `scripts/native-evidence seed --profile busy-checkout`; see [Fixture workspaces](fixture-workspace.md#profiles) |
 | Candidates to triage in three projects: filed, filed by nobody, as pull requests in every state, weeks old, and with agents at work on some | [`tests/fixtures/candidates-triage-scene.sh`](../tests/fixtures/candidates-triage-scene.sh), run from a steps file; its header lists its commands |
+| The steward queue: an automation that takes it, with items finished, asking, worked on and waiting | [`tests/fixtures/steward-queue-scene.sh`](../tests/fixtures/steward-queue-scene.sh), run from a steps file after `candidates-triage-scene.sh live`; its header lists its commands |
 | A Work board of fourteen GitHub projects, optionally with the account's GraphQL quota spent | [`tests/fixtures/work-board-projects.py`](#many-projects-on-the-work-board), run through `scripts/native-evidence env python3 ...` |
 | A pull request review read from cache while GitHub is unavailable, with a restored draft line comment | [`tests/fixtures/offline-review-cache.py`](#an-offline-cached-review), run through `scripts/native-evidence env python3 ...` once the app has started |
 | A fresh pull request review, with different casing in the Git remote and the forge | [The live review fixture](#a-fresh-review-from-the-offline-forge) |
 | A manual automation run whose acknowledgement never reaches the UI | [The one-shot daemon reply marker](#an-accepted-automation-run-whose-reply-was-lost) |
+| A background automation run that waits for you with a question, for its row in the sidebar | [`tests/fixtures/waiting-automation-scene.sh`](../tests/fixtures/waiting-automation-scene.sh), run from a steps file; its header lists its commands |
 | An automation pane opening while focus moves to sidebar search | [The delayed pane-open reply marker](#a-delayed-automation-pane-open) |
 | The inert draft copy older windows kept beside a pane whose conversation came back with a new proof (#4115) | [`tests/fixtures/stale-chat-copy.py`](../tests/fixtures/stale-chat-copy.py)` TITLE [DRAFT]`, run through `scripts/native-evidence env python3 ...` with the app window closed; it copies the first chat of the channel titled TITLE |
 | A saved Claude conversation the reader steered, to resume | [`tests/fixtures/claude-steered-history.py`](../tests/fixtures/claude-steered-history.py)` PROJECT`, run in a session's fixture with `scripts/native-evidence env python3 ...`; the steer is saved as Claude Code saves one, as an attachment rather than a message |
 | A long saved chat for paging backward and forward | [`tests/fixtures/claude-long-history.py`](../tests/fixtures/claude-long-history.py)` PROJECT`, run through `scripts/native-evidence env python3 ...`; 260 numbered exchanges exceed the retained history window |
 | Many agents at once: eight Claude chats streaming for ten minutes, three side by side | [`tests/fixtures/streaming-chats-scene.sh`](performance.md#many-streaming-chats); its header lists its commands |
 | A busy workspace: thirty chats in five projects beside a long lived installation's, five streaming, five long, and a 6,000-line file with a large change | [`tests/fixtures/busy-workspace-scene.sh`](performance.md#launching-and-opening-in-a-busy-workspace); its header lists its commands |
-| The Agents view with an agent in every group, one with helpers still at work, then with many finished chats | [`tests/fixtures/agents-view-scene.sh`](../tests/fixtures/agents-view-scene.sh); its header lists its commands |
 | Answered Claude exchanges folding under their Worked for line, with a background helper that is still working, Find inside a fold, or a long conversation going on below a reader who has scrolled back: the helper finishing, and messages arriving after a turn they steered, with what moved on screen printed | [`tests/fixtures/worked-fold-scene.sh`](../tests/fixtures/worked-fold-scene.sh)` [reading]`; in a remote `pair`, a steps file containing `CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/worked-fold-scene.sh" reading`. Its header lists its shots |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
 | A chat whose account runs out in the middle of a turn, then every account, so that it waits | [`tests/fixtures/account-continue-scene.sh`](../tests/fixtures/account-continue-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | New Codex chats choosing between two accounts, or leaving a default whose allowance is spent (`SPENT_DEFAULT=1`) | [`tests/fixtures/account-route-scene.sh`](../tests/fixtures/account-route-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
+| Automations whose account is out of usage: one that names it and waits, one that starts on another account | [`tests/fixtures/automation-account-scene.sh`](../tests/fixtures/automation-account-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
+| An automation's channel deleted while its run waits for usage or for a sign-in | [`tests/fixtures/automation-channel-scene.sh`](../tests/fixtures/automation-channel-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up, checks and shoots |
+| A scheduled run that was missed | [`tests/fixtures/automation-missed-scene.sh`](../tests/fixtures/automation-missed-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows --portal gtk`; its header says what it sets up and shoots |
 | Real Codex app-server ownership, saved-history loading or socket behaviour | [An isolated real executable](#a-real-codex-in-the-fixture), selected by `native-evidence start SIDE --codex-executable /absolute/path/to/codex` |
 | The status bar's phone popover: paired phones, a connected phone, Tailscale up or down, no SSH server | [The phone host marker](#phone-connection-states), `home/.cagents-fixture-mobile-host`, and the fixture HOME's own `.ssh/authorized_keys` |
 | A daemon still restoring after an update, or holding its restore for recovery | [The startup recovery marker](#an-update-restore-in-progress-or-held), `home/.cagents-fixture-startup-recovery` |
@@ -50,7 +54,6 @@ person.
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
 | A device with projects and agent histories of its own, for Resume chat in a device window | `native-evidence seed-device fixture-device --profile website --seed 5`; see [A device](#a-device) |
 | A day of ten things handed to agents: a usage limit, a restart, a conflict, failed checks and two reviewers' "no", until all ten are merged; or ten things spread over three accounts | [`tests/fixtures/factory-day.py`](#a-day-of-ten-things-handed-over), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
-| A chat that carries on by itself, once, when the agents it started end: over a daemon restart, after a Stop or a close, and when one fails or asks | [`tests/fixtures/agents-done.py`](#a-chat-that-goes-on-when-its-agents-end), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
 
 From a terminal or chat that cagents hosts, your shell carries
@@ -142,6 +145,10 @@ Claude Code writes around a tool call, and a one-line answer. A saved page of
 100 records then holds about two exchanges, as in an agent's long working
 session, so opening the conversation shows whether the transcript fills its
 window from further pages without the reader asking.
+`--find-matches` puts "linker" and "memory" in 7 of the person's messages, 9
+answers and the output of 37 commands, over the last few days. Open Find in
+the chat and type `linker memory`: the list has the 16 messages, newest first,
+and its last line offers the 37 in commands and their output.
 The generator writes under `HOME/.claude`; always run it through
 `native-evidence env`, which supplies the private fixture HOME. Stop and
 `save-seed` after setup to reuse exactly the same conversation on both sides.
@@ -674,39 +681,6 @@ how much of the first account's week expired unused and whether a reset was spen
 `accounts` has the agents and helpers each carried. What an hour's work costs is
 the script's own rule, which its header states with every number's meaning, so
 compare two builds with it rather than reading the percentages as a provider's.
-
-## A chat that goes on when its agents end
-
-[`tests/fixtures/agents-done.py`](../tests/fixtures/agents-done.py) has a chat start
-three agents and rest, and checks that it is told once of each batch of ends, and of
-nothing after a Stop or a close until the person writes. Its header lists the scenes. It opens no window, so it takes no
-native session slot. Run it from a person's shell on the build host with a `cagents`
-and `cagentsd` built together:
-
-```sh
-tests/fixtures/agents-done.py run --binaries DIR
-tests/fixtures/agents-done.py run --binaries DIR --scene down --quiet 12
-```
-
-It reads the daemon's own records, prints each scene's `problems` as JSON and exits 1
-if there are any. The five scenes it runs by itself take about seven minutes, most of
-it waiting to see that nothing more comes. Two more, `send-now` and `reopen`, need
-`--window`, a command that does what the person does in a window; the host lane's
-`agents_done_contract` is one, and runs them. `--keep` leaves the root in place, whose `commands.log` has
-every command with its answer.
-
-`--live` runs three of the scenes with a real Claude Code on Haiku at low effort. It
-uses a login of its own: `prepare` makes the root and prints the command with which a
-person signs in there once.
-
-```sh
-tests/fixtures/agents-done.py prepare --live "$(command -v claude)" --root DIR
-tests/fixtures/agents-done.py run --live "$(command -v claude)" --root DIR --binaries DIR
-```
-
-For a picture of the chat as the person finds it afterwards, run
-`tests/fixtures/agents-done-scene.sh` as the steps file of a
-[native-evidence](development.md#native-evidence) session.
 
 ## An offline GitHub
 
@@ -1363,6 +1337,9 @@ to `false` after an initial turn. Its next turn fails with Codex's
 reply by up to 30 seconds, so the send can wait, be cancelled, or time out.
 If `fixture-rate-limits-audit` exists, the peer appends one line at the start
 of each stdio usage read.
+`fixture-signed-out` in an account home revokes its login: reads of the account
+say that it is signed out, and a turn fails with Codex's own words for it.
+Remove the file to sign it in again.
 
 To make that switch meet a busy daemon, create `.cagents-fixture-hold-switch`
 in the fixture `HOME`. In a debug daemon whose `HOME` is inside a

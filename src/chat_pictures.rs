@@ -5,6 +5,7 @@
 //! read from there: nothing is fetched, and the commit's hash proves it is
 //! the picture the address names.
 use std::path::{Component, Path};
+use std::time::Duration;
 
 use url::Url;
 
@@ -12,6 +13,9 @@ use crate::repository::{CancellationToken, ProcessFailureKind, RepositoryService
 
 /// The most a failed read's explanation takes.
 const MAX_ERROR_BYTES: usize = 16 * 1024;
+/// How long reading one from the local repository may take; it is a moment
+/// unless the disk is stuck, and a chat waits for it to open on the phone.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Whether `path` is named like a picture a chat can draw.
 pub fn names_picture(path: &str) -> bool {
@@ -102,6 +106,7 @@ impl CommittedPicture {
             .env("GIT_NO_LAZY_FETCH", "1")
             // A replacement would be another picture under this one's name.
             .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .timeout(READ_TIMEOUT)
             .output_limits(limit, MAX_ERROR_BYTES);
         // Most addresses are of other repositories, so a failure is ordinary.
         match service.run(&command, &CancellationToken::default()) {

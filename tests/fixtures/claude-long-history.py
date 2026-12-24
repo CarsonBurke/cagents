@@ -11,6 +11,8 @@ bytes, which the transcript lays out off the UI thread past 2,048 bytes.
 --working N gives each exchange N commands, each with the hook records Claude
 Code writes around a tool call, and a one-line answer, so a saved page of 100
 records holds only a few rows, as in an agent's long working session.
+--find-matches has the person, the agent and command output each say "linker"
+and "memory" at different places over several days, for Find in chat.
 """
 
 import sys
@@ -56,6 +58,8 @@ parser.add_argument("--final-code", action="store_true",
                     help="interleave numbered report lines with fenced code in the last answer")
 parser.add_argument("--bare-fences", action="store_true",
                     help="interleave bare-fenced code and report tables in the last answer")
+parser.add_argument("--find-matches", action="store_true",
+                    help='have the person, the agent and command output mention "linker memory"')
 parser.add_argument("--tag", help="give this fixture a distinct session ID in the same project")
 parser.add_argument("--title", default="History paging checkpoints",
                     help="name the saved conversation")
@@ -161,6 +165,34 @@ def working(turn, count):
     return records
 
 
+# How much later each exchange is where they span days.
+DAYS_APART = 900 if args.find_matches else 0
+
+
+def linked(turn):
+    """What the person and the agent say of the linker's memory, if anything,
+    and the command whose output does."""
+    asked = said = None
+    records = []
+    if turn % 37 == 5:
+        asked = f"Why does the linker run out of memory at checkpoint {turn:03d}?"
+    if turn % 29 == 8:
+        said = (f"The memory that the **linker** needs at checkpoint {turn:03d} grew with the "
+                "debug sections, so the build now splits them.")
+    if turn % 7 == 3:
+        call = f"toolu_linked_{turn}"
+        records = [
+            ("assistant", [{"type": "tool_use", "id": call, "name": "Bash",
+                            "input": {"command": "make link",
+                                      "description": f"Link checkpoint {turn:03d}"}}]),
+            ("user", [{"type": "tool_result", "tool_use_id": call,
+                       "content": f"linking checkpoint {turn:03d}\n"
+                                  f"linker: peak memory {turn * 37 % 900 + 100} MB\n"
+                                  "linked"}]),
+        ]
+    return asked, said, records
+
+
 project = os.path.realpath(args.project)
 identity = f"claude-long-history:{project}"
 if args.tag is not None:
@@ -172,6 +204,7 @@ path.parent.mkdir(parents=True, exist_ok=True)
 parent = None
 clock = time.time() - (args.turns * (3 if args.varied else 1) * (1 + 2 * args.working)
                        + (args.turns // 32 if args.tool_bytes else 0)) * 90
+clock -= args.turns * DAYS_APART + (args.turns // 7 + 1) * 90 * args.find_matches
 with path.open("w") as transcript:
     for turn in range(1, args.turns + 1):
         # Newer pages are taller: paging backward must discard their extent,
@@ -182,7 +215,11 @@ with path.open("w") as transcript:
             # A working session's answers are short; its commands take the room.
             for check in range(0 if args.working else args.scale * (1 + (turn - 1) // 64))
         )
+        clock += DAYS_APART
         prompt = f"Review checkpoint {turn:03d}"
+        asked, said, link = linked(turn) if args.find_matches else (None, None, [])
+        if asked:
+            prompt = asked
         if turn == 1 and args.first_prompt:
             prompt = args.first_prompt
         user = [{"type": "text", "text": prompt}]
@@ -197,6 +234,9 @@ with path.open("w") as transcript:
             tools, prose = varied(turn, f"toolu_varied_{turn}")
             for pair in tools:
                 messages.extend(pair)
+        if said:
+            prose.append(said)
+        messages.extend(link)
         messages.extend(working(turn, args.working))
         if args.tool_bytes and turn % 32 == 0:
             call = f"toolu_checkpoint_{turn}"

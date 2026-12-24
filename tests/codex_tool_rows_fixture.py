@@ -2,6 +2,7 @@
 """Offline app-server lifecycle contracts; no provider or daemon is started."""
 from contextlib import contextmanager, redirect_stderr
 import io
+import json
 from pathlib import Path
 import os
 import runpy
@@ -19,7 +20,7 @@ HANG_GUARD = 60
 
 class CodexToolRowsFixture(unittest.TestCase):
     @contextmanager
-    def connected_peer(self, never_confirm_close):
+    def connected_peer(self, never_confirm_close, home="/private/codex"):
         with mock.patch.dict(os.environ, {
                 "CAGENTS_TOOL_ROWS_NEVER_CONFIRM_CLOSE": "1" if never_confirm_close else "0"}):
             scenario = PEER["Scenario"]()
@@ -30,7 +31,7 @@ class CodexToolRowsFixture(unittest.TestCase):
 
         def serve():
             try:
-                PEER["serve"](server, "/private/codex", scenario, threading.Lock())
+                PEER["serve"](server, str(home), scenario, threading.Lock())
             except (EOFError, ConnectionError):
                 pass
             except BaseException as error:
@@ -1207,6 +1208,36 @@ class CodexToolRowsFixture(unittest.TestCase):
                 else:
                     self.assertTrue(done.wait(HANG_GUARD), "the default peer did not close its connection")
                     self.assertEqual(client.recv(1), b"")
+
+    def test_a_crash_ends_the_server_once_its_turn_has_begun(self):
+        endings = []
+
+        def crash(ending):
+            endings.append(ending)
+            raise EOFError()
+
+        asked = {"stderr": "Error: the store is damaged\n", "status": 3}
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(PEER["serve"].__globals__, {"crash": crash}):
+            (Path(home) / "fixture-exit.json").write_text(json.dumps(asked))
+            with self.connected_peer(False, home) as (client, done):
+                def ask(identifier, method, **params):
+                    client.sendall(PEER["transport"].frame(
+                        {"id": identifier, "method": method, "params": params}))
+
+                def heard():
+                    return PEER["transport"].receive(client, lambda _payload: None)
+
+                ask(1, "thread/start", cwd=home)
+                while (started := heard()).get("id") != 1:
+                    pass
+                ask(2, "turn/start", threadId=started["result"]["thread"]["id"], input=[])
+                sent = []
+                while not any(frame.get("method") == "turn/started" for frame in sent):
+                    sent.append(heard())
+                self.assertTrue(done.wait(HANG_GUARD), "the server outlived its crash")
+        self.assertEqual(endings, [asked])
+        self.assertFalse(any(frame.get("method") == "turn/completed" for frame in sent))
 
     def test_never_confirm_close_does_not_hold_a_disconnected_peer(self):
         with self.connected_peer(True) as (client, done):

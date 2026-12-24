@@ -99,24 +99,34 @@ pub(super) fn put_away(
             _ => Err("a terminal that is no agent's console shares the conversation".into()),
         }
     };
+    let registry = registry(host)?;
     let agent = match paired()? {
         (_, Some((console, _))) => {
             console_agent(&console.launch).ok_or("the console names no agent")?
         }
-        (session, None) => return Ok(session),
+        (session, None) => {
+            let agent = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agent_for_session(chat)?;
+            match agent {
+                Some(agent) if agent.console.is_some() => agent.id,
+                _ => return Ok(session),
+            }
+        }
     };
     // Nothing is sent to the agent, and it isn't closed, meanwhile.
     let gate = agent_gate(host, agent);
     let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let (session, pair) = paired()?;
-    let Some((console, worker)) = pair else {
-        return Ok(session);
-    };
-    let registry = registry(host)?;
     let bound = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .agent(agent)?;
+    let Some((console, worker)) = pair else {
+        forget_ended(host, &registry, &bound, &session)?;
+        return Ok(session);
+    };
     let recorded = bound
         .console
         .as_ref()
@@ -201,6 +211,62 @@ pub(super) fn drop_ended(
     Ok(Some(session))
 }
 
+/// Drops the console `agent` still records although its conversation `session`,
+/// which runs here, has none: a pair stands until its console is proved ended,
+/// so this daemon ended that console and couldn't save that it did. Returns
+/// whether the agent has none now.
+fn forget_ended(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: &Agent,
+    session: &Session,
+) -> Result<bool, String> {
+    let Some(console) = &agent.console else {
+        return Ok(true);
+    };
+    // Codex's own terminal shares its server, and is no pair of a helper's.
+    if agent.closed
+        || console_agent(&console.launch) != Some(agent.id)
+        || !matches!(&agent.session, Some(HostedSession::Chat(bound)) if same_chat_process(bound, session))
+    {
+        return Ok(false);
+    }
+    let ended = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        !state.terminal_is_live(&console.id)
+            && state.chats.get(&session.id).is_some_and(|record| {
+                record.paired_terminal.is_none() && record.session().terminal.is_none()
+            })
+    };
+    if ended {
+        unbind(host, registry, agent, session, console)?;
+    }
+    Ok(ended)
+}
+
+/// Whether `agent`, which is to have a console and is about to be prompted in
+/// `session`, needs one opened. Its caller holds the agent's gate.
+pub(super) fn lacks(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: &Agent,
+    session: &Session,
+) -> bool {
+    if agent.console.is_none() {
+        return true;
+    }
+    let unpaired = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let record = state.chats.get(&session.id);
+        record.is_some_and(|record| record.paired_terminal.is_none())
+    };
+    unpaired
+        && forget_ended(host, registry, agent, session).unwrap_or_else(|error| {
+            tracing::warn!(agent = %agent.id, %error, "an agent goes on without its console, which it still names");
+            false
+        })
+}
+
 fn unbind(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -208,13 +274,11 @@ fn unbind(
     session: &Session,
     console: &TerminalSession,
 ) -> Result<(), String> {
-    let shown = registry
+    crate::host::chat::console_checkpoint("end")?;
+    registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .unbind_agent_console(agent.id, session, console)?;
-    if shown {
-        host.execution().set_pane_lacks_console(agent.id, true);
-    }
     announce(host, registry);
     Ok(())
 }
@@ -235,9 +299,9 @@ fn open_admitted(host: &SharedHost, chat: TerminalId, run: Option<RunId>) -> Res
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .agent_for_session(chat)?;
-        Ok::<_, String>(agent.filter(|agent| {
-            !agent.closed && agent.spec.surface == Surface::Terminal && agent.console.is_none()
-        }))
+        Ok::<_, String>(
+            agent.filter(|agent| !agent.closed && agent.spec.surface == Surface::Terminal),
+        )
     };
     let Some(agent) = read()? else {
         return Ok(());
@@ -258,6 +322,9 @@ fn open_admitted(host: &SharedHost, chat: TerminalId, run: Option<RunId>) -> Res
         };
         (record.session(), record.handle())
     };
+    if !forget_ended(host, &registry, &agent, &session)? {
+        return Ok(());
+    }
     let output = match run {
         Some(run) => keeps_output(&registry, &agent, run)?,
         None => false,

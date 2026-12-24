@@ -4,7 +4,10 @@ use crate::chat::find::Match;
 const EPOCH: u64 = 7;
 
 fn place(item: i64) -> Place {
-    Place { item, inside: None }
+    Place {
+        item,
+        ..Place::default()
+    }
 }
 fn answer(start: u64, end: u64, at: &[u64], done: bool) -> Found {
     Found {
@@ -17,13 +20,14 @@ fn answer(start: u64, end: u64, at: &[u64], done: bool) -> Found {
         since: None,
         done,
         earlier: Earlier::None,
+        words: false,
     }
 }
 fn found(at: u64) -> Match {
     Match {
         item: name(at),
         index: at,
-        hidden: None,
+        ..Match::default()
     }
 }
 fn name(at: u64) -> String {
@@ -48,8 +52,16 @@ fn show_named(
             items,
         },
         places,
-        at.iter().map(|at| (*at, name(*at))).collect(),
+        at.iter()
+            .map(|at| (*at, name(*at), Arc::default()))
+            .collect(),
     );
+}
+fn rows_fit(rows: usize) -> Fits {
+    Fits {
+        rows,
+        last_line: true,
+    }
 }
 /// Asks as the window does, and takes `found` for the answer.
 fn reply(whole: &mut Whole, found: Found) -> Start {
@@ -84,7 +96,7 @@ fn a_count_is_given_once_the_whole_conversation_is_searched() {
         "the next part goes on where the last ended"
     );
     assert!(whole.settled());
-    assert_eq!((whole.rank(), whole.len()), (Some(4), 4));
+    assert_eq!((whole.rank(), whole.len()), (Some(1), 4));
     assert!(whole.ask(EPOCH, 2, None, Instant::now()).is_none());
 }
 
@@ -142,7 +154,7 @@ fn a_match_the_reader_moved_away_from_keeps_its_place() {
     whole.stay();
     assert_eq!(whole.go(), None, "their own scrolling is not undone");
     assert!(whole.needs_origin());
-    assert_eq!(whole.rank(), Some(2));
+    assert_eq!(whole.rank(), Some(1));
 }
 
 #[test]
@@ -151,14 +163,14 @@ fn what_an_agent_adds_is_counted_and_what_it_rewrites_is_not() {
     whole.go();
     reply(&mut whole, answer(100, 0, &[97, 85, 3], true));
     show(&mut whole, 82..102, 102, &[85, 97, 101]);
-    assert_eq!((whole.rank(), whole.len()), (Some(3), 4));
+    assert_eq!((whole.rank(), whole.len()), (Some(2), 4));
     assert!(
         whole.ask(EPOCH, 5, None, Instant::now()).is_none(),
         "the window finds what comes at its own end"
     );
     // Text only the window found, which it no longer finds.
     show(&mut whole, 82..102, 102, &[85, 97]);
-    assert_eq!((whole.rank(), whole.len()), (Some(3), 3));
+    assert_eq!((whole.rank(), whole.len()), (Some(1), 3));
     // An item that went, whose neighbor takes its place in the count.
     show_named(&mut whole, 82..102, 102, &[85, 97], |at| {
         if at == 97 {
@@ -215,12 +227,12 @@ fn earlier_messages_that_arrive_move_every_match() {
     let mut rest = answer(70, 0, &[], true);
     rest.matches = vec![found(4)];
     reply(&mut whole, rest);
-    assert_eq!((whole.rank(), whole.len()), (Some(4), 4));
+    assert_eq!((whole.rank(), whole.len()), (Some(1), 4));
     assert_eq!(whole.hit(107).unwrap().item, name(97));
     assert_eq!(whole.hit(80).unwrap().item, name(70));
     // The window learns of them on its own.
     show_named(&mut whole, 90..110, 110, &[95, 107], |at| name(at - 10));
-    assert_eq!((whole.rank(), whole.len()), (Some(4), 4));
+    assert_eq!((whole.rank(), whole.len()), (Some(1), 4));
 }
 
 #[test]
@@ -306,10 +318,31 @@ fn a_window_that_has_not_heard_of_earlier_messages_counts_each_match_once() {
             assert_eq!(whole.hit(107).unwrap().item, name(97));
         }
         assert_eq!(whole.go(), Some(107));
-        assert_eq!(whole.rank(), Some(3));
+        assert_eq!(whole.rank(), Some(1));
         whole.step(false);
         assert_eq!(whole.go(), Some(95));
     }
+}
+
+/// The row the reader is at stays in a list that gets shorter, and one that
+/// gets longer is filled.
+#[test]
+fn the_list_shows_the_match_in_whatever_room_there_is() {
+    let mut whole = typed(&(80..100).collect::<Vec<_>>());
+    reply(&mut whole, answer(100, 0, &[], true));
+    whole.go();
+    for _ in 0..19 {
+        whole.step(false);
+        whole.go();
+    }
+    let shown = |rows| {
+        whole.fit(rows_fit(rows));
+        whole.shown()
+    };
+    assert_eq!(whole.index(), Some(19));
+    assert_eq!(shown(8), 12..20);
+    assert_eq!(shown(2), 18..20);
+    assert_eq!(shown(30), 0..20);
 }
 
 #[test]
@@ -322,7 +355,7 @@ fn a_conversation_that_lost_items_is_searched_again() {
     window(&mut whole);
     reply(&mut whole, answer(89, 90, &[], true));
     assert!(!whole.settled());
-    assert_eq!(whole.count(), Some((Some(3), 3)), "it said so before");
+    assert_eq!(whole.count(), Some((Some(1), 3)), "it said so before");
     window(&mut whole);
     whole.step(false);
     assert_eq!(whole.go(), None, "a press waits for the search");
@@ -514,8 +547,249 @@ fn what_the_window_holds_but_does_not_draw_is_not_counted() {
     part.matches.push(Match {
         item: "undrawn".into(),
         index: 90,
-        hidden: None,
+        ..Match::default()
     });
     reply(&mut whole, part);
     assert_eq!(whole.len(), 1);
+}
+
+#[test]
+fn what_was_written_is_counted_apart_from_commands_and_their_output() {
+    use crate::chat::find::Author;
+    let by = |at: u64, author| Match {
+        author,
+        ..found(at)
+    };
+    let mut whole = Whole::default();
+    whole.begin();
+    whole.set_origin(Some((95, 99)));
+    whole.list_steps(false);
+    show(&mut whole, 80..100, 100, &[]);
+    let mut part = answer(100, 40, &[], false);
+    part.matches = vec![
+        by(97, Some(Author::Output)),
+        by(90, Some(Author::Agent)),
+        by(70, Some(Author::Step)),
+        by(50, None),
+    ];
+    reply(&mut whole, part);
+    assert_eq!(
+        whole.apart(),
+        (2, 2),
+        "an older daemon's are not passed over"
+    );
+    let mut rest = answer(40, 0, &[], true);
+    rest.matches = vec![by(30, Some(Author::Output)), by(3, Some(Author::Person))];
+    reply(&mut whole, rest);
+    assert_eq!((whole.len(), whole.apart()), (3, (3, 3)));
+    // Only what was written is stepped through.
+    assert_eq!(whole.go(), Some(90));
+    let back = |whole: &mut Whole| {
+        whole.step(false);
+        whole.go()
+    };
+    assert_eq!(back(&mut whole), Some(50));
+    assert_eq!(back(&mut whole), Some(3));
+    assert_eq!(whole.rank(), Some(3));
+    assert_eq!(back(&mut whole), Some(90), "around to the newest");
+
+    whole.list_steps(true);
+    assert_eq!((whole.rank(), whole.len()), (Some(2), 6));
+    assert_eq!(whole.apart(), (3, 3));
+    assert_eq!(back(&mut whole), Some(70));
+    whole.step(true);
+    whole.go();
+    whole.step(true);
+    assert_eq!(whole.go(), Some(97));
+    // Earlier messages move them all alike.
+    whole.shift(10);
+    assert_eq!((whole.current, whole.rank()), (Some(107), Some(1)));
+}
+
+/// The items of the rows the list shows.
+fn rows(whole: &Whole) -> Vec<u64> {
+    whole
+        .shown()
+        .map(|index| {
+            let item = &whole.listed(index).unwrap().item;
+            item.strip_prefix("item-").unwrap().parse().unwrap()
+        })
+        .collect()
+}
+/// Where the current match is among the rows shown.
+fn slot(whole: &Whole) -> Option<usize> {
+    let current = whole.index()?;
+    whole.shown().position(|index| index == current)
+}
+
+/// The row the reader is at stays the same one in the same place, whatever
+/// is found or added on either side of it.
+#[test]
+fn rows_arrive_around_the_row_the_reader_is_at() {
+    let mut whole = typed(&[85, 90, 97]);
+    whole.fit(rows_fit(4));
+    whole.go();
+    whole.step(false);
+    assert_eq!(whole.go(), Some(90));
+    assert_eq!((rows(&whole), slot(&whole)), (vec![97, 90, 85], Some(1)));
+    assert!(
+        !whole.settled(),
+        "the rows are shown before the count is known"
+    );
+
+    // Older ones are found.
+    reply(&mut whole, answer(100, 40, &[97, 90, 85, 50, 45], false));
+    assert_eq!(
+        (rows(&whole), slot(&whole)),
+        (vec![97, 90, 85, 50], Some(1))
+    );
+    // The agent goes on, and more match.
+    show(&mut whole, 83..103, 103, &[85, 90, 97, 100, 102]);
+    assert_eq!(
+        (rows(&whole), slot(&whole)),
+        (vec![97, 90, 85, 50], Some(1))
+    );
+    // The provider's earlier messages move every place.
+    let mut rest = answer(50, 0, &[], true);
+    rest.matches = vec![found(4)];
+    reply(&mut whole, rest);
+    assert_eq!(whole.current().unwrap().item, name(90));
+    assert_eq!(
+        (rows(&whole), slot(&whole)),
+        (vec![97, 90, 85, 50], Some(1))
+    );
+    assert_eq!((whole.rank(), whole.len()), (Some(4), 8));
+}
+
+/// A list too short to fill its rows can't hold the reader's row still while
+/// newer matches arrive above it, but does from then on.
+#[test]
+fn a_row_that_newer_matches_pushed_down_stays_there() {
+    let mut whole = typed(&[85]);
+    whole.fit(rows_fit(8));
+    assert_eq!(whole.go(), Some(85));
+    assert_eq!(slot(&whole), Some(0));
+    show(&mut whole, 80..103, 103, &[85, 91, 93, 95, 97, 99]);
+    assert_eq!(slot(&whole), Some(5));
+    let older: Vec<u64> = (41..51).rev().collect();
+    reply(&mut whole, answer(100, 40, &older, false));
+    assert_eq!((slot(&whole), rows(&whole).len()), (Some(5), 8));
+    assert_eq!(whole.current().unwrap().item, name(85));
+}
+
+#[test]
+fn the_list_follows_the_reader_a_row_at_a_time() {
+    let mut whole = typed(&[81, 83, 85, 87, 90, 97]);
+    whole.fit(rows_fit(3));
+    reply(&mut whole, answer(100, 0, &[], true));
+    let mut at = |forward| {
+        whole.step(forward);
+        whole.go();
+        (rows(&whole), slot(&whole))
+    };
+    assert_eq!(at(false), (vec![97, 90, 87], Some(0)), "the first one");
+    assert_eq!(at(false), (vec![97, 90, 87], Some(1)));
+    assert_eq!(at(false), (vec![97, 90, 87], Some(2)));
+    assert_eq!(at(false), (vec![90, 87, 85], Some(2)));
+    assert_eq!(at(true), (vec![90, 87, 85], Some(1)));
+    assert_eq!(at(true), (vec![90, 87, 85], Some(0)));
+    assert_eq!(at(true), (vec![97, 90, 87], Some(0)));
+    assert_eq!(
+        at(true),
+        (vec![85, 83, 81], Some(2)),
+        "around to the oldest"
+    );
+
+    // The wheel moves the list, not the reader, and a row can be taken there.
+    whole.scroll(-2);
+    assert_eq!((rows(&whole), slot(&whole)), (vec![90, 87, 85], None));
+    assert_eq!(whole.current, Some(81));
+    whole.scroll(-20);
+    assert_eq!(rows(&whole), [97, 90, 87]);
+    whole.scroll(20);
+    assert_eq!(rows(&whole), [85, 83, 81]);
+    whole.choose(&name(83));
+    assert_eq!((whole.arriving(), whole.rank()), (Some(83), Some(5)));
+    assert_eq!((rows(&whole), slot(&whole)), (vec![85, 83, 81], Some(1)));
+}
+
+/// Down on the oldest row goes on to the last line, which lists commands and
+/// output around the row the reader is at.
+#[test]
+fn going_on_past_the_oldest_row_lists_commands_and_their_output() {
+    use crate::chat::find::Author;
+    let by = |at: u64, author| Match {
+        author: Some(author),
+        ..found(at)
+    };
+    let search = |matches: Vec<Match>| {
+        let mut whole = Whole::default();
+        whole.list_steps(false);
+        whole.begin();
+        whole.set_origin(Some((95, 99)));
+        whole.fit(rows_fit(4));
+        show(&mut whole, 80..100, 100, &[]);
+        let mut all = answer(100, 0, &[], true);
+        all.matches = matches;
+        reply(&mut whole, all);
+        whole.go();
+        whole
+    };
+    let written = || {
+        vec![
+            by(75, Author::Output),
+            by(70, Author::Agent),
+            by(60, Author::Output),
+            by(50, Author::Person),
+            by(40, Author::Step),
+        ]
+    };
+    let mut whole = search(written());
+    assert_eq!((rows(&whole), whole.more()), (vec![70, 50], Some(3)));
+    whole.step_in_list(false);
+    assert_eq!(whole.go(), Some(50));
+    whole.step_in_list(false);
+    assert_eq!(whole.go(), Some(40), "the next older one of them all");
+    assert_eq!((whole.rank(), whole.len()), (Some(5), 5));
+    assert_eq!(whole.more(), None);
+
+    // With nothing older among them the reader stays where they are.
+    let mut whole = search(written()[..4].to_vec());
+    whole.step_in_list(false);
+    whole.go();
+    whole.step_in_list(false);
+    assert_eq!(whole.go(), None);
+    assert_eq!((whole.rank(), whole.len()), (Some(4), 4));
+    // The next press goes around.
+    whole.step_in_list(false);
+    assert_eq!(whole.go(), Some(75));
+
+    // Without the list there is no last line to go on to.
+    let mut whole = search(written());
+    whole.step(false);
+    whole.go();
+    whole.step(false);
+    assert_eq!(whole.go(), Some(70));
+    assert_eq!(whole.more(), Some(3));
+
+    // Nothing written holds the text.
+    let mut whole = search(vec![by(75, Author::Output), by(60, Author::Output)]);
+    assert_eq!((whole.len(), whole.more()), (0, Some(2)));
+    whole.step_in_list(false);
+    assert_eq!(whole.go(), Some(75));
+    assert_eq!((whole.rank(), whole.len()), (Some(1), 2));
+}
+
+#[test]
+fn the_list_keeps_its_height_until_a_longer_text_has_an_answer() {
+    let mut whole = typed(&[85, 90, 97]);
+    assert_eq!(whole.rows(), 3);
+    reply(&mut whole, answer(100, 0, &[97, 90, 85, 50, 45], true));
+    assert_eq!(whole.rows(), 5);
+    whole.begin();
+    assert_eq!((whole.rows(), whole.shown().len()), (5, 0));
+    show(&mut whole, 80..100, 100, &[97]);
+    assert_eq!((whole.rows(), whole.shown().len()), (5, 1));
+    reply(&mut whole, answer(100, 0, &[97], true));
+    assert_eq!(whole.rows(), 1);
 }

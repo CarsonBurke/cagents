@@ -303,10 +303,19 @@ impl Runtime {
             return self.disconnected_offer(rejoin, self.reconnect_enabled(transitioning));
         }
         if self.session.owns_codex_listener() {
+            // The notice above says how it ended, where that is known.
+            let ended = snapshot.error.as_deref().is_some_and(|error| {
+                error.starts_with(chat::failure::PROVIDER_EXITED)
+                    || error.starts_with(chat::failure::PROVIDER_OUT_OF_MEMORY)
+            });
             return Stopped {
-                guidance: format!(
-                    "This chat lost its link to the {provider} session, which may still be running in its terminal. Your draft is kept."
-                ),
+                guidance: if ended {
+                    format!("{provider} stopped. The chat and your draft are kept.")
+                } else {
+                    format!(
+                        "This chat lost its link to the {provider} session, which may still be running in its terminal. Your draft is kept."
+                    )
+                },
                 primary: Some(("Reconnect", Press::Reconnect, enabled)),
                 secondary: None,
                 primary_labels: &[],
@@ -824,7 +833,7 @@ impl Runtime {
 mod tests {
     use super::*;
     use crate::agent::Provider;
-    use crate::app::chat_ui::tests::{chat_runtime, live_chat_for_provider};
+    use crate::app::chat_ui::tests::{chat_runtime, chat_runtime_mut, live_chat_for_provider};
     use crate::chat::Snapshot;
 
     fn attach_owned_codex_listener(runtime: &mut Runtime, root: &std::path::Path) {
@@ -906,5 +915,23 @@ mod tests {
             stopped.guidance
         );
         assert_eq!(stopped.primary, Some(("Reconnect", Press::Reconnect, true)));
+
+        // Once it is known to have quit, nothing says it may still be running.
+        for error in [
+            format!("{}exit status: 3", chat::failure::PROVIDER_EXITED),
+            format!(
+                "{} systemd-oomd ended it.",
+                chat::failure::PROVIDER_OUT_OF_MEMORY
+            ),
+        ] {
+            let runtime = chat_runtime_mut(&mut app, card);
+            Arc::make_mut(&mut runtime.snapshot).error = Some(error);
+            let stopped = runtime.stopped(false, false);
+            assert_eq!(
+                stopped.guidance,
+                "Codex stopped. The chat and your draft are kept."
+            );
+            assert_eq!(stopped.primary, Some(("Reconnect", Press::Reconnect, true)));
+        }
     }
 }

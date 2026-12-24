@@ -2434,6 +2434,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             visibility: None,
             session_mode: SessionMode::Reuse,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
             builtin: None,
         },
@@ -2455,6 +2456,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             run: None,
             skip: None,
             skipped_occurrences: None,
+            account: None,
             diagnostic: None,
         },
         agent: Some(automated),
@@ -4685,6 +4687,76 @@ fn unloaded_chat_label_fixture() -> (
     (app, agent, pane, destination)
 }
 
+/// Nothing publishes a pane for an agent started from a shell. Every window
+/// gives it a row in its channel once the daemon lists it, so one that waits
+/// for the person is found from the sidebar.
+#[test]
+fn an_agent_started_from_a_shell_has_a_row_that_next_decision_opens() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    use crate::agent_execution::Origin;
+    use crate::chat::{Request, RequestKind, Snapshot};
+
+    let (mut app, agent, pane, destination) = unloaded_chat_label_fixture();
+    assert_eq!(agent.origin, Origin::User);
+    let elsewhere = agent.spec.target.channel().unwrap();
+    app.workspace = Workspace::default();
+    app.workspace.resize_viewport(1100.0);
+    Arc::make_mut(&mut app.durable).active_channel = Some(elsewhere);
+    let _published = intercept_publishes(&mut app);
+    let mut model = std::mem::take(&mut app.workspace_model).into_model();
+    model.agents.clear();
+    drop(app.apply_workspace_model_update(connected(model.clone())));
+    assert!(app.card_state(pane.id).is_none());
+
+    model.sequence += 1;
+    model.agents.push(agent.clone());
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::AgentLabels(vec![(
+            agent.id,
+            pane.title.clone(),
+        )])),
+    );
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+    let row = app
+        .durable
+        .channels
+        .iter()
+        .find(|channel| channel.id == destination)
+        .unwrap();
+    assert_eq!(row.cards, [pane.id]);
+    assert_eq!(app.durable.active_channel, Some(elsewhere));
+
+    let ready = super::super::chat_ui::ready_message_for_pending_switch(
+        &app,
+        pane.id,
+        Snapshot {
+            ready: true,
+            requests: vec![Request {
+                kind: RequestKind::Question,
+                id: "which".into(),
+                title: "Which one?".into(),
+                description: String::new(),
+                fields: Vec::new(),
+                actions: Vec::new(),
+                subject: None,
+            }],
+            ..Default::default()
+        },
+    );
+    drop(app.update(ready));
+    app.observe_agent_activity_for_card(
+        pane.id,
+        Some(Activity::new(Provider::Claude, ActivityState::Question)),
+    );
+    app.sync_decision_inbox_summary();
+    assert_eq!(app.sidebar_state.decisions().pending, 1);
+    assert!(app.sidebar_state.card_attention(pane.id).waits_on_user());
+
+    drop(app.open_next_decision());
+    assert_eq!(app.durable.active_channel, Some(destination));
+    assert_eq!(app.workspace.focused(), Some(pane.id));
+}
+
 #[test]
 fn an_automation_pane_in_the_shared_view_appears_once_without_changing_focus() {
     use crate::agent_execution::Origin;
@@ -5349,6 +5421,209 @@ fn focus_and_first_chat_edit_claim_an_automatic_pane_before_withdrawal() {
     }
 }
 
+/// Answers a request about the pane of a background run that waits: its
+/// automation keeps the conversation.
+fn keep_background_run(app: &mut Cagents, card: CardId) {
+    let mut opened = app
+        .shared_views
+        .automation_interaction
+        .reply(card, app.workspace_model.identity)
+        .expect("reading the pane asks who keeps its conversation");
+    opened.kept = true;
+    drop(app.update(Message::AutomationPaneOpened(opened)));
+}
+
+fn automation_chat_target(app: &Cagents, card: CardId) -> super::super::chat_ui::Target {
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("expected the automation chat to attach");
+    };
+    runtime.target
+}
+
+#[test]
+fn a_background_run_stays_while_it_is_read_and_goes_once_left() {
+    for closed_agent in [false, true] {
+        let (mut app, mut model, pane, _) = mounted_automation_chat();
+        let elsewhere = model.agents[0].spec.target.channel().unwrap();
+        drop(app.update(Message::FocusCard(pane.id)));
+        keep_background_run(&mut app, pane.id);
+        assert!(
+            !app.shared_views.automation_interaction.protects(pane.id),
+            "reading the run does not make it the person's"
+        );
+        assert!(!app.automation_pane_needs_open(pane.id));
+
+        // The run ends: a fresh one's agent leaves the list with its pane, a
+        // reused one's stays for the next run.
+        let published = intercept_publishes(&mut app);
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0].panes.clear();
+        if closed_agent {
+            model.agents.clear();
+        }
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+        drop(app.reconcile_shared_views());
+        assert!(app.workspace.card(pane.id).is_some());
+        assert!(app.cards.contains_key(&pane.id));
+        assert!(
+            drain(&published).iter().all(|edit| !matches!(
+                edit,
+                ModelEdit::ChangeView { change, .. } if change.pane_id() == pane.id
+            )),
+            "a pane held only for its reader is not shared again"
+        );
+
+        drop(app.navigate_to_channel(elsewhere));
+        assert!(app.workspace.card(pane.id).is_none());
+        drop(app.update(Message::AutomationPaneLeft));
+        assert!(app.card_state(pane.id).is_none());
+        assert!(!app.cards.contains_key(&pane.id));
+    }
+}
+
+#[test]
+fn a_background_run_in_view_stays_without_being_focused() {
+    for kept in [false, true] {
+        let (mut app, mut model, pane, _) = mounted_automation_chat();
+        assert_eq!(
+            app.workspace.visibility(pane.id),
+            Some(VisibilityClass::Visible)
+        );
+        assert_ne!(app.look_at_automation_pane(pane.id).units(), 0);
+        drop(app.update(Message::AutomationPaneSeen {
+            card: pane.id,
+            registry: model.identity,
+            kept,
+        }));
+        assert!(!app.shared_views.automation_interaction.protects(pane.id));
+
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0].panes.clear();
+        let elsewhere = model.agents[0].spec.target.channel().unwrap();
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+        assert_eq!(app.card_state(pane.id).is_some(), kept);
+
+        drop(app.navigate_to_channel(elsewhere));
+        drop(app.update(Message::AutomationPaneLeft));
+        assert!(app.card_state(pane.id).is_none());
+    }
+}
+
+/// The next run of a reused conversation can wait while the person still has
+/// the last one's pane in view.
+#[test]
+fn a_run_that_waits_while_the_last_ones_pane_is_held_goes_on_in_it() {
+    let (mut app, mut model, pane, _) = mounted_automation_chat();
+    let elsewhere = model.agents[0].spec.target.channel().unwrap();
+    drop(app.update(Message::FocusCard(pane.id)));
+    keep_background_run(&mut app, pane.id);
+    let published = intercept_publishes(&mut app);
+    let mut list = |app: &mut Cagents, listed: bool| {
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0].panes = if listed {
+            vec![pane.clone()]
+        } else {
+            Vec::new()
+        };
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+        let panes = app.workspace.order().filter(|id| *id == pane.id).count();
+        assert_eq!(panes, 1);
+        assert!(app.cards.contains_key(&pane.id));
+        assert!(!app.shared_views.automation_interaction.protects(pane.id));
+    };
+
+    list(&mut app, false);
+    list(&mut app, true);
+    assert!(app.shared_views.attached.contains(&pane.id));
+    // It ends too, still in view.
+    list(&mut app, false);
+    assert!(drain(&published).iter().all(|edit| !matches!(
+        edit,
+        ModelEdit::ChangeView { change, .. } if change.pane_id() == pane.id
+    )));
+
+    drop(app.navigate_to_channel(elsewhere));
+    drop(app.update(Message::AutomationPaneLeft));
+    assert!(app.card_state(pane.id).is_none());
+}
+
+#[test]
+fn answering_a_background_run_leaves_it_and_typing_claims_it() {
+    use super::super::chat_ui::Action;
+
+    let (mut app, model, pane, _) = mounted_automation_chat();
+    drop(app.update(Message::FocusCard(pane.id)));
+    // What is done before the daemon says who keeps the conversation counts
+    // the same.
+    let target = automation_chat_target(&app, pane.id);
+    drop(app.handle_chat_ui(Action::CloseDenialNote(target, "request".into())));
+    keep_background_run(&mut app, pane.id);
+    let claim = |app: &Cagents| {
+        app.shared_views
+            .automation_interaction
+            .reply(pane.id, model.identity)
+    };
+    assert!(claim(&app).is_none());
+    drop(app.handle_chat_ui(Action::CloseDenialNote(target, "request".into())));
+    assert!(claim(&app).is_none(), "an answer claims nothing");
+    for command in [
+        crate::chat::Command::Seek { index: 0 },
+        crate::chat::Command::LoadLater,
+        crate::chat::Command::LoadEarlier,
+    ] {
+        let read = format!("{command:?}");
+        drop(app.handle_chat_ui(Action::Command(target, command)));
+        assert!(claim(&app).is_none(), "{read} claims nothing");
+    }
+
+    let draft = "Something else";
+    drop(app.handle_chat_ui(Action::Composer(
+        target,
+        iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(Arc::new(
+            draft.into(),
+        ))),
+    )));
+    let opened = claim(&app).expect("a message of their own claims the conversation");
+    drop(app.update(Message::AutomationPaneOpened(opened)));
+    assert!(app.shared_views.automation_interaction.protects(pane.id));
+    assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
+}
+
+/// Closing the tab of a run that waits is not ending its chat: the row stays.
+#[test]
+fn closing_a_waiting_background_runs_tab_keeps_its_row() {
+    let (mut app, _, pane, destination) = mounted_automation_chat();
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&pane.id) else {
+        panic!("expected the automation chat to attach");
+    };
+    let handle = runtime.handle().unwrap().clone();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.busy = true;
+    handle.publish_snapshot_for_test(snapshot);
+    let published = intercept_publishes(&mut app);
+
+    drop(app.update(Message::CloseCard(pane.id)));
+
+    assert!(app.workspace.shown().all(|shown| shown != pane.id));
+    assert!(
+        app.card_state(pane.id)
+            .is_some_and(|card| card.existence.is_open())
+    );
+    assert!(
+        app.durable
+            .channels
+            .iter()
+            .any(|channel| { channel.id == destination && channel.cards.contains(&pane.id) })
+    );
+    assert!(drain(&published).iter().all(|edit| !matches!(
+        edit,
+        ModelEdit::ChangeView { change, .. } if change.pane_id() == pane.id
+    )));
+}
+
 #[test]
 fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
     use crate::workspace_model::views::{Scope, View};
@@ -5365,6 +5640,7 @@ fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
         let mut model = std::mem::take(&mut app.workspace_model).into_model();
         model.agents = vec![agent.clone()];
         let deleted = Scope::Channel(destination);
+        let deleted_scope = deleted.clone();
         model.views.push(View {
             revision: 1,
             panes: vec![pane.clone()],
@@ -5394,11 +5670,14 @@ fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
         } else {
             ModelUpdate::Read(model.clone())
         };
+        assert!(app.shared_views.holds_as_shared(&deleted_scope, pane.id));
         drop(app.apply_workspace_model_update(removed));
         assert!(app.card_state(pane.id).is_none());
         assert!(!app.cards.contains_key(&pane.id));
         assert!(!app.shared_views.closed.contains(&pane.id));
+        assert!(!app.shared_views.holds_as_shared(&deleted_scope, pane.id));
 
+        let published = intercept_publishes(&mut app);
         model.sequence += 1;
         agent.placement = Scope::Channel(replacement);
         model.agents = vec![agent];
@@ -5417,6 +5696,12 @@ fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
             .find(|row| row.id == replacement)
             .unwrap();
         assert_eq!(owner.cards, [pane.id]);
+        // The registry moved it: the window has no move of its own to publish.
+        drop(app.reconcile_workspace_model());
+        assert!(drain(&published).iter().all(|edit| !matches!(
+            edit,
+            ModelEdit::ChangeView { change, .. } if change.pane_id() == pane.id
+        )));
     }
 }
 
@@ -5962,12 +6247,6 @@ fn unloaded_spawn_label_is_stable_across_opening_and_all_chrome_surfaces() {
     assert_eq!(
         app.card_chrome[&pane.id].title, label,
         "tabs and overflow use shared chrome"
-    );
-    let session = notification_ui::card_session(app.card_state(pane.id).unwrap()).unwrap();
-    assert_eq!(
-        app.agents_window().panes[&session].name.as_ref(),
-        Some(&label),
-        "the Agents view tells a helper from the agent it helps"
     );
     drop(app.select_channel(destination));
     drop(app.focus_workspace_card(pane.id));

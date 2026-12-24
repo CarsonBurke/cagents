@@ -1,9 +1,10 @@
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::{HashMap, HashSet},
     mem,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -21,7 +22,7 @@ use cosmic::iced::{
 use cosmic::{Element, Renderer, Task, Theme};
 
 use crate::{
-    input_trace::InputTrace,
+    input_trace::{InputTrace, KeyboardPlace},
     interaction::latin_key,
     model::CardId,
     settings::{KeyboardShortcuts, ShortcutBinding, ShortcutKey, format_chords, parse_shortcut},
@@ -87,6 +88,8 @@ pub enum GlobalShortcut {
     /// Opens the palette on the saved commands, to run one.
     RunSavedCommand,
     NewThread,
+    /// Opens a new chat's message box over whatever the window shows.
+    QuickChat,
     ChatAccount,
     ChatModel,
     ChatPermissions,
@@ -188,7 +191,7 @@ impl ShortcutScope {
     pub fn applies_to(self, focused: FocusedPane) -> bool {
         match self {
             Self::Workspace => true,
-            Self::OutsideTerminal => focused != FocusedPane::Terminal,
+            Self::OutsideTerminal => !matches!(focused, FocusedPane::Terminal { .. }),
             Self::Review => focused == FocusedPane::Review,
             Self::Chat => focused == FocusedPane::Chat,
             Self::Editor => matches!(focused, FocusedPane::Editor { .. } | FocusedPane::Review),
@@ -217,11 +220,24 @@ impl ShortcutScope {
     }
 }
 
+/// The default chords shells and terminal programs use too, which a terminal
+/// may keep: on macOS, `F2` alone is a default there.
+const SHELL_CHORDS: [&str; 14] = [
+    "Ctrl+W", "Ctrl+F", "Ctrl+T", "F2", "Alt+R", "Alt+1", "Alt+2", "Alt+3", "Alt+4", "Alt+5",
+    "Alt+6", "Alt+7", "Alt+8", "Alt+9",
+];
+
+/// What finds in a terminal that keeps `Ctrl+F`, as in other terminals. It
+/// searches projects from every other pane.
+const FIND_IN_TERMINAL: &str = "Ctrl+Shift+F";
+
 /// The kind of the focused pane, as far as shortcut scopes care.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FocusedPane {
-    /// A terminal, which forwards the keys it is given to its process.
-    Terminal,
+    /// A terminal, which forwards the keys it is given to its process;
+    /// `keeps_shell_keys` is whether those include the default chords in
+    /// [`SHELL_CHORDS`].
+    Terminal { keeps_shell_keys: bool },
     /// A pull request review pane.
     Review,
     /// A native chat composer and transcript.
@@ -319,7 +335,7 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
     ShortcutDescriptor {
         action: GlobalShortcut::OpenProject,
-        label: "New project",
+        label: "Open project folder",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },
@@ -345,6 +361,12 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     ShortcutDescriptor {
         action: GlobalShortcut::NewThread,
         label: "New chat",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::QuickChat,
+        label: "Quick chat",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },
@@ -597,13 +619,13 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
     ShortcutDescriptor {
         action: GlobalShortcut::CycleWorkspace(FocusDirection::Left),
-        label: "Previous workspace",
+        label: "Previous channel or worktree",
         repeatable: true,
         scope: ShortcutScope::Workspace,
     },
     ShortcutDescriptor {
         action: GlobalShortcut::CycleWorkspace(FocusDirection::Right),
-        label: "Next workspace",
+        label: "Next channel or worktree",
         repeatable: true,
         scope: ShortcutScope::Workspace,
     },
@@ -721,6 +743,7 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::CommandPalette => &shortcuts.command_palette,
         GlobalShortcut::RunSavedCommand => &shortcuts.run_command,
         GlobalShortcut::NewThread => &shortcuts.new_native_thread,
+        GlobalShortcut::QuickChat => &shortcuts.quick_chat,
         GlobalShortcut::ChatPermissions => &shortcuts.chat_permissions,
         GlobalShortcut::ChatModel => &shortcuts.chat_model,
         GlobalShortcut::ChatAccount => &shortcuts.chat_account,
@@ -819,6 +842,94 @@ pub fn menu_keybind(raw: &str) -> Option<cosmic::widget::menu::KeyBind> {
         }),
     };
     Some(KeyBind { modifiers, key })
+}
+
+impl FocusedPane {
+    /// The pane as shortcuts see it with the keyboard at `keyboard`: a
+    /// terminal keeps no key while something beside it has them.
+    #[must_use]
+    pub fn with_keyboard(self, keyboard: KeyboardPlace) -> Self {
+        match self {
+            Self::Terminal { keeps_shell_keys } => Self::Terminal {
+                keeps_shell_keys: keeps_shell_keys && keyboard == KeyboardPlace::Pane,
+            },
+            other => other,
+        }
+    }
+}
+
+/// The chords that run `action` while `focused` has the keyboard: every
+/// configured one, except in a terminal that keeps the keys shells use. There
+/// an action still on its default chords gives up those in [`SHELL_CHORDS`];
+/// one whose chords someone changed keeps them all.
+pub fn shortcut_keys_in(
+    action: GlobalShortcut,
+    shortcuts: &KeyboardShortcuts,
+    focused: FocusedPane,
+) -> Cow<'_, [String]> {
+    let keys = shortcut_keys(action, shortcuts);
+    if focused
+        != (FocusedPane::Terminal {
+            keeps_shell_keys: true,
+        })
+    {
+        return Cow::Borrowed(keys);
+    }
+    let given_up: &[&str] = match action {
+        GlobalShortcut::FindInPane if finds_with_terminal_chord(shortcuts) => {
+            return Cow::Owned(vec![FIND_IN_TERMINAL.to_owned()]);
+        }
+        GlobalShortcut::FocusProjectSearch if finds_with_terminal_chord(shortcuts) => {
+            &[FIND_IN_TERMINAL]
+        }
+        _ => &SHELL_CHORDS,
+    };
+    if !keys.iter().any(|chord| binds_any(chord, given_up)) || !on_default(action, shortcuts) {
+        return Cow::Borrowed(keys);
+    }
+    keys.iter()
+        .filter(|chord| !binds_any(chord, given_up))
+        .cloned()
+        .collect()
+}
+
+fn binds_any(chord: &str, chords: &[&str]) -> bool {
+    parse_shortcut(chord).is_ok_and(|binding| {
+        chords
+            .iter()
+            .any(|other| parse_shortcut(other) == Ok(binding))
+    })
+}
+
+/// Whether `action` is bound to exactly its default chords, in any order or
+/// spelling.
+fn on_default(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> bool {
+    static DEFAULTS: LazyLock<KeyboardShortcuts> = LazyLock::new(KeyboardShortcuts::default);
+    let parsed = |shortcuts| -> Vec<_> {
+        shortcut_keys(action, shortcuts)
+            .iter()
+            .map(|chord| parse_shortcut(chord))
+            .collect()
+    };
+    let (keys, defaults) = (parsed(shortcuts), parsed(&DEFAULTS));
+    keys.len() == defaults.len() && keys.iter().all(|key| defaults.contains(key))
+}
+
+/// Whether [`FIND_IN_TERMINAL`] finds in a terminal that keeps the keys
+/// shells use: finding is on its default, which such a terminal keeps, and
+/// nobody chose that chord for something else.
+fn finds_with_terminal_chord(shortcuts: &KeyboardShortcuts) -> bool {
+    on_default(GlobalShortcut::FindInPane, shortcuts)
+        && shortcut_keys(GlobalShortcut::FindInPane, shortcuts)
+            .iter()
+            .all(|chord| binds_any(chord, &SHELL_CHORDS))
+        && GLOBAL_SHORTCUT_DESCRIPTORS.iter().all(|descriptor| {
+            (descriptor.action == GlobalShortcut::FocusProjectSearch
+                && on_default(descriptor.action, shortcuts))
+                || !shortcut_keys(descriptor.action, shortcuts)
+                    .iter()
+                    .any(|chord| binds_any(chord, &[FIND_IN_TERMINAL]))
+        })
 }
 
 /// The chords bound to `action`, in the one-line form the settings pane
@@ -1454,6 +1565,16 @@ pub fn global_shortcut(
     (!*repeat || descriptor.repeatable).then_some(descriptor.action)
 }
 
+/// The workspace command `event` presses in the focused pane, a repeat
+/// included.
+pub fn pressed_shortcut(
+    event: &keyboard::Event,
+    shortcuts: &KeyboardShortcuts,
+    focused: FocusedPane,
+) -> Option<GlobalShortcut> {
+    global_shortcut_event_descriptor(event, shortcuts, focused).map(|descriptor| descriptor.action)
+}
+
 fn global_shortcut_event_descriptor(
     event: &keyboard::Event,
     shortcuts: &KeyboardShortcuts,
@@ -1513,7 +1634,7 @@ fn global_shortcut_descriptor(
 ) -> Option<&'static ShortcutDescriptor> {
     GLOBAL_SHORTCUT_DESCRIPTORS.iter().find(|descriptor| {
         descriptor.scope.applies_to(focused)
-            && shortcut_keys(descriptor.action, shortcuts)
+            && shortcut_keys_in(descriptor.action, shortcuts, focused)
                 .iter()
                 .any(|chord| {
                     parse_shortcut(chord).is_ok_and(|binding| {
@@ -1610,7 +1731,8 @@ pub fn recordable_shortcut_character(
 }
 
 /// Whether a chord is one a text editor owns, pressed in a pane that can hold
-/// one: undo or redo (primary+Z, primary+Shift+Z, primary+Y) or Select All
+/// one, or while a control beside the panes has the keyboard: undo or redo
+/// (primary+Z, primary+Shift+Z, primary+Y) or Select All
 /// (primary+A), the primary modifier being Ctrl on Linux and Cmd on macOS, in
 /// a chat's message editor, a review comment, a file being edited.
 ///
@@ -1618,19 +1740,22 @@ pub fn recordable_shortcut_character(
 /// focused editor takes it, and the workspace's action bound to the same
 /// chord, such as reopening a closed pane on primary+Shift+Z or one the user
 /// put on primary+A, runs only when nothing there took it
-/// ([`deferred_shortcut_taken`]). A terminal and a browser page are left out:
-/// each takes every key for its program, so the chord would never reach the
-/// workspace.
+/// ([`deferred_shortcut_taken`]). A terminal and a browser page are left out
+/// unless `keyboard` is elsewhere: each takes every key for its program, so
+/// the chord would never reach the workspace.
 pub(crate) fn defers_to_focused_editor(
     key: &keyboard::Key,
     physical_key: keyboard::key::Physical,
     modifiers: keyboard::Modifiers,
     focused: FocusedPane,
+    keyboard: KeyboardPlace,
 ) -> bool {
-    !matches!(
-        focused,
-        FocusedPane::Terminal | FocusedPane::Browser { .. } | FocusedPane::None
-    ) && crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo())
+    (keyboard != KeyboardPlace::Pane
+        || !matches!(
+            focused,
+            FocusedPane::Terminal { .. } | FocusedPane::Browser { .. } | FocusedPane::None
+        ))
+        && crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo())
         && match latin_key(key, physical_key) {
             Some('z') => true,
             Some('y' | 'a') => !modifiers.shift(),
@@ -1640,11 +1765,13 @@ pub(crate) fn defers_to_focused_editor(
 
 /// Whether the pane's content took a chord the workspace left to it first
 /// ([`defers_to_focused_editor`]), so the workspace's own action for that
-/// chord does not also run.
+/// chord does not also run. A text field in the sidebar or an inspector keeps
+/// such a chord even when it has nothing to do for it.
 pub fn deferred_shortcut_taken(
     event: &keyboard::Event,
     captured: bool,
     focused: FocusedPane,
+    keyboard: KeyboardPlace,
 ) -> bool {
     match event {
         keyboard::Event::KeyPressed {
@@ -1652,7 +1779,10 @@ pub fn deferred_shortcut_taken(
             physical_key,
             modifiers,
             ..
-        } => captured && defers_to_focused_editor(key, *physical_key, *modifiers, focused),
+        } => {
+            (captured || keyboard.in_field())
+                && defers_to_focused_editor(key, *physical_key, *modifiers, focused, keyboard)
+        }
         _ => false,
     }
 }
@@ -1950,6 +2080,7 @@ where
         viewport_width,
         move |width: f32| on_viewport(WorkspaceViewportEvent::Resized(width)),
     )
+    .traced_by(input)
     .with_scroll_input(scroll_input)
     .with_initial_scroll(scroll_id, workspace.camera().offset())
     .with_withheld(withheld)
@@ -2961,6 +3092,8 @@ struct WorkspaceSurface<'a, Message> {
     withheld: ShortcutSet,
     /// The focused card determines which shortcut scopes apply.
     focused_pane: FocusedPane,
+    /// The window's record of where the keyboard is.
+    input: InputTrace,
     /// The strip viewport width the owner already holds, which is what the
     /// enclosing `view` laid this surface's content out against.
     ///
@@ -3067,6 +3200,7 @@ impl<'a, Message> WorkspaceSurface<'a, Message> {
             shortcuts,
             withheld: ShortcutSet::EMPTY,
             focused_pane,
+            input: InputTrace::default(),
             reported_width,
             on_resize: Box::new(on_resize),
             initial_scroll: None,
@@ -3076,6 +3210,13 @@ impl<'a, Message> WorkspaceSurface<'a, Message> {
 
     fn with_initial_scroll(mut self, id: widget::Id, offset: f32) -> Self {
         self.initial_scroll = Some((id, offset));
+        self
+    }
+
+    /// The window's record of its input, which says whether the sidebar or an
+    /// inspector has the keyboard instead of the focused pane.
+    fn traced_by(mut self, input: &InputTrace) -> Self {
+        self.input = input.clone();
         self
     }
 
@@ -3187,6 +3328,11 @@ impl<Message> Widget<Message, Theme, Renderer> for WorkspaceSurface<'_, Message>
         let content_layout = Self::child_layout(layout);
 
         let state = tree.state.downcast_mut::<WorkspaceSurfaceState>();
+        let keyboard = match event {
+            Event::Keyboard(event) => self.input.keyboard(event),
+            _ => KeyboardPlace::Pane,
+        };
+        let focused = self.focused_pane.with_keyboard(keyboard);
         let reserved = match event {
             Event::Keyboard(
                 press @ keyboard::Event::KeyPressed {
@@ -3196,13 +3342,19 @@ impl<Message> Widget<Message, Theme, Renderer> for WorkspaceSurface<'_, Message>
                     ..
                 },
             ) => {
-                is_offered_shortcut_press(press, self.shortcuts, self.focused_pane, self.withheld)
-                    && !defers_to_focused_editor(key, *physical_key, *modifiers, self.focused_pane)
+                is_offered_shortcut_press(press, self.shortcuts, focused, self.withheld)
+                    && !defers_to_focused_editor(key, *physical_key, *modifiers, focused, keyboard)
             }
             _ => false,
         };
-        if state.reserved_keys.routes(event, reserved) {
-            shell.capture_event();
+        // A chord typed in a sidebar field stays out of the pane, even one the
+        // field does nothing with. An inspector keeps its own from the pane.
+        let beside = keyboard == KeyboardPlace::SidebarField
+            && matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { .. }));
+        if state.reserved_keys.routes(event, reserved || beside) {
+            if reserved || !beside {
+                shell.capture_event();
+            }
             return;
         }
         if !should_forward_to_raw_children(shell.is_event_captured()) {

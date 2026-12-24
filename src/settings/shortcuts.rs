@@ -10,9 +10,11 @@ use super::*;
 /// process inside a card, except where the action's scope leaves it to a
 /// focused terminal (see `workspace_widget::ShortcutScope`).
 ///
-/// Workspace defaults include `Ctrl+W` to close a pane and `Alt+Q`/`Alt+R`
-/// to focus the previous/next pane, including while a terminal has focus. These chords belong to
-/// the workspace rather than the program inside it. A default that changes
+/// A focused terminal also keeps the default chords shells and terminal
+/// programs use, such as `Ctrl+W`, unless
+/// [`AppSettings::terminal_keeps_shell_keys`] is off; a chord someone chose
+/// acts there as everywhere (see `workspace_widget::FocusedPane::Terminal`).
+/// A default that changes
 /// bumps [`SHORTCUT_DEFAULTS_REVISION`] and records the chords it
 /// replaces in [`RETIRED_SHORTCUT_DEFAULTS`], so a file still holding them
 /// moves to the new ones.
@@ -121,6 +123,9 @@ pub struct KeyboardShortcuts {
     pub end_chat: Vec<String>,
     /// [`Self::next_decision`], going back.
     pub previous_decision: Vec<String>,
+    /// Opens a new chat's message box over whatever the window shows, which
+    /// stays as it is once the chat has started.
+    pub quick_chat: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -147,7 +152,8 @@ impl KeyboardShortcuts {
                 new_terminal: chords(&["Ctrl+Shift+T"]),
                 new_channel: chords(&["Ctrl+Shift+G"]),
                 clone_pane: chords(&["Ctrl+Shift+D"]),
-                close_focused_column: chords(&["Ctrl+W"]),
+                // A focused terminal keeps `Ctrl+W`; the other closes it.
+                close_focused_column: chords(&["Ctrl+W", "Ctrl+Shift+W"]),
                 search_projects: chords(&["Ctrl+Shift+F"]),
                 find_in_pane: chords(&["Ctrl+F"]),
                 previous_column: chords(&["Alt+Q", "Ctrl+PageUp"]),
@@ -216,6 +222,7 @@ impl KeyboardShortcuts {
                 next_decision: chords(&["Alt+Shift+A"]),
                 end_chat: Vec::new(),
                 previous_decision: chords(&["Alt+Shift+Z"]),
+                quick_chat: chords(&["Ctrl+Shift+A"]),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -289,6 +296,7 @@ impl KeyboardShortcuts {
                 next_decision: chords(&["Cmd+Option+Shift+A"]),
                 end_chat: Vec::new(),
                 previous_decision: chords(&["Cmd+Option+Shift+Z"]),
+                quick_chat: chords(&["Cmd+Shift+A"]),
             },
         }
     }
@@ -442,7 +450,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 62] {
+    pub fn actions(&self) -> [&Vec<String>; 63] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -506,6 +514,7 @@ impl KeyboardShortcuts {
             &self.next_decision,
             &self.end_chat,
             &self.previous_decision,
+            &self.quick_chat,
         ]
     }
 
@@ -574,6 +583,7 @@ impl KeyboardShortcuts {
             59 => self.next_decision = chords,
             60 => self.end_chat = chords,
             61 => self.previous_decision = chords,
+            62 => self.quick_chat = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -681,7 +691,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-pub(super) const SHORTCUT_ACTIONS: [&str; 62] = [
+pub(super) const SHORTCUT_ACTIONS: [&str; 63] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -744,6 +754,7 @@ pub(super) const SHORTCUT_ACTIONS: [&str; 62] = [
     "next_decision",
     "end_chat",
     "previous_decision",
+    "quick_chat",
 ];
 
 /// The shortcut action that opens the Candidates view, which

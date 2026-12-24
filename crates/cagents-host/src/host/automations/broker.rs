@@ -23,7 +23,7 @@ use super::{
 use crate::{
     automations::{Firing, FiringState, SessionMode, Trigger},
     host::{
-        agent_execution,
+        agent_execution::{self, continuation::Routed},
         model::{AccountRoute, AutomationsChanged, Claimed, SlotRetry},
         state::{HostLock, SharedHost},
     },
@@ -283,6 +283,22 @@ impl Drop for Broker {
     }
 }
 
+/// Starts an accepted run: in `directory`, the automation's own as it was just
+/// confirmed to be, unless the run is about work in another one, which is
+/// opened and checked as for any agent.
+fn dispatch_run(
+    host: &SharedHost,
+    definition: &crate::automations::Definition,
+    accepted: crate::agent_execution::Accepted,
+    directory: Arc<std::fs::File>,
+) -> Result<(), String> {
+    if accepted.agent.spec.target.directory == definition.agent.target.directory {
+        agent_execution::dispatch_accepted_in_directory(host, accepted, directory)
+    } else {
+        agent_execution::dispatch_accepted(host, accepted)
+    }
+}
+
 impl Handle {
     pub(super) fn wake(&self) {
         self.0.wake.notify();
@@ -295,7 +311,7 @@ impl Handle {
             let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
             let automation = registry.automation(id)?;
             let detail = registry.automation_run_detail(firing)?;
-            if automation.active_firing != Some(firing) || detail.firing.automation != id {
+            if !automation.holds(firing) || detail.firing.automation != id {
                 return Err("This firing no longer owns the automation".into());
             }
             detail
@@ -359,6 +375,9 @@ impl Handle {
                 crate::automations::When::PullRequestMerged { .. } => {
                     "This automation runs when a worktree's pull request merges, not by hand"
                 }
+                crate::automations::When::StewardQueue { .. } => {
+                    "This automation runs when something is in the steward queue, not by hand"
+                }
                 crate::automations::When::Schedule(_) => unreachable!(),
             }
             .into());
@@ -366,16 +385,17 @@ impl Handle {
         service::validate_target(&host, &automation.definition, &identity)?;
         agent_execution::selected_account(&automation.definition.agent)?;
         self.retire_expired_reuse(&host, Some(id));
-        let route = self.route(&host, id);
+        let routed = self.route(&host, id);
         let (claim, launching) = self.claim_manual(
             id,
             revision,
             request,
             automation.next,
             confirmed,
-            &route,
+            &routed.route,
             service::now()?,
         )?;
+        routed.accepted(claim.accepted.as_ref());
         let firing = claim.firing.clone();
         let result = self.launch(&host, claim);
         drop(launching);
@@ -406,7 +426,7 @@ impl Handle {
         // The scheduler closes an agent that outlived its reuse time when it
         // wakes; a prompt can arrive first, as after the computer sleeps.
         self.retire_expired_reuse(&host, Some(id));
-        let route = self.route(&host, id);
+        let routed = self.route(&host, id);
         let claim = self
             .0
             .registry
@@ -423,9 +443,10 @@ impl Handle {
                 None,
                 false,
                 Some(input),
-                &route,
+                &routed.route,
                 service::now()?,
             )?;
+        routed.accepted(claim.accepted.as_ref());
         let firing = claim.firing.id;
         let result = self.launch(&host, claim);
         self.wake();
@@ -446,12 +467,43 @@ impl Handle {
         execution_revision: u64,
         merge: &crate::automations::merges::Merge,
     ) -> Result<(), String> {
+        let trigger = merge.trigger(Uuid::new_v4());
+        self.fire_on_event(id, execution_revision, trigger, &merge.input())
+    }
+
+    /// Starts a run of `id`, an automation that works through the steward
+    /// queue, about the item waiting there as `attempt`. The caller, the
+    /// thread above, holds shared control admission.
+    pub(super) fn fire_on_steward(
+        &self,
+        id: Uuid,
+        execution_revision: u64,
+        attempt: Uuid,
+        work: &crate::candidates::steward::Work,
+    ) -> Result<(), String> {
+        let trigger = Trigger::StewardQueue {
+            attempt,
+            work: work.label(),
+            pull_request: work.pull_request.clone(),
+            mode: work.mode,
+        };
+        let input = serde_json::to_string(work).map_err(|error| error.to_string())?;
+        self.fire_on_event(id, execution_revision, trigger, &input)
+    }
+
+    fn fire_on_event(
+        &self,
+        id: Uuid,
+        execution_revision: u64,
+        trigger: Trigger,
+        input: &str,
+    ) -> Result<(), String> {
         let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
         if agent_execution::mailbox::defers_for_update(&host) {
             return Err(agent_execution::NEW_WORK_HELD.into());
         }
         self.retire_expired_reuse(&host, Some(id));
-        let route = self.route(&host, id);
+        let routed = self.route(&host, id);
         let claim = self
             .0
             .registry
@@ -461,13 +513,14 @@ impl Handle {
                 id,
                 execution_revision,
                 None,
-                merge.trigger(Uuid::new_v4()),
+                trigger,
                 None,
                 false,
-                Some(&merge.input()),
-                &route,
+                Some(input),
+                &routed.route,
                 service::now()?,
             )?;
+        routed.accepted(claim.accepted.as_ref());
         let result = self.launch(&host, claim);
         self.wake();
         result
@@ -521,7 +574,7 @@ impl Handle {
     /// accepted, so one refused leaves no agent or channel behind. Reads both,
     /// so no registry lock is held. What else can't be read is left to the
     /// launch, which says what is wrong with it.
-    fn route(&self, host: &SharedHost, id: Uuid) -> AccountRoute {
+    fn route(&self, host: &SharedHost, id: Uuid) -> Routed {
         let automation = self
             .0
             .registry
@@ -534,13 +587,13 @@ impl Handle {
                 if let Err(why) = service::validate_target(host, definition, &identity)
                     .and_then(|_| agent_execution::selected_account(&definition.agent))
                 {
-                    return Ok(AccountRoute::Refused(why));
+                    return Ok(Routed::to(AccountRoute::Refused(why)));
                 }
-                agent_execution::continuation::route(host, &definition.agent)
+                agent_execution::continuation::route(host, definition)
             })
             .unwrap_or_else(|error| {
                 tracing::debug!(%id, %error, "cannot tell whether an automation's account can take its work");
-                AccountRoute::Saved
+                Routed::to(AccountRoute::Saved)
             })
     }
 
@@ -637,7 +690,7 @@ impl Handle {
             }
         };
         if let Some(accepted) = claim.accepted {
-            let result = agent_execution::dispatch_accepted_in_directory(host, accepted, directory);
+            let result = dispatch_run(host, &claim.definition, accepted, directory);
             if result.is_err() {
                 self.settle_dispatch(
                     claim.firing.id,
@@ -801,6 +854,26 @@ impl Handle {
         })
     }
 
+    /// Shows a background run that waits for the person, unless it already
+    /// is. The observation that it waits does so at once, but a run that
+    /// waited before this daemon adopted it sends none, and a failed one
+    /// isn't repeated, so each wake that finds the run waiting asks again.
+    fn show_waiting_run(&self, host: &SharedHost, run: crate::model::RunId) {
+        let shown = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .show_waiting_automation_run(run);
+        match shown {
+            Ok(true) => agent_execution::announce(host, &self.0.registry),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, %run, "cannot show the automation run that waits for an answer");
+            }
+        }
+    }
+
     fn advance_notifications(&self, host: &SharedHost) -> Option<Duration> {
         let notifications = host.services().notifications();
         let notifications = notifications?;
@@ -909,8 +982,14 @@ impl Handle {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .reconcile_automation_run(run, now)?;
-                if let Some(firing) = reconciled.filter(|firing| firing.release_pending) {
-                    checking |= self.release_run(host, &firing, now)?;
+                match reconciled {
+                    Some(firing) if firing.release_pending => {
+                        checking |= self.release_run(host, &firing, now)?;
+                    }
+                    Some(firing) if firing.state == FiringState::Waiting => {
+                        self.show_waiting_run(host, run);
+                    }
+                    _ => {}
                 }
             } else if matches!(
                 firing.state,
@@ -965,7 +1044,7 @@ impl Handle {
                 } else {
                     previous
                 };
-                let route = self.route(host, automation.id);
+                let routed = self.route(host, automation.id);
                 let claim = self
                     .0
                     .registry
@@ -981,9 +1060,10 @@ impl Handle {
                         Some(plan.next),
                         false,
                         None,
-                        &route,
+                        &routed.route,
                         now,
                     )?;
+                routed.accepted(claim.accepted.as_ref());
                 checking |= claim.created
                     && claim.firing.state == FiringState::Prechecking
                     && claim.definition.precheck.is_some();
@@ -1146,15 +1226,16 @@ impl Handle {
         {
             return Ok(true);
         }
-        let route = self.route(host, firing.automation);
+        let routed = self.route(host, firing.automation);
         let retry = self
             .0
             .registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .retry_automation_start(firing.id, &route, now)?;
+            .retry_automation_start(firing.id, &routed.route, now)?;
         match retry {
             SlotRetry::Started(accepted) => {
+                routed.accepted(Some(&accepted));
                 self.dispatch(host, firing, *accepted, now)?;
                 Ok(false)
             }
@@ -1265,7 +1346,18 @@ impl Handle {
                 .fail_automation_start(firing.id, error, now, true)?;
             return Ok(None);
         }
-        Ok(Some(match agent_execution::start(host, &unsent.accepted) {
+        let mut accepted = unsent.accepted;
+        if let Some(moved) = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .rehome_automation_run(accepted.run.id)?
+        {
+            accepted.agent = moved;
+        }
+        let accepted = self.on_account_with_room(host, firing, accepted)?;
+        Ok(Some(match agent_execution::start(host, &accepted) {
             Ok(crate::agent_execution::Start::Queued { .. }) => {
                 self.0
                     .registry
@@ -1286,6 +1378,37 @@ impl Handle {
         }))
     }
 
+    /// `unsent` as it is to be tried again: what kept it from starting may be
+    /// its account, so it goes where a new run of its automation would, unless
+    /// its agent did something already. With no account free it starts where it
+    /// is, and waits there as any run its account stops.
+    fn on_account_with_room(
+        &self,
+        host: &SharedHost,
+        firing: &Firing,
+        unsent: crate::agent_execution::Accepted,
+    ) -> Result<crate::agent_execution::Accepted, String> {
+        let routed = self.route(host, firing.automation);
+        let AccountRoute::On(on) = &routed.route else {
+            return Ok(unsent);
+        };
+        if unsent.agent.spec.account.as_ref() == Some(&on.account)
+            || !agent_execution::has_no_process(host, &unsent.agent)?
+        {
+            return Ok(unsent);
+        }
+        let moved = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unsent_run_starts_on(firing.id, &unsent, on)?;
+        let accepted = moved.unwrap_or(unsent);
+        // The reservation ends here where the run stays.
+        routed.accepted(Some(&accepted));
+        Ok(accepted)
+    }
+
     /// Launches a run accepted some time after its firing was claimed, once
     /// its target is confirmed to be the one that was saved.
     fn dispatch(
@@ -1304,7 +1427,7 @@ impl Handle {
         match service::validate_target(host, &automation.definition, &identity) {
             Ok((directory, _)) => self.settle_dispatch(
                 firing.id,
-                agent_execution::dispatch_accepted_in_directory(host, accepted, directory),
+                dispatch_run(host, &automation.definition, accepted, directory),
                 now,
             ),
             Err(error) => {
@@ -1367,13 +1490,16 @@ impl Handle {
         };
         // One answering prompts only reads, so a run of it that lost its
         // provider leaves nothing to look into. Its agent is closed, and the
-        // next prompt starts a new conversation.
-        let replaces = detail.definition.when.answers_prompts()
-            && match run.state {
-                crate::agent_execution::State::Interrupted => true,
-                crate::agent_execution::State::Failed => release == AutomationRelease::Reuse,
-                _ => false,
-            };
+        // next prompt starts a new conversation. One of the steward queue is
+        // closed too: its item says that it needs the person.
+        let when = &detail.definition.when;
+        let replaces = match run.state {
+            crate::agent_execution::State::Interrupted => when.outlives_interruption(),
+            crate::agent_execution::State::Failed => {
+                when.answers_prompts() && release == AutomationRelease::Reuse
+            }
+            _ => false,
+        };
         // Explicit user close is valid cleanup evidence even when the earlier
         // provider outcome was interrupted. It must never authorize a resend.
         let disposition = if agent.closed {
@@ -1423,8 +1549,7 @@ impl Handle {
             Ok(agent_execution::Reconciliation::UserOwned) => {
                 registry.block_automation_release(
                     firing.id,
-                    "Interactive work now owns this agent. Close it before scheduling more runs."
-                        .into(),
+                    "You took over this chat. End it, then enable the automation again.".into(),
                     now,
                 )?;
                 return Ok(false);
@@ -1451,7 +1576,7 @@ impl Handle {
             Err(error) => {
                 registry.block_automation_release(
                     firing.id,
-                    format!("The run ended, but its session could not be released: {error}"),
+                    format!("The run ended, but its chat could not be closed. End the chat, then enable the automation again. {error}"),
                     now,
                 )?;
                 Ok(false)
@@ -1489,8 +1614,9 @@ impl Handle {
                 return Ok(true);
             }
             Ok(Status::Complete(outcome)) => {
-                let route = self.route(host, firing.automation);
-                let accepted = self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).finish_automation_precheck_routed(firing.id, outcome, &route, now)?;
+                let routed = self.route(host, firing.automation);
+                let accepted = self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).finish_automation_precheck_routed(firing.id, outcome, &routed.route, now)?;
+                routed.accepted(accepted.as_ref());
                 if let Some(accepted) = accepted {
                     self.dispatch(host, firing, accepted, now)?;
                 }

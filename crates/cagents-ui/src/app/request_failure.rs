@@ -12,8 +12,6 @@ pub(super) enum Activity {
     ViewLifecycle,
     /// Running an automation now, or cancelling its run.
     RunAutomations,
-    /// Reading the agents and their sessions for the Agents pane.
-    ViewAgents,
     ViewWork,
     PinWork,
     MergePullRequest,
@@ -21,6 +19,8 @@ pub(super) enum Activity {
     /// Sending feedback, dismissing, promoting, or opening a candidate's
     /// channel.
     ChangeCandidates,
+    /// Marking work for the steward queue, moving it there or taking it off.
+    ChangeStewardQueue,
     /// Taking over or returning an agent's browser page, or opening its
     /// page's popup beside it.
     ControlBrowser,
@@ -83,12 +83,12 @@ impl Activity {
             Self::DecideApproval => "approve or decline automation requests",
             Self::ViewLifecycle => "view this automation's history",
             Self::RunAutomations => "run or cancel automations",
-            Self::ViewAgents => "view agents",
             Self::ViewWork => "view Work",
             Self::PinWork => "change Work",
             Self::MergePullRequest => "merge this pull request",
             Self::ViewCandidates => "view candidates",
             Self::ChangeCandidates => "change candidates",
+            Self::ChangeStewardQueue => "change the steward queue",
             Self::ControlBrowser => "control agents' browser pages",
             Self::RemoveAgentNames => "remove the agent's name",
             Self::MoveChat => "continue this chat on another account",
@@ -482,10 +482,10 @@ mod tests {
         assert_eq!(failure.message, "Couldn't change automations.");
         assert!(failure.details.as_deref().unwrap().contains(store));
         assert_eq!(failure.to_string(), "Couldn't change automations.");
-        let text = message(error(), Activity::ViewAgents, false);
+        let text = message(error(), Activity::ViewCandidates, false);
         assert_eq!(
             crate::design::failure_parts(&text),
-            ("Couldn't view agents.", Some(store))
+            ("Couldn't view candidates.", Some(store))
         );
     }
 

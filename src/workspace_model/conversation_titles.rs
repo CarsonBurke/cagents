@@ -2,8 +2,8 @@
 //! nothing else does.
 //!
 //! A chat has one title, which [`ChatNames`] picks for every place that shows
-//! it: its tab, the sidebar, Resume, notifications, the Agents page, the
-//! `cagents` listings and the phone. The first of these it has:
+//! it: its tab, the sidebar, Resume, notifications, the `cagents` listings and
+//! the phone. The first of these it has:
 //!
 //! 1. the name the person gave its pane, else the name an agent gave it;
 //! 2. the name the person gave the channel, for the channel's first chat;
@@ -1373,6 +1373,11 @@ Review irrelevant expanded context";
         }
         assert_eq!(
             channel_title_from_prompt("[Image 206] Please fix the spacing [Image 207]").as_deref(),
+            Some("Fix the spacing")
+        );
+        // As the new-chat box names its pictures.
+        assert_eq!(
+            channel_title_from_prompt("[Image 1] [Image 2]\nPlease fix the spacing").as_deref(),
             Some("Fix the spacing")
         );
         assert_eq!(

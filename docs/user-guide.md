@@ -1,6 +1,6 @@
 # User guide
 
-- [Workspace](#workspace)
+- [Projects, channels and panes](#projects-channels-and-panes)
 - [Navigation](#navigation)
 - [Inspector and source control](#inspector-and-source-control)
 - [Pull request review](#pull-request-review)
@@ -33,7 +33,7 @@ Launch **cagents** from the application menu, or run `cagents ui`. If you have
 just installed it, [Getting started](getting-started.md) goes from an empty
 window to a first finished piece of work.
 
-Until a project is open, the workspace has the two steps to a first
+Until a project is open, the window has the two steps to a first
 conversation: **Open folder…**, and the agents with how each stands. An agent
 is **Ready** only once its CLI has confirmed a sign-in recently. Otherwise its
 row has what gets it there: **Sign in**, **Check again**, or **How to
@@ -42,7 +42,7 @@ Opening a folder with an agent ready starts a conversation in it; without one,
 the conversation opens as soon as an agent is. The latest saved conversations
 are listed there too, if there are any.
 
-## Workspace
+## Projects, channels and panes
 
 ### Open a project or folder
 
@@ -73,7 +73,7 @@ are listed there too, if there are any.
   opens an editor pane on the worktree a new terminal would start in (with a
   single project and no channel open, its main checkout), with its inspector
   showing **Files** to pick one from. **New editor** is also in
-  the command palette, and on the empty workspace of a worktree.
+  the command palette, and on a worktree with nothing open.
 - **Clone focused pane** (`Ctrl+Shift+D`) opens another pane of the same kind:
   terminals launch a separate process, native chats start a separate
   conversation, and browser and repository panes open at the same location.
@@ -95,6 +95,10 @@ are listed there too, if there are any.
   to a channel there with its message, model and permissions; **Open
   folder…** adds a project and moves the chat to it. Choosing a device opens the
   chat in [that device's window](devices.md#starting-a-chat-on-another-device).
+- **Quick chat** (`Ctrl+Shift+A`) opens the composer of a new chat over what
+  you are doing, with the picture on the clipboard already in it. **Enter**
+  starts the chat in the sidebar and puts you back where you were; **Escape**
+  closes it and keeps what you wrote.
 
 ### Move and reorder panes
 
@@ -152,20 +156,21 @@ last column.
 | --- | --- | --- |
 | Open a project folder | `Ctrl+Shift+O` | `Cmd+O` |
 | New chat | `Ctrl+T` or `Ctrl+Shift+N` | `Cmd+T` or `Cmd+Shift+N` |
+| Quick chat: write to a new agent from anywhere | `Ctrl+Shift+A` | `Cmd+Shift+A` |
 | New terminal | `Ctrl+Shift+T` | `Cmd+Shift+T` |
 | New channel | `Ctrl+Shift+G` | `Cmd+Shift+G` |
 | New editor | Unbound | Unbound |
 | Clone focused pane | `Ctrl+Shift+D` | `Cmd+Shift+D` |
-| Close focused pane | `Ctrl+W` | `Cmd+W` |
+| Close focused pane | `Ctrl+W` or `Ctrl+Shift+W` | `Cmd+W` |
 | Reopen closed pane | `Ctrl+Shift+Z` | `Cmd+Shift+Z` |
 | End chat | Unbound | Unbound |
 | Rename focused pane | `F2` | `F2` |
 | Command palette | `Ctrl+Shift+P` | `Cmd+Shift+P` |
 | Run a saved command (outside a terminal, which keeps `Ctrl+P` for shell history) | `Ctrl+P` | `Cmd+P` |
-| Find in the focused pane | `Ctrl+F` | `Cmd+F` |
+| Find in the focused pane | `Ctrl+F` (in a terminal, `Ctrl+Shift+F`) | `Cmd+F` |
 | Copy / paste in a terminal | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `Cmd+C` / `Cmd+V` |
 | Bigger / smaller / normal text in an editor or terminal | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `Cmd+=` / `Cmd+-` / `Cmd+0` |
-| Search projects | `Ctrl+Shift+F` | `Cmd+Shift+F` |
+| Search projects | `Ctrl+Shift+F` (outside a terminal) | `Cmd+Shift+F` |
 | Choose the chat's account | `Ctrl+E` | `Cmd+E` |
 | Choose the chat's model | `Ctrl+M` | `Cmd+Shift+M` |
 | Choose the chat's permissions | `Ctrl+O` | `Cmd+Shift+O` |
@@ -176,7 +181,7 @@ last column.
 | Move pane left / right | `Alt+Shift+Left` / `Alt+Shift+Right` | `Cmd+Option+Shift+Left` / `Cmd+Option+Shift+Right` |
 | Cycle pane width | `Alt+W` | `Cmd+Option+R` |
 | Fit panes to window | `Alt+Shift+W` | `Cmd+Option+Shift+R` |
-| Previous / next workspace | `Alt+Shift+Tab` / `Alt+Tab`, or `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` | `Option+Shift+Tab` / `Option+Tab`, or `Cmd+Option+PageUp` / `Cmd+Option+PageDown` |
+| Previous / next channel or worktree | `Alt+Shift+Tab` / `Alt+Tab`, or `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` | `Option+Shift+Tab` / `Option+Tab`, or `Cmd+Option+PageUp` / `Cmd+Option+PageDown` |
 | Show or hide Projects | `Ctrl+Shift+B` | `Cmd+Shift+B` |
 | Show or hide the inspector | `Alt+I` | `Cmd+Option+I` |
 | Show or hide every pane's inspector (also the inspectors button at the top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
@@ -217,17 +222,21 @@ first result. Account
 selection is available before starting a conversation; provider capabilities
 determine which models and permissions are available.
 
-- Workspace shortcuts work while a terminal has focus: **Ctrl+W** closes
-  its tab, **Alt+Q** and **Alt+R** move to the previous and next pane,
-  **Alt+W** cycles its width, **Alt+I** toggles its inspector, and **Ctrl+T**
-  creates a native thread tab. These chords are withheld from the terminal
-  program. Other shell keys reach the program unless you bind them to
-  workspace actions.
-  **Ctrl+F** finds in the focused terminal,
-  chat transcript, editor or web page, in settings, and on a board. The
+- While a terminal has focus, the keys that shells and terminal programs use
+  too go to the program in it: **Ctrl+W**, **Ctrl+F**, **Ctrl+T**, **F2**,
+  **Alt+R** and **Alt+1** through **Alt+9** (on a Mac, only **F2**). Use
+  **Ctrl+Shift+W** to close the terminal, **Ctrl+Shift+F** to find in it,
+  **Ctrl+Shift+N** for a new chat and **Ctrl+PageUp** / **Ctrl+PageDown** to
+  change panes. To search projects from there, use the command palette.
+- To have those keys act in cagents instead, turn off **Settings → Keyboard →
+  Terminals keep the keys shells use**. A shortcut you changed always acts in
+  cagents.
+- All other shortcuts act in a terminal too, such as **Alt+Q** for the previous
+  pane, **Alt+W** for its width and **Alt+I** for its inspector.
+- **Ctrl+F** finds in the focused chat transcript, editor or web page, in
+  settings, and on a board. In any other pane, and in a text field in the
+  sidebar or an inspector, it searches projects. The
   review chords act in pull request and local diff panes.
-  `Ctrl+PageUp`/`Ctrl+PageDown` and configured `Ctrl+Shift` letters
-  also belong to the workspace.
 - Settings from an older version move to the current defaults wherever they
   still hold an old default; shortcuts you changed are kept. See
   [Upgrading older settings files](configuration.md#upgrading-older-settings-files).
@@ -251,13 +260,13 @@ determine which models and permissions are available.
 ### Command palette
 
 - Use the command palette to search actions, pages of Settings, saved commands,
-  panes, channels and workspaces. What matches best comes first, and of results
+  panes, channels and worktrees. What matches best comes first, and of results
   that match alike, a command comes before a page of Settings, an open pane and
-  a channel or workspace, in that order: `commit` goes to the commit message,
+  a channel or worktree, in that order: `commit` goes to the commit message,
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
   nothing now is left out. Start the search with `>` for actions only, `/` for saved
-  commands, `@` for panes, or `#` for workspaces. **Up** and **Down**, or
+  commands, `@` for panes, or `#` for channels and worktrees. **Up** and **Down**, or
   **Tab** and **Shift+Tab**, move the highlight while you keep typing;
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
   highlighted saved command.
@@ -285,7 +294,7 @@ determine which models and permissions are available.
 ### Focus and the mouse
 
 - Mouse-wheel and trackpad scrolling stay inside pane content; they do not pan
-  the workspace strip.
+  the row of panes.
 - **Pointing at a pane selects it** is on by default: moving the pointer into a pane
   focuses it at once, without scrolling, and puts the keyboard in its message
   input, terminal or editor. An open chat menu or picker, dialog or palette
@@ -301,15 +310,15 @@ determine which models and permissions are available.
 
 ### Switch between projects, worktrees and channels
 
-- Hold **Alt+Tab** to switch workspace. Recently used worktrees and channels
+- Hold **Alt+Tab** to switch channel or worktree. Recently used worktrees and channels
   come first, then the rest in sidebar order; a quick tap goes back to the
   previous one. **Tab**, **Shift+Tab** and the arrow keys move the selection;
   **Home** and **End** choose the first and last row. Hover selects a row,
   and a click opens it. Release **Alt** or press **Enter** to open the
-  highlighted workspace; **Escape**, leaving the window, or releasing on the
-  workspace already open cancels. Keys pressed while the list is open go to it,
+  highlighted one; **Escape**, leaving the window, or releasing on the
+  one already open cancels. Keys pressed while the list is open go to it,
   not to the pane underneath, and previewing does not start panes in the
-  workspaces you pass. The 128 most recently visited workspaces survive restart.
+  ones you pass. The 128 most recently visited survive restart.
   If your desktop takes **Alt+Tab** itself, use **Ctrl+Alt+PageDown** / **Ctrl+Alt+PageUp**, or
   bind another chord in **Settings → Keyboard**.
 - Switching worktrees remembers each strip's scroll position and focused
@@ -577,13 +586,16 @@ Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines
 crediting an AI are left out; **Put back** adds them again. When something
 stands against it, choose **Merge anyway** as well. Commits that came after the
-page or row was read count as that too. The merge uses the way your repository
-offers first: a squash, a merge commit or a rebase.
+page or row was read count as that too. So does a change in the last ten minutes
+while GitHub lists no checks, because some may still start. After that, the
+question says "No checks". The merge uses the way your repository offers first: a
+squash, a merge commit or a rebase.
 
 The question reads the checks and reviews from GitHub as it opens, and again
 right before it merges. If they can't be read, it says so and merges nothing.
 When nothing stands against the merge, `Enter` merges and `Escape` cancels.
-Otherwise the keyboard starts on the way out.
+Otherwise, or when you pressed a key before GitHub answered, the keyboard starts
+on the way out.
 
 What you confirmed is what merges. If commits, a different base branch, a new
 failure or a new request for changes came in the meantime, nothing is merged and
@@ -629,9 +641,15 @@ Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choo
 
 Enter a branch name, a Linear issue ID such as
 `APP-42`, or an `https://linear.app/.../issue/APP-42/title-slug` URL. URLs use
-the issue ID and title slug without fetching Linear metadata. New worktrees go
-under `.worktrees/` in the repository by default; Settings accepts an absolute
-or repository-relative parent, and the creation dialog accepts an explicit
+the issue ID and title slug without fetching Linear metadata.
+
+The dialog says what it will create: a new branch and what that starts from, or
+a branch that exists already, here or on a remote. A base such as `main` means
+your local branch. If it is behind its remote copy, as last fetched, the dialog
+says by how many commits and offers the remote one.
+
+New worktrees go under `.worktrees/` in the repository by default; Settings
+accepts an absolute or repository-relative parent, and the creation dialog accepts an explicit
 destination. Creation adds a clone-local Git exclude rule when needed, leaving
 tracked `.gitignore` unchanged. Existing worktrees under `worktrees/` stay in
 place and are excluded on the next creation. An explicitly configured parent
@@ -653,14 +671,21 @@ Created commit, and a failure to release it is reported rather than hidden.
 
 `cagents linear` reads and updates tickets directly through Linear's GraphQL
 API, independently of the UI and daemon. It requires `curl` and a personal API
-key in `LINEAR_API_KEY`; create a key in Linear's **Security & access** settings
-with the permissions your workflow needs. Cagents never persists this key or
-puts it in command arguments. OAuth sign-in is not currently supported.
+key, which you create in Linear's **Security & access** settings with the
+permissions your workflow needs. OAuth sign-in is not currently supported.
 
-For multiple workspaces, provide `CAGENTS_LINEAR_API_KEY_WORK` and select it
-with `--workspace WORK`. Aliases contain ASCII letters, digits, and underscores,
-and are case insensitive. Each invocation selects one key; it does not search
-across all workspaces. Commands operate on the local machine's environment and
+`cagents linear key set` asks for the key, checks it with Linear and saves it in
+your desktop keyring, where every session finds it, also agents that the app
+starts without your shell's environment. It needs `secret-tool`
+(libsecret-tools). `cagents linear key remove` removes it. A key in
+`LINEAR_API_KEY` is used before a saved one. Cagents keeps the key nowhere else
+and never puts it in command arguments.
+
+For multiple workspaces, save each key under a name, with
+`cagents linear --workspace WORK key set` or in `CAGENTS_LINEAR_API_KEY_WORK`,
+and select it with `--workspace WORK`. Names contain ASCII letters, digits, and
+underscores, and are case insensitive. Each invocation selects one key; it does
+not search across all workspaces. Commands operate on the local machine's environment and
 checkout; `--device` is not supported for Linear.
 
 ### Read and search tickets
@@ -967,24 +992,6 @@ sessions did, and `forge_error` says why GitHub could not be asked. When GitHub
 never said which pull request it is, sessions that worked on it can be missing,
 which `holders_incomplete` marks.
 
-### A chat goes on when its agents finish
-
-A chat that started agents with cagents can end its turn and carries on by itself
-when they finish, fail or ask it something. You don't have to tell it. Ends that
-come close together come as one message from cagents, which also says how many
-agents haven't finished. This works after an update or a restart too, and uses
-your allowance as any turn does.
-
-A Codex chat goes on the same way when its own subagents or a command it left
-running end. Claude already does that by itself.
-
-A chat you stopped stays stopped until you write to it, press **Send now** or have
-it go on after a usage limit, and is then told what ended in the last seven days.
-One you closed stays closed, and opening it again just to read it sets nothing off:
-it too waits until you write. A chat whose last turn failed isn't told either, until
-you take it up again. While a chat asks you something, or a message of yours waits
-in it, the news waits as well. At a usage limit it comes once the chat can go on.
-
 ### Problems go back to the agent
 
 When a pull request you handed over conflicts with its base branch, fails a check
@@ -1145,11 +1152,11 @@ branch; hover its marks to see how much is not committed yet, or that GitHub is
 still checking for merge conflicts. Work nobody touched for as long as makes a
 card **Stale** waits behind one line at the end of the list.
 
-The same place says when the agent stopped partway through, such as "Cut off
-5 min ago", or is out of usage, and until when if the provider says. Press the
-mark at the row's agent to open its chat and carry on. If there is nothing left
-to do, select the row and press **Mark as done**, and it stops saying so. Usage
-limits show only for chats this window has loaded.
+The same place says when the agent stopped partway through, such as "Cut off 5
+min ago", or is out of usage, and until when if the provider says. Press the
+mark at the row's agent, or `C` on the row, to open its chat and carry on. If
+there is nothing left to do, select the row and press **Mark as done**, and it
+stops saying so. Usage limits show only for chats this window has loaded.
 
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
 its worktree when it has none. `Space` selects the row, holding `Shift` selects
@@ -1174,39 +1181,6 @@ under **Settings → Projects → Work**. The view, its button, links, palette
 entry and shortcut then go away, and the window stops checking the daemon for
 candidates. Agents can still file work with the `cagents` CLI, and it is there
 when you turn the setting back on.
-
-### Agents
-
-The Work pane's last view lists every chat and agent the daemon runs, one line
-each, so you can see what each is doing and which one needs you without opening
-any. The robot button in the view switch and the command palette's **Open
-Agents** open it.
-
-- **Needs you**: an agent asks a question or wants an approval or a plan
-  reviewed. The line is what it asks.
-- **Not finished**: it failed, ran out of usage or was cut off, and the line
-  says why.
-- **Working**: the line is what the agent last said, or what it waits for when
-  only a command it left in the background is still going.
-- **Done**: how its answer opens, what it left running or when it runs again,
-  and the pull request the work is in. A chat that went wrong is here once you
-  **Mark as done** in the sidebar. Answers
-  you haven't read are bold and always listed; past ten, the rest wait behind
-  one line at the end.
-
-An agent's helpers fold into its row, which counts them. One that needs you is
-listed by itself instead, naming the agent it helps. Marks are the
-[sidebar's](#see-which-agents-are-working-or-waiting), and a row's tooltip has what a narrow pane leaves
-out.
-
-`↑` and `↓` move through the list, `→` and `←` show and hide an agent's
-helpers, and `Enter` opens the agent. Typing searches names, projects and what
-the lines say; `Esc` clears it.
-
-The daemon keeps the last line each agent was asked and said, beside its other
-chat records on this computer, so the view reads the same after a restart. They
-go when you end the chat, or after 180 days for one that ended with its
-project, channel or worktree. An agent in a terminal shows its state and name only.
 
 ## Preparing a worktree (`.cagents/worktree.toml`)
 
@@ -1308,7 +1282,7 @@ finishes. Agents may read plans, but only you can remove a worktree.
 `cagents ui --window NAME` opens or activates a named durable window. Plain
 `cagents ui` activates the primary window.
 
-New windows copy the source workspace once, then keep their own selection, pane
+New windows copy the window they came from once, then keep their own selection, pane
 widths, inspector, and scroll positions. Terminal and native-chat sessions are
 owned by the daemon, so input and explicit process closure affect every window
 showing that session. Closing a window leaves its processes running.
@@ -1316,20 +1290,33 @@ showing that session. Closing a window leaves its processes running.
 ## Scheduled automations
 
 Open **Automations** from the clock button in the sidebar footer. Say what the
-agent should do, then when: every hour, day, weekday or week, or a cron
-expression. A time can be typed as `9`, `9:30`, `21:30` or `9:30 pm`. The
-timezone starts as the system's, and typing a city or region searches the known
-ones. The form shows when the schedule as entered runs next, in its timezone
-and, if that differs, in yours. Left empty, the name is made from how the
-instructions begin.
+agent should do, when, and in which project or worktree. It can start every
+hour, day, weekday or week, or on a cron expression. A time can be typed as `9`,
+`9:30`, `21:30` or `9:30 pm`. The timezone starts as the system's, and typing a
+city or region searches the known ones. The form shows when the schedule as
+entered runs next, in its timezone and, if that differs, in yours.
 
-Under **Where**, choose the project or worktree, the agent, its account, model
-and effort. The account starts as the one a new chat there would use, and
-follows the agent and project until you pick another. **Show more settings** has
-the permissions and a command to run first. New automations are paused. **Enable…** and **Run now…** show the
-exact saved launch settings before confirmation; changing those settings or the
-schedule pauses future runs until you confirm again. Renaming preserves the
-existing execution settings.
+**Show more settings** has the agent, its account, model, effort and
+permissions, the name, how runs are started and shown, and a command to run
+first. A saved automation's name is at the top of its form instead. Left empty,
+the name is made from how the instructions begin. These settings open by
+themselves when one of them was chosen or still has to be.
+
+The account starts as **Auto**: cagents picks each run's account by the usage
+each has left. Your default account, if you set one, comes first until it is out
+of usage or signed out. If an account is set for the project, every new chat
+uses that one. With **Continue in the same chat**, the chat that is already
+there keeps the account it is on.
+Choose an account to keep every run on it. An automation saved before Auto was
+offered works as it did: on your default account, a run may move to another
+while that one can't take it, and on any other account it waits. A line under
+the account says so where runs may move; choose Auto, or choose the account
+again to keep every run on it.
+
+New automations are paused. **Enable…** and **Run now…** show the exact saved
+launch settings before confirmation; changing those settings or the schedule
+pauses future runs until you confirm again. Renaming preserves the existing
+execution settings.
 
 ### Where an automation's runs appear
 
@@ -1350,6 +1337,16 @@ after the automation. Only where runs are shown is replaced: if the
 directory the automation works in is removed or replaced, it pauses for your
 review.
 
+A run kept in the background is shown in that channel once it waits for you, so
+its row has the usual mark and **Next decision** reaches it. Reading the chat and
+answering what it asks leave the conversation with the automation: the row goes
+when the run ends, or once you leave the chat if it is still in view then,
+and the next run continues the same conversation if the automation reuses one.
+Writing a message of your own in it, or opening the run from **Run history**,
+makes the conversation yours: it stays, and the next run starts a new one.
+Closing the tab while the run waits only puts the tab away, and the row stays.
+**End chat** ends the conversation.
+
 ### When runs start, wait or are skipped
 
 The daemon runs enabled schedules with every window closed. It must itself be
@@ -1358,6 +1355,13 @@ only the latest missed occurrence within 15 minutes and records older missed
 deadlines as skipped. Nonexistent local times during a clock change are skipped;
 repeated local minutes run once. Each automation has one active run, and an
 overlapping deadline is skipped rather than queued behind it.
+
+You get a notification on this computer when a scheduled run is skipped, whether
+cagents could not start it in time or the run before it hadn't finished. It opens
+the automation, whose history says which, and where **Run now** makes up for it.
+There is at most one a day for each automation; its history lists every skipped
+run. A precheck that says no is not a skipped run in this sense, and sends
+nothing.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory with a bounded timeout.
@@ -1393,20 +1397,29 @@ wherever it was stopped, and says what for:
 A run that could not start at all, with nothing sent to its agent, reads
 **Trying again** with the reason. It is tried again after 15 seconds, then after
 1, 5 and 15 minutes, and fails if none of those works. A run whose chat is
-busy with other work asks once a minute until it is free.
+busy with other work asks once a minute until it is free. So does a run refused
+before it was given an agent: it starts by itself once it can, or ends when you
+cancel it. If the same reason holds for a minute, you get one notification. A
+run that never could start, such as one whose instructions are too long, fails
+and pauses the automation, also with a notification.
 
 The automation's directory and account are checked before anything is created
 for a run. If the directory or the account is gone, the run fails without a new
 agent or channel, and the automation is paused until you fix it.
 
-A run moves to another account only where the automation is saved with your
-default one. An account chosen for the automation or its project is kept, and so
-is every account when you have no default. The next run starts on the saved
-account again. A run that was stopped continues in the same chat with a short
-prompt saying what happened; its own prompt is never sent twice. A stopped
-run holds no agent slot while it waits, so it may wait for one before it
-continues. All of this holds when the background service restarts in
+A run moves to another account only where the automation's account is **Auto**,
+or one saved before Auto was offered is on your default account, and its project
+has no account of its own. Any other automation that names an account waits for
+that one. If another account has room, a run yet to start says how to use it: press
+**Cancel run**, choose Auto, then press **Run now…**. A run's page says which account it went to and why. A run that was stopped continues in the
+same chat with a short prompt saying what happened; its own prompt is never sent
+twice. A stopped run holds no agent slot while it waits, so it may wait for one
+before it continues. All of this holds when the background service restarts in
 between.
+
+Pausing or resuming an automation ends a run of it that is waiting. A run you
+start with **Run now…** while the automation is paused still goes on after its
+wait, and the list and the run's page say so.
 
 ### Keep one conversation across runs
 
@@ -1416,7 +1429,7 @@ for the next occurrence. **Start over when idle for** limits how long: once that
 long has passed since its last run finished, cagents stops the idle conversation
 as it would a fresh one's, and the next run starts a new conversation, so earlier
 runs stop costing more with every turn and stop swaying later ones. The old
-conversation stays in run history, and in the workspace while its pane is open.
+conversation stays in run history, and in the window while its pane is open.
 **Never** keeps it for as long as it stays open. Changing it keeps the
 automation on. A ready provider still finishing ordinary work retains the run’s
 slot until verified idle. The schedule stays enabled, overlapping occurrences
@@ -1530,15 +1543,20 @@ To answer permission prompts (described below) instead of running on a
 schedule, replace `schedule` with
 `"permission_prompt": { "scope": "everywhere" }`, or `"project"` for the
 definition's own project only.
+`"steward_queue": { "scope": "project", "at_once": 1 }` starts it on the steward
+queue in the same way.
 
 `reasoning_effort` is optional: omit it, or use `null`, for the provider's
 default, or name a level the model offers, such as `"low"`. In the editor, the
 **Reasoning effort** picker lists the levels the chosen model advertises, as the
 chat composer does.
 
-An omitted account selection resolves once when the definition is saved and is
-then pinned in the saved definition. Review that account before enabling. Agent
-child capabilities cannot create or modify unattended schedules. A hosted
+An omitted or `null` `account` is **Auto**: each run's account is chosen as it
+starts. `cagents automation run` says which account a run went to and why. Name
+an account to keep every run on it. `cagents automation show` then lists
+`"account_chosen": true`. An automation saved before Auto was offered lacks it.
+Editing one leaves it so while the definition names the same account; add
+`"account_chosen": true` to keep every run there. Agent child capabilities cannot create or modify unattended schedules. A hosted
 conversation can inspect automations in its project and prepare an approval
 request:
 
@@ -1550,14 +1568,14 @@ The definition is saved separately from schedules. The request appears in the
 conversation that asked for it, between its transcript and composer (above the
 terminal, for an agent in a terminal), and the sidebar marks that conversation,
 its channel and its project as waiting for your approval, whichever project the
-window shows. A request whose conversation isn't open in the window heads the
-workspace while it shows that project. **Review request** opens **Approve scheduled work?** with the saved prompt,
+window shows. A request whose conversation isn't open appears at the top of
+the window while that project is shown. **Review request** opens **Approve scheduled work?** with the saved prompt,
 schedule and timezone, directory, channel, account, model, permissions, and any
 shell precheck. **Approve and enable** atomically creates the schedule and its
 approval receipt; **Decline** creates no schedule. The waiting conversation
 receives that decision without asking you to copy a terminal command.
 Defaults are resolved when preparing the request, and approval verifies the
-saved account, directory identity, and channel membership again. Reusing the
+account, where one is named, directory identity, and channel membership again. Reusing the
 same request ID returns the same definition and receipt; use a new ID for
 changed settings. After a wait ends, `cagents automation proposal UUID --wait`
 can resume reading that conversation's request. Neither approval nor inspection
@@ -1633,6 +1651,54 @@ for example because its account was removed, still counts as the merge's run:
 its history shows the failure. Like one that answers prompts, it can't be run by hand, and only you can
 set one up. One that covers every project runs in an open project and reaches
 other projects' worktrees by their paths.
+
+### Automations that work through the steward queue
+
+The steward queue holds branches and pull requests you marked for an agent to
+take further. Mark them in the Candidates list, on their page, on a pull
+request's page or with `cagents work steward add`, in one of two ways:
+**Steward**, which leaves merging to you, or **Steward and merge**. Marking
+starts nothing by itself: an automation of yours does, once you choose **When
+the steward queue has items** under **Starts** in its editor and turn it on.
+
+Each run takes one item, in the order you queued them, and works in that item's
+worktree. What stewarding means is up to your prompt, which is sent as you wrote
+it. cagents adds nothing to it, and only fills in these:
+
+| In your prompt | In the run |
+| --- | --- |
+| `{worktree}` | The folder of the item's worktree |
+| `{branch}` | Its branch |
+| `{pull_request}` | The address of its pull request |
+| `{mode}` | `soft` or `merge` |
+
+One that an item has nothing for reads `none`, such as `{pull_request}` before
+one is opened. An item without a worktree is worked on in the automation's own
+folder, or for one of another project, in that project's main checkout. No two
+runs work in the same folder at a time.
+
+One item is taken at a time unless you raise **At once**, to at most 8. An
+automation for one project takes that project's items before one for every
+project does, and each run uses an account as the automation's other runs would.
+An item's row shows whether it is queued, running, finished, failed or needs you:
+because its run asks something, or was cut off and may have left work half done.
+A run that waits for your answer keeps its place, so with one **At once** the
+next item waits too. While an item waits you can move it or take it off the queue; while an agent works on
+it, stop its run first. The queue is kept when cagents restarts, and no item is
+given to two runs. An item whose pull request merged or closed before its turn is
+marked finished without a run. Finished items stay listed for 30 days.
+
+Turning the automation off, or changing it, leaves what waits in the queue. Like
+others that something starts, it can't be run by hand, and only you can set one
+up or change the queue.
+
+```sh
+cagents work steward                                # the queue, in order
+cagents work steward add fix/login 412              # branches, worktrees' paths or pull requests
+cagents work steward add fix/login --merge
+cagents work steward move fix/login --first         # or --last, or --before ITEM
+cagents work steward remove fix/login
+```
 
 ### Built-in automations
 
@@ -1730,13 +1796,14 @@ every key are documented in [Configuration](configuration.md).
 
 ### Account usage in the window
 
-The bar at the bottom of the window names the account that the agent in front
-runs on, with what is left of the limit that will stop it first and when that
-resets. Any other account you are using that is nearly out, out of usage or
-signed out follows it in the warning colour. While a file or a page is in
-front, the bar goes on naming the account of the last agent that was. Press it
-for every account, those running low first; pressing one shows each of its
-limits and offers **Use for new chats**.
+**Accounts**, in the bar at the bottom of the window, lists every account, those
+running low first; pressing one shows each of its limits and offers **Use for
+new chats**. The bar itself names an account you are using only while it is
+running low, out of usage or signed out, with what is left of the limit that
+will stop it first and when that resets. It leaves out an account that a chat in
+view already says is out of usage, and the address of the account in front where
+the composer above shows it and no other account of that agent is in view. To keep the figures of the agent in front in the bar, tick the limits
+you want in the account's details.
 
 Account usage keeps itself current, so the Accounts pane and the status bar's
 accounts menu have no refresh button. While one of them is on screen in the
@@ -1896,7 +1963,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   lines, and its **×** or Delete to take it off. Several can go in one message,
   and so can lines without a question. Nothing is sent until you send it, and
   the agent gets the lines in full. The sent message shows the same chips, which
-  open the same way.
+  open the same way. An opened quote's lines can be selected and copied, and
+  **Find in chat** opens the quote a match is in.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.
@@ -1940,8 +2008,8 @@ which provider CLIs the daemon finds; see
 
 ## Resume a saved conversation
 
-Choose **New tab → Resume chat**, **Resume chat** on an empty
-workspace, or the command of the same name in the command palette. Search by
+Choose **New tab → Resume chat**, **Resume chat** in an empty
+channel, or the command of the same name in the command palette. Search by
 conversation title, provider, project path, or account. Use the arrow keys and
 Enter, or click a conversation to open it.
 
@@ -2046,6 +2114,11 @@ on either. The same policy applies to system, linked and managed
 homes, including conversations started outside Cagents. A provider's own
 settings and actions still govern its files. A saved descriptor can identify a
 conversation after its provider history has gone, but cannot recreate it.
+
+For each chat, the daemon also keeps the last line the agent was asked and the
+last it said, beside its other chat records on this computer. They go when you
+end the chat, or after 180 days for one that ended with its project, channel or
+worktree. Nothing is kept this way for an agent in a terminal.
 
 Use **Resume chat** to inspect the saved conversations Cagents can
 identify. For a session available to `cagents transcript`, `--json --full
@@ -2624,7 +2697,7 @@ it, and provider session storage remains the source for resumed history.
 
 ### Find, copy and paste in a terminal
 
-- **Ctrl+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
+- **Ctrl+Shift+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
   navigate matches; the search controls can match case. The current match has
   a stronger highlight than the other matches.
 - Right-click for copy, paste, select all, clear scrollback and link actions.
@@ -2647,8 +2720,8 @@ it, and provider session storage remains the source for resumed history.
 
 ### Search a finished terminal
 
-Press Ctrl+F in a terminal to search its output, including scrollback. Completed
-terminals keep read-only search, scrolling, selection and copying without keeping
+Press Ctrl+F in a finished terminal to search its output, including scrollback.
+Finished terminals keep read-only search, scrolling, selection and copying without keeping
 their process alive. Completed history is bounded to 8 MiB per terminal, including
 text, cell coordinates, colors and links. If older rows exceed this limit, a
 notice identifies how many rows were omitted. Closing the terminal releases its
@@ -2675,7 +2748,7 @@ preserving the original line wrapping and column coordinates.
 - Closing an idle shell needs no confirmation. A foreground
   child, background job, or uncertain process state asks first, as **End chat**
   does for a running agent, with Close focused; Cancel or Escape keeps the pane. The close button and
-  `Ctrl+W` follow the same rule. The decision uses the process tree, not prompt
+  `Ctrl+Shift+W` follow the same rule. The decision uses the process tree, not prompt
   instrumentation, so a shell builtin with no child process closes without
   asking. **Don't ask again** turns confirmation off; Settings → Closing & restarting →
   **Closing a terminal that is running something** turns it back on.
@@ -2695,7 +2768,7 @@ preserving the original line wrapping and column coordinates.
 ### See which agents are working or waiting
 
 - A row's mark says the most pressing thing about the
-  agents in it, and tabs, the workspace switcher and the narrow sidebar use the
+  agents in it, and tabs, the **Alt+Tab** list and the narrow sidebar use the
   same marks:
   - A **filled yellow box**: an agent waits for you, with a question, an
     approval or a plan.

@@ -47,10 +47,6 @@ impl Unfinished {
             .filter(|chat| chat.provider == session.launch.provider)
     }
 
-    pub(in crate::app) fn settled(&self) -> &HashSet<TerminalId> {
-        &self.settled
-    }
-
     /// What the chat `card` shows left unfinished: itself, or an earlier
     /// session of its conversation. A terminal has only a disconnected console.
     pub(in crate::app) fn fact(&self, card: &CardState) -> Option<&Fact> {
@@ -129,9 +125,16 @@ impl Cagents {
     }
 
     /// Every open chat whose last run went wrong, and how, until it is
-    /// tried again, carries on or is marked as done.
+    /// tried again, carries on or is marked as done, and every one that
+    /// could not start.
     fn failures(&self) -> impl Iterator<Item = (CardId, sidebar::Failure)> {
         self.unfinished_cards()
+            .chain(
+                self.notification_ui
+                    .refused_starts
+                    .iter()
+                    .map(|(card, fact)| (*card, fact)),
+            )
             .filter_map(|(card, fact)| Some((card, sidebar::Failure::of(fact)?)))
     }
 
@@ -281,14 +284,51 @@ impl Cagents {
             })
     }
 
-    /// The open chats whose accounts have no usage left, by pane.
-    pub(in crate::app) fn limited_cards(&self) -> BTreeMap<CardId, Fact> {
+    /// Keeps the sidebar's marks for the chats that could not start and are
+    /// not on screen, where each says why itself. Whether they changed.
+    pub(in crate::app) fn note_refused_starts(&mut self) -> bool {
+        let refused: BTreeMap<_, _> = self
+            .cards
+            .keys()
+            .copied()
+            .filter(|card| self.workspace.visibility(*card) != Some(VisibilityClass::Visible))
+            .filter(|card| self.card_index(*card).is_some())
+            .filter_map(|card| {
+                let detail = self.refused_start_reason(card)?;
+                let fact = Fact {
+                    kind: sidebar::START_REFUSED.into(),
+                    words: "couldn’t start".into(),
+                    unfinished: true,
+                    at_ms: None,
+                    detail: Some(detail),
+                    pull_request: None,
+                };
+                Some((card, fact))
+            })
+            .collect();
+        if refused == self.notification_ui.refused_starts {
+            return false;
+        }
+        self.notification_ui.refused_starts = refused;
+        self.refresh_sidebar_channels();
+        true
+    }
+
+    /// What this window itself knows of its open chats, by pane: those whose
+    /// accounts have no usage left, and those that could not start.
+    pub(in crate::app) fn window_facts(&self) -> BTreeMap<CardId, Fact> {
         self.cards
             .iter()
             .filter_map(|(card, runtime)| match runtime {
                 CardRuntime::Chat(runtime) => Some((*card, runtime.limit_fact()?)),
                 _ => None,
             })
+            .chain(
+                self.notification_ui
+                    .refused_starts
+                    .iter()
+                    .map(|(card, fact)| (*card, fact.clone())),
+            )
             .collect()
     }
 

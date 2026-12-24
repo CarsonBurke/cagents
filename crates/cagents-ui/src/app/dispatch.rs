@@ -190,9 +190,12 @@ impl Cagents {
                 None => return ControlFlow::Break(Task::none()),
             }
         }
-        // A press on a pane beneath the palette focuses neither the pane
-        // nor a control in it: the palette keeps the keyboard.
-        if matches!(message, Message::PaneWidgetFocused(_)) && self.window_overlay_open() {
+        // A press on a pane beneath the palette or the message box focuses
+        // neither the pane nor a control in it: what is over it keeps the
+        // keyboard.
+        if matches!(message, Message::PaneWidgetFocused(_))
+            && (self.window_overlay_open() || self.quick_chat.is_shown())
+        {
             return ControlFlow::Break(Task::none());
         }
         if self.modal_is_open() && user_workspace_message_blocked_while_modal(&message) {
@@ -359,6 +362,12 @@ impl Cagents {
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),
             Message::Start(action) => self.update_start(action),
+            Message::QuickChat(action) => {
+                if action.stays_in_box() {
+                    projection = self.palette_projection();
+                }
+                self.update_quick_chat(action)
+            }
             Message::Palette(action) => {
                 // Opening, closing, dismissing, switching modes, recording,
                 // typing a query, or scrolling updates only `self.palette`
@@ -390,6 +399,7 @@ impl Cagents {
                     command,
                     workspace_widget::GlobalShortcut::CommandPalette
                         | workspace_widget::GlobalShortcut::RunSavedCommand
+                        | workspace_widget::GlobalShortcut::QuickChat
                 ) && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
@@ -2426,11 +2436,28 @@ impl Cagents {
                 if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.edit(WorktreeField::Branch, value);
                 }
-                Task::none()
+                self.compare_worktree_base()
             }
             Message::WorktreeBaseChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.edit(WorktreeField::Base, value);
+                }
+                self.compare_worktree_base()
+            }
+            Message::UseWorktreeBase(base) => {
+                if let Some(dialog) = &mut self.dialogs.worktree {
+                    dialog.use_base(base);
+                }
+                self.compare_worktree_base()
+            }
+            Message::WorktreeRefsLoaded {
+                project_id,
+                repository,
+                result,
+            } => self.finish_worktree_refs_load(project_id, &repository, result),
+            Message::WorktreeBaseCompared { copy, counts } => {
+                if let Some(dialog) = &mut self.dialogs.worktree {
+                    dialog.compared.insert(*copy, counts);
                 }
                 Task::none()
             }
@@ -2904,6 +2931,7 @@ impl Cagents {
             Message::SidebarSelection(action) => self.update_sidebar_selection(action),
             Message::CandidatesSelection(action) => self.update_candidates_selection(action),
             Message::MergePullRequest(action) => self.update_merge_pull_request(action),
+            Message::Steward(action) => self.update_steward_ui(action),
             Message::BranchUi(action) => self.update_branch_ui(action),
             Message::AccountUi(action) => {
                 let task = self.update_account_ui(action);
@@ -2942,6 +2970,15 @@ impl Cagents {
                 }
             }
             Message::AutomationPaneOpened(opened) => self.automation_pane_opened(opened),
+            Message::AutomationPaneSeen {
+                card,
+                registry,
+                kept,
+            } => {
+                self.automation_pane_seen(card, registry, kept);
+                Task::none()
+            }
+            Message::AutomationPaneLeft => self.reconcile_shared_views(),
             Message::AutomationPaneHoverReady(card) => {
                 if !self.card_holds_keyboard(card) {
                     return Task::none();
@@ -2956,7 +2993,7 @@ impl Cagents {
                 result,
                 receipt_source,
                 open_from,
-            } => self.apply_automation_ui(
+            } => self.automation_received(
                 crate::automation_ui::Action::Received { sequence, result },
                 receipt_source,
                 open_from,
@@ -2964,7 +3001,6 @@ impl Cagents {
             Message::WorkUi(action) => self.update_work_ui(action),
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),
-            Message::AgentsUi(action) => self.update_agents_ui(action),
             Message::DecisionInbox(way) => self.open_agent_beside(way),
             Message::GitUi(git_ui::Action::Changed) => {
                 // Untracked paths alone only owe the Changes panel a read.
@@ -3506,7 +3542,7 @@ impl Cagents {
         self.settle_notice_row();
         // A canonical save can arrive before the retry reply. Restore input
         // after either path retires the focused Retry save control.
-        let task = Task::batch([task, self.refocus_saved_terminal()]);
+        let task = Task::batch([task, self.refocus_saved_terminal(), self.open_awaited_agent()]);
         self.sync_notice_countdown();
         // Before `reconcile_notice_popup`, which owns the case of the notices
         // being open when their last entry goes.
@@ -3617,6 +3653,7 @@ impl Cagents {
         let sign_ins = projection_stage!("sign_ins", self.sync_sign_ins());
         let sign_in_return = self.settle_sign_in_return();
         let settled_sign_ins = self.tidy_settled_sign_ins();
+        projection_stage!("automation_accounts", self.sync_automation_accounts());
         let start_page = projection_stage!("start_page", self.sync_start_page());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.

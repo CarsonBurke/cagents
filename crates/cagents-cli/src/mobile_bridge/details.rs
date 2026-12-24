@@ -344,11 +344,13 @@ struct ImageTransfer {
     next: usize,
 }
 
-/// What a held image was read from: a stored image's receipt, or a file.
+/// What a held image was read from: a stored image's receipt, a file, or a
+/// commit of the conversation's repository.
 #[derive(PartialEq, Eq)]
 enum ImageOrigin {
     Receipt(Uuid),
     File(PathBuf),
+    Committed(cagents::chat_pictures::CommittedPicture),
 }
 
 pub fn read(
@@ -463,7 +465,7 @@ fn changed_file<'a>(
 
 impl Scope {
     /// The next page of the image held from `source`, or its first: a stored
-    /// image is read here, and a file by the daemon.
+    /// image or a committed one is read here, and a file by the daemon.
     fn image_page(
         &self,
         source: pictures::Source<'_>,
@@ -473,6 +475,7 @@ impl Scope {
         let origin = match &source {
             pictures::Source::Stored(reference) => ImageOrigin::Receipt(reference.id),
             pictures::Source::File(path) => ImageOrigin::File(path.clone()),
+            pictures::Source::Committed(picture) => ImageOrigin::Committed(picture.clone()),
         };
         let mut held = self.shared.image.lock().unwrap();
         match cursor {
@@ -494,6 +497,14 @@ impl Scope {
                         path,
                         binding,
                     })),
+                    pictures::Source::Committed(picture) => {
+                        let bytes = picture
+                            .read(&self.directory, api::MAX_DOWNLOAD_IMAGE_BYTES)
+                            .ok()
+                            .filter(|bytes| pictures::is_picture(bytes))
+                            .ok_or_else(unreadable_picture)?;
+                        Ok(Page::Local(self.first_page(origin, bytes, binding)))
+                    }
                 }
             }
             Some(Continuation::Image { transfer, offset }) => {

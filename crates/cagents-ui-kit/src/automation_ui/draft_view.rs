@@ -46,70 +46,26 @@ impl Draft {
         busy: bool,
         models: &'a Models,
         turned_off: &BTreeSet<Provider>,
+        steward_queue: bool,
         error: Option<&'a str>,
         width: f32,
     ) -> Element<'a, Action> {
-        let offered = self.offered_providers(turned_off);
-        let provider_accounts = self
-            .accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, account)| account.provider == provider(self.provider))
-            .collect::<Vec<_>>();
-        let mut work = widget::column::with_children(vec![
-            crate::ui_controls::field::editor("What the agent should do", &self.prompt)
-                .id(draft_editor_focus_id())
-                .on_action(Action::Prompt)
-                .on_cursor(Action::PromptCursor)
-                .height(220)
-                .into(),
-        ])
-        .spacing(space::S)
-        .width(Length::Fill);
-        let suggested = self.suggested_name();
-        let unnamed = self.name.trim().is_empty() && !suggested.is_empty();
-        work = work.push(input("Name", suggested, &self.name, Field::Name));
-        if unnamed {
-            work = work.push(crate::design::caption("Leave empty to use this name."));
-        }
-        let place = widget::column::with_children(vec![
-            crate::design::caption("Project or worktree").into(),
-            crate::ui_controls::field::select(self.targets.as_slice(), self.target, Action::Target)
-                .name("Project or worktree")
-                .into(),
-            crate::design::caption("Agent").into(),
-            crate::ui_controls::field::select(
-                offered
-                    .iter()
-                    .map(|index| AUTOMATION_PROVIDERS[*index].label())
-                    .collect::<Vec<_>>(),
-                offered.iter().position(|index| *index == self.provider),
-                move |choice| Action::Provider(offered[choice]),
-            )
-            .name("Agent")
-            .into(),
-            crate::design::caption("Account").into(),
-            crate::ui_controls::field::select(
-                provider_accounts
-                    .iter()
-                    .map(|(_, account)| account.label.clone())
-                    .collect::<Vec<_>>(),
-                provider_accounts
-                    .iter()
-                    .position(|(index, _)| Some(*index) == self.account),
-                Action::Account,
-            )
-            .name("Account")
-            .into(),
-            self.model_picker(models),
-            self.effort_picker(models),
-        ])
-        .spacing(space::S)
-        .width(Length::Fill);
+        let what = crate::ui_controls::field::editor("What the agent should do", &self.prompt)
+            .id(draft_editor_focus_id())
+            .on_action(Action::Prompt)
+            .on_cursor(Action::PromptCursor)
+            .height(120)
+            .into();
+        // One saved on it still shows what starts it without the queue.
+        let triggers = if steward_queue || self.stewards() {
+            TRIGGERS.len()
+        } else {
+            STEWARD_QUEUE
+        };
         let mut schedule = widget::column::with_children(vec![
             crate::design::caption("Starts").into(),
             crate::ui_controls::field::select(
-                TRIGGERS.to_vec(),
+                TRIGGERS[..triggers].to_vec(),
                 Some(self.trigger),
                 Action::Trigger,
             )
@@ -132,6 +88,29 @@ impl Draft {
                 .push(crate::design::caption(
                     "Runs once for each merged pull request that came from a worktree, unless its branch has moved since. The agent is told which pull request and worktree. With no window open, a run can start up to ten minutes after the merge.",
                 ));
+        } else if self.stewards() {
+            schedule = schedule
+                .push(crate::design::caption("Which items"))
+                .push(
+                    crate::ui_controls::field::select(
+                        SCOPES.iter().map(|scope| scope.label()).collect::<Vec<_>>(),
+                        SCOPES.iter().position(|scope| *scope == self.scope),
+                        Action::Scope,
+                    )
+                    .name("Which items"),
+                )
+                .push(crate::design::caption("At once"))
+                .push(
+                    crate::ui_controls::field::select(
+                        (1..=MAX_AT_ONCE)
+                            .map(|count| count.to_string())
+                            .collect::<Vec<_>>(),
+                        (1..=MAX_AT_ONCE).position(|count| count == self.at_once),
+                        Action::AtOnce,
+                    )
+                    .name("At once"),
+                )
+                .push(crate::design::caption(steward_hint(&self.prompt.text())));
         } else if self.answers_prompts() {
             schedule = schedule
                 .push(crate::design::caption("Which requests"))
@@ -172,75 +151,10 @@ impl Draft {
             });
             schedule = schedule.push(self.timezone_picker()).push(self.next_run());
         }
-        let mut runs = widget::column::with_capacity(6)
-            .spacing(space::S)
-            .width(Length::Fill)
-            .push(crate::design::horizontal_rule());
-        let (same, otherwise) = match self.surface {
-            Surface::Chat => (
-                "Continue in the same chat",
-                "Otherwise each run starts a new chat. If you take over the chat, the next run starts a new one too.",
-            ),
-            Surface::Terminal => (
-                "Continue in the same terminal",
-                "Otherwise each run starts a new terminal. Runs don't continue in an agent you have taken over.",
-            ),
-        };
-        runs = runs
-            .push(
-                crate::ui_controls::field::checkbox(self.reuse)
-                    .label(same)
-                    .on_toggle(Action::Reuse),
-            )
-            .push(crate::design::caption(otherwise));
-        if self.reuse {
-            let times = self.reuse_times();
-            let chosen = times.iter().position(|time| *time == self.reuse_minutes);
-            runs = runs
-                .push(crate::design::caption("Start over when idle for"))
-                .push(
-                    crate::ui_controls::field::select(
-                        times.into_iter().map(reuse_time_label).collect::<Vec<_>>(),
-                        chosen,
-                        Action::ReuseTime,
-                    )
-                    .name("Start over when idle for"),
-                );
-        }
-        runs = runs
-            .push(
-                crate::ui_controls::field::checkbox(self.visibility == Visibility::Headfull)
-                    .label("Show each run in the window")
-                    .on_toggle(Action::ShowAgent),
-            )
-            .push(crate::design::caption(
-                "When off, you can still open its runs from Run history.",
-            ));
-        let work = form_section("What", "What the agent should do on each run", work.into());
-        let schedule = form_section("When", "What starts a run", schedule.into());
-        let place = form_section(
-            "Where",
-            "Its project, agent and account",
-            place.push(runs).into(),
-        );
-        // What and when read first; where has working choices already.
-        let layout: Element<'a, Action> = if width >= 820.0 {
-            widget::row::with_children(vec![
-                widget::column::with_children(vec![work, schedule])
-                    .spacing(space::L)
-                    .width(Length::FillPortion(3))
-                    .into(),
-                widget::container(place)
-                    .width(Length::FillPortion(2))
-                    .into(),
-            ])
-            .spacing(space::L)
-            .into()
-        } else {
-            widget::column::with_children(vec![work, schedule, place])
-                .spacing(space::L)
-                .into()
-        };
+        let place =
+            crate::ui_controls::field::select(self.targets.as_slice(), self.target, Action::Target)
+                .name("Project or worktree")
+                .into();
         let mut heading = vec![
             crate::design::heading(if self.base.is_some() {
                 "Edit automation"
@@ -263,7 +177,33 @@ impl Draft {
             widget::column::with_children(heading)
                 .spacing(space::XXS)
                 .into(),
-            layout,
+        ])
+        .spacing(space::L)
+        .width(Length::Fill);
+        // A saved automation is often edited to rename it; a new one is
+        // named from its instructions.
+        if self.base.is_some() {
+            fields = fields.push(self.name_field());
+        }
+        let when = form_section("When", "", schedule.into());
+        let place = form_section("Where", "", place);
+        let when_and_where: Element<'a, Action> = if width >= 820.0 {
+            widget::row::with_children(vec![
+                widget::container(when).width(Length::FillPortion(3)).into(),
+                widget::container(place)
+                    .width(Length::FillPortion(2))
+                    .into(),
+            ])
+            .spacing(space::L)
+            .into()
+        } else {
+            widget::column::with_children(vec![when, place])
+                .spacing(space::L)
+                .into()
+        };
+        fields = fields.extend([
+            form_section("What the agent should do", "", what),
+            when_and_where,
             crate::ui_controls::button::disclosure(
                 "Show more settings",
                 "Hide more settings",
@@ -271,75 +211,15 @@ impl Draft {
             )
             .on_press(Action::ToggleAdvanced)
             .into(),
-        ])
-        .spacing(space::L)
-        .width(Length::Fill);
-        if self.advanced && self.answers_prompts() {
-            // Its agent reads conversation anyone could have put words in, so
-            // it never writes or stops to ask, and a precheck would only keep
-            // the prompt waiting.
-            fields = fields.push(form_section(
-                "Permissions",
-                "Fixed for an automation that answers permission requests",
-                crate::design::caption(
-                    match crate::automations::prompts::read_only_mode(provider(self.provider)) {
-                        Some(mode) => format!(
-                            "It runs in {}'s {mode} mode. It reads what other agents wrote, so it can't change files or ask for more.",
-                            provider(self.provider).label()
-                        ),
-                        None => format!(
-                            "{} can't answer permission requests, because it has no mode that only reads.",
-                            provider(self.provider).label()
-                        ),
-                    },
-                )
-                .into(),
-            ));
-        } else if self.advanced {
-            let mut advanced = widget::column::with_children(vec![
-                input(
-                    "Permissions",
-                    "The agent's default",
-                    &self.permission,
-                    Field::Permission,
-                ),
-                crate::design::caption(format!(
-                    "The name of one of {}'s permissions.",
-                    provider(self.provider).label()
+        ]);
+        if self.advanced {
+            fields = fields
+                .push(form_section(
+                    "Agent",
+                    "",
+                    self.agent_settings(models, turned_off),
                 ))
-                .into(),
-            ])
-            .spacing(space::S);
-            advanced = advanced
-                    .push(crate::design::horizontal_rule())
-                    .push(
-                        crate::ui_controls::field::checkbox(self.precheck)
-                            .label("Run a command first")
-                            .on_toggle(Action::Precheck),
-                    )
-                    .push(crate::design::caption(
-                        "If the command fails, the agent isn't started. It runs in the project or worktree.",
-                    ));
-            if self.precheck {
-                advanced = advanced
-                    .push(
-                        crate::ui_controls::field::editor("Command to run first", &self.shell)
-                            .on_action(Action::Shell)
-                            .on_cursor(Action::ShellCursor)
-                            .height(120),
-                    )
-                    .push(input(
-                        "Stop the command after this many seconds",
-                        "30",
-                        &self.timeout,
-                        Field::Timeout,
-                    ));
-            }
-            fields = fields.push(form_section(
-                "More",
-                "Leave these alone unless you need them",
-                advanced.into(),
-            ));
+                .push(form_section("Runs", "", self.run_settings()));
         }
         let saving = if self.base.is_some() {
             "Changing what starts it or how it runs pauses it until you enable it again."
@@ -350,6 +230,8 @@ impl Draft {
             "Requests made during a run wait for the next."
         } else if self.runs_on_merges() {
             "A merge during a run waits for it to finish."
+        } else if self.stewards() {
+            "Items wait in the queue until it has room for them."
         } else {
             "A run is skipped if the one before is still going, or if it's missed by more than 15 minutes."
         };
@@ -376,7 +258,202 @@ impl Draft {
 
 use crate::launch_form::section as form_section;
 
+/// What the prompt of an automation on the steward queue can name, and that
+/// it is all the agent is told.
+fn steward_hint(prompt: &str) -> String {
+    let placeholders = crate::candidates::steward::PLACEHOLDERS
+        .map(|(name, stands_for)| format!("{name} for {stands_for}"))
+        .join(", ");
+    let has = |name: &str| prompt.contains(name);
+    let lacks = if !["{worktree}", "{branch}", "{pull_request}"]
+        .into_iter()
+        .any(has)
+    {
+        " So far it names no item, so for one without a worktree, the agent can’t tell which is meant."
+    } else if !has("{mode}") {
+        " Without {mode}, the agent can’t tell which items you marked to be merged."
+    } else {
+        ""
+    };
+    format!(
+        "Each run works on one item you marked, in its worktree if it has one. What you write above is sent as written, and cagents adds nothing to it. It can hold {placeholders}, which are filled in for each item.{lacks}"
+    )
+}
+
 impl Draft {
+    /// Which agent runs it, as whom, and what it may do.
+    fn agent_settings<'a>(
+        &'a self,
+        models: &'a Models,
+        turned_off: &BTreeSet<Provider>,
+    ) -> Element<'a, Action> {
+        let offered = self.offered_providers(turned_off);
+        let accounts = self.account_choices();
+        let mut settings = widget::column::with_children(vec![
+            crate::design::caption("Agent").into(),
+            crate::ui_controls::field::select(
+                offered
+                    .iter()
+                    .map(|index| AUTOMATION_PROVIDERS[*index].label())
+                    .collect::<Vec<_>>(),
+                offered.iter().position(|index| *index == self.provider),
+                move |choice| Action::Provider(offered[choice]),
+            )
+            .name("Agent")
+            .into(),
+            crate::design::caption("Account").into(),
+            crate::ui_controls::field::select(
+                accounts
+                    .iter()
+                    .map(|account| match account {
+                        DraftAccount::Listed(index) => self.accounts[*index].label.clone(),
+                        DraftAccount::Auto | DraftAccount::Gone => AUTO.to_owned(),
+                    })
+                    .collect::<Vec<_>>(),
+                accounts.iter().position(|account| *account == self.account),
+                Action::Account,
+            )
+            .name("Account")
+            .into(),
+            crate::design::caption(match self.account {
+                DraftAccount::Auto => {
+                    "cagents picks each run's account by the usage each has left. Your default account, if you set one, comes first while it has usage. New chats always use an account set for the project; a chat that continues keeps its own."
+                }
+                DraftAccount::Listed(_) if self.may_leave_account() => {
+                    "Runs may move to another account when this one is out of usage. Choose it again to keep them on it."
+                }
+                DraftAccount::Listed(_) => {
+                    "Every run stays on this account, and waits while it is out or signed out."
+                }
+                DraftAccount::Gone => "The account it was saved with is no longer listed.",
+            })
+            .into(),
+            self.model_picker(models),
+            self.effort_picker(models),
+        ])
+        .spacing(space::S);
+        if self.answers_prompts() {
+            // Its agent reads conversation anyone could have put words in, so
+            // it never writes or stops to ask.
+            settings = settings
+                .push(crate::design::caption("Permissions"))
+                .push(crate::design::caption(
+                    match crate::automations::prompts::read_only_mode(provider(self.provider)) {
+                        Some(mode) => format!(
+                            "It runs in {}'s {mode} mode. It reads what other agents wrote, so it can't change files or ask for more.",
+                            provider(self.provider).label()
+                        ),
+                        None => format!(
+                            "{} can't answer permission requests, because it has no mode that only reads.",
+                            provider(self.provider).label()
+                        ),
+                    },
+                ));
+        } else {
+            settings = settings
+                .push(input(
+                    "Permissions",
+                    "The agent's default",
+                    &self.permission,
+                    Field::Permission,
+                ))
+                .push(crate::design::caption(format!(
+                    "The name of one of {}'s permissions.",
+                    provider(self.provider).label()
+                )));
+        }
+        settings.into()
+    }
+
+    fn name_field(&self) -> Element<'_, Action> {
+        let suggested = self.suggested_name();
+        let unnamed = self.name.trim().is_empty() && !suggested.is_empty();
+        let mut name =
+            widget::column::with_children(vec![input("Name", suggested, &self.name, Field::Name)])
+                .spacing(space::S);
+        if unnamed {
+            name = name.push(crate::design::caption("Leave empty to use this name."));
+        }
+        name.into()
+    }
+
+    /// How its runs are started and shown, and a new automation's name.
+    fn run_settings(&self) -> Element<'_, Action> {
+        let mut runs = widget::column::with_children(Vec::new()).spacing(space::S);
+        if self.base.is_none() {
+            runs = runs.push(self.name_field());
+        }
+        let (same, otherwise) = match self.surface {
+            Surface::Chat => (
+                "Continue in the same chat",
+                "Otherwise each run starts a new chat. If you take over the chat, the next run starts a new one too.",
+            ),
+            Surface::Terminal => (
+                "Continue in the same terminal",
+                "Otherwise each run starts a new terminal. Runs don't continue in an agent you have taken over.",
+            ),
+        };
+        if !self.stewards() {
+            runs = runs
+                .push(
+                    crate::ui_controls::field::checkbox(self.reuse)
+                        .label(same)
+                        .on_toggle(Action::Reuse),
+                )
+                .push(crate::design::caption(otherwise));
+        }
+        if self.reuses() {
+            let times = self.reuse_times();
+            let chosen = times.iter().position(|time| *time == self.reuse_minutes);
+            runs = runs
+                .push(crate::design::caption("Start over when idle for"))
+                .push(
+                    crate::ui_controls::field::select(
+                        times.into_iter().map(reuse_time_label).collect::<Vec<_>>(),
+                        chosen,
+                        Action::ReuseTime,
+                    )
+                    .name("Start over when idle for"),
+                );
+        }
+        runs = runs
+            .push(
+                crate::ui_controls::field::checkbox(self.visibility == Visibility::Headfull)
+                    .label("Show each run in the window")
+                    .on_toggle(Action::ShowAgent),
+            )
+            .push(crate::design::caption(
+                "When off, you can still open its runs from Run history.",
+            ));
+        if self.takes_precheck() {
+            runs = runs
+                .push(
+                    crate::ui_controls::field::checkbox(self.precheck)
+                        .label("Run a command first")
+                        .on_toggle(Action::Precheck),
+                )
+                .push(crate::design::caption(
+                    "If the command fails, the agent isn't started. It runs in the project or worktree.",
+                ));
+            if self.precheck {
+                runs = runs
+                    .push(
+                        crate::ui_controls::field::editor("Command to run first", &self.shell)
+                            .on_action(Action::Shell)
+                            .on_cursor(Action::ShellCursor)
+                            .height(120),
+                    )
+                    .push(input(
+                        "Stop the command after this many seconds",
+                        "30",
+                        &self.timeout,
+                        Field::Timeout,
+                    ));
+            }
+        }
+        runs.into()
+    }
+
     /// The timezone is typed to search the system's zones; a match fills it.
     pub(super) fn timezone_picker(&self) -> Element<'_, Action> {
         let mut column = widget::column::with_children(vec![

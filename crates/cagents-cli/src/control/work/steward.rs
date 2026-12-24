@@ -1,0 +1,248 @@
+//! `cagents work steward`: what the person marked for their automations to
+//! work through; see [`cagents::candidates::steward`].
+
+use super::{
+    super::format::{abbreviation, plain, prefix, relative_time},
+    comments::{item_name, named},
+    *,
+};
+use cagents::{
+    candidates::{
+        items::ItemRef,
+        steward::{Entry, Mode, Queue, Request as QueueRequest, State, same_pull_request},
+    },
+    work::{branch_display, branch_name},
+};
+use std::fmt::Write as _;
+
+pub(super) fn execute(
+    command: Option<WorkStewardCommand>,
+    context: &ServiceRequestContext,
+) -> Result<CommandOutput, AppError> {
+    let mut daemon = Daemon::connect(context, command.is_some())?;
+    let (name, request) = match command {
+        None => ("work.steward", QueueRequest::Read),
+        Some(WorkStewardCommand::Add {
+            items,
+            merge,
+            project,
+        }) => {
+            let request = Request::Board {
+                scope: daemon.scope(project)?,
+                fresh: false,
+            };
+            let Response::Board(board) = daemon.send(request, BOARD_TIMEOUT)? else {
+                return Err(AppError::new("work", "Unexpected Work board response"));
+            };
+            let items = items
+                .into_iter()
+                .map(|item| named(&board.items, &item_argument(item)).map(ItemRef::of))
+                .collect::<Result<_, _>>()?;
+            let mode = if merge { Mode::Merge } else { Mode::Soft };
+            ("work.steward.add", QueueRequest::Mark { items, mode })
+        }
+        Some(WorkStewardCommand::Move {
+            item,
+            first,
+            last: _,
+            before,
+        }) => {
+            let queue = daemon.steward(context, QueueRequest::Read)?;
+            let id = entry(&queue, &item_argument(item))?.id;
+            let before = match before {
+                Some(before) => Some(entry(&queue, &item_argument(before))?.id),
+                None if first => queue
+                    .entries
+                    .iter()
+                    .find(|entry| entry.state == State::Queued)
+                    .map(|entry| entry.id),
+                None => None,
+            };
+            ("work.steward.move", QueueRequest::Move { id, before })
+        }
+        Some(WorkStewardCommand::Remove { items }) => {
+            let queue = daemon.steward(context, QueueRequest::Read)?;
+            let ids = items
+                .into_iter()
+                .map(|item| entry(&queue, &item_argument(item)).map(|entry| entry.id))
+                .collect::<Result<_, _>>()?;
+            ("work.steward.remove", QueueRequest::Remove { ids })
+        }
+    };
+    let queue = daemon.steward(context, request)?;
+    Ok(CommandOutput {
+        command: name,
+        human: human(&queue, cagents::chat::now_ms().unwrap_or_default()),
+        data: json!({ "items": queue.entries }),
+    })
+}
+
+impl Daemon {
+    fn steward(
+        &mut self,
+        context: &ServiceRequestContext,
+        request: QueueRequest,
+    ) -> Result<Queue, AppError> {
+        self.client
+            .steward_queue(context.authority.clone(), request)
+            .map_err(protocol_error)?
+            .ok_or_else(|| {
+                AppError::new(
+                    "work_steward_unsupported",
+                    "The running background service has no steward queue yet. Update cagents there first.",
+                )
+            })
+    }
+}
+
+/// The one entry `name` stands for: by its branch, its worktree's path, its
+/// pull request's number or address, or the start of its ID.
+fn entry<'a>(queue: &'a Queue, name: &str) -> Result<&'a Entry, AppError> {
+    let is_named = |entry: &&Entry| {
+        let its_own = match &entry.item.key {
+            ItemKey::Branch(identity) => branch_display(&branch_name(identity)) == name,
+            ItemKey::Worktree(path) => path == Path::new(name),
+        };
+        let its_pull_request = entry.item.pull_request.as_deref().is_some_and(|address| {
+            let number = name.strip_prefix('#').unwrap_or(name);
+            same_pull_request(address, name.trim_end_matches('/'))
+                || (number.parse::<u64>().is_ok() && address.rsplit('/').next() == Some(number))
+        });
+        its_own || its_pull_request
+    };
+    // An ID is only looked at when nothing is called that.
+    let mut found: Vec<_> = queue.entries.iter().filter(is_named).collect();
+    if found.is_empty() && !name.is_empty() {
+        let id = name.to_ascii_lowercase();
+        found = queue
+            .entries
+            .iter()
+            .filter(|entry| entry.id.to_string().starts_with(&id))
+            .collect();
+    }
+    match found[..] {
+        [entry] => Ok(entry),
+        [] => Err(AppError::new(
+            "work",
+            format!(
+                "Nothing in the steward queue is named {name}. `cagents work steward` lists it."
+            ),
+        )),
+        _ => Err(AppError::new(
+            "work",
+            format!(
+                "Several items in the steward queue are named {name}. Use its ID from `cagents work steward`."
+            ),
+        )),
+    }
+}
+
+fn human(queue: &Queue, now_ms: u64) -> String {
+    if queue.entries.is_empty() {
+        return "The steward queue is empty".into();
+    }
+    let ids: Vec<_> = queue.entries.iter().map(|it| it.id.to_string()).collect();
+    let digits = abbreviation(ids.iter().map(String::as_str));
+    let mut out = String::new();
+    let mut place = 0;
+    for (entry, id) in queue.entries.iter().zip(&ids) {
+        let state = match entry.state {
+            State::Queued => {
+                place += 1;
+                format!("{place}. Queued")
+            }
+            state => state.label().to_owned(),
+        };
+        let at = entry.finished_at_unix_ms.unwrap_or(entry.queued_at_unix_ms);
+        let _ = writeln!(
+            out,
+            "{}  {state}  {}  {}  {}",
+            prefix(id, digits),
+            entry.mode.label(),
+            relative_time(at, now_ms),
+            plain(&item_name(&entry.item)),
+        );
+        let taker = match (&entry.automation, entry.state) {
+            (Some(taker), State::Queued) => Some(format!("Waits for {}", taker.name)),
+            (Some(taker), _) => Some(format!("Taken by {}", taker.name)),
+            (None, State::Queued) => {
+                Some("No automation that is on starts on the steward queue for it".into())
+            }
+            (None, _) => None,
+        };
+        for line in taker.iter().chain(&entry.note) {
+            let _ = writeln!(out, "    {}", plain(line));
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cagents::candidates::steward::Taker;
+    use uuid::Uuid;
+
+    fn queued(id: u128, branch: &str, pull_request: Option<&str>) -> Entry {
+        Entry {
+            id: Uuid::from_u128(id),
+            item: ItemRef {
+                project: "/app/.git".into(),
+                key: ItemKey::Branch(branch.into()),
+                pull_request: pull_request.map(Into::into),
+            },
+            mode: Mode::Soft,
+            state: State::Queued,
+            queued_at_unix_ms: 0,
+            finished_at_unix_ms: None,
+            automation: None,
+            firing: None,
+            agent: None,
+            note: None,
+        }
+    }
+
+    fn queue() -> Queue {
+        Queue {
+            entries: vec![
+                queued(1 << 120, "fix", Some("https://github.com/me/app/pull/7")),
+                queued(2 << 120, "other", None),
+                queued(3 << 120, "other", Some("https://github.com/me/lib/pull/7")),
+            ],
+        }
+    }
+
+    #[test]
+    fn an_entry_is_found_by_whatever_names_its_work() {
+        let queue = queue();
+        let found = |name: &str| entry(&queue, name).map(|entry| entry.id.as_u128() >> 120);
+        assert_eq!(found("fix").unwrap(), 1);
+        assert_eq!(found("https://github.com/Me/app/pull/7/").unwrap(), 1);
+        assert_eq!(found("02").unwrap(), 2);
+        assert!(found("7").is_err(), "two projects have a 7");
+        assert!(found("other").is_err());
+        assert!(found("").is_err());
+        assert!(found("gone").is_err());
+    }
+
+    #[test]
+    fn the_queue_says_its_order_and_what_would_take_each_item() {
+        let mut queue = queue();
+        queue.entries[0].automation = Some(Taker {
+            id: Uuid::nil(),
+            name: "Steward".into(),
+        });
+        queue.entries[2].state = State::Failed;
+        queue.entries[2].note = Some("Its branch was gone before its turn".into());
+        let shown = human(&queue, 60_000);
+        let lines: Vec<_> = shown.lines().collect();
+        assert!(lines[0].contains("1. Queued  Steward  "), "{shown}");
+        assert_eq!(lines[1], "    Waits for Steward");
+        assert!(lines[2].contains("2. Queued"), "{shown}");
+        assert!(lines[3].starts_with("    No automation"), "{shown}");
+        assert!(lines[4].contains("Failed"), "{shown}");
+        assert_eq!(lines[5], "    Its branch was gone before its turn");
+        assert_eq!(human(&Queue::default(), 0), "The steward queue is empty");
+    }
+}

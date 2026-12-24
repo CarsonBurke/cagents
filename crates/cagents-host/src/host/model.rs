@@ -52,7 +52,9 @@ mod command_rollback;
 pub(super) mod command_runs;
 mod command_schema;
 mod commands;
-pub(super) use automations::{AccountRoute, AccountWait, Claimed, SlotRetry, UnsentRun};
+pub(super) use automations::{
+    AccountRoute, AccountWait, CANCEL_WAITING, Claimed, SlotRetry, UnsentRun,
+};
 pub(super) mod console_relaunch;
 mod execution;
 mod execution_deltas;
@@ -68,7 +70,7 @@ mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
     AgentRunUpdateRisk, Cause, EARLIER_MESSAGES, HeldRun, RESUMED_SIGN_IN_KEY, Selection,
-    UNVERIFIED_BEHIND, UpdateSuspension, ended_by_update,
+    UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
@@ -96,6 +98,7 @@ mod public_delta_tests;
 mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
+pub(in crate::host) mod steward_queue;
 mod terminal_owners;
 mod terminal_retention;
 pub(in crate::host) mod terminal_sources;
@@ -107,7 +110,7 @@ mod workspace_snapshot_tests;
 mod worktree_repair;
 pub(in crate::host) use worktree_repair::strip_checkout;
 
-const SCHEMA_VERSION: u32 = 70;
+const SCHEMA_VERSION: u32 = 71;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -142,6 +145,8 @@ const CHANNEL_CREATOR_SCHEMA: u32 = 64;
 const AUTOMATION_STEWARD_SCHEMA: u32 = 65;
 /// Nothing stewards queued candidates any more.
 const STEWARD_QUEUE_RETIRED_SCHEMA: u32 = 67;
+/// The steward queue came back, for branches and pull requests alike.
+const STEWARD_QUEUE_SCHEMA: u32 = 71;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -2274,6 +2279,10 @@ fn migrate_through(
     if version < 70 && target >= 70 {
         automation_sign_ins::migrate(tx)?;
         schema::migration_checkpoint(70)?;
+    }
+    if version < STEWARD_QUEUE_SCHEMA && target >= STEWARD_QUEUE_SCHEMA {
+        steward_queue::migrate(tx)?;
+        schema::migration_checkpoint(STEWARD_QUEUE_SCHEMA)?;
     }
     Ok(())
 }

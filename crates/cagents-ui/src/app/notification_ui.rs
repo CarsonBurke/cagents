@@ -222,6 +222,8 @@ pub(super) struct State {
     /// Derived once per broker snapshot, never searched during row rendering.
     pub previews: HashMap<TerminalId, Preview>,
     pub(super) unfinished: Unfinished,
+    /// The chats off screen that could not start, and why.
+    refused_starts: BTreeMap<CardId, crate::chat::unfinished::Fact>,
     preview_generation: u64,
     presence: Arc<Mutex<Presence>>,
     pending: Arc<Mutex<Pending>>,
@@ -273,6 +275,7 @@ impl Default for State {
             snapshot: Snapshot::default(),
             previews: HashMap::new(),
             unfinished: Unfinished::default(),
+            refused_starts: BTreeMap::new(),
             preview_generation: 0,
             presence: Arc::new(Mutex::new(Presence::default())),
             pending: Arc::new(Mutex::new(Pending::default())),
@@ -800,9 +803,9 @@ impl Cagents {
     }
 
     /// Counts on Automations the automations the system paused until the
-    /// user acts, or that wait for a sign-in, which nobody has looked at and
-    /// no channel or pane row can show: one per automation, however often it
-    /// happened. The Automations list marks the paused ones. The daemon
+    /// user acts, that wait for a sign-in or that skipped a scheduled run,
+    /// which nobody has looked at and no channel or pane row can show: one per
+    /// automation, however often it happened. The Automations list marks the paused ones. The daemon
     /// retires their notices once the automation is edited, enabled or removed,
     /// and opening the automation in the list acknowledges them; see
     /// [`Self::acknowledge_automation_pauses`]. Opening a historical receipt
@@ -1164,7 +1167,7 @@ impl Cagents {
                 if !self.can_open_lifecycle_notice() {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "Return to the workspace and finish any open edit or request, then find this automation in Automations.",
+                        "Close any open dialog and finish any open edit, then find this automation in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }
@@ -1187,7 +1190,7 @@ impl Cagents {
                 {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "This automation notice can't be opened in the current workspace. The automation's current state is in Automations.",
+                        "This automation notice can't be opened here. The automation's current state is in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }
@@ -1274,7 +1277,7 @@ impl Cagents {
             }
             Action::AutomationsChanged => {
                 self.automations_changed(true);
-                Task::none()
+                self.read_steward_queue()
             }
             Action::CandidatesChanged => self.candidates_changed(),
             Action::AutomationsUnwatched => {

@@ -2139,6 +2139,8 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             directory: "/remote/kernel".into(),
             message: "Tune the kernel".into(),
         }],
+        chat: None,
+        chat_picture: Some("b".repeat(64)),
     };
     workspace.unsent_text = unsent.clone();
     let mut lane = SaveLane::default();
@@ -6563,7 +6565,7 @@ fn a_chat_refuses_a_terminal_that_differs_from_its_resume_by_more_than_its_mode(
 
 /// A native Codex thread returns through a CLI view the daemon opens
 /// under the chat's own identity; refusing it left every later save of
-/// the window failing with "saved state is invalid".
+/// the window failing as refused by storage.
 #[test]
 fn a_native_codex_thread_converts_to_the_cli_view_the_daemon_opened_for_it() {
     // The app records the view as the chat's source before it converts

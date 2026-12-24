@@ -23,8 +23,7 @@ impl Cagents {
 
     /// Only a Work pane the user can see keeps the daemon's listings fresh.
     pub(super) fn work_subscription(&self) -> Subscription<Message> {
-        // The checkouts come from the window's own project model, and the
-        // agents from reads of their own.
+        // The checkouts come from the window's own project model.
         if !self.work_board_watched() {
             return Subscription::none();
         }
@@ -54,9 +53,6 @@ impl Cagents {
         if reopened || !self.work_ui.shows_worktrees() {
             self.worktrees_ui.fold_filter();
         }
-        if reopened || !self.work_ui.shows_agents() {
-            self.agents_ui.fold_filter();
-        }
     }
 
     pub(super) fn update_work_ui(&mut self, action: Action) -> Task<Message> {
@@ -79,9 +75,7 @@ impl Cagents {
         // The candidates are read as they or the checkouts, which link to
         // them, come on screen; the poll keeps them fresh after.
         let layout_changed = shown != self.work_ui.layout();
-        let follow_up = if layout_changed && self.work_ui.shows_agents() {
-            self.agents_shown()
-        } else if layout_changed
+        let follow_up = if layout_changed
             && (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
         {
             self.candidates_shown()

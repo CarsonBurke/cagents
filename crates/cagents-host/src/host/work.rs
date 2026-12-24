@@ -18,7 +18,6 @@
 //! conversation did to pull requests and branches, so a card can say who holds
 //! it. Where the person handed the work over, one more tells that session's
 //! agent of conflicts, failed checks and reviews that ask for changes.
-mod agents_done;
 mod board;
 mod census;
 mod conversations;
@@ -995,8 +994,6 @@ struct Inner {
     holders: holders::Holders,
     /// Sends problems of pull requests back to the agents that hold them.
     send_back: send_back::Shared,
-    /// Tells conversations what became of the agents they started.
-    agents_done: agents_done::Shared,
     cancellation: CancellationToken,
 }
 
@@ -1065,13 +1062,6 @@ impl Service {
                 .spawn(move || send_back.send_back_loop())
                 .map_err(|error| error.to_string())?,
         );
-        let agents_done = handle.clone();
-        service.threads.push(
-            std::thread::Builder::new()
-                .name("work-agents-done".into())
-                .spawn(move || agents_done.agents_done_loop())
-                .map_err(|error| error.to_string())?,
-        );
         let lookups = handle.clone();
         service.threads.push(
             std::thread::Builder::new()
@@ -1128,7 +1118,6 @@ impl Drop for Service {
         self.handle.0.conversations.signal.stop();
         self.handle.0.holders.signal.stop();
         self.handle.0.send_back.signal.stop();
-        self.handle.0.agents_done.signal.stop();
         self.handle.0.conversations.lookups.stop();
         self.handle.0.jobs.stop();
         self.handle.0.unmeasured.stop();
@@ -1460,7 +1449,6 @@ impl Handle {
             unmeasured: Jobs::default(),
             holders: holders::Holders::new(store.is_some()),
             send_back: send_back::Shared::default(),
-            agents_done: agents_done::Shared::default(),
             store: Mutex::new(store),
             conversations: conversations::Conversations::default(),
             cancellation: CancellationToken::new(),
@@ -1659,10 +1647,52 @@ impl Handle {
     /// The board of `scope` as last read, for one question about it: it waits
     /// for a project's first scan, but doesn't have GitHub polled as a board
     /// somebody looks at does.
-    fn glance(&self, host: &SharedHost, scope: &Scope) -> Result<Board, String> {
+    pub(super) fn glance(&self, host: &SharedHost, scope: &Scope) -> Result<Board, String> {
         let (selected, shared) = self.trackable_projects(true, || self.resolve(host, scope))?;
         self.wait_for(&selected, false, false, shared);
         Ok(self.assemble(host, &selected))
+    }
+
+    /// The board of the open project at `repository` as it stands, without
+    /// waiting for anything: one not scanned yet has nothing on it. Also says
+    /// whether its pull requests are as GitHub had them within `recent`. Where
+    /// not, they are read again, unless GitHub was failing or refusing reads:
+    /// then what was read before is all there is.
+    pub(super) fn last_read(
+        &self,
+        host: &SharedHost,
+        repository: &Path,
+        recent: Duration,
+    ) -> Result<(Board, bool), String> {
+        let selected = self.resolve(host, &Scope::Project(repository.to_owned()))?;
+        let now = now_unix_ms();
+        let recent = u64::try_from(recent.as_millis()).unwrap_or(u64::MAX);
+        let mut current = true;
+        {
+            let mut shared = self.shared();
+            for project in &selected {
+                let Some(tracked) = shared.projects.get_mut(&project.repository) else {
+                    continue;
+                };
+                // By the wall clock, which goes on while the machine sleeps.
+                let old = match &tracked.forge {
+                    Forge::Synced {
+                        at_unix_ms,
+                        error: None,
+                    } => now.saturating_sub(*at_unix_ms) >= recent,
+                    Forge::Pending => true,
+                    _ => false,
+                };
+                if old {
+                    tracked.poll_requested = true;
+                    current = false;
+                }
+            }
+        }
+        if !current {
+            self.0.forge.notify();
+        }
+        Ok((self.assemble(host, &selected), current))
     }
 
     /// Waits, within a bound, for what a board of `selected` needs: each
@@ -2867,6 +2897,8 @@ impl Scanner {
     }
 }
 
+#[cfg(test)]
+mod steward_tests;
 #[cfg(test)]
 mod watch_recovery_tests;
 

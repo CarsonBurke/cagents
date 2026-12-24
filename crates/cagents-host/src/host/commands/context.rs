@@ -36,6 +36,7 @@ pub(super) fn resolve(
             git.remotes(project, &cancellation)
                 .map_err(|error| RunError::ContextUnavailable(error.to_string()))
         },
+        Path::exists,
     )
 }
 
@@ -46,6 +47,7 @@ fn resolve_with(
     uses_repository: bool,
     remembered: impl FnOnce(&GitHubRepoKey) -> Result<Option<PathBuf>, RunError>,
     remotes: impl Fn(&Path) -> Result<Vec<RemoteRecord>, RunError>,
+    exists: impl Fn(&Path) -> bool,
 ) -> Result<Target, RunError> {
     let project = request
         .project
@@ -82,6 +84,7 @@ fn resolve_with(
                     saved_path.as_deref(),
                     project.map(|project| project.repository.as_path()),
                     &remotes,
+                    &exists,
                 )?;
                 (project, Some(repository), false)
             }
@@ -138,6 +141,7 @@ fn find_matching_project<'a>(
     remembered: Option<&Path>,
     mismatched: Option<&Path>,
     remotes: &impl Fn(&Path) -> Result<Vec<RemoteRecord>, RunError>,
+    exists: &impl Fn(&Path) -> bool,
 ) -> Result<&'a ModelProject, RunError> {
     let remembered = remembered.filter(|path| Some(*path) != mismatched);
     let remembered_project =
@@ -147,18 +151,36 @@ fn find_matching_project<'a>(
     {
         return Ok(project);
     }
-    let matching: Vec<_> = projects
-        .iter()
-        .filter(|project| {
+    let mut matching = Vec::new();
+    let mut unread = None;
+    for project in projects {
+        if Some(project.repository.as_path()) == mismatched {
+            continue;
+        }
+        match matches_repository(project, repository, remotes) {
+            Ok(true) => matching.push(project),
+            Ok(false) => {}
+            // One whose folder is gone can't be where to run it.
+            Err(_) if !exists(&project.repository) => {}
             // A broken checkout must not prevent commands in the other projects.
-            Some(project.repository.as_path()) != mismatched
-                && !remembered.is_some_and(|path| path == project.repository)
-                && matches_repository(project, repository, remotes).unwrap_or(false)
-        })
-        .collect();
+            Err(error) => unread = unread.or(Some((project, error))),
+        }
+    }
     match matching.as_slice() {
-        [] => Err(RunError::UnknownRepository {
-            repository: repository.clone(),
+        [] => Err(match unread {
+            // The project that couldn't be read may be the one asked for.
+            Some((project, error)) => RunError::Unavailable(format!(
+                "No open project is {}, but the remotes of {} couldn't be read: {}",
+                repository.gh_selector(),
+                crate::workspace_model::primary_checkout(&project.repository).display(),
+                match error {
+                    RunError::ContextUnavailable(reason) => reason,
+                    error => error.to_string(),
+                },
+            )),
+            None => RunError::UnknownRepository {
+                repository: repository.clone(),
+            },
         }),
         [project] => Ok(project),
         _ => Err(RunError::AmbiguousRepository {
@@ -200,17 +222,31 @@ fn infer_repository(
             (key.host == "github.com" && key.port.is_none()).then_some((remote, key))
         })
     };
-    // Respect the choice GitHub CLI already stores for a fork checkout.
+    // Respect the choice GitHub CLI already stores for a fork checkout: the
+    // remote's own repository, or one it names that no remote has.
     let mut defaults =
-        github_remotes().filter(|(remote, _)| remote.gh_resolved.as_deref() == Some("base"));
-    if let Some((_, default)) = defaults.next()
-        && defaults.all(|(_, other)| other.same_repository(&default))
+        github_remotes().filter_map(|(remote, key)| match remote.gh_resolved.as_deref()? {
+            "base" => Some(key),
+            other => {
+                let (owner, name) = other.split_once('/')?;
+                GitHubRepoKey::new(key.host, key.port, owner, name).ok()
+            }
+        });
+    if let Some(default) = defaults.next()
+        && defaults.all(|other| other.same_repository(&default))
     {
         return Ok(canonical(default));
     }
+    // Without one, a fork's pull requests and issues are its parent's, which
+    // GitHub CLI names `upstream` and offers first.
+    if let Some((_, upstream)) = github_remotes().find(|(remote, _)| remote.name == "upstream") {
+        return Ok(canonical(upstream));
+    }
     let mut repositories = github_remotes().map(|(_, key)| key);
     let repository = repositories.next().ok_or_else(|| {
-        RunError::InvalidRequest("This project has no github.com fetch remote".into())
+        RunError::InvalidRequest(
+            "This project has no GitHub remote. Use the complete pull request or issue URL".into(),
+        )
     })?;
     if repositories.any(|other| !other.same_repository(&repository)) {
         return Err(RunError::InvalidRequest(
@@ -240,6 +276,26 @@ mod tests {
     use super::*;
     use crate::commands::SubjectKind;
     use uuid::Uuid;
+
+    /// [`super::resolve_with`] among projects whose folders all exist.
+    fn resolve_with(
+        projects: &[ModelProject],
+        request: &RunRequest,
+        existing_project: Option<&Path>,
+        uses_repository: bool,
+        remembered: impl FnOnce(&GitHubRepoKey) -> Result<Option<PathBuf>, RunError>,
+        remotes: impl Fn(&Path) -> Result<Vec<RemoteRecord>, RunError>,
+    ) -> Result<Target, RunError> {
+        super::resolve_with(
+            projects,
+            request,
+            existing_project,
+            uses_repository,
+            remembered,
+            remotes,
+            |_| true,
+        )
+    }
 
     fn project(path: &str) -> ModelProject {
         ModelProject {
@@ -402,13 +458,12 @@ mod tests {
             |_| {
                 Ok(vec![
                     remote.clone(),
-                    fetch_remote("upstream", "https://github.com/another/repo"),
+                    fetch_remote("colleague", "https://github.com/another/repo"),
                 ])
             },
         );
         assert!(matches!(error, Err(RunError::InvalidRequest(_))));
-        let mut upstream = fetch_remote("upstream", "https://github.com/another/repo");
-        upstream.gh_resolved = Some("base".into());
+        let upstream = fetch_remote("upstream", "https://github.com/another/repo");
         let target = resolve_with(
             &projects,
             &request,
@@ -421,6 +476,37 @@ mod tests {
         assert_eq!(
             target.subject.unwrap().url().unwrap(),
             "https://github.com/another/repo/pull/7"
+        );
+        // GitHub CLI's own choice comes before the remote's name.
+        let mut remote = remote;
+        remote.gh_resolved = Some("base".into());
+        let target = resolve_with(
+            &projects,
+            &request,
+            None,
+            false,
+            |_| unreachable!(),
+            |_| Ok(vec![remote.clone(), upstream.clone()]),
+        )
+        .unwrap();
+        assert_eq!(
+            target.subject.unwrap().url().unwrap(),
+            "https://github.com/owner/repo/pull/7"
+        );
+        // Which may be a repository that no remote has.
+        remote.gh_resolved = Some("parent/repo".into());
+        let target = resolve_with(
+            &projects,
+            &request,
+            None,
+            false,
+            |_| unreachable!(),
+            |_| Ok(vec![remote.clone(), upstream.clone()]),
+        )
+        .unwrap();
+        assert_eq!(
+            target.subject.unwrap().url().unwrap(),
+            "https://github.com/parent/repo/pull/7"
         );
         let request = run(Some("7"), None);
         assert!(matches!(
@@ -443,6 +529,30 @@ mod tests {
         assert!(matches!(
             resolve_with(&projects, &request, None, false, |_| Ok(None), |_| Ok(vec![])),
             Err(RunError::UnknownRepository { repository }) if repository.owner == "owner" && repository.name == "repo"
+        ));
+        // The project that can't be read may be the one asked for.
+        let error = resolve_with(
+            &projects,
+            &request,
+            None,
+            false,
+            |_| Ok(None),
+            |_| Err(RunError::ContextUnavailable("bad config line 3".into())),
+        );
+        assert!(matches!(&error, Err(RunError::Unavailable(reason))
+                if reason.contains("/open") && reason.ends_with(": bad config line 3")),);
+        // One whose folder is gone can't be: the way forward is to open one.
+        assert!(matches!(
+            super::resolve_with(
+                &projects,
+                &request,
+                None,
+                false,
+                |_| Ok(None),
+                |_| Err(RunError::ContextUnavailable("no such directory".into())),
+                |_| false,
+            ),
+            Err(RunError::UnknownRepository { .. })
         ));
         let request = run(None, Some("/closed"));
         assert!(matches!(

@@ -545,19 +545,19 @@ fn view_scope_hold_detail<'a>(
         if state.refused_saved_checkouts.contains_key(scope) {
             Some((scope, "its saved checkout could not be verified"))
         } else if state.seeding.contains(scope) {
-            Some((
-                scope,
-                "its view is still being restored into the shared workspace",
-            ))
+            Some((scope, "its panes are still being restored"))
         } else if state.seed_failures.contains_key(scope) {
-            Some((scope, "the shared workspace refused its saved view"))
+            Some((scope, "the background service refused its saved panes"))
         } else if state.blocked.contains(scope) {
             Some((
                 scope,
                 "its view holds a managed agent this window may not show yet",
             ))
         } else if !state.initialized.contains(scope) {
-            Some((scope, "the shared workspace has not admitted its view"))
+            Some((
+                scope,
+                "the background service has not accepted its panes yet",
+            ))
         } else {
             None
         }
@@ -948,6 +948,14 @@ struct DeferredViewConflict {
 }
 
 impl State {
+    /// Whether this window takes `pane` to be in the registry's view of `scope`.
+    #[cfg(test)]
+    pub(super) fn holds_as_shared(&self, scope: &Scope, pane: CardId) -> bool {
+        self.baseline
+            .get(scope)
+            .is_some_and(|panes| panes.iter().any(|held| held.id == pane))
+    }
+
     /// Holds saved channel `scope` in this window, for `refusal`, which
     /// decides how the channel explains itself.
     pub(super) fn refuse_saved_checkout(

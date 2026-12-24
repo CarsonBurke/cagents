@@ -148,6 +148,22 @@ pub const QUARANTINE_GUIDANCE: &str = "Storage refused these changes and will no
      its own; everything else keeps saving. Changing or closing the item saves it again. If this \
      repeats, report the rule it broke, which cagents diagnostics keeps, and the database path.";
 
+/// [`QUARANTINE_GUIDANCE`] once a whole window was refused. Its panes are
+/// saved with it or not at all, so nothing in it is saved until it is.
+pub const WINDOW_QUARANTINE_GUIDANCE: &str = "Nothing changed in this window since then is saved, \
+     in its other panes either, so keep it open. Changing or closing the item saves everything \
+     again. If this repeats, report the rule it broke, which cagents diagnostics keeps, and the \
+     database path.";
+
+/// What to do about the `refused` writes, by the most that is unsaved.
+pub fn quarantine_guidance(refused: &[QuarantinedWrite]) -> &'static str {
+    if refused.iter().any(|write| write.subject.is_whole_window()) {
+        WINDOW_QUARANTINE_GUIDANCE
+    } else {
+        QUARANTINE_GUIDANCE
+    }
+}
+
 impl SaveFailureCategory {
     pub fn label(self) -> &'static str {
         match self {
@@ -159,7 +175,7 @@ impl SaveFailureCategory {
             Self::Corrupt => "database is corrupt",
             Self::Conflict => "saved state changed unexpectedly",
             Self::Serialization => "state could not be encoded",
-            Self::InvalidData => "saved state is invalid",
+            Self::InvalidData => "storage refused the change",
             Self::Io => "storage I/O failed",
             Self::Database => "database operation failed",
         }
@@ -291,6 +307,12 @@ impl WriteSubject {
             self,
             Self::Workspace { .. } | Self::Pane { .. } | Self::CardIdentity { .. }
         )
+    }
+
+    /// Whether nothing in the window saves while this write is refused,
+    /// rather than one pane or catalog row.
+    pub fn is_whole_window(&self) -> bool {
+        matches!(self, Self::Workspace { .. })
     }
 
     /// The subject as a refused barrier names it: what kind of write it was
@@ -3641,11 +3663,11 @@ fn select_failure_category(errors: &[StoreError]) -> SaveFailureCategory {
 fn save_refusal(failure: Option<SaveFailureCategory>) -> String {
     match failure {
         Some(category) => format!(
-            "workspace could not be saved: {}. {}",
+            "this window could not be saved: {}. {}",
             category.label(),
             category.guidance()
         ),
-        None => "the workspace hasn't finished saving yet. Try again in a moment.".to_owned(),
+        None => "this window hasn't finished saving yet. Try again in a moment.".to_owned(),
     }
 }
 
@@ -3670,10 +3692,10 @@ fn window_state_refusal(category: SaveFailureCategory, refused: &[QuarantinedWri
         .collect::<Vec<_>>()
         .join("; ");
     format!(
-        "workspace could not be saved: storage refused part of the window's own state ({}): \
+        "this window could not be saved: storage refused part of the window's own state ({}): \
          {subjects}. {}",
         category.label(),
-        QUARANTINE_GUIDANCE
+        quarantine_guidance(refused)
     )
 }
 

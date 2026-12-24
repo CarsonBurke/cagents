@@ -729,7 +729,7 @@ fn restore_past_deadline() -> (Cagents, CardId) {
     assert!(app.notice_stands(NoticeKey::StartupRecovery));
     assert_eq!(
         app.startup_terminal_tab_status(card),
-        Some(Some(("Waiting for the shared workspace", true)))
+        Some(Some(("Waiting for your projects to load", true)))
     );
     (app, card)
 }
@@ -809,7 +809,7 @@ fn a_changed_pane_inventory_at_the_deadline_keeps_the_confirmed_restore() {
         if settled == 1 {
             assert_eq!(
                 app.startup_terminal_tab_status(cards[1]),
-                Some(Some(("Waiting for the shared workspace", true)))
+                Some(Some(("Waiting for your projects to load", true)))
             );
         } else {
             assert!(
@@ -1149,17 +1149,17 @@ fn a_stale_inspection_does_not_hide_a_real_save_error() {
     };
     assert_eq!(
         settings.as_ref().unwrap_err(),
-        "workspace storage unavailable"
+        "this window has nowhere to save"
     );
     assert_eq!(
         workspace.as_ref().unwrap_err(),
-        "workspace storage unavailable"
+        "this window has nowhere to save"
     );
     drop(app.startup_panes_saved(settings, workspace));
     let reason = reported(&app).unwrap();
     assert_readable(reason);
     assert!(reason.starts_with("Saved panes reconnected"), "{reason}");
-    assert!(reason.contains("workspace storage unavailable"));
+    assert!(reason.contains("this window has nowhere to save"));
     assert!(!reason.contains(DETAIL));
 }
 
@@ -1694,7 +1694,7 @@ fn a_report_tells_held_panes_from_failed_ones() {
     );
     assert!(
         report.contains(
-            "1 saved pane is waiting for the shared workspace: \u{201c}Held\u{201d}. Nothing is needed from you now; once the workspace is ready, it reconnects when you open it."
+            "1 saved pane is waiting for your projects to load: \u{201c}Held\u{201d}. Nothing is needed from you now; once they have loaded, it reconnects when you open it."
         ),
         "{report}"
     );
@@ -1742,7 +1742,7 @@ fn a_budget_report_gives_held_panes_their_next_step() {
     );
     assert!(
         report.contains(
-            "1 saved pane is waiting for the shared workspace: \u{201c}Held\u{201d}. Nothing is needed from you now; once the workspace is ready, it reconnects when you open it."
+            "1 saved pane is waiting for your projects to load: \u{201c}Held\u{201d}. Nothing is needed from you now; once they have loaded, it reconnects when you open it."
         ),
         "{report}"
     );
@@ -1768,7 +1768,7 @@ fn a_chat_awaiting_admission_is_held() {
     let report = app.startup_incomplete(&[chat], &[], &[], None);
     assert!(
         report.contains(
-            "It reopens on its own once the workspace is ready; until then, opening it shows any unsent text."
+            "It reopens on its own once they have loaded; until then, opening it shows any unsent text."
         ),
         "{report}"
     );
@@ -1900,13 +1900,10 @@ fn a_chat_with_the_store_unavailable_is_not_told_it_reopens_on_its_own() {
     assert!(!app.startup_pane_held(chat));
     let report = app.startup_incomplete(&[chat], &[], &[], None);
     assert!(
-        report.contains("cannot reopen while the shared workspace is unavailable"),
+        report.contains("cannot reopen until your projects can load"),
         "{report}"
     );
-    assert!(
-        report.contains(crate::workspace_model::REGISTRY_UNAVAILABLE),
-        "{report}"
-    );
+    assert!(report.contains(super::REGISTRY_UNREAD), "{report}");
     assert!(!report.contains("on its own"), "{report}");
     assert!(!report.contains("Open it"), "{report}");
 }

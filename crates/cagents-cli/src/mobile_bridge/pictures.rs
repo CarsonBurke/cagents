@@ -8,7 +8,9 @@
 //! only a phone that may start work, which could have an agent read any file
 //! out, is shown the files; another opens the images the computer stored, as
 //! before. A picture on the web is never fetched, here or by the phone:
-//! that would tell its host about the conversation.
+//! that would tell its host about the conversation. One committed to the
+//! conversation's own repository, such as a pull request's, is read from
+//! there.
 
 use std::{
     collections::HashMap,
@@ -19,6 +21,7 @@ use std::{
 
 use cagents::{
     chat,
+    chat_pictures::{self, CommittedPicture, Unread},
     device_service::{FileStamp, MAX_DEVICE_IMAGE_BYTES},
     digest::hex,
     document_link::{self, DocumentLink},
@@ -45,6 +48,8 @@ pub enum Source<'a> {
     /// The computer's image store, which checks its receipt.
     Stored(&'a chat::ImageReference),
     File(PathBuf),
+    /// The repository the conversation is in, if it holds the commit.
+    Committed(CommittedPicture),
 }
 
 /// The picture of `item` that a phone names, or the one an image item is; a
@@ -75,7 +80,10 @@ fn named<'a>(item: &'a chat::Item, picture: Option<&str>, directory: &Path) -> O
             let address = addresses(item)
                 .into_iter()
                 .find(|address| id(address) == picture)?;
-            located(&address, directory).map(Source::File)
+            match chat_pictures::committed(&address) {
+                Some(picture) => Some(Source::Committed(picture)),
+                None => located(&address, directory).map(Source::File),
+            }
         }
     }
 }
@@ -144,6 +152,9 @@ pub struct Known {
     /// Whether the phone may see the files.
     files: bool,
     headers: HashMap<PathBuf, (FileStamp, Header)>,
+    /// Each committed picture by its address, which always names the same
+    /// one; none where the repository doesn't hold it.
+    committed: HashMap<String, Option<api::Picture>>,
 }
 
 impl Known {
@@ -151,12 +162,15 @@ impl Known {
         Self {
             files,
             headers: HashMap::new(),
+            committed: HashMap::new(),
         }
     }
 
     /// The pictures `item` shows, as the phone is told of them: none, nor
     /// whether a file exists, to one that may not see the files.
     pub fn of(&mut self, item: &chat::Item, directory: &Path) -> Vec<api::Picture> {
+        // A commit the repository lacked may have been fetched since.
+        self.committed.retain(|_, picture| picture.is_some());
         self.with(item, directory, &[])
     }
 
@@ -184,6 +198,9 @@ impl Known {
                 if let Some(held) = held.iter().find(|held| held.address == address) {
                     return Some(held.clone());
                 }
+                if let Some(picture) = chat_pictures::committed(&address) {
+                    return self.committed(address, &picture, directory);
+                }
                 let path = located(&address, directory)?;
                 let (mut picture, modified) = self.picture(&path);
                 picture.id = id(&address);
@@ -196,6 +213,40 @@ impl Known {
                 Some(picture)
             })
             .collect()
+    }
+
+    /// The picture `address` names in the repository `directory` is in. One
+    /// it doesn't hold is none, and stays a link.
+    fn committed(
+        &mut self,
+        address: String,
+        picture: &CommittedPicture,
+        directory: &Path,
+    ) -> Option<api::Picture> {
+        if let Some(known) = self.committed.get(&address) {
+            return known.clone();
+        }
+        let shown = match picture.read(directory, api::MAX_DOWNLOAD_IMAGE_BYTES) {
+            Ok(bytes) => Some(match header(&bytes) {
+                Header::Size(width, height) => api::Picture {
+                    width,
+                    height,
+                    ..Default::default()
+                },
+                Header::Unfinished => api::Picture::default(),
+                Header::Other => unavailable(NOT_A_PICTURE),
+            }),
+            Err(Unread::TooLarge) => Some(unavailable(TOO_LARGE)),
+            Err(Unread::Absent) => None,
+        }
+        .map(|shown| api::Picture {
+            id: id(&address),
+            version: id(&address),
+            address: address.clone(),
+            ..shown
+        });
+        self.committed.insert(address, shown.clone());
+        shown
     }
 
     /// The picture an image item is. An attached file that is no picture has
@@ -260,7 +311,7 @@ impl Known {
             Header::Other => return (unavailable(NOT_A_PICTURE), None),
         };
         if stamp.len > MAX_DEVICE_IMAGE_BYTES as u64 {
-            return (unavailable("This picture is too large to show here."), None);
+            return (unavailable(TOO_LARGE), None);
         }
         let modified = stamp.modified.unwrap_or_default();
         (
@@ -277,6 +328,7 @@ impl Known {
     }
 }
 
+const TOO_LARGE: &str = "This picture is too large to show here.";
 const NOT_A_PICTURE: &str = "This file isn’t a picture the phone can show.";
 
 fn unavailable(why: &str) -> api::Picture {

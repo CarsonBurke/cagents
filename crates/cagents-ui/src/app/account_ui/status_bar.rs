@@ -1,12 +1,13 @@
 //! The bar along the bottom of the window, and its accounts popup.
 //!
-//! The bar answers one question at a glance: can my agents keep going? It
-//! names the account the agent in front runs on, with what is left of the
-//! limit that will stop it first and when that resets, then any other
-//! account in use that is nearly out. Every other account, and every other
-//! figure, is in the popup.
+//! The bar speaks up when an agent may soon not keep going. It names the
+//! account the agent in front runs on once that is nearly out, with what is
+//! left of the limit that will stop it first and when that resets, then any
+//! other account in use that is. What a chat in view says already it leaves
+//! out. Every other account, and every other figure, is in the popup.
 
 use super::*;
+use crate::app::chat_ui::limit_wait::SaidOut;
 
 /// Between two accounts in the bar.
 const RULE_HEIGHT: f32 = 12.0;
@@ -15,7 +16,8 @@ const RECENT_AGENTS: usize = 8;
 
 /// The accounts the bar names.
 struct BarAccounts<'a> {
-    /// The one the agent in front runs on, where it is known.
+    /// The one the agent in front runs on, where that is nearly out or the
+    /// reader chose figures of its agent for the bar.
     current: Option<&'a AccountState>,
     /// The others in use that can't, or soon can't, take work, the most
     /// urgent first.
@@ -291,12 +293,66 @@ impl Cagents {
                     .copied()
                     .filter(|card| self.workspace.visibility(*card).is_some()),
             )
-            .chain(
-                self.workspace.shown().filter(|card| {
-                    self.workspace.visibility(*card) == Some(VisibilityClass::Visible)
-                }),
-            )
+            .chain(self.panes_in_view())
             .find(|card| self.agent_launch(*card).is_some())
+    }
+
+    fn panes_in_view(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.workspace
+            .shown()
+            .filter(|card| self.workspace.visibility(*card) == Some(VisibilityClass::Visible))
+    }
+
+    /// Those of `accounts` that no chat in view says are out of usage.
+    fn not_said_out<'a>(&self, accounts: Vec<&'a AccountState>) -> Vec<&'a AccountState> {
+        let said: Vec<_> = self
+            .panes_in_view()
+            .filter_map(|card| match self.cards.get(&card) {
+                Some(CardRuntime::Chat(runtime)) => Some((
+                    runtime.said_out_of_usage()?,
+                    runtime.session.launch.provider,
+                    self.agent_account(card),
+                )),
+                _ => None,
+            })
+            .collect();
+        if said.is_empty() {
+            return accounts;
+        }
+        let now = self.account_ui.now_ms;
+        accounts
+            .into_iter()
+            .filter(|account| {
+                self.lead_chip(account, now).tone != ChipTone::Exhausted
+                    || !said.iter().any(|(out, provider, own)| match out {
+                        SaidOut::Every => *provider == account.account.provider,
+                        SaidOut::Own => {
+                            own.is_some_and(|own| own.id == account.id || same_login(own, account))
+                        }
+                    })
+            })
+            .collect()
+    }
+
+    /// Whether the composer of a chat in view names `account`, and no chat
+    /// in view speaks of another account of the same agent, which the
+    /// agent's name alone could then mean as well.
+    fn only_one_named_in_view(&self, account: &AccountState) -> bool {
+        let mut named = false;
+        for card in self.panes_in_view() {
+            let Some(shown) = self.agent_account(card) else {
+                continue;
+            };
+            let names = self.composer_names_account(card);
+            if shown.id == account.id {
+                named |= names;
+            } else if shown.account.provider == account.account.provider
+                && (names || self.limit_line_shown(card))
+            {
+                return false;
+            }
+        }
+        named
     }
 
     /// The accounts in use that can't, or soon can't, take work, the most
@@ -350,7 +406,24 @@ impl Cagents {
         if let Some(current) = current {
             low.retain(|account| account.id != current.id && !same_login(account, current));
         }
-        BarAccounts { current, low }
+        let now = self.account_ui.now_ms;
+        let current = current.filter(|account| {
+            self.figures_chosen(account.account.provider)
+                || (self.lead_chip(account, now).tone.warns()
+                    && !self.not_said_out(vec![*account]).is_empty())
+        });
+        BarAccounts {
+            current,
+            low: self.not_said_out(low),
+        }
+    }
+
+    /// Whether the reader chose figures of `provider`'s accounts for the bar.
+    fn figures_chosen(&self, provider: Provider) -> bool {
+        self.settings
+            .usage_preview_rows
+            .get(provider.executable())
+            .is_some_and(|rows| !rows.is_empty())
     }
 
     /// `account` by its tightest limit.
@@ -429,32 +502,33 @@ impl Cagents {
         let sole = listed.next().is_none().then(|| first.id.clone());
         let now = self.account_ui.now_ms;
         let BarAccounts { current, low } = self.bar_accounts();
-        let segments: Vec<Segment> = current
-            .map(|account| self.segment(account, true, now))
+        let mut segments: Vec<Segment> = Vec::with_capacity(2);
+        for (account, chosen) in current
+            .map(|account| (account, true))
             .into_iter()
-            .chain(low.first().map(|account| self.segment(account, false, now)))
-            .collect();
+            .chain(low.first().map(|account| (*account, false)))
+        {
+            let mut segment = self.segment(account, chosen, now);
+            // The composer above says which account the agent in front runs
+            // on, so the agent's name does here. Any other account's address
+            // is what tells it from that one.
+            if chosen && self.only_one_named_in_view(account) {
+                segment.agent = None;
+                account.name().clone_into(&mut segment.name);
+            }
+            segments.push(segment);
+        }
         let more = low.len().saturating_sub(1);
         let mut candidates: Vec<Element<'_, Message>> = Vec::with_capacity(DETAILS.len());
         let mut tip;
         let words;
         if segments.is_empty() {
-            // With no agent in front and nothing running low, the bar says
-            // just that, provided every account's figures are known and
-            // bear it out.
-            let any_left = self.popup_accounts().all(|account| {
-                let chip = self.lead_chip(account, now);
-                chip.known && chip.tone == ChipTone::Current
-            });
-            let all_well = "No account is running low";
-            words = any_left.then(|| all_well.to_owned());
-            let quiet = |text: &'static str| -> Element<'_, Message> {
-                one_line(text)
+            words = None;
+            candidates.push(
+                one_line("Accounts")
                     .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .into()
-            };
-            candidates.extend(any_left.then(|| quiet(all_well)));
-            candidates.push(quiet("Accounts"));
+                    .into(),
+            );
             tip = RichTip::new("Show every account and what it has left");
         } else {
             for detail in DETAILS {
