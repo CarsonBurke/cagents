@@ -2996,7 +2996,7 @@ pub(super) fn connect_registry(
     requests
 }
 
-/// Answers the seed of the new `channel` that holds only `card`.
+/// Lists the new `channel`, which holds only `card`, and answers its seed.
 pub(super) fn admit_new_channel(
     app: &mut Cagents,
     requests: &crate::app::workspace_model_sync::TestModelRequests,
@@ -3008,6 +3008,22 @@ pub(super) fn admit_new_channel(
     let seed = std::iter::from_fn(|| requests.try_recv().ok())
         .find(|edit| matches!(edit, ModelEdit::SeedView { scope: seeded, .. } if *seeded == scope))
         .expect("the new channel is published");
+    let CardKind::Chat(session) = &app.card_state(card).unwrap().kind else {
+        panic!("the channel holds a chat");
+    };
+    let repository = session.launch.recipe.working_directory.clone();
+    app.workspace_model
+        .channels
+        .push(crate::workspace_model::ModelChannel {
+            id: channel,
+            repository,
+            title: String::new(),
+            title_source: Default::default(),
+            ordinal: 1,
+            checkout: None,
+            internal: false,
+            agent_title: None,
+        });
     let mut view = View::empty(channel);
     view.revision = 1;
     view.panes
