@@ -335,22 +335,34 @@ fn last_words(report: &str) -> Vec<String> {
     while !printed.is_char_boundary(start) {
         start += 1;
     }
-    let mut lines: Vec<_> = crate::process::readable_lines(&printed.as_bytes()[start..])
+    last_said(crate::process::readable_lines(&printed.as_bytes()[start..]))
+}
+
+/// The last of `lines` that can say why a provider ended.
+fn last_said(lines: impl Iterator<Item = String>) -> Vec<String> {
+    let mut lines: Vec<_> = lines
         .filter_map(|line| said_line(&line).map(str::to_owned))
         .collect();
     lines.drain(..lines.len().saturating_sub(LAST_LINES));
     lines
 }
 
+/// Why a provider ended, by the `lines` it printed as errors: one bounded
+/// line, or `None` when they give no reason.
+pub fn printed_reason(lines: impl Iterator<Item = String>) -> Option<String> {
+    stated_reason(&last_said(lines))
+}
+
 /// What a printed line says, without the time and level a log leads it with.
 /// `None` for one that gives no reason: a log line below an error, a stack
-/// frame, a hint about traces, or a line without words.
+/// frame, a hint about traces, the runtime's version, or a line without words.
 fn said_line(line: &str) -> Option<&str> {
     let line = line.trim();
     if !line.contains(char::is_alphanumeric)
         || line.starts_with("at ")
         || line.starts_with("note: ")
         || line.starts_with("Node.js v")
+        || line.starts_with("Bun v")
     {
         return None;
     }
@@ -372,7 +384,7 @@ fn stated_reason(lines: &[String]) -> Option<String> {
     const LIMIT: usize = 160;
     let named = lines.iter().rposition(|line| {
         let line = line.to_ascii_lowercase();
-        ["error", "fatal", "panicked at"]
+        ["error", "fatal", "panic"]
             .iter()
             .any(|word| line.contains(word))
     });
@@ -2215,6 +2227,12 @@ mod tests {
             (
                 "Error: spawn ENOENT\n    at Process.onexit (node:internal/child_process:1:2)\n\nNode.js v22.1.0",
                 "Error: spawn ENOENT",
+            ),
+            // Claude Code's runtime closes with its own version.
+            ("it can't go on\n\nBun v1.5.0 (Linux x64)", "it can't go on"),
+            (
+                "Bun v1.5.0 (6a65ecb61) Linux x64\npanic(main thread): Segmentation fault at address 0x0\noh no: Bun has crashed",
+                "panic(main thread): Segmentation fault at address 0x0",
             ),
         ] {
             assert_eq!(
