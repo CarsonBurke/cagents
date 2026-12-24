@@ -183,7 +183,15 @@ fn mutation_authority(
 }
 
 /// Why a comment cannot join a pending review of an older head.
-pub const OLD_HEAD_REVIEW: &str = "Your pending review is on an older commit, so nothing was added to it. Discard it from Finish review to start one on this head, or comment now.";
+pub const OLD_HEAD_REVIEW: &str = "Your pending review is on an older commit, so nothing was added to it. Submit or discard it from Finish review to start one on this head, or comment now.";
+
+/// The commit a submission is for: the pending review's own, which a push
+/// leaves behind, or else the head.
+pub(super) fn submitted_commit(context: &ReviewContext) -> &str {
+    (context.pending.as_ref())
+        .and_then(|pending| pending.commit_oid.as_deref())
+        .unwrap_or(&context.head_oid)
+}
 
 fn pending_review(
     api: &dyn GitHubReviewApi,
@@ -347,7 +355,7 @@ fn execute_current(
             return Err(Outcome::Refused("Write a review summary or add a pending comment before submitting a Comment review.".into()));
         }
         if request.pull_request_id != current.pull_request_id
-            || request.commit_oid != current.head_oid
+            || request.commit_oid != submitted_commit(current)
             || request.review_id.as_deref()
                 != current.pending.as_ref().map(|review| review.id.as_str())
             || expected.pending != current.pending
@@ -359,13 +367,6 @@ fn execute_current(
         }
         if current.viewer_is_author && request.event != ReviewEvent::Comment {
             return Err(Outcome::Refused("You can comment on your own pull request, but cannot approve it or request changes.".into()));
-        }
-        if current
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.commit_oid.as_deref() != Some(current.head_oid.as_str()))
-        {
-            return Err(Outcome::Refused("The pending review belongs to another commit. Use Discard pending review, then start a review on the current head.".into()));
         }
         if current
             .pending
@@ -750,6 +751,45 @@ mod tests {
             Ok(())
         );
         assert_eq!(&*api.discarded.lock().unwrap(), &["REVIEW_1"]);
+    }
+
+    /// GitHub submits a pending review on the commit it was written on, so a
+    /// push doesn't stand in its way. Confirmed on one head, it isn't sent
+    /// once there is another.
+    #[test]
+    fn a_pending_review_is_submitted_on_its_own_commit_after_a_push() {
+        let api = ScriptedApi::new();
+        let mut current = context();
+        current.head_oid = "c".repeat(40);
+        current.pending.as_mut().unwrap().comment_count = 0;
+        assert_eq!(submitted_commit(&current), "a".repeat(40));
+        let repo = repository();
+        let submit = |expected: &ReviewContext| {
+            execute_current(
+                &api,
+                &repo,
+                &PullRequestKey::new(repo.clone(), 1).unwrap(),
+                &current,
+                expected,
+                &Mutation::Submit {
+                    request: SubmitReviewRequest {
+                        pull_request_id: expected.pull_request_id.clone(),
+                        review_id: Some("REVIEW_1".into()),
+                        commit_oid: submitted_commit(expected).to_owned(),
+                        event: ReviewEvent::Approve,
+                        body: String::new(),
+                    },
+                    comments: Vec::new(),
+                },
+                &CancellationToken::new(),
+            )
+        };
+        let mut before_the_push = current.clone();
+        before_the_push.head_oid = "a".repeat(40);
+        assert!(matches!(submit(&before_the_push), Err(Outcome::Refused(_))));
+        assert!(api.submitted.lock().unwrap().is_empty());
+        assert_eq!(submit(&current), Ok(()));
+        assert_eq!(api.submitted.lock().unwrap()[0].commit_oid, "a".repeat(40));
     }
 
     #[test]

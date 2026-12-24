@@ -1424,13 +1424,6 @@ impl State {
                     );
                     return ActionTask::none();
                 }
-                if self.pending_on_old_head() {
-                    self.discussion.submit_error = Some(
-                        "This pending review is on an older commit. Discard it to review the current head."
-                            .into(),
-                    );
-                    return ActionTask::none();
-                }
                 if self.discussion.event == ReviewEvent::Comment
                     && self.discussion.summary.text().trim().is_empty()
                     && self.pending_count() == 0
@@ -1442,7 +1435,7 @@ impl State {
                     let request = SubmitReviewRequest {
                         pull_request_id: authority.context.pull_request_id.clone(),
                         review_id: authority.context.pending.as_ref().map(|p| p.id.clone()),
-                        commit_oid: authority.context.head_oid.clone(),
+                        commit_oid: discussion::submitted_commit(&authority.context).to_owned(),
                         event: self.discussion.event,
                         body: self.discussion.summary.text(),
                     };
@@ -1576,11 +1569,7 @@ impl State {
 
     /// GitHub accepts no new comment into a pending review of an older head.
     fn pending_on_old_head(&self) -> bool {
-        self.context.as_ref().is_some_and(|context| {
-            context.pending.as_ref().is_some_and(|pending| {
-                pending.commit_oid.as_deref() != Some(context.head_oid.as_str())
-            })
-        })
+        self.context.as_ref().is_some_and(is_pending_on_old_head)
     }
 
     /// Whether the pending comments a submission would carry are still being
@@ -1687,11 +1676,16 @@ impl State {
             rows.push(design::heading(format!("{}?", request.event.label())).into());
             rows.push(
                 design::body(format!(
-                    "Submits to {}/{} #{} at commit {} with {comments}.",
+                    "Submits to {}/{} #{} at {} with {comments}.{}",
                     authority.target.repository.owner,
                     authority.target.repository.name,
                     authority.target.pull_request.number,
-                    request.commit_oid.get(..7).unwrap_or(&request.commit_oid),
+                    reviewed_commit(&authority.context),
+                    if is_pending_on_old_head(&authority.context) {
+                        NEWER_COMMITS
+                    } else {
+                        ""
+                    },
                 ))
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .into(),
@@ -1729,15 +1723,24 @@ impl State {
             ));
         } else {
             rows.push(design::heading("Finish your review").into());
-            let old_head = self.pending_on_old_head();
             let reading = self.reading_pending();
-            if let Some(pending) = self
-                .context
-                .as_ref()
-                .and_then(|context| context.pending.as_ref())
+            if let Some(context) = &self.context
+                && let Some(pending) = &context.pending
             {
-                let commit = pending.commit_oid.as_deref().unwrap_or("unknown");
-                rows.push(design::body(format!("You have a pending review with {} on {}.{}", comment_count(pending.comment_count), commit.get(..7).unwrap_or(commit), if old_head { " This review belongs to an old head. Discard it to start a review on the current head." } else { "" })).into());
+                rows.push(
+                    design::body(format!(
+                        "You have a pending review with {} on {}.{}",
+                        comment_count(pending.comment_count),
+                        reviewed_commit(context),
+                        if self.pending_on_old_head() {
+                            NEWER_COMMITS
+                        } else {
+                            ""
+                        },
+                    ))
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .into(),
+                );
                 rows.push(
                     crate::ui_controls::button::secondary("Discard pending review…")
                         .id(self.question_ids.discard_in_review.clone())
@@ -1745,10 +1748,7 @@ impl State {
                         .into(),
                 );
             }
-            // Its comments can't be published to this head, so promising
-            // them would contradict the explanation above.
-            if !old_head {
-                rows.push(
+            rows.push(
                 design::caption(match pending {
                     _ if reading => "Reading your pending comments…".to_owned(),
                     0 => "No pending comments. Comment on a line from the diff gutter, or on a whole file from its toolbar.".to_owned(),
@@ -1758,102 +1758,95 @@ impl State {
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .into(),
             );
-            }
             let own = self.context.as_ref().is_some_and(|c| c.viewer_is_author);
             let drafting = self.discussion.composer.is_some();
             let empty_comment = self.discussion.event == ReviewEvent::Comment
                 && self.discussion.summary.text().trim().is_empty()
                 && pending == 0
                 && !reading;
-            let submit = (enabled && !drafting && !empty_comment && !old_head && !reading)
+            let submit = (enabled && !drafting && !empty_comment && !reading)
                 .then_some(Action::PrepareSubmit);
-            // None of these can be used until the old review is discarded,
-            // which leaves Discard as the way forward.
-            if !old_head {
-                if own {
-                    rows.push(design::caption("GitHub allows comments on your own pull request, but not approval or requests for changes.").into());
-                }
-                let editor =
-                    crate::ui_controls::field::editor("Review summary", &self.discussion.summary)
-                        .id(self.question_ids.summary.clone())
-                        .placeholder("Write a review summary (optional)")
-                        .height(96);
-                let mut editor = sends(editor, submit.clone());
-                if !self.holds(cache::Sent::Summary) {
-                    editor = editor.on_action(Action::Summary);
-                }
-                rows.push(editor.into());
-                let mut choices: Vec<Element<'_, Action>> = [
-                    (
-                        ReviewEvent::Comment,
-                        "Submit general feedback without explicit approval.",
-                    ),
-                    (
-                        ReviewEvent::Approve,
-                        "Give your approval to merge these changes.",
-                    ),
-                    (
-                        ReviewEvent::RequestChanges,
-                        "Submit feedback that must be addressed before merging.",
-                    ),
-                ]
-                .into_iter()
-                .map(|(event, description)| {
-                    event_choice(
-                        event,
-                        description,
-                        event == self.discussion.event,
-                        enabled && (!own || event == ReviewEvent::Comment),
+            if own {
+                rows.push(design::caption("GitHub allows comments on your own pull request, but not approval or requests for changes.").into());
+            }
+            let editor =
+                crate::ui_controls::field::editor("Review summary", &self.discussion.summary)
+                    .id(self.question_ids.summary.clone())
+                    .placeholder("Write a review summary (optional)")
+                    .height(96);
+            let mut editor = sends(editor, submit.clone());
+            if !self.holds(cache::Sent::Summary) {
+                editor = editor.on_action(Action::Summary);
+            }
+            rows.push(editor.into());
+            let mut choices: Vec<Element<'_, Action>> = [
+                (
+                    ReviewEvent::Comment,
+                    "Submit general feedback without explicit approval.",
+                ),
+                (
+                    ReviewEvent::Approve,
+                    "Give your approval to merge these changes.",
+                ),
+                (
+                    ReviewEvent::RequestChanges,
+                    "Submit feedback that must be addressed before merging.",
+                ),
+            ]
+            .into_iter()
+            .map(|(event, description)| {
+                event_choice(
+                    event,
+                    description,
+                    event == self.discussion.event,
+                    enabled && (!own || event == ReviewEvent::Comment),
+                )
+            })
+            .collect();
+            if own {
+                choices.push(
+                    design::caption(
+                        "You can’t approve or request changes on your own pull request.",
                     )
-                })
-                .collect();
-                if own {
-                    choices.push(
-                        design::caption(
-                            "You can’t approve or request changes on your own pull request.",
-                        )
-                        .wrapping(iced::widget::text::Wrapping::Word)
-                        .into(),
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .into(),
+                );
+            }
+            rows.push(
+                widget::column::with_children(choices)
+                    .spacing(space::XXS)
+                    .into(),
+            );
+            if drafting {
+                if let Some(composer) = &self.discussion.composer {
+                    let mut editor =
+                        crate::ui_controls::field::editor("Review comment", &composer.content)
+                            .placeholder("Leave a review comment…")
+                            .height(100);
+                    if !self.holds(cache::Sent::Composer) {
+                        editor = editor.on_action(Action::Composer);
+                    }
+                    rows.push(editor.into());
+                    rows.push(
+                        crate::ui_controls::button::quiet("Discard local comment")
+                            .on_press_maybe(self.can_discard_draft().then_some(Action::Cancel))
+                            .into(),
                     );
                 }
                 rows.push(
-                    widget::column::with_children(choices)
-                        .spacing(space::XXS)
-                        .into(),
-                );
-                if drafting {
-                    if let Some(composer) = &self.discussion.composer {
-                        let mut editor =
-                            crate::ui_controls::field::editor("Review comment", &composer.content)
-                                .placeholder("Leave a review comment…")
-                                .height(100);
-                        if !self.holds(cache::Sent::Composer) {
-                            editor = editor.on_action(Action::Composer);
-                        }
-                        rows.push(editor.into());
-                        rows.push(
-                            crate::ui_controls::button::quiet("Discard local comment")
-                                .on_press_maybe(self.can_discard_draft().then_some(Action::Cancel))
-                                .into(),
-                        );
-                    }
-                    rows.push(
-                        design::caption(
-                            "Save or cancel the comment you’re writing before submitting.",
-                        )
+                    design::caption("Save or cancel the comment you’re writing before submitting.")
                         .class(cosmic::theme::Text::Custom(design::warning_text))
                         .wrapping(iced::widget::text::Wrapping::Word)
                         .into(),
-                    );
-                }
-                if empty_comment {
-                    rows.push(
-                        design::caption(
-                            "Write a summary or add a pending comment to submit a Comment review.",
-                        )
-                        .into(),
-                    );
-                }
+                );
+            }
+            if empty_comment {
+                rows.push(
+                    design::caption(
+                        "Write a summary or add a pending comment to submit a Comment review.",
+                    )
+                    .into(),
+                );
             }
             rows.push(popup_actions(
                 crate::ui_controls::button::secondary("Cancel")
@@ -1863,11 +1856,7 @@ impl State {
                         .instead("Saving…", self.discussion.busy)
                         .id(self.question_ids.submit.clone())
                         .on_press_maybe(submit),
-                    if old_head {
-                        crate::interaction::RichTip::new(
-                            "Discard the pending review on the older commit before submitting.",
-                        )
-                    } else if empty_comment {
+                    if empty_comment {
                         crate::interaction::RichTip::new(
                             "Write a summary or add a pending comment to submit a Comment review.",
                         )
@@ -2112,6 +2101,26 @@ const REVIEW_POPUP_OFFSET: f32 = 30.0;
 const REVIEW_POPUP_WIDTH: f32 = 380.0;
 /// A few lines, for an answer in a sentence or two.
 const COMMENT_BOX_HEIGHT: f32 = 72.0;
+
+fn is_pending_on_old_head(context: &ReviewContext) -> bool {
+    context
+        .pending
+        .as_ref()
+        .is_some_and(|pending| pending.commit_oid.as_deref() != Some(context.head_oid.as_str()))
+}
+
+/// The commit `context`'s review is for, as a person reads it.
+fn reviewed_commit(context: &ReviewContext) -> String {
+    match &context.pending {
+        Some(pending) if pending.commit_oid.is_none() => "an earlier commit".into(),
+        _ => {
+            let commit = discussion::submitted_commit(context);
+            format!("commit {}", commit.get(..7).unwrap_or(commit))
+        }
+    }
+}
+
+const NEWER_COMMITS: &str = " It doesn’t cover the commits pushed since.";
 
 fn comment_count(count: u64) -> String {
     match count {
@@ -2686,7 +2695,7 @@ impl State {
             }
             if pending_on_old_head && !editing {
                 rows.push(
-                    design::caption("Your pending review is on an older commit, so this can't be added to it. Discard that review to start one on this head, or comment now.")
+                    design::caption("Your pending review is on an older commit, so this can't be added to it. Submit or discard that review to start one on this head, or comment now.")
                         .wrapping(iced::widget::text::Wrapping::Word)
                         .into(),
                 );

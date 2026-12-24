@@ -1269,11 +1269,6 @@ fn the_composer_opens_the_discard_confirmation_in_the_review_popover() {
         &state.discussion.discard_confirmation,
         Some((_, review)) if review == "REVIEW_old"
     ));
-    drop(state.update_discussion(Action::PrepareSubmit));
-    assert!(
-        state.discussion.confirmation.is_none() && state.discussion.submit_error.is_some(),
-        "an old-head review is discarded, not submitted"
-    );
     drop(state.update_discussion(Action::ConfirmDiscard));
     assert!(state.discussion.busy);
     drop(state.update_discussion(Action::Finished {
@@ -1282,6 +1277,40 @@ fn the_composer_opens_the_discard_confirmation_in_the_review_popover() {
     }));
     assert_eq!(state.notice.as_deref(), Some("Pending review discarded."));
     assert!(!state.discussion.review_open, "back to the composer");
+}
+
+/// A push leaves a pending review on the commit it was written on, where it
+/// can still be submitted, and the question says what it covers.
+#[test]
+fn a_review_of_an_older_head_can_be_submitted() {
+    let mut state = ready();
+    with_old_head_review(&mut state);
+    let mut conversation = pending_comment();
+    conversation.threads[0].outdated = true;
+    read_discussion(&mut state, conversation);
+    drop(state.update_discussion(Action::ToggleReview));
+    let says = |state: &State, words: &str| {
+        crate::pull_request_review::tests::element_texts(state.review_popup_for_test())
+            .iter()
+            .any(|text| text.contains(words) && text.contains("doesn’t cover the commits"))
+    };
+    assert!(says(&state, "1 comment on commit 0000000."));
+    drop(state.update_discussion(Action::PrepareSubmit));
+    let (_, request, comments) = state.discussion.confirmation.as_ref().unwrap();
+    assert_eq!(request.commit_oid, "0".repeat(40));
+    assert_eq!(comments.len(), 1);
+    assert!(says(&state, "at commit 0000000 with 1 pending comment."));
+
+    drop(state.update_discussion(Action::ConfirmSubmit));
+    drop(state.update_discussion(Action::Finished {
+        generation: state.generation,
+        outcome: Outcome::Declined("Review is outdated.".into()),
+    }));
+    assert_eq!(
+        state.discussion.submit_error.as_deref(),
+        Some("GitHub didn’t accept the review. Review is outdated.")
+    );
+    assert_eq!(state.pending_count(), 1);
 }
 
 /// Escape or Cancel closes the review popover back on Review, the

@@ -1070,7 +1070,8 @@ impl ReplyToThreadRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitReviewRequest {
     pub pull_request_id: String,
-    /// The immutable diff head shown by the confirmation surface.
+    /// The commit the confirmation surface names: the pending review's own, or
+    /// the head a new one is created on.
     pub commit_oid: String,
     pub review_id: Option<String>,
     pub event: ReviewEvent,

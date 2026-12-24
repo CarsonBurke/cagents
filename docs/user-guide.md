@@ -651,7 +651,9 @@ with an optional pull request comment and **Comment**, **Approve**, or
 **Finish review** with their count. Save or cancel an open composer first.
 **Submit review** then confirms the repository, pull request, exact commit,
 event, comment, and pending count. The app rechecks the repository, signed-in
-account, commit, and pending comment contents before sending. If a request's
+account, commit, and pending comment contents before sending. After a push, a
+pending review can still be submitted on the commit it was written on, and the
+question says that it doesn't cover the newer ones. If a request's
 answer is lost, the pane asks you to check GitHub rather than silently posting
 it again. While the pane hides its files, the question and the review's notices
 are above the description or the file. The same controls are available in ceditor's Pull requests panel.
