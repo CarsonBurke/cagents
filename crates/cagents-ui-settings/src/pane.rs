@@ -931,7 +931,18 @@ vec![settings_group("", "", fields),            settings_group(
                             draft.candidates_enabled,
                         )
                         .keywords("show candidates candidates_enabled draft"),
-                    ],
+                    ]
+                    .into_iter()
+                    // Only Linux can say that no other program uses a folder.
+                    .chain(cfg!(target_os = "linux").then(|| {
+                        toggle(
+                            SettingsField::DeleteFinishedWorktrees,
+                            "A day after its pull request merged, if it holds no unsaved work and nothing in cagents uses it. Its branch stays.",
+                            draft.delete_finished_worktrees,
+                        )
+                        .keywords("clean up cleanup merged landed remove disk space automatic delete_finished_worktrees")
+                    }))
+                    .collect(),
                 ),
                 settings_group(
                     "Commits",
@@ -1135,6 +1146,11 @@ vec![settings_group("", "", fields),            settings_group(
                     draft.editor_syntax_theme,
                     |enabled| Action::SettingsChanged {
                         field: SettingsField::EditorAutoSave,
+                        value: enabled.to_string(),
+                    },
+                    draft.editor_auto_close,
+                    |enabled| Action::SettingsChanged {
+                        field: SettingsField::EditorAutoClose,
                         value: enabled.to_string(),
                     },
                     |enabled| Action::SettingsChanged {
@@ -3539,6 +3555,7 @@ mod keyboard_table_tests {
             ("Editor font family", SettingsField::EditorFontFamily),
             ("Editor font size", SettingsField::EditorFontSize),
             ("Auto-save", SettingsField::EditorAutoSave),
+            ("Auto-close", SettingsField::EditorAutoClose),
             ("Word wrap", SettingsField::EditorWrapLines),
             ("Syntax theme", SettingsField::EditorSyntaxTheme),
             (
@@ -3666,6 +3683,8 @@ mod keyboard_table_tests {
             SettingsField::FocusFollowsMouse,
             SettingsField::WorkStaleAfterDays,
             SettingsField::ManagedWorktreeDirectory,
+            #[cfg(target_os = "linux")]
+            SettingsField::DeleteFinishedWorktrees,
             SettingsField::CreditCagentsInCommits,
             SettingsField::ResumeSessionsAfterReboot,
             SettingsField::RelaunchAgentsOnUpgrade,

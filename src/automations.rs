@@ -1134,6 +1134,24 @@ pub enum SkipReason {
     Disabled,
 }
 
+impl SkipReason {
+    /// Why the run never started, as a person reads it wherever one is told of.
+    pub fn why(&self) -> &'static str {
+        match self {
+            Self::PrecheckExit => "Its first command said not to run.",
+            Self::MissedDeadline => {
+                "cagents couldn't start it in time, as when this computer is asleep or off."
+            }
+            Self::Overlap => "The run before it hadn't finished.",
+            Self::Capacity => "Too many automations were running their first command at once.",
+            Self::DefinitionChanged => {
+                "The automation was changed or paused, or its project was closed, before it could start."
+            }
+            Self::Disabled => "The automation was off.",
+        }
+    }
+}
+
 /// Actual consecutive scheduled skips, not an estimate of missed downtime slots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedOccurrences {

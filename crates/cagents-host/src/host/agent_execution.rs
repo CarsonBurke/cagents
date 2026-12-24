@@ -4903,6 +4903,49 @@ pub(in crate::host) fn interrupt(
     control(host, authority, agent, command).map(|(_, interrupted)| interrupted)
 }
 
+/// What each open agent whose status the caller may read lost when it
+/// stopped, those the person didn't start included, unless it still has a run
+/// to go on with by itself; see [`crate::terminal_ipc::named::AgentsLost`].
+pub(in crate::host) fn losses(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<Vec<crate::terminal_ipc::named::AgentLost>, String> {
+    let answerer = Answerer::of(host, authority)?;
+    let Some(unfinished) = host.services().unfinished() else {
+        return Ok(Vec::new());
+    };
+    let owner = (!answerer.person).then_some(&answerer.origin);
+    let registry = registry(host)?;
+    let agents = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agents(owner)?;
+    let mut losses = Vec::new();
+    for agent in agents {
+        let Some(HostedSession::Chat(session)) = &agent.session else {
+            continue;
+        };
+        if !answerer.may_answer(&agent) {
+            continue;
+        }
+        let Some(why) = unfinished.lost(session) else {
+            continue;
+        };
+        let (_, state) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .standing_agent_run_state(agent.id)?;
+        if state.is_terminal() {
+            losses.push(crate::terminal_ipc::named::AgentLost {
+                agent: agent.id,
+                why,
+                name: agent.name,
+            });
+        }
+    }
+    Ok(losses)
+}
+
 enum ConsoleError {
     Known(String),
     Uncertain(String),

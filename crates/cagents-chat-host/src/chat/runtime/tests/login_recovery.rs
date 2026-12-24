@@ -126,10 +126,17 @@ fn an_antigravity_chat_checks_its_file_sign_in_without_replaying_the_prompt() {
         Some(failure.as_str()),
     );
 
+    let unconfirmed =
+        crate::chat::sign_in_verification_failure(&failure, super::super::login_probe::UNCONFIRMED);
+    assert!(crate::chat::requires_sign_in(
+        Provider::Antigravity,
+        &unconfirmed
+    ));
     let verify = |recovered: bool| {
+        let shown = handle.snapshot(None).unwrap().error.clone().unwrap();
         handle
             .command(Command::ResumeAfterLogin {
-                failure: failure.clone(),
+                failure: shown,
                 expected: None,
             })
             .unwrap();
@@ -142,7 +149,8 @@ fn an_antigravity_chat_checks_its_file_sign_in_without_replaying_the_prompt() {
         let snapshot = handle.snapshot(None).unwrap();
         assert_eq!(
             snapshot.error.as_deref(),
-            (!recovered).then_some(failure.as_str())
+            (!recovered).then_some(unconfirmed.as_str()),
+            "a check that settles nothing says so instead of seeming to do nothing"
         );
         assert_eq!(snapshot.session_id, original);
         assert_eq!(snapshot.turn_generation, refused.turn_generation);

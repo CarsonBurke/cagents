@@ -2186,6 +2186,15 @@ impl SidebarState {
         Some(&amended.head)
     }
 
+    /// The commit that amending `source`'s last one replaces, as the person
+    /// saw it: the one the message was written for, else the one shown.
+    pub fn commit_to_amend(&self, source: &SourceControlModel) -> Option<crate::repository::Oid> {
+        let head = self
+            .amended_commit(&source.key)
+            .or(source.head_oid.as_deref())?;
+        crate::repository::Oid::parse_object(head).ok()
+    }
+
     /// Whether the message in the box was written to amend a commit that is
     /// no longer the last one.
     pub(super) fn amends_another_commit(&self, source: &SourceControlModel) -> bool {
