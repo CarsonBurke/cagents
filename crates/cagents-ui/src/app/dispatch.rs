@@ -422,14 +422,16 @@ impl Cagents {
                     Ok(results) => {
                         let mut failures = Vec::new();
                         for (terminal, result) in results {
+                            // Recorded again meanwhile, so the flush may not hold it.
+                            if since.contains(&terminal) {
+                                continue;
+                            }
                             // The flush came first, so these are saved even
                             // when the daemon has yet to take the receipt.
                             if let Some(card) = self.terminal_recovery.unsaved_chat_returns.remove(&terminal) {
                                 self.resolve_notice(NoticeKey::ChatReturn(card));
                             }
-                            if since.contains(&terminal)
-                                || !self.terminal_recovery.pending_handoffs.contains_key(&terminal)
-                            {
+                            if !self.terminal_recovery.pending_handoffs.contains_key(&terminal) {
                                 continue;
                             }
                             match result {

@@ -817,6 +817,7 @@ fn terminal_handoff_flush_failure_keeps_all_receipts_pending() {
     };
     app.terminal_recovery.owe_handoff(&terminal);
     app.terminal_recovery.handoff_commit_inflight = true;
+    app.terminal_recovery.owe_handoff(&terminal);
     let _ = app.update(Message::TerminalHandoffsCommitted {
         result: Err("session flush: unavailable".into()),
     });
@@ -826,6 +827,44 @@ fn terminal_handoff_flush_failure_keeps_all_receipts_pending() {
             .pending_handoffs
             .contains_key(&terminal.id)
     );
+
+    // The next flush covers what was recorded during the failed one.
+    assert!(app.terminal_recovery.handoffs_since_commit.is_empty());
+    let _ = app.update(Message::TerminalHandoffsCommitted {
+        result: Ok(vec![(terminal.id, Ok(()))]),
+    });
+    assert!(app.terminal_recovery.pending_handoffs.is_empty());
+}
+
+// The flush behind an acknowledgement may predate a return to terminal made
+// while it was under way, so the return isn't saved yet.
+#[test]
+fn a_return_to_terminal_during_an_acknowledgement_stays_unsaved() {
+    let mut app = context_inspector_test_app(false);
+    let card = terminal_card_state();
+    let CardKind::Terminal(terminal) = card.kind else {
+        unreachable!()
+    };
+    app.terminal_recovery.owe_handoff(&terminal);
+    app.terminal_recovery.handoff_commit_inflight = true;
+    app.terminal_recovery.owe_handoff(&terminal);
+    app.terminal_recovery
+        .unsaved_chat_returns
+        .insert(terminal.id, card.id);
+    let acknowledged = || Message::TerminalHandoffsCommitted {
+        result: Ok(vec![(terminal.id, Ok(()))]),
+    };
+
+    let _ = app.update(acknowledged());
+    assert!(
+        app.terminal_recovery
+            .unsaved_chat_returns
+            .contains_key(&terminal.id)
+    );
+
+    let _ = app.update(acknowledged());
+    assert!(app.terminal_recovery.unsaved_chat_returns.is_empty());
+    assert!(app.terminal_recovery.pending_handoffs.is_empty());
 }
 
 #[test]
