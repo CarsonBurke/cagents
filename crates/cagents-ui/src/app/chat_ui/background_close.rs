@@ -2800,7 +2800,7 @@ impl ReceiptReader {
         let outcome = daemon
             .client
             .read_chat_close(receipt)
-            .map_err(ControlError::reason)?;
+            .map_err(|error| error.reason())?;
         if matches!(outcome, ChatCloseOutcome::Pending) {
             *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(daemon);
         }

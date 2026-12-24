@@ -327,9 +327,9 @@ impl ControlError {
     }
 
     /// The daemon's own sentence for a person; every other failure as it stands.
-    pub fn reason(self) -> String {
+    pub fn reason(&self) -> String {
         match self {
-            Self::Remote { message, .. } => message,
+            Self::Remote { message, .. } => message.clone(),
             other => other.to_string(),
         }
     }
