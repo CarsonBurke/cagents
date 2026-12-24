@@ -237,7 +237,14 @@ pub(super) fn drop_from_earlier_boots(host: &SharedHost) -> Result<(), String> {
         let view = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .pane_view(pane)?;
+            .pane_view(pane);
+        let view = match view {
+            Ok(view) => view,
+            Err(error) => {
+                tracing::warn!(agent = %agent.id, %error, "could not read the pane of an agent whose console ended");
+                continue;
+            }
+        };
         if !view.is_some_and(|view| {
             view.panes.iter().any(|shown| {
                 shown.id == pane
