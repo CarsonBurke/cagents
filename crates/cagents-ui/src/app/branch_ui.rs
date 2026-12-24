@@ -44,6 +44,12 @@ fn comparison_state(
     runtime: &RepositoryRuntime,
     source: Option<&SourceControlModel>,
 ) -> Option<(&'static str, &'static str)> {
+    if runtime.search_failed() {
+        return Some((
+            "Not checked",
+            "Git couldn’t say where this change went, so it may be out of date",
+        ));
+    }
     let shown = runtime.selected_diff_basis();
     if runtime.reviewed_basis() != shown {
         return Some(match shown {
@@ -63,6 +69,15 @@ fn comparison_state(
                 "This isn’t the latest comparison of the branch",
             ))
         }
+        (
+            DiffBasis::MergeBaseToHead { base_ref, .. },
+            Some(BranchChanges::Error {
+                base_ref: failed, ..
+            }),
+        ) if failed == base_ref && !runtime.resolves_comparison() => Some((
+            "Not checked",
+            "The branch couldn’t be compared again, so this may be out of date",
+        )),
         _ => None,
     }
 }
@@ -124,6 +139,12 @@ impl State {
     /// Drops the comparisons of worktrees whose changes are let go.
     pub(super) fn retain(&mut self, loaded: impl Fn(&ActiveWorktreeKey) -> bool) {
         self.cached.retain(|key, _| loaded(key));
+    }
+
+    /// Drops what is kept of a deleted worktree.
+    pub(super) fn forget_worktree(&mut self, worktree: crate::model::WorktreeId) {
+        self.cached.retain(|key, _| key.worktree_id != worktree);
+        self.named.retain(|key, _| key.worktree_id != worktree);
     }
 }
 
@@ -642,15 +663,15 @@ impl Cagents {
         Some((source.key.clone(), scope, position))
     }
 
-    /// The branch's changes, or while they are read again after a commit,
-    /// those last read.
+    /// The branch's changes, or those last read while they are read again
+    /// after a commit or can't be.
     fn listed_branch<'a>(
         &'a self,
         source: &'a SourceControlModel,
     ) -> Option<&'a BranchChangesModel> {
         match &source.branch_changes {
             BranchChanges::Ready(branch) => Some(branch),
-            BranchChanges::Loading(_) => self
+            BranchChanges::Loading(_) | BranchChanges::Error { .. } => self
                 .branch_ui
                 .cached
                 .get(&source.key)
@@ -1001,7 +1022,6 @@ impl Cagents {
         // An agent that staged the file being read leaves the button as it
         // was, with nothing to do: a press meant to stage must not unstage.
         let shown = runtime.selected_diff_basis();
-        let moved = runtime.reviewed_basis() != shown;
         let offered = if shown.is_immutable() {
             shown
         } else {
@@ -1033,12 +1053,8 @@ impl Cagents {
         };
         let disabled_reason = if source.is_some_and(|source| !source.accepts_index_changes()) {
             Some("Waiting for Git to finish the last change")
-        } else if moved {
-            Some(if stage {
-                "This change is already staged"
-            } else {
-                "This change is already unstaged"
-            })
+        } else if let Some(moved) = runtime.index_change_moved() {
+            Some(moved)
         } else if runtime.is_saving() {
             Some("Waiting for the save to finish")
         } else if save_first {

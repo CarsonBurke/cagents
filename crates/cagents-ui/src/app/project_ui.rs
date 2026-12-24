@@ -2306,6 +2306,7 @@ impl Cagents {
                         // tombstone is the catalog's last word on it.
                         if let Some(id) = target.worktree {
                             self.refresh_ui.git.forget_worktree(target.project, id);
+                            self.branch_ui.forget_worktree(id);
                         }
                         if let (Some(id), Some(session)) = (target.worktree, &self.session) {
                             session.save_worktrees([WorktreeState {

@@ -2608,6 +2608,10 @@ async fn staging_and_committing_the_change_being_read_keeps_the_line() {
         !runtime.can_stage_hunks(),
         "a press meant to stage a change must not unstage it"
     );
+    assert_eq!(
+        runtime.index_change_moved(),
+        Some("This change is already staged")
+    );
 
     git(root, &["commit", "-qm", "two"]);
     refresh(&mut runtime, card).await;
@@ -2636,35 +2640,49 @@ async fn staging_and_committing_the_change_being_read_keeps_the_line() {
 }
 
 /// Git failing to say where the change went doesn't make it a discarded one.
-/// The rows stay, and the next status asks again.
+/// The rows stay, the pane says so, and it is asked again once a commit lands or
+/// after a while.
 #[tokio::test]
 async fn a_failed_search_for_the_change_being_read_is_tried_again() {
-    let root = tempfile::tempdir().unwrap();
-    let root = root.path();
-    let (card, mut runtime) = reading_change(root, false).await;
-    git(root, &["commit", "-qam", "two"]);
-    let mut tasks = vec![runtime.refresh_visible(card)];
-    let mut failed = 0;
-    while let Some(task) = tasks.pop() {
-        let Some(mut stream) = iced::runtime::task::into_stream(task) else {
-            continue;
-        };
-        while let Some(action) = stream.next().await {
-            if let iced::runtime::Action::Output(mut action) = action {
-                if let RepositoryAction::DiffBasisRefreshed { result, .. } = &mut action {
-                    *result = Err("Git didn't answer".into());
-                    failed += 1;
+    for commits in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        git(root, &["commit", "-qam", "two"]);
+        let mut tasks = vec![runtime.refresh_visible(card)];
+        let mut failed = 0;
+        while let Some(task) = tasks.pop() {
+            let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = stream.next().await {
+                if let iced::runtime::Action::Output(mut action) = action {
+                    if let RepositoryAction::DiffBasisRefreshed { result, .. } = &mut action {
+                        *result = Err("Git didn't answer".into());
+                        failed += 1;
+                    }
+                    tasks.push(runtime.update(action));
                 }
-                tasks.push(runtime.update(action));
             }
         }
-    }
-    assert_eq!(failed, 1);
-    assert!(runtime.finds_change() && !runtime.lost_change());
-    assert_eq!(tests::top_text(&runtime), "line 120");
+        assert_eq!(failed, 1);
+        assert!(runtime.search_failed() && !runtime.lost_change());
+        assert_eq!(tests::top_text(&runtime), "line 120");
 
-    refresh(&mut runtime, card).await;
-    assert_reading(&runtime, &head_change(root, "HEAD"));
+        refresh(&mut runtime, card).await;
+        assert!(runtime.search_failed(), "nothing moved");
+        let change = if commits {
+            git(root, &["commit", "-qm", "three", "--allow-empty"]);
+            head_change(root, "HEAD~1")
+        } else {
+            runtime.departed.as_mut().unwrap().search = Search::Failed {
+                retry_at: Instant::now(),
+            };
+            head_change(root, "HEAD")
+        };
+        refresh(&mut runtime, card).await;
+        assert_reading(&runtime, &change);
+    }
 }
 
 /// A staged change that was edited again before all of it was committed.

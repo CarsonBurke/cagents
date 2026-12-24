@@ -179,10 +179,11 @@ impl FileHost {
         &self,
         worktree: &Path,
         path: &Path,
+        cancellation: &CancellationToken,
     ) -> Result<ResolvedBasis, String> {
         let path = Some(RepoPath::parse(path).map_err(|error| error.to_string())?);
         match self {
-            Self::Local => last_commit(worktree, path),
+            Self::Local => last_commit(worktree, path, cancellation),
             Self::Device(device) => Self::connect(device)
                 .and_then(|mut session| device_host::last_commit(session.as_mut(), worktree, path)),
         }

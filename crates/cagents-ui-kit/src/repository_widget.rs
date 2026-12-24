@@ -103,10 +103,9 @@ use crate::{
     model::{CardId, RepositoryView},
     repository::{
         CancellationToken, ChangeArea, ChangeKind, ChangedPath, ConflictKind, DiffBasis,
-        DiffContent, DiffSide, FileInventoryDigest, FileInventoryRead, HistoryRequest,
-        HistoryRevision, MAX_DIFF_SIDE_BYTES, MAX_FILE_INVENTORY_OUTPUT_BYTES, ProcessFailureKind,
-        RepoPath, RepositoryError, RepositoryService, RepositorySnapshot, StatusSnapshot,
-        ValidatedRefName, WorkingFiles,
+        DiffContent, DiffSide, FileInventoryDigest, FileInventoryRead, MAX_DIFF_SIDE_BYTES,
+        MAX_FILE_INVENTORY_OUTPUT_BYTES, ProcessFailureKind, RepoPath, RepositoryError,
+        RepositoryService, RepositorySnapshot, StatusSnapshot, ValidatedRefName, WorkingFiles,
     },
     ui_controls::{Icon, icon_button},
 };
@@ -2748,14 +2747,18 @@ struct Departed {
 }
 
 /// Looking for a [`Departed`] change in the last commit.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Search {
-    Running,
-    /// Git couldn't be asked, so it is tried again with the next status.
-    Failed,
+    /// Stopped when it is dropped.
+    Running(iced::task::Handle),
+    /// Git couldn't be asked, so it is tried again once the worktree moves,
+    /// or after a while.
+    Failed { retry_at: Instant },
     /// It isn't in the last commit either.
     Nothing,
 }
+
+/// How long a search Git failed waits while nothing in the worktree moves.
+const SEARCH_RETRY: Duration = Duration::from_secs(60);
 
 /// A comparison the pane went over to because an agent staged, unstaged or
 /// committed the change being read.
@@ -2852,10 +2855,10 @@ struct WorkingDiffJob {
     cancellation: CancellationToken,
 }
 
-/// The outstanding file-list read, cancelled when it is dropped.
-struct FileListReadJob(CancellationToken);
+/// A read's cancellation, which happens when what waits for it is dropped.
+struct CancelOnDrop(CancellationToken);
 
-impl Drop for FileListReadJob {
+impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel();
     }
@@ -3296,7 +3299,7 @@ pub struct RepositoryRuntime {
     /// it, the card gives up on a file it could not open, or the card is
     /// closed. A read the card no longer wants for any other reason finishes
     /// and is discarded by [`RepositoryRuntime::accepts_file_list`].
-    file_list_read: Option<FileListReadJob>,
+    file_list_read: Option<CancelOnDrop>,
     /// Where the worker leaves the digest of the read in flight, tagged with
     /// the generation that asked for it. Committed into
     /// [`RepositoryRuntime::file_list_digest`] only once the matching list
@@ -3927,30 +3930,25 @@ fn resolve_basis(worktree: &Path, choice: CommittedChoice) -> Result<ResolvedBas
                 },
             })
         }
-        CommittedChoice::LastCommit => last_commit(worktree, None),
+        CommittedChoice::LastCommit => last_commit(worktree, None, &cancellation),
     }
 }
 
 /// `HEAD`'s own commit against its first parent, or with `path` the last
 /// commit that changed it.
-fn last_commit(worktree: &Path, path: Option<RepoPath>) -> Result<ResolvedBasis, String> {
-    let page = RepositoryService::system("git")
-        .history(
-            &HistoryRequest {
-                worktree: worktree.to_path_buf(),
-                revision: HistoryRevision::Head,
-                page: 0,
-                path,
-            },
-            &CancellationToken::new(),
-        )
+fn last_commit(
+    worktree: &Path,
+    path: Option<RepoPath>,
+    cancellation: &CancellationToken,
+) -> Result<ResolvedBasis, String> {
+    let commit = RepositoryService::system("git")
+        .last_commit(worktree, path.as_ref(), cancellation)
         .map_err(|error| error.to_string())?;
-    // History is newest first, so the commit is the first entry and its first
-    // parent is what it was written against.
-    Ok(match page.first() {
+    // Its first parent is what it was written against.
+    Ok(match commit {
         Some(commit) => ResolvedBasis::Ready(DiffBasis::CommitToParent {
-            oid: commit.oid.clone(),
             parent: commit.parents.first().cloned(),
+            oid: commit.oid,
         }),
         None => ResolvedBasis::NoCommit,
     })
@@ -3969,19 +3967,13 @@ fn committed_change(
     old_path: Option<&Path>,
     shown: &DiffModel,
     current: Option<&str>,
+    cancellation: &CancellationToken,
 ) -> Result<ResolvedBasis, String> {
-    let found = host.last_commit_of(worktree, path)?;
+    let found = host.last_commit_of(worktree, path, cancellation)?;
     let ResolvedBasis::Ready(basis) = &found else {
         return Ok(found);
     };
-    let content = host.diff(
-        git,
-        worktree,
-        path,
-        basis,
-        old_path,
-        &CancellationToken::new(),
-    )?;
+    let content = host.diff(git, worktree, path, basis, old_path, cancellation)?;
     // Git may store other line endings than the worktree has.
     let is = |side: &DiffSide, text: Option<&str>| match (side, text) {
         (DiffSide::Text { text: side, .. }, Some(text)) => side.lines().eq(text.lines()),

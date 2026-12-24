@@ -3651,19 +3651,24 @@ fn hunk_controls<'a>(
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
     let offers = runtime.hunk_offers();
-    let explained = |button: crate::ui_controls::IconButton<'a, RepositoryAction>| match runtime
-        .hunks_withheld()
-    {
-        Some(reason) => button.disabled_reason(reason),
-        None => button,
+    let explained = |button: crate::ui_controls::IconButton<'a, RepositoryAction>,
+                     reason: Option<&'static str>| {
+        match reason {
+            Some(reason) => button.disabled_reason(reason),
+            None => button,
+        }
     };
+    let withheld = runtime.hunks_withheld();
     let mut actions: Vec<Element<'a, RepositoryAction>> = Vec::new();
     if offers.revert {
         actions.push(
-            explained(icon_button(
-                Icon::Undo,
-                "Revert this change in the file · Undo restores it",
-            ))
+            explained(
+                icon_button(
+                    Icon::Undo,
+                    "Revert this change in the file · Undo restores it",
+                ),
+                withheld,
+            )
             .compact()
             .on_press_maybe(
                 runtime
@@ -3677,13 +3682,16 @@ fn hunk_controls<'a>(
         );
     }
     if let Some(stage) = offers.stage {
-        let (icon, label) = if stage {
+        let moved = runtime.index_change_moved();
+        // The button stays what it was before an agent did it, as the file's
+        // does.
+        let (icon, label) = if stage != moved.is_some() {
             (Icon::Plus, "Stage this change")
         } else {
             (Icon::Minus, "Unstage this change")
         };
         actions.push(
-            explained(icon_button(icon, label))
+            explained(icon_button(icon, label), moved.or(withheld))
                 .compact()
                 .on_press_maybe(
                     runtime
