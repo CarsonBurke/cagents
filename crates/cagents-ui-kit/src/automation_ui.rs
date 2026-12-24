@@ -44,6 +44,8 @@ use rows::{Derived, Tracked};
 /// Why an automation can't be added while no project is open.
 const NEEDS_PROJECT: &str = "Open a project folder first";
 const PAGE: usize = 50;
+/// Said after saving an automation that is paused, and only while it is.
+const SAVED_PAUSED: &str = "Saved. It’s paused until you enable it.";
 /// How many of an automation's newest lifecycle receipts are read to find
 /// why it was paused: enough to reach past the edits made since.
 const PAUSE_CAUSE_EVENTS: usize = 20;
@@ -3365,14 +3367,12 @@ impl State {
                         self.history_next = None;
                         let enabled = self.selected.as_ref().is_some_and(|saved| saved.enabled);
                         self.requested_run = None;
-                        self.notice = Some(
-                            if enabled {
-                                "Saved."
-                            } else {
-                                "Saved. It’s paused until you enable it."
-                            }
-                            .into(),
-                        );
+                        self.notice = Some(if enabled { "Saved." } else { SAVED_PAUSED }.into());
+                    } else if self.notice.as_deref() == Some(SAVED_PAUSED)
+                        && self.selected.as_ref().is_some_and(|read| read.enabled)
+                    {
+                        // Enabled from another window or the command line.
+                        self.notice = None;
                     }
                     if self.shows_commands() {
                         self.changed = true;
