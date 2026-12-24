@@ -44,6 +44,13 @@ fn project(root: &Path) -> Project {
     }
 }
 
+impl Project {
+    /// What `event` changed, taking a configuration write to be a shared one.
+    fn change(&self, event: &Event) -> Option<Change> {
+        self.changed_by(event, || Moved::Shared)
+    }
+}
+
 #[test]
 fn linked_administration_watches_checkout_state_without_reflogs() {
     let directory = tempfile::tempdir().unwrap();
@@ -1428,6 +1435,53 @@ fn file_changes_are_local_but_shared_refs_invalidate_each_worktree() {
             .unwrap()
             .topology
     );
+}
+
+#[test]
+fn a_branchs_settings_invalidate_only_the_worktree_it_is_checked_out_in() {
+    let root = tempfile::tempdir().unwrap();
+    let project = project(root.path());
+    let common = project.common_dir.clone();
+    let [first, linked] = [project.worktrees[0].id, project.worktrees[1].id];
+    std::fs::create_dir_all(&project.worktrees[1].git_dir).unwrap();
+    std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        project.worktrees[1].git_dir.join("HEAD"),
+        "ref: refs/heads/topic\n",
+    )
+    .unwrap();
+    let id = project.id;
+    let mut pending = Pending::default();
+    let projects = BTreeMap::from([(id, Arc::new(project))]);
+    let roots = Pending::project_roots(&projects);
+    pending.replace_projects(projects, roots);
+    let config = common.join("config");
+    let mut write = |text: &str| {
+        std::fs::write(&config, text).unwrap();
+        assert!(pending.event(Ok(modified(config.clone()))));
+        pending.changes.remove(&id).unwrap()
+    };
+
+    // What the file held before the first event is not known.
+    let mut text = "[core]\n\tbare = false\n".to_owned();
+    let change = write(&text);
+    assert!(change.configuration);
+    assert_eq!(change.worktrees, BTreeSet::from([first, linked]));
+    for (branch, worktrees) in [("elsewhere", vec![]), ("topic", vec![linked])] {
+        text.push_str(&format!("[branch \"{branch}\"]\n\tremote = origin\n"));
+        let change = write(&text);
+        assert!(change.references && !change.configuration);
+        assert_eq!(change.worktrees, BTreeSet::from_iter(worktrees), "{branch}");
+    }
+    let change = write(&text.replace("bare = false", "bare = false\n\tfileMode = false"));
+    assert!(change.configuration);
+    assert_eq!(change.worktrees, BTreeSet::from([first, linked]));
+
+    // Nor is it after events were lost.
+    pending.event(Err(notify::Error::generic("lost")));
+    pending.changes.remove(&id);
+    assert!(pending.event(Ok(modified(config.clone()))));
+    assert!(pending.changes[&id].configuration);
 }
 
 #[test]

@@ -20,11 +20,8 @@ impl State {
         self.steward = queue;
     }
 
-    pub fn report_steward_error(&mut self, error: &str) {
-        self.notice = Some(format!(
-            "The steward queue couldn’t be changed. {}",
-            design::failure_cause(error)
-        ));
+    pub fn report_steward_error(&mut self, what: &str, error: &str) {
+        self.notice = Some(format!("{what} {}", design::failure_cause(error)));
     }
 
     fn queue_item(&self) -> Option<ItemRef> {
