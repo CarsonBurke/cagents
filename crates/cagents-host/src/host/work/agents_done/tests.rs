@@ -352,6 +352,58 @@ fn work_its_owner_gives_it_in_a_message_is_told_of() {
     );
 }
 
+/// A prompt that interrupted its agent runs ahead of older ones, and its end is
+/// still the news, however long before theirs it came.
+#[test]
+fn an_interrupting_prompt_is_the_last_thing_its_agent_was_given() {
+    let mut fixture = Fixture::new();
+    let mut first = fixture.child("Fix the login", Chat::fixture_ended_remote());
+    let given = |fixture: &Fixture, key: &str, next: bool, now_ms: u64| {
+        let request = Submit {
+            name: None,
+            destination: Destination::Existing(first.run.agent),
+            prompt: "Check it again".into(),
+            idempotency_key: key.into(),
+        };
+        let run = fixture.registry(|registry| {
+            if next {
+                registry.submit_agent_next(&first.origin, &request, now_ms)
+            } else {
+                registry.submit_agent(&first.origin, &request, now_ms)
+            }
+            .unwrap()
+            .run
+        });
+        Child {
+            run,
+            session: first.session,
+            origin: first.origin.clone(),
+        }
+    };
+    let mut older = given(&fixture, "older", false, at(61));
+    let mut correction = given(&fixture, "correction", true, at(62));
+    fixture.ends(&mut first, State::Interrupted, at(62));
+    fixture.starts(&mut correction);
+    fixture.ends(&mut correction, State::Failed, at(63));
+    fixture.look(64);
+    assert!(fixture.reads(fixture.parent).is_empty());
+
+    fixture.starts(&mut older);
+    fixture.ends(&mut older, State::Succeeded, at(63) + 8 * 24 * 60 * 60_000);
+    let ended = fixture.registry(|registry| {
+        let ended = registry
+            .ended_child_runs(at(63) + 7 * 24 * 60 * 60_000)
+            .unwrap();
+        let last = registry.last_given_run(first.run.agent).unwrap();
+        assert_eq!(last, Some(correction.run.id));
+        ended
+    });
+    assert_eq!(
+        ended.iter().map(|child| child.run.id).collect::<Vec<_>>(),
+        [correction.run.id]
+    );
+}
+
 /// What it wrote earlier in the run says how far it was, and what it wrote
 /// before the run nothing about it.
 #[test]

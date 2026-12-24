@@ -35,6 +35,11 @@ const GIVEN: &str = "(substr(r.idempotency_key, 1, length(:message)) <> :message
     OR EXISTS (SELECT 1 FROM messages m
                WHERE m.id = substr(r.idempotency_key, length(:message) + 1)
                  AND m.sender_lineage = json_extract(a.origin, '$.Child.parent')))";
+/// Runs `r` of one agent, the last it was given first. An agent's runs lie in
+/// the order it takes them, which a prompt that interrupted it goes ahead in,
+/// so that order doesn't say which came last.
+const LAST_GIVEN_FIRST: &str = "CASE WHEN json_valid(r.record)
+    THEN json_extract(r.record, '$.accepted_ms') END DESC, r.rowid DESC";
 
 /// A value as the JSON of a saved record spells it, for `json_extract`.
 fn json_text(value: &impl serde::Serialize) -> Result<String, String> {
@@ -91,20 +96,22 @@ impl Registry {
     }
 
     /// The last run each open agent was given by the session that started it,
-    /// of those agents that have no work left and whose run ended since
-    /// `since_ms`. A run made of anybody else's message is none: the session
-    /// doesn't wait for it.
+    /// of those agents that have no work left and that ended what it gave them
+    /// since `since_ms`. A run made of anybody else's message is none: the
+    /// session doesn't wait for it.
     pub(in crate::host) fn ended_child_runs(&self, since_ms: u64) -> Result<Vec<ChildRun>, String> {
         self.child_runs(
             &format!(
                 "SELECT a.record, r.record FROM live_agents a JOIN agent_runs r
-                     ON r.rowid = (SELECT max(r.rowid) FROM agent_runs r
-                                   WHERE r.agent = a.id AND {GIVEN})
+                     ON r.id = (SELECT r.id FROM agent_runs r
+                                WHERE r.agent = a.id AND {GIVEN}
+                                ORDER BY {LAST_GIVEN_FIRST} LIMIT 1)
                  WHERE {STARTED_BY_SESSION}
                    AND NOT EXISTS (SELECT 1 FROM agent_runs u WHERE u.agent = a.id
                        AND u.state IN ('accepted', 'running', 'waiting'))
-                   AND CASE WHEN json_valid(r.record)
-                       THEN json_extract(r.record, '$.finished_ms') END >= :since
+                   AND (SELECT max(CASE WHEN json_valid(r.record)
+                            THEN json_extract(r.record, '$.finished_ms') END)
+                        FROM agent_runs r WHERE r.agent = a.id AND {GIVEN}) >= :since
                  ORDER BY r.rowid"
             ),
             rusqlite::named_params! {
@@ -212,7 +219,7 @@ impl Registry {
             &format!(
                 "SELECT r.id FROM agent_runs r JOIN agents a ON a.id = r.agent
                  WHERE r.agent = :agent AND {GIVEN}
-                 ORDER BY r.rowid DESC LIMIT 1"
+                 ORDER BY {LAST_GIVEN_FIRST} LIMIT 1"
             ),
             rusqlite::named_params! {
                 ":agent": agent.to_string(),
