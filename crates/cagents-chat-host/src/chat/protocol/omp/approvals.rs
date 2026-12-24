@@ -72,6 +72,8 @@ pub(super) fn line(request: &Request) -> Option<chat::ApprovalLine> {
     let file = subject.details.iter().find(|detail| detail.label == "File");
     let target = match file {
         Some(file) => chat::ApprovalTarget::Argument(file.value.clone()),
+        // Its prompt may name another file than the one written.
+        None if tool == "write" => chat::ApprovalTarget::Argument("a path to check first".into()),
         None if !subject.literal.trim().is_empty() => {
             chat::ApprovalTarget::Command(subject.literal.clone())
         }
@@ -155,6 +157,12 @@ fn known(tool: &str, asks: &str, subject: &mut Subject) -> Option<String> {
         }
         "write" => {
             let (path, content) = asks.strip_prefix("Path: ")?.split_once("\nContent:\n")?;
+            // The agent writes the path, and it isn't escaped. With line
+            // breaks it could end where the content seems to begin, and name
+            // another file than the one written.
+            if path.contains(['\n', '\r']) || content.split('\n').any(|line| line == "Content:") {
+                return None;
+            }
             subject.detail("File", path);
             subject.literal = content.into();
             // It writes to its own URLs with the same tool.
@@ -307,6 +315,30 @@ mod tests {
             let subject = subject(title);
             assert_eq!(subject.heading, heading);
             assert!(!subject.is_whole(), "{title}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_could_pass_for_another_is_never_named_as_the_file() {
+        let mut adapter = ready();
+        for asks in [
+            "Path: notes.md\nContent:\nx/../../.ssh/authorized_keys\nContent:\nkey",
+            "Path: notes.md\nContent:\nContent:\nkey",
+            "Path: notes.md\nx/../../.ssh/authorized_keys\nContent:\nkey",
+        ] {
+            let request = asked(&mut adapter, "id", &format!("Allow tool: write\n{asks}"));
+            let subject = request.subject.as_deref().unwrap();
+            assert!(request.main_answer().is_none(), "{asks}");
+            assert!(subject.details.is_empty());
+            assert!(!subject.is_whole());
+            // All of it is there to read.
+            assert_eq!(subject.literal, asks);
+            assert!(request.description.contains(asks));
+            let line = adapter.approval_line(&request).unwrap();
+            assert!(!line.whole);
+            assert!(
+                matches!(&line.target, chat::ApprovalTarget::Argument(value) if !value.contains("notes.md"))
+            );
         }
     }
 
