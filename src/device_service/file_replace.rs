@@ -572,14 +572,24 @@ mod tests {
     }
 
     #[test]
-    fn a_database_is_not_replaced() {
+    fn a_database_is_neither_offered_nor_replaced() {
         let device = Device::holding(b"SQLite format 3\0pages");
+        let refused = execute_in(
+            &device.store,
+            Request::Look {
+                root: device.root.clone(),
+                path: "logo.png".into(),
+            },
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(refused.contains("a database"), "{refused}");
+
+        // As it is for a file that became one after it was opened.
+        let root = crate::fs_safety::Root::open(&device.root).unwrap();
+        let held = look(&root, Path::new("logo.png")).unwrap();
         let refused = device
-            .replace(
-                device.look(),
-                Some(device.stage(b"\0mine")),
-                sha256_hex(b"\0mine"),
-            )
+            .replace(held, Some(device.stage(b"\0mine")), sha256_hex(b"\0mine"))
             .unwrap_err();
         assert!(refused.contains("a database"), "{refused}");
     }
