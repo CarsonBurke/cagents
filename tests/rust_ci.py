@@ -837,7 +837,11 @@ class Workflow(unittest.TestCase):
                       steps()["Decide whether the lane has to run"])
 
     def test_landings_made_while_main_is_tested_share_the_next_run(self):
-        self.assertIn("  group: rust-${{ github.event_name == 'push' && 'main' || github.run_id }}\n", WORKFLOW)
+        # Two groups, so that one run of main compiles while the other tests.
+        group = " ".join(re.search(r"^  group: >-\n((?:    .*\n)+)", WORKFLOW, re.MULTILINE)[1].split())
+        even = " || ".join(f"endsWith(github.run_number, '{digit}')" for digit in "02468")
+        self.assertEqual(group, "rust-${{ github.event_name != 'push' && github.run_id "
+                                f"|| ({even}) && 'main-even' || 'main-odd' }}}}")
         self.assertNotIn("cancel-in-progress", WORKFLOW)
 
     def test_a_job_waits_only_for_a_runner(self):
