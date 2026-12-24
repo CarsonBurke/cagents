@@ -2508,11 +2508,30 @@ impl Cagents {
                 Task::none()
             }
             Message::WorktreeBranchChanged(value) => {
-                if let Some(dialog) = &mut self.dialogs.worktree {
-                    dialog.edit(WorktreeField::Branch, value);
-                }
-                self.compare_worktree_base()
+                let issue = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, |dialog| dialog.edit_branch(value));
+                Task::batch([issue, self.compare_worktree_base()])
             }
+            Message::WorktreeIssueAnswered { typed, answer } => match answer {
+                Some(answer) => self.finish_worktree_issue(&typed, *answer),
+                None => Task::none(),
+            },
+            Message::DeclineWorktreeIssue => {
+                let focus = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, WorktreeDialog::decline_issue);
+                Task::batch([focus, self.compare_worktree_base()])
+            }
+            Message::RetryWorktreeIssue => self
+                .dialogs
+                .worktree
+                .as_mut()
+                .map_or_else(Task::none, WorktreeDialog::ask_linear_again),
             Message::WorktreeBaseChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.edit(WorktreeField::Base, value);
