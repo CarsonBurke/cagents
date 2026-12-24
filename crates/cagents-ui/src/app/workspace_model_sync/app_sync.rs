@@ -2981,14 +2981,7 @@ impl Cagents {
             kind,
         };
         let position = self.card_index(card_id);
-        // The agent may have moved on from the conversation last saved for it.
-        if let Some(position) = position
-            && let CardKind::Chat(saved) = &self.durable.cards[position].kind
-            && let CardKind::Chat(canonical) = &card.kind
-        {
-            let saved = saved.clone();
-            self.adopt_shared_chat_identity(card_id, &saved, canonical);
-        }
+        self.return_detached_chat(card_id, &card.kind);
         let durable = Arc::make_mut(&mut self.durable);
         match position {
             Some(position) => durable.cards.replace(position, card.clone()),

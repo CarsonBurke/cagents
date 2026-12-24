@@ -9494,6 +9494,41 @@ fn a_chat_left_out_of_a_snapshot_returns_under_its_own_identity() {
 }
 
 #[test]
+fn closing_a_returned_chat_storage_refused_is_still_a_close() {
+    let directory = tempdir().unwrap();
+    let store =
+        StateStore::open(directory.path().join("state.sqlite3"), boot("chat-boot")).unwrap();
+    let (mut workspace, chat) = agent_workspace(crate::agent::Provider::Claude);
+    let card = workspace.cards[0].id;
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+    workspace.cards[0].kind = CardKind::Chat(chat.clone());
+    lane.save(&store, &workspace).unwrap();
+    let mut omitted = workspace.clone();
+    omitted.cards.clear();
+    omitted.focused = None;
+    lane.save(&store, &omitted).unwrap();
+
+    let mut other = chat;
+    other.id = TerminalId::new();
+    other.terminal = None;
+    workspace.cards[0].kind = CardKind::Chat(other);
+    assert!(card_refusal(lane.save(&store, &workspace), card).resurrects_closed_card());
+    workspace.focused = None;
+    workspace.cards[0].existence = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
+    lane.save(&store, &workspace).unwrap();
+    let closed = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(!closed.cards[0].existence.is_open());
+    assert!(!chat_may_return(&closed.cards[0]));
+}
+
+#[test]
 fn a_projected_copy_repairs_only_an_unreadable_snapshot_tombstone() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("state.sqlite3");

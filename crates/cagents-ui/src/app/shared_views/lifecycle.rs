@@ -1065,6 +1065,7 @@ impl Cagents {
                         self.reclaim_replaced_closed_chat_draft(pane.id, source, canonical);
                         self.adopt_shared_chat_identity(pane.id, source, canonical);
                     }
+                    self.return_detached_chat(pane.id, &pane.kind);
                     let card = CardState {
                         id: pane.id,
                         generation: self.durable.generation,
@@ -1754,6 +1755,10 @@ impl Cagents {
     /// reopening the same actor in a future visible run.
     pub(super) fn detach_automation_pane(&mut self, id: CardId) {
         self.keep_unsent_on_automation_hide(id);
+        if let Some(CardKind::Chat(session)) = self.card_state(id).map(|card| &card.kind) {
+            let session = session.clone();
+            self.shared_views.detached_chats.insert(id, session);
+        }
         self.detach_shared_pane(id);
         self.shared_views.attached.remove(&id);
         self.shared_views.retained.remove(&id);
@@ -1764,6 +1769,22 @@ impl Cagents {
         durable.pending_chat_admissions.remove(&id);
         durable.worktree_focus.retain(|_, focused| *focused != id);
         self.worktree_owners.remove(&id);
+    }
+
+    /// Lets a hidden run's chat return as `kind` holds it now, which may be
+    /// another conversation than the one storage last saved for it.
+    pub(in crate::app) fn return_detached_chat(&mut self, id: CardId, kind: &CardKind) {
+        let left_out = self
+            .card_state(id)
+            .filter(|card| cagents_window_store::chat_may_return(card))
+            .and_then(|card| match &card.kind {
+                CardKind::Chat(session) => Some(session.clone()),
+                _ => None,
+            });
+        let saved = self.shared_views.detached_chats.remove(&id).or(left_out);
+        if let (Some(saved), CardKind::Chat(canonical)) = (saved, kind) {
+            self.adopt_shared_chat_identity(id, &saved, canonical);
+        }
     }
 
     /// Whether a pane missing from its shared view should close here. Only a

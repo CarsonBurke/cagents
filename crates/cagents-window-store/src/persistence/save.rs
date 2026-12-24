@@ -902,13 +902,9 @@ fn save_closed_card(
                 "storage refused a closed card's final content; storing its tombstone alone"
             );
             let generation = match stored {
-                Some(stored)
-                    if stored.snapshot_absence
-                        && stored.unreadable
-                        && is_explicit_close(&card.existence) =>
-                {
-                    // The user closed the projection before it could repair
-                    // this row. A later offer must respect that close.
+                Some(stored) if stored.snapshot_absence && is_explicit_close(&card.existence) => {
+                    // The user closed the projection before it could repair or
+                    // reopen this row. A later offer must respect that close.
                     write_card_tombstone(transaction, card.id, stored, &card.existence, timestamp)?
                 }
                 Some(stored) => {
