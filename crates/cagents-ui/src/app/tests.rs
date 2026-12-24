@@ -3363,6 +3363,9 @@ fn resetting_settings_restores_autosave_for_an_already_open_editor() {
                             outcome.outcome(),
                             outcome.recovery_authority().is_some(),
                         ),
+                        Err(crate::editor::retained_save::RetainedSaveError::Missing(error)) => {
+                            format!("Err(Missing({error:?})), recovery_present=false")
+                        }
                         Err(crate::editor::retained_save::RetainedSaveError::Io(error)) => {
                             format!("Err(Io({error:?})), recovery_present=false")
                         }
@@ -4392,7 +4395,7 @@ impl CloseSaveFixture {
         std::fs::remove_file(&self.path).unwrap();
         let completed = task_app_message(task);
         let Message::Repository(RepositoryAction::RetainedSaveFinished {
-            result: Err(error @ crate::editor::retained_save::RetainedSaveError::Io(_)),
+            result: Err(error @ crate::editor::retained_save::RetainedSaveError::Missing(_)),
             ..
         }) = &completed
         else {
@@ -4856,7 +4859,7 @@ fn a_failed_save_repaints_the_dirty_close_dialog() {
     assert!(matches!(
         &failed,
         Message::Repository(RepositoryAction::RetainedSaveFinished {
-            result: Err(crate::editor::retained_save::RetainedSaveError::Io(_)),
+            result: Err(crate::editor::retained_save::RetainedSaveError::Missing(_)),
             ..
         })
     ));
@@ -20354,6 +20357,41 @@ fn the_link_setting_keeps_pull_requests_in_the_browser() {
         pull_request_cards(&app).is_empty(),
         "a link setting opens no review pane"
     );
+}
+
+/// "Open pull request" in a worktree's menu goes where its pull request
+/// opens from anywhere else.
+#[test]
+fn a_worktrees_menu_opens_its_pull_request_for_review() {
+    for (opens_in, reviewed) in [
+        (PullRequestOpenTarget::Review, Some(7)),
+        (PullRequestOpenTarget::Link, None),
+    ] {
+        let (mut app, project) = pull_request_test_app(&[7, 8]);
+        app.settings.pull_request_open_target = opens_in;
+        let availability = &app.repository_load.github_availability[&project];
+        let GitHubAvailability::Ready { pull_requests, .. } = availability else {
+            unreachable!()
+        };
+        let row = sidebar::SidebarPullRequest::from_github(project, &pull_requests[0].0, &[]);
+        let worktree = &mut app.sidebar_model.projects[0].worktrees[0];
+        worktree.set_pull_request(row);
+        let worktree_id = Some(worktree.id);
+
+        drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
+            project_id: project,
+            worktree_id,
+            command: sidebar::ProjectCommand::PullRequest,
+        })));
+
+        assert_eq!(
+            pull_request_cards(&app)
+                .into_iter()
+                .map(|(_, number)| number)
+                .collect::<Vec<_>>(),
+            reviewed.map(Some).into_iter().collect::<Vec<_>>(),
+        );
+    }
 }
 
 #[test]

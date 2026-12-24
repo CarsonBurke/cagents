@@ -7922,7 +7922,7 @@ fn peer_channel_deletion_retains_local_chat_work_in_worktree() {
             Arc::new("unsent peer draft".into()),
         )),
     ))));
-    drop(app.retire_peer_channel(a));
+    drop(app.retire_peer_channel(a, Vec::new(), super::super::channel_ui::Removal::Elsewhere));
     assert!(app.card_state(card).unwrap().existence.is_open());
     assert!(app.cards.contains_key(&card));
     assert!(

@@ -104,6 +104,9 @@ pub(super) struct PendingCommand {
     /// turn to begin, which goes at once: the provider holds it until the
     /// turn has begun, and it is how the reader gets out of one slow to.
     at_once: bool,
+    /// The publication on screen as the reader pressed Stop, where the turn
+    /// it showed is all there was to stop; see [`Runtime::name_seen_turn`].
+    pub(super) saw: Option<u64>,
 }
 
 impl PendingCommand {
@@ -153,6 +156,7 @@ impl PendingCommand {
             .then(|| command.clone()),
             held: false,
             at_once: false,
+            saw: None,
         }
     }
 
@@ -765,6 +769,8 @@ pub(super) struct Dispatch {
     /// What a Stop that goes ahead takes back, as
     /// [`Commands::withdraw_overtaken`] says.
     pub(super) withdrawn: WithdrawnPrompts,
+    /// See [`PendingCommand::saw`].
+    pub(super) saw: Option<u64>,
 }
 
 impl Commands {
@@ -839,6 +845,12 @@ impl Commands {
             .iter()
             .chain(&self.ahead)
             .chain(self.waiting.iter().map(|(pending, _)| pending))
+    }
+
+    /// Whether nothing of the reader's is on its way, nor accepted or in
+    /// doubt without the conversation showing what became of it.
+    fn all_shown(&self) -> bool {
+        self.is_idle() && self.accepted().next().is_none() && self.unconfirmed.is_empty()
     }
 
     /// The command given last.
@@ -1020,13 +1032,14 @@ impl Commands {
                 Command::Interrupt => self.withdraw_overtaken(index),
                 _ => WithdrawnPrompts::default(),
             };
-            let id = pending.id;
+            let (id, saw) = (pending.id, pending.saw);
             self.ahead = Some(pending);
             return Some(Dispatch {
                 id,
                 command,
                 delivery: None,
                 withdrawn,
+                saw,
             });
         }
         if self.in_flight.is_some() || self.ahead.is_some() {
@@ -1073,7 +1086,7 @@ impl Commands {
             for outgoing in pending.outgoing.iter_mut().chain(&mut pending.carried) {
                 outgoing.leaves_after(snapshot, items);
             }
-            let id = pending.id;
+            let (id, saw) = (pending.id, pending.saw);
             let delivery = pending.delivery();
             if delivery.is_some() {
                 pending.message = Some(command.clone());
@@ -1084,6 +1097,7 @@ impl Commands {
                 command,
                 delivery,
                 withdrawn: WithdrawnPrompts::default(),
+                saw,
             });
         }
     }
@@ -1736,6 +1750,36 @@ impl Runtime {
     /// on its way is to start, as a conversation reads once it takes one.
     pub(super) fn turn_running(&self) -> bool {
         self.snapshot.busy && !self.commands.turn_coming(&self.snapshot)
+    }
+
+    /// The publication on screen, where a Stop given now is for nothing but
+    /// the turn it shows: should that turn be over by the time the daemon has
+    /// the Stop, the agent's next one runs on. `None` once the reader has
+    /// anything of their own lined up, such as a message sent now, whose turn
+    /// they want stopped as well.
+    pub(super) fn stops_only_seen(&self) -> Option<u64> {
+        let snapshot = &self.snapshot;
+        (snapshot.busy
+            && snapshot.finished_at.is_none()
+            && snapshot.queued_messages.is_empty()
+            && snapshot.send_now.is_none()
+            && self.queued.is_none()
+            && self.followups.is_empty()
+            && self.commands.all_shown())
+        .then_some(snapshot.generation)
+    }
+
+    /// What a Stop given now says was on screen, as [`Self::stops_only_seen`]
+    /// has it. Once one came late for a turn, another given while that turn
+    /// is still shown is for whatever runs, however far behind the screen has
+    /// fallen.
+    pub(super) fn name_seen_turn(&mut self) -> Option<u64> {
+        let turn = self.snapshot.turn_generation;
+        let seen = self
+            .stops_only_seen()
+            .filter(|_| self.stop_named != Some((turn, true)))?;
+        self.stop_named = Some((turn, false));
+        Some(seen)
     }
 
     /// Takes back into the composer what was lined up behind a turn the
@@ -4407,6 +4451,89 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.is_idle(), "nothing goes by itself");
         assert_eq!(runtime.composer.text().trim_end(), returned);
+    }
+
+    /// Stop says what was on screen only where the turn shown there is all
+    /// there is to stop. After a message of the reader's, such as one sent
+    /// now, it stops the turn that message starts as well.
+    #[test]
+    fn stop_names_the_turn_on_screen_unless_a_message_follows_it() {
+        let saw = |app: &mut Cagents, card, target| {
+            drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+            let commands = &chat_runtime(app, card).commands;
+            commands
+                .iter()
+                .find(|pending| pending.stops_turn())
+                .expect("the provider is told")
+                .saw
+        };
+
+        let (mut app, card, target) = holding_for_the_next_turn(&[]);
+        let shown = chat_runtime(&app, card).snapshot.generation;
+        assert_eq!(saw(&mut app, card, target), Some(shown));
+
+        let (mut app, card, target) = holding_for_the_next_turn(&["Then fix them"]);
+        assert_eq!(saw(&mut app, card, target), None, "held for the next turn");
+
+        let (mut app, card, target) = sending_mid_turn(PromptMode::Queue, "Then fix them");
+        assert_eq!(saw(&mut app, card, target), None, "on its way");
+
+        let queued: [fn(&mut Snapshot); 2] = [
+            |snapshot| {
+                snapshot.queued_messages =
+                    vec![chat::QueuedMessage::new("a".into(), "Then fix them".into())];
+            },
+            |snapshot| snapshot.send_now = Some(chat::SendNow::Requested),
+        ];
+        for change in queued {
+            let (mut app, card, target) = holding_for_the_next_turn(&[]);
+            publish(&mut app, card, change);
+            assert_eq!(saw(&mut app, card, target), None);
+        }
+    }
+
+    /// A window whose screen has fallen behind can still stop the agent: its
+    /// first Stop comes late and says so, and the next is for whatever runs.
+    #[test]
+    fn a_stop_that_came_late_says_so_and_the_next_stops_whatever_runs() {
+        let press = |app: &mut Cagents, card, target| {
+            drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+            let commands = &chat_runtime(app, card).commands;
+            let stop = commands.iter().find(|pending| pending.stops_turn());
+            stop.map(|pending| (pending.id, pending.saw))
+                .expect("the provider is told")
+        };
+        let (mut app, card, target) = holding_for_the_next_turn(&[]);
+        let shown = chat_runtime(&app, card).snapshot.generation;
+        let (taken, saw) = press(&mut app, card, target);
+        assert_eq!(saw, Some(shown));
+        drop(app.update(Message::ChatUi(Action::CommandFinished(
+            target,
+            taken,
+            Ok(()),
+        ))));
+        let (late, saw) = press(&mut app, card, target);
+        assert_eq!(saw, Some(shown), "no Stop has come late yet");
+
+        drop(app.update(Message::ChatUi(Action::StopCameLate(target, late))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer_note(), Some(composer_note::STOP_CAME_LATE));
+        assert!(!runtime.commands.stopping());
+        assert_eq!(runtime.followups_go, None, "the reader stopped no turn");
+
+        publish(&mut app, card, |_| {});
+        let (again, saw) = press(&mut app, card, target);
+        assert_eq!(saw, None, "the screen still shows what ended");
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        drop(app.update(Message::ChatUi(Action::CommandFinished(
+            target,
+            again,
+            Ok(()),
+        ))));
+
+        publish(&mut app, card, |snapshot| snapshot.turn_generation += 1);
+        let (_, saw) = press(&mut app, card, target);
+        assert_eq!(saw, Some(shown + 2), "the screen has caught up");
     }
 
     /// Stop moves the keyboard to the composer when it puts text there, and

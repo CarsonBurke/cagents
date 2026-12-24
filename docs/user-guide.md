@@ -528,8 +528,10 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   discussion counts; the viewed progress stays visible above the list.
 - One pane serves each repository, and a restored pane reopens its pull request,
   at the file you left it on, once GitHub has been read.
-- Settings → Browser & links → **Open pull requests in** switches rows back to plain
-  links.
+- **Open pull request** in a worktree's menu opens that worktree's pull request
+  here.
+- Settings → Browser & links → **Open pull requests in** switches rows and that
+  menu back to plain links.
 
 The header names the pull request and holds its whole-PR controls; the title,
 author, and branches read in full beneath it, with the viewed progress beside
@@ -597,6 +599,11 @@ GitHub.
 
 Only you can merge this way. cagents never merges by itself, and it refuses
 agents, whatever their permissions, on this computer and on linked ones.
+
+From your phone, open the pull request under **Work** and press **Merge…**. It
+asks the same question and follows the same rules. A phone you paired before it
+could merge has to be allowed first: press **Allow…** beside it in the phone
+menu.
 
 ### Work on a pull request's code
 
@@ -2069,10 +2076,12 @@ removed but not taken back.
 **Stop** also takes back everything waiting, so nothing you wrote before it
 starts work by itself: the messages return to the composer in the order you
 wrote them, above anything typed since, with their attachments. What you write
-after pressing it goes once the turn has stopped. When the turn is stopped from
-another window, your phone or the command line, the messages stay in the queue
-and read **Waiting for you**. **Send now** sends them, and so does the next
-message you send. A turn that ends by itself sends the queue as usual.
+after pressing it goes once the turn has stopped: the composer then says **Send
+once it has stopped**. When the turn is stopped from another window, your phone
+or the command line, the messages stay in the queue. They read **Waits for you
+after the stop** while it stops and **Waiting for you** once it has. **Send
+now** sends them then, and so does the next message you send, also one written
+while the turn is stopping. A turn that ends by itself sends the queue as usual.
 
 ### Branches and child agents
 

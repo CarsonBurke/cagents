@@ -5016,6 +5016,24 @@ fn resident_parent_turn_defaults_to_none_for_older_helpers_and_round_trips() {
 }
 
 #[test]
+fn resident_ended_turn_defaults_to_none_for_older_helpers_and_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor = RemoteActor::fixture_at(dir.path().join("actor.sock"));
+    let mut state = (*actor.state()).clone();
+    let ended = chat::EndedTurn {
+        turn: 2,
+        generation: 9,
+    };
+    state.ended_turn = Some(ended);
+    let mut encoded = serde_json::to_value(&state).unwrap();
+    let decoded: Resident = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(decoded.ended_turn, Some(ended));
+    encoded.as_object_mut().unwrap().remove("ended_turn");
+    let older: Resident = serde_json::from_value(encoded).unwrap();
+    assert_eq!(older.ended_turn, None);
+}
+
+#[test]
 fn resident_scheduled_turn_defaults_to_none_for_older_helpers_and_round_trips() {
     let dir = tempfile::tempdir().unwrap();
     let actor = RemoteActor::fixture_at(dir.path().join("actor.sock"));

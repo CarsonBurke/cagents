@@ -133,10 +133,10 @@ pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
 /// says what a turn cost.
 pub(super) fn turn(
     host: &SharedHost,
-    chat: TerminalId,
+    chat: &chat::Session,
     key: &str,
 ) -> Result<Option<ResultSummary>, String> {
-    source(host, chat, false, None)?.turn(key)
+    source(host, chat.id, false, Some(&chat.launch))?.turn(key)
 }
 
 /// `items`, oldest first, as the reply they make: what the agent said without
@@ -206,6 +206,8 @@ fn page(
     let mut seen = HashSet::new();
     let mut pages = 0;
     let mut exhausted = false;
+    // What the item after this one says of a turn stopped before it.
+    let mut stopped_by = None;
     'pages: loop {
         let skipped = match query.before.as_deref() {
             Some(before) if !builder.found_cursor() => history.skip_before(before, &mut seen)?,
@@ -227,7 +229,18 @@ fn page(
                 if !seen.insert(item.id.clone()) {
                     continue;
                 }
-                let recognized = recognize(item);
+                let mut recognized = recognize(item);
+                if let Some(notice) = stopped_by
+                    && crate::chat::is_stopped_notice(&item.content)
+                {
+                    crate::chat::explain_stop(
+                        recognized.get_or_insert_with(|| item.clone()),
+                        notice,
+                    );
+                    stopped_by = None;
+                } else if item.role != crate::chat::Role::System {
+                    stopped_by = crate::chat::stop_explained_by(item);
+                }
                 if !builder.push(recognized.as_ref().unwrap_or(item)) {
                     break 'pages;
                 }
@@ -699,16 +712,20 @@ pub(super) fn source(
                 match handle.observe_conversation() {
                     Ok(observation) => {
                         agent_seen = Some(observation.agent.is_some());
+                        // What was recorded before this look can be another
+                        // agent's.
+                        let last = host
+                            .presentation()
+                            .transcript_source(id)
+                            .and_then(|(_, last)| last)
+                            .filter(|hint| hinted_conversation(hint).is_some());
                         // Once the agent has left, only the conversation it
                         // was last seen in is still here to read.
-                        let left = observation.agent.is_none();
-                        let names_conversation =
-                            |hint: &String| hinted_conversation(hint).is_some();
-                        left.then(|| handle.last_agent_hint())
-                            .flatten()
-                            .filter(names_conversation)
-                            .or(observation.hint)
-                            .or_else(|| recorded.filter(names_conversation))
+                        if observation.agent.is_none() {
+                            last.or(observation.hint)
+                        } else {
+                            observation.hint.or(last)
+                        }
                     }
                     Err(_) => recorded,
                 }
@@ -762,11 +779,12 @@ fn terminal_launch(
         .and_then(observed_launch_from_hint)
         .and_then(|recipe| Some((Provider::recognize_launch(&recipe)?, recipe)))
     else {
-        return Err(
-            "No agent is running in this terminal now, so it has no conversation to read. \
-            Retry while its agent is in the foreground."
+        return Err(match terminal.cached_agent_process() {
+            Some(process) => unidentified(process.provider),
+            None => "No agent is running in this terminal now, so it has no conversation to read. \
+                Retry while its agent is in the foreground."
                 .into(),
-        );
+        });
     };
     if observe
         && provider == Provider::Antigravity
@@ -785,11 +803,15 @@ fn terminal_launch(
             ),
         };
     }
-    Err(format!(
+    Err(unidentified(provider))
+}
+
+fn unidentified(provider: Provider) -> String {
+    format!(
         "cagents can't tell which {} conversation this terminal is in. If it hasn't had \
         a message yet, send it one, then retry.",
         provider.label()
-    ))
+    )
 }
 
 impl Source {
@@ -1509,6 +1531,43 @@ mod tests {
             tools: true,
             full: false,
         }
+    }
+
+    /// A saved transcript reads as the window shows it: a turn an update
+    /// stopped isn't the person's stop, and their own stop stays theirs.
+    #[test]
+    fn a_turn_an_update_stopped_is_not_read_as_the_persons_stop() {
+        let asked = |id: &str, text: &str| Item {
+            id: id.into(),
+            role: chat::Role::User,
+            content: ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: chat::Phase::default(),
+            },
+            started_at: None,
+            at: None,
+        };
+        let items = Arc::new(vec![
+            chat::stopped_notice("theirs".into()),
+            asked("asked", "Try the other way"),
+            chat::stopped_notice("updated".into()),
+            asked("carried-on", chat::CONTINUE_AFTER_UPDATE),
+        ]);
+        let mut query = query(None);
+        query.limit = 10;
+        let (entries, _) = page(&mut Whole(items), &query, |_| None).unwrap();
+        let summary = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| match &entry.content {
+                    Content::Delivery { summary, .. } => Some(summary.as_str()),
+                    _ => None,
+                })
+        };
+        assert_eq!(summary("theirs"), Some(chat::STOPPED_NOTICE));
+        assert_eq!(summary("updated"), Some(chat::STOPPED_BY_UPDATE_NOTICE));
     }
 
     #[test]

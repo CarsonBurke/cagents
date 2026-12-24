@@ -16,6 +16,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -59,6 +60,7 @@ sealed interface ServerLine {
         val changes: WorkChanges? = null,
         val saved: SavedConversations? = null,
         val next: WorkNext? = null,
+        val merge: MergeOffer? = null,
         val done: WorkDone? = null,
         val accounts: Accounts? = null,
         val limit: LimitWait? = null,
@@ -113,6 +115,7 @@ fun decodeServerLine(line: String): ServerLine {
             changes = obj["changes"]?.let { WireJson.decodeFromJsonElement<WorkChanges>(it) },
             saved = obj["saved"]?.let { WireJson.decodeFromJsonElement<SavedConversations>(it) },
             next = obj["next"]?.let { WireJson.decodeFromJsonElement<WorkNext>(it) },
+            merge = obj["merge"]?.let { WireJson.decodeFromJsonElement<MergeOffer>(it) },
             done = obj["done"]?.let { WireJson.decodeFromJsonElement<WorkDone>(it) },
             accounts = obj["accounts"]?.let { WireJson.decodeFromJsonElement<Accounts>(it) },
             limit = obj["limit"]?.let { WireJson.decodeFromJsonElement<LimitWait>(it) },
@@ -307,6 +310,24 @@ sealed class Call(val op: String) {
             put("title", title)
             if (body.isNotEmpty()) put("body", body)
             if (draft) put("draft", true)
+        }
+    }
+
+    /** Reads what merging the pull request of [item] would do; [shown] is the commit of it the person was looking at. */
+    data class AskMerge(val item: String, val shown: String? = null) : Call("work.merge_question") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            shown?.let { put("shown", it) }
+        }
+    }
+
+    /** Merges what the [MergeOffer] named [seen] described: with [anyway], despite all it said stands against it. */
+    data class MergePullRequest(val item: String, val seen: String, val message: MergeWords? = null, val anyway: Boolean = false) : Call("work.merge") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            put("seen", seen)
+            message?.let { put("message", WireJson.encodeToJsonElement(it)) }
+            if (anyway) put("anyway", true)
         }
     }
 
