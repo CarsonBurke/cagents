@@ -857,6 +857,21 @@ fn a_drag_tells_the_program_which_button_is_held() {
     // This one was not pressed here, so its release is not the program's.
     at(mouse::Event::ButtonReleased(IcedMouseButton::Middle), 180.0);
     at(moved(220.0), 220.0);
+    // Another window takes the pointer, and the release with it.
+    at(mouse::Event::ButtonPressed(IcedMouseButton::Left), 220.0);
+    dispatch(
+        &mut widget,
+        &mut tree,
+        &renderer,
+        Event::Window(window::Event::Unfocused),
+    );
+    dispatch_at(
+        &mut widget,
+        &mut tree,
+        &renderer,
+        Event::Mouse(moved(260.0)),
+        Point::new(260.0, 80.0),
+    );
     let sent: Vec<_> = peer
         .fence()
         .into_iter()
@@ -877,6 +892,9 @@ fn a_drag_tells_the_program_which_button_is_held() {
             (Did::Motion, Some(Button::Right), true),
             (Did::Release, Some(Button::Right), true),
             (Did::Motion, Some(Button::Left), true),
+            (Did::Release, Some(Button::Left), false),
+            (Did::Motion, None, false),
+            (Did::Press, Some(Button::Left), true),
             (Did::Release, Some(Button::Left), false),
             (Did::Motion, None, false),
         ]

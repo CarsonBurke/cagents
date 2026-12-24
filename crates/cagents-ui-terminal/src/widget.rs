@@ -2353,6 +2353,27 @@ impl<Message> TerminalWidget<Message> {
         true
     }
 
+    /// Lets go of every button the program holds, where the pointer last was.
+    fn release_held_buttons(
+        &self,
+        state: &mut WidgetState,
+        geometry: TerminalGeometry,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        while let Some(button) = state.held_buttons.pop() {
+            if let Some(position) = state.last_cursor {
+                self.send_mouse(
+                    state,
+                    geometry,
+                    position,
+                    MouseAction::Release,
+                    Some(button),
+                    shell,
+                );
+            }
+        }
+    }
+
     /// The cell under a pointer position, within both the laid-out grid and
     /// the published one.
     fn cell_at(
@@ -2876,6 +2897,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             // The terminal is momentarily busy; the next frame tries again.
             shell.request_redraw();
         }
+        // A release may not come here once the pointer is another window's or
+        // pane's, and the program would take each move after it for a drag.
+        if matches!(event, Event::Window(window::Event::Unfocused))
+            || (state.focused && !self.model_focused)
+        {
+            self.release_held_buttons(state, geometry, shell);
+        }
         self.synchronize_focus(state, shell);
         // Switching to or from the alternate screen replaces the whole grid,
         // and scrollback coordinates do not carry across that swap.
@@ -3278,14 +3306,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         button => {
                             let button = map_iced_button(*button);
                             state.hold_button(button);
-                            self.send_mouse(
+                            if !self.send_mouse(
                                 state,
                                 geometry,
                                 position,
                                 MouseAction::Press,
                                 Some(button),
                                 shell,
-                            );
+                            ) {
+                                state.release_button(button);
+                            }
                         }
                     }
                 }

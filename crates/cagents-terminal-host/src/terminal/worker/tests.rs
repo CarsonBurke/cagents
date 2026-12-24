@@ -6102,12 +6102,10 @@ fn a_drag_and_the_side_buttons_reach_the_program_as_what_they_are() {
             cell_height: 20,
             any_button_pressed: held,
         }));
-        let bytes = if worker.pending_input.is_empty() {
-            Vec::new()
-        } else {
-            worker.pending_input.front().to_vec()
-        };
-        worker.pending_input.consume(bytes.len());
+        let bytes = worker.pending_input.front().to_vec();
+        if !bytes.is_empty() {
+            worker.pending_input.consume(bytes.len());
+        }
         worker.run();
         String::from_utf8(bytes).unwrap()
     };
