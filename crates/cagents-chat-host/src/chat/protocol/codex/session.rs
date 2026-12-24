@@ -1150,15 +1150,17 @@ impl Codex {
         }
     }
 
+    pub(super) fn listing_queue(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::QueueList))
+    }
+
     pub(super) fn read_queue(&mut self, step: &mut Step) -> Result<(), String> {
         if !self.queue_available {
             return Ok(());
         }
-        if self
-            .pending
-            .values()
-            .any(|pending| matches!(pending, Pending::QueueList))
-        {
+        if self.listing_queue() {
             self.queue_stale = true;
             return Ok(());
         }

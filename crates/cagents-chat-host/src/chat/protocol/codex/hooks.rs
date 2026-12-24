@@ -8,29 +8,59 @@
 use super::*;
 
 /// The messages handed to Codex that it has not yet recorded as items, so one
-/// that a hook refuses can still be shown. Codex takes a turn's messages in
-/// order and runs their hooks one message at a time.
+/// that a hook refuses can still be shown.
 #[derive(Default)]
 pub(super) struct Submissions {
-    /// What the running turn was given, oldest first.
-    taken: Vec<Submission>,
+    /// The running turn, or the one to start next.
+    turn: Turn,
+    /// The turns before it with refusals not yet told, oldest first.
+    ended: Vec<Turn>,
     /// What Codex's queue holds, in its order.
     queued: Vec<Queued>,
     /// What left the queue unasked, for a turn not yet seen to start.
     departed: Vec<Submission>,
     /// The queued message asked to start next.
     starting: Option<String>,
-    /// Whether the running turn may have taken its first message from the
-    /// queue: nothing here was sent for it, and no listing since it started
-    /// says whether one left. Codex also starts turns of its own.
-    unsettled: bool,
-    /// Refusals told while that was so, until a listing says whose they are.
-    held: Vec<Refusal>,
-    /// What the turn those came from was given, where it has ended.
-    ended: Option<Vec<Submission>>,
     /// Whether the message whose hooks run now was refused. Several hooks can
     /// refuse one.
     refused: bool,
+}
+
+/// What one turn was given. Codex takes its messages in order and runs their
+/// hooks one message at a time.
+#[derive(Default)]
+struct Turn {
+    /// Oldest first.
+    taken: Vec<Submission>,
+    /// Whether its first message may have come from the queue: nothing here
+    /// was sent for it, and no listing since it started says whether one
+    /// left. Codex also starts turns of its own.
+    unsettled: bool,
+    /// Its refusals not yet told.
+    held: Vec<Refusal>,
+}
+
+impl Turn {
+    /// Its refusals, each with the message it is of where that is known and
+    /// not yet shown. A first message that may have left the queue goes
+    /// unnamed rather than be taken for one sent after it.
+    fn tell(&mut self, queued: &mut [Queued]) -> Vec<(Refusal, Option<Submission>)> {
+        if self.held.is_empty() {
+            return Vec::new();
+        }
+        let mut unnamed = std::mem::take(&mut self.unsettled);
+        if unnamed && let Some(head) = queued.iter_mut().find(|queued| !queued.told) {
+            head.told = true;
+        }
+        std::mem::take(&mut self.held)
+            .into_iter()
+            .map(|refusal| {
+                let named = refusal.first && !std::mem::take(&mut unnamed);
+                let message = (named && !self.taken.is_empty()).then(|| self.taken.remove(0));
+                (refusal, message)
+            })
+            .collect()
+    }
 }
 
 struct Submission {
@@ -53,6 +83,9 @@ struct Refusal {
 pub(super) struct Queued {
     id: String,
     submission: Submission,
+    /// Whether it may be one whose refusal was told without naming it, so
+    /// that it stands for no later one.
+    told: bool,
 }
 
 impl Queued {
@@ -67,6 +100,7 @@ impl Queued {
                 request: None,
                 input: Some(array(entry, "input")?.clone()),
             },
+            told: false,
         })
     }
 }
@@ -75,16 +109,20 @@ impl Submissions {
     /// `input` is what the person wrote, or `None` for another agent's
     /// message.
     pub(super) fn sent(&mut self, client: String, request: String, input: Option<Vec<Value>>) {
-        self.taken.push(Submission {
+        self.turn.taken.push(Submission {
             client,
             request: Some(request),
             input,
         });
     }
 
+    fn turns(&mut self) -> impl Iterator<Item = &mut Turn> {
+        self.ended.iter_mut().chain([&mut self.turn])
+    }
+
     /// The request `request` carries its message under another ID.
     pub(super) fn renamed(&mut self, request: &str, client: &str) {
-        for sent in &mut self.taken {
+        for sent in self.turns().flat_map(|turn| &mut turn.taken) {
             if sent.request.as_deref() == Some(request) {
                 client.clone_into(&mut sent.client);
             }
@@ -93,21 +131,25 @@ impl Submissions {
 
     /// Codex turned the request itself down, which its own error says.
     pub(super) fn turned_down(&mut self, request: &str) {
-        self.taken
-            .retain(|sent| sent.request.as_deref() != Some(request));
+        for turn in self.turns() {
+            turn.taken
+                .retain(|sent| sent.request.as_deref() != Some(request));
+        }
     }
 
     pub(super) fn recorded(&mut self, item: &Value) {
         let Some(client) = item["clientId"].as_str() else {
             return;
         };
-        self.taken.retain(|sent| sent.client != client);
+        for turn in self.turns() {
+            turn.taken.retain(|sent| sent.client != client);
+        }
         self.departed.retain(|sent| sent.client != client);
         let waiting = self.queued.len();
         self.queued
             .retain(|queued| queued.submission.client != client);
         if self.queued.len() < waiting {
-            self.unsettled = false;
+            self.turn.unsettled = false;
         }
     }
 
@@ -115,18 +157,18 @@ impl Submissions {
     pub(super) fn listed(&mut self, listing: Vec<Queued>) {
         let mut gone = std::mem::replace(&mut self.queued, listing)
             .into_iter()
-            .filter(|old| !self.queued.iter().any(|queued| queued.id == old.id))
+            .filter(|old| !old.told && !self.queued.iter().any(|queued| queued.id == old.id))
             .map(|old| old.submission)
-            .collect::<Vec<_>>();
-        if std::mem::take(&mut self.unsettled) && !gone.is_empty() {
-            // The turn's first message, ahead of any sent into it since.
-            let first = gone.remove(0);
-            self.ended
-                .as_mut()
-                .unwrap_or(&mut self.taken)
-                .insert(0, first);
+            .collect::<std::collections::VecDeque<_>>();
+        for turn in self.turns() {
+            if std::mem::take(&mut turn.unsettled)
+                && let Some(first) = gone.pop_front()
+            {
+                // Ahead of any sent into the turn since.
+                turn.taken.insert(0, first);
+            }
         }
-        self.departed.append(&mut gone);
+        self.departed.extend(gone);
     }
 
     pub(super) fn removed(&mut self, id: &str) {
@@ -137,30 +179,31 @@ impl Submissions {
         self.starting = Some(id);
     }
 
-    pub(super) fn turn_started(&mut self) {
+    /// Whether only a listing of the queue asked for from now on can say what
+    /// the turn was given.
+    pub(super) fn turn_started(&mut self) -> bool {
         let asked = self.starting.take();
         let mut departed = std::mem::take(&mut self.departed);
-        self.unsettled = false;
-        if !self.taken.is_empty() {
-            return;
+        self.turn.unsettled = false;
+        if !self.turn.taken.is_empty() {
+            return false;
         }
         let asked = asked.and_then(|id| self.queued.iter().position(|queued| queued.id == id));
         if !departed.is_empty() {
-            self.taken.push(departed.remove(0));
+            self.turn.taken.push(departed.remove(0));
         } else if let Some(at) = asked {
-            self.taken.push(self.queued.remove(at).submission);
+            self.turn.taken.push(self.queued.remove(at).submission);
         } else {
-            self.unsettled = !self.queued.is_empty();
+            self.turn.unsettled = !self.queued.is_empty();
         }
+        self.turn.unsettled
     }
 
     pub(super) fn turn_ended(&mut self) {
-        let taken = std::mem::take(&mut self.taken);
+        let turn = std::mem::take(&mut self.turn);
         self.departed.clear();
-        if self.held.is_empty() {
-            self.unsettled = false;
-        } else {
-            self.ended.get_or_insert(taken);
+        if !turn.held.is_empty() {
+            self.ended.push(turn);
         }
     }
 
@@ -169,38 +212,25 @@ impl Submissions {
         self.refused = false;
     }
 
-    /// The refusals that can be told now, each with the message it is of
-    /// where that is known and not yet shown.
-    fn settled(&mut self) -> Vec<(Refusal, Option<Submission>)> {
-        if self.unsettled {
-            return Vec::new();
-        }
-        self.told(false)
+    /// Whether a refusal waits for a listing of the queue.
+    fn waiting(&self) -> bool {
+        self.turn.unsettled || !self.ended.is_empty()
     }
 
-    /// The refusals held, told without the queue's word. The turn's first
-    /// message may be one that left the queue, so it is left unnamed rather
-    /// than taken for one sent after it. With none held, a later refusal
-    /// asks the queue again.
-    fn unlisted(&mut self) -> Vec<(Refusal, Option<Submission>)> {
-        if self.held.is_empty() {
-            return Vec::new();
+    /// The refusals that can be told now, in order: those up to the first
+    /// turn the queue has yet to settle, or all when it won't.
+    fn settled(&mut self, unlisted: bool) -> Vec<(Refusal, Option<Submission>)> {
+        let mut told = Vec::new();
+        while let Some(turn) = self.ended.first_mut() {
+            if turn.unsettled && !unlisted {
+                return told;
+            }
+            told.append(&mut turn.tell(&mut self.queued));
+            self.ended.remove(0);
         }
-        let unnamed = std::mem::take(&mut self.unsettled);
-        self.told(unnamed)
-    }
-
-    fn told(&mut self, mut unnamed: bool) -> Vec<(Refusal, Option<Submission>)> {
-        let taken = self.ended.as_mut().unwrap_or(&mut self.taken);
-        let told = std::mem::take(&mut self.held)
-            .into_iter()
-            .map(|refusal| {
-                let named = refusal.first && !std::mem::take(&mut unnamed);
-                let message = (named && !taken.is_empty()).then(|| taken.remove(0));
-                (refusal, message)
-            })
-            .collect();
-        self.ended = None;
+        if unlisted || !self.turn.unsettled {
+            told.append(&mut self.turn.tell(&mut self.queued));
+        }
         told
     }
 }
@@ -258,12 +288,12 @@ impl Codex {
             return Ok(());
         }
         let first = !std::mem::replace(&mut self.submissions.refused, true);
-        self.submissions.held.push(Refusal {
+        self.submissions.turn.held.push(Refusal {
             turn: params["turnId"].as_str().unwrap_or("hook").to_owned(),
             reasons,
             first,
         });
-        if self.submissions.unsettled {
+        if self.submissions.waiting() {
             if self.queue_available {
                 return self.read_queue(step);
             }
@@ -275,12 +305,12 @@ impl Codex {
     /// Nothing will say what left the queue: its listing failed, or the
     /// thread closed.
     pub(super) fn queue_unlisted(&mut self, step: &mut Step) -> Result<(), String> {
-        let told = self.submissions.unlisted();
+        let told = self.submissions.settled(true);
         blocked_messages(told, step)
     }
 
     pub(super) fn tell_blocked_messages(&mut self, step: &mut Step) -> Result<(), String> {
-        let told = self.submissions.settled();
+        let told = self.submissions.settled(false);
         blocked_messages(told, step)
     }
 }
@@ -558,6 +588,90 @@ mod tests {
         assert!(hook(&mut codex, "userPromptSubmit", "blocked", json!([])).is_empty());
         assert_eq!(failed(&mut codex), ["A hook blocked this message."]);
         assert_eq!(blocked(&mut codex).as_deref(), Some("steered"));
+    }
+
+    /// The refusal of the running turn's message, before a listing answers.
+    fn held(codex: &mut Codex) {
+        codex.pending.clear();
+        started(codex);
+        assert!(hook(codex, "userPromptSubmit", "blocked", json!([])).is_empty());
+    }
+
+    #[test]
+    fn refusals_of_turns_in_a_row_keep_their_messages() {
+        const BLOCKED: &str = "A hook blocked this message.";
+        // The queue's next message, with the listing after its turn started
+        // or before.
+        for started_first in [true, false] {
+            let mut codex = adapter();
+            codex.queue_available = true;
+            list(&mut codex, json!([queued("one"), queued("two")]));
+            codex.submissions.turn_started();
+            held(&mut codex);
+            codex.submissions.turn_ended();
+            if started_first {
+                codex.submissions.turn_started();
+                held(&mut codex);
+                assert_eq!(
+                    list(&mut codex, json!([])),
+                    ["one", BLOCKED, "two", BLOCKED]
+                );
+            } else {
+                assert_eq!(list(&mut codex, json!([])), ["one", BLOCKED]);
+                codex.submissions.turn_started();
+                assert_eq!(blocked(&mut codex).as_deref(), Some("two"));
+            }
+        }
+        // One sent once the turn had ended.
+        let mut codex = adapter();
+        codex.queue_available = true;
+        list(&mut codex, json!([queued("one")]));
+        codex.submissions.turn_started();
+        held(&mut codex);
+        codex.submissions.turn_ended();
+        send(&mut codex, "sent", PromptMode::Send);
+        codex.submissions.turn_started();
+        held(&mut codex);
+        assert_eq!(
+            list(&mut codex, json!([])),
+            ["one", BLOCKED, "sent", BLOCKED]
+        );
+    }
+
+    /// A refusal told without its message leaves that message in the last
+    /// listing read, where it must not stand for the next turn's.
+    #[test]
+    fn a_message_refused_unnamed_is_not_taken_for_the_next() {
+        let mut codex = adapter();
+        codex.queue_available = true;
+        list(&mut codex, json!([queued("one"), queued("two")]));
+        codex.submissions.turn_started();
+        held(&mut codex);
+        let mut step = Step::default();
+        codex.queue_unlisted(&mut step).unwrap();
+        assert_eq!(texts(step), ["A hook blocked this message."]);
+        codex.submissions.turn_ended();
+        codex.submissions.turn_started();
+        list(&mut codex, json!([]));
+        assert_eq!(blocked(&mut codex).as_deref(), Some("two"));
+    }
+
+    /// A listing asked for before the turn may still hold what it took.
+    #[test]
+    fn a_listing_from_before_the_turn_does_not_settle_it() {
+        let mut codex = adapter();
+        codex.queue_available = true;
+        list(&mut codex, json!([queued("one")]));
+        codex.read_queue(&mut Step::default()).unwrap();
+        turn(&mut codex, "turn/started");
+        codex.pending.clear();
+        assert!(list(&mut codex, json!([queued("one")])).is_empty());
+        assert!(codex.listing_queue(), "the queue is read again");
+        held(&mut codex);
+        assert_eq!(
+            list(&mut codex, json!([])),
+            ["one", "A hook blocked this message."]
+        );
     }
 
     #[test]

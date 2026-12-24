@@ -1550,7 +1550,9 @@ impl Codex {
                             .then(|| self.effective_reasoning.clone())
                             .flatten();
                         self.bind_model_turn(turn_id);
-                        self.submissions.turn_started();
+                        if self.submissions.turn_started() && self.listing_queue() {
+                            self.queue_stale = true;
+                        }
                     }
                 }
                 // A completed ID is current only when a start, active attach,
