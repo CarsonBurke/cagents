@@ -63,6 +63,7 @@ fn save_warning_fixture(card: CardId) -> (Checkout, RepositoryRuntime) {
         identity: identity.clone(),
         revision: 1,
         history_revision: u64::MAX,
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("B\n").text_snapshot(),
         snapshot: "B\n".into(),
     });
@@ -2806,6 +2807,7 @@ fn save_completion_keeps_edits_made_while_the_write_was_in_flight_dirty() {
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("submitted\n")
             .text_snapshot(),
         snapshot: "submitted\n".into(),
@@ -3613,6 +3615,7 @@ fn obsolete_save_completion_cannot_change_document_or_release_navigation_fence()
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("newest\n")
             .text_snapshot(),
         snapshot: "newest\n".into(),
@@ -3669,6 +3672,7 @@ fn save_in_flight_blocks_navigation_even_when_text_temporarily_matches_old_disk(
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("submitted\n")
             .text_snapshot(),
         snapshot: "submitted\n".into(),
@@ -3734,6 +3738,7 @@ fn active_save_rejects_open_reload_and_discard_transitions() {
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("submitted\n")
             .text_snapshot(),
         snapshot: "submitted\n".into(),
@@ -4025,6 +4030,7 @@ fn file_list_refresh_does_not_obsolete_an_active_save() {
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("after\n")
             .text_snapshot(),
         snapshot: "after\n".into(),
@@ -4559,6 +4565,7 @@ fn successful_save_reads_fresh_changes_for_the_editor_markers_and_the_diff() {
             } else {
                 u64::MAX
             },
+            basis: None,
             snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("after\n")
                 .text_snapshot(),
             snapshot: "after\n".into(),
@@ -14700,6 +14707,7 @@ fn a_committed_comparison_is_named_again_once_per_head() {
         identity: identity.clone(),
         revision: document.revision,
         history_revision: u64::MAX,
+        basis: None,
         snapshot_source: document.content.text_snapshot(),
         snapshot: document.content.text(),
     });
@@ -17226,11 +17234,11 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
         panic!("expected editable document");
     };
     let without_lsp = view::editor_context_menu(card, doc, false, false, None);
-    // 6 commands + 1 divider = 7 entries
-    assert_eq!(without_lsp.len(), 7);
+    // Toggle comment follows the 6 commands, with 2 dividers.
+    assert_eq!(without_lsp.len(), 9);
 
-    // With an attached LSP document, Go to definition and Find references
-    // appear after a second divider, targeting the recorded context-menu position.
+    // With an attached LSP document, Go to definition, Find references and
+    // Format file follow, targeting the recorded context-menu position.
     runtime.set_lsp_document(Some(LspDocumentId(1)));
     let clicked = LspPosition::new(1, 4);
     drop(runtime.update(RepositoryAction::ContextMenuAt {
@@ -17248,8 +17256,7 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
         runtime.lsp_document().is_some(),
         runtime.language.context_menu_at,
     );
-    // 6 commands + 2 dividers + 2 LSP actions = 10 entries
-    assert_eq!(with_lsp.len(), 10);
+    assert_eq!(with_lsp.len(), 12);
 
     // Any normal editor action clears the stale right-click anchor.
     drop(runtime.update(RepositoryAction::EditorAction {
