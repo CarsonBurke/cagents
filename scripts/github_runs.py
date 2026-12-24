@@ -6,6 +6,7 @@ asks for the newest finished runs, at most once an INTERVAL, and keeps in
 
   number, attempt  the newest run that passed or failed
   passed           the newest commit it is known to have passed at
+  lane_passed      the newest one a Rust lane passed at, where that is later
   opening, detail  what to say of the last failed run; `detail` is null once it passed
   lanes            the Rust lanes whose code that run, or one before it, found
                    failing and that have not passed since
@@ -31,12 +32,14 @@ One request lists every workflow's runs, conditionally, so that an unchanged
 answer costs no quota. Only a failed run is asked for its jobs and their logs,
 and a Rust run that goes on for its jobs, as conditionally.
 """
+import collections
 import contextlib
 import json
 import re
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 
 WORKFLOWS = {
     ".github/workflows/rust-compile.yml": "Rust compile",
@@ -73,6 +76,9 @@ LONGEST_WAIT = 2 * 60 * 60
 QUIET = 4 * 60 * 60
 TIMEOUT = 60
 COMMITS_SHOWN = 30
+SUSPECTS_SHOWN = 5
+# Of one failure's paths and tests, how many are looked up in main's history.
+SEARCHES = 20
 JOBS_SHOWN = 6
 LINES_SHOWN = 25
 LINE_CHARACTERS = 240
@@ -146,6 +152,36 @@ def rust_verdict(log):
     return None
 
 
+class Finding(NamedTuple):
+    """One thing that failed."""
+    says: str
+    # What `git log` takes to list the commits that may have broken it.
+    search: tuple = ()
+
+
+def on_path(path):
+    """The search for the commits that changed PATH."""
+    return "--", path
+
+
+def on_test(test):
+    """The search for the commits that changed a line naming TEST, or () for a name no line would have whole."""
+    name = test.rpartition("::")[2]
+    return ("-G", f"(^|[^[:alnum:]_]){name}([^[:alnum:]_]|$)", "--") if re.fullmatch(r"\w+", name) else ()
+
+
+def verdict_findings(verdict):
+    """What failed by VERDICT, whose lane its code failed or let a test skip its purpose."""
+    found = [Finding(f"{entry['path']}:{entry['line']}: {entry['level']}: {entry['message']}", on_path(entry["path"]))
+             for entry in verdict["diagnostics"] if entry["level"] == "error" or verdict["step"] in ("lint", "shipped")]
+    found += [Finding(f"test {entry['test']}" + (f" in {entry['target']}" if entry["target"] else ""), on_test(entry["test"]))
+              for entry in verdict["failed_tests"]]
+    named = {entry["target"] for entry in verdict["failed_tests"]}
+    found += [Finding(f"harness {target}") for target in verdict["failed_targets"] if target not in named]
+    return found + [Finding(f"test {entry['test']} skipped what it is for: {entry['says']}", on_test(entry["test"]))
+                    for entry in verdict["skipped_tests"]]
+
+
 def verdict_lines(verdict):
     """What failed by VERDICT, or None if it can't be read."""
     try:
@@ -156,14 +192,7 @@ def verdict_lines(verdict):
             return ["not judged: its tests gave no answer", *stopped]
         if verdict["result"] == "none":
             return [f"not judged: it stopped in {verdict['step']}, for a reason outside the code"]
-        found = [f"{entry['path']}:{entry['line']}: {entry['level']}: {entry['message']}"
-                 for entry in verdict["diagnostics"] if entry["level"] == "error" or verdict["step"] in ("lint", "shipped")]
-        found += [f"test {entry['test']}" + (f" in {entry['target']}" if entry["target"] else "")
-                  for entry in verdict["failed_tests"]]
-        named = {entry["target"] for entry in verdict["failed_tests"]}
-        found += [f"harness {target}" for target in verdict["failed_targets"] if target not in named]
-        found += [f"test {entry['test']} skipped what it is for: {entry['says']}" for entry in verdict["skipped_tests"]]
-        found += stopped
+        found = [*(finding.says for finding in verdict_findings(verdict)), *stopped]
         return found or [f"failed in {verdict['step']}"]
     except (KeyError, TypeError):
         return None
@@ -251,18 +280,43 @@ def failure_lines(log):
     return [line[:LINE_CHARACTERS] for line in found]
 
 
+PYTHON_TEST = re.compile(r" *(?:FAIL|ERROR): (\w+) \(")
+
+
+def findings(verdict, lines):
+    """What failed in a job by its VERDICT, or without one by the Python tests its failure's LINES name."""
+    if not verdict:
+        return [Finding(line.strip(), on_test(test[1])) for line in lines if (test := PYTHON_TEST.match(line))]
+    with contextlib.suppress(KeyError, TypeError):
+        if verdict["result"] != "none":
+            return verdict_findings(verdict)
+    return []
+
+
+# As rustc and libtest say it in a whole log.
+DIAGNOSTIC = re.compile(r"^(error|warning)(?:\[\w+\])?: .+\n\s*--> ([^:\n]+):\d+", re.MULTILINE)
+FAILED_RUST_TEST = re.compile(r"^test (\S+) \.\.\. FAILED$", re.MULTILINE)
+
+
+def log_searches(log, warned):
+    """The searches for what failed in a Rust command's LOG, or for its warnings if they are what WARNED fails it for."""
+    level = "warning" if warned else "error"
+    return [*(on_path(path) for said, path in DIAGNOSTIC.findall(log) if said == level), *map(on_test, FAILED_RUST_TEST.findall(log))]
+
+
 def jobs_of(repository, run):
     return f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100"
 
 
 def failed_jobs(repository, run, every):
     """What failed among EVERY job of RUN: each job, the step it failed in, and what
-    that said; and the Rust lanes whose code failed, not those stopped by something else."""
+    that said; the Rust lanes whose code failed, not those stopped by something else;
+    and each finding, after the lane its job is for."""
     jobs = [job for job in every if job["conclusion"] in FAILED]
     prefix = LANE_JOBS.get(run["path"], "Rust ")
     if not jobs:
-        return ["No job failed: GitHub could not start the run."], []
-    said_of, lanes = [], []
+        return ["No job failed: GitHub could not start the run."], [], []
+    said_of, lanes, found = [], [], []
     for job in jobs[:JOBS_SHOWN]:
         steps = [step["name"] for step in job.get("steps") or [] if step["conclusion"] in FAILED]
         said_of.append(f"{job['name']}: {'timed out' if job['conclusion'] == 'timed_out' else 'failed'}"
@@ -289,22 +343,47 @@ def failed_jobs(repository, run, every):
         elif status != 200 and run["path"] in LANE_JOBS and CODE_STEPS & set(steps):
             lane = job["name"].removeprefix(prefix)
         said_of += [f"  {line}" for line in lines]
+        found += [(job["name"].removeprefix(prefix), finding) for finding in findings(verdict, lines)]
         if lane and lane not in lanes:
             lanes.append(lane)
     if len(jobs) > JOBS_SHOWN:
         said_of.append("Also failed: " + ", ".join(job["name"] for job in jobs[JOBS_SHOWN:]))
-    return said_of, lanes
+    return said_of, lanes, found
+
+
+def bring(checkout, commit):
+    """Fetches COMMIT where CHECKOUT is older than it."""
+    if subprocess.run(["git", "-C", str(checkout), "cat-file", "-e", f"{commit}^{{commit}}"], capture_output=True).returncode:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run(["git", "-C", str(checkout), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", commit],
+                           capture_output=True, timeout=TIMEOUT)
+
+
+def found_by(checkout, passed, failed, search):
+    """The commits of main after PASSED up to FAILED that SEARCH finds, newest first."""
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        listed = subprocess.run(["git", "--literal-pathspecs", "-C", str(checkout), "log", "--first-parent", "--no-patch", "--diff-merges=first-parent",
+                                 "--format=%h %s", f"{passed}..{failed}", *search], capture_output=True, text=True, errors="replace", timeout=TIMEOUT)
+        # A path outside the repository, such as a dependency's, is an error.
+        return [] if listed.returncode else listed.stdout.splitlines()
+    return []
+
+
+def suspects(checkout, failed, searches):
+    """A line for each commit most likely to have broken main at FAILED: SEARCHES
+    has, for each thing that failed, the last commit it passed at and its search.
+    One that accounts for more of them comes first."""
+    counted = collections.Counter()
+    for passed, search in [entry for entry in dict.fromkeys(searches) if all(entry)][:SEARCHES]:
+        counted.update(found_by(checkout, passed, failed, search))
+    more = [f"and {len(counted) - SUSPECTS_SHOWN} more that changed what failed"] if len(counted) > SUSPECTS_SHOWN else []
+    return [*(f"Likely: {commit[:LINE_CHARACTERS]}" for commit, _ in counted.most_common(SUSPECTS_SHOWN)), *more]
 
 
 def commits_since(checkout, passed, failed):
     """The commits of main after PASSED up to FAILED, newest first."""
     if not passed:
         return ["No earlier run is known to have passed."]
-    # The checkout may be older than the run.
-    if subprocess.run(["git", "-C", str(checkout), "cat-file", "-e", f"{failed}^{{commit}}"], capture_output=True).returncode:
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            subprocess.run(["git", "-C", str(checkout), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", failed],
-                           capture_output=True, timeout=TIMEOUT)
     listed = subprocess.run(["git", "-C", str(checkout), "log", "--first-parent", "--format=%h %s",
                              f"{passed}..{failed}", "--"], capture_output=True, text=True, errors="replace")
     if listed.returncode:
@@ -319,30 +398,34 @@ def link_to(run):
     return f"[{WORKFLOWS[run['path']]} run {run['run_number']}]({run['html_url']})"
 
 
-def failure(checkout, repository, run, jobs, passed, red):
-    """What to say of RUN, of whose JOBS some failed, where PASSED is the last
-    commit known to have passed and RED has the lanes failing since, each with
-    the commit it last failed at. They stay until their job passes."""
-    sha, going = run["head_sha"], run["status"] != "completed"
+def failure(checkout, repository, run, jobs, before):
+    """What to say of RUN, of whose JOBS some failed, after what BEFORE says of its
+    workflow. The lanes failing there stay until their job passes."""
+    sha, passed, going = run["head_sha"], before.get("passed"), run["status"] != "completed"
     compare = f" [Changes since it last passed](https://github.com/{repository}/compare/{passed}...{sha})." if passed else ""
-    said_of, lanes = failed_jobs(repository, run, jobs)
-    green = {job["name"] for job in jobs if job["conclusion"] == "success"}
-    failed_at = {lane: at for lane, at in red.items() if LANE_JOBS.get(run["path"], "") + lane not in green} | dict.fromkeys(lanes, sha)
+    said_of, lanes, found = failed_jobs(repository, run, jobs)
+    prefix = LANE_JOBS.get(run["path"])
+    green = {job["name"].removeprefix(prefix) for job in jobs if prefix and job["conclusion"] == "success"}
+    failed_at = {lane: at for lane, at in last_failures(before).items() if lane not in green} | dict.fromkeys(lanes, sha)
+    lane_passed = before.get("lane_passed") or {}
+    bring(checkout, sha)
+    likely = suspects(checkout, sha, [(lane_passed.get(lane, passed), finding.search) for lane, finding in found])
     # What failed can be long, and an issue keeps only the start.
     detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}" + (", not finished" if going else ""), "",
-              *commits_since(checkout, passed, sha), "", *said_of]
+              *likely, *([""] if likely else []), *commits_since(checkout, passed, sha), "", *said_of]
     return {"sha": sha, "detail": "\n".join(detail), "lanes": list(failed_at), "failed_at": failed_at,
+            "lane_passed": lane_passed | dict.fromkeys(sorted(green), sha),
             "opening": f"GitHub's {link_to(run)} of main failed at `{sha}`.{' It has not finished, so more may fail.' if going else ''}"
                        f"{compare} This closes once a later run passes."}
 
 
-def judge(checkout, repository, run, passed, red):
-    """What to keep of RUN, the newest that passed or failed; PASSED and RED as for `failure`."""
-    entry = {"number": run["run_number"], "attempt": run["run_attempt"], "passed": passed}
+def judge(checkout, repository, run, before):
+    """What to keep of RUN, the newest that passed or failed, after what BEFORE says of its workflow."""
+    entry = {"number": run["run_number"], "attempt": run["run_attempt"], "passed": before.get("passed")}
     if run["conclusion"] == "success":
         return entry | {"passed": run["head_sha"], "detail": None,
                         "recovery": f"GitHub's {link_to(run)} passed at `{run['head_sha']}`."}
-    return entry | failure(checkout, repository, run, fetch(jobs_of(repository, run))["jobs"], passed, red)
+    return entry | failure(checkout, repository, run, fetch(jobs_of(repository, run))["jobs"], before)
 
 
 def on_main(repository, runs, path):
@@ -428,11 +511,11 @@ def update(checkout, repository, runs, known, keep):
             continue
         passes = [run for run in on_main(repository, runs, path) if run["conclusion"] == "success"
                   and before.get("number", 0) < run["run_number"] < newest["run_number"]]
-        passed = max(passes, key=lambda run: run["run_number"])["head_sha"] if passes else before.get("passed")
+        # One that passed since cleared what failed before it.
+        stood = {"passed": max(passes, key=lambda run: run["run_number"])["head_sha"]} if passes else before
         # A pass keeps the failure's opening, for a report that has yet to be made.
         try:
-            found = judge(checkout, repository, newest, passed,
-                          last_failures(before) if before.get("detail") and not passes else {})
+            found = judge(checkout, repository, newest, stood)
         except Refused as error:
             if error.retry_at:
                 raise
@@ -463,22 +546,23 @@ def read_under_way(checkout, repository, known, noted, keep):
     for entry in noted.values():
         if entry.get("ended"):
             continue
-        run, passed = entry["run"], known.get(entry["run"]["path"], {}).get("passed")
-        # An earlier run may have passed meanwhile, which leaves fewer commits to name.
-        etag = entry.get("etag") if entry.get("passed") == passed else None
+        run, before = entry["run"], known.get(entry["run"]["path"], {})
+        # An earlier run may have ended meanwhile, and what passed there leaves fewer commits to name.
+        since = {name: before.get(name) for name in ("passed", "lane_passed")}
+        still = entry.get("since") == since
         try:
-            status, headers, body = ask(jobs_of(repository, run), *unless_still(etag))
+            status, headers, body = ask(jobs_of(repository, run), *unless_still(entry.get("etag") if still else None))
             if status != 200:
                 continue
             jobs = json.loads(body).get("jobs", [])
             failed = sorted(job["id"] for job in jobs if job["conclusion"] in FAILED)
-            if failed and (failed != entry.get("failed") or entry.get("passed") != passed):
-                entry["said"] = failure(checkout, repository, run, jobs, passed, {})
+            if failed and not (still and failed == entry.get("failed")):
+                entry["said"] = failure(checkout, repository, run, jobs, since)
         except Refused as error:
             if error.retry_at:
                 raise
             continue
-        entry.update(etag=headers.get("etag"), failed=failed, passed=passed)
+        entry.update(etag=headers.get("etag"), failed=failed, since=since)
         keep()
 
 

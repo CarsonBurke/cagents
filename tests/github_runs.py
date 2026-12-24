@@ -77,8 +77,9 @@ class GitHub(unittest.TestCase):
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
                                *arguments], check=True, capture_output=True, text=True).stdout.strip()
 
-    def commit(self, message):
-        (self.repo / "code").write_text(message)
+    def commit(self, message, path="code", text=None):
+        (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / path).write_text(text or message)
         self.git("-C", str(self.repo), "add", ".")
         self.git("-C", str(self.repo), "commit", "-q", "-m", message)
         return self.git("-C", str(self.repo), "rev-parse", "HEAD")
@@ -509,6 +510,112 @@ Post job cleanup."""))
         with patch.object(github_runs, "ask", side_effect=github_runs.Refused("no network")):
             self.assertEqual(self.read()[0], known)
         self.assertIn("no network", self.said.getvalue())
+
+
+class Suspects(GitHub):
+    """Which of the commits since the last pass an issue names first."""
+
+    def setUp(self):
+        super().setUp()
+        self.commits = self.commits[-1:] + [
+            self.commit("rename a field", "src/a.rs", "one\n"),
+            self.commit("add a test", "src/tests.rs", "fn it_breaks() {}\nfn it_breaks_too() {}\n"),
+            self.commit("both", "src/a.rs", "two\n"),
+            self.commit("something else")]
+
+    def verdict(self, lane="host", errors=(), tests=(), step="check", level="error"):
+        return stamped(json.dumps({
+            "sha": "a", "lane": lane, "result": "failed", "step": step, "failed_targets": [], "skipped_tests": [],
+            "diagnostics": [{"level": level, "message": "said", "path": path, "line": 1} for path in errors],
+            "failed_tests": [{"target": None, "test": test} for test in tests]}))
+
+    def likely(self, path=RUST):
+        return [line.split(" ", 2)[2] for line in self.read()[0][path]["detail"].splitlines() if line.startswith("Likely: ")]
+
+    def test_the_commits_that_changed_what_failed_come_first(self):
+        self.run_at(0, "success")
+        self.read()
+        self.run_at(4, "failure")
+        self.job(4, name="Rust host", log=self.verdict(errors=["src/a.rs"], tests=["app::tests::it_breaks"]))
+        detail = self.read()[0][RUST]["detail"].splitlines()
+        short = [self.git("-C", str(self.repo), "rev-parse", "--short", commit) for commit in self.commits]
+        self.assertEqual(detail[2:12], [
+            f"Likely: {short[3]} both", f"Likely: {short[1]} rename a field", f"Likely: {short[2]} add a test", "",
+            f"Commits since {self.commits[0][:12]}, which passed:",
+            *(f"  {short[index]} {said}" for index, said in ((4, "something else"), (3, "both"), (2, "add a test"), (1, "rename a field"))), ""])
+
+    def test_nothing_is_likely_when_no_commit_changed_what_failed(self):
+        self.run_at(0, "success")
+        self.read()
+        self.run_at(4, "failure")
+        # A name inside another's, a file main never had, a dependency's, and an error beside which there are warnings.
+        self.job(4, name="Rust host", log=self.verdict(tests=["it_brea", "src/lib.rs - doc (line 3)"], errors=["src/gone.rs", "/registry/b.rs"]))
+        self.assertEqual(self.likely(), [])
+        self.job(4, name="Rust host", log=self.verdict(errors=["src/a.rs"], level="warning"))
+        self.run_at(4, "failure", attempt=2)
+        self.assertEqual(self.likely(), [])
+
+    def test_a_lane_is_judged_from_its_own_last_pass(self):
+        self.run_at(0, "success")
+        self.read()
+        self.run_at(2, "failure")
+        self.job(2, name="Rust ui", log=self.verdict("ui", ["src/a.rs"]))
+        [jobs] = [answer for answer in self.answers if "runs/102/jobs" in answer[0]]
+        jobs[3] = jobs[3].replace('"name": "Another"', '"name": "Rust host"')
+        self.assertEqual(self.likely(), ["rename a field"])
+        # The host lane passed there, so what came before didn't break it.
+        self.run_at(4, "failure")
+        self.job(4, name="Rust host", log=self.verdict("host", ["src/a.rs"]))
+        entry = self.read()[0][RUST]
+        self.assertIn(" both\n", entry["detail"].split("Commits since")[0])
+        self.assertNotIn("rename a field", entry["detail"].split("Commits since")[0])
+        self.assertIn(f"Commits since {self.commits[0][:12]}", entry["detail"])
+
+    def test_a_pass_of_the_whole_run_counts_for_each_lane(self):
+        self.run_at(0, "failure")
+        self.job(0, name="Rust ui", log=self.verdict("ui", ["src/a.rs"]))
+        [jobs] = [answer for answer in self.answers if "runs/100/jobs" in answer[0]]
+        jobs[3] = jobs[3].replace('"name": "Another"', '"name": "Rust host"')
+        self.read()
+        self.run_at(2, "success")
+        self.run_at(3, "failure")
+        self.job(3, name="Rust host", log=self.verdict(errors=["src/a.rs"]))
+        self.assertEqual(self.likely(), ["both"])
+
+    def test_a_failed_python_test_is_looked_up_by_name(self):
+        self.commits[4] = self.commit("test it", "tests/it.py", "def test_it(self):\n")
+        self.run_at(0, "success", path=SCRIPTS)
+        self.read()
+        self.run_at(4, "failure", path=SCRIPTS)
+        self.job(4, name="Script contracts 1", log=stamped("##[group]Run it\nFAIL: test_it (__main__.Case.test_it)\nit 1/1: FAIL (exit 1)\n##[error]No"))
+        self.assertEqual(self.likely(SCRIPTS), ["test it"])
+
+    def test_a_merge_is_named_for_what_it_brought_and_shows_none_of_it(self):
+        self.git("-C", str(self.repo), "checkout", "-q", "-b", "topic", self.commits[3])
+        self.commit("on a branch", "src/c.rs", "fn deep() {}\n")
+        self.git("-C", str(self.repo), "checkout", "-q", "main")
+        self.git("-C", str(self.repo), "merge", "-q", "--no-ff", "-m", "merge it", "topic")
+        merge = self.git("-C", str(self.repo), "rev-parse", "--short", "HEAD")
+        for search in (github_runs.on_path("src/c.rs"), github_runs.on_test("a::deep")):
+            self.assertEqual(github_runs.suspects(self.repo, "HEAD", [(self.commits[0], search)]), [f"Likely: {merge} merge it"])
+
+    def test_only_the_likeliest_are_named(self):
+        self.commits[4:] = [self.commit(f"edit {index}", "src/b.rs", f"{index}\n") for index in range(github_runs.SUSPECTS_SHOWN + 2)]
+        searches = [(self.commits[0], github_runs.on_path("src/b.rs"))]
+        found = github_runs.suspects(self.repo, self.commits[-1], searches)
+        self.assertEqual(len(found), github_runs.SUSPECTS_SHOWN + 1)
+        self.assertEqual(found[-1], "and 2 more that changed what failed")
+
+    def test_a_log_names_the_files_and_tests_that_failed(self):
+        log = """warning: unused
+  --> src/w.rs:1:2
+error[E0063]: missing field
+   --> src/a.rs:10:5
+test a::one ... FAILED
+test a::two ... ok
+"""
+        self.assertEqual(github_runs.log_searches(log, False), [github_runs.on_path("src/a.rs"), github_runs.on_test("a::one")])
+        self.assertEqual(github_runs.log_searches(log.partition("test ")[0], True), [github_runs.on_path("src/w.rs")])
 
 
 class UnderWay(GitHub):

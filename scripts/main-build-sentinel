@@ -602,6 +602,24 @@ def bisect(repository, directory, state):
     save(path, state)
 
 
+def shown_log(directory, sha, lane, status):
+    """The log that says why LANE failed at SHA. One that compiled failed on its
+    warnings, which the vendored dependencies' could crowd out of the whole log."""
+    return directory / "logs" / f"{sha}-{lane}{'' if status else '-warnings'}.log"
+
+
+def likely_commits(repository, sha, lanes, passed):
+    """The commits most likely to have broken main at `sha`, as a code block: each of
+    `lanes` with its log and whether only warnings fail it, `passed` with the last
+    commit each passed at."""
+    searches = []
+    for lane, (log, warned) in lanes.items():
+        with contextlib.suppress(FileNotFoundError):
+            searches += [(passed(lane), search) for search in github_runs.log_searches(log.read_text(errors="replace"), warned)]
+    lines = "\n".join(github_runs.suspects(repository, sha, searches)).replace("```", "'''")
+    return f"```text\n{lines}\n```\n\n" if lines else ""
+
+
 def report(repository, directory, state):
     """Persist each successful report step; a failed API call never loses a result."""
     pending = state["pending"]
@@ -642,7 +660,10 @@ def report(repository, directory, state):
     body = (f"Main fails its Rust build check at `{sha}` on fw16: a lane does not compile, "
             "the workspace's own crates print compiler or Clippy warnings, or a lane resolves "
             "another lane's dependency graph. Vendored dependencies' warnings do not count.\n\n"
-            f"Last passing commit: `{state.get('last_good', 'none recorded')}`.\n\n"
+            + likely_commits(repository, sha, {lane: (shown_log(directory, sha, lane, pending["lanes"][lane]), not pending["lanes"][lane])
+                                               for lane in failed},
+                             lambda lane: state.get("lane_passed", {}).get(lane, state.get("last_good")))
+            + f"Last passing commit: `{state.get('last_good', 'none recorded')}`.\n\n"
             f"Commit, parents and subject:\n```text\n{details}\n```\n\n"
             "GitHub's Rust workflow lints the CLI, editor, UI and host lanes. Checks here use "
             "`scripts/cargo-gate clippy --locked --no-default-features` in separate lanes for the "
@@ -692,10 +713,7 @@ def failure_diagnostics(directory, sha, pending, failed, room):
                            f"`{log}`.\n", "")
             continue
         heads[lane] = (f"\n{lane} diagnostics (tail; complete log on fw16 at `{log}`):\n```text\n", "\n```\n")
-        # A lane that compiled failed on its warnings, which the vendored
-        # dependencies' could crowd out of the log's tail.
-        shown = log if pending["lanes"][lane] else directory / "logs" / f"{sha}-{lane}-warnings.log"
-        tails[lane] = shown.read_text(errors="replace")[-DIAGNOSTICS_TAIL:].replace("```", "'''")
+        tails[lane] = shown_log(directory, sha, lane, pending["lanes"][lane]).read_text(errors="replace")[-DIAGNOSTICS_TAIL:].replace("```", "'''")
     room -= sum(len(head) + len(foot) for head, foot in heads.values())
     ordered = sorted(tails, key=lambda lane: len(tails[lane]))
     for index, lane in enumerate(ordered):
@@ -1190,8 +1208,9 @@ def failure_excerpt(text, limit=EXCERPT_CHARACTERS):
     return excerpt
 
 
-def report_tests(directory, state, verdict):
-    """Keeps one issue on main's failing tests, as `report` does for checks."""
+def report_tests(directory, state, verdict, likely=""):
+    """Keeps one issue on main's failing tests, as `report` does for checks.
+    `likely` is what `likely_commits` says of them."""
     def gh(*args):
         return github(directory / "state.json", state, *args)
 
@@ -1230,6 +1249,8 @@ def report_tests(directory, state, verdict):
         if markers := entry.get("stray_git_markers"):
             paths = ", ".join(f"`{marker}`" for marker in markers)
             body += f"  A stray .git marker may be the cause for this lane ({paths}).\n"
+    # Below the lanes, which scripts/gh-test-sentinel reads up to the first code block.
+    body += f"\n{likely}" if likely else ""
     for lane, entry in verdict["lanes"].items():
         if not entry["status"]:
             continue
@@ -1322,7 +1343,7 @@ def test_main(repository, directory, state, overdue):
     save(path, state)
 
 
-def report_pending_tests(directory, state):
+def report_pending_tests(repository, directory, state):
     """Retry a failed notification using the recorded verdict."""
     if not state.get("tests_pending"):
         return
@@ -1335,8 +1356,13 @@ def report_pending_tests(directory, state):
         return
     state["retry_after"] = time.time() + 120
     save(path, state)
-    report_tests(directory, state, verdict)
+    sha, passed = verdict["sha"], state.get("tests_lane_passed", {})
+    failed = {lane: (directory / "logs" / f"{sha}-test-{lane}.log", False)
+              for lane, entry in verdict["lanes"].items() if entry["status"]}
+    report_tests(directory, state, verdict,
+                 likely_commits(repository, sha, failed, lambda lane: passed.get(lane, state.get("tests_last_good"))))
     state.pop("retry_after", None)
+    state["tests_lane_passed"] = passed | {lane: sha for lane in verdict["lanes"] if lane not in failed}
     if verdict["passed"]:
         state["tests_last_good"] = verdict["sha"]
     state["tested"] = state.pop("tests_pending")
@@ -1885,6 +1911,7 @@ def tick_locked(repository, directory, github_repository):
                                              for lane in bisectable if lane not in repeated},
                                    "repeated": repeated}
             state["checked"] = pending["sha"]
+            state["lane_passed"] = state.get("lane_passed", {}) | {lane: pending["sha"] for lane in pending["lanes"] if lane not in failed}
             if not any(status for lane, status in pending["lanes"].items() if lane not in NOT_COMPILE_GATES):
                 state["compiled"] = pending["sha"]
                 state["compiled_commits"] = [*(sha for sha in state["compiled_commits"] if sha != pending["sha"]),
@@ -1905,7 +1932,7 @@ def tick_locked(repository, directory, github_repository):
         # A GitHub notification failure still leaves the exact cache build
         # available while the saved verdict waits for a retry.
         try:
-            report_pending_tests(directory, state)
+            report_pending_tests(repository, directory, state)
         finally:
             # A newer tip is checked before either. Evidence comes first, as a
             # test pass, run a lane a tick over hours, would keep it waiting.
@@ -1918,7 +1945,7 @@ def tick_locked(repository, directory, github_repository):
             except Exception as error:
                 print(f"main-build-sentinel: native-evidence build failed: {error!r}", flush=True)
         test_main(repository, directory, state, overdue)
-        report_pending_tests(directory, state)
+        report_pending_tests(repository, directory, state)
         dispatch_release_qualification(repository, directory, state)
         return True
 

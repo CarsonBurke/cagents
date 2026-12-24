@@ -1206,7 +1206,12 @@ tell nobody when they fail. For each of the Rust, Rust compile, Script contracts
 Script contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
 newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
 WORKFLOW failed**, with a link to the run, the commits since the last run that
-passed, the jobs and steps that failed, and their failed tests or errors. For
+passed, the jobs and steps that failed, and their failed tests or errors. Lines
+that begin with `Likely:` come first: up to five of those commits that changed a
+file the compiler names or a line with a failed test's name, counted for each
+lane from the last commit that lane passed at. The issues on fw16's own checks
+and tests have them too. There are none when no commit did, as when a change
+elsewhere broke the test. For
 Rust and Rust compile, whose lanes end up to half an hour apart, it does so once
 the first job fails, says that the run hasn't finished, and updates the issue as
 more jobs fail and when the run ends. What a run says before its end clears no

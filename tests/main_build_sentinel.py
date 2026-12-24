@@ -5,6 +5,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import signal
 from pathlib import Path
 import subprocess
@@ -584,6 +585,50 @@ if Path('warning-' + lane).exists():
         state = json.loads((self.state / "state.json").read_text())
         self.assertFalse(state["failing"])
         self.assertNotIn("build_recovery", state)
+
+    def test_the_commits_that_changed_what_fails_come_first(self):
+        self.tick()
+        self.assertEqual(json.loads((self.state / "state.json").read_text())["lane_passed"],
+                         dict.fromkeys([*sentinel.LANES], self.first))
+        logs = self.state / "logs"
+        for path in ("ui.rs", "host.rs"):
+            (self.origin / path).write_text("one\n")
+            self.commit(f"add {path}")
+        later = self.commit("the daemon still passed here")
+        (self.origin / "host.rs").write_text("two\n")
+        self.command("git", "-C", str(self.origin), "add", ".")
+        tip = self.commit("change host.rs")
+        self.command("git", "-C", str(self.repo), "fetch", "-q", "origin")
+        for name, text in (("daemon", "error: said\n --> host.rs:1:1\n"), ("ui-warnings", "warning: said\n --> ui.rs:1:1\n"),
+                           ("ui", "warning: a dependency's\n --> host.rs:1:1\n")):
+            (logs / f"{tip}-{name}.log").write_text(text)
+        state = {"github_repository": "o/r", "issue": 42, "last_good": self.first, "lane_passed": {"daemon": later},
+                 "pending": {"sha": tip, "lanes": {"daemon": 101, "ui": 0}, "warnings": {"ui": 1}}}
+
+        def named():
+            with patch.object(sentinel, "github", return_value=""):
+                sentinel.report(self.repo, self.state, state)
+            return re.findall(r"^Likely: \w+ (.+)$", (self.state / "issue.md").read_text(), re.MULTILINE)
+
+        # Without a lane's own pass, the last commit every lane passed at.
+        self.assertEqual(named(), ["change host.rs", "add ui.rs"])
+        del state["lane_passed"]
+        self.assertEqual(named(), ["change host.rs", "add host.rs", "add ui.rs"])
+
+    def test_the_test_issue_names_the_commit_that_changed_a_failing_test(self):
+        self.tick()
+        (self.origin / "tests.rs").write_text("fn lane_breaks() {}\n")
+        self.commit("add the test that breaks")
+        (self.origin / "failing-host").touch()
+        self.commit("break it")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+        body = (self.state / "test-issue.md").read_text()
+        self.assertRegex(body, r"(?m)^Likely: \w+ add the test that breaks$")
+        # Its lanes are read up to the first code block.
+        self.assertIn("- host: exit 101", body.partition("```")[0])
+        passed = json.loads((self.state / "state.json").read_text())["tests_lane_passed"]
+        self.assertEqual((passed["host"], passed["cli"] != self.first), (self.first, True))
 
     def test_build_recovery_closes_the_issue_once_across_a_failed_call(self):
         self.state.mkdir()
