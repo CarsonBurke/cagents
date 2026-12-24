@@ -4,9 +4,12 @@ use std::{
     collections::HashSet,
     ffi::OsStr,
     fs, io,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
+
+#[cfg(any(target_os = "linux", test, feature = "host"))]
+use std::os::unix::fs::MetadataExt;
 
 use super::holder_registry::{Process, exited_as_absent};
 
@@ -15,6 +18,11 @@ const RANDOM_BYTES: usize = 6;
 pub const TEMP_ENV_KEYS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
 const PROC: &str = "/proc";
 
+// Only the daemon sweeps, and only Linux can tell who uses a directory.
+#[cfg_attr(
+    not(all(target_os = "linux", any(test, feature = "host"))),
+    allow(dead_code)
+)]
 struct Owner {
     namespace: u64,
     process: Process,
@@ -56,7 +64,7 @@ impl PrivateDir {
         let namespace = pid_namespace()?;
         let owner = Process::read(std::process::id() as i32)?;
         // PID and start time are published atomically with mkdir, so a
-        // concurrent sweep cannot mistake a new directory for an orphan.
+        // daemon's sweep cannot mistake a new directory for an orphan.
         let created = crate::process::clock::start_ticks_now()?;
         let prefix = format!(
             "{PREFIX}{namespace:x}-{:x}-{:x}-{created:x}-",
@@ -181,12 +189,12 @@ fn owner(path: &Path) -> Option<Owner> {
         return None;
     }
     Some(Owner {
-        created: u64::from_str_radix(created, 16).ok()?,
         namespace: u64::from_str_radix(namespace, 16).ok()?,
         process: Process {
             pid,
             start: u64::from_str_radix(start, 16).ok()?,
         },
+        created: u64::from_str_radix(created, 16).ok()?,
     })
 }
 
@@ -207,6 +215,7 @@ pub fn sweep() -> io::Result<()> {
         .fold(Ok(()), Result::and)
 }
 
+#[cfg(any(test, feature = "host"))]
 fn sweep_base(base: &Path, namespace: u64, proc: &Path) -> io::Result<()> {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -385,9 +394,10 @@ fn unused_with_census(
         let after = census()?;
         // Processes come and go throughout a scan on a busy machine, so waiting
         // for a quiet one would keep every directory. After the full scans only
-        // a process that started since can have inherited a reference. One could
-        // still be handed an open file by a process that then ends at once; that
-        // file stays open when its directory goes.
+        // a process that started since can have inherited a reference. What
+        // stays unseen is one handed over, during the last scans, by a process
+        // that then ended at once, and a child whose PID wrapped around to below
+        // where the listing had got.
         let caught_up = scan >= FULL_SCANS
             && !after.vanished_during_read
             && after
@@ -573,9 +583,10 @@ fn unreadable_process_may_hold_references(proc: &Path, process: &Path) -> io::Re
     let Some(mut parent) = parent(&status) else {
         return Ok(true);
     };
-    // Init adopts what outlives its parent, so ours can be anybody's there.
+    // Init adopts what outlives its parent. There a tool's `sudo` looks like a
+    // system service, but for the login it was started in.
     if parent <= 1 {
-        return Ok(may_share_uid(&status));
+        return Ok(may_share_uid(&status) || started_in_our_login(process)?);
     }
     // A tool's `sudo` and what that starts have an ancestor that runs as us,
     // and sshd's process for a connection has none, though it can be ours.
@@ -593,6 +604,21 @@ fn unreadable_process_may_hold_references(proc: &Path, process: &Path) -> io::Re
         parent = next;
     }
     Ok(false)
+}
+
+/// By its control group, which systemd names for the user who logged in, and
+/// which `sudo` keeps.
+#[cfg(target_os = "linux")]
+fn started_in_our_login(process: &Path) -> io::Result<bool> {
+    // SAFETY: geteuid has no preconditions.
+    let slice = format!("user-{}.slice", unsafe { libc::geteuid() });
+    Ok(
+        proc_entry(fs::read(process.join("cgroup")))?.is_some_and(|groups| {
+            groups
+                .split(|byte| matches!(byte, b'/' | b'\n'))
+                .any(|part| part == slice.as_bytes())
+        }),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -996,6 +1022,7 @@ mod tests {
             ("what sudo starts", 3, uid + 1, &not_inherited),
             ("what sudo starts as us", 3, uid, &not_inherited),
             ("our ssh connection", 5, uid, &candidates),
+            ("sudo from our login, orphaned", 1, uid + 1, &not_inherited),
             ("a system service", 1, uid + 1, &candidates),
         ] {
             let fixture = tempfile::tempdir().unwrap();
@@ -1009,6 +1036,12 @@ mod tests {
                 )
                 .unwrap();
             }
+            let group = if name.contains("login") {
+                format!("user.slice/user-{uid}.slice/session-5.scope")
+            } else {
+                "system.slice/a.service".into()
+            };
+            fs::write(proc.join("9/cgroup"), format!("0::/{group}\n")).unwrap();
             let environ = proc.join("9/environ");
             fs::write(&environ, b"").unwrap();
             fs::set_permissions(&environ, fs::Permissions::from_mode(0o000)).unwrap();
