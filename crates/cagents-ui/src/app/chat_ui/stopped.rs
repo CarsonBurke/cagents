@@ -335,11 +335,13 @@ impl Runtime {
         }
     }
 
-    /// Whether the notice over the composer says that this chat is on its way
-    /// back, so its connecting isn't said again above it.
+    /// Whether the notice over the composer says that the window is bringing
+    /// this chat back, so its connecting isn't said again above it.
     pub(super) fn says_reconnecting(&self) -> bool {
         self.disconnected
-            && matches!(self.rejoin, reattach::Rejoin::Rejoining)
+            && self.rejoin.follows()
+            && self.start_blocked.is_none()
+            && !self.resumes_in_place()
             && !self.closed_elsewhere
             && self.view_refused.is_none()
             && !self.capacity_refused()

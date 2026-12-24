@@ -951,7 +951,7 @@ const FAILED_NEXT: &str = "Each one says why in its pane.";
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        answer_start, chat_runtime, fixture_handle, live_chat, live_chat_for_provider,
+        answer_start, chat_runtime, fixture_handle, live_chat, live_chat_for_provider, visible_text,
     };
     use super::*;
     use crate::daemon_health::State as Health;
@@ -2452,7 +2452,6 @@ mod tests {
             assert_eq!(runtime.rejoin, Rejoin::Rejoining);
             let stopped = runtime.stopped(false, false);
             assert_eq!(stopped.primary, None, "nothing to press");
-            assert!(runtime.says_reconnecting(), "nothing else repeats it");
             assert!(
                 stopped.guidance.starts_with("Reconnecting to this chat."),
                 "{}",
@@ -2474,6 +2473,7 @@ mod tests {
         for card in [back, still_lost] {
             assert!(attempt(&app, card).is_some());
             returning(&app, card);
+            assert_says_once(&app, card, "Reconnecting to this chat.");
         }
 
         reconnect(&mut app, back);
@@ -2481,11 +2481,21 @@ mod tests {
         refuse(&mut app, still_lost, chat::Recovery::Retry);
         let runtime = chat_runtime(&app, still_lost);
         assert_eq!(runtime.rejoin, Rejoin::Following);
-        assert!(!runtime.says_reconnecting());
         assert_eq!(
             runtime.stopped(false, false).primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
         );
+        let target = runtime.target;
+        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+        assert!(attempt(&app, still_lost).is_some());
+        assert_says_once(&app, still_lost, "Reconnecting;");
+    }
+
+    /// The pane says `line` of its attempt, and not that it is connecting too.
+    fn assert_says_once(app: &Cagents, card: CardId, line: &str) {
+        let said = visible_text(app, card).join("\n");
+        assert_eq!(said.matches(line).count(), 1, "{said}");
+        assert!(!said.contains("Connecting to this chat"), "{said}");
     }
 
     /// A chat's own attempt can find the device unreachable before the
