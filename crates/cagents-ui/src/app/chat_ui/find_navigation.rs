@@ -230,11 +230,17 @@ fn report_holder(runtime: &Runtime, item: &str) -> Option<String> {
         .map(|(launch, _)| canonical(launch).to_owned())
 }
 fn sources_match(runtime: &Runtime, pending: &Pending) -> bool {
-    pending.sources.iter().all(|(id, source)| {
-        raw_items(runtime)
-            .iter()
-            .any(|item| item.id == *id && source.as_ptr() == Arc::as_ptr(item))
-    })
+    pending
+        .sources
+        .iter()
+        .all(|(_, source)| holds_source(runtime, source))
+}
+/// Whether the transcript shown still has the item `source`, whose ID
+/// another row may share.
+fn holds_source(runtime: &Runtime, source: &Weak<chat::Item>) -> bool {
+    raw_items(runtime)
+        .iter()
+        .any(|item| source.as_ptr() == Arc::as_ptr(item))
 }
 fn document_epoch(runtime: &Runtime) -> DocumentEpoch {
     runtime.observe_selection_document();
@@ -2241,11 +2247,7 @@ fn register_highlights(runtime: &mut Runtime) {
             let tools: Vec<_> = result
                 .tools
                 .iter()
-                .filter(|(_, _, id, source)| {
-                    runtime
-                        .active_item(id)
-                        .is_some_and(|item| source.as_ptr() == Arc::as_ptr(item))
-                })
+                .filter(|(_, _, _, source)| holds_source(runtime, source))
                 .map(|(id, source, _, _)| (*id, source.clone()))
                 .collect();
             let render_revision = raw
