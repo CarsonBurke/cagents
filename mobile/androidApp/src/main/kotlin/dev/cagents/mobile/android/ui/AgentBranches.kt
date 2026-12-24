@@ -171,7 +171,7 @@ internal fun SessionRow(
         "open it on the computer".takeIf { !openable },
         spokenAge(session.activeAt, now)?.let { "active $it" },
         // Read even while the row shows what it asks instead.
-        problem?.let { "problem: $it" },
+        problem?.let { if (session.limit != null) it else "problem: $it" },
     )
     // A session working elsewhere than its channel says where.
     val worktree = when (val own = session.worktree) {
@@ -218,7 +218,7 @@ internal fun SessionRow(
             detail?.let {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (failure != null) {
-                        Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Icon(if (session.limit != null) DesktopMark.UsageLimit else Icons.Outlined.ErrorOutline, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.width(4.dp))
                     }
                     Text(

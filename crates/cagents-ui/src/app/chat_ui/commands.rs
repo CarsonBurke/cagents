@@ -893,6 +893,13 @@ impl Commands {
         self.iter().any(|pending| !pending.followups.is_empty())
     }
 
+    /// Whether the held follow-up `id` is on its way to the provider.
+    pub(super) fn sends_followup(&self, id: u64) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|pending| pending.followups.contains(&id))
+    }
+
     /// Whether a change the person made to this conversation's permissions
     /// is still on its way, which the permissions panel says it is waiting
     /// on. Reading the settings again is the app's own doing, not theirs.

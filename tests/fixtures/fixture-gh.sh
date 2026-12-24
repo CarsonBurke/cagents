@@ -23,6 +23,7 @@
 #       which GitHub offers. Merging it rewrites its state here.
 #       fixtureMergeMessage, {title, body}, is what GitHub proposes for the
 #       merge's commit, and becomes what the merge asked for.
+#       fixtureHeadBranchDeleted says its branch is gone, as after a merge.
 #       fixtureReviewThreads supplies the review threads, when present.
 #       fixtureReviews, each {id, url, state, author: {login}, commit: {oid},
 #       body}, are its reviews, oldest first. Those that can hold it back
@@ -547,6 +548,7 @@ review_read() {
     printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" "$checks_jq"'
         def checkout_head:
             {headRefName, headRefOid, maintainerCanModify: false,
+             headRef: (if .fixtureHeadBranchDeleted then null else {name: .headRefName} end),
              headRepository: (if .headRepository and .headRepositoryOwner then
                 .headRepository.name as $name | .headRepositoryOwner.login as $owner
                 | {name: $name, owner: {login: $owner}, viewerPermission: "WRITE",

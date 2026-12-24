@@ -74,10 +74,28 @@ internal data class PullRequestDraft(val title: String, val body: String, val no
 internal fun stepLabel(step: WorkStep, next: WorkNext): String = when (step) {
     WorkStep.Commit -> "Commit ${count(next.commit?.everyFile ?: 0, "file")}"
     WorkStep.Push -> {
-        val commits = next.push?.commits.orEmpty().size.toLong()
-        if (commits > 0 && next.push?.moreCommits == false) "Push ${count(commits, "commit")}" else "Push"
+        val commits = next.push?.everyCommit ?: 0L
+        if (commits > 0) "Push ${count(commits, "commit")}" else "Push"
     }
     WorkStep.OpenPullRequest -> "Open pull request"
+}
+
+/** How many commits it pushes, without merges, when that is known. */
+private val BranchPush.everyCommit: Long?
+    get() = (if (moreCommits) earlierCommits else 0)?.let { commits.size.toLong() + it }
+
+/** What a push takes that its list of commits doesn't show, and why; null when that is all of it. */
+internal fun unlistedCommits(offer: BranchPush): String? {
+    val earlier = offer.earlierCommits
+    return when {
+        offer.commits.isEmpty() && offer.moreCommits -> "Every commit the branch has goes with it."
+        offer.commits.isEmpty() -> "Only merges, with nothing else of their own."
+        !offer.moreCommits -> null
+        // Nothing says what the remote has, or they are too many to count.
+        earlier == null -> "Any earlier commits ${offer.remote} doesn’t have go with it too."
+        earlier == 1 -> "1 earlier commit ${offer.remote} doesn’t have goes with it."
+        else -> "$earlier earlier commits ${offer.remote} doesn’t have go with it."
+    }
 }
 
 private val CommitOffer.everyFile: Long get() = files.size.toLong() + moreFiles
@@ -281,11 +299,7 @@ private fun ColumnScope.PushSheet(offer: BranchPush, label: String, busy: Boolea
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
             )
         }
-        when {
-            offer.commits.isEmpty() && offer.moreCommits -> item { SheetNote("Every commit the branch has goes with it.") }
-            offer.commits.isEmpty() -> item { SheetNote("Only merges, with nothing else of their own.") }
-            offer.moreCommits -> item { SheetNote("More commits go with it than are listed here.") }
-        }
+        unlistedCommits(offer)?.let { item { SheetNote(it) } }
     }
     problem?.let { SheetProblem(it) }
     GoOnButton(label, "Pushing…", busy, enabled = live, onClick = onPush)

@@ -129,7 +129,7 @@ pub enum Action {
     DispatchQueued(Target),
     /// Whether saved history shows restored prompts sent; none when the
     /// device couldn't say.
-    RestoredPromptHistory(Target, uuid::Uuid, bool),
+    RestoredPromptHistory(Target, uuid::Uuid, crate::update::held_prompt_history::Look),
     /// Takes back a draft's first message before its conversation has it,
     /// so the draft can be edited or moved again.
     CancelQueued(Target),

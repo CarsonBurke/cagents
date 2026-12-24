@@ -1021,7 +1021,7 @@ impl Runtime {
             || self
                 .followups
                 .iter()
-                .any(|followup| followup.restored.is_some() || followup.resumes_work)
+                .any(|followup| followup.held_for_update || followup.resumes_work)
     }
 
     /// Lets what this window holds go once `turn` has ended, however it does.
@@ -1030,10 +1030,32 @@ impl Runtime {
         self.followups_go = Some(turn);
     }
 
-    /// Whether what this window holds waits for the reader, no turn running
-    /// that could carry it.
+    /// Whether anything this window holds waits for the reader, no turn
+    /// running that could carry it.
     pub(super) fn followups_wait_for_reader(&self) -> bool {
-        self.followups_stopped && !self.followups.is_empty() && !self.snapshot.busy
+        !self.snapshot.busy
+            && self.followups.iter().any(|followup| {
+                self.followups_stopped || followup.restored == Some(update_held::Restored::Doubtful)
+            })
+    }
+
+    /// The reader sends all this window holds, also what the conversation
+    /// may already have.
+    pub(super) fn send_followups(&mut self) {
+        for followup in &mut self.followups {
+            if followup.restored == Some(update_held::Restored::Doubtful) {
+                followup.restored = Some(update_held::Restored::Checked);
+            }
+        }
+        self.release_followups(self.snapshot.turn_generation);
+    }
+
+    /// What this window holds that goes without the reader sending it: all
+    /// but what the conversation may already have.
+    pub(super) fn going_followups(&self) -> impl Iterator<Item = &Followup> {
+        self.followups
+            .iter()
+            .filter(|followup| followup.restored != Some(update_held::Restored::Doubtful))
     }
 
     /// Whether what this window holds waits for its account to have usage
@@ -1045,7 +1067,7 @@ impl Runtime {
     pub(super) fn followups_wait_for_usage(&self, snapshot: &Snapshot) -> bool {
         /// How long the daemon is given to judge a turn that just ended.
         const JUDGING_MS: u64 = 5_000;
-        if self.followups.is_empty() || snapshot.busy {
+        if snapshot.busy || self.going_followups().next().is_none() {
             return false;
         }
         if self.usage_limit.is_some() {
@@ -1873,6 +1895,7 @@ impl Runtime {
             usage_rechecking: false,
             update_holds: false,
             followups_stopped: false,
+            woken_for_followups: false,
             followups_go: None,
             stop_named: None,
             routed_chat: None,
@@ -3080,7 +3103,7 @@ impl Runtime {
         mode: PromptMode,
         held_for_update: bool,
     ) -> bool {
-        ((held_for_update || !self.followups.is_empty()) && mode != PromptMode::Steer
+        ((held_for_update || self.going_followups().next().is_some()) && mode != PromptMode::Steer
             || mode == PromptMode::Queue
                 && !self.snapshot.capabilities.queue
                 && self.turn_under_way())

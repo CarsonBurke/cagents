@@ -74,6 +74,7 @@ pub enum Capability {
     ChatFind,
     ChatStop,
     PullRequestMerge,
+    StartAttached,
     CheckoutChannel,
 }
 
@@ -140,6 +141,7 @@ impl Capability {
         Self::ChatFind,
         Self::ChatStop,
         Self::PullRequestMerge,
+        Self::StartAttached,
         Self::CheckoutChannel,
     ];
 
@@ -206,6 +208,7 @@ impl Capability {
             Self::ChatFind => "chat.find.v1",
             Self::ChatStop => "chat.stop.v1",
             Self::PullRequestMerge => "pull_request.merge.v1",
+            Self::StartAttached => "agent.start_attached.v1",
             Self::CheckoutChannel => "workspace.checkout_channel.v1",
         }
     }

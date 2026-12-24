@@ -1062,7 +1062,7 @@ impl Runtime {
     pub(super) fn send_now_offered(&self) -> bool {
         self.send_now_count() > 0
             && !self.disconnected
-            && !self.provider_stopped()
+            && (!self.provider_stopped() || self.can_send_after_idle_resume())
             && self.snapshot.read_only_reason.is_none()
     }
 
@@ -1129,7 +1129,16 @@ impl Runtime {
             Some(chat::SendNow::Declined) if send_now > 0 => queued("couldn't send early"),
             _ if self.update_holds && !self.followups.is_empty() => queued("held for the update"),
             _ if self.queue_held() => queued("waiting for you"),
+            _ if self.provider_stopped()
+                && !self.silently_parked()
+                && !self.followups.is_empty() =>
+            {
+                queued("waiting for the agent to run again")
+            }
             _ if self.followups_wait_for_usage(&self.snapshot) => queued("waiting for usage"),
+            _ if self.provider_stopped() && !self.followups.is_empty() => {
+                queued("waiting for the agent to run again")
+            }
             // Everything listed has gone to the agent, which has yet to read it.
             _ if self
                 .snapshot
