@@ -616,7 +616,15 @@ pub(super) fn native_environment(
     standalone: bool,
 ) -> ipc::ChatExecutionEnvironment {
     let mut environment = if standalone && session.terminal.is_none() {
-        crate::model::agent_recovery::fresh_native_environment(session.launch.provider, false)
+        let provider = session.launch.provider;
+        let mut environment =
+            crate::model::agent_recovery::fresh_native_environment(provider, false);
+        // A daemon from before these were known refuses the chat over them,
+        // while it takes them from the recipe, which has them already.
+        environment.retain(|name, _| {
+            !crate::model::agent_recovery::documented_claude_setting(provider, name)
+        });
+        environment
     } else {
         BTreeMap::new()
     };
