@@ -136,7 +136,7 @@ pub struct KeyboardShortcuts {
     /// Searches the text of the worktree's files. `Ctrl+Shift+F`, the usual
     /// chord for it, was already the project search's.
     pub search_files: Vec<String>,
-    /// Opens the pull request after the open one in the review pane's list.
+    /// Opens the pull request after the open one, in the list it was opened from.
     pub review_next_pull_request: Vec<String>,
     pub review_previous_pull_request: Vec<String>,
 }
