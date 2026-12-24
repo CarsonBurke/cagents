@@ -270,10 +270,12 @@ fn populate(
     run(apply, cancellation).map(drop)
 }
 
-/// Takes the worktree away again, unless anything in it differs from its
-/// commit. Someone may have written there already, and Git by itself removes
-/// ignored files, and new ones too where the person's settings hide them.
-fn undo(repository: &Path, path: &Path) -> Result<(), String> {
+/// Takes the worktree away again, unless anything in it differs from the
+/// commit it was made at. Someone may have written or committed there already,
+/// and Git by itself removes ignored files, and new ones too where the
+/// person's settings hide them.
+fn undo(repository: &Path, origin: &Origin) -> Result<(), String> {
+    let path = &origin.path;
     // What stopped the restore doesn't stop this.
     let cancellation = CancellationToken::new();
     const SHOW_NEW: [&str; 2] = ["-c", "status.showUntrackedFiles=all"];
@@ -285,6 +287,10 @@ fn undo(repository: &Path, path: &Path) -> Result<(), String> {
     )?;
     if !status.is_empty() {
         return Err("it holds changes".into());
+    }
+    // On no branch, nothing else would hold a commit made meanwhile.
+    if read(path, &["rev-parse", "--verify", "HEAD"], &cancellation)? != origin.head {
+        return Err("it is on another commit".into());
     }
     run(
         git_command(repository)
@@ -341,7 +347,7 @@ pub(in crate::host) fn restore(
         .map_err(|error| format!("The worktree could not be made again: {error}"))?;
     populate(&origin, &request.snapshot, cancellation).map_err(|error| {
         let path = &origin.path;
-        if undo(repository, path).is_ok() {
+        if undo(repository, &origin).is_ok() {
             format!(
                 "The unsaved work could not be put back, so nothing was restored. It is still in {}: {error}",
                 request.snapshot
