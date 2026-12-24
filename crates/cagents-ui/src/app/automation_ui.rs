@@ -638,7 +638,7 @@ impl Cagents {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 format!(
-                    "This agent's exact pane is no longer available in a single view.{remains}"
+                    "cagents can't tell which channel or worktree this agent's pane is in.{remains}"
                 ),
             ));
             return None;

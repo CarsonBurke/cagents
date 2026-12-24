@@ -26,6 +26,38 @@ pub(super) enum Asked {
     Form,
 }
 
+/// Answers that approve an MCP tool's call and its later ones, by what Codex
+/// calls how long that lasts. Their IDs are the adapter's own.
+const LASTING_TOOL_APPROVALS: [(&str, &str); 2] = [
+    (chat::ALLOW_TOOL_IN_CHAT, "session"),
+    (chat::ALLOW_TOOL_ALWAYS, "always"),
+];
+
+/// The lasting answers Codex offers to a form, given its `_meta`: none unless
+/// it asks to approve an MCP tool's call.
+pub(super) fn lasting_tool_approvals(meta: &Value) -> impl Iterator<Item = (String, Value)> {
+    let offers = |persist: &str| {
+        meta["codex_approval_kind"] == "mcp_tool_call"
+            && match &meta["persist"] {
+                Value::Array(offered) => offered.iter().any(|one| one == persist),
+                offered => offered == persist,
+            }
+    };
+    LASTING_TOOL_APPROVALS
+        .into_iter()
+        .filter(move |(_, persist)| offers(persist))
+        .map(|(id, _)| (id.to_owned(), id.into()))
+}
+
+/// How long the answer `id` to an MCP tool's call lasts, as Codex reads it, or
+/// None for one that answers that call alone.
+pub(super) fn persistence(id: &str) -> Option<&'static str> {
+    LASTING_TOOL_APPROVALS
+        .into_iter()
+        .find(|(known, _)| *known == id)
+        .map(|(_, persist)| persist)
+}
+
 /// The answers to a request, no two with the same label.
 pub(super) fn choices<'a>(
     asked: Asked,
@@ -76,6 +108,8 @@ fn decision_label(asked: Asked, id: &str, value: &Value) -> String {
     };
     match name {
         "accept" => "Allow once",
+        chat::ALLOW_TOOL_IN_CHAT => "Allow in this chat",
+        chat::ALLOW_TOOL_ALWAYS => chat::ALLOW_AND_REMEMBER,
         "acceptForSession" => {
             return match asked {
                 Asked::Files(1) => "Allow this file in this chat".into(),
@@ -171,6 +205,15 @@ fn decision_terms(asked: Asked, id: &str, value: &Value) -> String {
         }
         ("grant-turn", _) => {
             return "Codex keeps this access until it finishes this turn.".into();
+        }
+        (chat::ALLOW_TOOL_IN_CHAT, _) => {
+            return "Allows any further call of this tool until this chat closes.".into();
+        }
+        (chat::ALLOW_TOOL_ALWAYS, _) => {
+            return "Allows any further call of this tool, in this chat and new ones. To take it \
+                    back, remove the tool\u{2019}s approval_mode from the Codex config.toml that \
+                    sets up its server."
+                .into();
         }
         ("grant-session", _) => {
             return "Codex keeps this access until this chat closes.".into();

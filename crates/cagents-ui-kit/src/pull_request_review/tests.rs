@@ -650,6 +650,26 @@ fn cached_review_is_read_only_and_survives_offline_refresh() {
     );
 }
 
+/// What was pushed while a review was on its way isn't in it, so it counts as
+/// seen only up to when it was asked for.
+#[test]
+fn a_review_is_shown_as_of_when_it_was_asked_for() {
+    let (mut state, _) = state();
+    drop(state.update(Action::Open(target(1))));
+    assert!(state.shown_commit().is_none());
+    state.load_asked_ms = 1_000;
+    drop(state.update(Action::Loaded {
+        generation: state.generation,
+        load: state.load_generation,
+        result: Ok(Arc::new(loaded(
+            vec![entry("src/main.rs", ChangeKind::Modified)],
+            vec![remote_file("src/main.rs", false)],
+        ))),
+    }));
+    let (_, _, as_of) = state.shown_commit().expect("a review on show");
+    assert_eq!(as_of, 1_000);
+}
+
 #[test]
 fn cached_old_head_restores_only_selection_and_stale_load_cannot_open_another_target() {
     let (mut state, _) = state();

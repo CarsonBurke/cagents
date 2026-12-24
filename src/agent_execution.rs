@@ -80,6 +80,11 @@ pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<Stri
     }
 }
 
+/// What a run says whose agent was closed during its turn, where nothing else
+/// says why.
+pub const CLOSED_UNREPORTED: &str =
+    "The agent was closed before its provider reported a final result";
+
 /// How the daemon begins refusing a follow-up run for an agent that a usage
 /// limit stops until a known reset; the CLI reports it as `agent_limited`.
 pub const LIMITED_REFUSAL: &str = "This agent is stopped by a usage limit";

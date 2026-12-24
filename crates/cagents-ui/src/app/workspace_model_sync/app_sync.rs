@@ -614,6 +614,7 @@ impl Cagents {
         });
         // A complete model or the daemon's answer moves a strip's panes too.
         let strip = self.strip_on_screen();
+        let strip = self.strip_after(strip, edit);
         let (task, projection) = self.project_workspace_model_update(update);
         let projection = projection.widen(settled);
         // An update that settled nothing keeps its own task as it is.
