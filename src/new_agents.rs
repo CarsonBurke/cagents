@@ -3,7 +3,7 @@
 //!
 //! The choices belong to the computer an agent runs on. Its windows, phone
 //! bridge, command line and daemon read them from its settings, and a window
-//! of another device reads the defaults set there through its Accounts
+//! of another device reads the defaults made there through its Accounts
 //! snapshot ([`crate::device_service::AccountSnapshot::new_agents`]). Each then
 //! resolves them against what that computer has, so a harness that is off,
 //! missing or signed out never stops a new agent from starting.
@@ -16,7 +16,7 @@ use crate::account::observations::{CatalogObservation, supported_preference};
 use crate::agent::Provider;
 use crate::chat::permission_mode;
 use crate::model::LaunchRecipe;
-use crate::settings::{AppSettings, StartWith};
+use crate::settings::{AppSettings, MadeDefault, StartWith};
 
 /// A computer's choices for new agents, as its settings hold them. Providers
 /// are named by [`Provider::executable`], as in the settings, so a choice for
@@ -32,6 +32,10 @@ pub struct Defaults {
     pub harness: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub choices: BTreeMap<String, Choice>,
+    /// Which of them are defaults, as [`crate::settings::NewAgents::made`]
+    /// has it. The others are what was used last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<MadeDefault>,
 }
 
 /// Reads a value this build knows, and anything else as its default, so a
@@ -89,7 +93,7 @@ pub enum Unavailable {
 }
 
 impl Unavailable {
-    /// Why, in the words Settings and the composer use: "Claude Code isn't
+    /// Why, in the words the composer uses: "Claude Code isn't
     /// installed on this computer".
     pub fn reason(self, provider: Provider) -> String {
         let label = provider.label();
@@ -277,42 +281,16 @@ pub enum Replaced {
     },
 }
 
-/// What a sentence about new agents is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Subject {
-    /// The chat or agent about to start.
-    ThisOne,
-    /// Every one started from now on, as Settings says it.
-    NewChats,
-}
-
 impl Replaced {
     /// What was replaced, and by what: "Codex no longer offers gpt-5.2, so
-    /// new chats use its default, GPT-5.5."
-    pub fn sentence(&self, subject: Subject) -> String {
-        let (who, starts, uses) = match subject {
-            Subject::ThisOne => ("this chat", "starts", "uses"),
-            Subject::NewChats => ("new chats", "start", "use"),
-        };
+    /// this chat uses its default, GPT-5.5."
+    pub fn sentence(&self) -> String {
         match self {
-            Self::Harness { chosen, why, used } => match subject {
-                Subject::ThisOne => format!(
-                    "{}, so {who} {starts} on {}.",
-                    why.reason(*chosen),
-                    used.label()
-                ),
-                // The choice stands, and holds again once this is mended.
-                Subject::NewChats => format!(
-                    "{}. New chats start on {} until {}.",
-                    why.reason(*chosen),
-                    used.label(),
-                    match why {
-                        Unavailable::TurnedOff => "you turn it on",
-                        Unavailable::NotInstalled => "it is",
-                        Unavailable::SignedOut => "you sign in",
-                    }
-                ),
-            },
+            Self::Harness { chosen, why, used } => format!(
+                "{}, so this chat starts on {}.",
+                why.reason(*chosen),
+                used.label()
+            ),
             Self::Model {
                 provider,
                 chosen,
@@ -323,7 +301,7 @@ impl Replaced {
                     .map(|used| format!(", {used}"))
                     .unwrap_or_default();
                 format!(
-                    "{} no longer offers {chosen}, so {who} {uses} its default{used}.",
+                    "{} no longer offers {chosen}, so this chat uses its default{used}.",
                     provider.label()
                 )
             }
@@ -332,7 +310,7 @@ impl Replaced {
                 chosen,
                 used: Some(used),
             } => format!(
-                "{} can't start in {} here, so {who} {uses} {}, which is stricter.",
+                "{} can't start in {} here, so this chat uses {}, which is stricter.",
                 provider.label(),
                 permission_mode::label(*provider, chosen),
                 permission_mode::label(*provider, used)
@@ -342,13 +320,9 @@ impl Replaced {
                 chosen,
                 used: None,
             } => format!(
-                "{} can't start in {} here, and nothing it offers is stricter. Choose its permissions {}.",
+                "{} can't start in {} here, and nothing it offers is stricter. Choose its permissions to start.",
                 provider.label(),
                 permission_mode::label(*provider, chosen),
-                match subject {
-                    Subject::ThisOne => "to start",
-                    Subject::NewChats => "before starting one",
-                }
             ),
         }
     }
@@ -423,7 +397,8 @@ pub fn default_model_label(catalog: &CatalogObservation) -> Option<&str> {
 }
 
 impl Defaults {
-    /// The choices `settings` hold.
+    /// What this computer's windows start new chats with: the defaults, and
+    /// what was used last where there is none.
     pub fn of(settings: &AppSettings) -> Self {
         let mut choices = BTreeMap::<String, Choice>::new();
         for (key, preference) in &settings.chat_model_preferences {
@@ -431,39 +406,152 @@ impl Defaults {
             choice.model = Some(preference.model().to_owned());
             choice.reasoning = preference.reasoning().map(str::to_owned);
         }
-        for (key, mode) in settings.new_agent_permission_modes() {
-            choices.entry(key.clone()).or_default().permission_mode = Some(mode.clone());
+        let new_agents = &settings.new_agents;
+        for key in settings
+            .chat_permission_modes
+            .keys()
+            .chain(new_agents.permission_modes.iter().flat_map(BTreeMap::keys))
+        {
+            if let Some(mode) = settings.new_agent_permission_mode(key) {
+                choices.entry(key.clone()).or_default().permission_mode = Some(mode.to_owned());
+            }
         }
         Self {
-            start_with: settings.new_agents.start_with,
-            harness: settings.new_agents.harness.clone(),
+            start_with: new_agents.start_with,
+            harness: new_agents.harness.clone(),
             choices,
+            made: new_agents.made.clone(),
         }
+    }
+
+    /// [`Self::of`] for a start away from this computer's windows, as from
+    /// the phone, the command line or another device: without a permission
+    /// mode that applies edits or runs commands unasked where it was only
+    /// used last, nor a default that skips approvals. What was allowed at the
+    /// desk isn't allowed from elsewhere too.
+    pub fn elsewhere(settings: &AppSettings) -> Self {
+        let mut defaults = Self::of(settings);
+        for provider in Provider::ALL {
+            let key = provider.executable();
+            let set = defaults.sets_permission_mode(provider);
+            if let Some(choice) = defaults.choices.get_mut(key)
+                && let Some(mode) = &choice.permission_mode
+                && settings.permission_mode_everywhere(key).is_none()
+                && (set
+                    || crate::agent_execution::permission::acts_unasked(provider, mode)
+                        == Some(true))
+            {
+                choice.permission_mode = None;
+                if let Some(made) = &mut defaults.made {
+                    made.permission_modes.remove(key);
+                }
+            }
+        }
+        defaults
     }
 
     /// What a window starts new chats with, from the `settings` of the
     /// computer it is on and, for a window of another device, the `device`'s
-    /// own choices where its daemon reports them. Defaults set on the device
-    /// hold for every chat it runs. What was used last there is not this
-    /// person's last use here, so without set defaults the window goes by its
-    /// own computer's choices.
+    /// own defaults where its daemon reports them. Each made on the device
+    /// holds for every chat it runs. What was used last there is not this
+    /// person's last use here.
     pub fn for_window(settings: &AppSettings, device: Option<&Self>) -> Self {
-        device
-            .filter(|device| device.are_set())
-            .cloned()
-            .unwrap_or_else(|| Self::of(settings))
+        let mut defaults = Self::of(settings);
+        let Some(device) = device.filter(|device| device.are_set()) else {
+            return defaults;
+        };
+        let mut made = MadeDefault::default();
+        if device.sets_start() {
+            defaults.harness.clone_from(&device.harness);
+        }
+        for provider in Provider::ALL {
+            let key = provider.executable();
+            let there = device.choices.get(key).cloned().unwrap_or_default();
+            let here = (
+                defaults.sets_model(provider),
+                defaults.sets_permission_mode(provider),
+            );
+            let choice = defaults.choices.entry(key.to_owned()).or_default();
+            if device.sets_model(provider) {
+                choice.model = there.model;
+                choice.reasoning = there.reasoning;
+            }
+            if device.sets_permission_mode(provider) {
+                choice.permission_mode = there.permission_mode;
+            }
+            if here.0 || device.sets_model(provider) {
+                made.models.insert(key.to_owned());
+            }
+            if here.1 || device.sets_permission_mode(provider) {
+                made.permission_modes.insert(key.to_owned());
+            }
+        }
+        defaults
+            .choices
+            .retain(|_, choice| *choice != Choice::default());
+        defaults.start_with = StartWith::Fixed;
+        defaults.made = Some(made);
+        defaults
     }
 
-    /// Whether these are defaults the person set, in Settings or with "Make
-    /// default", rather than what they happened to use last.
+    /// Whether any of these is a default, rather than what the person
+    /// happened to use last.
     ///
-    /// Only defaults they set reach a start that shows no choices before it
-    /// happens, as one from the command line, a comment, or a request that
-    /// names no permission mode. What was used last fills only a composer,
-    /// where the person sees it before sending: skipping approvals in one
-    /// chat must not come to mean skipping them where nobody looked.
+    /// Only defaults reach a start that shows no choices before it happens,
+    /// as one from the command line, a comment, or a request that names no
+    /// permission mode. What was used last fills only a composer, where the
+    /// person sees it before sending: skipping approvals in one chat must not
+    /// come to mean skipping them where nobody looked.
     pub fn are_set(&self) -> bool {
         self.start_with == StartWith::Fixed
+    }
+
+    /// Whether the harness new agents start on is a default, with its model.
+    pub fn sets_start(&self) -> bool {
+        self.are_set()
+            && self
+                .made
+                .as_ref()
+                .is_none_or(|made| !made.models.is_empty())
+    }
+
+    /// Whether the model and effort `provider`'s new agents start with are.
+    pub fn sets_model(&self, provider: Provider) -> bool {
+        self.are_set()
+            && self
+                .made
+                .as_ref()
+                .is_none_or(|made| made.models.contains(provider.executable()))
+    }
+
+    /// Whether the permission mode `provider`'s new agents start in is.
+    pub fn sets_permission_mode(&self, provider: Provider) -> bool {
+        self.are_set()
+            && self
+                .made
+                .as_ref()
+                .is_none_or(|made| made.permission_modes.contains(provider.executable()))
+    }
+
+    /// The harness and choices that are defaults, without what was only used
+    /// last.
+    pub fn set_choices(&self) -> (Option<&str>, BTreeMap<Provider, Choice>) {
+        let harness = self.harness.as_deref().filter(|_| self.sets_start());
+        let choices = Provider::ALL
+            .into_iter()
+            .filter_map(|provider| {
+                let mut choice = self.choice(provider)?.clone();
+                if !self.sets_model(provider) {
+                    choice.model = None;
+                    choice.reasoning = None;
+                }
+                if !self.sets_permission_mode(provider) {
+                    choice.permission_mode = None;
+                }
+                (choice != Choice::default()).then_some((provider, choice))
+            })
+            .collect();
+        (harness, choices)
     }
 
     /// The harness chosen, or last used, where this build knows it.
@@ -495,13 +583,12 @@ impl Defaults {
 
     /// The harness a new agent starts on.
     ///
-    /// Starting with what was used last, a window's agent takes the harness
-    /// of the conversation it is in, `current`, while that one can start
-    /// one, and otherwise the harness last chosen. A fixed choice ignores
-    /// `current`. Where neither can start an agent, the first in
-    /// [`fallback_order`] that can, and `replaced` says what it stands in
-    /// for. `standing` says how each harness stands on the computer the
-    /// agent runs on.
+    /// Without a default, a window's agent takes the harness of the
+    /// conversation it is in, `current`, while that one can start one, and
+    /// otherwise the harness last chosen. A default ignores `current`. Where
+    /// neither can start an agent, the first in [`fallback_order`] that can,
+    /// and `replaced` says what it stands in for. `standing` says how each
+    /// harness stands on the computer the agent runs on.
     ///
     /// Only the fallback asks which harness is proven to work: a check that
     /// is pending, old or failed never moves work off a harness the person
@@ -514,7 +601,7 @@ impl Defaults {
         // A conversation on a signed-out harness says so in its own
         // composer; a new one there starts where it can rather than on it.
         let current = current
-            .filter(|_| self.start_with == StartWith::LastUsed)
+            .filter(|_| !self.sets_start())
             .filter(|provider| provider.has_native_chat() && standing(*provider).is_usable());
         if let Some(provider) = current {
             return Harness {
@@ -598,31 +685,6 @@ impl Defaults {
             dropped: Some(chosen),
         }
     }
-
-    /// The permission mode to offer for a new agent of `provider` away from
-    /// this computer's windows, as the phone does: [`Self::permission_mode`],
-    /// except that one only used last is left to the provider's own default
-    /// where it applies edits or runs commands unasked. What was allowed in
-    /// one conversation at the desk isn't allowed from elsewhere too unless
-    /// the person set it as their default.
-    pub fn permission_mode_elsewhere<'a>(
-        &'a self,
-        provider: Provider,
-        offered: &'a [String],
-    ) -> Permission<'a> {
-        let only_used_last = self
-            .chosen_permission_mode(provider)
-            .filter(|_| !self.are_set());
-        if only_used_last.is_some_and(|mode| {
-            crate::agent_execution::permission::acts_unasked(provider, mode) == Some(true)
-        }) {
-            return Permission {
-                mode: None,
-                dropped: None,
-            };
-        }
-        self.permission_mode(provider, offered)
-    }
 }
 
 #[cfg(test)]
@@ -694,7 +756,88 @@ mod tests {
             here
         );
         let set = there(StartWith::Fixed);
-        assert_eq!(Defaults::for_window(&settings, Some(&set)), set);
+        assert_eq!(
+            Defaults::for_window(&settings, Some(&set)).choices,
+            set.choices
+        );
+
+        // Each default there holds by itself; the rest is this person's.
+        let mut device = AppSettings::default();
+        device.make_default_permission_mode(Provider::Codex, "readOnly");
+        device.set_new_agent_harness(Some(Provider::Muse));
+        settings.make_default_model(Provider::Claude, Some("opus".into()), None);
+        let window = Defaults::for_window(&settings, Some(&Defaults::elsewhere(&device)));
+        assert_eq!(window.chosen_harness(), Some(Provider::Claude));
+        assert_eq!(
+            window.chosen_permission_mode(Provider::Codex),
+            Some("readOnly")
+        );
+        assert!(window.sets_permission_mode(Provider::Codex));
+        assert_eq!(
+            window.chosen_permission_mode(Provider::Claude),
+            Some("manual")
+        );
+        assert!(!window.sets_permission_mode(Provider::Claude));
+    }
+
+    #[test]
+    fn each_default_holds_by_itself() {
+        let mut settings = AppSettings::default();
+        settings.set_new_agent_harness(Some(Provider::Claude));
+        settings.make_default_permission_mode(Provider::Claude, "manual");
+        let mode = Defaults::of(&settings);
+        assert!(!mode.sets_start() && !mode.sets_model(Provider::Claude));
+        assert!(mode.sets_permission_mode(Provider::Claude));
+        assert!(!mode.sets_permission_mode(Provider::Codex));
+        // Only a default harness ignores the conversation a chat starts from.
+        assert_eq!(
+            harness(&mode, Some(Provider::Codex), &[]).provider,
+            Some(Provider::Codex)
+        );
+        settings.make_default_model(Provider::Claude, Some("opus".into()), None);
+        let start = Defaults::of(&settings);
+        assert!(start.sets_start() && start.sets_model(Provider::Claude));
+        assert!(!start.sets_model(Provider::Codex));
+        assert_eq!(
+            harness(&start, Some(Provider::Codex), &[]).provider,
+            Some(Provider::Claude)
+        );
+        // Every choice fixed in Settings before then still is one.
+        let before = defaults(StartWith::Fixed, None);
+        assert!(before.sets_start());
+        assert!(
+            Provider::ALL.into_iter().all(
+                |provider| before.sets_model(provider) && before.sets_permission_mode(provider)
+            )
+        );
+    }
+
+    #[test]
+    fn a_default_that_skips_approvals_stays_with_this_computers_windows() {
+        for provider in Provider::ALL {
+            for mode in permission_mode::draft_modes(provider) {
+                if mode == permission_mode::PLAN {
+                    continue;
+                }
+                let mut settings = AppSettings::default();
+                settings.make_default_permission_mode(provider, &mode);
+                let windows = Defaults::of(&settings);
+                assert_eq!(windows.chosen_permission_mode(provider), Some(&*mode));
+                assert!(windows.sets_permission_mode(provider));
+
+                let skips = permission_mode::skips_approvals(&mode);
+                let elsewhere = Defaults::elsewhere(&settings);
+                assert_eq!(
+                    elsewhere.chosen_permission_mode(provider),
+                    (!skips).then_some(&*mode),
+                    "{provider:?} {mode}"
+                );
+                assert_eq!(elsewhere.sets_permission_mode(provider), !skips);
+                // Nor does a build that knows no single defaults take it.
+                let table = settings.new_agents.permission_modes.unwrap();
+                assert_eq!(table.contains_key(provider.executable()), !skips);
+            }
+        }
     }
 
     /// For every provider, only a mode that asks first follows the person
@@ -723,8 +866,8 @@ mod tests {
                 );
                 let mut settings = AppSettings::default();
                 settings.set_chat_permission_mode(provider, mode);
-                let used_last = Defaults::of(&settings);
-                let permission = used_last.permission_mode_elsewhere(provider, &offered);
+                let used_last = Defaults::elsewhere(&settings);
+                let permission = used_last.permission_mode(provider, &offered);
                 assert_eq!(
                     permission.mode,
                     (!acts).then_some(mode.as_str()),
@@ -733,15 +876,17 @@ mod tests {
                 // Nothing stands in for it and nothing has to be chosen.
                 assert_eq!(permission.dropped, None, "{provider:?} {mode}");
                 assert_eq!(
-                    used_last.permission_mode_elsewhere(provider, &[]).dropped,
+                    used_last.permission_mode(provider, &[]).dropped,
                     (!acts).then_some(mode.as_str()),
                     "{provider:?} {mode}"
                 );
 
+                // Chosen in the settings of a build that asked for every
+                // way of starting a chat.
                 settings.new_agents.start_with = StartWith::Fixed;
                 assert_eq!(
-                    Defaults::of(&settings)
-                        .permission_mode_elsewhere(provider, &offered)
+                    Defaults::elsewhere(&settings)
+                        .permission_mode(provider, &offered)
                         .mode,
                     Some(mode.as_str()),
                     "{provider:?} {mode}"
@@ -1033,12 +1178,8 @@ mod tests {
             used: Provider::Codex,
         };
         assert_eq!(
-            harness.sentence(Subject::ThisOne),
+            harness.sentence(),
             "Claude Code is signed out, so this chat starts on Codex."
-        );
-        assert_eq!(
-            harness.sentence(Subject::NewChats),
-            "Claude Code is signed out. New chats start on Codex until you sign in."
         );
         let model = Replaced::Model {
             provider: Provider::Codex,
@@ -1046,8 +1187,8 @@ mod tests {
             used: Some("GPT-5.5".into()),
         };
         assert_eq!(
-            model.sentence(Subject::NewChats),
-            "Codex no longer offers gpt-5.2, so new chats use its default, GPT-5.5."
+            model.sentence(),
+            "Codex no longer offers gpt-5.2, so this chat uses its default, GPT-5.5."
         );
         let permission = |used: Option<&str>| {
             Replaced::Permission {
@@ -1055,7 +1196,7 @@ mod tests {
                 chosen: "bypassPermissions".into(),
                 used: used.map(str::to_owned),
             }
-            .sentence(Subject::ThisOne)
+            .sentence()
         };
         assert_eq!(
             permission(Some("auto")),

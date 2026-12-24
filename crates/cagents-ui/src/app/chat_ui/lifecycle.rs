@@ -187,9 +187,8 @@ impl Cagents {
 
     /// The provider a new conversation starts on, as
     /// [`crate::new_agents::Defaults::harness`] resolves this window's
-    /// defaults: starting with what was used last, the focused or latest
-    /// open conversation's, else the one last used; otherwise the one chosen
-    /// in Settings. One turned off, missing or signed out where this
+    /// defaults: the default one, else the focused or latest open
+    /// conversation's, else the one last used. One turned off, missing or signed out where this
     /// window's conversations run, as Accounts reports, gives way to the
     /// first that can start one. `None` when none can.
     pub(in crate::app) fn available_chat_provider(&self) -> Option<Provider> {
