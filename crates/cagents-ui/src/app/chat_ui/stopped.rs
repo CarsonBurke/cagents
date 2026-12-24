@@ -342,6 +342,7 @@ impl Runtime {
             && self.rejoin.follows()
             && self.start_blocked.is_none()
             && !self.resumes_in_place()
+            && !self.shows_failed_connection()
             && !self.closed_elsewhere
             && self.view_refused.is_none()
             && !self.capacity_refused()
@@ -565,6 +566,12 @@ impl Runtime {
             && self.auth_error().is_none()
     }
 
+    /// Whether that line says instead that the attempt the reader asked for
+    /// failed, and nothing of the window's own attempts.
+    fn shows_failed_connection(&self) -> bool {
+        self.connection_offer_stands() && self.connect == saved_view::Connect::Failed
+    }
+
     /// Whether that line has the conversation's own error to disclose, so
     /// the transcript leaves it out.
     pub(super) fn connection_offer_discloses_error(&self) -> bool {
@@ -667,7 +674,7 @@ impl Runtime {
         // The notice stays against the composer it is about. A disconnected
         // card reads no live saved history.
         if self.disconnected {
-            if self.connection_offer_stands() && self.connect == saved_view::Connect::Failed {
+            if self.shows_failed_connection() {
                 return self.connection_failed_card(shown(stopped));
             }
             let enabled = self.reconnect_enabled(transitioning);
