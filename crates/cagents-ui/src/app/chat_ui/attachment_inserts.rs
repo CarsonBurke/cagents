@@ -863,7 +863,7 @@ impl Runtime {
         }
     }
 
-    fn apply_attachment_insert(
+    pub(super) fn apply_attachment_insert(
         &mut self,
         caret: text_editor::Cursor,
         text: &str,
@@ -911,7 +911,7 @@ impl Runtime {
                 text_editor::Edit::Paste(Arc::new(insertion)),
             );
             if let Some(change) = edited {
-                self.dictation_edited(&change);
+                self.dictation_joined(&change);
                 if current != caret
                     && let Some(mapped) = attachment_draft::mapped(current, &change)
                 {
