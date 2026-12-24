@@ -554,7 +554,6 @@ impl PatchModel {
         self.rows.as_ref().and_then(|rows| rows.location)
     }
 
-    #[cfg(test)]
     pub(crate) fn rows(&self) -> &[Row] {
         self.rows.as_ref().map_or(&[], |rows| &rows.rows)
     }
@@ -729,7 +728,10 @@ const UNPLACED: &str = "The agent didn’t say where in the file these lines are
 const NO_WORKTREE: &str = "This file isn’t in a worktree Cagents knows";
 /// Why a file the chat changed elsewhere has none.
 const OUTSIDE: &str = "This file is outside the chat’s worktree";
-const CUT: &str = "The change is cut off in the last selected line";
+const CUT: &str = "The change is cut off at the selected lines";
+/// Why the whole text of a file that existed has no patch: Git refuses one
+/// that adds lines to nothing where there is a file.
+const REWRITTEN: &str = "The agent didn’t say what the file held before";
 
 /// The lines selected in a patch, whole, as the menu's commands take them.
 impl PatchModel {
@@ -882,6 +884,37 @@ impl PatchModel {
             .flatten()
     }
 
+    /// Whether the `selected` rows take in the row `cut`, or change lines with
+    /// none kept between them and it. Git takes a hunk that ends in a change
+    /// for the end of the file, and could make the change there. A file it
+    /// makes has nowhere else to put them.
+    fn meets(&self, selected: &Range<usize>, cut: usize) -> bool {
+        if selected.contains(&cut) || self.kind == chat::ChangeKind::Added {
+            return selected.contains(&cut);
+        }
+        self.rows()[..cut]
+            .iter()
+            .enumerate()
+            .rev()
+            .map_while(|(at, row)| match row {
+                Row::Line(line) => Some((selected.contains(&at), line.kind)),
+                Row::Gap { .. } => None,
+            })
+            // An added line that isn't selected isn't in the patch.
+            .find(|(selected, kind)| *selected || *kind != DiffRowKind::Addition)
+            .is_some_and(|(selected, kind)| selected && kind != DiffRowKind::Context)
+    }
+
+    /// Whether it adds a file's lines to nothing, though the file was there.
+    fn rewrites(&self) -> bool {
+        self.kind != chat::ChangeKind::Added
+            && self
+                .text
+                .lines()
+                .filter_map(hunk_header)
+                .any(|[old, _]| old == (0, 0))
+    }
+
     /// Why the selected lines make no patch, if they don't.
     fn patch_refusal(&self, state: &ViewState, place: &Place) -> Option<&'static str> {
         let Some(selected) = state.selection.get().map(|held| held.rows()) else {
@@ -890,11 +923,12 @@ impl PatchModel {
         let refusal = (self.origin != chat::LineOrigin::File)
             .then_some(UNPLACED)
             .or(self.unpatchable)
+            .or_else(|| self.rewrites().then_some(REWRITTEN))
             .or_else(|| self.patched_file(place).err());
         if refusal.is_some() {
             return refusal;
         }
-        if self.cut_row().is_some_and(|row| selected.contains(&row)) {
+        if self.cut_row().is_some_and(|cut| self.meets(&selected, cut)) {
             return Some(CUT);
         }
         self.selected(state)
@@ -1907,24 +1941,40 @@ mod tests {
         assert_eq!(named("a.rs", &Place::default()), NO_WORKTREE);
     }
 
-    /// The last line of a patch that was cut may be half a line.
+    /// The last line of a patch that was cut may be half a line, and Git
+    /// would put a change right before it at the end of the file.
     #[test]
     fn a_copied_patch_leaves_out_a_line_that_was_cut() {
-        let short = "@@ -3,3 +3,3 @@\n keep\n-old\n+new\n ta";
+        let short = "@@ -3,4 +3,5 @@\n keep\n-old\n+new\n tail\n+more\n en";
         for patch in [
             file(short).cut(true),
             // The hunk itself says that a line is missing.
-            file(&short.replace("3,3", "3,4")),
+            file(&short.replace("3,4", "3,5").replace("+3,5", "+3,6")),
         ] {
             let copied = copied(&patch, 1..3, DiffTextCommand::CopyPatch).unwrap();
             assert!(
-                copied.ends_with("@@ -3,2 +3,2 @@\n keep\n-old\n+new\n"),
+                copied.ends_with("@@ -3,3 +3,3 @@\n keep\n-old\n+new\n tail\n"),
                 "{copied}"
             );
-            let last = selecting(&patch, 1..4);
-            assert_eq!(patch.patch_refusal(&last, &place("")), Some(CUT));
-            assert_eq!(patch.patch(&last, &place("")), None);
+            for refused in [1..5, 4..6] {
+                let state = selecting(&patch, refused);
+                assert_eq!(patch.patch_refusal(&state, &place("")), Some(CUT));
+                assert_eq!(patch.patch(&state, &place("")), None);
+            }
         }
+    }
+
+    /// The whole new text of a file that was there says nothing of what it
+    /// replaced.
+    #[test]
+    fn a_rewritten_file_has_no_patch() {
+        let text = "@@ -0,0 +1,2 @@\n+one\n+two\n";
+        let refusal = |kind| {
+            let patch = file(text).of_kind(kind);
+            patch.patch_refusal(&selecting(&patch, 0..2), &place(""))
+        };
+        assert_eq!(refusal(chat::ChangeKind::Updated), Some(REWRITTEN));
+        assert_eq!(refusal(chat::ChangeKind::Added), None);
     }
 
     #[test]
