@@ -1327,6 +1327,25 @@ fn a_settings_result_opens_its_page() {
     assert_eq!(app.settings.palette_recents[0], "settings:Appearance");
 }
 
+/// The settings of a window that had the Agents page may still name its
+/// command among the recent ones.
+#[test]
+fn a_recent_command_that_is_gone_leaves_the_others_ranked() {
+    let gone = "command:open_agents";
+    assert_eq!(RecentKey::parse(gone), None);
+    let (mut app, _directory) = ranked_app();
+    let settings = AppSettings {
+        palette_recents: vec![gone.into(), "command:open_settings".into()],
+        ..AppSettings::default()
+    };
+    app.settings.palette_recents = settings.validate().unwrap().palette_recents;
+    drop(app.update_palette(Action::Open));
+    assert!(matches!(
+        app.palette_entries()[0].2,
+        Message::RunCommand(Command::OpenSettings)
+    ));
+}
+
 /// Commit changes shows the worktree's changes and, once they are read, puts
 /// the keyboard in the box above them.
 #[test]

@@ -361,6 +361,59 @@ fn selected_worktree_and_channel_restore_their_focused_pane_from_stores() {
     }
 }
 
+/// The Agents page was a layout of this pane, which no store ever recorded: a
+/// window saved while it showed opens the Work board there, and a window from
+/// before the page went away reads what this one saves.
+#[test]
+fn a_window_saved_on_the_agents_page_restores_the_work_pane_between_its_neighbours() {
+    let saved = serde_json::json!({ "kind": "work" });
+    assert_eq!(serde_json::to_value(CardKind::Work).unwrap(), saved);
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = fixture(directory.path());
+    let project = app.sidebar_model.projects[0].id;
+    let root = app.sidebar_model.projects[0].worktrees[0].path.clone();
+    let first = terminal(&root);
+    let mut work = terminal(&root);
+    work.title = "Work".into();
+    work.kind = serde_json::from_value(saved).unwrap();
+    let last = terminal(&root);
+    let order = [first.id, work.id, last.id];
+    let channel = ChannelId::new();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards = vec![first, work.clone(), last].into();
+    durable.focused = Some(work.id);
+    durable.active_worktree = Some(root.clone());
+    durable.worktree_focus.insert(root, work.id);
+    durable.active_channel = Some(channel);
+    durable.channels.push(ProjectChannel {
+        id: channel,
+        project_id: project,
+        title: "Release review".into(),
+        title_source: Default::default(),
+        ordinal: 0,
+        shared: false,
+        cards: order.to_vec(),
+        focused: Some(work.id),
+        checkout: None,
+    });
+    drop(app.restore_worktree_scope());
+
+    let database = directory.path().join("agents-page.sqlite3");
+    let restored = restart(app, &database, false);
+    assert_eq!(restored.durable.active_channel, Some(channel));
+    assert_eq!(restored.workspace.order().collect::<Vec<_>>(), order);
+    assert_eq!(restored.workspace.focused(), Some(work.id));
+    assert!(
+        restored
+            .durable
+            .cards
+            .iter()
+            .any(|card| card.id == work.id && card.kind == CardKind::Work)
+    );
+    assert_eq!(restored.work_ui.layout(), crate::work_ui::Layout::Board);
+}
+
 #[test]
 fn home_preserves_utility_and_unowned_terminal_without_opening_retained_scope() {
     let directory = tempfile::tempdir().unwrap();
