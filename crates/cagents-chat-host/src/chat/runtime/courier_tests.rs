@@ -1210,6 +1210,33 @@ fn a_steer_the_provider_exits_without_answering_is_unacknowledged_not_refused() 
 }
 
 #[test]
+fn a_steered_run_whose_provider_exits_without_answering_ends_unconfirmed() {
+    use crate::agent_execution::{State, Update as Execution};
+    let fixture = RequestRaceFixture::start(false, true, true);
+    fixture.set_state("busy");
+    fixture.set_state("correlated");
+    fixture.set_state("steer-deferred");
+    let run = crate::model::RunId::new();
+    let answer = fixture
+        .handle
+        .begin_run_steer(&[run], "into the turn".into(), None, TIMEOUT)
+        .unwrap();
+    let outcome = answer.within(TIMEOUT);
+    assert!(
+        matches!(outcome, Some(Err(Rejection::Unacknowledged(_)))),
+        "{outcome:?}"
+    );
+    // Nothing else would ever say what became of it.
+    let executions = fixture.observed.executions.lock().unwrap();
+    assert!(
+        executions.iter().any(|(ended, update)| *ended == run
+            && matches!(update, Execution::Finished { state: State::Interrupted, result }
+                if result.diagnostic.as_ref().is_some_and(|why| why.contains("Inspect")))),
+        "{executions:?}"
+    );
+}
+
+#[test]
 fn a_steer_the_provider_closes_without_starting_is_refused_to_the_courier() {
     // Its output read to the end, the provider never said it started the
     // steer, which it drops as it closes: the courier delivers it again.

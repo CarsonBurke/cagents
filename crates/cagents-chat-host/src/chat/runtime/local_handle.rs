@@ -783,8 +783,9 @@ impl LocalHandle {
                         *stopped_continuity.lock().unwrap_or_else(|p| p.into_inner()) = continuity;
                     }
                 }
-                if let Some(reply) = actor.courier_reply.take() {
-                    let outcome = actor.take_courier_answer().unwrap_or_else(|| {
+                let courier = actor.courier_reply.take();
+                if courier.is_some() || actor.courier_runs.is_some() {
+                    let outcome = actor.adapter.take_courier_steer().unwrap_or_else(|| {
                         Err(
                             if closed
                                 && actor.output_read
@@ -806,7 +807,10 @@ impl LocalHandle {
                             },
                         )
                     });
-                    let _ = reply.send(outcome);
+                    let outcome = actor.settle_courier_runs(outcome);
+                    if let Some(reply) = courier {
+                        let _ = reply.send(outcome);
+                    }
                 }
                 // A provider can exit before the normal retry deadline.
                 actor.finish_receipt_retries();

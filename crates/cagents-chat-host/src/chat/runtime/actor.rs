@@ -2990,25 +2990,44 @@ impl Actor {
 
     /// Has each run of a steer the provider took end with the turn that took
     /// it in: the first of them, where that turn answered none or the provider
-    /// kept them for a turn of their own, or the run it answers or answered. A turn nobody can name leaves unknown what became of them.
-    fn settle_courier_runs(&mut self, outcome: Result<(), Rejection>) -> Result<(), Rejection> {
+    /// kept them for a turn of their own, or the run it answers or answered.
+    /// Where nobody can say whether a turn has them, or which, they end so.
+    pub(super) fn settle_courier_runs(
+        &mut self,
+        outcome: Result<(), Rejection>,
+    ) -> Result<(), Rejection> {
         let Some(SteeredRuns { runs, into }) = self.courier_runs.take() else {
             return outcome;
         };
-        outcome?;
         let into = [runs.first().copied(), self.execution.active(), into]
             .into_iter()
             .flatten()
             .find(|run| self.execution.knows(*run));
-        let Some(into) = into else {
-            return Err(Rejection::Unacknowledged(
-                "The provider took the prompt into a turn that had already ended".into(),
-            ));
+        let unknown = match (outcome, into) {
+            (Ok(()), Some(into)) => {
+                for (run, update) in self.execution.take_into(&runs, into) {
+                    (self.notify)(Update::Execution { run, update });
+                }
+                return Ok(());
+            }
+            (Ok(()), None) => "The provider took the prompt into a turn that had already ended",
+            (Err(Rejection::Unacknowledged(_)), _) => {
+                "The provider ended before it said whether it took the prompt"
+            }
+            (refused, _) => return refused,
         };
-        for (run, update) in self.execution.take_into(&runs, into) {
+        for run in runs {
+            let result = crate::agent_execution::ResultSummary {
+                diagnostic: Some(format!(
+                    "{unknown}. Inspect the conversation before sending it again."
+                )),
+                ..Default::default()
+            };
+            let state = crate::agent_execution::State::Interrupted;
+            let update = crate::agent_execution::Update::Finished { state, result };
             (self.notify)(Update::Execution { run, update });
         }
-        Ok(())
+        Err(Rejection::Unacknowledged(unknown.into()))
     }
 
     /// The provider's answer to the courier's steer, once it has one, with
