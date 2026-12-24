@@ -1254,6 +1254,8 @@ fn the_match_the_reader_is_at_is_painted_apart_from_the_others() {
         );
         mark.1 > 0.0
     };
+    let marked = &app.chat_runtime(target).unwrap().find_navigation.marked;
+    marked.land(&[(1, 2..8)].into());
     assert!(strong(0), "the match the reader was brought to");
     assert!(!strong(1), "a match in another message");
     app.chat_runtime_mut(target)
@@ -1270,38 +1272,40 @@ fn the_match_the_reader_is_at_is_painted_apart_from_the_others() {
         "every part of a long message reads as one"
     );
 }
-/// Of the matches in one message, the words its row shows are told from the
-/// others, in whichever of its texts they are.
+/// A match's row leads to the words it quotes, those that stand closest
+/// together, and only they are marked as the ones the reader is at.
 #[test]
-fn only_the_words_the_row_stands_for_are_marked_as_the_current_ones() {
-    let (mut app, target, _) = runtime("needle");
-    drop(find_for_test(&mut app, target, "needle".into()));
-    let marked = &app.chat_runtime(target).unwrap().find_navigation.marked;
-    let row = |text: &str, mark: Range<usize>| {
-        Arc::new(whole::Row {
-            passage: Some(find::Passage {
-                text: text.to_owned(),
-                marks: vec![mark],
-            }),
-            ..whole::Row::default()
-        })
-    };
-    let text: Arc<str> = "a needle, then the needle, and a needle".into();
-    let matches = [2..8, 19..25, 33..39];
-    let known = RowMarks::default();
-    let strong = |identity| known.of(target, (identity, 100), &text, &matches);
-    marked.go_to(owner("source"), &row("… then the needle, and …", 13..19));
-    assert_eq!(strong(1), 1..2);
-    marked.go_to(owner("source"), &row("… and a needle", 10..16));
-    assert_eq!(strong(1), 2..3, "another row of it");
+fn a_row_leads_to_the_passage_it_quotes() {
+    let far = format!("The linker {} needs memory.", "and so on ".repeat(30));
+    let other = ["Nothing of it is said here."; 7].join("\n\n");
+    let near = "Then linker memory grew.";
+    let (mut app, target, _) = runtime(&format!("{far}\n\n{other}\n\n{near}"));
+    drop(find_for_test(&mut app, target, "linker memory".into()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let row = runtime.find_navigation.whole.current().unwrap().row.clone();
+    let quote = &row.passage.as_ref().unwrap().text;
+    assert!(quote.contains(near), "{quote}");
+    let intent = runtime.find_navigation.guard();
+    let task = app.resume_find_navigation(target, intent, false);
+    let reply = finish_indexing_for_test(&mut app, task);
+    drop(app.handle_chat_ui(reply));
 
-    // Where its words are drawn in another way, the place it led to counts.
-    marked.go_to(owner("source"), &row("the best needle | a", 9..15));
-    assert_eq!(strong(1), 0..0);
-    marked.land(1, 119);
-    assert_eq!(strong(1), 1..2);
-    marked.land(2, 119);
-    assert_eq!(strong(1), 0..0, "in another text of the message");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let pending = runtime.find_navigation.pending.as_ref().unwrap();
+    let hit = pending.hit.clone().unwrap();
+    let (catalog, _) = runtime.selection_document();
+    assert_eq!(catalog.text(hit.identity).as_deref(), Some(near));
+    assert_eq!(hit.byte, "Then ".len());
+    let query = find::Query::prepare("linker memory", &|| true).unwrap();
+    for (identity, text) in catalog.search_blocks() {
+        let found = query.highlights(&text, 100, &|| true).unwrap().ranges;
+        let strong = quoted(target, (identity, 0), &found);
+        let wanted = if &*text == near { 0..2 } else { 0..0 };
+        assert_eq!(strong, wanted, "{text}");
+    }
+    // A text drawn from further on in the same source.
+    let leaf = [0..6, 40..46];
+    assert_eq!(quoted(target, (hit.identity, 12), &leaf), 0..1);
 }
 #[test]
 fn two_mounted_common_match_leaves_keep_full_per_leaf_budget_and_refuse_stale_source() {

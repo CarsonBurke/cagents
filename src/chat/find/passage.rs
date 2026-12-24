@@ -100,10 +100,16 @@ impl Passage {
         });
         self
     }
-    /// Which of `found`, the places in `text` that hold what was looked for,
-    /// lie in this passage, where it is found in `text`. That is a part of
-    /// what the passage was read from, and can begin or end inside it.
-    pub fn among(&self, text: &str, found: &[Range<usize>]) -> Option<Range<usize>> {
+    /// Where this passage is in `blocks`, the texts an item is drawn in with
+    /// the places in each that hold what was looked for: those of the places
+    /// that lie in it, each with its block. It can go on from one block to the
+    /// next, and where it is drawn in another way than it reads, it is where
+    /// the most around its words is the same. `None` when no longer wanted.
+    pub fn places(
+        &self,
+        blocks: &[(&str, Vec<Range<usize>>)],
+        current: &impl Fn() -> bool,
+    ) -> Option<Vec<(usize, Range<usize>)>> {
         let start = if self.text.starts_with(CUT_BEFORE) {
             CUT_BEFORE.len()
         } else {
@@ -112,67 +118,95 @@ impl Passage {
         let end = (self.text.strip_suffix(CUT_AFTER))
             .map_or(self.text.len(), str::len)
             .max(start);
-        let marks = (self.marks.iter()).filter(|mark| mark.start >= start && mark.end <= end);
-        // How much reads alike, and from where to where in `text`.
-        let mut best: Option<(usize, usize, usize)> = None;
-        for mark in marks {
-            let (before, after) = (&self.text[start..mark.start], &self.text[mark.start..end]);
+        // How much reads alike, and from where to where.
+        let mut best: Option<(usize, Drawn, Drawn)> = None;
+        for (index, (text, found)) in blocks.iter().enumerate() {
+            if !current() {
+                return None;
+            }
             for place in found {
-                let (above, below) = text.split_at_checked(place.start)?;
-                let Some((below, last)) = along(below.char_indices(), after.char_indices()) else {
+                let Some((above, below)) = text.split_at_checked(place.start) else {
                     continue;
                 };
-                let Some((above, first)) =
-                    along(above.char_indices().rev(), before.char_indices().rev())
-                else {
-                    continue;
-                };
-                let alike = above + below;
-                if best.is_none_or(|(most, ..)| alike > most) {
-                    let first = first.unwrap_or(place.start);
-                    best = Some((alike, first, place.start + last.unwrap_or(0)));
+                for mark in &self.marks {
+                    if mark.start < start || mark.end > end {
+                        continue;
+                    }
+                    let own = shown(0, 0, &self.text[mark.clone()]).count();
+                    let later = blocks.iter().enumerate().skip(index + 1);
+                    let (after, last) = alike(
+                        shown(index, place.start, below)
+                            .chain(later.flat_map(|(index, (text, _))| shown(index, 0, text))),
+                        shown(0, 0, &self.text[mark.start..end]),
+                    );
+                    if after < own {
+                        continue;
+                    }
+                    let earlier = blocks.iter().enumerate().take(index).rev();
+                    let (before, first) = alike(
+                        shown(index, 0, above).rev().chain(
+                            earlier.flat_map(|(index, (text, _))| shown(index, 0, text).rev()),
+                        ),
+                        shown(0, 0, &self.text[start..mark.start]).rev(),
+                    );
+                    if best
+                        .as_ref()
+                        .is_none_or(|(most, ..)| before + after > *most)
+                    {
+                        let own = Drawn {
+                            block: index,
+                            at: place.clone(),
+                        };
+                        let first = first.unwrap_or_else(|| own.clone());
+                        best = Some((before + after, first, last.unwrap_or(own)));
+                    }
                 }
             }
         }
-        let (_, first, last) = best?;
+        let Some((_, first, last)) = best else {
+            return Some(Vec::new());
+        };
+        let from = (first.block, first.at.start);
+        let to = (last.block, last.at.end);
         Some(
-            found.partition_point(|found| found.start < first)
-                ..found.partition_point(|found| found.start <= last),
+            (first.block..=last.block)
+                .flat_map(|index| blocks[index].1.iter().map(move |place| (index, place)))
+                .filter(|(index, place)| (*index, place.start) >= from && (*index, place.end) <= to)
+                .map(|(index, place)| (index, place.clone()))
+                .collect(),
         )
     }
 }
 
-/// How many characters `text` and `passage` share until one of them ends, and
-/// where the last of those is in `text`. `None` where they differ.
-fn along(
-    text: impl Iterator<Item = (usize, char)>,
-    passage: impl Iterator<Item = (usize, char)>,
-) -> Option<(usize, Option<usize>)> {
-    let mut shared = (0, None);
-    for ((at, character), (_, wanted)) in on_one_line(text).zip(on_one_line(passage)) {
-        if character != wanted {
-            return None;
-        }
-        shared = (shared.0 + 1, Some(at));
-    }
-    Some(shared)
+/// A character drawn in one of an item's blocks.
+#[derive(Clone)]
+struct Drawn {
+    block: usize,
+    at: Range<usize>,
 }
 
-/// The characters [`line`] keeps, with one space for any run of them.
-fn on_one_line(
-    characters: impl Iterator<Item = (usize, char)>,
-) -> impl Iterator<Item = (usize, char)> {
-    let mut spaced = false;
-    characters.filter_map(move |(at, character)| {
-        if character.is_whitespace() {
-            (!std::mem::replace(&mut spaced, true)).then_some((at, ' '))
-        } else if takes_room(character) {
-            spaced = false;
-            Some((at, character))
-        } else {
-            None
-        }
-    })
+/// The characters of `text` that show, `text` being drawn from byte `from` of
+/// `block`. Spaces are left out: blocks have none between them.
+fn shown(block: usize, from: usize, text: &str) -> impl DoubleEndedIterator<Item = (Drawn, char)> {
+    text.char_indices()
+        .filter(|(_, character)| !character.is_whitespace() && takes_room(*character))
+        .map(move |(at, character)| {
+            let at = from + at..from + at + character.len_utf8();
+            (Drawn { block, at }, character)
+        })
+}
+
+/// How many characters `text` and `passage` share before they differ, and
+/// where the last of those is in `text`.
+fn alike(
+    text: impl Iterator<Item = (Drawn, char)>,
+    passage: impl Iterator<Item = (Drawn, char)>,
+) -> (usize, Option<Drawn>) {
+    text.zip(passage)
+        .take_while(|((_, character), (_, wanted))| character == wanted)
+        .fold((0, None), |(shared, _), ((at, _), _)| {
+            (shared + 1, Some(at))
+        })
 }
 
 /// Picks the passage to show of an item, from its texts in the order they are
@@ -477,34 +511,57 @@ mod tests {
             .collect()
     }
 
+    /// Where `passage` is in `blocks`: the block and the word of each place.
+    fn placed<'a>(passage: &Passage, blocks: &[&'a str], query: &str) -> Vec<(usize, &'a str)> {
+        let query = Query::prepare(query, &|| true).unwrap();
+        let blocks: Vec<_> = (blocks.iter())
+            .map(|text| (*text, query.highlights(text, 100, &|| true).unwrap().ranges))
+            .collect();
+        let places = passage.places(&blocks, &|| true).unwrap();
+        (places.into_iter())
+            .map(|(block, at)| (block, &blocks[block].0[at]))
+            .collect()
+    }
+
     /// The words of a passage are told from the same ones elsewhere in what
-    /// it was read from, in each block that draws some of it.
+    /// it was read from, whichever blocks draw it.
     #[test]
-    fn a_passage_is_found_again_in_the_text_it_is_from() {
-        let among = |passage: &Passage, text: &str, query: &str| {
-            let query = Query::prepare(query, &|| true).unwrap();
-            let found = query.highlights(text, 100, &|| true).unwrap().ranges;
-            passage.among(text, &found)
-        };
-        let filler = "and so on ".repeat(40);
-        let text =
-            format!("One needle\u{2060} here.\n{filler}\nAnother  needle there.\n{filler}needle");
-        let first = read(&text, Reading::Written, "needle").unwrap();
-        assert_eq!(among(&first, &text, "needle"), Some(0..1));
+    fn a_passage_is_found_again_in_the_blocks_it_is_drawn_in() {
+        let far = format!("The linker {} needs memory.", "and so on ".repeat(30));
+        let other = "Nothing of it is said here.";
+        let near = "Then **linker** memory grew.";
+        let text = [&*far, other, other, other, other, other, other, other, near].join("\n\n");
+        let drawn = "Then linker memory grew.";
+        let blocks = [
+            &*far, other, other, other, other, other, other, other, drawn,
+        ];
+        let passage = read(&text, Reading::Prose, "linker memory").unwrap();
+        assert_eq!(
+            placed(&passage, &blocks, "linker memory"),
+            [(8, "linker"), (8, "memory")]
+        );
 
-        // The words that stand together are the ones shown.
-        let text = format!("The memory. {filler} The linker ran out of memory. {filler} memory");
-        let both = read(&text, Reading::Written, "memory linker").unwrap();
-        assert_eq!(among(&both, &text, "memory linker"), Some(1..3));
+        // Two blocks can hold the words between them.
+        let passage = read(
+            "- The linker ran\n- Out of memory",
+            Reading::Prose,
+            "linker memory",
+        );
+        assert_eq!(
+            placed(
+                &passage.unwrap(),
+                &["The linker ran", "Out of memory"],
+                "linker memory"
+            ),
+            [(0, "linker"), (1, "memory")]
+        );
 
-        // Each paragraph is drawn by itself.
-        let blocks = ["Memory of **old**", "The linker ran", "No linker here"];
-        let both = read(&blocks.join("\n\n"), Reading::Prose, "memory linker").unwrap();
-        assert_eq!(among(&both, "Memory of old", "memory linker"), Some(0..1));
-        assert_eq!(among(&both, "The linker ran", "memory linker"), Some(0..1));
-        assert_eq!(among(&both, "Some linker ran", "memory linker"), None);
-        assert_eq!(among(&both, "", "memory linker"), None);
-        assert_eq!(among(&Passage::default(), "memory", "memory"), None);
+        // What is drawn beside the words need not be what was read.
+        let passage = read("See #12, the needle, there", Reading::Written, "needle").unwrap();
+        let blocks = ["a needle", "See Fix it, the needle, there"];
+        assert_eq!(placed(&passage, &blocks, "needle"), [(1, "needle")]);
+        assert!(placed(&passage, &["nothing"], "needle").is_empty());
+        assert!(placed(&Passage::default(), &["needle"], "needle").is_empty());
     }
 
     #[test]

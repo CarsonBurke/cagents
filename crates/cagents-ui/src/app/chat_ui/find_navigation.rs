@@ -1,7 +1,6 @@
 //! One bounded Find intent, from rendered source matching to mounted geometry.
 use super::*;
 use std::{
-    cell::RefCell,
     ops::Range,
     sync::{PoisonError, Weak},
 };
@@ -127,10 +126,8 @@ impl State {
     }
     /// Has the match the reader is at painted apart from the others.
     fn mark(&self) {
-        match self.whole.current() {
-            Some(hit) => self.marked.go_to(owner(&hit.item), &hit.row),
-            None => self.marked.go_to(0, &Arc::default()),
-        }
+        let current = self.whole.current().map_or(0, |hit| owner(&hit.item));
+        self.marked.go_to(current);
     }
     /// Resumes the pending navigation in a frame's time, once however many
     /// ask for it.
@@ -175,91 +172,47 @@ impl State {
 struct Marked {
     /// Its [`owner`], or zero.
     owner: AtomicU64,
-    /// Changes with either of `words`, and is no other chat's.
-    stamp: AtomicU64,
+    /// Which words of it its row quotes, once the reader is brought to them.
     words: Mutex<Words>,
 }
-/// Which words of its item the match's row stands for.
-#[derive(Default)]
-struct Words {
-    row: Arc<whole::Row>,
-    /// The text the reader was brought to and the byte in it, for where the
-    /// row's passage is not found.
-    landed: Option<(u64, usize)>,
-}
+/// Places in the texts an item is drawn in, by the identity of each text.
+type Words = Arc<[(u64, Range<usize>)]>;
 impl Marked {
-    fn go_to(&self, owner: u64, row: &Arc<whole::Row>) {
-        let mut words = self.words.lock().unwrap_or_else(PoisonError::into_inner);
-        let moved = self.owner.swap(owner, Ordering::AcqRel) != owner;
-        if moved {
-            words.landed = None;
-        } else if words.row == *row {
-            return;
-        }
-        words.row = row.clone();
-        self.changed();
-    }
-    fn land(&self, identity: u64, byte: usize) {
-        let mut words = self.words.lock().unwrap_or_else(PoisonError::into_inner);
-        if words.landed.replace((identity, byte)) != Some((identity, byte)) {
-            self.changed();
+    fn go_to(&self, owner: u64) {
+        if self.owner.swap(owner, Ordering::AcqRel) != owner {
+            self.land(&Arc::default());
         }
     }
-    fn changed(&self) {
-        static STAMP: AtomicU64 = AtomicU64::new(1);
-        let stamp = STAMP.fetch_add(1, Ordering::Relaxed);
-        self.stamp.store(stamp, Ordering::Release);
+    fn land(&self, words: &Words) {
+        *self.words.lock().unwrap_or_else(PoisonError::into_inner) = words.clone();
     }
 }
-/// Which of the matches in one drawn text the row the reader is at stands
-/// for, kept until the row, the text or its matches change.
-#[derive(Default)]
-pub(super) struct RowMarks(RefCell<Option<KnownMarks>>);
-struct KnownMarks {
-    stamp: u64,
-    text: Weak<str>,
-    count: usize,
-    marks: Range<usize>,
-}
-impl RowMarks {
-    /// The indexes among `matches` in `text`, which is drawn from `start` of
-    /// the source `identity` names and is of the item Find is at.
-    pub(super) fn of(
-        &self,
-        target: Target,
-        (identity, start): (u64, usize),
-        text: &Arc<str>,
-        matches: &[Range<usize>],
-    ) -> Range<usize> {
-        let Some(context) = highlight_context(target) else {
-            return 0..0;
-        };
-        let stamp = context.marked.stamp.load(Ordering::Acquire);
-        let mut known = self.0.borrow_mut();
-        if let Some(known) = known.as_ref().filter(|known| {
-            known.stamp == stamp
-                && known.count == matches.len()
-                && std::ptr::eq(known.text.as_ptr(), Arc::as_ptr(text))
-        }) {
-            return known.marks.clone();
-        }
-        let words = (context.marked.words.lock()).unwrap_or_else(PoisonError::into_inner);
-        let shown = (words.row.passage.as_ref()).and_then(|passage| passage.among(text, matches));
-        let landed = || {
-            let (_, byte) = words.landed.filter(|(landed, _)| *landed == identity)?;
-            let byte = byte.checked_sub(start)?;
-            let at = matches.partition_point(|place| place.end <= byte);
-            (matches.get(at)?.start <= byte).then_some(at..at + 1)
-        };
-        let marks = shown.or_else(landed).unwrap_or(0..0);
-        *known = Some(KnownMarks {
-            stamp,
-            text: Arc::downgrade(text),
-            count: matches.len(),
-            marks: marks.clone(),
-        });
-        marks
-    }
+/// The indexes of those among `matches` that the row the reader is at quotes.
+/// They are in a text drawn from byte `start` of what `identity` names, and of
+/// the item Find is at.
+pub(super) fn quoted(
+    target: Target,
+    (identity, start): (u64, usize),
+    matches: &[Range<usize>],
+) -> Range<usize> {
+    let Some(context) = highlight_context(target) else {
+        return 0..0;
+    };
+    let words = context
+        .marked
+        .words
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut places = (words.iter())
+        .filter(|(text, _)| *text == identity)
+        .map(|(_, place)| place);
+    let Some(first) = places.next() else {
+        return 0..0;
+    };
+    let last = places.next_back().unwrap_or(first);
+    let from = matches.partition_point(|found| start + found.end <= first.start);
+    let to = matches.partition_point(|found| start + found.start < last.end);
+    from..to.max(from)
 }
 impl Drop for State {
     fn drop(&mut self) {
@@ -297,6 +250,50 @@ pub struct Hit {
     item: String,
     identity: u64,
     byte: usize,
+    /// All that the match's row quotes, the first of which is at `byte`.
+    words: Words,
+}
+/// Where a match's row leads: to the `passage` it quotes, in the `blocks` its
+/// item is drawn in. Where the row quotes nothing, or nothing that is drawn,
+/// that is what it would quote of the blocks. `None` when no longer wanted.
+fn quoted_hit<'a>(
+    query: &find::Query,
+    passage: Option<&find::Passage>,
+    blocks: impl Iterator<Item = (&'a str, u64, &'a str)>,
+    current: &impl Fn() -> bool,
+) -> Option<Option<Hit>> {
+    let mut sources = Vec::new();
+    let mut texts = Vec::new();
+    for (item, identity, text) in blocks {
+        let found = query.highlights(text, find::HIGHLIGHT_LIMIT, current)?;
+        sources.push((item, identity));
+        texts.push((text, found.ranges));
+    }
+    let mut places = match passage {
+        Some(passage) => passage.places(&texts, current)?,
+        None => Vec::new(),
+    };
+    if places.is_empty() {
+        let mut excerpt = find::Excerpt::new(query);
+        for (text, _) in &texts {
+            let (written, author) = (find::Reading::Written, find::Author::Agent);
+            excerpt.read(text, written, author, (false, false), current)?;
+        }
+        if let Some((_, passage)) = excerpt.found() {
+            places = passage.places(&texts, current)?;
+        }
+    }
+    Some(places.first().map(|(block, place)| {
+        let (item, identity) = sources[*block];
+        Hit {
+            item: item.to_owned(),
+            identity,
+            byte: place.start,
+            words: (places.iter())
+                .map(|(block, place)| (sources[*block].1, place.clone()))
+                .collect(),
+        }
+    }))
 }
 fn items<'a>(runtime: &'a Runtime, key: &str) -> Vec<&'a Arc<chat::Item>> {
     if runtime.selected_subagent.is_some() {
@@ -587,6 +584,9 @@ impl Cagents {
                 return Task::none();
             };
             let ids = current.iter().map(|item| item.id.clone()).collect();
+            let row = (runtime.find_navigation.whole.current())
+                .filter(|hit| hit.item == pending.item)
+                .map(|hit| hit.row.clone());
             let work = Work::new(Input::Catalog { catalog, ids }, permit);
             let attempt = work.alive();
             pending.worker_alive = Some(attempt.clone());
@@ -605,32 +605,14 @@ impl Cagents {
                         let Input::Catalog { catalog, ids } = work.input() else {
                             unreachable!()
                         };
-                        // The first block that holds the most of the words.
-                        let mut best = None;
-                        for (item, identity, text) in catalog.search_blocks_for(ids) {
-                            let Some((seen, byte)) = plan
-                                .query
-                                .first(text, &|| proof.document_current(epoch))
-                                .ok_or(RawFailure::Canceled)?
-                            else {
-                                continue;
-                            };
-                            if best
-                                .as_ref()
-                                .is_none_or(|(most, _)| seen.count_ones() > *most)
-                            {
-                                let hit = Hit {
-                                    item: item.to_string(),
-                                    identity,
-                                    byte,
-                                };
-                                best = Some((seen.count_ones(), hit));
-                            }
-                            if seen == plan.query.everything() {
-                                break;
-                            }
-                        }
-                        Ok(best.map(|(_, hit)| hit))
+                        let passage = row.as_ref().and_then(|row| row.passage.as_ref());
+                        quoted_hit(
+                            &plan.query,
+                            passage,
+                            catalog.search_blocks_for(ids),
+                            &|| proof.document_current(epoch),
+                        )
+                        .ok_or(RawFailure::Canceled)
                     }))
                     .unwrap_or(Err(RawFailure::Worker));
                     work.finish(outcome)
@@ -1096,7 +1078,7 @@ impl Cagents {
             match hit.and_then(Ready::take).unwrap_or(Err(RawFailure::Worker)) {
                 Ok(hit) => {
                     if let Some(hit) = &hit {
-                        runtime.find_navigation.marked.land(hit.identity, hit.byte);
+                        runtime.find_navigation.marked.land(&hit.words);
                     }
                     pending.hit = hit;
                 }

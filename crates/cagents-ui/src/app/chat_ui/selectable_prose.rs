@@ -60,8 +60,6 @@ pub(super) struct State {
             flow_layout::Projection,
         )>,
     >,
-    /// Which of Find's matches here the row the reader is at stands for.
-    row_marks: find_navigation::RowMarks,
     #[cfg(test)]
     paragraph_builds: std::cell::Cell<usize>,
     pub(super) anchor: usize,
@@ -110,7 +108,6 @@ impl Default for State {
             stand_in: None,
             relayout_stand_in: RelayoutStandIn::default(),
             flow_projection: std::cell::RefCell::new(None),
-            row_marks: find_navigation::RowMarks::default(),
             #[cfg(test)]
             paragraph_builds: std::cell::Cell::new(0),
             anchor: 0,
@@ -1030,15 +1027,9 @@ impl Selectable {
         state.hit(position)
     }
 
-    /// Those of `matches`, which are in `text`, to draw, and which of them
-    /// Find is at. Read as it is painted, so stepping to another match
-    /// rebuilds nothing.
-    fn marks<'a>(
-        &self,
-        state: &State,
-        text: &Arc<str>,
-        matches: &'a [std::ops::Range<usize>],
-    ) -> Matches<'a> {
+    /// Those of `matches` to draw, and which of them Find is at. Read as they
+    /// are painted, so stepping to another match rebuilds nothing.
+    fn marks<'a>(&self, matches: &'a [std::ops::Range<usize>]) -> Matches<'a> {
         let all = Matches {
             ranges: matches,
             current: 0..0,
@@ -1054,10 +1045,9 @@ impl Selectable {
             None => Matches::default(),
             Some(false) => all,
             Some(true) => Matches {
-                current: state.row_marks.of(
+                current: find_navigation::quoted(
                     self.target,
                     (logical.identity, logical.start),
-                    text,
                     matches,
                 ),
                 ..all
@@ -1079,7 +1069,7 @@ impl Selectable {
         selection: std::ops::Range<usize>,
         clip_to_bounds: bool,
     ) {
-        let matches = self.marks(state, &prepared.plain, matches);
+        let matches = self.marks(matches);
         let clip = if clip_to_bounds
             && (prepared.bounds.width > layout.bounds().width + 0.5
                 || prepared.bounds.height > layout.bounds().height + 0.5)
@@ -1751,7 +1741,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             return;
         }
         let paragraph = state.paragraph();
-        let matches = self.marks(state, &self.plain, &self.matches);
+        let matches = self.marks(&self.matches);
         paint_shaped(
             renderer,
             theme,
