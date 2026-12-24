@@ -1,0 +1,447 @@
+//! Saves over a device file whatever it holds, by its digest.
+//!
+//! The device's editor compares whole texts, so it saves only text up to
+//! [`super::MAX_TEXT_BYTES`]. A copy of anything else, such as an image or a
+//! document, saves back in two steps: [`super::file_upload`] sends the new
+//! content to the device's private store, then [`Request::Replace`] publishes
+//! it over the file, only while that is still the exact version, by revision
+//! and SHA-256, the copy was taken from.
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use super::editor::Saved;
+use crate::{fs_safety::FileRevision, terminal_ipc::capabilities::Capability};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    /// Which version of the file the device holds.
+    Look { root: PathBuf, path: PathBuf },
+    Replace {
+        root: PathBuf,
+        path: PathBuf,
+        /// The lowercase SHA-256 and revision of the version to replace.
+        expected: String,
+        revision: FileRevision,
+        /// Where the device's upload store keeps the new content, which it
+        /// holds no longer once this is answered. `None` for no content at
+        /// all, which the store doesn't take.
+        staged: Option<PathBuf>,
+        /// The new content's lowercase SHA-256.
+        sha256: String,
+    },
+}
+
+impl crate::terminal_ipc::named::Operation for Request {
+    const CAPABILITY: Capability = Capability::DeviceFileReplace;
+    type Reply = Reply;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reply {
+    Looked(Looked),
+    Replaced(Saved),
+}
+
+/// The version of a file a device holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Looked {
+    pub sha256: String,
+    pub revision: FileRevision,
+}
+
+#[cfg(feature = "host")]
+pub fn execute(request: Request) -> Result<Reply, String> {
+    let store = super::file_upload::store_directory()
+        .ok_or("This device has no application data folder for files sent to it.")?;
+    execute_in(&store, request)
+}
+
+#[cfg(feature = "host")]
+fn execute_in(store: &std::path::Path, request: Request) -> Result<Reply, String> {
+    match request {
+        Request::Look { root, path } => {
+            let root = crate::fs_safety::Root::open(&root).map_err(|error| error.to_string())?;
+            look(&root, &path).map(Reply::Looked)
+        }
+        Request::Replace {
+            root,
+            path,
+            expected,
+            revision,
+            staged,
+            sha256,
+        } => {
+            let expected = Looked {
+                sha256: expected,
+                revision,
+            };
+            let replaced = replace(store, &root, &path, &expected, staged.as_deref(), &sha256);
+            // Nothing else names it, whatever came of the save.
+            if let Some(staged) = &staged
+                && let Err(error) = super::file_upload::remove(store, staged)
+            {
+                tracing::warn!(%error, "could not remove a saved file's upload");
+            }
+            replaced.map(Reply::Replaced)
+        }
+    }
+}
+
+#[cfg(feature = "host")]
+fn changed_while_read(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        "file changed while it was being read".into()
+    } else {
+        error.to_string()
+    }
+}
+
+#[cfg(feature = "host")]
+fn look(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<Looked, String> {
+    let mut file =
+        crate::file_read::Reader::open_beneath(root, path).map_err(|error| error.to_string())?;
+    if !file.info.regular {
+        return Err("only regular files can be saved".into());
+    }
+    let (sha256, revision) = file.digest_versioned().map_err(changed_while_read)?;
+    Ok(Looked { sha256, revision })
+}
+
+/// New content read to its end only while it has the digest it was sent with.
+#[cfg(feature = "host")]
+struct Checked<'a, R> {
+    content: R,
+    hasher: sha2::Sha256,
+    sha256: &'a str,
+}
+
+#[cfg(feature = "host")]
+impl<R: std::io::Read> std::io::Read for Checked<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let count = self.content.read(buffer)?;
+        if count > 0 {
+            self.hasher.update(&buffer[..count]);
+        } else if crate::digest::hex(&self.hasher.clone().finalize()) != self.sha256 {
+            return Err(std::io::Error::other(
+                "this computer's copy changed while it was sent",
+            ));
+        }
+        Ok(count)
+    }
+}
+
+#[cfg(feature = "host")]
+fn replace(
+    store: &std::path::Path,
+    root: &std::path::Path,
+    path: &std::path::Path,
+    expected: &Looked,
+    staged: Option<&std::path::Path>,
+    sha256: &str,
+) -> Result<Saved, String> {
+    let staged = staged
+        .map(|staged| super::file_upload::open_stored(store, staged))
+        .transpose()
+        .map_err(|error| format!("the device no longer has the content it was sent: {error}"))?;
+    let (root, canonical) = super::editor_write_root(root).map_err(|error| error.to_string())?;
+    let target = canonical.join(path);
+    let lock = super::mutation_lock(target.clone());
+    let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+    let changed = || "file changed on the device; reload before saving".to_owned();
+    super::verify_editor_write_root(&root, &canonical).map_err(|error| error.to_string())?;
+    // Its revision alone refuses early, before the content is copied; the
+    // whole version is compared just before the new one takes its place.
+    let (_, revision) = crate::file_read::Reader::open_beneath(&root, path)
+        .map_err(|error| error.to_string())?
+        .read_versioned(0)
+        .map_err(changed_while_read)?;
+    if revision != expected.revision {
+        return Err(changed());
+    }
+    if let Some(staged) = &staged {
+        let needed = staged.metadata().map_err(|error| error.to_string())?.len();
+        let room = super::file_upload::disk_room(target.parent().unwrap_or(&canonical))?;
+        if needed > room {
+            return Err(format!(
+                "the device doesn't have room for it ({} needed, {} free)",
+                super::file_upload::size_label(needed),
+                super::file_upload::size_label(room)
+            ));
+        }
+    }
+    let content: Box<dyn std::io::Read> = match staged {
+        Some(staged) => Box::new(staged),
+        None => Box::new(std::io::empty()),
+    };
+    let published = crate::repository::editor_file::publish_replacement(
+        &root,
+        path,
+        Checked {
+            content,
+            hasher: Default::default(),
+            sha256,
+        },
+        || {
+            if look(&root, path)? != *expected {
+                return Err(changed());
+            }
+            super::verify_editor_write_root(&root, &canonical).map_err(|error| error.to_string())
+        },
+        crate::fs_safety::sync_directory,
+    )?;
+    Ok(Saved {
+        // Rename can change ctime, so this is read after publication, while
+        // the lock still orders cagents' saves.
+        revision: FileRevision::of(&published.file).ok(),
+        durability_error: published.durability_error,
+    })
+}
+
+/// Why a save by digest didn't happen.
+#[cfg(feature = "ui")]
+pub enum Failure {
+    /// The device's cagents predates these saves, so nothing was sent.
+    Outdated,
+    Failed(String),
+}
+
+#[cfg(feature = "ui")]
+fn client() -> Result<crate::control::ControlClient, Failure> {
+    let client = super::editor_client().map_err(Failure::Failed)?;
+    if client.supports(Capability::DeviceFileReplace) {
+        Ok(client)
+    } else {
+        Err(Failure::Outdated)
+    }
+}
+
+#[cfg(feature = "ui")]
+fn request(client: &mut crate::control::ControlClient, request: Request) -> Result<Reply, Failure> {
+    client
+        .request_named_until(
+            request,
+            std::time::Instant::now() + crate::control::DEVICE_OPERATION_DEADLINE,
+        )
+        .map_err(|error| Failure::Failed(super::reader_message(error)))?
+        .ok_or(Failure::Outdated)
+}
+
+#[cfg(feature = "ui")]
+fn unexpected() -> Failure {
+    Failure::Failed("Unexpected device file reply".into())
+}
+
+/// Which version of `path` in `root` the selected device holds.
+#[cfg(feature = "ui")]
+pub fn request_look(root: PathBuf, path: PathBuf) -> Result<Looked, Failure> {
+    match request(&mut client()?, Request::Look { root, path })? {
+        Reply::Looked(looked) => Ok(looked),
+        Reply::Replaced(_) => Err(unexpected()),
+    }
+}
+
+/// Sends what `copy` holds to the selected device, over the version of
+/// `path` in `root` that is `expected`, while the copy still has the digest
+/// `sha256`. `sent` hears the bytes the device holds of how many.
+#[cfg(feature = "ui")]
+pub fn request_replace(
+    copy: &std::path::Path,
+    root: PathBuf,
+    path: PathBuf,
+    expected: Looked,
+    sha256: String,
+    sent: impl FnMut(u64, u64),
+) -> Result<Saved, Failure> {
+    // Asked before a large file is sent to a device that can't publish it.
+    drop(client()?);
+    let empty = std::fs::metadata(copy)
+        .map_err(|error| Failure::Failed(format!("Cannot read {}: {error}", copy.display())))?
+        .len()
+        == 0;
+    let staged = if empty {
+        None
+    } else {
+        Some(super::file_upload::send_saved(copy, sent).map_err(Failure::Failed)?)
+    };
+    // On a connection of its own: the transfer can outlast an idle one.
+    let replaced = request(
+        &mut client()?,
+        Request::Replace {
+            root,
+            path,
+            expected: expected.sha256,
+            revision: expected.revision,
+            staged,
+            sha256,
+        },
+    )?;
+    match replaced {
+        Reply::Replaced(saved) => Ok(saved),
+        Reply::Looked(_) => Err(unexpected()),
+    }
+}
+
+#[cfg(all(test, feature = "host"))]
+mod tests {
+    use super::*;
+    use crate::digest::sha256_hex;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    struct Device {
+        _directory: tempfile::TempDir,
+        root: PathBuf,
+        store: PathBuf,
+    }
+
+    impl Device {
+        fn holding(content: &[u8]) -> Self {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let root = directory.path().join("project");
+            let store = directory.path().join("store");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::create_dir(&store).unwrap();
+            std::fs::write(root.join("logo.png"), content).unwrap();
+            Self {
+                _directory: directory,
+                root,
+                store,
+            }
+        }
+
+        fn stage(&self, content: &[u8]) -> PathBuf {
+            let folder = self.store.join(uuid::Uuid::new_v4().simple().to_string());
+            std::fs::create_dir(&folder).unwrap();
+            let staged = folder.join("logo.png");
+            std::fs::write(&staged, content).unwrap();
+            staged
+        }
+
+        fn look(&self) -> Looked {
+            let Ok(Reply::Looked(looked)) = execute_in(
+                &self.store,
+                Request::Look {
+                    root: self.root.clone(),
+                    path: "logo.png".into(),
+                },
+            ) else {
+                panic!("the device names the version it holds");
+            };
+            looked
+        }
+
+        fn replace(
+            &self,
+            expected: Looked,
+            staged: Option<PathBuf>,
+            sha256: String,
+        ) -> Result<Saved, String> {
+            match execute_in(
+                &self.store,
+                Request::Replace {
+                    root: self.root.clone(),
+                    path: "logo.png".into(),
+                    expected: expected.sha256,
+                    revision: expected.revision,
+                    staged,
+                    sha256,
+                },
+            )? {
+                Reply::Replaced(saved) => Ok(saved),
+                Reply::Looked(_) => panic!("a save's reply"),
+            }
+        }
+
+        fn file(&self) -> PathBuf {
+            self.root.join("logo.png")
+        }
+
+        fn names(&self, folder: &Path) -> usize {
+            std::fs::read_dir(folder).unwrap().count()
+        }
+    }
+
+    #[test]
+    fn a_save_replaces_the_version_it_was_taken_from_and_keeps_its_mode() {
+        let device = Device::holding(b"\0old");
+        std::fs::set_permissions(device.file(), std::fs::Permissions::from_mode(0o640)).unwrap();
+        let before = device.look();
+        assert_eq!(before.sha256, sha256_hex(b"\0old"));
+        let staged = device.stage(b"\0new content");
+        let saved = device
+            .replace(before, Some(staged), sha256_hex(b"\0new content"))
+            .unwrap();
+        assert_eq!(std::fs::read(device.file()).unwrap(), b"\0new content");
+        let mode = std::fs::metadata(device.file())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640);
+        let after = device.look();
+        assert_eq!(saved.revision, Some(after.revision));
+        assert_eq!(device.names(&device.store), 0, "the upload is removed");
+        assert_eq!(device.names(&device.root), 1, "nothing is left beside it");
+
+        // A save of nothing needs no upload.
+        device.replace(after, None, sha256_hex(b"")).unwrap();
+        assert_eq!(std::fs::read(device.file()).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_file_changed_since_or_content_that_is_not_what_was_sent_is_refused() {
+        let device = Device::holding(b"\0old");
+        let before = device.look();
+        std::fs::write(device.root.join("theirs"), b"\0old").unwrap();
+        std::fs::rename(device.root.join("theirs"), device.file()).unwrap();
+        let refused = device
+            .replace(before, Some(device.stage(b"\0mine")), sha256_hex(b"\0mine"))
+            .unwrap_err();
+        assert!(refused.contains("file changed on the device"), "{refused}");
+
+        // A revision that matches doesn't excuse other content.
+        let mut wrong = device.look();
+        wrong.sha256 = sha256_hex(b"something else");
+        let refused = device
+            .replace(wrong, Some(device.stage(b"\0mine")), sha256_hex(b"\0mine"))
+            .unwrap_err();
+        assert!(refused.contains("file changed on the device"), "{refused}");
+
+        let refused = device
+            .replace(
+                device.look(),
+                Some(device.stage(b"\0saved again")),
+                sha256_hex(b"\0mine"),
+            )
+            .unwrap_err();
+        assert!(
+            refused.contains("copy changed while it was sent"),
+            "{refused}"
+        );
+
+        assert_eq!(std::fs::read(device.file()).unwrap(), b"\0old");
+        assert_eq!(device.names(&device.root), 1, "no temporary file stays");
+        assert_eq!(device.names(&device.store), 0, "a refused upload goes too");
+    }
+
+    /// Only a file the upload store itself keeps is taken, or removed.
+    #[test]
+    fn content_from_outside_the_upload_store_is_refused_and_left_alone() {
+        let device = Device::holding(b"\0old");
+        let outside = device.root.join("private");
+        std::fs::write(&outside, b"\0private").unwrap();
+        let through = device.stage(b"\0x").parent().unwrap().join("linked");
+        std::os::unix::fs::symlink(&outside, &through).unwrap();
+        for staged in [outside.clone(), through] {
+            let refused = device.replace(device.look(), Some(staged), sha256_hex(b"\0private"));
+            assert!(refused.is_err());
+            assert_eq!(std::fs::read(device.file()).unwrap(), b"\0old");
+        }
+        assert_eq!(std::fs::read(&outside).unwrap(), b"\0private");
+    }
+}

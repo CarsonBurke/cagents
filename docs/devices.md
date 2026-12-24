@@ -100,6 +100,10 @@ accounts.
 
 **Browse device files…** in the same menu browses remote directories, edits UTF-8 text files up to 512 KiB,
 and runs Git status, unstaged/staged diff, stage, unstage, and commit on the device.
+A file opened in this computer's app, whether text, an image, a document or
+anything larger, saves back to the device over the version it was opened from; a
+file changed there meanwhile asks which version to keep. A device on an older
+cagents takes back only UTF-8 text up to 512 KiB.
 It can also list worktrees, create a branch and worktree under `.worktrees/`, and
 remove a clean worktree without forcing deletion. Creation adds a clone-local
 `/.worktrees/` rule to Git's common `info/exclude` when needed, matching local

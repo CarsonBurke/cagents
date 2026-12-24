@@ -167,6 +167,39 @@ pub fn store_directory() -> Option<std::path::PathBuf> {
 /// [`store_directory`] outside tests, is touched. For a file no draft or
 /// message names, by whoever sent it.
 pub fn remove(store: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    use crate::fs_safety;
+    let (store, folder, held, name) = stored(store, path)?;
+    fs_safety::unlink_within(&held, name).map_err(std::io::Error::other)?;
+    fs_safety::remove_directory_within(&store, folder).map_err(std::io::Error::other)
+}
+
+/// Opens the file a daemon answered it keeps at `path` in `store`, refusing
+/// any other as [`remove`] does.
+#[cfg(feature = "host")]
+pub(super) fn open_stored(
+    store: &std::path::Path,
+    path: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
+    let (_, _, held, name) = stored(store, path)?;
+    let file =
+        crate::fs_safety::open_beneath(&held, name.as_ref()).map_err(std::io::Error::other)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+/// The store, and the name and descriptor of the folder of its own that a
+/// file kept at `path` in it has there, with the file's name.
+fn stored<'a>(
+    store: &std::path::Path,
+    path: &'a std::path::Path,
+) -> std::io::Result<(
+    crate::fs_safety::Root,
+    &'a std::ffi::OsStr,
+    crate::fs_safety::Root,
+    &'a std::ffi::OsStr,
+)> {
     use crate::fs_safety::{self, Root};
     let elsewhere = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
     let name = path.file_name().ok_or_else(elsewhere)?;
@@ -185,8 +218,7 @@ pub fn remove(store: &std::path::Path, path: &std::path::Path) -> std::io::Resul
     let store = Root::open(store)?;
     let held = fs_safety::open_directory_beneath(&store, folder.as_ref())
         .map_err(std::io::Error::other)?;
-    fs_safety::unlink_within(&held, name).map_err(std::io::Error::other)?;
-    fs_safety::remove_directory_within(&store, folder).map_err(std::io::Error::other)
+    Ok((store, folder, held, name))
 }
 
 /// The name the device stores a file under: the last component of what it
@@ -795,6 +827,34 @@ pub fn send_terminal(
         &|| cancellation.check(),
         cancellation,
     )
+}
+
+/// Sends what a copy of a device file holds, for the device to save over that
+/// file, and answers where its store keeps it. The device takes it as it does
+/// a file for a terminal.
+#[cfg(feature = "ui")]
+pub(super) fn send_saved(
+    path: &std::path::Path,
+    mut sent: impl FnMut(u64, u64),
+) -> Result<std::path::PathBuf, String> {
+    send_file(
+        path,
+        Rule::Terminal,
+        |received, total| {
+            sent(received, total);
+            Ok(())
+        },
+        &|| Ok(()),
+        None,
+    )
+    .map_err(|error| {
+        let (SendError::Refused(message) | SendError::Failed(message)) = error;
+        // The person saved a file rather than pasting one, and the notice
+        // offers to try again.
+        message
+            .strip_suffix(Rule::Terminal.retry())
+            .map_or(message.clone(), |message| message.trim_end().to_owned())
+    })
 }
 
 #[cfg(feature = "ui")]
