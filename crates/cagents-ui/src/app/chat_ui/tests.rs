@@ -34634,6 +34634,55 @@ fn an_agent_that_stopped_for_its_sign_in_resumes_in_its_pane() {
     );
 }
 
+/// An agent refuses a message for its sign-in before it saves it, so the
+/// conversation it resumes may not have it. The message is then back in the
+/// composer, once the conversation shows that it is missing.
+#[test]
+fn a_message_refused_for_its_sign_in_outlasts_the_resume() {
+    for saved in [false, true] {
+        let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
+        let said = |role, id: &str, words: &str| {
+            let mut item = presentation_text(id, words);
+            Arc::make_mut(&mut item).role = role;
+            item
+        };
+        let answered = vec![
+            said(chat::Role::User, "asked", "Check the tide tables."),
+            said(chat::Role::Assistant, "answer", "They are current."),
+        ];
+        let mut refused = answered.clone();
+        refused.push(said(chat::Role::User, "refused", "Then add the forecast"));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_earlier = false;
+            snapshot.items = refused.clone().into();
+            snapshot.error = Some(format!(
+                "{}: sign in to Antigravity from cagents, then try again.",
+                chat::ACP_SIGN_IN_PREFIX
+            ));
+            snapshot.exited = true;
+        });
+        drop(app.handle_chat_ui(Action::ResumeAfterSignIn(target)));
+        assert_eq!(chat_runtime(&app, card).composer.text().trim(), "");
+
+        let attempt = app.chat_ui.attempt(card).expect("the chat resumes");
+        let (resuming, session) = (attempt.target, attempt.session.clone());
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.items = if saved { refused } else { answered }.into();
+        snapshot.error = None;
+        snapshot.exited = false;
+        snapshot.ready = true;
+        let resumed = Arc::new(ClientHandle::fixture(session, snapshot));
+        answer_start(&mut app, resuming, Ok(resumed));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.composer.text().trim(),
+            if saved { "" } else { "Then add the forecast" }
+        );
+        assert_eq!(runtime.composer_note().is_some(), !saved);
+    }
+}
+
 /// A start that stops for any other reason keeps its plain report.
 #[test]
 fn a_draft_whose_start_fails_otherwise_offers_no_sign_in() {

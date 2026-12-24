@@ -1344,6 +1344,7 @@ impl Cagents {
                 {
                     return self.reattach_now(target.card, Instant::now());
                 }
+                self.keep_unanswered_over_restart(target.card);
                 // Attaching again to an actor whose provider exited would only
                 // bring back the same stopped snapshot. Its conversation is
                 // resumed instead; the card keeps its transcript and draft

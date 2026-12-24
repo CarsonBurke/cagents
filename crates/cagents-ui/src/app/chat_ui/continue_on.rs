@@ -576,6 +576,20 @@ impl Cagents {
             });
     }
 
+    /// Keeps what a refused sign-in left unanswered in `card`'s chat, which is
+    /// about to start again. An agent can refuse a message before it saves it,
+    /// and the conversation it then loads doesn't have it.
+    pub(super) fn keep_unanswered_over_restart(&mut self, card: CardId) {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return;
+        };
+        if runtime.auth_error().is_none() {
+            return;
+        }
+        let refused = Refused::of(runtime.session.launch.provider, &runtime.snapshot);
+        self.keep_refused(card, refused, String::new(), false);
+    }
+
     /// Keeps what `card`'s chat may have lost until it is back in the
     /// composer.
     fn keep_refused(&mut self, card: CardId, refused: Refused, note: String, lost: bool) {

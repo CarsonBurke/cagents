@@ -626,8 +626,9 @@ impl Runtime {
                         || self.session.native_continuity.is_retained_actor())))
     }
     /// Whether an ACP agent ended because its sign-in was refused. Its daemon
-    /// starts it again on the same conversation, or with its first message
-    /// where it never got as far as naming one.
+    /// starts it again on the same conversation, or on an empty one where it
+    /// never got as far as naming it. A message it refused may be in neither;
+    /// see `keep_unanswered_over_restart`.
     fn stopped_at_sign_in(&self) -> bool {
         let provider = self.session.launch.provider;
         provider.speaks_acp()
