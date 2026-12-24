@@ -1,5 +1,6 @@
 //! What a chat was last asked and what it last said, in a line each, for a
-//! list of agents that opens none of them.
+//! list of agents that opens none of them. This version draws no such list; the
+//! daemon still answers for a window from before its Agents page was removed.
 //!
 //! The words are the conversation's, so they are as private as it is: they
 //! are bounded where they are made, saved only beside the daemon's other

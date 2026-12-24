@@ -136,20 +136,6 @@ impl ControlClient {
         }
     }
 
-    /// Reads what each chat was last asked and last said, as far as it changed
-    /// since `since`; see [`crate::chat::latest`]. `Ok(None)` from a daemon
-    /// that keeps no such record.
-    pub fn chat_latest(
-        &mut self,
-        since: Option<crate::chat::latest::Mark>,
-    ) -> Result<Option<crate::chat::latest::Reply>, ControlError> {
-        Ok(self
-            .request_named(crate::terminal_ipc::named::ChatLatest(
-                crate::chat::latest::Request { since },
-            ))?
-            .and_then(|reply| reply.0))
-    }
-
     /// The commands agents run in the background, which stopping the daemon
     /// would end; see [`crate::chat::running_commands`]. Empty from a daemon
     /// that predates it.

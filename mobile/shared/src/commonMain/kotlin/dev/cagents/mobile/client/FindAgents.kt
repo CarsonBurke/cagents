@@ -6,7 +6,7 @@ import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface
 
-/** What an agent is doing, as the groups of the desktop's Agents page tell them apart, in its order. */
+/** What an agent is doing, those that need the person first. */
 enum class AgentState {
     NeedsYou,
     /** It stopped before its work was done, and the person hasn't cleared that. */
@@ -17,7 +17,7 @@ enum class AgentState {
 }
 
 /**
- * The agents the desktop's Agents page would list, by session. A plain
+ * What each agent is doing, by session. A plain
  * terminal isn't one. An agent another started is part of that one's work,
  * so it counts by itself only while it needs the person.
  */

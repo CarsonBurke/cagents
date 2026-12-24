@@ -6236,12 +6236,6 @@ fn unloaded_spawn_label_is_stable_across_opening_and_all_chrome_surfaces() {
         app.card_chrome[&pane.id].title, label,
         "tabs and overflow use shared chrome"
     );
-    let session = notification_ui::card_session(app.card_state(pane.id).unwrap()).unwrap();
-    assert_eq!(
-        app.agents_window().panes[&session].name.as_ref(),
-        Some(&label),
-        "the Agents view tells a helper from the agent it helps"
-    );
     drop(app.select_channel(destination));
     drop(app.focus_workspace_card(pane.id));
     drop(app.sync_window_title());

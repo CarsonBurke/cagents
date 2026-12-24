@@ -77,8 +77,6 @@ impl State {
 pub(super) enum LivePane {
     /// The Candidates list, and the open candidate's page.
     Candidates,
-    /// The Work pane's Agents view.
-    Agents,
 }
 
 /// A pane's next read, as a timer's identity: kept state, so an unrelated
@@ -98,7 +96,6 @@ fn deadline_stream(
         tokio::time::sleep_until(at).await;
         match pane {
             LivePane::Candidates => Message::CandidatesUi(crate::candidates_ui::Action::Tick),
-            LivePane::Agents => Message::AgentsUi(crate::agents_ui::Action::Due),
         }
     })
 }
@@ -124,8 +121,7 @@ impl Cagents {
         if self.candidates_enabled() {
             self.candidates_ui.owe();
         }
-        self.agents_ui.owe();
-        Task::batch([self.candidates_caught_up(), self.agents_caught_up()])
+        self.candidates_caught_up()
     }
 
     /// Owes every live pane a read once when `DaemonHealth` turns responsive
@@ -217,8 +213,7 @@ pub(super) mod tests {
                 Some(at + Duration::from_secs(1))
             ))
         );
-        assert_ne!(first, identities(deadline(LivePane::Agents, Some(at))));
-        assert!(identities(deadline(LivePane::Agents, None)).is_empty());
+        assert!(identities(deadline(LivePane::Candidates, None)).is_empty());
     }
 
     fn proof(id: &str) -> HostSessionProof {
@@ -247,17 +242,19 @@ pub(super) mod tests {
             .id;
         app.workspace.resize_viewport(1200.0);
         app.set_presence(card, Exposure::Visible, Residency::Hot);
-        app.agents_ui.reset();
         app.candidates_ui.reset();
         (app, card)
     }
 
-    fn empty_sessions() -> crate::agent_execution::directory::Sessions {
-        crate::agent_execution::directory::Sessions {
-            scope: crate::agent_execution::directory::Scope::All,
-            caller: None,
-            sessions: Vec::new(),
-        }
+    fn reading(app: &Cagents) -> bool {
+        app.candidates_ui.reading_ticket().is_some()
+    }
+
+    /// Answers the read in flight: nothing changed, or why it failed.
+    fn answer(app: &mut Cagents, result: Result<(), &str>) {
+        let ticket = app.candidates_ui.reading_ticket().expect("a read");
+        let result = result.map(|()| None).map_err(str::to_owned);
+        drop(app.update_candidates_ui(crate::candidates_ui::Action::Listed(ticket, result)));
     }
 
     /// Reconnect loops without a disconnect do not break backoff, and a
@@ -266,40 +263,32 @@ pub(super) mod tests {
     #[test]
     fn rebind_and_health_recovery_trigger_one_catchup_read_and_preserve_backoff() {
         for health_first in [true, false] {
-            let (mut app, _card) = open_work_on(crate::work_ui::Layout::Agents);
+            let (mut app, _card) = open_work_on(crate::work_ui::Layout::Candidates);
             // Initial bind on startup does not owe a read.
             drop(app.update_notifications(notification_ui::Action::HostBound(proof("h1"))));
-            assert!(!app.agents_ui.reading());
-            assert!(!app.agents_ui.owed());
+            assert!(!reading(&app));
             assert!(!app.candidates_ui.list_owed());
 
-            // Put Agents into failure backoff.
-            let ticket = app.agents_ui.begin_fetch().unwrap();
-            drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
-                ticket,
-                result: Err("database is locked".into()),
-            }));
-            assert!(!app.agents_ui.reading());
+            // Put Candidates into failure backoff.
+            drop(app.candidates_shown());
+            answer(&mut app, Err("database is locked"));
+            assert!(!reading(&app));
 
             // A repeated HostBound without an intervening disconnect must not
             // defeat backoff.
             drop(app.update_notifications(notification_ui::Action::HostBound(proof("h1"))));
-            assert!(!app.agents_ui.reading());
-            assert!(!app.agents_ui.owed());
+            assert!(!reading(&app));
+            assert!(!app.candidates_ui.list_owed());
 
             // Standalone notification watch drop -> first HostBound owes once.
             drop(app.update_notifications(notification_ui::Action::HostDisconnected));
             drop(app.update_notifications(notification_ui::Action::HostBound(proof("h2"))));
-            assert!(app.agents_ui.reading(), "rebind catches Agents up");
+            assert!(reading(&app), "rebind catches Candidates up");
             assert!(
-                !app.agents_ui.owed(),
+                !app.candidates_ui.list_owed(),
                 "debt consumed by the started read rather than lingering"
             );
-            let ticket = app.agents_ui.reading_ticket().unwrap();
-            drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
-                ticket,
-                result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 1))),
-            }));
+            answer(&mut app, Ok(()));
 
             // Ordinary outage: both DaemonHealth(Unreachable) and HostDisconnected,
             // then DaemonHealth(Responsive) and HostBound in either order.
@@ -314,30 +303,26 @@ pub(super) mod tests {
                 drop(app.update(Message::DaemonHealth(
                     crate::daemon_health::State::Responsive,
                 )));
-                assert!(app.agents_ui.reading());
-                assert!(!app.agents_ui.owed());
+                assert!(reading(&app));
+                assert!(!app.candidates_ui.list_owed());
                 drop(app.update_notifications(notification_ui::Action::HostBound(proof("h3"))));
             } else {
                 drop(app.update_notifications(notification_ui::Action::HostBound(proof("h3"))));
-                assert!(app.agents_ui.reading());
-                assert!(!app.agents_ui.owed());
+                assert!(reading(&app));
+                assert!(!app.candidates_ui.list_owed());
                 drop(app.update(Message::DaemonHealth(
                     crate::daemon_health::State::Responsive,
                 )));
             }
             assert!(
-                app.agents_ui.reading(),
+                reading(&app),
                 "first recovery signal started the catch-up read"
             );
             assert!(
-                !app.agents_ui.owed(),
+                !app.candidates_ui.list_owed(),
                 "second recovery signal must not queue a duplicate follow-up read (health_first={health_first})"
             );
-            let ticket = app.agents_ui.reading_ticket().unwrap();
-            drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
-                ticket,
-                result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 2))),
-            }));
+            answer(&mut app, Ok(()));
 
             // A subsequent standalone disconnect/rebind immediately after
             // recovery (including when HostBound preceded Responsive) must
@@ -345,25 +330,18 @@ pub(super) mod tests {
             drop(app.update_notifications(notification_ui::Action::HostDisconnected));
             drop(app.update_notifications(notification_ui::Action::HostBound(proof("h4"))));
             assert!(
-                app.agents_ui.reading(),
-                "fresh disconnect/rebind after recovery must still catch Agents up (health_first={health_first})"
+                reading(&app),
+                "fresh disconnect/rebind after recovery must still catch Candidates up (health_first={health_first})"
             );
-            let ticket = app.agents_ui.reading_ticket().unwrap();
-            drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
-                ticket,
-                result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 3))),
-            }));
+            answer(&mut app, Ok(()));
         }
 
         // Lagged HostDisconnected arriving AFTER DaemonHealth(Responsive)
         // must also not queue a duplicate read on the subsequent HostBound.
-        let (mut app, _card) = open_work_on(crate::work_ui::Layout::Agents);
+        let (mut app, _card) = open_work_on(crate::work_ui::Layout::Candidates);
         drop(app.update_notifications(notification_ui::Action::HostBound(proof("h1"))));
-        let ticket = app.agents_ui.begin_fetch().unwrap();
-        drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
-            ticket,
-            result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 10))),
-        }));
+        drop(app.candidates_shown());
+        answer(&mut app, Ok(()));
         drop(app.update(Message::DaemonHealth(
             crate::daemon_health::State::Unreachable {
                 since: std::time::SystemTime::UNIX_EPOCH,
@@ -372,19 +350,15 @@ pub(super) mod tests {
         drop(app.update(Message::DaemonHealth(
             crate::daemon_health::State::Responsive,
         )));
-        assert!(app.agents_ui.reading());
-        assert!(!app.agents_ui.owed());
+        assert!(reading(&app));
+        assert!(!app.candidates_ui.list_owed());
         drop(app.update_notifications(notification_ui::Action::HostDisconnected));
         drop(app.update_notifications(notification_ui::Action::HostBound(proof("h2"))));
         assert!(
-            !app.agents_ui.owed(),
+            !app.candidates_ui.list_owed(),
             "lagged disconnect/rebind for the same outage must not queue a duplicate read"
         );
-        let ticket = app.agents_ui.reading_ticket().unwrap();
-        drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
-            ticket,
-            result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 4))),
-        }));
+        answer(&mut app, Ok(()));
 
         // Transient Unresponsive -> Responsive where the watch stream never
         // drops: once the lagged-disconnect window elapses, a later real
@@ -398,19 +372,15 @@ pub(super) mod tests {
         drop(app.update(Message::DaemonHealth(
             crate::daemon_health::State::Responsive,
         )));
-        assert!(app.agents_ui.reading());
-        let ticket = app.agents_ui.reading_ticket().unwrap();
-        drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
-            ticket,
-            result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 5))),
-        }));
+        assert!(reading(&app));
+        answer(&mut app, Ok(()));
         app.live_panes
             .age(LAGGED_DISCONNECT_WINDOW + Duration::from_secs(1));
         drop(app.update_notifications(notification_ui::Action::HostDisconnected));
         drop(app.update_notifications(notification_ui::Action::HostBound(proof("h3"))));
         assert!(
-            app.agents_ui.reading(),
-            "later disconnect after absorption window must catch Agents up"
+            reading(&app),
+            "later disconnect after absorption window must catch Candidates up"
         );
     }
 
@@ -418,7 +388,7 @@ pub(super) mod tests {
     /// flips while Work is open, and stops once Work closes.
     #[test]
     fn wake_subscription_survives_visibility_flips_while_work_is_open() {
-        let (mut app, card) = open_work_on(crate::work_ui::Layout::Agents);
+        let (mut app, card) = open_work_on(crate::work_ui::Layout::Candidates);
         assert!(
             !identities(app.computer_wake_subscription()).is_empty(),
             "wake subscription runs while Work is open"
@@ -438,12 +408,12 @@ pub(super) mod tests {
         )));
         assert!(!identities(app.computer_wake_subscription()).is_empty());
 
-        // Closing Work resets Agents and stops the wake subscription.
+        // Closing Work resets Candidates and stops the wake subscription.
         app.teardown_removed_card(card);
         std::sync::Arc::make_mut(&mut app.durable)
             .cards
             .retain(|c| c.id != card);
-        assert!(app.agents_ui.due_at().is_none());
+        assert!(app.candidates_ui.list_due_at().is_none());
         assert!(identities(app.computer_wake_subscription()).is_empty());
 
         // Outage recovery while no Work pane is open must not owe reads or
@@ -456,46 +426,42 @@ pub(super) mod tests {
         drop(app.update(Message::DaemonHealth(
             crate::daemon_health::State::Responsive,
         )));
-        assert!(!app.agents_ui.owed());
+        assert!(!app.candidates_ui.list_owed());
         assert!(identities(app.computer_wake_subscription()).is_empty());
     }
 
-    /// Agents visibility gates its timer and reads; returning to view catches
+    /// Candidates visibility gates its timer and reads; returning to view catches
     /// up only when due, ComputerWoke catches up through backoff, and the
     /// deadline timer re-arms when reads start, finish, or abandon.
     #[test]
-    fn agents_visibility_catchup_and_deadline_rearming() {
-        let (mut app, card) = open_work_on(crate::work_ui::Layout::Agents);
-        assert!(app.agents_watched());
-        assert!(identities(app.agents_subscription()).is_empty());
+    fn candidates_visibility_catchup_and_deadline_rearming() {
+        let (mut app, card) = open_work_on(crate::work_ui::Layout::Candidates);
+        assert!(app.candidates_watched());
+        assert!(identities(app.candidates_subscription()).is_empty());
 
         // Starting a read arms the deadline timer to `ABANDON_AFTER`.
-        drop(app.agents_shown());
-        assert!(app.agents_ui.reading());
-        let in_flight_id = identities(app.agents_subscription());
+        drop(app.candidates_shown());
+        assert!(reading(&app));
+        let in_flight_id = identities(app.candidates_subscription());
         assert_eq!(in_flight_id.len(), 1);
         // Unrelated checks keep the exact same recipe identity.
-        assert_eq!(identities(app.agents_subscription()), in_flight_id);
+        assert_eq!(identities(app.candidates_subscription()), in_flight_id);
 
-        // Finishing the read moves the deadline to `CADENCE` (new identity).
-        let ticket = app.agents_ui.reading_ticket().unwrap();
-        drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
-            ticket,
-            result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 100))),
-        }));
-        let settled_id = identities(app.agents_subscription());
+        // Finishing the read moves the deadline to its cadence (new identity).
+        answer(&mut app, Ok(()));
+        let settled_id = identities(app.candidates_subscription());
         assert_eq!(settled_id.len(), 1);
         assert_ne!(settled_id, in_flight_id);
 
         // Focus loss, occlusion, offscreen, or switching Work layout hides the
         // subscription and prevents reads.
         app.refresh_ui.focused = false;
-        assert!(!app.agents_watched());
-        assert!(identities(app.agents_subscription()).is_empty());
+        assert!(!app.candidates_watched());
+        assert!(identities(app.candidates_subscription()).is_empty());
         app.refresh_ui.focused = true;
 
         app.refresh_ui.occluded = Some(true);
-        assert!(!app.agents_watched());
+        assert!(!app.candidates_watched());
         app.refresh_ui.occluded = None;
 
         // Moving Work offscreen (by opening enough panes to exceed the
@@ -511,51 +477,40 @@ pub(super) mod tests {
         drop(app.reconcile_slots());
         app.workspace.resize_viewport(600.0);
         app.workspace.native_scroll(5000.0, 600.0);
-        assert!(!app.agents_watched());
-        assert!(identities(app.agents_subscription()).is_empty());
+        assert!(!app.candidates_watched());
+        assert!(identities(app.candidates_subscription()).is_empty());
         app.workspace.native_scroll(0.0, 600.0);
-        assert!(app.agents_watched());
+        assert!(app.candidates_watched());
 
         drop(app.update_work_ui(crate::work_ui::Action::Layout(
             crate::work_ui::Layout::Board,
         )));
-        assert!(!app.agents_watched());
+        assert!(!app.candidates_watched());
         drop(app.update_work_ui(crate::work_ui::Action::Layout(
-            crate::work_ui::Layout::Agents,
+            crate::work_ui::Layout::Candidates,
         )));
-        assert!(app.agents_watched());
-        assert!(
-            app.agents_ui.reading(),
-            "returning to Agents reads immediately"
-        );
-        let ticket = app.agents_ui.reading_ticket().unwrap();
-        drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
-            ticket,
-            result: Ok(Box::new(crate::agents_ui::Read::of(empty_sessions(), 101))),
-        }));
+        assert!(app.candidates_watched());
+        assert!(reading(&app), "returning to Candidates reads immediately");
+        answer(&mut app, Ok(()));
 
-        // Catch-up does nothing while fresh, and reads once CADENCE elapses.
-        drop(app.agents_caught_up());
-        assert!(!app.agents_ui.reading());
-        app.agents_ui.age(Duration::from_secs(30));
-        drop(app.agents_caught_up());
-        assert!(app.agents_ui.reading());
+        // Catch-up does nothing while fresh, and reads once its cadence elapses.
+        drop(app.candidates_caught_up());
+        assert!(!reading(&app));
+        app.candidates_ui.age_list(Duration::from_secs(30));
+        drop(app.candidates_caught_up());
+        assert!(reading(&app));
 
         // Failure enters backoff; ComputerWoke overrides backoff immediately.
-        let ticket = app.agents_ui.reading_ticket().unwrap();
-        drop(app.update_agents_ui(crate::agents_ui::Action::Loaded {
-            ticket,
-            result: Err("database is locked".into()),
-        }));
-        let failed_id = identities(app.agents_subscription());
+        answer(&mut app, Err("database is locked"));
+        let failed_id = identities(app.candidates_subscription());
         assert_ne!(failed_id, settled_id);
         drop(app.computer_woke(Duration::from_secs(60)));
-        assert!(app.agents_ui.reading(), "ComputerWoke catches Agents up");
+        assert!(reading(&app), "ComputerWoke catches Candidates up");
 
-        // Closing Work resets Agents state completely.
+        // Closing Work resets Candidates state completely.
         app.teardown_removed_card(card);
-        assert!(!app.agents_ui.reading());
-        assert!(app.agents_ui.due_at().is_none());
+        assert!(!reading(&app));
+        assert!(app.candidates_ui.list_due_at().is_none());
     }
 
     /// Candidates deadline chooses `min(list_due_at, page_due_at)` and re-arms

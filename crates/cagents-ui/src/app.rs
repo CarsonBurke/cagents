@@ -1,6 +1,5 @@
 mod account_ui;
 mod agent_ui;
-mod agents_pane;
 mod automation_approval;
 mod automation_pane;
 mod automation_ui;
@@ -584,7 +583,6 @@ pub struct Cagents {
     /// Whether this window opens again by itself once closed, with what it
     /// saved: see [`instance::window_comes_back`].
     window_comes_back: bool,
-    agents_ui: crate::agents_ui::State,
     automation_approval: automation_approval::State,
     chrome_ui: chrome_ui::State,
     pull_request_inspector: pull_request_ui::State,
@@ -1690,7 +1688,6 @@ impl Application for Cagents {
             worktrees_ui: crate::worktrees_ui::State::default(),
             candidates_ui: crate::candidates_ui::State::default(),
             window_comes_back: instance::window_comes_back(),
-            agents_ui: crate::agents_ui::State::default(),
             automation_approval: automation_approval::State::default(),
             chrome_ui: chrome_ui::State::default()
                 .with_user_titles(
@@ -1980,7 +1977,6 @@ impl Application for Cagents {
             part!("prompt answering", self.prompt_answering_subscription()),
             part!("work", self.work_subscription()),
             part!("candidates", self.candidates_subscription()),
-            part!("agents", self.agents_subscription()),
             part!("device copies", self.device_copy_subscription()),
             part!(
                 "chat pull request",

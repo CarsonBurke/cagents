@@ -965,16 +965,6 @@ impl Cagents {
         {
             return (self.update_candidates_ui(action), Projection::Full);
         }
-        // So do the agents, and typing searches them.
-        if !captured
-            && let Some(card) = self.workspace.focused()
-            && !self.pane_content_inputs_blocked(card)
-            && matches!(self.cards.get(&card), Some(CardRuntime::Work))
-            && self.work_ui.shows_agents()
-            && let Some(action) = self.agents_ui.key(&event)
-        {
-            return (self.update_agents_ui(action), Projection::Full);
-        }
         if is_save_press(&event)
             && let Some(card) = self.workspace.focused()
             && !self.pane_content_inputs_blocked(card)
