@@ -165,6 +165,9 @@ fn a_lock_that_a_process_may_hold_stays() {
     git(&other, &["init", "-q"]);
     fixture.process(7, "git", &other);
     fixture.process(8, "fish", &fixture.root);
+    // Neither works in a repository of its own accord.
+    fixture.process(9, "gitui", Path::new("/"));
+    fixture.process(10, "git-credential-", Path::new("/"));
     assert_eq!(fixture.clear(), Outcome::Removed(vec![lock]));
 }
 
@@ -202,4 +205,26 @@ fn a_lock_another_daemon_is_removing_is_left_to_it() {
     // SAFETY: the descriptor is open for the whole call.
     assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_UN) }, 0);
     assert_eq!(fixture.clear(), Outcome::Removed(vec![lock]));
+}
+
+#[test]
+fn a_repository_whose_locks_were_kept_is_looked_at_again() {
+    let fixture = Fixture::new();
+    let held = Held::default();
+    let known = |held: &Held| held.0.lock().unwrap().contains_key(&fixture.root);
+    held.clear(&fixture.root, false);
+    assert!(!known(&held), "only a first look finds locks to keep");
+    let long_ago = Instant::now().checked_sub(AGAIN).unwrap();
+    held.0
+        .lock()
+        .unwrap()
+        .insert(fixture.root.clone(), long_ago);
+    held.clear(&fixture.root, false);
+    assert!(!known(&held), "nothing is left to come back for");
+    held.0
+        .lock()
+        .unwrap()
+        .insert(fixture.root.clone(), Instant::now());
+    held.clear(&fixture.root, false);
+    assert!(known(&held), "not again so soon");
 }

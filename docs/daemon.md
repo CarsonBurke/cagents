@@ -790,7 +790,7 @@ A computer that loses power while Git writes leaves Git's lock file behind, such
 as `.git/index.lock` or `.git/config.lock`, and Git then refuses to commit, fetch
 or push with "File exists". On Linux, the daemon removes such a lock when it first
 reads a project, if the lock was made before the computer last started, is on a
-local disk, and no running process may hold it. The daemon's log names each one. If
+local disk, and no running process may hold it; if one does, it looks again later. The daemon's log names each one. If
 other computers use the repository over the network, one of them may still hold a
 lock that the daemon removes.
 The file that was being written keeps its last whole contents. cagents leaves any

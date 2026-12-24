@@ -250,7 +250,7 @@ fn holder(processes: &Path, common: &Path, locks: &[PathBuf]) -> io::Result<Opti
         let Ok(name) = fs::read(process.join("comm")) else {
             continue;
         };
-        if name.starts_with(b"git") {
+        if is_git(&name) {
             match fs::read_link(process.join("cwd")) {
                 Ok(directory) if !works_elsewhere(&directory, common) => return Ok(Some(pid)),
                 Ok(_) => {}
@@ -270,6 +270,14 @@ fn holder(processes: &Path, common: &Path, locks: &[PathBuf]) -> io::Result<Opti
         }
     }
     Ok(None)
+}
+
+/// Whether a process of this name is Git, and not one of the many programs
+/// named after it. A password helper stays for hours and touches no
+/// repository; the system cuts its name to 15 bytes.
+fn is_git(name: &[u8]) -> bool {
+    let name = name.trim_ascii_end();
+    name == b"git" || name.starts_with(b"git-") && !name.starts_with(b"git-credential-")
 }
 
 /// Whether a Git command in `directory` works in another repository than the
