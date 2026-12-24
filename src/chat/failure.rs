@@ -407,6 +407,19 @@ fn stated_reason(lines: &[String]) -> Option<String> {
     })
 }
 
+/// Whether an agent's command line didn't know something it was started with:
+/// what cagents passes, when the agent is too old, or an option of the
+/// person's own.
+fn refuses_an_argument(line: &str) -> bool {
+    [
+        "error: unknown option",
+        "error: unexpected argument",
+        "error: unrecognized subcommand",
+    ]
+    .iter()
+    .any(|refusal| line.starts_with(refusal))
+}
+
 /// What a runtime exit report says happened to the provider, in words, with
 /// the reason it gave last, if it gave one. The signal itself stays in the
 /// details.
@@ -666,7 +679,11 @@ impl<'a> Failure<'a> {
                 exit_summary(program, &signal, &last_words),
                 // The stopped chat's controls offer what fits, Resume or Try
                 // again, and the notice's details hold what it reported.
-                "",
+                if last_words.iter().any(|line| refuses_an_argument(line)) {
+                    "It may be too old for cagents. Update it, then try again."
+                } else {
+                    ""
+                },
             ),
             (FailureKind::Unresponsive, _) => (
                 if timed_out == Some(true) {
@@ -2293,6 +2310,25 @@ mod tests {
             )
             .ends_with('.')
         );
+    }
+
+    #[test]
+    fn an_agent_that_refuses_an_argument_may_need_an_update() {
+        for (printed, dated) in [
+            ("error: unknown option '--thinking-display'", true),
+            (
+                "error: unexpected argument '--listen' found\n\nUsage: codex [OPTIONS]",
+                true,
+            ),
+            ("error: unrecognized subcommand 'app-server'", true),
+            ("error: no such model", false),
+        ] {
+            let report = format!("{PROVIDER_EXITED}exit status: 2{PRINTED_ERRORS}{printed}");
+            let failure = Failure::parse(Provider::Codex, &report).unwrap();
+            assert_eq!(failure.kind, FailureKind::Exited, "{report}");
+            assert_eq!(failure.action.contains("Update it"), dated, "{report}");
+            assert!(dated || failure.action.is_empty(), "{report}");
+        }
     }
 
     /// What the connection said as the agent ended isn't why it ended, and
