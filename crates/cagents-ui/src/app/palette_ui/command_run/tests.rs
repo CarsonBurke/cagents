@@ -167,40 +167,74 @@ fn slash_lists_saved_commands_and_the_ways_to_make_them() {
     assert_eq!(app.palette.query.as_deref(), Some("/"));
 }
 
-/// A list that couldn't be loaded says so and leads with loading it again,
-/// which keeps the palette open.
+/// "Load commands again" is offered under `/` alone, whatever is typed, and
+/// its coming and going never leaves Enter without a result to run.
 #[test]
 fn commands_that_failed_to_load_are_loaded_again_from_the_palette() {
     use crate::command_ui::Catalog;
 
-    let mut app = app_with(Vec::new());
-    let _ = app.update_palette(super::super::Action::OpenCommands);
-    let offered = |app: &Cagents| {
-        app.palette_entries()
-            .iter()
-            .any(|(label, _, _)| label == "Load commands again")
+    const AGAIN: &str = "Load commands again";
+    let labels = |app: &Cagents| -> Vec<String> {
+        app.palette
+            .results()
+            .map(|entry| entry.label.clone())
+            .collect()
     };
-    assert!(!offered(&app));
+    let highlighted = |app: &Cagents| {
+        app.selected_palette_index()
+            .map(|index| labels(app)[index].clone())
+    };
+    let read = |app: &mut Cagents, result| {
+        let _ = app.update_commands(crate::app::command_ui::Action::Read(Arc::new(result)));
+    };
+    let failure = || Err("The background service stopped".to_owned());
+    let tidy = || Ok(vec![summary("Tidy up", Accepts::Nothing, None)]);
+
+    // A read that fails while the palette is open moves no highlight.
+    let mut app = app_with(Vec::new());
+    app.commands.catalog = Catalog::Reading;
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    let first = highlighted(&app);
+    assert!(first.is_some());
+    assert!(!labels(&app).contains(&AGAIN.to_owned()));
+    read(&mut app, failure());
+    assert_eq!(highlighted(&app), first);
+    assert_eq!(labels(&app).last().map(String::as_str), Some(AGAIN));
+
+    // Opened again, it reads by itself; the highlight outlives the row.
+    let _ = app.update_palette(super::super::Action::Close);
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    let first = highlighted(&app);
+    assert!(first.is_some());
+    read(&mut app, tidy());
+    assert_eq!(highlighted(&app), first);
+    assert!(!labels(&app).contains(&AGAIN.to_owned()));
+
+    // Not among the results of everything.
+    app.commands.rows.clear();
     app.commands.catalog = Catalog::Failed("The background service stopped".into());
-    app.refresh_palette();
-    assert!(offered(&app));
+    let _ = app.update_palette(super::super::Action::Open);
+    assert!(!labels(&app).contains(&AGAIN.to_owned()));
 
-    let _ = app.update_palette(super::super::Action::Run(MessageBox(Box::new(
-        Message::Palette(super::super::Action::SavedCommand(Action::LoadAgain)),
-    ))));
-    assert_eq!(app.palette.query.as_deref(), Some("/"));
+    // Typed for by name, the command is what Enter runs once it is loaded.
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    app.commands.reading = false;
+    let _ = app.update_palette(super::super::Action::Query("/tidy".into()));
+    assert_eq!(labels(&app), [AGAIN]);
+    let _ = app.update_palette(super::super::Action::Submit);
+    assert_eq!(app.palette.query.as_deref(), Some("/tidy"));
     assert_eq!(app.commands.catalog, Catalog::Reading);
-    assert!(!offered(&app), "one read at a time");
+    assert!(labels(&app).is_empty());
+    let _ = app.update_palette(super::super::Action::Submit);
+    assert!(app.palette.refusal.is_none(), "Enter waits for the read");
 
-    let _ = app.update_commands(crate::app::command_ui::Action::Read(Arc::new(Ok(vec![
-        summary("Tidy up", Accepts::Nothing, None),
-    ]))));
-    assert!(!offered(&app));
-    assert!(
-        app.palette_entries()
-            .iter()
-            .any(|(label, _, _)| label == "Tidy up")
-    );
+    // Failed again, Enter tries again.
+    app.commands.stale = false;
+    read(&mut app, failure());
+    assert_eq!(highlighted(&app).as_deref(), Some(AGAIN));
+    let _ = app.update_palette(super::super::Action::Submit);
+    read(&mut app, tidy());
+    assert_eq!(highlighted(&app).as_deref(), Some("Tidy up"));
 }
 
 /// With no project to run in, the refusal leads to opening one.

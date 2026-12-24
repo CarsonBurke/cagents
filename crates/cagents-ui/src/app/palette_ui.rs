@@ -1128,6 +1128,13 @@ impl Cagents {
                     .find(|(_, _, message)| selected.matches(message));
                 match entry {
                     Some((_, _, message)) => self.run_palette_command(message),
+                    // Already loading them: the first is highlighted once
+                    // they are here.
+                    None if *selected == EntryIdentity::LoadCommandsAgain
+                        && self.commands.reading =>
+                    {
+                        Task::none()
+                    }
                     None => self.unavailable_palette_result(),
                 }
             }
@@ -1902,6 +1909,17 @@ impl Cagents {
         self.filter_palette();
     }
 
+    /// Shows the saved commands just read. "Load commands again" goes with
+    /// the failure it answered, so its highlight passes to the first result.
+    pub(super) fn show_read_commands(&mut self) {
+        self.refresh_palette();
+        if self.palette.selected == Some(EntryIdentity::LoadCommandsAgain)
+            && self.selected_palette_index().is_none()
+        {
+            self.capture_first_palette_entry();
+        }
+    }
+
     /// Matches the results already built against the query.
     fn filter_palette(&mut self) {
         let matches = self.palette_matches(&self.palette.entries);
@@ -1973,6 +1991,9 @@ impl Cagents {
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
+                if entry.identity == Some(EntryIdentity::LoadCommandsAgain) {
+                    return None;
+                }
                 if category.is_some_and(|category| entry.category != category) {
                     return None;
                 }
@@ -2000,7 +2021,17 @@ impl Cagents {
             })
             .collect();
         scored.sort_by_key(|(key, _)| *key);
-        scored.into_iter().map(|(_, index)| index).collect()
+        let mut matches: Vec<_> = scored.into_iter().map(|(_, index)| index).collect();
+        // The way out of a list that failed to load stays below the commands
+        // whatever is typed: nothing typed can match what isn't there.
+        if category == Some('/') {
+            matches.extend(
+                entries
+                    .iter()
+                    .position(|entry| entry.identity == Some(EntryIdentity::LoadCommandsAgain)),
+            );
+        }
+        matches
     }
 
     fn palette_detail<'a>(&self, detail: &'a Detail) -> Cow<'a, str> {
@@ -2384,13 +2415,6 @@ impl Cagents {
             "Every worktree and branch in progress".into(),
             Message::Sidebar(SidebarAction::OpenWork),
         ));
-        if matches!(self.commands.catalog, crate::command_ui::Catalog::Failed(_)) {
-            entries.push((
-                "Load commands again".into(),
-                String::new().into(),
-                Message::Palette(Action::SavedCommand(command_run::Action::LoadAgain)),
-            ));
-        }
         let context = self.command_context();
         entries.extend(self.commands.rows.iter().map(|command| {
             (
@@ -2411,6 +2435,13 @@ impl Cagents {
             "Edit, remove and approve commands".into(),
             Message::Palette(Action::SavedCommand(command_run::Action::Manage)),
         ));
+        if matches!(self.commands.catalog, crate::command_ui::Catalog::Failed(_)) {
+            entries.push((
+                "Load commands again".into(),
+                String::new().into(),
+                Message::Palette(Action::SavedCommand(command_run::Action::LoadAgain)),
+            ));
+        }
         entries.extend(self.palette_pane_entries(live_status));
         if let Some(card) = self.workspace.focused() {
             entries.extend(self.pane_move_palette_entries(card));
