@@ -299,7 +299,8 @@ pub(super) fn inherited_worktree_lease(lease: &fs::File) -> Result<i32, Reposito
     Ok(lease.as_raw_fd())
 }
 
-/// Git lock files are evidence, never debris this service is entitled to remove.
+/// Git lock files are evidence, never debris this service is entitled to
+/// remove. The daemon removes those from before the computer started.
 fn git_locks_present(common: &Path) -> io::Result<bool> {
     pub(super) fn walk(path: &Path, depth: usize) -> io::Result<bool> {
         if depth > 64 {
