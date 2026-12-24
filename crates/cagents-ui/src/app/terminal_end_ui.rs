@@ -394,6 +394,10 @@ pub(super) struct EndedTerminalFooterProps {
     pub(super) ended_time: Option<EndedTimeCaption>,
     pub(super) output_intent: Option<OutputIntent>,
     pub(super) actions: Option<EndedTerminalActionsProps>,
+    /// Something the program started still runs.
+    pub(super) left_running: bool,
+    /// Whether closing the pane asks before stopping that.
+    pub(super) close_asks: bool,
 }
 
 pub(super) fn ended_terminal_footer_view<'a>(
@@ -467,6 +471,15 @@ pub(super) fn ended_terminal_footer_view<'a>(
         .align_y(Alignment::Center)
         .into(),
     ];
+    if props.left_running {
+        rows.push(
+            design::caption(format!(
+                "Something it started is still running. {}",
+                closing_stops(props.close_asks)
+            ))
+            .into(),
+        );
+    }
     // The pane's own controls draw the same named diagnostics; drawn
     // twice in one tree, their state would be shared between both.
     if let Some(action_props) = &props.actions {
@@ -476,7 +489,55 @@ pub(super) fn ended_terminal_footer_view<'a>(
         ));
     }
 
-    widget::container(widget::column::with_children(rows).spacing(space::S))
+    footer_surface(widget::column::with_children(rows).spacing(space::S).into())
+}
+
+/// What closing the pane does to what the program left running.
+fn closing_stops(asks: bool) -> &'static str {
+    if asks {
+        "Closing the pane asks before stopping it."
+    } else {
+        "Closing the pane stops it."
+    }
+}
+
+/// `fish ended. Something it started is still running.`
+pub(super) fn left_running_headline(session: &TerminalSession) -> String {
+    format!(
+        "{} ended. Something it started is still running.",
+        terminal_process_name(session)
+    )
+}
+
+/// The footer of a terminal whose program finished before what it started. It
+/// wraps in a narrow pane, as its second sentence is the news.
+pub(super) fn left_running_footer_view<'a>(
+    headline: String,
+    close_asks: bool,
+) -> Element<'a, Message> {
+    footer_surface(
+        widget::row::with_children(vec![
+            crate::ui_controls::badge("ended".to_owned(), TerminalOutcome::Unknown.tone()),
+            widget::column::with_children(vec![
+                design::heading(headline).width(Length::Fill).into(),
+                design::caption(format!(
+                    "You can restart here once it ends. {}",
+                    closing_stops(close_asks)
+                ))
+                .into(),
+            ])
+            .spacing(space::XXS)
+            .width(Length::Fill)
+            .into(),
+        ])
+        .spacing(space::M)
+        .align_y(Alignment::Center)
+        .into(),
+    )
+}
+
+fn footer_surface(content: Element<'_, Message>) -> Element<'_, Message> {
+    widget::container(content)
         .padding([space::S, space::L])
         .width(Length::Fill)
         // A narrow card gives the summary up first, then clips the actions
@@ -725,6 +786,8 @@ impl Cagents {
             ended_time,
             output_intent,
             actions,
+            left_running: self.program_left_something_running(card),
+            close_asks: self.asks(super::terminal_close::QUESTION),
         }
     }
 

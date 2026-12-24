@@ -122,6 +122,12 @@ pub(super) struct TerminalContentProps {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum TerminalFooterProps {
     Ended(Box<terminal_end_ui::EndedTerminalFooterProps>),
+    /// The program ended and something it started still runs: the sentence
+    /// saying so, and whether closing the pane asks before stopping that.
+    LeftRunning {
+        headline: String,
+        close_asks: bool,
+    },
     /// Preformatted local timestamp caption (`"Last scheduled run at …"`) so
     /// the pure builder never reads `TimeZone::system()`.
     LastScheduled(String),
@@ -216,6 +222,7 @@ pub(super) fn build_terminal_content(
                 Message::TerminalTransfer(terminal_transfer::Action::Requested(id, request))
             })
             .on_copy(move |range| terminal_ui::copy_selection(id, range))
+            .on_select(move |range| Message::TerminalFind(terminal_ui::Action::Selected(id, range)))
             .find_matches(
                 props
                     .find
@@ -358,6 +365,10 @@ pub(super) fn build_terminal_footer(
 ) -> Element<'static, Message> {
     match props {
         TerminalFooterProps::Ended(ended) => terminal_end_ui::ended_terminal_footer_view(id, ended),
+        TerminalFooterProps::LeftRunning {
+            headline,
+            close_asks,
+        } => terminal_end_ui::left_running_footer_view(headline.clone(), *close_asks),
         TerminalFooterProps::LastScheduled(caption) => {
             widget::container(design::caption(caption.clone()))
                 .padding([space::XXS, space::S])
@@ -566,6 +577,7 @@ impl Cagents {
     ) -> TerminalContentProps {
         let find_entry = self.terminal_ui.find.get(&id);
         let ended = self.ended_terminal(id).is_some();
+        let takes_input = self.terminal_takes_input(id);
         let close_pending = self.terminal_close_pending(id);
         let focus_id = chrome.map_or_else(
             || workspace_widget::card_focus_id(id),
@@ -608,11 +620,9 @@ impl Cagents {
             in_review: self.terminal_ui.review_card == Some(id),
             width_settled: self.workspace.width_is_settled(id),
             working_directory,
-            read_only: ended
-                || close_pending
-                || (card_focused && self.automation_pane_needs_open(id)),
+            read_only: !takes_input || (card_focused && self.automation_pane_needs_open(id)),
             relaunch_on_submit: ended && !close_pending,
-            accepts_file_drop: !ended && !close_pending && !self.pane_content_inputs_blocked(id),
+            accepts_file_drop: takes_input && !self.pane_content_inputs_blocked(id),
             selection_reset: find_entry.map_or(0, |find| find.selection_reset),
             select_all_request: find_entry.map_or(0, |find| find.select_all_request),
             find: self.terminal_find_props(id),
@@ -634,6 +644,11 @@ impl Cagents {
             Some(TerminalFooterProps::Ended(Box::new(
                 self.ended_terminal_footer_props(id, session, pane_offers_actions),
             )))
+        } else if let Some(session) = self.terminal_left_running(id).filter(|_| !closing_terminal) {
+            Some(TerminalFooterProps::LeftRunning {
+                headline: terminal_end_ui::left_running_headline(session),
+                close_asks: self.asks(terminal_close::QUESTION),
+            })
         } else if !closing_terminal
             && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id)
             && let Some(at) = handle

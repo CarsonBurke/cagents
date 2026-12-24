@@ -905,7 +905,7 @@ impl Cagents {
             }
             Err(error) => {
                 if strict {
-                    return Err(format!("could not restore workspace: {error}"));
+                    return Err(format!("could not restore this window: {error}"));
                 }
                 let save_health = SaveHealthState::writer_unavailable(default_database_path);
                 (

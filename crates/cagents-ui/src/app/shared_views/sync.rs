@@ -1075,7 +1075,7 @@ impl Cagents {
             return None;
         }
         if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
-            return Some((None, "the shared workspace has not answered this window"));
+            return Some((None, "the background service has not answered this window"));
         }
         let scope = self.active_view_scope()?;
         if self
@@ -1186,7 +1186,7 @@ impl Cagents {
             return None;
         }
         if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
-            return Some("the shared workspace has not answered this window");
+            return Some("the background service has not answered this window");
         }
         let relevant = |scope: &&Scope| {
             // A missing project may never load. Its saved channel's own view
@@ -1249,7 +1249,7 @@ impl Cagents {
             // A daemon whose registry store is unavailable never admits the
             // view, so its rows attach from their own descriptors as before.
             return (!self.shared_views.registry_unavailable)
-                .then_some("the shared workspace has not answered this window");
+                .then_some("the background service has not answered this window");
         }
         let mut owners = self.workspace_model.views.iter().flat_map(|view| {
             view.panes
@@ -1262,13 +1262,13 @@ impl Cagents {
             // is this window's own and attaches from its descriptor without
             // waiting on unrelated background scopes.
             return (!self.card_scope_admitted(card, views_ready))
-                .then_some("the shared workspace does not list its pane");
+                .then_some("the background service does not list its pane");
         };
         if owners.next().is_some() {
-            return Some("the shared workspace lists its pane in more than one view");
+            return Some("the background service lists its pane in more than one channel");
         }
         if view.retired.contains(&card) {
-            return Some("the shared workspace closed its pane");
+            return Some("its pane was already closed");
         }
         if self.shared_views.quarantined.contains(&card) {
             return Some("its saved session is not the one its agent is running now");
@@ -1277,10 +1277,10 @@ impl Cagents {
             return Some(hold);
         }
         if pane.pending_terminal_start {
-            return Some("the shared workspace is still starting its terminal");
+            return Some("the background service is still starting its terminal");
         }
         if !matches!(&pane.kind, CardKind::Terminal(current) if current == source) {
-            return Some("the shared workspace names a different terminal for its pane");
+            return Some("the background service names a different terminal for its pane");
         }
         None
     }
@@ -2567,8 +2567,7 @@ impl Cagents {
             checkout,
         }) {
             self.report_move_refusal(
-                "The workspace connection is unavailable. Try again once cagents reconnects."
-                    .into(),
+                "cagents can't reach its background service. Try again once it reconnects.".into(),
             );
             return Task::none();
         }
@@ -2772,8 +2771,7 @@ impl Cagents {
         }) {
             self.reject_pane_transfer(
                 operation,
-                "The workspace connection is unavailable. Try again once cagents reconnects."
-                    .into(),
+                "cagents can't reach its background service. Try again once it reconnects.".into(),
             );
         }
         // Runtime and local placement remain authoritative until the daemon

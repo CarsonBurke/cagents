@@ -726,7 +726,8 @@ fn pane_menu_hints_follow_configured_focused_target_only() {
         close_focused_column: vec!["Ctrl+Alt+F5".into()],
         ..crate::settings::KeyboardShortcuts::default()
     };
-    let bindings = pane_menu_bindings(id, true, false, &shortcuts);
+    let chat = Some(workspace_widget::FocusedPane::Chat);
+    let bindings = pane_menu_bindings(id, chat, false, &shortcuts);
     let (key, action) = bindings
         .iter()
         .find(|(_, action)| matches!(action.1, PaneMenuCommand::Close))
@@ -737,13 +738,36 @@ fn pane_menu_hints_follow_configured_focused_target_only() {
         None
     ));
     assert!(matches!(action.message(), Message::CloseCard(target) if target == id));
-    assert!(pane_menu_bindings(id, false, false, &shortcuts).is_empty());
+    assert!(pane_menu_bindings(id, None, false, &shortcuts).is_empty());
     shortcuts.close_focused_column.clear();
     assert!(
-        !pane_menu_bindings(id, true, false, &shortcuts)
+        !pane_menu_bindings(id, chat, false, &shortcuts)
             .values()
             .any(|action| matches!(action.1, PaneMenuCommand::Close))
     );
+}
+
+/// A terminal that keeps the keys shells use names only the shortcuts that
+/// act there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminals_pane_menu_names_the_shortcuts_that_work_in_it() {
+    let id = CardId::new();
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let key_of = |keeps_shell_keys, wanted| {
+        pane_menu_bindings(
+            id,
+            Some(workspace_widget::FocusedPane::Terminal { keeps_shell_keys }),
+            false,
+            &shortcuts,
+        )
+        .into_iter()
+        .find_map(|(key, action)| (action.1 == wanted).then(|| key.to_string()))
+    };
+    assert!(key_of(false, PaneMenuCommand::Rename).is_some());
+    assert!(key_of(true, PaneMenuCommand::Rename).is_none());
+    let close = key_of(true, PaneMenuCommand::Close).expect("another chord closes it");
+    assert!(close.contains("Shift"), "{close}");
 }
 
 /// Retain the actual Settings pane while rename and palette modals change.

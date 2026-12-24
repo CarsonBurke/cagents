@@ -184,12 +184,12 @@ impl Cagents {
         } else if self.can_retry_view_seeds() {
             body.push(notice_surface_action(
                 "Retry",
-                "Offer this channel's panes to the workspace again",
+                "Try sharing this channel's panes with other windows again",
                 widget::Id::new(RETRY_ID),
                 Message::RetrySharedViewSeeds,
             ));
         } else {
-            body.push(notice_detail("Retry requested; waiting for the workspace."));
+            body.push(notice_detail("Trying again…"));
         }
         Some(notice_surface(
             severity,

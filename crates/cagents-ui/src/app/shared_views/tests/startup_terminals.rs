@@ -1040,7 +1040,7 @@ fn shared_agent_rows_attach_from_their_descriptor_when_the_daemon_has_no_registr
     }
     let report = window.app.startup_pane_check().unwrap_err();
     assert!(
-        report.contains(crate::workspace_model::REGISTRY_UNAVAILABLE),
+        report.contains(crate::app::startup_gate::REGISTRY_UNREAD),
         "reported for the missing registry, not left waiting for it: {report}"
     );
 }
@@ -1872,7 +1872,7 @@ fn a_held_restored_pane_is_reported_with_its_hold() {
     window.app.startup_gate.retries.expire_window();
     let report = window.app.startup_pane_check().unwrap_err();
     assert!(
-        report.contains("the shared workspace is still starting its terminal"),
+        report.contains("the background service is still starting its terminal"),
         "{report}"
     );
     // Opening it completes that start, so that is what the report offers.
@@ -1899,7 +1899,7 @@ fn a_view_that_is_never_admitted_is_reported() {
     window.app.startup_gate.expire_views_unready();
     let report = window.app.startup_pane_check().unwrap_err();
     assert!(
-        report.contains("the shared workspace has not answered this window"),
+        report.contains("the background service has not answered this window"),
         "{report}"
     );
 }
@@ -2288,13 +2288,13 @@ fn a_saved_terminal_explains_the_registry_wait_without_a_startup_handshake() {
     assert!(window.app.restored_terminal_waiting_for_registry(card));
     assert_eq!(
         window.app.startup_terminal_tab_status(card),
-        Some(Some(("Waiting for the shared workspace", true)))
+        Some(Some(("Waiting for your projects to load", true)))
     );
     assert!(
         window
             .app
             .startup_gave_up_caption(card)
-            .contains("reconnects here once the shared workspace is ready")
+            .contains("reconnects here once your projects have loaded")
     );
     assert!(!window.app.terminal_start_in_flight(card));
     assert_eq!(session(window.app.card_state(card).unwrap()), saved);
@@ -2383,17 +2383,17 @@ fn reported_held_terminal(window: &mut Window) -> CardId {
     window.app.startup_attach_failed(
         card,
         source.id,
-        "the shared workspace has not answered".into(),
+        "the background service has not answered".into(),
     );
     assert!(window.app.startup_pane_held(card));
     assert!(window.app.startup_terminal_gave_up(card));
     assert_eq!(
         window.app.startup_gave_up_title(card),
-        "Waiting for the shared workspace"
+        "Waiting for your projects to load"
     );
     let caption = window.app.startup_gave_up_caption(card);
     assert!(
-        caption.starts_with("This terminal reconnects here once the shared workspace is ready."),
+        caption.starts_with("This terminal reconnects here once your projects have loaded."),
         "{caption}"
     );
     card
@@ -2417,7 +2417,7 @@ fn a_reported_held_terminal_reconnects_when_opened_after_the_registry_answers() 
     let card = reported_held_terminal(&mut window);
     assert_eq!(
         window.app.startup_terminal_tab_status(card),
-        Some(Some(("Waiting for the shared workspace", true))),
+        Some(Some(("Waiting for your projects to load", true))),
         "waiting needs nothing done, so it carries no warning"
     );
     admit(&mut window);
@@ -2517,7 +2517,7 @@ fn a_held_terminal_under_a_retained_restore_does_not_promise_to_reconnect() {
     window.app.startup_attach_failed(
         card,
         source.id,
-        "the shared workspace has not answered".into(),
+        "the background service has not answered".into(),
     );
     assert!(window.app.startup_terminal_gave_up(card));
     assert!(window.app.startup_pane_held(card));
@@ -2528,7 +2528,7 @@ fn a_held_terminal_under_a_retained_restore_does_not_promise_to_reconnect() {
         "{caption}"
     );
     assert!(
-        !caption.contains("once the shared workspace is ready"),
+        !caption.contains("once your projects have loaded"),
         "{caption}"
     );
 }

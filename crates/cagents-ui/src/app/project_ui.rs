@@ -2532,7 +2532,7 @@ impl Cagents {
                 || held.capture.device != removal_device_key()
             {
                 Some(Failure::reconfirm(
-                    "The workspace changed while the deletion waited, so nothing was deleted.",
+                    "Your projects changed while the deletion waited, so nothing was deleted.",
                 ))
             } else {
                 let original = self.original_removal_cards(&held.target, &held.capture);
@@ -3546,13 +3546,15 @@ fn projects_for_session_close(
         format!("Could not verify project ownership before closing sessions: {error}")
     })?;
     if !registry.is_nil() && identity != registry {
-        return Err("The workspace registry changed before session cleanup finished.".into());
+        return Err(
+            "Your projects changed before this project's chats and terminals had closed.".into(),
+        );
     }
     if projects
         .iter()
         .any(|project| project.repository == repository)
     {
-        return Err("The project was reopened before session cleanup finished.".into());
+        return Err("The project was reopened before its chats and terminals had closed.".into());
     }
     Ok(projects)
 }
@@ -3724,7 +3726,7 @@ fn remove_project_from_cagents(
         && client.workspace_registry_identity().map_err(failed)? != removal.registry
     {
         return Err(ProjectRemovalError::Failed(
-            "The workspace registry changed. Try removing the project again.".into(),
+            "Your projects changed meanwhile. Try removing the project again.".into(),
         ));
     }
     match client.apply_workspace_edit(crate::workspace_model::ModelEdit::CloseConfirmedProject {
