@@ -1767,7 +1767,7 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
             crate::ui_controls::button::quiet("Try again")
                 .on_press(Message::AccountUi(Action::CheckLogin(login.key)))
                 .into(),
-            crate::ui_controls::icon_button(Icon::Close, "Leave it for the next start")
+            crate::ui_controls::icon_button(Icon::Close, "Leave it for later")
                 .compact()
                 .on_press(cancel())
                 .into(),

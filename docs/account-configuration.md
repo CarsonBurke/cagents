@@ -13,8 +13,8 @@ each new chat.
 
 If a new account's sign-in doesn't finish, its tab offers to try again; closing
 the tab cancels it. If cagents can't check who signed in, or can't save the
-account, its row in the list has **Try again**. You can also leave it, and
-cagents checks again the next time it starts.
+account, its row in the list has **Try again**. You can also leave it: cagents
+checks again when it starts, once an hour has passed since the sign-in began.
 
 With more than one account for an agent, its new chats have an account menu under
 the message box.

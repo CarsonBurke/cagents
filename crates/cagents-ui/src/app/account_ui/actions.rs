@@ -2383,7 +2383,7 @@ impl Cagents {
                 }
                 if matches!(phase, LoginPhase::Unconfirmed | LoginPhase::SaveFailed) {
                     // Someone may well have signed in, so the pending entry
-                    // stays for the next start to ask about.
+                    // stays for a later start to ask about.
                     let login = self.account_ui.logins.remove(index);
                     self.resolve_notice(NoticeKey::SignIn(key));
                     return self.close_settled_sign_in(login.provider, &login.home);
@@ -4219,7 +4219,7 @@ impl Cagents {
                 }
                 let (provider, recovered) = (login.provider, login.recovered);
                 // A sign-in left over from an earlier run is taken up quietly,
-                // and left for the next start, unless this run already said
+                // and left for a later start, unless this run already said
                 // something about it: that report would still claim cagents is
                 // trying, so it gives way to this.
                 if recovered && !self.notice_stands(NoticeKey::SignIn(key)) {

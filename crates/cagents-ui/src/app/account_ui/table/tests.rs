@@ -81,7 +81,7 @@ fn a_login_row_left_to_the_reader_says_what_to_do_next() {
             [Message::AccountUi(Action::CheckLogin(key))] if *key == login.key
         ));
         assert!(matches!(
-            pressed_in_row(&login, "Leave it for the next start").as_slice(),
+            pressed_in_row(&login, "Leave it for later").as_slice(),
             [Message::AccountUi(Action::CancelLogin(key))] if *key == login.key
         ));
     }
