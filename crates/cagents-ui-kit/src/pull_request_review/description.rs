@@ -314,7 +314,8 @@ mod tests {
         github::PullRequestFilePage, repository::ChangeKind, shortcut_hints::EditorChords,
     };
 
-    const LONG: &str = "Reads it once.\n\n## Testing\n\nRan it. Twice.";
+    const LONG: &str =
+        "Reads it once.\n\n## Testing\n\nRan it. Twice.\n\n```sh\nmise run test\n```";
 
     /// A pane that shows descriptions, folded.
     fn pane() -> State {
