@@ -97,6 +97,10 @@ pub const OUTCOME_UNKNOWN: &str = "Outcome unknown: ";
 /// How the daemon begins reporting a follow-up whose run the agent took and
 /// that has since ended. Retrying its key reports the same run.
 pub const ENDED: &str = "Ended: ";
+/// How the daemon ends reporting that an interrupting follow-up stopped
+/// nothing, or can't tell whether it did. Its run is accepted, so there is
+/// nothing to retry.
+pub const WAITS_NEXT: &str = "waits, unsent, and goes ahead of the other waiting prompts once the agent's current work ends; don't send it again";
 pub const AUTHORITY_ENV: &str = "CAGENTS_AGENT_AUTHORITY";
 /// Ephemeral launcher proof for a console waiting for daemon startup. It is
 /// never a capability, durable launch recipe, or permission to send a prompt.
@@ -1130,6 +1134,17 @@ pub struct AppliedSettings {
     pub reopened: bool,
     /// Whether a turn was under way, which finishes as it began.
     pub busy: bool,
+}
+
+/// What [`crate::terminal_ipc::named::InterruptAgent`] did to the runs that
+/// waited behind the one it stopped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Interrupted {
+    /// The owner's own waiting prompts, withdrawn unsent.
+    pub withdrawn: Vec<RunId>,
+    /// The earliest message another session sent that still waits; it runs
+    /// next.
+    pub next: Option<RunId>,
 }
 
 /// What became of a prompt accepted for an existing agent.

@@ -5015,6 +5015,25 @@ fn resident_parent_turn_defaults_to_none_for_older_helpers_and_round_trips() {
     assert_eq!(older.parent_turn, None);
 }
 
+/// A helper that can't stop only one turn says nothing of it, so it is never
+/// sent the stop it doesn't know.
+#[test]
+fn an_older_helper_is_not_taken_to_stop_only_one_turn() {
+    let actor = RemoteActor::fixture();
+    let mut encoded = serde_json::to_value(actor.state().as_ref()).unwrap();
+    assert_eq!(encoded["stops_one_turn"], json!(true));
+    encoded.as_object_mut().unwrap().remove("stops_one_turn");
+    assert!(
+        !serde_json::from_value::<Resident>(encoded)
+            .unwrap()
+            .stops_one_turn
+    );
+    assert_eq!(
+        serde_json::to_value(InputPayload::InterruptTurn { generation: 3 }).unwrap(),
+        json!({"InterruptTurn": {"generation": 3}})
+    );
+}
+
 #[test]
 fn resident_background_ends_default_to_none_for_older_helpers_and_round_trip() {
     let dir = tempfile::tempdir().unwrap();

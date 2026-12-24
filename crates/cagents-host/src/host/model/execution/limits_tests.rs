@@ -33,6 +33,42 @@ fn report(registry: &mut Registry, run: RunId, state: State, result: ResultSumma
         .unwrap();
 }
 
+/// A run a usage limit stopped was sent before the follow-up that interrupts,
+/// so it goes on in its place; only what waits unsent behind it moves.
+#[test]
+fn an_interrupting_follow_up_leaves_a_held_run_its_place() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, _source) = agent_in_a_turn(&mut registry, &spawn);
+    let agent = head.agent.id;
+    let second = registry
+        .submit_agent(&Origin::User, &follow_up(agent, "second"), 3)
+        .unwrap();
+    report(
+        &mut registry,
+        head.run.id,
+        State::Succeeded,
+        Default::default(),
+        4,
+    );
+    assert!(claim(&mut registry, second.run.id, 5));
+    start(&mut registry, second.run.id, 5);
+    report(&mut registry, second.run.id, State::Failed, limited(), 6);
+    assert!(registry.agent_run_is_held(second.run.id).unwrap());
+    let waiting = registry
+        .submit_agent(&Origin::User, &follow_up(agent, "waiting"), 7)
+        .unwrap();
+    let next = registry
+        .submit_agent_next(&Origin::User, &follow_up(agent, "next"), 8)
+        .unwrap();
+    let order: Vec<_> = registry
+        .unfinished_agent_runs(agent)
+        .unwrap()
+        .iter()
+        .map(|run| run.id)
+        .collect();
+    assert_eq!(order, [second.run.id, next.run.id, waiting.run.id]);
+}
+
 fn claim(registry: &mut Registry, run: RunId, now_ms: u64) -> bool {
     let run = registry.agent_run(run).unwrap();
     let accepted = Accepted {
