@@ -1279,7 +1279,11 @@ impl Cagents {
                     chat_ui::invalidate_copy_intent();
                     tasks.push(iced::clipboard::write(String::new()).map(cosmic::Action::App));
                 }
-                DelegateRequest::NewWindow { url, window } => {
+                DelegateRequest::NewWindow {
+                    url,
+                    background,
+                    window,
+                } => {
                     let url = url.unwrap_or_else(|| {
                         Url::parse("about:blank").expect("about:blank is a valid URL")
                     });
@@ -1288,13 +1292,11 @@ impl Cagents {
                     let popup = self
                         .browser_agent_popup(id, url.clone())
                         .unwrap_or_else(|| {
-                            cosmic::task::message(match window {
-                                Some(window) => Message::OpenPageWindow {
-                                    opener: id,
-                                    url,
-                                    window,
-                                },
-                                None => Message::OpenBrowserFromPage(url),
+                            cosmic::task::message(Message::OpenPageWindow {
+                                opener: id,
+                                url,
+                                background,
+                                window,
                             })
                         });
                     tasks.push(popup);

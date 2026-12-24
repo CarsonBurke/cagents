@@ -11,15 +11,15 @@ use crate::terminal_ipc::named::{
     ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
     ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
-    CheckoutChannel, InterruptAgent, LimitWaits, MergePullRequest, MergePullRequestReply,
-    MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine,
-    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices,
-    PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
-    SessionListingV2, ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply,
-    StartAttached, StartAttachedReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
-    UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders, WorkHoldersReply,
-    WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
+    CheckoutChannel, HostedChat, InterruptAgent, LimitWaits, MergePullRequest,
+    MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
+    Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
+    SessionListing, SessionListingV2, ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent,
+    StartAgentReply, StartAttached, StartAttachedReply, StewardQueue, StewardQueueReply,
+    TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders,
+    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
     WorkspaceSequenceReply,
 };
 
@@ -196,6 +196,7 @@ fn dispatch(
         }
         Some(ChatSent::CAPABILITY) => chats::sent(host, client_id, frame, proof),
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
+        Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
         Some(ChatStop::CAPABILITY) => chats::stop(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)

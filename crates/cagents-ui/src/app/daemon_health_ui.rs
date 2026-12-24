@@ -396,6 +396,16 @@ impl Cagents {
                 notice_detail(forced_stop(&state.health)),
             ]
         };
+        if !start_only
+            && matches!(
+                state.health,
+                daemon_health::State::Unresponsive { disk: true, .. }
+            )
+        {
+            rows.push(notice_detail(
+                "It seems to be waiting for a disk or network drive. If that stays stuck, the new one may wait for it too.",
+            ));
+        }
         if state.preparing {
             rows.push(notice_detail(match device {
                 Some(device) => format!("Asking {device} what it runs…"),
@@ -606,6 +616,12 @@ fn outage_alike(health: &daemon_health::State) -> Vec<daemon_health::State> {
             daemon_health::State::Unresponsive {
                 since,
                 timeout: WIDEST_WAIT,
+                disk: false,
+            },
+            daemon_health::State::Unresponsive {
+                since,
+                timeout: WIDEST_WAIT,
+                disk: true,
             },
             daemon_health::State::Unreachable { since },
         ],
@@ -664,7 +680,17 @@ fn health_detail_in(
             "{device} has been unreachable since {}. Reconnecting…",
             moment(*since),
         ),
-        (daemon_health::State::Unresponsive { since, timeout }, None) => format!(
+        // A restart may wait for the same disk, and ends the chats for it.
+        (
+            daemon_health::State::Unresponsive {
+                since, disk: true, ..
+            },
+            None,
+        ) => format!(
+            "The background service has not answered since {}. It seems to be waiting for storage, so restarting it may not help yet.",
+            moment(*since),
+        ),
+        (daemon_health::State::Unresponsive { since, timeout, .. }, None) => format!(
             "The background service has not answered since {}. A reply timed out after {}.",
             moment(*since),
             reply_wait(*timeout),
@@ -829,6 +855,7 @@ mod tests {
         let unresponsive = |timeout| daemon_health::State::Unresponsive {
             since: std::time::SystemTime::UNIX_EPOCH,
             timeout,
+            disk: false,
         };
         let detail = health_details(&unresponsive(std::time::Duration::from_nanos(
             29_999_936_852,
@@ -867,6 +894,7 @@ mod tests {
             &daemon_health::State::Unresponsive {
                 since,
                 timeout: std::time::Duration::from_secs(30),
+                disk: false,
             },
             None,
             at("2026-11-17T18:20:00Z"),
@@ -876,6 +904,21 @@ mod tests {
         assert_eq!(
             detail,
             "The background service has not answered since 13:15. A reply timed out after 30 s."
+        );
+        let detail = health_detail_in(
+            &daemon_health::State::Unresponsive {
+                since,
+                timeout: std::time::Duration::from_secs(30),
+                disk: true,
+            },
+            None,
+            at("2026-11-17T18:20:00Z"),
+            &zone,
+        )
+        .unwrap();
+        assert_eq!(
+            detail,
+            "The background service has not answered since 13:15. It seems to be waiting for storage, so restarting it may not help yet."
         );
         let detail = health_detail_in(
             &daemon_health::State::Unreachable { since },
@@ -942,6 +985,7 @@ mod tests {
                 &daemon_health::State::Unresponsive {
                     since,
                     timeout: std::time::Duration::from_secs(30),
+                    disk: false
                 },
                 Some("nvidia-desktop"),
                 now,
@@ -981,15 +1025,23 @@ mod tests {
             daemon_health::State::Unresponsive {
                 since,
                 timeout: std::time::Duration::from_secs(5),
+                disk: true,
+            },
+            daemon_health::State::Unresponsive {
+                since,
+                timeout: std::time::Duration::from_secs(5),
+                disk: false,
             },
             daemon_health::State::Unreachable { since },
             daemon_health::State::Unresponsive {
                 since,
                 timeout: std::time::Duration::from_millis(250),
+                disk: false,
             },
             daemon_health::State::Unresponsive {
                 since,
                 timeout: std::time::Duration::from_secs(300),
+                disk: false,
             },
         ];
         let restart =
@@ -1105,6 +1157,7 @@ mod tests {
         app.daemon_health_ui.health = daemon_health::State::Unresponsive {
             since: std::time::SystemTime::UNIX_EPOCH,
             timeout: Duration::from_secs(5),
+            disk: false,
         };
         drop(app.update_daemon_health_ui(Action::Open));
         let generation = app.daemon_health_ui.generation;
@@ -1274,6 +1327,7 @@ mod tests {
         app.daemon_health_ui.health = daemon_health::State::Unresponsive {
             since: std::time::SystemTime::UNIX_EPOCH,
             timeout: Duration::from_secs(5),
+            disk: false,
         };
         drop(app.update_daemon_health_ui(Action::Open));
         app.daemon_health_ui.preparing = false;
