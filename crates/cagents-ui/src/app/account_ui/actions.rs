@@ -1887,6 +1887,7 @@ impl Cagents {
                 self.escape_account_popup(opener)
             }
             Action::Dismiss(opener) => {
+                let opened_for = self.popup_opened_for();
                 let open = self.close_account_popover()
                     | std::mem::take(&mut self.account_ui.table.add_menu)
                     | self.account_ui.table.menu.take().is_some()
@@ -1895,7 +1896,7 @@ impl Cagents {
                 if !open {
                     return Task::none();
                 }
-                crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
+                self.leave_popup(opened_for, opener)
             }
             Action::Popover(id) => {
                 let shown = self.account_popover().map(|account| account.id.clone());
