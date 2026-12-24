@@ -7849,6 +7849,48 @@ fn a_read_only_codex_chat_offers_edits_where_the_footer_has_room() {
     assert!(!offered(&runtime), "Codex doesn't offer it here");
 }
 
+/// A mode that nobody can name is said to be Codex's own, and only once that
+/// is known: until then the control names no permissions at all.
+#[test]
+fn permissions_codex_does_not_name_are_said_to_be_its_own() {
+    let says = |runtime: &Runtime| {
+        let laid = lay_out(runtime, 900.0, None, &[]);
+        let shown = |label: &str| laid.footer_text.iter().any(|text| text == label);
+        (shown("Codex’s own permissions"), shown("Permissions"))
+    };
+    let (mut runtime, _handle) = furnished_codex(None);
+    Arc::make_mut(&mut runtime.snapshot).ready = true;
+    assert_eq!(says(&runtime), (true, false));
+    Arc::make_mut(&mut runtime.snapshot).ready = false;
+    assert_eq!(says(&runtime), (false, true));
+
+    runtime.connection = Connection::Draft;
+    assert_eq!(says(&runtime), (false, true), "nothing was read yet");
+    let recipe = runtime.session.launch.recipe.clone();
+    runtime
+        .draft_permission
+        .select(Provider::Codex, &recipe, None);
+    assert_eq!(says(&runtime), (true, false));
+    runtime.draft_permission.pending = Some(1);
+    assert_eq!(says(&runtime), (false, true));
+    runtime.draft_permission.pending = None;
+
+    // Codex's own don't stand in for a mode the person used last.
+    let recipe = &mut runtime.session.launch.recipe;
+    recipe
+        .environment
+        .insert(REMEMBERED_DRAFT_PERMISSION.into(), "readOnly".into());
+    let recipe = recipe.clone();
+    runtime
+        .draft_permission
+        .select(Provider::Codex, &recipe, None);
+    assert_eq!(says(&runtime), (false, true));
+
+    let (mut claude, _handle) = furnished_runtime();
+    Arc::make_mut(&mut claude.snapshot).permission_mode = None;
+    assert_eq!(says(&claude), (false, true));
+}
+
 /// One press asks for "Workspace write", remembered as the menu's choice is.
 /// During a turn, which Codex takes no change in, a press sends nothing.
 #[test]

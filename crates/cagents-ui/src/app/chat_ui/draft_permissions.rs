@@ -180,6 +180,25 @@ impl Runtime {
                             && preview.device_allows_preference == Some(false)
                 })
     }
+
+    /// Whether this Codex chat runs, or will start, in permissions that no
+    /// mode names: its settings were read, or Codex reported, and neither
+    /// told one. `false` while that is still awaited, and for a draft whose
+    /// last-used mode couldn't be checked, which Codex's own don't replace.
+    pub(super) fn keeps_codex_permissions(&self) -> bool {
+        let launch = &self.session.launch;
+        launch.provider == Provider::Codex
+            && self.chosen_permission_mode().is_none()
+            && if self.is_draft() {
+                let preview = &self.draft_permission;
+                preview.matches(launch.provider, &launch.recipe)
+                    && preview.pending.is_none()
+                    && preview.checking_start.is_none()
+                    && !self.inherits_remembered_draft_permission()
+            } else {
+                self.snapshot.ready
+            }
+    }
 }
 
 #[cfg(test)]

@@ -1080,7 +1080,11 @@ impl Runtime {
                         provider == Provider::Codex && chat::permission_mode::is_codex_pair(mode)
                     })
                 })
-                .map(|mode| chat::permission_mode::label(provider, mode));
+                .map(|mode| chat::permission_mode::label(provider, mode))
+                .or_else(|| {
+                    self.keeps_codex_permissions()
+                        .then_some("Codex’s own permissions")
+                });
             let label = mode.unwrap_or(if must_choose {
                 "Choose permissions"
             } else {
