@@ -9974,12 +9974,26 @@ fn prompts(root: &Path) -> usize {
 thread_local! {
     static BEFORE_DISPATCH_INPUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_REOPENING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn before_dispatch_input() {
     if let Some(action) = BEFORE_DISPATCH_INPUT.with(|slot| slot.borrow_mut().take()) {
         action();
     }
+}
+
+pub(super) fn before_reopening() {
+    if let Some(action) = BEFORE_REOPENING.with(|slot| slot.borrow_mut().take()) {
+        action();
+    }
+}
+
+/// Runs `action` once this thread is about to open an agent's conversation
+/// again.
+pub(super) fn when_reopening(action: impl FnOnce() + 'static) {
+    BEFORE_REOPENING.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
 }
 
 #[test]
@@ -10816,16 +10830,112 @@ fn an_interrupt_withdraws_a_prompt_that_waits_for_a_slot_without_a_process() {
     assert_eq!(ended.result.diagnostic, None);
 }
 
+/// As while its conversation is opened again, with a slot to run in.
+#[test]
+fn an_interrupt_withdraws_a_prompt_while_no_process_runs() {
+    if isolated("an_interrupt_withdraws_a_prompt_while_no_process_runs").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let idle = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    super::super::finish_chat_shutdown(&host).unwrap();
+    let waiting = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .submit_agent_next(
+            &Origin::User,
+            &Submit {
+                destination: Destination::Existing(idle.agent.id),
+                idempotency_key: "waits".into(),
+                ..request
+            },
+            now(),
+        )
+        .unwrap();
+    process(
+        &host,
+        Authority::default(),
+        Operation::Control {
+            agent: idle.agent.id,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    )
+    .unwrap();
+    let ended = settled(&host, waiting.run.id);
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.diagnostic.as_deref(), Some(super::WITHDRAWN));
+    assert_eq!(start(&host, &waiting).unwrap_err(), super::WITHDRAWN);
+    assert_eq!(prompts(path.parent().unwrap()), 1);
+}
+
+/// It has no turn to stop, but what cagents wrote to it must not start one.
+#[test]
+fn an_interrupt_stands_while_no_process_runs() {
+    if isolated("an_interrupt_stands_while_no_process_runs").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let _chats = records_chats(&host, root);
+    let idle = submit(&host, &Authority::default(), request).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    super::super::finish_chat_shutdown(&host).unwrap();
+    let agent = idle.agent.id;
+    let message = cagents_says(&host, agent);
+    let interrupt = || {
+        process(
+            &host,
+            Authority::default(),
+            Operation::Control {
+                agent,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        )
+        .unwrap_err()
+    };
+    assert_eq!(
+        interrupt(),
+        "The agent has no active run; its latest is Succeeded"
+    );
+    let courier = mailbox::Courier::start(&host).unwrap();
+    courier.wake_and_wait_for_scan();
+    assert_stays_stopped(&host, agent, message);
+    assert_eq!(prompts(root), 1);
+    drop(courier);
+
+    close(&host, &Authority::default(), agent).unwrap();
+    assert_eq!(interrupt(), "The agent is closed");
+}
+
 /// The provider of a held agent still runs, so an interrupt that takes back
 /// what waits for a slot says that it stopped nothing else.
 #[test]
 fn an_interrupt_of_a_held_agent_withdraws_what_waits_and_says_it_reached_nothing() {
-    use crate::host::state::HeldAgent;
     if isolated("an_interrupt_of_a_held_agent_withdraws_what_waits_and_says_it_reached_nothing")
         .is_some()
     {
         return;
     }
+    interrupts_a_held_agent(true);
+}
+
+/// So does one that takes back what waits only for the agent.
+#[test]
+fn an_interrupt_of_a_held_agent_withdraws_its_queue() {
+    if isolated("an_interrupt_of_a_held_agent_withdraws_its_queue").is_some() {
+        return;
+    }
+    interrupts_a_held_agent(false);
+}
+
+fn interrupts_a_held_agent(waits_for_slot: bool) {
+    use crate::host::state::HeldAgent;
     let (host, request, _path) = fixture();
     let idle = submit(&host, &Authority::default(), request.clone()).unwrap();
     assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
@@ -10849,7 +10959,9 @@ fn an_interrupt_of_a_held_agent_withdraws_what_waits_and_says_it_reached_nothing
         );
         state.chats.remove(&session.id).unwrap()
     };
-    take_the_only_slot(&host, &request);
+    if waits_for_slot {
+        take_the_only_slot(&host, &request);
+    }
     let registry = registry(&host).unwrap();
     let waiting = registry
         .lock()

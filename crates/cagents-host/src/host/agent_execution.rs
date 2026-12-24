@@ -1287,14 +1287,21 @@ fn start_with_interrupt(
                 }
                 return give_up(Some(&source), error);
             }
-            let agent = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .agent(agent.id)?;
+            let (agent, reopened) = {
+                let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+                (store.agent(agent.id)?, store.agent_run(id)?)
+            };
             if (cut_off || (unseen && !resumes))
                 && let Err(error) = continuation::owe_chosen_mode(host, &agent)
             {
                 return give_up(hosted_chat(&agent), error);
+            }
+            // An interrupt can withdraw it while its conversation is opened.
+            if reopened.state.is_terminal() {
+                return Err(reopened
+                    .result
+                    .diagnostic
+                    .unwrap_or_else(|| format!("{RUN_ENDED}{:?}", reopened.state)));
             }
             dispatch_accepted(host, current(agent))?;
             host.execution().remember_reopened_run(id, REOPENED_KEPT);
@@ -1368,6 +1375,8 @@ fn resume(
     // about the conversation is prepared, and says why.
     working_directory::open_for_start(registry, agent)
         .map_err(|error| format!("Cannot reopen the agent's conversation: {error}"))?;
+    #[cfg(test)]
+    tests::before_reopening();
     let reopened = resume::reopen(host, source, resume::Basis::Prompt)
         .map_err(|error| format!("Cannot reopen the agent's conversation: {error}"))?;
     let session = reopened.session;
@@ -4628,29 +4637,25 @@ fn control(
     let forgone = matches!(command, Control::Interrupt { .. }) && {
         forgo_continuations(host, &registry(host)?, id)?.any()
     };
-    // Prompts that wait for an agent slot wait before their agent's
-    // conversation is opened again, so there may be no provider yet.
-    let waits_for_slot = matches!(command, Control::Interrupt { .. }) && {
-        let registry = registry(host)?;
-        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        match store.unfinished_agent_runs(id)?.first() {
-            Some(head) => store.agent_run_waits_for_slot(head.id)?,
-            None => false,
-        }
-    };
     // Why the turn of a provider that still runs can't be stopped.
     let mut unreachable = None;
-    // With no provider live to interrupt, the interrupt still withdraws
-    // what the owner queued.
+    // With no provider live to interrupt, as while its conversation is opened
+    // again, the interrupt still stands and withdraws what the owner queued.
     let (agent, run, handle) = match answerable_provider(host, authority, id) {
         Ok((agent, run, handle)) => (agent, run, Some(handle)),
         Err(_) if forgone => {
             let (agent, run) = status(host, authority, id)?;
             (agent, run, None)
         }
-        Err(error) if waits_for_slot => {
+        Err(error) if matches!(command, Control::Interrupt { .. }) => {
             let (agent, run) = status(host, authority, id)?;
-            unreachable = (!has_no_process(host, &agent)?).then_some(error);
+            if agent.closed {
+                return Err(error);
+            }
+            // `has_no_process` knows only of chats.
+            let runs = matches!(agent.session, Some(HostedSession::Terminal(_)))
+                || !has_no_process(host, &agent)?;
+            unreachable = runs.then_some(error);
             (agent, run, None)
         }
         Err(error) => return Err(error),
@@ -4718,6 +4723,9 @@ fn control(
                 && !own_turn
                 && !stops_subagents
             {
+                if let Some(error) = unreachable {
+                    return Err(error);
+                }
                 let mut error =
                     format!("The agent has no active run; its latest is {:?}", run.state);
                 if let Some(handle) = handle.as_ref().filter(|_| !left_running.is_empty()) {
@@ -4766,9 +4774,9 @@ fn control(
                                 .map_err(stopped)?;
                         }
                     } else {
-                        let handle = handle
-                            .as_ref()
-                            .ok_or_else(|| stopped(NO_LIVE_PROVIDER.into()))?;
+                        let handle = handle.as_ref().ok_or_else(|| {
+                            stopped(unreachable.unwrap_or_else(|| NO_LIVE_PROVIDER.into()))
+                        })?;
                         let stop = super::unfinished::stopping(host, chat, handle, || {
                             handle.interrupt_owned(Some(active), including_subagents)
                         })

@@ -134,10 +134,13 @@ subagents running; `--including-subagents` stops them with it, or stops those it
 left running once the turn has ended. With Codex it stops each of them as well
 as the turn. Oh My Pi can't stop a background subagent, so there the turn stops
 and the command fails, saying which subagents go on. The same holds when the
-interrupt only withdraws a prompt that hadn't been sent. Before Claude Code 2.1.323
-an interrupt stops them too, even one waiting on its own background work. The
-daemon refuses such an interrupt unless you pass `--including-subagents`, and names the
-subagents it would stop by their tasks. It checks the current tasks at provider
+interrupt only withdraws a prompt that hadn't been sent. An interrupt also
+withdraws your waiting prompts while the agent's process isn't running, as when
+its conversation is being opened again or an update holds new work.
+Before Claude Code 2.1.323 an interrupt stops the subagents too, even one
+waiting on its own background work. The daemon refuses such an interrupt unless
+you pass `--including-subagents`, and names the subagents it would stop by their
+tasks. It checks the current tasks at provider
 dispatch, so a background task that starts after your status check remains
 protected. To stop just one task, use its subagent Stop action in chat instead.
 The provider console uses `/interrupt` with the same safeguard; `/interrupt
