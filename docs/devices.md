@@ -121,6 +121,12 @@ choose **Open**. The project is published to the remote daemon and the window
 enters its checkout, as a local open does. In the file browser, the folder
 button beside the path does the same for the folder being browsed.
 
+VS Code, VSCodium, Cursor and Zed on this computer open the device's files and
+folders over SSH, from the same menus and buttons as in a local window. The
+editor makes its own SSH connection to the destination cagents uses, and sets
+up its own server on the device the first time. VS Code and Cursor need
+their Remote - SSH extension, and VSCodium needs Open Remote - SSH.
+
 An open file, **Changes** and **Files** follow the device: when an agent there
 edits a file, the window shows it as a window on that computer would, and an
 edit you have not saved stays yours to keep or give up. The window holds one
@@ -132,7 +138,6 @@ ignore files as on this computer, stops when you change the filter, and says
 when it left something out. A device whose cagents predates this says so under
 an open file, has **Changes** and **Files** read again every few seconds
 instead, and has a filter search at most its first 500 folders.
-
 Saves compare the loaded content and serialize with other cagents saves; a changed file requires a
 reload. If the replacement is published but syncing its directory fails, the
 editor reports that the file was saved with unconfirmed durability. The new

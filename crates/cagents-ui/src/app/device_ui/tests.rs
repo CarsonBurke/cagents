@@ -917,7 +917,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
     }
     settle(&mut app);
 
-    // An external editor would open this computer's path.
+    // No editor here reaches the device.
     app.status = None;
     drop(
         app.update(Message::Sidebar(SidebarAction::OpenFileInEditor {
@@ -2437,6 +2437,10 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         }),
         None
     );
+    let retry = SidebarAction::RetryWorktreeOperation(crate::model::OperationId::new());
+    assert!(
+        matches!(sidebar_route(&retry), Some(SidebarRoute::Unavailable(reason)) if !reason.is_empty())
+    );
     for action in [
         command(sidebar::ProjectCommand::OpenEditor("code".into())),
         SidebarAction::OpenFileInEditor {
@@ -2456,7 +2460,12 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
 fn a_device_window_menu_offers_nothing_its_routing_refuses() {
     let project_id = ProjectId::new();
     for worktree_id in [None, Some(crate::model::WorktreeId::new())] {
-        for command in sidebar::device_menu_commands(project_id, worktree_id, "amd") {
+        let editors = [sidebar::SidebarEditor {
+            id: "code".into(),
+            name: "VS Code".into(),
+            icon: "code".into(),
+        }];
+        for command in sidebar::device_menu_commands(project_id, worktree_id, "amd", &editors) {
             let action = SidebarAction::ProjectCommand {
                 project_id,
                 worktree_id,

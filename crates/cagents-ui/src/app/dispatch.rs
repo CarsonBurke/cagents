@@ -833,6 +833,9 @@ impl Cagents {
                 task
             }
             Message::Repository(RepositoryAction::OpenExternal { card, editor_id }) => {
+                if self.refuse_card_elsewhere(card) {
+                    return Task::none();
+                }
                 let target = match self.cards.get(&card) {
                     Some(CardRuntime::Repository(runtime)) if runtime.can_open_external() => {
                         runtime.selected_path().map(|path| {
@@ -845,7 +848,11 @@ impl Cagents {
                     _ => None,
                 };
                 target.map_or_else(Task::none, |(path, caret)| {
-                    self.open_file_in_editor(path, caret, editor_id)
+                    self.open_file_in_editor(
+                        path,
+                        crate::external_editor::Item::File(caret),
+                        editor_id,
+                    )
                 })
             }
             Message::Repository(RepositoryAction::StageSelected { card, stage }) => {
