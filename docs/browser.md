@@ -208,8 +208,10 @@ Chromium's subprocesses.
     primary selection's text instead. A middle click pastes nothing in a
     frame that runs no script: offscreen panes never write a selection to
     the buffer, and the host has no window that could get the desktop's.
-    What an agent selects or a page selects by itself stays in the page, and
-    an agent's middle click pastes nothing.
+    What an agent selects stays in the page, as does what a page selects
+    more than a second after the person's last key or left click in it;
+    Chromium doesn't say who made a selection. An agent's middle click
+    pastes nothing.
   - A drag stays in the pane it started in. A site's drag-and-drop, such
     as a sortable list built on `draggable`, works, and so does dragging
     selected text into a field of the same page. A drag carries Chromium's

@@ -117,8 +117,9 @@ struct Pane {
     /// When the person last pressed a button or key in the pane. A click
     /// reaches the page before the UI says the pane has focus.
     last_press: Option<Instant>,
-    /// When the person last let go of the left button in the pane.
-    last_release: Option<Instant>,
+    /// When the person last pressed or let go of what selects text: a key,
+    /// or the left button.
+    last_select: Option<Instant>,
     /// When the person last pressed a button, or a key other than a
     /// modifier or clipboard key, which may have moved the page's focus.
     last_focus_input: Option<Instant>,
@@ -178,7 +179,8 @@ struct Pane {
     /// The text selected where it has focus, as Chromium reports it: for
     /// Chromium's PDF viewer, whose selection no frame's script can read.
     selection: Option<String>,
-    /// That selection isn't the desktop's primary selection yet.
+    /// The person made that selection, and it isn't the desktop's primary
+    /// selection yet.
     selection_new: bool,
     /// A drag was let go of by Escape while the button that began it is
     /// still down: until that button is released,
@@ -207,6 +209,33 @@ struct Opening {
 }
 
 impl Pane {
+    /// Whether what is held down may still change the selection: a drag, or
+    /// Shift, with which keys and clicks grow it.
+    fn selecting(&self) -> bool {
+        self.input.buttons.contains(&MouseButton::Left) || self.input.modifiers.shift
+    }
+
+    /// What an agent selects isn't the person's selection, nor is what a page
+    /// selects unless they had just used what selects text: Chromium doesn't
+    /// say who made it.
+    fn selected(&mut self, text: Option<String>) {
+        let secure = self.input.field.as_ref().is_some_and(|field| field.secure);
+        let recent = self
+            .last_select
+            .is_some_and(|input| input.elapsed() < PRESS_FOCUSES);
+        self.selection_new =
+            text.is_some() && !self.driven && !secure && (self.selecting() || recent);
+        self.selection = text;
+    }
+
+    /// The selection the person made and has finished making, once.
+    fn finished_selection(&mut self) -> Option<String> {
+        if self.selecting() || !std::mem::take(&mut self.selection_new) {
+            return None;
+        }
+        self.selection.clone()
+    }
+
     /// The person's pane, shown and drawn on the GPU, whose browser CEF has
     /// yet to create.
     fn new(size: wire::Size, scale: f32) -> Self {
@@ -241,7 +270,7 @@ impl Pane {
             paste_keys: VecDeque::new(),
             middle_click: None,
             last_press: None,
-            last_release: None,
+            last_select: None,
             last_focus_input: None,
             last_download: None,
             download_asked: None,
@@ -962,6 +991,7 @@ pub fn handle(request: Option<Request>) {
                     }
                 }
             });
+            publish_selection(pane);
             if let Some(browser) = browser_host(pane) {
                 browser.set_focus(focused.into());
             }
@@ -1009,6 +1039,7 @@ pub fn handle(request: Option<Request>) {
                 if pressed {
                     let now = Instant::now();
                     state.last_press = Some(now);
+                    state.last_select = Some(now);
                     state.download_asked = Some(now);
                 }
                 let input = &mut state.input;
@@ -1036,6 +1067,7 @@ pub fn handle(request: Option<Request>) {
             if let Some(step) = asked_again {
                 play_drag(pane, &[step]);
             }
+            publish_selection(pane);
             let Some(browser) = browser_host(pane) else {
                 return;
             };
@@ -1724,40 +1756,20 @@ fn in_pdf_viewer(frame: &Frame) -> bool {
     false
 }
 
-/// What Chromium says is selected where `pane` has focus. It gives no text
-/// for a password field.
+/// What Chromium says is selected where `pane` has focus.
 pub fn selection_changed(pane: PaneId, text: Option<String>) {
-    let selecting = with_host(|host| {
-        host.panes.get_mut(&pane).is_none_or(|state| {
-            state.selection_new = text.is_some();
-            state.selection = text;
-            state.input.buttons.contains(&MouseButton::Left)
-        })
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.selected(text);
+        }
     });
-    // A drag still grows it.
-    if !selecting {
-        selected(pane);
-    }
+    publish_selection(pane);
 }
 
-/// Makes what the person has just selected in `pane` the desktop's primary
-/// selection, which a middle click pastes. What a page selects by itself, or
-/// an agent does, is not theirs.
-fn selected(pane: PaneId) {
-    if driven(pane) {
-        return;
-    }
-    let text = with_host(|host| {
-        let state = host.panes.get_mut(&pane)?;
-        let recent = state
-            .last_press
-            .max(state.last_release)
-            .is_some_and(|input| input.elapsed() < PRESS_FOCUSES);
-        if !recent || !std::mem::take(&mut state.selection_new) {
-            return None;
-        }
-        state.selection.clone()
-    });
+/// Makes what the person selected in `pane` the desktop's primary selection,
+/// which a middle click pastes, once they have finished selecting it.
+fn publish_selection(pane: PaneId) {
+    let text = with_host(|host| host.panes.get_mut(&pane)?.finished_selection());
     if let Some(text) = text {
         write_clipboard(pane, text, true);
     }
@@ -1979,12 +1991,15 @@ fn pointer(pane: PaneId, x: f32, y: f32, action: Pointer) {
                     input.buttons.push(button);
                 }
                 input.pressed_at = Some((x, y));
+                if button == MouseButton::Left {
+                    state.last_select = Some(now);
+                }
                 (MouseInputEventType::DOWN, mouse_button(button), count)
             }
             Pointer::Release { button } => {
                 input.buttons.retain(|held| *held != button);
                 match button {
-                    MouseButton::Left => state.last_release = Some(Instant::now()),
+                    MouseButton::Left => state.last_select = Some(Instant::now()),
                     MouseButton::Middle => state.middle_click = Some(Instant::now()),
                     _ => {}
                 }
@@ -2023,7 +2038,16 @@ fn pointer(pane: PaneId, x: f32, y: f32, action: Pointer) {
             button: MouseButton::Left
         }
     ) {
-        selected(pane);
+        publish_selection(pane);
+    }
+    // As after a paste key, what follows waits for the page to paste.
+    if matches!(
+        action,
+        Pointer::Release {
+            button: MouseButton::Middle
+        }
+    ) {
+        hold(pane, PASTE_START_WAIT_MS, false);
     }
 }
 
@@ -3470,6 +3494,7 @@ fn context_menu_command(pane: PaneId, id: u64, command: MenuCommand) {
         }
         let now = Instant::now();
         state.last_press = Some(now);
+        state.last_select = Some(now);
         state.download_asked = Some(now);
         Some(())
     });
@@ -5269,6 +5294,45 @@ mod tests {
                 (pane, 4, false),
             ]
         );
+    }
+
+    #[test]
+    fn only_a_selection_the_person_made_is_published_and_once_it_is_done() {
+        let mut pane = Pane::new(wire::Size::new(400, 300), 1.0);
+        let text = |text: &str| Some(text.to_owned());
+        // The page's own, which a click elsewhere in it doesn't publish.
+        pane.selected(text("the page's"));
+        pane.last_select = Some(Instant::now());
+        assert_eq!(pane.finished_selection(), None);
+
+        // A drag grows it until the button is let go.
+        pane.input.buttons.push(MouseButton::Left);
+        pane.selected(text("a"));
+        assert_eq!(pane.finished_selection(), None);
+        pane.selected(text("a word"));
+        pane.input.buttons.clear();
+        assert_eq!(pane.finished_selection(), text("a word"));
+        assert_eq!(pane.finished_selection(), None, "once");
+
+        // Shift and the arrows grow it until Shift is.
+        pane.input.modifiers.shift = true;
+        pane.selected(text("a line"));
+        assert_eq!(pane.finished_selection(), None);
+        pane.input.modifiers.shift = false;
+        assert_eq!(pane.finished_selection(), text("a line"));
+
+        // A password, and what an agent selects.
+        pane.input.field = Some(Field {
+            secure: true,
+            bounds: None,
+        });
+        pane.selected(text("a password"));
+        assert_eq!(pane.finished_selection(), None);
+        pane.input.field = None;
+        pane.driven = true;
+        pane.selected(text("the agent's"));
+        pane.driven = false;
+        assert_eq!(pane.finished_selection(), None);
     }
 
     #[test]
