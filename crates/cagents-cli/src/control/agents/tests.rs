@@ -2131,6 +2131,14 @@ fn an_owner_is_told_whose_interrupted_work_a_person_may_have_gone_on_with() {
     let row = |taken_over| summary_row(&entry, &[], &[], taken_over, Detail::Sparse);
     assert_eq!(row(true)["taken_over"], true);
     assert_eq!(row(false).get("taken_over"), None);
+
+    // `--fields` offers every field a row can carry.
+    let complete = summary_row(&entry, &[], &[], true, Detail::Complete);
+    let mut carried: Vec<_> = complete.as_object().unwrap().keys().collect();
+    let mut offered = LIST_FIELDS.to_vec();
+    carried.sort();
+    offered.sort();
+    assert_eq!(carried, offered);
 }
 
 /// Agents of one project are listed relative to it, under its name;
