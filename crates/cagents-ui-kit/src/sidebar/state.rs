@@ -818,6 +818,25 @@ impl SidebarState {
         !changed.is_empty()
     }
 
+    /// The requests of `project` that wait for the user's approval with no
+    /// open pane to show them.
+    pub fn project_requests(&self, project: ProjectId) -> &[ProjectRequest] {
+        self.nav.project_requests(project)
+    }
+
+    /// Replaces the requests of each project that wait for the user's approval
+    /// with no open pane to show them. Returns whether any changed.
+    pub fn set_project_requests(
+        &mut self,
+        requests: BTreeMap<ProjectId, Vec<ProjectRequest>>,
+    ) -> bool {
+        if self.nav.project_requests == requests {
+            return false;
+        }
+        self.nav.project_requests = requests;
+        true
+    }
+
     /// Replaces the cards whose agent goes on by itself once its account has
     /// usage again. Returns whether any card's attention changed.
     pub fn set_usage_waits(&mut self, cards: BTreeSet<CardId>) -> bool {
@@ -2702,6 +2721,7 @@ impl SidebarState {
             | SidebarAction::OpenRepositoryPicker
             | SidebarAction::ActivateRow(_)
             | SidebarAction::ActivatePaletteWorkspace(_)
+            | SidebarAction::ReviewRequest { .. }
             | SidebarAction::CancelWorktreeOperation(_)
             | SidebarAction::DismissWorktreeOperation(_)
             | SidebarAction::EditWorktreeOperation(_)
