@@ -39,11 +39,18 @@ data class ConnectionSettings(
      * alone. Two computers can have the same address on different networks.
      */
     val ownPins: Boolean = false,
-    /** Whether its host key came from a pairing code, rather than being trusted on first use. */
+    /** Whether its host key came from a pairing code or a computer paired by one, rather than being trusted on first use. */
     val paired: Boolean = name.isNotEmpty(),
+    /** Whether this phone was paired with it by its own code, so that it may introduce the person's others. */
+    val byCode: Boolean = false,
+    /** The address it last answered at; empty before it has. */
+    val reachedAt: String = "",
 ) {
     /** The preferred address. */
     val host: String get() = hosts.firstOrNull().orEmpty()
+
+    /** Its addresses, the one that worked last first. */
+    val hostsToTry: List<String> get() = hosts.sortedByDescending { it == reachedAt }
 
     /** How to refer to the computer. */
     val label: String get() = name.ifBlank { host }
