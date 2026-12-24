@@ -73,6 +73,18 @@ fn each_page_reports_its_own_title_and_an_untitled_one_none() {
     let again = loaded(&host);
     assert!(again.iter().all(Option::is_none), "{again:?}");
 
+    titled(go(""), Some("First"));
+    host.send(Request::Reload {
+        pane: PANE,
+        fresh: false,
+        past_cache: false,
+    });
+    let again = loaded(&host);
+    assert!(
+        again.iter().all(|title| title.as_deref() == Some("First")),
+        "{again:?}"
+    );
+
     host.send(Request::Navigate {
         pane: PANE,
         url: format!("{base}moves"),
@@ -86,5 +98,35 @@ fn each_page_reports_its_own_title_and_an_untitled_one_none() {
             (title == "Moved").then_some(())
         }
         _ => None,
+    });
+}
+
+/// A page that changes its title while another address loads still says so:
+/// the person may stop the load and stay.
+#[test]
+fn a_page_keeps_its_title_while_another_loads() {
+    let base = support::serve(|path| {
+        if path == "/slow" {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+        "<title>0</title><script>let n = 0; setInterval(() => document.title = ++n, 200)</script>"
+            .into()
+    });
+    let host = Host::start("titles-pending");
+    host.open(base.clone(), None);
+    loaded(&host);
+    host.send(Request::Navigate {
+        pane: PANE,
+        url: format!("{base}slow"),
+        fresh: false,
+    });
+    host.until(|event| matches!(event, Event::Loading { loading: true, .. }).then_some(()));
+    let mut changed = 0;
+    host.until(|event| {
+        if let Event::Title { title, .. } = event {
+            assert!(title.is_some(), "the page lost its title");
+            changed += 1;
+        }
+        (changed == 3).then_some(())
     });
 }

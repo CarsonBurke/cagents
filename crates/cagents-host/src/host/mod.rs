@@ -1184,6 +1184,10 @@ fn open_workspace(
             false
         }
     };
+    // Best effort: a title left behind goes when its page next loads.
+    if let Err(error) = registry.forget_page_titles() {
+        tracing::warn!(%error, "saved page titles were not cleared");
+    }
     let workspace = state::WorkspaceConnections::open(registry);
     let durable = repaired && workspace.durable();
     if (require_durable_workspace && !durable)

@@ -676,14 +676,15 @@ wrap_display_handler! {
         fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
             // Chromium gives a page that has no title, or none yet, its
             // address for one. Only the page's history entry tells the two
-            // apart: its title is the one the page wrote.
-            let written = browser
-                .and_then(|browser| browser.host())
-                .and_then(|host| host.visible_navigation_entry())
-                .map(|entry| CefString::from(&entry.title()).to_string());
-            let title = text(title).filter(|title| {
-                !title.is_empty() && written.as_ref() == Some(title)
-            });
+            // apart: its title is the one the page wrote. The visible entry
+            // could be one still loading.
+            let written = Entries::default();
+            if let Some(host) = browser.and_then(|browser| browser.host()) {
+                let mut visitor = EntriesBuilder::new(written.clone());
+                host.navigation_entries(Some(&mut visitor), 1);
+            }
+            let written = written.take().title;
+            let title = text(title).filter(|title| !title.is_empty() && *title == written);
             host::send(Event::Title { pane: self.pane.0, title }, Vec::new());
         }
 
@@ -900,8 +901,30 @@ wrap_request_handler! {
     }
 }
 
+/// The entries of a pane's history that CEF visited.
+#[derive(Default)]
+struct Visited {
+    urls: Vec<String>,
+    /// Where the pane is among them.
+    current: usize,
+    /// The title the page there wrote, or nothing.
+    title: String,
+}
+
 #[derive(Clone, Default)]
-struct Entries(Arc<Mutex<(Vec<String>, usize)>>);
+struct Entries(Arc<Mutex<Visited>>);
+
+impl Entries {
+    /// CEF visits the entries before `navigation_entries` returns.
+    fn take(&self) -> Visited {
+        std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
 
 wrap_navigation_entry_visitor! {
     struct EntriesBuilder {
@@ -918,9 +941,10 @@ wrap_navigation_entry_visitor! {
         ) -> ::std::os::raw::c_int {
             let mut entries = self.entries.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = entry {
-                entries.0.push(CefString::from(&entry.url()).to_string());
+                entries.urls.push(CefString::from(&entry.url()).to_string());
                 if current == 1 {
-                    entries.1 = index.max(0) as usize;
+                    entries.current = index.max(0) as usize;
+                    entries.title = CefString::from(&entry.title()).to_string();
                 }
             }
             1
@@ -929,7 +953,7 @@ wrap_navigation_entry_visitor! {
 }
 
 /// Sends the pane's session history, once its main frame has committed a
-/// document. CEF visits the entries before `navigation_entries` returns.
+/// document.
 fn send_history(pane: PaneId, browser: &BrowserHost) {
     if !host::has_committed(pane) {
         return;
@@ -937,12 +961,11 @@ fn send_history(pane: PaneId, browser: &BrowserHost) {
     let entries = Entries::default();
     let mut visitor = EntriesBuilder::new(entries.clone());
     browser.navigation_entries(Some(&mut visitor), 0);
-    let (entries, current) = std::mem::take(
-        &mut *entries
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
+    let Visited {
+        urls: entries,
+        current,
+        ..
+    } = entries.take();
     if !entries.is_empty() {
         let current = current.min(entries.len() - 1);
         host::send(
