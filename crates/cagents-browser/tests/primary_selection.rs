@@ -23,12 +23,13 @@ const FIELD: &str = "<title>field</title><style>* { margin: 0; font-size: 40px }
 const LINK: &str = "<title>link</title><style>* { margin: 0; font-size: 80px }</style>\
     <a href='/other'>a link to it</a><script>\
     let clicked = 0;\
+    let clicks = 0;\
     addEventListener('mouseup', (event) => {\
       if (event.button === 1) clicked = performance.now();\
     });\
     addEventListener('mousedown', (event) => {\
       if (event.button === 2 && clicked)\
-        document.title = `after ${Math.round(performance.now() - clicked)}`;\
+        document.title = `click ${++clicks} after ${Math.round(performance.now() - clicked)}`;\
     });\
     </script>";
 
@@ -63,6 +64,10 @@ fn selected_text_is_the_primary_selection_and_a_middle_click_pastes_it() {
     let base = support::serve(|_| FIELD.into());
     let host = Host::start("primary-selection");
     host.open(base, None);
+    host.send(Request::SetFocus {
+        pane: PANE,
+        focused: true,
+    });
     let selected = until_heard(
         &host,
         || {
@@ -81,6 +86,18 @@ fn selected_text_is_the_primary_selection_and_a_middle_click_pastes_it() {
     assert_eq!(selected.trim(), "selected");
 
     click(&host, 100.0, 150.0, MouseButton::Middle);
+    // Typed before the text is in, it belongs after it.
+    for pressed in [true, false] {
+        host.send(Request::Key {
+            pane: PANE,
+            pressed,
+            key: "x".into(),
+            code: "KeyX".into(),
+            location: Default::default(),
+            modifiers: Default::default(),
+            repeat: false,
+        });
+    }
     let id = host.until(|event| match event {
         Event::ClipboardRead { id, primary, .. } => {
             assert!(primary, "it asked for the clipboard");
@@ -94,7 +111,7 @@ fn selected_text_is_the_primary_selection_and_a_middle_click_pastes_it() {
         text: Some("from elsewhere".into()),
     });
     host.until(|event| {
-        matches!(event, Event::Title { title: Some(title), .. } if title == "holds from elsewhere")
+        matches!(event, Event::Title { title: Some(title), .. } if title == "holds from elsewherex")
             .then_some(())
     });
 }
@@ -119,7 +136,7 @@ fn what_follows_a_middle_click_on_a_link_is_not_kept_waiting() {
                 |event| match event {
                     Event::Title {
                         title: Some(title), ..
-                    } => title.strip_prefix("after ")?.parse::<u32>().ok(),
+                    } => title.split_once(" after ")?.1.parse::<u32>().ok(),
                     Event::ClipboardRead { id, .. } => {
                         host.send(Request::Paste {
                             pane: PANE,
