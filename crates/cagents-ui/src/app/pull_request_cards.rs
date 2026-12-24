@@ -980,7 +980,12 @@ mod tests {
         let (mut app, _) = pull_request_test_app(&[7]);
         app.settings.candidates_enabled = true;
         app.refresh_ui.focused = true;
+        drop(app.workspace.resize_viewport(3000.0));
         let card = open_review(&mut app);
+        assert_eq!(
+            app.workspace.visibility(card),
+            Some(VisibilityClass::Visible)
+        );
         let act = |app: &mut Cagents, action| {
             drop(app.apply_pull_request_review(card, action));
             let read = pane(app, card).read.as_ref();
