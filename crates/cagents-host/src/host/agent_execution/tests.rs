@@ -10558,6 +10558,330 @@ fn a_prompt_for_a_busy_agent_waits_unsent_and_runs_when_the_run_settles() {
     drop(courier);
 }
 
+/// A follow-up for an idle agent is not lost to its caller because every
+/// agent slot is taken: it starts by itself once another agent's run ends.
+#[test]
+fn a_prompt_past_the_agent_limit_waits_unsent_and_runs_when_a_slot_frees() {
+    use crate::agent_execution::{
+        AcceptanceError, WAITS_FOR_SLOT,
+        concurrency::{Limits, Setting},
+    };
+    if isolated("a_prompt_past_the_agent_limit_waits_unsent_and_runs_when_a_slot_frees").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let idle = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .use_concurrency(Setting::fixed(Limits {
+            per_caller: 1,
+            total: 1,
+        }));
+    let other = Submit {
+        idempotency_key: "takes-the-slot".into(),
+        ..request.clone()
+    };
+    let busy = busy_agent(&host, other, root);
+    let sent = prompts(root);
+
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let (waiting, start) = super::prompt(
+        &host,
+        &Authority::default(),
+        Submit {
+            destination: Destination::Existing(idle.agent.id),
+            prompt: "Next".into(),
+            idempotency_key: "past-the-limit".into(),
+            ..request.clone()
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(start, Start::Queued { behind: None });
+    assert_eq!(
+        waiting.run.result.diagnostic.as_deref(),
+        Some(WAITS_FOR_SLOT)
+    );
+    let new = Submit {
+        idempotency_key: "new-agent".into(),
+        ..request
+    };
+    assert!(matches!(
+        submit(&host, &Authority::default(), new),
+        Err(AcceptanceError::LimitReached(_))
+    ));
+    courier.wake_and_wait_for_scan();
+    assert_eq!(prompts(root), sent, "it was sent without a slot");
+
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    assert_eq!(settled(&host, busy.run.id).state, State::Succeeded);
+    let ran = settled(&host, waiting.run.id);
+    assert_eq!(ran.state, State::Succeeded, "{ran:?}");
+    assert_eq!(ran.result.diagnostic, None);
+    assert_eq!(prompts(root), sent + 1);
+    drop(courier);
+}
+
+/// Lets the person have one agent run at once, which another agent has. The
+/// run is never sent, so nothing but the test ends it.
+fn take_the_only_slot(host: &SharedHost, request: &Submit) -> Accepted {
+    use crate::agent_execution::concurrency::Setting;
+    let registry = registry(host).unwrap();
+    let mut registry = registry.lock().unwrap();
+    registry.use_concurrency(Setting::fixed(slots(1)));
+    registry
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                idempotency_key: "takes-the-slot".into(),
+                ..request.clone()
+            },
+            now(),
+        )
+        .unwrap()
+}
+
+fn slots(total: usize) -> crate::agent_execution::concurrency::Limits {
+    crate::agent_execution::concurrency::Limits {
+        per_caller: total,
+        total,
+    }
+}
+
+fn waits_for_slot(host: &SharedHost, run: RunId) -> bool {
+    let registry = registry(host).unwrap();
+    let registry = registry.lock().unwrap();
+    registry.agent_run_waits_for_slot(run).unwrap()
+}
+
+/// Raising the limit changes no run, so the courier has to look by itself.
+#[test]
+fn a_raised_agent_limit_starts_what_waits_for_a_slot() {
+    if isolated("a_raised_agent_limit_starts_what_waits_for_a_slot").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    let idle = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    take_the_only_slot(&host, &request);
+    let (waiting, start) = super::prompt(
+        &host,
+        &Authority::default(),
+        Submit {
+            destination: Destination::Existing(idle.agent.id),
+            idempotency_key: "waits".into(),
+            ..request
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(start, Start::Queued { behind: None });
+    let other_agents = |accepted: &Accepted| accepted.agent.id != idle.agent.id;
+    assert!(
+        super::start_queued(&host, other_agents).unwrap(),
+        "the courier must look again without an edge"
+    );
+    assert!(waits_for_slot(&host, waiting.run.id));
+
+    registry(&host).unwrap().lock().unwrap().use_concurrency(
+        crate::agent_execution::concurrency::Setting::fixed(slots(2)),
+    );
+    assert!(!super::start_queued(&host, other_agents).unwrap());
+    let ran = settled(&host, waiting.run.id);
+    assert_eq!(ran.state, State::Succeeded, "{ran:?}");
+}
+
+/// A prompt that waits for a slot does so before its agent's conversation is
+/// opened again, and can still be taken back.
+#[test]
+fn an_interrupt_withdraws_a_prompt_that_waits_for_a_slot_without_a_process() {
+    if isolated("an_interrupt_withdraws_a_prompt_that_waits_for_a_slot_without_a_process").is_some()
+    {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    let idle = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    super::super::finish_chat_shutdown(&host).unwrap();
+    take_the_only_slot(&host, &request);
+    let prompt = |key: &str| {
+        super::prompt(
+            &host,
+            &Authority::default(),
+            Submit {
+                destination: Destination::Existing(idle.agent.id),
+                idempotency_key: key.into(),
+                ..request.clone()
+            },
+            false,
+        )
+        .unwrap()
+    };
+    let (waiting, start) = prompt("withdrawn");
+    assert_eq!(start, Start::Queued { behind: None });
+    process(
+        &host,
+        Authority::default(),
+        Operation::Control {
+            agent: idle.agent.id,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    )
+    .unwrap();
+    let ended = settled(&host, waiting.run.id);
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.diagnostic.as_deref(), Some(super::WITHDRAWN));
+
+    // Closing the agent ends one too, which then promises nothing.
+    let (waiting, _) = prompt("closes");
+    assert!(waits_for_slot(&host, waiting.run.id));
+    close(&host, &Authority::default(), idle.agent.id).unwrap();
+    let ended = settled(&host, waiting.run.id);
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.diagnostic, None);
+}
+
+/// The provider of a held agent still runs, so an interrupt that takes back
+/// what waits for a slot says that it stopped nothing else.
+#[test]
+fn an_interrupt_of_a_held_agent_withdraws_what_waits_and_says_it_reached_nothing() {
+    use crate::host::state::HeldAgent;
+    if isolated("an_interrupt_of_a_held_agent_withdraws_what_waits_and_says_it_reached_nothing")
+        .is_some()
+    {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    let idle = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    let (agent, _) = status(&host, &Authority::default(), idle.agent.id).unwrap();
+    let Some(HostedSession::Chat(session)) = agent.session else {
+        panic!("expected the Claude actor");
+    };
+    let attached = {
+        let mut state = host.lock().unwrap();
+        state.hold_agent(
+            session.id,
+            HeldAgent {
+                agent: Some(agent.id),
+                title: None,
+                reason: "the console did not start".into(),
+                helper: crate::daemon::holder_registry::Process::read(std::process::id() as i32)
+                    .unwrap(),
+                sources: vec![session.clone()],
+                runs: None,
+            },
+        );
+        state.chats.remove(&session.id).unwrap()
+    };
+    take_the_only_slot(&host, &request);
+    let registry = registry(&host).unwrap();
+    let waiting = registry
+        .lock()
+        .unwrap()
+        .submit_agent_next(
+            &Origin::User,
+            &Submit {
+                destination: Destination::Existing(agent.id),
+                idempotency_key: "waits".into(),
+                ..request
+            },
+            now(),
+        )
+        .unwrap();
+    let error = process(
+        &host,
+        Authority::default(),
+        Operation::Control {
+            agent: agent.id,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("the console did not start"), "{error}");
+    assert!(error.contains("withdrawn unsent"), "{error}");
+    let ended = settled(&host, waiting.run.id);
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.diagnostic.as_deref(), Some(super::WITHDRAWN));
+
+    let mut state = host.lock().unwrap();
+    state.chats.insert(session.id, attached);
+    state.settle_native_adoption(session.id);
+}
+
+/// Work is not stopped for a prompt that could not run in its place.
+#[test]
+fn an_interrupting_prompt_without_a_slot_stops_nothing() {
+    if isolated("an_interrupting_prompt_without_a_slot_stops_nothing").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("takes-steers"), "").unwrap();
+    let (first, handle) = settled_agent_before_resume(&host, request.clone());
+    resume_provider_turn(root, &handle);
+    let holder = take_the_only_slot(&host, &request);
+    let correction = Submit {
+        destination: Destination::Existing(first.agent),
+        prompt: "Go another way".into(),
+        idempotency_key: "correction".into(),
+        ..request
+    };
+    let (waiting, start) =
+        super::prompt(&host, &Authority::default(), correction.clone(), true).unwrap();
+    assert_eq!(start, Start::Queued { behind: None });
+    assert!(waits_for_slot(&host, waiting.run.id));
+
+    // Nor by the first of two at once, which finds the other ahead of it.
+    let second = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .submit_agent_next(
+            &Origin::User,
+            &Submit {
+                idempotency_key: "second-correction".into(),
+                ..correction
+            },
+            now(),
+        )
+        .unwrap();
+    let (start, target) = super::start_with_interrupt(&host, &waiting, true).unwrap();
+    assert_eq!(
+        start,
+        Start::Queued {
+            behind: Some(second.run.id)
+        }
+    );
+    assert!(target.is_none());
+    assert_eq!(handle.parent_activity(), Some(State::Running));
+    assert!(!root.join("interrupts").exists());
+
+    // With the slot free, the turn ends by itself and the prompt goes.
+    for run in [second.run.id, holder.run.id] {
+        assert!(finish_failure_registry(
+            &registry(&host).unwrap(),
+            run,
+            State::Cancelled,
+            "fixture".into(),
+        ));
+    }
+    std::fs::write(root.join("resume-result"), "").unwrap();
+    eventually(|| handle.is_idle(), "the turn never ended");
+    super::start_queued(&host, |_| false).unwrap();
+    let ran = settled(&host, waiting.run.id);
+    assert_eq!(ran.state, State::Succeeded, "{ran:?}");
+    assert!(!root.join("interrupts").exists());
+}
+
 /// The agent reads a prompt that interrupts it first, then what waited, in
 /// its order.
 #[test]
