@@ -247,6 +247,17 @@ keep the arrow.
 `interaction::context_menu::tests::only_rows_that_do_something_show_the_pointer`
 in `crates/cagents-ui-kit` covers it.
 
+# Applications can read an open context menu
+
+A context menu is an overlay, which iced's accessibility tree never reads, and
+its rows are shared widgets with no names of their own (cagents #9687).
+`menu_items` now names each row it makes and `Tree::named` names a custom one;
+`ContextMenu::open_menus` lists the menus open now with their rows' names,
+states and bounds. cagents' menu surface makes its accessibility nodes from it.
+
+`interaction::context_menu::tests::an_open_menu_reads_as_a_menu_of_its_items`
+in `crates/cagents-ui-kit` covers it.
+
 # Applications hear that Tab moved the focus
 
 `keyboard_nav::Action::FocusNext` and `FocusPrevious` moved the focus with

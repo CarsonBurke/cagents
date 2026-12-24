@@ -2970,7 +2970,8 @@ impl Runtime {
         if transitioning
             && self.queued.is_none()
             && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
-            && !(matches!(transition, ViewTransition::Connecting) && says_opening)
+            && !(matches!(transition, ViewTransition::Connecting)
+                && (says_opening || self.says_reconnecting()))
         {
             content.push(transition_status(transition, target.card));
         }
