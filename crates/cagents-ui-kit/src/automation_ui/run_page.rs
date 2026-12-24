@@ -248,7 +248,6 @@ fn run_origin(firing: &Firing, calendar: &Calendar) -> String {
         Trigger::Scheduled { occurrence } => {
             format!("Scheduled for {}", moment(calendar, occurrence.due_ms))
         }
-        Trigger::Manual { .. } => "Run by hand".into(),
         trigger => event_label(trigger),
     }
 }

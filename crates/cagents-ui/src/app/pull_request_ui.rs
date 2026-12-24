@@ -946,6 +946,7 @@ impl Cagents {
             self.automation_ui.set_run_work(run.run_work());
         } else if self.automation_ui.run_chat().is_none() {
             self.pull_request_inspector.run.retarget(None);
+            self.automation_ui.set_run_work(None);
         }
     }
 

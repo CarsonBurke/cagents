@@ -1051,6 +1051,11 @@ impl Outline {
             .1
     }
 
+    /// Whether any text has `part` in it.
+    pub(super) fn says(&self, part: &str) -> bool {
+        self.texts.iter().any(|(text, _)| text.contains(part))
+    }
+
     /// The first text that has `part` in it.
     fn part(&self, part: &str) -> cosmic::iced::Rectangle {
         self.texts
@@ -1464,7 +1469,8 @@ fn selected_automation_leads_with_its_actions_and_folds_its_instructions() {
             outline
                 .texts
                 .iter()
-                .any(|(text, _)| text.contains(" · Manual · ") && !text.contains("Daily review")),
+                .any(|(text, _)| text.contains(" · Started by hand · ")
+                    && !text.contains("Daily review")),
             "a run under its own automation does not repeat its name"
         );
     }
@@ -7363,7 +7369,7 @@ fn retained_history_press_cannot_open_a_replacement_after_explicit_refresh() {
     use cosmic::iced::{Event, Rectangle, Size, mouse};
     fn row_label(firing: &Firing) -> String {
         format!(
-            "{} · {} · Manual · {}",
+            "{} · {} · Started by hand · {}",
             firing.name,
             ago(&Calendar::now(), firing.created_ms),
             firing_state_label(firing, &Calendar::now()),

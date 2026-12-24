@@ -1839,7 +1839,7 @@ impl Registry {
                 SkipReason::MissedDeadline
             }),
             diagnostic: Some(format!(
-                "Skipped every time it was due from {} until {} ({}), its next.",
+                "Skipped every time from {} up to its next, {} ({}).",
                 expected.local.replacen('T', " ", 1),
                 next.local.replacen('T', " ", 1),
                 automation

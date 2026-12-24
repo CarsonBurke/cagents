@@ -102,7 +102,10 @@ fn work_row(item: &WorkItem) -> Element<'_, Action> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Outline, automation, buttons, run_of};
+    use super::super::{
+        test_support::automation,
+        tests::{Outline, buttons, run_of},
+    };
     use super::*;
 
     #[test]
@@ -113,12 +116,7 @@ mod tests {
             run: Some(detail),
             ..Default::default()
         };
-        let says = |state: &State, part: &str| {
-            Outline::of(state, 900.0, 700.0)
-                .texts
-                .iter()
-                .any(|(text, _)| text.contains(part))
-        };
+        let says = |state: &State, part: &str| Outline::of(state, 900.0, 700.0).says(part);
         assert!(!says(&state, "worked on"), "nothing was read yet");
         state.set_run_work(Some(RunWork::default()));
         assert!(!says(&state, "worked on"));
