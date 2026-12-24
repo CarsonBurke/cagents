@@ -2538,7 +2538,7 @@ fn archiving_a_duplicate_keeps_existing_session_resolution() {
 }
 
 /// An archived account is listed under Archived and comes back as the same
-/// account, unless that would list one login twice.
+/// account, unless a listed account uses the same files.
 #[test]
 fn an_archived_duplicate_can_be_restored_and_archived_again() {
     let directory = tempfile::tempdir().unwrap();
