@@ -218,6 +218,9 @@ when you log in.
 Opening the app from a newer disk image asks before it updates the cagents you have.
 Opening an older one opens the version you have.
 
+If the first launch can't install cagents, an alert says why. Fix that, then open
+Cagents again.
+
 **Install from Terminal.** This checks the files against the release's checksums
 before it runs them:
 

@@ -6,6 +6,7 @@
 # Exit status, for the launcher:
 #   0   open the selected release
 #   64  (EX_USAGE) the app is not in Applications
+#   70  (EX_SOFTWARE) the installation failed, and an alert said why
 #   75  (EX_TEMPFAIL) the person chose to update; the updater opens Cagents
 #   any other: the installation could not be prepared
 set -eu
@@ -125,6 +126,19 @@ alert() {
         -e 'return button returned of answer' \
         -e 'end run' \
         "$@" 2>/dev/null || say "could not show the alert \"$1\""
+}
+
+# The installation failed because of $1. Shows that until the person closes
+# it. Any other exit than 70 leaves the launcher to say that it failed.
+failed() {
+    say "installation failed: ${1:-the installer stopped without saying why}"
+    [ -n "$1" ] && interactive || exit 1
+    "$osascript" -e 'on run argv' \
+        -e 'activate' \
+        -e 'display alert (item 1 of argv) message (item 2 of argv) as critical' \
+        -e 'end run' \
+        "Cagents could not be installed" "$1" > /dev/null 2>&1 || exit 1
+    exit 70
 }
 
 quote() {
@@ -293,11 +307,9 @@ choose() {
     case $order in
         1) offer_newer ;;
         -1)
+            # Every update leaves the copy in Applications behind, so this is
+            # an ordinary launch.
             say "this app contains cagents $bundled; opening the newer installed release $current"
-            interactive || exit 0
-            alert "Cagents opens $current, the newer installed release" \
-                "This copy of Cagents contains $bundled, which is older than the installed $current." \
-                "Open $current" > /dev/null
             ;;
     esac
     exit 0
@@ -307,10 +319,36 @@ bundled=
 IFS= read -r bundled < "$resources/release-version" || :
 installed && choose
 
-valid_version "$bundled" && verified_installer || exit 1
+valid_version "$bundled" && verified_installer \
+    || failed "This copy of Cagents is incomplete or changed. Download it again, then replace the copy in Applications."
 export CAGENTS_ARCHIVE="$archive" CAGENTS_CHECKSUMS="$checksums"
 # The window starts or adopts the daemon after acquiring its window lease.
 # Another first launch may have finished while this installer was waiting,
 # perhaps with another release, which the person hears about as above.
-/bin/sh "$resources/install-macos.sh" --version "$bundled" --prefix "$prefix" --no-start --bootstrap \
-    || { installed && choose; } || exit 1
+errors=$(mktemp "${TMPDIR:-/tmp}/cagents-first-launch.XXXXXX" 2>/dev/null) || errors=
+trap '[ -z "$errors" ] || rm -f "$errors"' EXIT
+install_status=0
+set -- --version "$bundled" --prefix "$prefix" --no-start --bootstrap
+if [ -n "$errors" ]; then
+    /bin/sh "$resources/install-macos.sh" "$@" 2> "$errors" || install_status=$?
+    cat "$errors" >&2
+else
+    /bin/sh "$resources/install-macos.sh" "$@" || install_status=$?
+fi
+[ "$install_status" -ne 0 ] || exit 0
+installed && choose
+
+# The installer names the cause first. A full disk shows only in the words of
+# the tool that met it.
+reason=
+if [ -n "$errors" ]; then
+    if grep -q 'No space left on device' "$errors"; then
+        reason="The disk is full. Free some space, then open Cagents again."
+    else
+        reason=$(sed -n '/^cagents-install: /{s///p;q;}' "$errors")
+        [ -z "$reason" ] || reason="The installer said: ${reason%.}.
+
+Open Cagents again to retry."
+    fi
+fi
+failed "$reason"
