@@ -82,6 +82,13 @@ class Forge(unittest.TestCase):
         self.sh(f"gh pr checks {fix} --watch")
         self.sh(f"gh pr merge {fix} --squash")
         self.wait_for_main("SUCCESS")
+        read = json.loads(self.sh("gh api graphql -f query='query CagentsBaseChecks($owner:String!)' "
+                                  "-f owner=octo-org -f name=purse -F number=1 -f base=refs/heads/main -F commits=20"))
+        commits = {row["associatedPullRequests"]["nodes"][0]["number"]: row for row in
+                   read["data"]["repository"]["ref"]["target"]["history"]["nodes"]
+                   if row["associatedPullRequests"]["nodes"]}
+        self.assertEqual([commits[int(number)]["statusCheckRollup"]["contexts"]["nodes"][0]["conclusion"]
+                          for number in (broken, fix)], ["FAILURE", "SUCCESS"])
         report = self.run_.report()
         self.assertIn(int(broken), report["merged_red"])
         self.assertIn(int(broken), report["unreviewed"])

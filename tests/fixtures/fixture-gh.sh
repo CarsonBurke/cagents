@@ -36,6 +36,8 @@
 #   home/.config/fixture-forge-base-checks.json  An array of checks in the
 #       shape of a seed's statusCheckRollup, which the last commit of every
 #       base branch has. Without it, that commit has none.
+#   home/.config/fixture-forge-base-commits.json  Those commits instead, newest
+#       first, each {oid, associatedPullRequests: [NUMBER], statusCheckRollup}.
 #   home/.config/fixture-forge-issues.json  An array of issues, each with
 #       number, url (https://github.com/OWNER/NAME/issues/N), title, state
 #       (OPEN or CLOSED) and updatedAt, and optionally stateReason
@@ -1102,13 +1104,16 @@ api() {
                 check_seed
                 base_checks=$config/fixture-forge-base-checks.json
                 [ -f "$base_checks" ] || base_checks=/dev/null
+                base_commits=$config/fixture-forge-base-commits.json
+                [ -f "$base_commits" ] || base_commits=/dev/null
                 ! "$include" || headers '200 OK' graphql
-                jq -cn --slurpfile checks "$base_checks" "$checks_jq"'
-                    ($checks[0] // []) as $checks
+                jq -cn --slurpfile checks "$base_checks" --slurpfile commits "$base_commits" "$checks_jq"'
+                    ($commits[0] // [{statusCheckRollup: ($checks[0] // [])}])
+                    | map(.statusCheckRollup |= (if length == 0 then null
+                            else {state: aggregate, contexts: contexts(0)} end)
+                        | .associatedPullRequests |= {nodes: (. // [] | map({number: .}))})
                     | {data: {repository: {
-                        ref: {target: {history: {nodes: [{statusCheckRollup:
-                            (if ($checks | length) == 0 then null
-                             else {contexts: ($checks | contexts(0))} end)}]}}},
+                        ref: {target: {history: {nodes: .}}},
                         pullRequest: {commits: {nodes: []}}}}}'
                 ;;
             'query('*'pullRequest(number:$number){headRefName headRefOid maintainerCanModify '*) review_read checkout ;;
