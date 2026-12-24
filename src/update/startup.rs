@@ -124,12 +124,12 @@ impl Snapshot {
                 }
                 Some(UpdatePhase::Failed) => "The update did not complete",
                 Some(UpdatePhase::Cancelled) => "The update was cancelled",
-                Some(_) => "Update completion is unconfirmed",
+                Some(_) => "The update may not have finished",
                 None => "Update status is unavailable",
             };
         }
         if self.helper_lock != LockState::Held {
-            return "Waiting for the update owner";
+            return "Waiting for another update";
         }
         match self.job.as_ref().map(|job| &job.phase) {
             Some(UpdatePhase::Starting) => "Preparing the update",
@@ -144,8 +144,8 @@ impl Snapshot {
             Some(UpdatePhase::Failed) if self.job.as_ref().is_some_and(|job| job.refused) => {
                 "The update was not installed"
             }
-            Some(UpdatePhase::Failed) => "Waiting for update recovery to finish",
-            Some(UpdatePhase::Cancelled) => "Finishing update cancellation",
+            Some(UpdatePhase::Failed) => "Putting things back after a failed update",
+            Some(UpdatePhase::Cancelled) => "Cancelling the update",
             _ => "Checking update progress",
         }
     }
@@ -158,34 +158,34 @@ impl Snapshot {
                 Some(job) if job.phase == UpdatePhase::Failed && job.refused =>
                     "Something held the update back, so nothing was installed. Open cagents to see what, then update again.".into(),
                 Some(job) if job.phase == UpdatePhase::Failed && job.daemon_timeout =>
-                    "The background service did not finish starting. Open cagents to review recovery, or check diagnostics before trying again.".into(),
+                    "The background service did not finish starting. Open cagents to see how to recover.".into(),
                 Some(job) if !job.phase.is_terminal() =>
-                    "The update lease is no longer held. Its last recorded phase is not proof that the update completed. You can safely try opening cagents through the normal startup checks.".into(),
-                _ => "You can try opening cagents through its normal startup checks. This does not restart the updater or discard saved work.".into(),
+                    "The update stopped before it said it was done. Opening cagents is safe: it checks the installation first.".into(),
+                _ => "Opening cagents is safe: it checks the installation first, doesn't start the update again and keeps your saved work.".into(),
             };
         }
         let Some(job) = &self.job else {
-            return "Update progress could not be verified. Keep this window open to check again, or try focusing an existing cagents window.".into();
+            return "Couldn't read how far the update is. This window keeps checking. You can also go to a cagents window that is already open.".into();
         };
         if self.helper_lock != LockState::Held {
-            return "The last update record could not be matched to current helper ownership. The installation is still locked; cagents will keep checking without starting another updater.".into();
+            return "Another update or installation seems to be running. This window keeps checking and starts nothing itself.".into();
         }
         if job.blocked > 0 {
-            return "An existing window needs attention before the update can continue. Open it to review unsaved work or a pending decision.".into();
+            return "A cagents window that is open has unsaved work or a question for you. Answer it there and the update goes on.".into();
         }
         if job.waiting > 0 {
             return format!(
-                "{} chat{} still need{} to finish. You can keep working in an existing window; no chat will be interrupted from here.",
+                "{} chat{} still need{} to finish. You can keep working in an existing window; the update interrupts none of them.",
                 job.waiting,
                 if job.waiting == 1 { "" } else { "s" },
                 if job.waiting == 1 { "s" } else { "" }
             );
         }
         match job.phase {
-            UpdatePhase::AwaitingConfirmation => "Open an existing window to review the update and approve its current impact. This window cannot approve changes on your behalf.".into(),
-            UpdatePhase::ClosingWindows => "The update is waiting for windows to save and close. Drafts and their existing save guards remain in place.".into(),
+            UpdatePhase::AwaitingConfirmation => "The update waits for your answer in a cagents window that is already open.".into(),
+            UpdatePhase::ClosingWindows => "Your windows are saving and closing. Drafts are kept.".into(),
             UpdatePhase::Installing => "Keep this window open. It follows the update and opens your window when it is done.".into(),
-            _ => "Progress updates automatically. No other updater or background service will be started while the installation is locked.".into(),
+            _ => "This window follows the update by itself.".into(),
         }
     }
     pub fn technical_summary(&self) -> String {
