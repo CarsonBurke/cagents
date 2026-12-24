@@ -672,8 +672,7 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
             &mut tree.children[0],
             layout
                 .children()
-                .next()
-                .unwrap()
+                .next()?
                 .with_virtual_offset(layout.virtual_offset()),
             renderer,
             viewport,

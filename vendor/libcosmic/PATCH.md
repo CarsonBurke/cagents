@@ -267,3 +267,11 @@ visible part of a list with the list left where it was (cagents #2652).
 none by default. cagents and ceditor return
 `cagents_ui_kit::interaction::reveal_focused`, which scrolls every list around
 the focused control to it.
+
+# A button with no content layout raises no overlay
+
+`Button::overlay` unwrapped its content's layout, although `Button::draw`
+already returns when there is none. A layout made for another widget now costs
+the overlay for that frame instead of the application. The known cause is
+fixed in `vendor/iced-runtime/README.cagents.md`, "An overlay is drawn with its
+own layout".
