@@ -590,12 +590,12 @@ impl RepositoryRuntime {
     /// this comparison offers it.
     fn hunk_entries(&self) -> Vec<Entry> {
         let offers = self.hunk_offers();
-        let unchanged = if self.selection().is_none() {
+        let refused = if self.selection().is_none() {
             Some("Nothing is selected")
         } else if self.hunk_at_caret().is_none() {
             Some("This line hasn’t changed")
         } else {
-            None
+            self.hunks_withheld()
         };
         let waiting = if self.is_saving() {
             "The file is being saved"
@@ -609,7 +609,7 @@ impl RepositoryRuntime {
             } else {
                 "Unstage this change"
             };
-            let refusal = unchanged.or_else(|| {
+            let refusal = refused.or_else(|| {
                 (!self.can_stage_hunks()).then_some(if self.is_dirty() && !self.is_saving() {
                     "Save the file first"
                 } else {
@@ -619,7 +619,7 @@ impl RepositoryRuntime {
             entries.push((label, DiffTextCommand::StageChange(stage), refusal));
         }
         if offers.revert {
-            let refusal = unchanged.or((!self.can_revert_hunks()).then_some(waiting));
+            let refusal = refused.or((!self.can_revert_hunks()).then_some(waiting));
             entries.push(("Revert this change", DiffTextCommand::RevertChange, refusal));
         }
         entries
