@@ -24,7 +24,12 @@ pub fn out_of_usage(limit: &UsageLimit, provider: Provider, now_ms: u64) -> Opti
 const OUT: &str = "Out of usage";
 
 fn until(limit: &UsageLimit, now_ms: u64) -> Option<String> {
-    let at = jiff::Timestamp::from_second(limit.resets_at?).ok()?;
+    until_moment(limit.resets_at?, now_ms)
+}
+
+/// `None` where `at`, in Unix seconds, has passed.
+fn until_moment(at: i64, now_ms: u64) -> Option<String> {
+    let at = jiff::Timestamp::from_second(at).ok()?;
     let at = Calendar::at_unix_ms(now_ms).until(at)?;
     Some(format!("{OUT} until {at}"))
 }
@@ -41,14 +46,33 @@ pub fn limit_fact(limit: &UsageLimit, provider: Provider, now_ms: u64) -> Option
         .as_ref()
         .filter(|_| until.is_none())
         .map(|reset| format!("{} said it resets {reset}", provider.label()));
-    Some(Fact {
+    Some(out_fact(until.unwrap_or_else(|| OUT.to_owned()), detail))
+}
+
+/// [`limit_fact`] for a chat that goes on by itself at `until_ms`, or once
+/// there is usage again where that isn't known. `back` says that there is, and
+/// that it is about to.
+pub fn waiting_fact(until_ms: Option<u64>, back: bool, now_ms: u64) -> Fact {
+    const BACK: &str = "Usage is due back";
+    let resets_at = until_ms.and_then(|until| i64::try_from(until.div_ceil(1_000)).ok());
+    let words = match resets_at {
+        // To the millisecond, which is when the row is said again.
+        _ if back || until_ms.is_some_and(|until| until <= now_ms) => BACK.to_owned(),
+        Some(at) => until_moment(at, now_ms).unwrap_or_else(|| BACK.to_owned()),
+        None => OUT.to_owned(),
+    };
+    out_fact(words, None)
+}
+
+fn out_fact(words: String, detail: Option<String>) -> Fact {
+    Fact {
         kind: crate::sidebar::OUT_OF_USAGE.to_owned(),
-        words: until.unwrap_or_else(|| OUT.to_owned()),
+        words,
         unfinished: false,
         at_ms: None,
         detail,
         pull_request: None,
-    })
+    }
 }
 
 fn said_to_reset(provider: Provider, reset: &str) -> String {

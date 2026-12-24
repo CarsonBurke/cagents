@@ -2288,6 +2288,7 @@ fn channel_move_reaches_open_projects_and_reports_host_refusal_without_rehoming(
         &crate::daemon_health::State::Unresponsive {
             since: std::time::SystemTime::UNIX_EPOCH,
             timeout: std::time::Duration::from_secs(30),
+            disk: false,
         },
     );
     let notice = &app.notices.recent().next().unwrap().notice;
@@ -5142,7 +5143,7 @@ fn presentation_scoped_chrome_includes_retained_utility_and_keeps_focus() {
     assert_eq!(app.workspace.focused(), Some(utility));
     assert_eq!(app.card_state(utility), Some(&utility_state));
     assert_eq!(app.card_state(pane.id).unwrap().title, "Beside settings");
-    assert_eq!(app.card_chrome[&pane.id].title, browser_host::TITLE);
+    assert_eq!(app.card_chrome[&pane.id].title, "example.com");
     assert_eq!(app.card_chrome[&utility].title, "Settings");
 }
 
@@ -5279,7 +5280,7 @@ fn presentation_inactive_scope_refreshes_changed_active_primary_chrome() {
         "Manual conversation name"
     );
     assert_eq!(app.card_state(pane.id).unwrap().title, "Held local title");
-    assert_eq!(app.card_chrome[&pane.id].title, browser_host::TITLE);
+    assert_eq!(app.card_chrome[&pane.id].title, "example.com");
     let observed = (
         app.card_chrome[&first.id].title.clone(),
         app.card_chrome[&second.id].title.clone(),
@@ -12933,6 +12934,88 @@ fn settings_closed_in_a_shared_channel_stays_closed_across_view_edges() {
     drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(app.card_state(pane.id).unwrap().title, "After settings");
     assert!(closed(&app), "a view edge brought the settings pane back");
+}
+
+/// A project's own page shows the window's pages, which belong to no folder,
+/// beside that folder's panes. A shared update must leave them, and the
+/// person's focus, where they are.
+#[test]
+fn window_pages_stay_on_a_project_page_across_view_edges() {
+    let (mut app, _, _, pane) = channel_move_fixture();
+    let path = PathBuf::from("/repo");
+    let repository = PathBuf::from("/repo/.git");
+    let scope = Scope::Worktree {
+        repository: repository.clone(),
+        path: path.clone(),
+    };
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "repo".into(),
+        repository,
+        vec![crate::sidebar::SidebarWorktree::from_durable(
+            crate::model::WorktreeId::new(),
+            path.clone(),
+            None,
+        )],
+        vec![],
+    ));
+    app.known_worktree_roots.insert(path.clone());
+    app.active_workspace = Some(path.clone());
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.active_channel = None;
+    durable.channels.clear();
+    durable.card_scopes.insert(pane.id, path.clone());
+    app.workspace_model.channels.clear();
+    let mut view = View::empty(scope);
+    view.panes.push(Pane {
+        scope: Some(path.clone()),
+        ..pane.clone()
+    });
+    app.workspace_model.views = vec![view];
+    drop(app.reconcile_shared_views());
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [pane.id]);
+
+    drop(app.open_utility_card(CardKind::Automations));
+    let page = app.utility_card(&CardKind::Automations).unwrap();
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [pane.id, page]);
+    assert_eq!(app.workspace.focused(), Some(page));
+
+    let mut added = pane.clone();
+    added.id = CardId::new();
+    added.scope = Some(path);
+    if let CardKind::Browser(browser) = &mut added.kind {
+        browser.id = BrowserId::new();
+    }
+    let view = &mut app.workspace_model.views[0];
+    view.revision += 1;
+    view.panes.push(added.clone());
+    drop(app.reconcile_shared_views());
+    let strip = [pane.id, page, added.id];
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), strip);
+    assert_eq!(app.workspace.focused(), Some(page));
+
+    // So does refreshing the strip after an agent's pane moved elsewhere.
+    drop(app.refresh_managed_display_strip(None));
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), strip);
+    assert_eq!(app.workspace.focused(), Some(page));
+
+    // The folder's last pane leaving does not take the page with it.
+    let view = &mut app.workspace_model.views[0];
+    view.revision += 1;
+    view.retired
+        .extend(view.panes.drain(..).map(|pane| pane.id));
+    drop(app.reconcile_shared_views());
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [page]);
+    assert_eq!(app.workspace.focused(), Some(page));
+
+    // Closed by the person, it stays closed.
+    drop(app.update(Message::CloseCard(page)));
+    drop(app.update(Message::CommitClose(page)));
+    app.workspace_model.views[0].revision += 1;
+    drop(app.reconcile_shared_views());
+    assert!(!app.workspace.order().any(|card| card == page));
+    assert!(app.utility_card(&CardKind::Automations).is_none());
 }
 
 /// An agent working in `/home-project/<checkout>` shown in a channel of

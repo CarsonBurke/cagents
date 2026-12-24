@@ -331,6 +331,8 @@ pub enum DelegateRequest {
     /// for it, which a card shows; without one, a card opens `url` afresh.
     NewWindow {
         url: Option<Url>,
+        /// The person asked for it behind the page they are on.
+        background: bool,
         window: Option<super::PageWindow>,
     },
 }

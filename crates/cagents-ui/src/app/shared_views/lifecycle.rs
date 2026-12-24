@@ -211,6 +211,29 @@ impl Cagents {
         members.into_iter().map(|(_, card)| card).collect()
     }
 
+    /// Adds the window's own pages, such as Automations, to the cards of the
+    /// folder's strip on screen. They follow whichever folder is shown and
+    /// belong to none, so the cards found by folder leave them out. Each
+    /// follows the card it stands after in the strip.
+    fn place_window_pages(&self, current: &mut Vec<CardId>) {
+        let mut previous = None;
+        for id in self.workspace.order() {
+            let page = !current.contains(&id)
+                && self
+                    .card_state(id)
+                    .is_some_and(|card| card.existence.is_open() && card.kind.is_utility());
+            if page {
+                let place = previous
+                    .and_then(|previous| current.iter().position(|card| *card == previous))
+                    .map_or(0, |index| index + 1);
+                current.insert(place, id);
+            }
+            if current.contains(&id) {
+                previous = Some(id);
+            }
+        }
+    }
+
     /// Decide both sides before projecting either scope. While a replacement
     /// would discard editor work, its old local scope keeps that editor.
     pub(super) fn refresh_held_editor_placements(
@@ -489,6 +512,9 @@ impl Cagents {
         // The active scope still settles its strip, including transferred panes.
         if !active && current.is_empty() && view.panes.is_empty() {
             return Task::none();
+        }
+        if active && index.is_none() && !self.slots_shown() {
+            self.place_window_pages(&mut current);
         }
         let mut tasks = Vec::new();
         let mut user_titles_changed = false;
@@ -1782,7 +1808,10 @@ impl Cagents {
             return Task::none();
         };
         let panes = self.local_view_panes(&scope);
-        let visible = self.local_view_cards(&scope);
+        let mut visible = self.local_view_cards(&scope);
+        if matches!(scope, Scope::Worktree { .. }) && self.history_workspace().is_none() {
+            self.place_window_pages(&mut visible);
+        }
         let viewport = self.workspace.capture_viewport_anchor();
         self.project_shared_strip(&panes, &visible, &HashSet::new(), background_automation);
         self.finish_shared_viewport_projection(viewport)

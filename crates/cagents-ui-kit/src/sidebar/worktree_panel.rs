@@ -2652,16 +2652,17 @@ fn branch_changes_section<'a>(
             };
         }
     };
+    if branch.rows.is_empty() {
+        return column
+            .push(design::caption(format!(
+                "No committed changes since branching from {}.",
+                branch.base_ref.short_name()
+            )))
+            .into();
+    }
     // The tab above already names the view and counts its rows; the body
     // says only what the rows were measured against.
     column = column.push(design::caption(&*branch.base_label));
-    if branch.rows.is_empty() {
-        return column
-            .push(design::caption(
-                "No committed changes relative to this base.",
-            ))
-            .into();
-    }
     let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Branch;
     let collapsed = state.collapsed_change_directories.get(&scope);
@@ -3951,12 +3952,6 @@ fn changes_footer<'a>(
             .padding([space::S, 10.0])
             .style(commit_description_style)
             .key_binding(move |press| {
-                if !matches!(
-                    press.status,
-                    cosmic::iced::widget::text_editor::Status::Focused { .. }
-                ) {
-                    return None;
-                }
                 if matches!(
                     press.key,
                     cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Enter)
@@ -4006,12 +4001,6 @@ fn changes_footer<'a>(
             .size(design::TEXT_BODY)
             .padding([space::XS, space::S])
             .key_binding(move |press| {
-                if !matches!(
-                    press.status,
-                    cosmic::iced::widget::text_editor::Status::Focused { .. }
-                ) {
-                    return None;
-                }
                 if press.modifiers.command()
                     && matches!(
                         press.key,

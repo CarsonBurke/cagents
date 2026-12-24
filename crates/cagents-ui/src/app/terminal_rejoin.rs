@@ -1233,6 +1233,7 @@ mod tests {
             crate::daemon_health::State::Unresponsive {
                 since: std::time::SystemTime::now(),
                 timeout: Duration::from_secs(5),
+                disk: false,
             },
         )));
         assert!(!app.terminal_waits_to_rejoin(card), "Retry is the reader's");
@@ -1350,6 +1351,7 @@ mod tests {
             Message::DaemonHealth(crate::daemon_health::State::Unresponsive {
                 since: std::time::SystemTime::now(),
                 timeout: Duration::from_secs(5),
+                disk: false,
             })
         };
         drop(app.update(slow()));
