@@ -866,6 +866,7 @@ fn only_unacknowledged_notices_reach_the_phone_newest_first() {
             notice(false, "older"),
         ],
         diagnostic: None,
+        attended: None,
     };
     let sent = notices(&snapshot);
     let previews: Vec<_> = sent
@@ -888,6 +889,7 @@ fn only_unacknowledged_notices_reach_the_phone_newest_first() {
     let outcomes = notices(&notifications::Snapshot {
         notices: vec![question, failed, finished],
         diagnostic: None,
+        attended: None,
     });
     assert_eq!(outcomes[0].kind, api::NoticeKind::Waiting);
     assert_eq!(outcomes[0].request, Some(api::RequestKind::Question));

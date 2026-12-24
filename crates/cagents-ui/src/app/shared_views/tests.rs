@@ -4748,6 +4748,7 @@ fn presentation_edge_uses_the_selected_projector_and_chrome_update_tail() {
         crate::notifications::Snapshot {
             notices,
             diagnostic: None,
+            attended: None,
         },
     )));
     assert!(
@@ -5307,6 +5308,7 @@ fn presentation_preserves_managed_attention_and_later_snapshot_marks_new_evidenc
         crate::notifications::Snapshot {
             notices: vec![notice.clone()],
             diagnostic: None,
+            attended: None,
         },
     )));
     assert!(app.sidebar_state.has_card_update(card));
@@ -5328,6 +5330,7 @@ fn presentation_preserves_managed_attention_and_later_snapshot_marks_new_evidenc
         crate::notifications::Snapshot {
             notices: vec![later],
             diagnostic: None,
+            attended: None,
         },
     )));
     assert_eq!(app.shared_views.notification_attribution_count.get(), 1);
@@ -5352,6 +5355,7 @@ fn presentation_keeps_duplicate_notification_owners_failclosed_until_full_metada
         crate::notifications::Snapshot {
             notices: vec![notice],
             diagnostic: None,
+            attended: None,
         },
     )));
     assert!(!app.sidebar_state.has_card_update(card));
@@ -8404,6 +8408,7 @@ fn attention_passive_shared_close_forgets_surface_without_acknowledging_unseen_n
                 },
             },
         }],
+        attended: None,
     };
     drop(app.update_notifications(notification_ui::Action::Snapshot(snapshot.clone())));
     assert!(app.sidebar_state.has_card_update(card));
@@ -8471,6 +8476,7 @@ fn same_card_session_replacement_retires_old_attention_without_reading_its_notic
                 },
             },
         }],
+        attended: None,
     };
     drop(app.update_notifications(notification_ui::Action::Snapshot(snapshot.clone())));
     let waiting = Activity::new(Provider::Codex, ActivityState::Waiting);

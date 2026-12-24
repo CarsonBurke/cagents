@@ -1474,6 +1474,7 @@ fn private_default_strips_ordinary_and_receipted_actor_and_automation_events_bef
             let mut snapshot = Snapshot {
                 notices,
                 diagnostic: None,
+                attended: None,
             };
             let mut withdrawals = Withdrawals::default();
             revoke_previews(&mut snapshot, &mut withdrawals);
@@ -3129,6 +3130,7 @@ fn preview_revocation_withdraws_rich_notice_even_when_sqlite_cannot_rewrite_it()
     let mut snapshot = Snapshot {
         notices: journal.list().unwrap(),
         diagnostic: None,
+        attended: None,
     };
     let blocker = rusqlite::Connection::open(&path).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -3173,6 +3175,7 @@ fn grouped_delivery_routes_latest_notice_and_waits_for_older_withdrawal() {
     let snapshot = Snapshot {
         notices: vec![current.clone(), other.clone()],
         diagnostic: None,
+        attended: None,
     };
     let group = batching::desktop_id(&old.event.target);
     assert_eq!(action_notice(&snapshot, group).unwrap().id, current.id);
@@ -3349,6 +3352,7 @@ fn no_run_commit_privacy_and_exact_group_activation_survive_reopen() {
         let snapshot = Snapshot {
             notices: reopened.list().unwrap(),
             diagnostic: None,
+            attended: None,
         };
         assert_eq!(snapshot.notices, vec![current.clone()]);
         let serialized = serde_json::to_string(&snapshot).unwrap();

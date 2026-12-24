@@ -384,6 +384,7 @@ mod tests {
                 crate::notifications::Snapshot {
                     notices: vec![daemon_notice],
                     diagnostic: None,
+                    attended: None,
                 },
             )),
         );

@@ -613,6 +613,31 @@ impl Notice {
 pub struct Snapshot {
     pub notices: Vec<Notice>,
     pub diagnostic: Option<String>,
+    /// Whose windows are in use, once another computer shows this one's
+    /// notices. One left in front on the other side reads nothing by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attended: Option<Side>,
+}
+
+/// Which windows on a computer's work are meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    /// The computer's own.
+    Here,
+    /// Those that work with it from another computer.
+    Away,
+}
+
+impl Side {
+    /// The side the window in `slot` is on.
+    pub fn of_window(slot: &str) -> Self {
+        if slot.starts_with("device-") {
+            Self::Away
+        } else {
+            Self::Here
+        }
+    }
 }
 
 /// Reading a target clears its existing alert on a focus edge. An opted-in
@@ -922,6 +947,7 @@ mod tests {
                 window: None,
             }],
             diagnostic: None,
+            attended: None,
         };
         assert_eq!(
             focused_notice_ids(&snapshot, Some(&target), None, true, true),
@@ -1112,6 +1138,7 @@ mod tests {
         let snapshot = Snapshot {
             notices: vec![old_notice.clone(), current_notice.clone()],
             diagnostic: None,
+            attended: None,
         };
         assert_eq!(
             focused_notice_ids(&snapshot, Some(&old.target), None, true, false),

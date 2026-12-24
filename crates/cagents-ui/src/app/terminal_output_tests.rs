@@ -2558,6 +2558,7 @@ fn local_relaunch_retires_old_unread_without_acknowledging_it_or_same_session_re
                     },
                 },
             }],
+            attended: None,
         };
         let old_journal = journal(notice, original.id);
         drop(app.update_notifications(notification_ui::Action::Snapshot(old_journal.clone())));

@@ -9,7 +9,7 @@ use crate::{
     automation_ui::RunRead,
     control::ControlClient,
     model::RunId,
-    notifications::{Kind, Preferences, Presence, Snapshot, Target, TestOutcome, Update},
+    notifications::{Kind, Preferences, Presence, Side, Snapshot, Target, TestOutcome, Update},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1212,19 +1212,27 @@ impl Cagents {
             *previous = presence.clone();
             changed
         };
+        // Someone who works from another computer isn't reading what is left
+        // in front here, so it waits until this window is used again.
+        let unattended = self
+            .notification_ui
+            .snapshot
+            .attended
+            .is_some_and(|side| side != Side::of_window(&presence.window));
+        let keep_fresh = self.settings.notifications.while_focused || unattended;
         let mut read = crate::notifications::focused_notice_ids(
             &self.notification_ui.snapshot,
             presence.focused_target.as_ref(),
             None,
             focus_changed,
-            self.settings.notifications.while_focused,
+            keep_fresh,
         );
         let session_read = crate::notifications::focused_notice_ids(
             &self.notification_ui.snapshot,
             None,
             focused,
             focus_changed,
-            self.settings.notifications.while_focused,
+            keep_fresh,
         );
         // Delivery presence changes immediately, but implicit Session reads on
         // a visibility return share the sidebar's qualified dwell. Preserve

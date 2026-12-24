@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use super::super::state::ClientId;
 use crate::{
-    notifications::{Event, Kind, Notice, Preferences, Presence, Snapshot, Target},
+    notifications::{Event, Kind, Notice, Preferences, Presence, Side, Snapshot, Target},
     terminal_ipc::named::{CarriedNotice, MAX_CARRIED_NOTICES},
 };
 
@@ -82,33 +82,16 @@ pub(super) struct Handover {
     pub attended: Option<Side>,
 }
 
-/// Which windows are the ones in use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Side {
-    /// This computer's own.
-    Here,
-    /// Those that work with this computer from another one.
-    Away,
-}
-
-impl Side {
-    fn of(window: &Presence) -> Self {
-        // The slots of windows that work with another computer from theirs.
-        if window.window.starts_with("device-") {
-            Self::Away
-        } else {
-            Self::Here
-        }
-    }
-}
-
 impl Handover {
     /// Whether someone has what `event` is about in front of them. A window
     /// left in front where nobody sits doesn't count.
     pub(super) fn read(&self, windows: &BTreeMap<ClientId, Presence>, event: &Event) -> bool {
         windows
             .values()
-            .filter(|window| self.attended.is_none_or(|side| side == Side::of(window)))
+            .filter(|window| {
+                self.attended
+                    .is_none_or(|side| side == Side::of_window(&window.window))
+            })
             .any(|window| {
                 event
                     .source_session()
@@ -327,7 +310,7 @@ impl Presenters {
         self.here.retain(|client, _| presence.contains_key(client));
         for (client, presence) in presence {
             // Those say when they were used themselves; see `offer`.
-            if Side::of(presence) == Side::Away {
+            if Side::of_window(&presence.window) == Side::Away {
                 self.here.remove(client);
                 continue;
             }
@@ -554,7 +537,7 @@ mod tests {
         let mut presenters = Presenters::default();
         let mut handover = Handover::default();
         let at_home = presence("main", true);
-        let mut event = notice(Kind::Success).event;
+        let mut event = notice(Kind::Succeeded).event;
         event.target = Target::Session(at_home.focused.unwrap());
         let mut windows = BTreeMap::from([(OWN, at_home.clone())]);
         presenters.attend(&windows, start, false);

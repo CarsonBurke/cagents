@@ -2665,6 +2665,9 @@ async fn run(
             presenters.elected()
         })
         .flatten();
+        // Published before the notices recorded below, which every window
+        // hears of.
+        snapshot.attended = handover.attended;
         match pending.flush_started_turns(journal) {
             Ok(rows) => withdraw_sessions(&mut withdrawals, &mut delivery, rows),
             Err(error) => {
@@ -2990,6 +2993,7 @@ async fn run(
             settled
         })
         .unwrap_or_default();
+        snapshot.attended = handover.attended;
         let mut presented_changed = settled.changed;
         for notice in settled.reclaimed {
             let group = batching::desktop_id(&notice.event.target);

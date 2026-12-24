@@ -117,6 +117,7 @@ fn presentation_replica_capture_updates_immediately_and_reopens_the_latest_sqlit
         crate::notifications::Snapshot {
             notices,
             diagnostic: None,
+            attended: None,
         },
     )));
     let attention = managed

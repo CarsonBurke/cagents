@@ -52,6 +52,7 @@ fn notification_preview_projection_reuses_text_and_retires_acknowledged_context(
     let snapshot = |notice| Snapshot {
         notices: vec![notice],
         diagnostic: None,
+        attended: None,
     };
     drop(app.update_notifications(Action::Snapshot(snapshot(notice.clone()))));
     let allocation = app.notification_ui.previews[&session].text.as_ptr();
@@ -130,6 +131,7 @@ fn notification_channel_preview_moves_to_unread_card_before_broker_reply() {
     let snapshot = Snapshot {
         notices,
         diagnostic: None,
+        attended: None,
     };
     drop(app.update_notifications(Action::Snapshot(snapshot.clone())));
     assert!(
@@ -436,6 +438,7 @@ fn background_window_keeps_attention_until_its_agent_is_focused() {
     drop(app.update_notifications(Action::Snapshot(Snapshot {
         notices: vec![notice],
         diagnostic: None,
+        attended: None,
     })));
     assert!(
         app.notification_ui
@@ -654,6 +657,27 @@ fn attention_same_conversation_descriptor_enrichment_preserves_its_pending_dwell
     );
 }
 
+/// A chat left in front here, while its person works from another computer,
+/// must not read the notice that computer is about to show.
+#[test]
+fn a_window_nobody_uses_leaves_a_fresh_notice_unread() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    app.core.set_main_window_id(Some(window::Id::RESERVED));
+    app.settings.notifications.while_focused = false;
+    app.refresh_ui.focused = true;
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Tick)));
+    let session = card_session(&app.durable.cards[0]).unwrap();
+    let mut snapshot = attention_snapshot(session);
+    let id = snapshot.notices[0].id;
+    snapshot.attended = Some(Side::Away);
+    drop(app.update_notifications(Action::Snapshot(snapshot.clone())));
+    assert!(!app.notification_ui.acknowledged_for_test(id));
+
+    snapshot.attended = Some(Side::Here);
+    drop(app.update_notifications(Action::Snapshot(snapshot)));
+    assert!(app.notification_ui.acknowledged_for_test(id));
+}
+
 #[test]
 fn opted_in_focused_alert_survives_snapshot_and_is_read_on_return() {
     let mut app = super::super::tests::context_inspector_test_app(true);
@@ -683,6 +707,7 @@ fn opted_in_focused_alert_survives_snapshot_and_is_read_on_return() {
             window: None,
         }],
         diagnostic: None,
+        attended: None,
     };
     drop(app.update_notifications(Action::Snapshot(snapshot.clone())));
     drop(app.update_notifications(Action::Snapshot(snapshot)));
@@ -760,6 +785,7 @@ fn attention_modal_visibility_updates_presence_and_invalidates_parent_dwell_with
                 window: None,
             }],
             diagnostic: None,
+            attended: None,
         }))),
     );
     assert!(app.sidebar_state.has_card_update(card));
@@ -819,6 +845,7 @@ fn attention_background_journal_waits_for_current_visible_dwell() {
     drop(app.update_notifications(Action::Snapshot(Snapshot {
         notices: vec![notice],
         diagnostic: None,
+        attended: None,
     })));
     assert!(
         app.notification_ui
@@ -894,6 +921,7 @@ fn attention_opted_in_fresh_alert_survives_an_older_visibility_dwell() {
             window: None,
         }],
         diagnostic: None,
+        attended: None,
     };
     drop(app.update_notifications(Action::Snapshot(snapshot.clone())));
     drop(app.update_notifications(Action::Snapshot(snapshot.clone())));
@@ -993,6 +1021,7 @@ async fn attention_committed_window_close_stops_claiming_viewed_content_during_e
                 window: None,
             }],
             diagnostic: None,
+            attended: None,
         }))),
     );
     assert_eq!(app.notification_ui.focused_session_for_test(), None);
@@ -1090,6 +1119,7 @@ fn attention_early_window_close_modal_and_escape_fence_presence_and_old_dwell() 
                 window: None,
             }],
             diagnostic: None,
+            attended: None,
         }))),
     );
     assert!(app.sidebar_state.has_card_update(card));
@@ -1721,6 +1751,7 @@ fn attention_snapshot(session: TerminalId) -> Snapshot {
             acknowledged: false,
             window: None,
         }],
+        attended: None,
     }
 }
 
@@ -1979,6 +2010,7 @@ fn compact_attention_failed_news_is_distinct_from_working_and_unconfirmed_loss()
         app.update(Message::NotificationUi(Action::Snapshot(Snapshot {
             notices: vec![failed.clone(), loss.clone(), cancelled.clone()],
             diagnostic: None,
+            attended: None,
         }))),
     );
     let summary = app.sidebar_state.project_attention(project);
@@ -2006,6 +2038,7 @@ fn compact_attention_failed_news_is_distinct_from_working_and_unconfirmed_loss()
         app.update(Message::NotificationUi(Action::Snapshot(Snapshot {
             notices: vec![read_failed, loss, cancelled],
             diagnostic: None,
+            attended: None,
         }))),
     );
     let summary = app.sidebar_state.project_attention(project);
@@ -2951,6 +2984,7 @@ fn a_device_window_opens_its_devices_notices_and_keeps_its_settings_here() {
     drop(app.update_notifications(Action::Snapshot(Snapshot {
         notices: vec![notice],
         diagnostic: None,
+        attended: None,
     })));
     app.status = None;
     drop(app.open_device_notice(id, None));
