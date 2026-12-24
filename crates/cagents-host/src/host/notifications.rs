@@ -581,7 +581,7 @@ impl Handle {
         let _ = self.0.wake.try_send(());
     }
 
-    pub(super) fn reconcile_automation_attention(&self) {
+    pub(in crate::host) fn reconcile_automation_attention(&self) {
         self.change(|_| {});
     }
 

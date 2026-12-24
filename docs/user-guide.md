@@ -1030,6 +1030,47 @@ told of later problems.
 
 To stop all of it, turn off **Settings → Projects → Pull requests → Send problems back to the agent**.
 
+### Check which issues are finished
+
+```sh
+cagents gh issue-status 12 15 18 -R OWNER/REPO         # one line each
+cagents gh issue-status 12 15 18 -R OWNER/REPO --json  # the same, for a script or an agent
+```
+
+This reads up to 500 issues of one GitHub repository and says where each
+stands:
+
+- **finished**: a merged pull request closed it, or a commit on the default
+  branch did; the line names which. A pull request counts whatever branch it was
+  merged into, and the line names any but the default one, as in `into release`:
+  the change may not have reached the default branch yet. The last closing
+  counts, so an issue that was reopened and then closed with no change named
+  isn't finished.
+- **open**, with the open pull requests that would close it. One into another
+  branch than the default closes nothing when it is merged, so the line only says
+  that it is linked, as in `linked to it: pull request #42 into release`.
+- **closed**, where GitHub names no merged change that closed it. The work may
+  have landed all the same, so check the issue before doing it again. The line
+  names the merged pull requests linked to the issue, which may be what finished
+  it, and says if it was closed as not planned or as a duplicate.
+- **not found**: the repository shows your account nothing by that number.
+- **unknown**: GitHub gave no whole answer. It says why, and what was last known.
+
+A pull request's number works too: it is finished once merged.
+
+The command needs a signed-in `gh` and no running daemon. Agents that ask about
+the same issues share one answer for two minutes. In `--json`, `data.items` has
+each number's `state` (`finished`, `open`, `closed`, `not_found` or `unknown`),
+`finished_by`, `open_pull_requests`, `linked_merged_pull_requests` and
+`age_seconds`. Each pull request in them has its `base` branch, and
+`base_is_default` says whether that is the default one; it is false too when
+GitHub doesn't say which branch is the default. A `last_read` beside an
+`unknown` state is out of date; ask again after `data.retry_at`. If
+`open_pull_requests_complete` is false, more pull requests are linked to the
+issue than were read. The exit status is 0 when every number was answered,
+finished or not, 4 when any is unknown, and 1 when nothing could be read, as for
+a wrong repository name's form.
+
 ### How the board stays current
 
 The daemon watches the Git metadata of every worktree, so staging, committing,
@@ -1334,6 +1375,38 @@ the automation's name can be edited while the run waits. Cancel the run to stop
 waiting; pausing or resuming the automation, or closing its project, skips it.
 A precheck that passed before the wait is not run again. Once started, the
 run's history notes that it waited, unless it ends with an error of its own.
+
+A run whose account can't take its work waits as well, before it starts or
+wherever it was stopped, and says what for:
+
+- **Waiting for usage**: the account is at its limit. The run continues once the
+  limit resets, or sooner on another account that has room.
+- **Waiting for a sign-in**: the account is signed out. Sign in to it under
+  **Accounts** and the run continues by itself, within a minute or so. If you
+  sign in elsewhere, it can take about five minutes. You get one notification
+  for the account, however many automations wait for it, and it goes away once
+  none does.
+- **Waiting for the model**: there is no capacity for the chosen model now. The
+  run is tried again after a minute, then after longer waits. If there is still
+  none after several tries, the run fails and says so.
+
+A run that could not start at all, with nothing sent to its agent, reads
+**Trying again** with the reason. It is tried again after 15 seconds, then after
+1, 5 and 15 minutes, and fails if none of those works. A run whose chat is
+busy with other work asks once a minute until it is free.
+
+The automation's directory and account are checked before anything is created
+for a run. If the directory or the account is gone, the run fails without a new
+agent or channel, and the automation is paused until you fix it.
+
+A run moves to another account only where the automation is saved with your
+default one. An account chosen for the automation or its project is kept, and so
+is every account when you have no default. The next run starts on the saved
+account again. A run that was stopped continues in the same chat with a short
+prompt saying what happened; its own prompt is never sent twice. A stopped
+run holds no agent slot while it waits, so it may wait for one before it
+continues. All of this holds when the background service restarts in
+between.
 
 ### Keep one conversation across runs
 

@@ -2135,7 +2135,7 @@ mod tests {
             },
         ]
         .map(|reply| {
-            let response = NamedEnvelope::new(319, 41, proof.clone(), feature, &reply).unwrap();
+            let response = NamedEnvelope::new(319, 41, proof.clone(), feature, reply).unwrap();
             assert_eq!(
                 response.decode_payload::<ChatContinueOnReply>().unwrap(),
                 reply

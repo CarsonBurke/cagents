@@ -426,6 +426,8 @@ impl<'a> Failure<'a> {
         } else if contains(&[
             "overloaded_error",
             "provider is at capacity",
+            // "Selected model is at capacity. Please try a different model."
+            "model is at capacity",
             "server is overloaded",
             "temporarily overloaded",
         ]) {

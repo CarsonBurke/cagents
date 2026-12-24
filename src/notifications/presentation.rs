@@ -27,6 +27,7 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
         // Its work may have finished, partly or not at all, in the words
         // the transcript uses.
         Kind::Interrupted => "Outcome unknown",
+        Kind::Waiting if matches!(event.target, Target::Automation { .. }) => "Sign-in needed",
         Kind::Waiting => match content.and_then(|content| content.request) {
             Some(RequestType::Approval) => "Approval needed",
             Some(RequestType::Question) => "Question for you",
@@ -85,6 +86,7 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
         action: match event.target {
             Target::PullRequest(_) => "Open review",
             Target::SessionInbox(_) => "Open terminal",
+            Target::Automation { .. } if event.evidence.kind == Kind::Waiting => "Open automation",
             Target::Automation { .. } => "Open history",
             Target::MergedWorktree(_) => "Open worktree",
             _ => "Open conversation",
@@ -457,6 +459,31 @@ mod tests {
         assert_eq!(plain_preview(&result), result);
         assert_eq!(plain_preview_ending_with("", "Then."), "Then.");
         assert_eq!(plain_preview_ending_with("Reason.", ""), "Reason.");
+    }
+
+    #[test]
+    fn an_automation_waiting_for_a_sign_in_says_so() {
+        use crate::notifications::{Event, Evidence, Kind, Target};
+        let id = uuid::Uuid::new_v4();
+        let mut event = Event {
+            target: Target::Automation { id, sequence: 17 },
+            source_session: None,
+            provider: None,
+            directory: None,
+            destination: None,
+            evidence: Evidence {
+                key: format!("automation:{id}:sign-in:firing:1"),
+                kind: Kind::Waiting,
+            },
+            content: None,
+        };
+        event.validate().unwrap();
+        let message = message(&event, false);
+        assert_eq!(message.title, "Sign-in needed");
+        assert_eq!(message.action, "Open automation");
+        assert!(message.needs_input);
+        event.evidence.key = format!("automation:{id}:lifecycle:17");
+        assert!(event.validate().is_err());
     }
 
     #[test]

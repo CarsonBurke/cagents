@@ -8,6 +8,9 @@ use uuid::Uuid;
 use super::{Registry, automation_audit, automation_notifications};
 
 mod history;
+mod unsent;
+
+pub(crate) use unsent::Unsent as UnsentRun;
 
 pub(super) fn workspace_title(name: &str) -> String {
     crate::names::normalize_card_name(name).unwrap_or_else(|| "Automation".into())
@@ -240,6 +243,79 @@ pub(super) fn project_agent_in_workspace(
         agent.origin = Origin::User;
     }
     Ok(())
+}
+
+/// The firing `automation` has under way in `agent`, if it does.
+fn active_firing_of(
+    db: &Connection,
+    automation: &Automation,
+    agent: crate::model::AgentId,
+) -> Result<Option<Firing>, String> {
+    Ok(automation
+        .active_firing
+        .map(|firing| read_firing(db, firing))
+        .transpose()?
+        .filter(|firing| firing.agent == Some(agent)))
+}
+
+/// The account `automation` was saved with, unless it was removed.
+pub(super) fn saved_account(
+    db: &Connection,
+    automation: Uuid,
+) -> Result<Option<Option<crate::account::AccountId>>, String> {
+    Ok(find_automation(db, automation)?.map(|automation| automation.definition.agent.account))
+}
+
+/// Whether the firing of `automation` that `agent` runs may still go on by
+/// itself once it was stopped: one the schedule or an event started doesn't
+/// after its automation was paused or removed.
+pub(super) fn firing_may_go_on(
+    db: &Connection,
+    automation: Uuid,
+    agent: crate::model::AgentId,
+) -> Result<bool, String> {
+    let Some(automation) = find_automation(db, automation)? else {
+        return Ok(false);
+    };
+    Ok(active_firing_of(db, &automation, agent)?
+        .is_some_and(|firing| !firing.trigger.follows_enabled() || automation.enabled))
+}
+
+/// Has the firing whose `run` is held say what it waits for. Returns whether
+/// it said something else before.
+pub(super) fn firing_waits(
+    tx: &Transaction<'_>,
+    run: &crate::agent_execution::Run,
+    wait: &AccountWait,
+    now_ms: u64,
+) -> Result<bool, String> {
+    let record = tx
+        .query_row(
+            "SELECT record FROM automation_firings WHERE run_id=?1",
+            [run.id.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    let mut firing: Firing = decode(&record)?;
+    if let Some(account) = &wait.sign_in {
+        super::automation_sign_ins::waits(tx, firing.id, account, now_ms)?;
+    }
+    if firing.state == FiringState::Accepted
+        && firing.diagnostic.as_deref() == Some(wait.why.as_str())
+    {
+        return Ok(false);
+    }
+    // As reconciling it with its run would, which leaves an equal one alone.
+    firing.state = FiringState::Accepted;
+    firing.started_ms = run.started_ms;
+    firing.finished_ms = run.finished_ms;
+    firing.diagnostic = Some(wait.why.clone());
+    write_firing(tx, &firing)?;
+    Ok(true)
 }
 
 fn automation_chat_detached(db: &Connection, agent: crate::model::AgentId) -> Result<bool, String> {
@@ -636,10 +712,19 @@ impl Registry {
         if automation.active_firing != Some(firing_id) || firing.automation != automation_id {
             return Err("The run changed before cancellation; inspect its current state".into());
         }
-        if firing.awaits_agent_slot() {
+        if firing.awaits_start() {
             firing.state = FiringState::Cancelled;
             firing.finished_ms = Some(now_ms);
-            firing.diagnostic = Some("Cancelled while waiting for an agent slot".into());
+            firing.diagnostic = Some(
+                match firing.waits_for() {
+                    Some(crate::automations::AWAITING_USAGE) => "Cancelled while waiting for usage",
+                    Some(crate::automations::AWAITING_SIGN_IN) => {
+                        "Cancelled while waiting for a sign-in"
+                    }
+                    _ => "Cancelled while waiting for an agent slot",
+                }
+                .into(),
+            );
             automation.active_firing = None;
             automation.updated_ms = now_ms;
             write_firing(&tx, &firing)?;
@@ -875,7 +960,7 @@ impl Registry {
             .active_firings()?
             .into_iter()
             .map(|(directory, firing)| {
-                let waiting = firing.is_some_and(|firing| firing.awaits_agent_slot());
+                let waiting = firing.is_some_and(|firing| firing.awaits_start());
                 (directory, waiting)
             })
             .collect())
@@ -1225,8 +1310,14 @@ impl Registry {
             .ok_or("The scheduled run no longer has an owning firing")?;
         let mut firing: Firing = decode(&record)?;
         let mut automation = read_automation(tx, *id)?;
+        // A run taken back to go on is accepted again before its firing is
+        // reconciled with it, which may still say that it is under way.
+        let follows = matches!(
+            firing.state,
+            FiringState::Accepted | FiringState::Running | FiringState::Waiting
+        );
         if firing.automation != *id
-            || firing.state != FiringState::Accepted
+            || !follows
             || automation.active_firing != Some(firing.id)
             || firing.agent != Some(accepted.agent.id)
         {
@@ -1238,7 +1329,11 @@ impl Registry {
         {
             // The caller proved no dispatch claim exists in this transaction.
             // This is a known cancellation, not an uncertain provider outcome.
-            let diagnostic = "The automation changed or was disabled before this run started";
+            let diagnostic = if accepted.run.started_ms.is_some() {
+                "The automation changed or was disabled before this run could go on"
+            } else {
+                "The automation changed or was disabled before this run started"
+            };
             let mut run = accepted.run.clone();
             run.state = crate::agent_execution::State::Cancelled;
             run.revision = run
@@ -2208,16 +2303,19 @@ pub(super) fn create_automation_with_id(
 }
 
 fn read_automation(db: &Connection, id: Uuid) -> Result<Automation, String> {
-    let record = db
-        .query_row(
-            "SELECT record FROM automations WHERE id=?1 AND deleted_ms IS NULL",
-            [id.to_string()],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?
-        .ok_or("Automation was removed or does not exist")?;
-    decode(&record)
+    find_automation(db, id)?.ok_or_else(|| "Automation was removed or does not exist".into())
+}
+
+fn find_automation(db: &Connection, id: Uuid) -> Result<Option<Automation>, String> {
+    db.query_row(
+        "SELECT record FROM automations WHERE id=?1 AND deleted_ms IS NULL",
+        [id.to_string()],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|error| error.to_string())?
+    .map(|record| decode(&record))
+    .transpose()
 }
 
 fn write_automation(tx: &Connection, automation: &Automation) -> Result<(), String> {
@@ -2405,6 +2503,8 @@ pub(crate) struct Claimed {
 impl Registry {
     /// Claims one exact schedule snapshot. The service has already bounded
     /// catch-up and calculated `next`; a concurrent edit cannot adopt its work.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn claim_automation(
         &mut self,
         id: Uuid,
@@ -2414,6 +2514,33 @@ impl Registry {
         next: Option<Occurrence>,
         confirmed_manual: bool,
         input: Option<&str>,
+        now_ms: u64,
+    ) -> Result<Claimed, String> {
+        self.claim_automation_routed(
+            id,
+            expected_execution_revision,
+            expected_next,
+            trigger,
+            next,
+            confirmed_manual,
+            input,
+            &AccountRoute::Saved,
+            now_ms,
+        )
+    }
+
+    /// Claims a firing whose agent, if it starts one, starts on `route`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_automation_routed(
+        &mut self,
+        id: Uuid,
+        expected_execution_revision: u64,
+        expected_next: Option<&Occurrence>,
+        trigger: crate::automations::Trigger,
+        next: Option<Occurrence>,
+        confirmed_manual: bool,
+        input: Option<&str>,
+        route: &AccountRoute,
         now_ms: u64,
     ) -> Result<Claimed, String> {
         use crate::automations::{SkipReason, Trigger};
@@ -2601,6 +2728,7 @@ impl Registry {
                 &mut firing,
                 &definition,
                 &key,
+                route,
                 now_ms,
                 limits,
             )?
@@ -2644,10 +2772,23 @@ impl Registry {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_automation_precheck(
+        &mut self,
+        firing: Uuid,
+        outcome: super::super::automations::precheck::Outcome,
+        now_ms: u64,
+    ) -> Result<Option<crate::agent_execution::Accepted>, String> {
+        self.finish_automation_precheck_routed(firing, outcome, &AccountRoute::Saved, now_ms)
+    }
+
+    /// Settles a firing's precheck. One that passed has its agent, if it
+    /// starts one, start on `route`.
+    pub(crate) fn finish_automation_precheck_routed(
         &mut self,
         firing_id: Uuid,
         outcome: super::super::automations::precheck::Outcome,
+        route: &AccountRoute,
         now_ms: u64,
     ) -> Result<Option<crate::agent_execution::Accepted>, String> {
         use crate::{automations::SkipReason, host::automations::precheck::Outcome};
@@ -2724,6 +2865,7 @@ impl Registry {
                 &mut firing,
                 &definition,
                 &key,
+                route,
                 now_ms,
                 limits,
             )?
@@ -2776,7 +2918,7 @@ impl Registry {
         check_capacity: bool,
     ) -> Result<bool, String> {
         let firing = read_firing(&self.db, firing_id)?;
-        if !firing.awaits_agent_slot() {
+        if !firing.awaits_start() {
             return Ok(true);
         }
         let automation = read_automation(&self.db, firing.automation)?;
@@ -2784,17 +2926,30 @@ impl Registry {
             return Ok(true);
         }
         let origin = crate::agent_execution::Origin::Automation { id: automation.id };
+        // Only the scheduler's timer asks whether an account is usable again.
         Ok(check_capacity
+            && firing.waits_for_account().is_none()
             && !super::execution::limit_reached(&self.db, &origin, self.concurrency())?)
     }
 
-    /// Asks again for the agent slot a waiting firing was refused. The firing
-    /// starts if one is free and keeps waiting if none is. One whose
-    /// automation was paused or resumed, or whose project was closed, while
-    /// it waited is skipped instead, as one still in its precheck is.
+    #[cfg(test)]
     pub(crate) fn retry_automation_slot(
         &mut self,
+        firing: Uuid,
+        now_ms: u64,
+    ) -> Result<SlotRetry, String> {
+        self.retry_automation_start(firing, &AccountRoute::Saved, now_ms)
+    }
+
+    /// Asks again for what a waiting firing was refused: an agent slot, or an
+    /// account that can take its work, which `route` says. The firing starts
+    /// if it can have both and keeps waiting otherwise. One whose
+    /// automation was paused or resumed, or whose project was closed, while
+    /// it waited is skipped instead, as one still in its precheck is.
+    pub(crate) fn retry_automation_start(
+        &mut self,
         firing_id: Uuid,
+        route: &AccountRoute,
         now_ms: u64,
     ) -> Result<SlotRetry, String> {
         let limits = self.concurrency();
@@ -2803,12 +2958,12 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let mut firing = read_firing(&tx, firing_id)?;
-        if !firing.awaits_agent_slot() {
+        if !firing.awaits_start() {
             return Ok(SlotRetry::Settled);
         }
         let mut automation = read_automation(&tx, firing.automation)?;
         if automation.active_firing != Some(firing_id) {
-            return Err("A run waiting for an agent slot no longer owns its automation".into());
+            return Err("A run waiting to start no longer owns its automation".into());
         }
         let waiting = firing.diagnostic.clone();
         let accepted = if still_current(&automation, &firing) {
@@ -2820,6 +2975,7 @@ impl Registry {
                 &mut firing,
                 &definition,
                 &key,
+                route,
                 now_ms,
                 limits,
             )?
@@ -2827,11 +2983,11 @@ impl Registry {
             firing.state = FiringState::Skipped;
             firing.skip = Some(crate::automations::SkipReason::DefinitionChanged);
             firing.diagnostic = Some(
-                "The automation was paused or resumed, or its project was closed, while this run waited for an agent slot".into(),
+                "The automation was paused or resumed, or its project was closed, while this run waited to start".into(),
             );
             None
         };
-        if firing.awaits_agent_slot() && firing.diagnostic == waiting {
+        if firing.awaits_start() && firing.diagnostic == waiting {
             // Refused as before: leave the saved rows as they are.
             return Ok(SlotRetry::Waiting);
         }
@@ -2851,7 +3007,7 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())?;
         Ok(match accepted {
             Some(accepted) => SlotRetry::Started(Box::new(accepted)),
-            None if firing.awaits_agent_slot() => SlotRetry::Waiting,
+            None if firing.awaits_start() => SlotRetry::Waiting,
             None => SlotRetry::Settled,
         })
     }
@@ -2865,6 +3021,29 @@ pub(crate) enum SlotRetry {
     Waiting,
     /// The firing ended without a run, or no longer waits.
     Settled,
+}
+
+/// The account an automation's new agent starts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AccountRoute {
+    /// The one saved with the automation.
+    Saved,
+    /// Another with room, since the saved one has none and nobody chose it.
+    Other(crate::account::AccountId),
+    /// None can take the work now. The firing waits.
+    Wait(AccountWait),
+    /// Its directory or its account is not what it was saved with. The firing
+    /// fails before anything is created for it.
+    Refused(String),
+}
+
+/// What a firing's work waits for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AccountWait {
+    /// As the firing says it.
+    pub why: String,
+    /// The account to sign in to, where that is what ends the wait.
+    pub sign_in: Option<crate::account::AccountId>,
 }
 
 /// What a firing that waited for an agent slot keeps once it starts, unless
@@ -2900,6 +3079,7 @@ fn accept_firing(
     firing: &mut Firing,
     definition: &Definition,
     key: &str,
+    route: &AccountRoute,
     now_ms: u64,
     limits: crate::agent_execution::concurrency::Limits,
 ) -> Result<Option<crate::agent_execution::Accepted>, String> {
@@ -2907,7 +3087,7 @@ fn accept_firing(
         agent_execution::{Destination, Origin, Submit},
         automations::SessionMode,
     };
-    let waited = firing.awaits_agent_slot();
+    let waited = firing.waits_for() == Some(crate::automations::AWAITING_AGENT_SLOT);
     // Someone may close the automation's agent or delete its channel between
     // firings. A closed agent is never reused; a live agent in a removed
     // channel moves as part of acceptance, under the placement rules below.
@@ -2937,15 +3117,36 @@ fn accept_firing(
         {
             spec.target.placement = Some(crate::agent_execution::Placement::Channel(channel));
         }
+        if let AccountRoute::Other(account) = route {
+            spec.account = Some(account.clone());
+        }
         Destination::New(spec)
     };
     // A definition that can never start, whichever agent it would use, pauses
     // the automation rather than failing again at every occurrence.
     if let Err(diagnostic) = definition.startable() {
-        refuse_start(tx, automation, firing, diagnostic, now_ms)?;
+        refuse_start(tx, automation, firing, diagnostic, true, now_ms)?;
+        return Ok(None);
+    }
+    if let AccountRoute::Refused(why) = route {
+        // One answering prompts tries again at the next instead: the cause
+        // may pass, and off it would leave every later prompt waiting.
+        let pause = !definition.when.answers_prompts();
+        refuse_start(tx, automation, firing, why.clone(), pause, now_ms)?;
         return Ok(None);
     }
     let creates_agent = matches!(&destination, Destination::New(_));
+    if creates_agent && let AccountRoute::Wait(wait) = route {
+        // As when no agent slot is free: nothing was started, and the
+        // scheduler asks again. A reused agent's conversation has an account
+        // of its own, which may have moved since; its run waits if stopped.
+        firing.state = FiringState::Accepted;
+        firing.diagnostic = Some(wait.why.clone());
+        if let Some(account) = &wait.sign_in {
+            super::automation_sign_ins::waits(tx, firing.id, account, now_ms)?;
+        }
+        return Ok(None);
+    }
     // What the firing's event said follows the automation's own prompt.
     let input: Option<String> = tx
         .query_row(
@@ -3023,9 +3224,7 @@ fn accept_firing(
             firing.agent = Some(accepted.agent.id);
             firing.run = Some(accepted.run.id);
             firing.state = FiringState::Accepted;
-            if waited {
-                firing.diagnostic = Some(SLOT_WAITED.into());
-            }
+            firing.diagnostic = waited.then(|| SLOT_WAITED.into());
             if creates_agent || rehomed {
                 automation.channel = accepted.agent.channel();
             }
@@ -3063,13 +3262,14 @@ fn accept_firing(
     }
 }
 
-/// Fails a firing before anything is created for it and pauses its
-/// automation, as `fail_automation_start` does for one refused at launch.
+/// Fails a firing before anything is created for it and, with `pause`, pauses
+/// its automation, as `fail_automation_start` does for one refused at launch.
 fn refuse_start(
     tx: &Transaction<'_>,
     automation: &mut Automation,
     firing: &mut Firing,
     mut diagnostic: String,
+    pause: bool,
     now_ms: u64,
 ) -> Result<(), String> {
     crate::agent_execution::truncate(
@@ -3080,7 +3280,7 @@ fn refuse_start(
     firing.finished_ms = Some(now_ms);
     firing.diagnostic = Some(diagnostic);
     automation.active_firing = None;
-    if automation.execution_revision == firing.revision {
+    if pause && automation.execution_revision == firing.revision {
         automation.enabled = false;
         automation.next = None;
         automation.updated_ms = now_ms;
@@ -3200,7 +3400,7 @@ fn write_firing(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String> {
         ],
     )
     .map_err(|error| error.to_string())?;
-    Ok(())
+    super::automation_sign_ins::settle(tx, firing)
 }
 
 fn write_visibility(tx: &Transaction<'_>, id: Uuid, auto_open: bool) -> Result<(), String> {
