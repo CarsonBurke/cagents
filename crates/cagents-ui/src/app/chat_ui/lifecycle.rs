@@ -1872,6 +1872,8 @@ impl Cagents {
             && !draft.is_empty()
         {
             let mut composer = text_editor::Content::with_text(&draft);
+            // Whoever is still typing goes on after what is there.
+            composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
             if let Some(selection) = selection {
                 selection.restore_for_draft(&runtime.session, &draft, &mut composer);
             }
