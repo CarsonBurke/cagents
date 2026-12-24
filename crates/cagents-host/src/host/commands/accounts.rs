@@ -1,6 +1,6 @@
 //! Command launch selection uses ordinary account defaults and local evidence.
 use super::super::agent_execution::account_selection::{
-    AccountSelection, ReservationGuard, Routing, RoutingRefresh,
+    AccountSelection, ReservationGuard, Routing, RoutingRefresh, Work,
 };
 use crate::{
     account::{
@@ -162,7 +162,7 @@ fn select_from(
                 account,
                 score,
                 decision: forecast,
-            }) = accounts.select_scored(&spec)
+            }) = accounts.decide(&Work::Start(&spec))
             else {
                 refusals.push(
                     provider,

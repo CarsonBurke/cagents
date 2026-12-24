@@ -614,7 +614,9 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     let accounts = account_selection::AccountSelection::current(host).map_err(invalid)?;
     let mut routing = account_selection::Routing::lock(&reservations);
     let accounts = accounts.with_load(host, &mut routing);
-    let routed = accounts.select_scored(&selected).map_err(invalid)?;
+    let routed = accounts
+        .decide(&account_selection::Work::Start(&selected))
+        .map_err(invalid)?;
     let (routed, routing) = if let Some(refresh) =
         accounts.prepare_routing_refresh(host, &selected, &routed.account)
     {
@@ -652,7 +654,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         let mut routing = account_selection::Routing::lock(&reservations);
         let routed = installation
             .with_load(host, &mut routing)
-            .select_scored(&selected)
+            .decide(&account_selection::Work::Start(&selected))
             .map_err(invalid)?;
         (routed, routing)
     } else {
