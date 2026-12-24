@@ -267,6 +267,35 @@ impl ControlClient {
         }
     }
 
+    /// Whether [`Self::start_attached`] is served.
+    pub fn starts_attached(&self) -> bool {
+        self.supports(crate::terminal_ipc::named::StartAttached::CAPABILITY)
+    }
+
+    /// Starts a new agent whose first message carries `attachments`; see
+    /// [`crate::terminal_ipc::named::StartAttached`].
+    pub fn start_attached(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        request: crate::agent_execution::Submit,
+        attachments: Vec<crate::chat::Attachment>,
+    ) -> Result<crate::agent_execution::Accepted, ControlError> {
+        let authority = self.device_authority(authority)?;
+        self.request_named_until(
+            crate::terminal_ipc::named::StartAttached {
+                authority,
+                request,
+                attachments,
+            },
+            Instant::now() + super::AGENT_SUBMIT_TIMEOUT,
+        )?
+        .map(|started| started.accepted)
+        .ok_or(ControlError::UnexpectedResponse {
+            expected: "a started agent",
+            actual: "another agent reply",
+        })
+    }
+
     /// The agents the conversation of session or lineage `chat` started
     /// through cagents, open or closed, newest first: at most `limit`, up to
     /// [`crate::agent_execution::children::MAX_LISTED`]. `Ok(None)` from a

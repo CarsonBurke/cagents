@@ -18,10 +18,26 @@ pub(in crate::host) enum Reconciliation {
     UserOwned,
 }
 
+#[cfg(test)]
 pub(in crate::host) fn interactive<R: From<ServerResponse>>(
     host: &SharedHost,
     client: ClientId,
     request: ClientRequest,
+    apply: impl FnOnce(ClientRequest) -> Result<R, ProtocolError>,
+) -> Result<R, ProtocolError> {
+    interactive_unless(host, client, request, |_| Ok(false), apply)
+}
+
+/// Runs `apply`, a person's `request`, once they direct the agent it operates,
+/// unless `came_late` says, when nothing else can give the agent work, that
+/// the request was for what is over by now. It is then done, and leaves the
+/// agent, its owner and what waits as they are. `came_late` is told whether a
+/// run waits for its provider to take a prompt.
+pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
+    host: &SharedHost,
+    client: ClientId,
+    request: ClientRequest,
+    came_late: impl FnOnce(bool) -> Result<bool, ProtocolError>,
     apply: impl FnOnce(ClientRequest) -> Result<R, ProtocolError>,
 ) -> Result<R, ProtocolError> {
     if client == EXECUTION_CLIENT {
@@ -89,6 +105,13 @@ pub(in crate::host) fn interactive<R: From<ServerResponse>>(
     }
     let gate = agent_gate(host, agent.id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    // The gate can be held while the agent's next turn is given.
+    let next_waiting = dispatch
+        .as_ref()
+        .is_some_and(|claim| claim.admission.is_some());
+    if came_late(next_waiting)? {
+        return Ok(ServerResponse::Accepted.into());
+    }
     // A setting that is refused doesn't take the agent over, which would end
     // the run its conversation moves with.
     if claims

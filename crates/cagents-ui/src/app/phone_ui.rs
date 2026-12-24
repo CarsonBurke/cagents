@@ -127,16 +127,40 @@ fn can(allowed: &Allowed) -> String {
     if allowed.allows(Ability::Publish) {
         can.extend(["commit changes", "push them", "open pull requests"]);
     }
+    if allowed.allows(Ability::Merge) {
+        can.push(merge_them(&can));
+    }
     let last = can.pop().unwrap_or_default();
     format!("{} and {last}, as you", can.join(", "))
 }
 
-/// What a phone `allowed` this can't do that one allowed now can.
-fn cannot(allowed: Option<&Allowed>) -> &'static str {
-    if allowed.is_some_and(|allowed| allowed.allows(Ability::StartWork)) {
-        "Can't commit or push"
+/// Merging, said after `others`, which may have named pull requests already.
+fn merge_them(others: &[&str]) -> &'static str {
+    if others.last() == Some(&"open pull requests") {
+        "merge them"
     } else {
-        "Can't start agents, commit or push"
+        "merge pull requests"
+    }
+}
+
+/// What a phone `allowed` this can't do that one allowed now can.
+fn cannot(allowed: Option<&Allowed>) -> String {
+    let lacks = |ability| !allowed.is_some_and(|allowed| allowed.allows(ability));
+    let mut cannot = Vec::new();
+    if lacks(Ability::StartWork) {
+        cannot.push("start agents");
+    }
+    if lacks(Ability::Publish) {
+        cannot.extend(["commit", "push"]);
+    }
+    if lacks(Ability::Merge) {
+        cannot.push("merge");
+    }
+    match cannot.split_last() {
+        None => String::new(),
+        Some((last, [])) if *last == "merge" => "Can't merge pull requests".to_owned(),
+        Some((last, [])) => format!("Can't {last}"),
+        Some((last, others)) => format!("Can't {} or {last}", others.join(", ")),
     }
 }
 
@@ -147,15 +171,17 @@ fn allow_question(name: &str, allowed: Option<&Allowed>) -> String {
     let Some(allowed) = allowed else {
         return format!("Allow {name} to connect?");
     };
-    let mut gains: Vec<_> = Ability::ALL
-        .iter()
-        .filter(|ability| !allowed.allows(**ability))
-        .flat_map(|ability| match ability {
-            Ability::StartWork => &["start agents"][..],
-            Ability::Publish => &["commit", "push", "open pull requests"],
-        })
-        .copied()
-        .collect();
+    let mut gains = Vec::new();
+    for ability in Ability::ALL {
+        if allowed.allows(*ability) {
+            continue;
+        }
+        match ability {
+            Ability::StartWork => gains.push("start agents"),
+            Ability::Publish => gains.extend(["commit", "push", "open pull requests"]),
+            Ability::Merge => gains.push(merge_them(&gains)),
+        }
+    }
     let last = gains.pop().unwrap_or("connect");
     if gains.is_empty() {
         return format!("Let {name} {last}?");
@@ -1668,19 +1694,28 @@ mod tests {
         let asked = can(&Allowed::asked());
         assert!(asked.ends_with(
             ", approve what they ask, start agents in your projects, commit changes, push \
-                 them and open pull requests, as you"
+                 them, open pull requests and merge them, as you"
         ));
         // One paired when the question named only starting agents.
         let earlier: Allowed = [Ability::StartWork].into_iter().collect();
         assert!(can(&earlier).ends_with(" and start agents in your projects, as you"));
-        assert_eq!(cannot(Some(&earlier)), "Can't commit or push");
+        assert_eq!(cannot(Some(&earlier)), "Can't commit, push or merge");
+        assert_eq!(cannot(None), "Can't start agents, commit, push or merge");
         assert_eq!(
             allow_question("Pixel", Some(&earlier)),
-            "Let Pixel commit, push and open pull requests?"
+            "Let Pixel commit, push, open pull requests and merge them?"
+        );
+        // One paired before phones could merge.
+        let earlier: Allowed = [Ability::StartWork, Ability::Publish].into_iter().collect();
+        assert!(can(&earlier).ends_with(", push them and open pull requests, as you"));
+        assert_eq!(cannot(Some(&earlier)), "Can't merge pull requests");
+        assert_eq!(
+            allow_question("Pixel", Some(&earlier)),
+            "Let Pixel merge pull requests?"
         );
         assert_eq!(
             allow_question("Pixel", Some(&Allowed::follow())),
-            "Let Pixel start agents, commit, push and open pull requests?"
+            "Let Pixel start agents, commit, push, open pull requests and merge them?"
         );
         assert!(allows().contains(&asked));
     }

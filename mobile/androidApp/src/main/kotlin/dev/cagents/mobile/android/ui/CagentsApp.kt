@@ -72,8 +72,11 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
         // A new message replaces the one showing rather than queueing behind it.
         app.messages.collectLatest { message ->
             val link = message.link?.takeIf(::isWebAddress)
-            val chosen = snackbar.showSnackbar(message.text, actionLabel = link?.let { "Open" }, duration = if (link == null) SnackbarDuration.Short else SnackbarDuration.Long)
-            if (link != null && chosen == SnackbarResult.ActionPerformed && !uris.opened(link)) snackbar.showSnackbar(NO_BROWSER)
+            val action = if (message.undo != null) "Undo" else link?.let { "Open" }
+            val chosen = snackbar.showSnackbar(message.text, actionLabel = action, duration = if (action == null) SnackbarDuration.Short else SnackbarDuration.Long)
+            if (chosen != SnackbarResult.ActionPerformed) return@collectLatest
+            val undo = message.undo
+            if (undo != null) undo() else if (link != null && !uris.opened(link)) snackbar.showSnackbar(NO_BROWSER)
         }
     }
 
@@ -106,10 +109,18 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
     val requested by app.requestedConversation.collectAsStateWithLifecycle()
     LaunchedEffect(requested) {
         val asked = requested ?: return@LaunchedEffect
+        val session = asked.session
+        if (session == null) {
+            navigator.show(Destination.Attention)
+            // Its list, not what was last open beside it.
+            navigator.select(Destination.Attention)
+            app.conversationOpened(asked)
+            return@LaunchedEffect
+        }
         // Opened from the notification, the app waits a moment for the
         // computer's list to name the session.
         app.byId(asked.computer)?.let { vm ->
-            withTimeoutOrNull(PLACE_WAIT) { vm.agents.filterNotNull().first { it.tree.placeOf(asked.session) != null } }
+            withTimeoutOrNull(PLACE_WAIT) { vm.agents.filterNotNull().first { it.tree.placeOf(session) != null } }
         }
         // It may have been removed from the phone meanwhile.
         app.byId(asked.computer)?.let { vm ->
@@ -117,7 +128,7 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
                 app.current.value !== vm -> navigator.show(Destination.Attention)
                 navigator.destination == Destination.Settings -> navigator.select(Destination.Projects)
             }
-            openSession(vm, asked.session)
+            openSession(vm, session)
         }
         app.conversationOpened(asked)
     }

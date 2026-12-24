@@ -46,9 +46,11 @@ person.
 | What chats are called in their tabs, the sidebar and Resume: one asked something longer than a title, an empty one beside it, and Muse conversations, which Muse names with random words | [`tests/fixtures/chat-names-scene.sh`](../tests/fixtures/chat-names-scene.sh), on a side started with `--acp`; its header lists its shots |
 | The offer, after an update, to resume conversations whose work it stopped | [`tests/fixtures/update-resume-scene.sh`](#an-update-that-stopped-work-in-progress), which records an ended update over four offline agents and reopens the window |
 | An agent's browser pane: a terminal agent in a channel runs `cagents browser open` with its own authority, against pages that show which profile's cookies they were sent, and drives one over CDP with its own endpoint | [`tests/fixtures/agent-browser-scene.sh`](../tests/fixtures/agent-browser-scene.sh), with the app built `--integrated` (CEF by default); its header lists its commands |
+| Importing browser logins: two browsers' profiles with several pages of sites, cookies that are skipped, or only a profile that can't be read | [`tests/fixtures/browser-import-profiles.py`](../tests/fixtures/browser-import-profiles.py), run with the fixture's HOME before **Find browsers**, with the app built `--integrated` |
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
 | A device with projects and agent histories of its own, for Resume chat in a device window | `native-evidence seed-device fixture-device --profile website --seed 5`; see [A device](#a-device) |
 | A day of ten things handed to agents: a usage limit, a restart, a conflict, failed checks and two reviewers' "no", until all ten are merged; or ten things spread over three accounts | [`tests/fixtures/factory-day.py`](#a-day-of-ten-things-handed-over), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
+| A chat that carries on by itself, once, when the agents it started end: over a daemon restart, after a Stop or a close, and when one fails or asks | [`tests/fixtures/agents-done.py`](#a-chat-that-goes-on-when-its-agents-end), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
 
 From a terminal or chat that cagents hosts, your shell carries
@@ -673,6 +675,39 @@ how much of the first account's week expired unused and whether a reset was spen
 the script's own rule, which its header states with every number's meaning, so
 compare two builds with it rather than reading the percentages as a provider's.
 
+## A chat that goes on when its agents end
+
+[`tests/fixtures/agents-done.py`](../tests/fixtures/agents-done.py) has a chat start
+three agents and rest, and checks that it is told once of each batch of ends, and of
+nothing after a Stop or a close until the person writes. Its header lists the scenes. It opens no window, so it takes no
+native session slot. Run it from a person's shell on the build host with a `cagents`
+and `cagentsd` built together:
+
+```sh
+tests/fixtures/agents-done.py run --binaries DIR
+tests/fixtures/agents-done.py run --binaries DIR --scene down --quiet 12
+```
+
+It reads the daemon's own records, prints each scene's `problems` as JSON and exits 1
+if there are any. The five scenes it runs by itself take about seven minutes, most of
+it waiting to see that nothing more comes. Two more, `send-now` and `reopen`, need
+`--window`, a command that does what the person does in a window; the host lane's
+`agents_done_contract` is one, and runs them. `--keep` leaves the root in place, whose `commands.log` has
+every command with its answer.
+
+`--live` runs three of the scenes with a real Claude Code on Haiku at low effort. It
+uses a login of its own: `prepare` makes the root and prints the command with which a
+person signs in there once.
+
+```sh
+tests/fixtures/agents-done.py prepare --live "$(command -v claude)" --root DIR
+tests/fixtures/agents-done.py run --live "$(command -v claude)" --root DIR --binaries DIR
+```
+
+For a picture of the chat as the person finds it afterwards, run
+`tests/fixtures/agents-done-scene.sh` as the steps file of a
+[native-evidence](development.md#native-evidence) session.
+
 ## An offline GitHub
 
 The app can show a project's owner avatar as soon as `gh` resolves the
@@ -875,6 +910,10 @@ fixture below for a read-only review with a draft. The forge enables fresh
 review reads per pull request through its `fixtureReviewFiles` array. To supply
 canonical casing for another repository, put its `OWNER/NAME` in
 `home/.config/fixture-forge-canonical-repository` inside the fixture.
+
+To check out a pull request whose branch was deleted, set
+`"fixtureHeadBranchDeleted": true` on its seed and delete the branch from the
+fixture's local repository.
 
 To review it in a window on a [fixture device](#a-device) instead, add
 `--device fixture-device` once the session has made the device's home. The

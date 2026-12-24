@@ -74,12 +74,19 @@ internal data class SessionHeading(
     val worktree: String? = null,
     /** Its last turn failed and the person hasn't dismissed that, which the desktop marks with its error. */
     val failed: Boolean = false,
+    /** A usage limit stopped it, which passes by itself: it hasn't failed. */
+    val limited: Boolean = false,
 ) {
     companion object {
-        /** A conversation's heading from what its watch says, which knows more than the list. */
-        fun of(view: ConversationView, state: ConversationState, worktree: String?, failed: Boolean = false): SessionHeading {
+        /**
+         * A conversation's heading from what its watch says, which knows more
+         * than the list. [limit] is what stopped it when a usage limit did, as
+         * [limitHeadline][dev.cagents.mobile.client.limitHeadline] says it.
+         */
+        fun of(view: ConversationView, state: ConversationState, worktree: String?, failed: Boolean = false, limit: String? = null): SessionHeading {
             val provider = view.provider
-            val stopped = failed && state.activity == Activity.Idle && !state.exited
+            val stopped = state.activity == Activity.Idle && !state.exited
+            val said = stoppedStatus(failed, limit).takeIf { stopped }
             return SessionHeading(
                 title = state.title ?: view.listedName?.text ?: "Chat",
                 provider = provider,
@@ -88,20 +95,22 @@ internal data class SessionHeading(
                 exited = state.exited,
                 asksPermission = asksPermission(state.exited, state.requests),
                 status = headingStatus(
-                    if (stopped) "Failed" else conversationStatus(state.activity, state.exited, state.requests),
+                    said ?: conversationStatus(state.activity, state.exited, state.requests),
                     state.subagents,
                     state.model,
                     view.providerBeside(state.title).takeUnless { hasProviderMark(provider) },
                 ),
                 worktree = worktree,
-                failed = stopped,
+                failed = stopped && failed,
+                limited = stopped && limit != null,
             )
         }
 
         /** A session's heading from the list alone, as for a terminal, or a conversation still loading. */
-        fun of(session: Session, worktree: String?, kind: String? = null, failed: Boolean = false): SessionHeading {
+        fun of(session: Session, worktree: String?, kind: String? = null, failed: Boolean = false, limit: String? = null): SessionHeading {
             val name = sessionName(session)
-            val stopped = failed && session.activity != Activity.Working
+            val stopped = session.activity != Activity.Working
+            val said = stoppedStatus(failed, limit).takeIf { stopped && !session.exited }
             return SessionHeading(
                 title = name.text,
                 provider = session.provider,
@@ -110,14 +119,17 @@ internal data class SessionHeading(
                 exited = session.exited,
                 asksPermission = false,
                 status = listOfNotNull(
-                    if (stopped && !session.exited) "Failed" else stateText(session),
+                    said ?: stateText(session),
                     name.besideIt(session.providerLabel).takeUnless { hasProviderMark(session.provider) },
                     kind,
                 ).joinToString(" · "),
                 worktree = worktree,
-                failed = stopped,
+                failed = stopped && failed,
+                limited = stopped && limit != null,
             )
         }
+
+        private fun stoppedStatus(failed: Boolean, limit: String?): String? = limit ?: "Failed".takeIf { failed }
     }
 }
 
@@ -268,6 +280,8 @@ private fun StatusMark(heading: SessionHeading) {
         Icon(DesktopMark.Permission, null, Modifier.size(14.dp), tint = LocalStatusColors.current.attention)
     } else if (heading.failed) {
         Icon(DesktopMark.Error, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.error)
+    } else if (heading.limited) {
+        Icon(DesktopMark.UsageLimit, null, Modifier.size(14.dp), tint = LocalStatusColors.current.attention)
     } else {
         ActivityMark(heading.activity, heading.exited, Modifier.size(14.dp))
     }

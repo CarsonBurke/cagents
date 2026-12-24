@@ -227,8 +227,6 @@ impl Cagents {
             && session.terminal.is_none()
             && !self.is_saved_history_reader(card, session)
             && !self.shared_views.quarantined.contains(&card)
-            // The prompts an update held are queued by the chat that opens.
-            && !self.chat_ui.held_for_update.contains_key(&card)
             && matches!(
                 self.cards.get(&card),
                 None | Some(CardRuntime::Loading | CardRuntime::Failed(_))
@@ -240,7 +238,7 @@ impl Cagents {
     }
 
     /// Opens `target`'s card as a chat that isn't connected, with whatever
-    /// was typed before it last closed.
+    /// was typed, or waited to be sent, before it last closed.
     pub(super) fn open_unconnected_chat(&mut self, target: Target, session: chat::Session) {
         let visible = self.workspace.visibility(target.card) == Some(VisibilityClass::Visible);
         let mut runtime = Runtime::new(

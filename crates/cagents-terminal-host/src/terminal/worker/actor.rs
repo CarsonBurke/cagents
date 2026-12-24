@@ -485,7 +485,6 @@ impl Worker {
 
         let transcript_options = session.transcript_path.map(|path| TranscriptOptions {
             path,
-            capacity: config.transcript_capacity.max(1),
             max_bytes: config.transcript_max_bytes.max(1),
         });
         let (transcript, startup_effects) = if parked {
@@ -1413,9 +1412,7 @@ impl Worker {
         }
         self.observe_synchronized_output(&bytes);
 
-        // Hand the batch over instead of copying up to PTY_BATCH_LIMIT bytes
-        // into a channel that drops them under exactly the flood that makes
-        // the copy expensive, and that records nothing at all past its cap.
+        // Nothing is copied for a transcript past its cap.
         if let Some(transcript) = &self.transcript
             && transcript.accepts()
             && transcript.send(bytes).is_err()
@@ -3409,7 +3406,7 @@ impl Worker {
                 // A group that moved mid-walk invalidates what the walk saw.
                 .filter(|_| self.foreground_group() == foreground)
         };
-        let (observation, source) = observation.unwrap_or_default();
+        let (observation, source, no_agent) = observation.unwrap_or_default();
         let ForegroundObservation {
             hint,
             agent,
@@ -3418,11 +3415,20 @@ impl Worker {
         self.reported_session = reported_session;
         self.adopt_agent_process(agent);
         self.agent_provider = self.agent_process.as_ref().map(|process| process.provider);
-        self.published
-            .last_agent
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .look(hint.as_deref().zip(source));
+        {
+            let mut last_agent = self
+                .published
+                .last_agent
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if no_agent {
+                last_agent.none_runs();
+            }
+            last_agent.look(
+                self.agent_process.as_ref().map(AgentProcess::identity),
+                hint.as_deref().zip(source),
+            );
+        }
         // An exiting root stops being recognizable before its exit is
         // reported. Finding no agent then is the end of the conversation last
         // observed, not the agent leaving it for another, so it stays the one

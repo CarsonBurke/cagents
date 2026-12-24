@@ -250,10 +250,16 @@ impl RepositoryRuntime {
         if let FileHost::Device(device) = &self.host {
             return self.request_device_save(card, overwrite, device.clone());
         }
+        // A file created again replaces nothing, so it needs no attested
+        // read of what is there, which a Reload that found nothing can't give.
+        let recreate = matches!(&self.document, DocumentState::Editable(document)
+            if document.deleted_on_disk());
+        let attested = self.original_read_attested;
+        let linked = self.saves_elsewhere();
         let Some(root) = self
             .original_editor_root
             .clone()
-            .filter(|_| self.original_read_attested)
+            .filter(|_| attested || recreate)
         else {
             if let DocumentState::Editable(document) = &mut self.document {
                 document.error = Some(
@@ -277,7 +283,7 @@ impl RepositoryRuntime {
         let (path, destination, text, disk_hash, revision, history_revision, snapshot_source) =
             match &self.document {
                 DocumentState::Editable(document)
-                    if (document.dirty || document.durability_warning().is_some())
+                    if (document.dirty || document.durability_warning().is_some() || recreate)
                         && document.active_save.is_none() =>
                 {
                     (
@@ -331,6 +337,23 @@ impl RepositoryRuntime {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 operation.start();
+                // The file may be there after all: come back, or never gone,
+                // where only a link to it broke. An ordinary save takes it,
+                // held to the text last read, and creating it anew refuses
+                // to replace one nobody has been shown.
+                if recreate
+                    && (!attested
+                        || (overwrite && !linked)
+                        || crate::editor::retained_save::target_is_missing(&root, &destination))
+                {
+                    let result = crate::editor::retained_save::recreate_file_at(
+                        &root,
+                        &destination,
+                        &text,
+                    );
+                    operation.finish(None);
+                    return result;
+                }
                 let result =
                     crate::filesystem_recovery_context::FilesystemRecoveryContext::acquire_for_save(
                         &root, &destination, &known,
@@ -379,6 +402,17 @@ impl RepositoryRuntime {
                             );
                         }
                         crate::editor::retained_save::finish_context(&context, result)
+                    })
+                    .map_err(|error| match error {
+                        crate::editor::retained_save::RetainedSaveError::Io(message)
+                            if crate::editor::retained_save::target_is_missing(
+                                &root,
+                                &destination,
+                            ) =>
+                        {
+                            crate::editor::retained_save::RetainedSaveError::Missing(message)
+                        }
+                        error => error,
                     });
                 let authority = match &result {
                     Ok(outcome) => outcome.recovery_authority(),

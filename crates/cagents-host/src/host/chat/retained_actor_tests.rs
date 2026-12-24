@@ -1763,6 +1763,15 @@ for line in sys.stdin:
         else:
             send({'type':'result','uuid':f'final-{received}','subtype':'success','is_error':False,'session_id':session,'usage':{'input_tokens':7,'output_tokens':40}})
         (root/'provider-done').write_text('done')
+        if (root/'output-after-turn').exists():
+            # Adds to the transcript once the test removes the marker, starting no turn.
+            def trail():
+                while (root/'output-after-turn').exists(): time.sleep(0.02)
+                for part in range(1,5):
+                    send({'type':'system','subtype':'local_command_output','uuid':f'trailing-{part}','content':'Trailing output'})
+                    time.sleep(0.1)
+            import threading
+            threading.Thread(target=trail,daemon=True).start()
 finish_history_on_close()
 "#).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -6283,8 +6292,20 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
         assert_eq!(row.unwrap().status, "stopped (no slot)");
     }
 
-    // Resuming the stopped chat while full stops the other finished one.
+    // Resuming the stopped chat while full stops the other finished one, also
+    // when that one wrote more since the daemon last heard from it.
+    fs::write(root.join("output-after-turn"), "").unwrap();
     let second_handle = finish_turn(second, &mut cleanup);
+    fs::remove_file(root.join("output-after-turn")).unwrap();
+    wait_until(
+        || {
+            second_handle.snapshot(None).is_some_and(|snapshot| {
+                snapshot.generation > second_handle.resident_generation()
+                    && snapshot.items.iter().any(|item| item.id == "trailing-4")
+            })
+        },
+        "the output after the turn was announced or never arrived",
+    );
     let ServerResponse::ChatResumePrepared { session: successor } = process_inner(
         &host,
         2,

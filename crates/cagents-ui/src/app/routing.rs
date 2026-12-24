@@ -513,6 +513,19 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
     )
 }
 
+/// Whether a message held off by [`workspace_navigation_blocked_during_save`]
+/// is a command whose refusal has to be said, rather than focus following the
+/// pointer or the keyboard, which simply stays where it is.
+pub(super) fn command_answers_save_refusal(message: &Message) -> bool {
+    !matches!(
+        message,
+        Message::FocusCard(_)
+            | Message::PaneWidgetFocused(_)
+            | Message::FocusAdjacent(_)
+            | Message::Viewport { .. }
+    )
+}
+
 /// A shared model update, alone or in a run.
 pub(super) fn observes_workspace_model(message: &Message) -> bool {
     matches!(

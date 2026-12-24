@@ -18,6 +18,7 @@
 //! conversation did to pull requests and branches, so a card can say who holds
 //! it. Where the person handed the work over, one more tells that session's
 //! agent of conflicts, failed checks and reviews that ask for changes.
+mod agents_done;
 mod board;
 mod census;
 mod conversations;
@@ -120,7 +121,8 @@ const CONFIRMED_AGAIN: Duration = Duration::from_secs(2 * 60);
 /// this long.
 const REPUBLISH_RETRY: Duration = Duration::from_secs(5);
 /// The longest the publisher sleeps: unwatched, it waits for a watcher's
-/// notification, and watched, for a change or the clock to move a card.
+/// notification, and watched, for a change, the clock to move a card or a
+/// size to be tried again.
 const UNWATCHED: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Default)]
@@ -993,6 +995,8 @@ struct Inner {
     holders: holders::Holders,
     /// Sends problems of pull requests back to the agents that hold them.
     send_back: send_back::Shared,
+    /// Tells conversations what became of the agents they started.
+    agents_done: agents_done::Shared,
     cancellation: CancellationToken,
 }
 
@@ -1061,6 +1065,13 @@ impl Service {
                 .spawn(move || send_back.send_back_loop())
                 .map_err(|error| error.to_string())?,
         );
+        let agents_done = handle.clone();
+        service.threads.push(
+            std::thread::Builder::new()
+                .name("work-agents-done".into())
+                .spawn(move || agents_done.agents_done_loop())
+                .map_err(|error| error.to_string())?,
+        );
         let lookups = handle.clone();
         service.threads.push(
             std::thread::Builder::new()
@@ -1117,6 +1128,7 @@ impl Drop for Service {
         self.handle.0.conversations.signal.stop();
         self.handle.0.holders.signal.stop();
         self.handle.0.send_back.signal.stop();
+        self.handle.0.agents_done.signal.stop();
         self.handle.0.conversations.lookups.stop();
         self.handle.0.jobs.stop();
         self.handle.0.unmeasured.stop();
@@ -1448,6 +1460,7 @@ impl Handle {
             unmeasured: Jobs::default(),
             holders: holders::Holders::new(store.is_some()),
             send_back: send_back::Shared::default(),
+            agents_done: agents_done::Shared::default(),
             store: Mutex::new(store),
             conversations: conversations::Conversations::default(),
             cancellation: CancellationToken::new(),
@@ -1902,16 +1915,17 @@ impl Handle {
                         REPUBLISH_RETRY
                     });
             drop(host);
-            // Only a change, a new watcher, the clock moving a card or a board
-            // held back wakes this thread.
+            // Only a change, a new watcher, the clock moving a card, a size to
+            // try again or a board held back wakes this thread.
             self.0.publisher.wait(observed, wait);
             std::thread::sleep(PUBLISH_FLOOR.saturating_sub(started.elapsed()));
         }
     }
 
     /// Sends watchers the board when it changed, and says how long it may
-    /// wait for the next change: until the clock moves a card or a board held
-    /// back is due, or, with nobody watching, until a watcher arrives.
+    /// wait for the next change: until the clock moves a card, or a size to
+    /// try again or a board held back is due, or, with nobody watching, until
+    /// a watcher arrives.
     fn republish(&self, host: &SharedHost) -> Duration {
         let mut publication = self.publication();
         publication
@@ -1953,6 +1967,7 @@ impl Handle {
                 Duration::from_millis(at.saturating_sub(now)).min(UNWATCHED)
             })
             .min(held.unwrap_or(UNWATCHED))
+            .min(sizes::retried_in(&self.shared().sizes).unwrap_or(UNWATCHED))
     }
 
     /// The one card on `board` named by `name`: its branch, its storage key or
