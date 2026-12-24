@@ -103,6 +103,20 @@ impl Cagents {
             | Action::SubmitDraftWithPermission(target, ..) => Some(*target),
             _ => action.mutation_target(),
         };
+        let draft_before = match &action {
+            Action::DictationDiscard(target) => Some(*target),
+            _ => mutation,
+        }
+        .map(|target| (target, self.draft_mark(target)));
+        // The file behind an attachment can change without the draft's own
+        // count of its edits.
+        let attached = matches!(
+            action,
+            Action::ImageSaved(..)
+                | Action::AttachmentsPrepared(..)
+                | Action::DropPrepared(..)
+                | Action::PastedImage(..)
+        );
         let recovery_target = match &action {
             Action::CommandFinished(target, ..)
             | Action::StopCameLate(target, _)
@@ -190,6 +204,14 @@ impl Cagents {
         } else {
             task
         };
+        // Nothing else saves what is typed: a quiet window would hold a long
+        // message in memory alone until it was sent.
+        let task = match draft_before {
+            Some((target, before)) if attached || self.draft_mark(target) != before => {
+                Task::batch([task, self.save_snapshot_soon()])
+            }
+            _ => task,
+        };
         let task = match reattach_answer {
             Some((target, refused, current)) => Task::batch([
                 task,
@@ -244,6 +266,13 @@ impl Cagents {
             ]);
         }
         task
+    }
+
+    /// What changes with the target's unsent message: the count of its edits
+    /// and how many attachments it holds.
+    fn draft_mark(&mut self, target: Target) -> Option<(u64, usize)> {
+        self.chat_runtime_mut(target)
+            .map(|runtime| (runtime.revision, runtime.attachments.len()))
     }
 
     /// Ties each refusal said during an update to the draft it left (see
