@@ -2607,8 +2607,8 @@ fn session_label(session: &crate::work::Session) -> &str {
 /// running, or when it runs again. What runs in a terminal without an agent
 /// is not known.
 fn session_state(session: &crate::work::Session, now: u64) -> Cow<'static, str> {
-    if session.provider.is_none() {
-        return "No agent running".into();
+    if session.provider.is_none() && session.state == ActivityState::Unknown {
+        return "No agent seen".into();
     }
     if let Some(known) = session.corrected() {
         return known.words().into();

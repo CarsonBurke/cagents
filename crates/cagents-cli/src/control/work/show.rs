@@ -128,7 +128,7 @@ fn show_json(shown: &Shown, now_ms: u64) -> Value {
                         )
                         .put("provider", occupant.provider.map(|it| it.executable()))
                         .put("title", &occupant.title)
-                        .put("state", occupant.state.label())
+                        .put("state", super::holders::state_json(occupant.state))
                         .into_value()
                 })
                 .collect::<Vec<_>>(),

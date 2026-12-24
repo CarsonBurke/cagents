@@ -585,6 +585,15 @@ impl<'a> Sessions<'a> {
         })
     }
 
+    /// Whether nobody can say what the live session of `lineage` does, such as
+    /// a chat whose helper is lost: what failed there may still run, and takes
+    /// no message.
+    pub(in super::super) fn is_silent(&self, lineage: Lineage) -> bool {
+        self.members
+            .get(&lineage)
+            .is_some_and(|member| !member.exited && member.session.state == ActivityState::Unknown)
+    }
+
     /// What the newest session of `lineage` is doing.
     pub(in super::super) fn standing_of(&self, lineage: Lineage) -> Standing {
         match self.members.get(&lineage) {

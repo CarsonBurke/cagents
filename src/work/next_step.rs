@@ -529,7 +529,7 @@ mod tests {
 
         // Its holder can work elsewhere than in its checkout.
         let held = |state| next_step(&ready(), Some(&holder(state)), None, NOW);
-        for state in [Standing::Working, Standing::Stopping, Standing::Starting] {
+        for state in [Standing::Working, Standing::Stopping] {
             assert_eq!(held(state), at_work, "{state:?}");
         }
         assert_eq!(held(Standing::Waiting), answer);

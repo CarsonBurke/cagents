@@ -250,9 +250,9 @@ impl Standing {
         }
     }
 
-    /// Whether its agent is at work, or about to be.
+    /// Whether its agent is on a turn.
     pub const fn at_work(self) -> bool {
-        matches!(self, Self::Working | Self::Stopping | Self::Starting)
+        matches!(self, Self::Working | Self::Stopping)
     }
 }
 
@@ -274,7 +274,7 @@ impl Contributor {
         if self.moved_on || matches!(self.state, Standing::Exited | Standing::Closed) {
             return Warmth::Cold;
         }
-        if self.state == Standing::Working {
+        if self.state.at_work() {
             return Warmth::Warm;
         }
         match self.cold_at_unix_ms() {
@@ -287,7 +287,7 @@ impl Contributor {
     /// When the cache likely expires. None when nothing is known of it, and
     /// while a turn runs, which keeps renewing it.
     pub fn cold_at_unix_ms(&self) -> Option<u64> {
-        (self.state != Standing::Working)
+        (!self.state.at_work())
             .then(|| self.cache.as_ref().map(PromptCache::expires_at))
             .flatten()
     }
@@ -328,6 +328,9 @@ mod tests {
         };
         for (state, takes_messages, early, late, without_cache) in [
             (Standing::Working, true, Warm, Warm, Warm),
+            (Standing::Stopping, true, Warm, Warm, Warm),
+            (Standing::Starting, true, Warm, Cold, Unknown),
+            (Standing::Crashed, true, Warm, Cold, Unknown),
             (Standing::Waiting, true, Warm, Cold, Unknown),
             (Standing::Background, true, Warm, Cold, Unknown),
             (Standing::LeftRunning, true, Warm, Cold, Unknown),

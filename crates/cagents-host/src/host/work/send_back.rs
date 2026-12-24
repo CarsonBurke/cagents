@@ -636,7 +636,8 @@ impl<E: ProcessExecutor> Watcher<E> {
                         | Standing::Failed
                         | Standing::Crashed
                         | Standing::CutOff
-                ) && !waiting.contains(lineage)
+                ) && !sessions.is_silent(*lineage)
+                    && !waiting.contains(lineage)
                     && !agent.session.as_ref().is_some_and(held)
                     && registry.unfinished_agent_runs(agent.id)?.is_empty();
             if rests {

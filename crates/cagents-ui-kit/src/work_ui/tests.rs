@@ -1509,10 +1509,9 @@ fn a_card_says_that_its_agent_stopped() {
             &session(7, Some(Provider::Claude), ActivityState::Idle),
             "Idle",
         ),
-        (
-            &session(8, None, ActivityState::Unknown),
-            "No agent running",
-        ),
+        (&session(8, None, ActivityState::Unknown), "No agent seen"),
+        // One this build has no name for still says what it does.
+        (&session(9, None, ActivityState::Working), "Working"),
     ] {
         assert_eq!(session_state(session, 0), words);
     }
