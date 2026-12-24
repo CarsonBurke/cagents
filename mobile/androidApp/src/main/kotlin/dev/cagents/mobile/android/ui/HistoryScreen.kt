@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
@@ -28,7 +27,6 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -69,14 +67,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -88,7 +84,6 @@ import dev.cagents.mobile.client.HistoryQuery
 import dev.cagents.mobile.client.historyHint
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.placeOf
-import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.protocol.SavedConversation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -399,7 +394,6 @@ internal fun SavedConversationSheet(
     val latestOpened by rememberUpdatedState(opened)
     val latestBusy by rememberUpdatedState(busy)
     LaunchedEffect(going?.session) { going?.session?.let { latestOpened(it) } }
-    val focus = LocalFocusManager.current
     val dismiss = {
         if (!latestBusy) {
             dictating.stop()
@@ -476,25 +470,7 @@ internal fun SavedConversationSheet(
                     if (now - conversation.updatedAt < RECENT_MS) {
                         SheetNote("Active moments ago. It may still be running in another window or terminal.")
                     }
-                    val tooLong = promptProblem(message.text) != null
-                    DictationStatus(dictating)
-                    Spacer(Modifier.height(8.dp))
-                    MessageField(
-                        value = message.input,
-                        onValueChange = { message.input = it },
-                        placeholder = "What should it do next?",
-                        dictating = dictating,
-                        readOnly = !message.restored,
-                        enabled = !busy,
-                        isError = tooLong,
-                        minLines = 2,
-                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                    )
-                    if (tooLong) Note("This message is too long to send from the phone.", error = true)
-                    GoOnButton("Resume", "Resuming…", busy, enabled = link.live && message.text.isNotBlank() && !tooLong) {
-                        dictating.stop()
-                        focus.clearFocus()
+                    ResumeBox(conversation, message, dictating, busy, link.live) {
                         message.keep()
                         vm.goOn(conversation, message.text)
                     }

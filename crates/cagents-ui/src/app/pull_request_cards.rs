@@ -945,6 +945,34 @@ mod tests {
         }
     }
 
+    /// Opened with a key from a list still whole in view beside it, a pull
+    /// request leaves the keyboard there, so the next one is an arrow away.
+    #[test]
+    fn a_pull_request_opened_with_a_key_leaves_the_keyboard_in_its_list() {
+        for (fraction, stays) in [(0.4, true), (1.0, false)] {
+            let (mut app, project) = pull_request_test_app(&[7, 8]);
+            app.settings.default_column_fraction = fraction;
+            drop(app.workspace.resize_viewport(3000.0));
+            drop(app.open_utility_card(CardKind::Work));
+            let list = app.utility_card(&CardKind::Work).unwrap();
+            for number in [7, 8] {
+                drop(app.review_pull_request_from(Some(list), project, number, false));
+                let card = app
+                    .durable
+                    .cards
+                    .iter()
+                    .find(|card| matches!(card.kind, CardKind::PullRequests(_)))
+                    .unwrap()
+                    .id;
+                drop(app.update(Message::ShowBeside { card, list }));
+                assert!(app.workspace.rests_in_view(card));
+                let holds = if stays { list } else { card };
+                assert_eq!(app.workspace.focused(), Some(holds));
+                assert_eq!(app.durable.focused, Some(holds));
+            }
+        }
+    }
+
     /// Find opens and closes over the file a review shows, as it does in a file
     /// pane, and leaves the description alone.
     #[test]

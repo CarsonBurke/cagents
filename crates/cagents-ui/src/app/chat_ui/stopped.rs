@@ -259,6 +259,8 @@ impl Runtime {
                     )
                 } else if snapshot.provider_parked {
                     format!("{provider} paused while idle. Send a message to resume.")
+                } else if self.can_send_after_idle_resume() {
+                    format!("{provider} stopped. Send a message to continue.")
                 } else {
                     format!("{provider} stopped. The chat and your draft are kept.")
                 },

@@ -357,6 +357,9 @@ pub(crate) struct Registry {
     /// Shared by every connection opened from this one; see
     /// [`super::lock::WriteTurn`].
     write_turn: std::sync::Arc<super::lock::WriteTurn>,
+    /// Whether the daemon is closing its providers to exit, which is why a
+    /// turn cancelled from then on ended.
+    stopping: bool,
 }
 
 /// An edit's precondition refusal survives the transaction boundary, while
@@ -481,6 +484,7 @@ impl Registry {
             db,
             path: path.to_owned(),
             reserved_terminal_ids: Default::default(),
+            stopping: false,
             provisional_channels: Default::default(),
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
                 Default::default(),

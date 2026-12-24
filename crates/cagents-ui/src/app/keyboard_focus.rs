@@ -214,7 +214,10 @@ impl Cagents {
             *offscreen_keyboard = None;
             self.handoff_pane_keyboard(card, widget::Id::new(TOOLBAR_FOCUS_ID))
         } else {
-            iced::widget::operation::focus(self.card_keyboard_focus(card)).map(cosmic::Action::App)
+            let control = self
+                .candidates_row_for_keys(card)
+                .unwrap_or_else(|| self.card_keyboard_focus(card));
+            iced::widget::operation::focus(control).map(cosmic::Action::App)
         };
         Task::batch([claim, focus])
     }
