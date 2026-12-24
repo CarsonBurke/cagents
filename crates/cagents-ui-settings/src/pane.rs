@@ -2116,6 +2116,7 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::CommandPalette
         | Action::RunSavedCommand
         | Action::FocusProjectSearch
+        | Action::SearchFiles
         | Action::ToggleProjects
         | Action::FilterAttention
         | Action::ToggleCheckouts

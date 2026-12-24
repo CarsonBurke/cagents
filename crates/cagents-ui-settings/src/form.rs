@@ -225,11 +225,12 @@ pub enum SettingsField {
     ShortcutGoBack,
     ShortcutGoForward,
     ShortcutGoToLine,
+    ShortcutSearchFiles,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 66] = [
+    pub const SHORTCUTS: [Self; 67] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -296,6 +297,7 @@ impl SettingsField {
         Self::ShortcutGoBack,
         Self::ShortcutGoForward,
         Self::ShortcutGoToLine,
+        Self::ShortcutSearchFiles,
     ];
 
     /// The shortcut table in the order the settings pane lists it: as
@@ -321,7 +323,8 @@ impl SettingsField {
 
     /// Newer actions listed right after an older one they belong with,
     /// rather than at the end of the table.
-    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 8] = [
+    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 9] = [
+        (Self::ShortcutSearchProjects, Self::ShortcutSearchFiles),
         (Self::ShortcutCloseFocusedColumn, Self::ShortcutEndChat),
         (Self::ShortcutFilterAttention, Self::ShortcutNextDecision),
         (
@@ -418,6 +421,7 @@ impl SettingsField {
             Self::ShortcutGoBack => "Go back",
             Self::ShortcutGoForward => "Go forward",
             Self::ShortcutGoToLine => "Go to line",
+            Self::ShortcutSearchFiles => "Search the text of files",
             Self::ShortcutMovePaneLeft => "Move pane left",
             Self::ShortcutMovePaneRight => "Move pane right",
             Self::ShortcutReopenPane => "Reopen closed pane",
@@ -591,6 +595,7 @@ impl SettingsField {
             | Self::ShortcutGoBack
             | Self::ShortcutGoForward
             | Self::ShortcutGoToLine
+            | Self::ShortcutSearchFiles
             | Self::ShortcutMovePaneLeft
             | Self::ShortcutMovePaneRight
             | Self::ShortcutReopenPane
@@ -678,6 +683,7 @@ pub(crate) struct ShortcutDraft {
     go_back: String,
     go_forward: String,
     go_to_line: String,
+    search_files: String,
     move_pane_left: String,
     move_pane_right: String,
     reopen_pane: String,
@@ -749,6 +755,7 @@ impl ShortcutDraft {
             go_back: settings::format_chords(&shortcuts.go_back),
             go_forward: settings::format_chords(&shortcuts.go_forward),
             go_to_line: settings::format_chords(&shortcuts.go_to_line),
+            search_files: settings::format_chords(&shortcuts.search_files),
             move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
             move_pane_right: settings::format_chords(&shortcuts.move_pane_right),
             reopen_pane: settings::format_chords(&shortcuts.reopen_pane),
@@ -1230,6 +1237,7 @@ impl SettingsDraft {
             SettingsField::ShortcutGoBack => self.keyboard_shortcuts.go_back = value,
             SettingsField::ShortcutGoForward => self.keyboard_shortcuts.go_forward = value,
             SettingsField::ShortcutGoToLine => self.keyboard_shortcuts.go_to_line = value,
+            SettingsField::ShortcutSearchFiles => self.keyboard_shortcuts.search_files = value,
             SettingsField::ShortcutMovePaneLeft => self.keyboard_shortcuts.move_pane_left = value,
             SettingsField::ShortcutMovePaneRight => self.keyboard_shortcuts.move_pane_right = value,
             SettingsField::ShortcutReopenPane => self.keyboard_shortcuts.reopen_pane = value,
@@ -1462,6 +1470,10 @@ pub fn settings_update(
         }
         SettingsField::ShortcutGoToLine => {
             next.keyboard_shortcuts.go_to_line = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutSearchFiles => {
+            next.keyboard_shortcuts.search_files = settings::parse_chords(value);
             Ok(())
         }
         SettingsField::ShortcutMovePaneLeft => {
@@ -2127,6 +2139,7 @@ impl SettingsField {
             Self::ShortcutGoBack => Some(Command::GoBack),
             Self::ShortcutGoForward => Some(Command::GoForward),
             Self::ShortcutGoToLine => Some(Command::GoToLine),
+            Self::ShortcutSearchFiles => Some(Command::SearchFiles),
             Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
             Self::ShortcutMovePaneRight => Some(Command::MovePaneRight),
             Self::ShortcutReopenPane => Some(Command::ReopenPane),
@@ -2230,6 +2243,7 @@ impl ShortcutDraft {
             (Command::GoBack, self.go_back.as_str()),
             (Command::GoForward, self.go_forward.as_str()),
             (Command::GoToLine, self.go_to_line.as_str()),
+            (Command::SearchFiles, self.search_files.as_str()),
             (Command::MovePaneLeft, self.move_pane_left.as_str()),
             (Command::MovePaneRight, self.move_pane_right.as_str()),
             (Command::ReopenPane, self.reopen_pane.as_str()),
