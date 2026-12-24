@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -434,6 +434,69 @@ fn fields(output: &[u8]) -> impl Iterator<Item = &[u8]> {
         .unwrap_or(output)
         .split(|byte| *byte == 0)
         .filter(|field| !field.is_empty())
+}
+
+/// The entries of an ignored listing, less those the directory they are in,
+/// itself listed, already says enough about. Git lists what is in a directory
+/// that only ignores itself, as virtual environments and tool caches do, and
+/// each file of a `__pycache__` that is ignored only as `*.pyc`.
+fn without_generated<'a>(root: &Path, listing: &'a [u8]) -> Vec<&'a [u8]> {
+    let mut directories = fields(listing)
+        .filter(|entry| entry.ends_with(b"/"))
+        .map(|directory| (directory, None))
+        .collect::<HashMap<&[u8], Option<bool>>>();
+    fields(listing)
+        .filter(|entry| {
+            let ends = entry[..entry.len() - 1]
+                .iter()
+                .enumerate()
+                .filter(|(_, byte)| **byte == b'/');
+            !ends
+                .map(|(end, _)| entry.split_at(end + 1))
+                .any(|(directory, rest)| {
+                    let Some(ignores_itself) = directories.get_mut(directory) else {
+                        return false;
+                    };
+                    let bytecode = directory
+                        .strip_suffix(b"__pycache__/")
+                        .is_some_and(|parent| parent.is_empty() || parent.ends_with(b"/"))
+                        && rest.ends_with(b".pyc")
+                        && !rest.contains(&b'/');
+                    bytecode
+                        || *ignores_itself.get_or_insert_with(|| {
+                            ignores_all(&root.join(OsStr::from_bytes(directory)))
+                        })
+                })
+        })
+        .collect()
+}
+
+/// Whether the `.gitignore` in `directory` ignores everything there and says
+/// nothing else, as tools write it. Reads a line as Git does, which takes one
+/// carriage return and then spaces off its end, but no tab.
+fn ignores_all(directory: &Path) -> bool {
+    /// More than a comment and the one pattern.
+    const LONGEST: u64 = 4096;
+    let file = directory.join(".gitignore");
+    if !file
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= LONGEST)
+    {
+        return false;
+    }
+    std::fs::read(file).is_ok_and(|content| {
+        let mut patterns = content
+            .split(|byte| *byte == b'\n')
+            .map(|line| {
+                let mut line = line.strip_suffix(b"\r").unwrap_or(line);
+                while let Some(rest) = line.strip_suffix(b" ") {
+                    line = rest;
+                }
+                line
+            })
+            .filter(|line| !line.is_empty() && !line.starts_with(b"#"));
+        patterns.next() == Some(b"*") && patterns.next().is_none()
+    })
 }
 
 fn nul_joined(paths: &[Vec<u8>]) -> Vec<u8> {
@@ -1309,8 +1372,10 @@ fn analyze_with(
         "--exclude-standard",
         "--directory",
     ])?;
-    let ignored_total = u32::try_from(fields(&ignored_listing).count()).unwrap_or(u32::MAX);
-    let ignored = fields(&ignored_listing)
+    let shown = without_generated(path, &ignored_listing);
+    let ignored_total = u32::try_from(shown.len()).unwrap_or(u32::MAX);
+    let ignored = shown
+        .into_iter()
         .take(LISTED)
         .map(|entry| IgnoredEntry {
             path: display(entry),
