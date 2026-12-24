@@ -88,7 +88,7 @@ impl Cagents {
         });
         // One it has no record of may have the branch checked out.
         let chat = named.or_else(|| {
-            let now = crate::sidebar::now_ms();
+            let now = crate::live_read::now_ms();
             self.durable
                 .cards
                 .iter()
@@ -276,7 +276,7 @@ mod tests {
         for (chat, current_branch) in [(other, false), (maker, true)] {
             let listed = ConversationPullRequests {
                 issues: Vec::new(),
-                generated_at_unix_ms: crate::sidebar::now_ms(),
+                generated_at_unix_ms: crate::live_read::now_ms(),
                 repository: Some(ask.target.repository.clone()),
                 pull_requests: vec![ConversationPullRequest {
                     repository: ask.target.repository.clone(),
