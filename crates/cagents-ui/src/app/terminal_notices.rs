@@ -4,7 +4,8 @@
 //! report as its details. Every one is filed under the pane's
 //! [`NoticeKey::Terminal`] for its [`TerminalTopic`], so a newer report on the
 //! same topic replaces the older one, and the pane closing, or its terminal
-//! starting or reconnecting, withdraws it.
+//! starting or reconnecting, withdraws it. Only typing that may be lost is
+//! still to be checked then.
 
 use super::*;
 use crate::terminal::TerminalSendError;
@@ -128,6 +129,19 @@ pub(super) fn input_notice(
         .with_details(message),
     };
     notice.with_key(key(card, TerminalTopic::Input))
+}
+
+/// Something typed may not have reached the terminal, because its connection
+/// dropped. The pane coming back doesn't answer it: that is when the reader
+/// can look at what arrived.
+pub(super) fn typing_lost_notice(card: CardId, pane: &str) -> TransientNotice {
+    TransientNotice::warning(
+        Raised::Asked,
+        format!(
+            "The connection to {pane} dropped, and some of what you typed may not have arrived. Check its command line before you go on."
+        ),
+    )
+    .with_key(key(card, TerminalTopic::Typing))
 }
 
 /// Something a terminal still running failed to do for its pane, which leaves
@@ -536,7 +550,7 @@ mod tests {
         std::sync::Arc::make_mut(&mut app.durable).cards.push(state);
         let pane = app.terminal_notice_pane(card);
         let reports = |app: &Cagents| {
-            TerminalTopic::ALL
+            TerminalTopic::RECOVERABLE
                 .iter()
                 .filter(|topic| app.notices.has(key(card, **topic)))
                 .count()
@@ -549,13 +563,19 @@ mod tests {
             );
             app.notices
                 .record(input_rejected_notice(card, &pane, "busy".into()));
+            app.notices.record(typing_lost_notice(card, &pane));
         };
+        let typing = key(card, TerminalTopic::Typing);
 
         raise(&mut app);
         app.resolve_card_notices();
         assert_eq!(reports(&app), 3, "the pane is open");
         app.resolve_terminal_notices(card);
         assert_eq!(reports(&app), 0, "it recovered");
+        assert!(
+            app.notices.has(typing),
+            "what was typed is still to be checked"
+        );
 
         raise(&mut app);
         std::sync::Arc::make_mut(&mut app.durable)
@@ -563,6 +583,7 @@ mod tests {
             .retain(|state| state.id != card);
         app.resolve_card_notices();
         assert_eq!(reports(&app), 0, "it closed");
+        assert!(!app.notices.has(typing));
     }
 
     #[test]

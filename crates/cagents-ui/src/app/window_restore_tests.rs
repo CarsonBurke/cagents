@@ -706,7 +706,7 @@ fn a_full_disk_is_said_again_after_a_restart_unless_it_was_seen() {
     let full = |app: &mut Cagents, percent| {
         let load = device_load_ui::tests::reading(10, 20, percent);
         drop(app.update(Message::DeviceLoad(load)));
-        app.notice_stands(NoticeKey::DiskFull)
+        app.notice_stands(NoticeKey::DiskNearlyFull)
     };
 
     let mut app = fixture(directory.path());

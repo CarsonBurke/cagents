@@ -722,6 +722,12 @@ pub(super) fn start_publishing(
         chat::protocol::create_for_terminal_handoff(&process_launch)
     } else if let Some(policy) = &antigravity_policy {
         chat::protocol::create_for_antigravity_policy_resume(&process_launch, policy)
+    } else if process_launch.provider == Provider::Claude
+        && !process_launch.needs_read_only_history()
+        && retained_actor::enabled(Provider::Claude, &chat::protocol::TransportSpec::JsonLines)
+    {
+        // The helper reads the history it will show and page through.
+        chat::protocol::create_unread_claude(&process_launch, claude_settings)
     } else if let Some(settings) = claude_settings {
         chat::protocol::claude::create_with_resume_settings(&process_launch, settings)
     } else if process_launch.provider == Provider::Antigravity

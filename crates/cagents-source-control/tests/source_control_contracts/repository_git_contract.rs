@@ -33,7 +33,7 @@ use cagents::repository::{
 };
 use cagents_source_control::{HistoryMutations, Index};
 
-#[path = "../support/repository_git_fixture.rs"]
+#[path = "../../../../tests/support/repository_git_fixture.rs"]
 mod git_fixture;
 use git_fixture::{Fixture, IsolatedExecutor, isolate};
 
