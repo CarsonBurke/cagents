@@ -776,6 +776,7 @@ impl State {
             Action::VariantModelId(index, model) => {
                 if let Some(variant) = draft.variants.get_mut(index) {
                     variant.launch.model = model;
+                    variant.launch.custom = true;
                 }
             }
             Action::VariantEffort(index, effort) => {

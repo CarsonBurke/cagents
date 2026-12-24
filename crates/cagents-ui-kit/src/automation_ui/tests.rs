@@ -3261,6 +3261,46 @@ fn editing_visibility_tracks_unsaved_changes_and_saves_the_selected_mode() {
     }
 }
 
+/// The default may name another provider than the one chosen since, whose
+/// account can't run it.
+#[test]
+fn restoring_a_built_in_leaves_another_providers_account() {
+    let (mut state, existing) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.accounts.push(account("Claude", Provider::Claude));
+    for provider in [existing.definition.agent.provider, Provider::Claude] {
+        let mut selected = existing.clone();
+        let mut definition = builtin::default_at(
+            builtin::PERMISSION_REVIEWER,
+            2,
+            existing.definition.agent.target.clone(),
+        )
+        .unwrap();
+        let default = definition.agent.provider;
+        definition.agent.provider = provider;
+        let account = state
+            .accounts
+            .iter()
+            .find(|account| account.provider == provider)
+            .map(|account| account.id.clone());
+        definition.agent.account = account.clone();
+        selected.definition = definition;
+        state.selected = Some(selected);
+        state.update(Action::RestoreDefault);
+        let restored = state
+            .draft
+            .take()
+            .unwrap()
+            .definition(&state.models)
+            .unwrap();
+        assert_eq!(restored.agent.provider, default);
+        assert_eq!(
+            restored.agent.account,
+            account.filter(|_| provider == default)
+        );
+    }
+}
+
 #[test]
 fn restoring_a_built_in_keeps_only_a_reuse_time_the_person_chose() {
     let (mut state, existing) = editing(None, None);
@@ -3402,6 +3442,9 @@ fn efforts_follow_the_models_the_composer_lists() {
     state.update(Action::Model(ModelChoice::Custom));
     state.update(Action::Field(Field::Model, "gpt-future".into()));
     assert_eq!(saved_effort(&state), Ok(Some("high".into())));
+    // Its field stays while the ID is cleared for another.
+    state.update(Action::Field(Field::Model, String::new()));
+    assert!(state.draft.as_ref().unwrap().custom(&state.models));
     // Model IDs and efforts belong to the provider they were chosen for.
     state.update(Action::Provider(provider_index(Provider::Claude).unwrap()));
     let draft = state.draft.as_ref().unwrap();

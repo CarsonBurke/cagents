@@ -926,9 +926,13 @@ impl Draft {
             builtin::chose_reuse_time(&reference, target, self.reuse, self.reuse_minutes)
                 .then_some(self.reuse_minutes);
         let (account, chosen, visibility) = (self.account, self.account_chosen, self.visibility);
+        let provider = self.provider;
         self.fill(&default);
-        self.account = account;
-        self.account_chosen = chosen;
+        // An account belongs to one provider.
+        if self.provider == provider {
+            self.account = account;
+            self.account_chosen = chosen;
+        }
         self.visibility = visibility;
         if let Some(minutes) = reuse_minutes
             && self.reuse
@@ -3538,6 +3542,10 @@ impl State {
                         Field::Cron => &mut draft.cron,
                         Field::Timeout => &mut draft.timeout,
                     } = value;
+                    if matches!(field, Field::Model) {
+                        // It stays typed while it is cleared for another.
+                        draft.launch.custom = true;
+                    }
                     if matches!(field, Field::Timezone) {
                         draft.refresh_timezone_matches();
                     }
