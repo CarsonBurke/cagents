@@ -1600,7 +1600,7 @@ impl Cagents {
                         return self.run_worktree_deletion(target, capture);
                     }
                     if running.started_at.elapsed() > Duration::from_secs(45) {
-                        let reason = "A terminal or chat did not finish starting; close or retry its card, then retry deletion.".to_owned();
+                        let reason = "A terminal or chat in it didn't finish starting. Close its pane or start it again, then delete the worktree again.".to_owned();
                         let failure = Failure::retry(reason);
                         self.status = Some(deletion_notice(&target, &failure));
                         if let Some(id) = target.worktree
