@@ -1042,6 +1042,53 @@ fn files_in_an_uninitialized_submodule_directory_block() {
 }
 
 #[test]
+fn attributes_asked_in_batches_answer_for_every_path() {
+    let fixture = Fixture::new();
+    write(&fixture.worktree, ".gitattributes", "*.nb filter=strip\n");
+    let cancellation = CancellationToken::new();
+    let git = Git {
+        worktree: &fixture.worktree,
+        index: None,
+        quarantine: None,
+        cancellation: &cancellation,
+    };
+    let paths = (0..5)
+        .map(|number| format!("{number}.nb").into_bytes())
+        .collect::<Vec<_>>();
+    assert!(paths.len() > 2 * ATTRIBUTE_PATHS);
+    let expected = paths
+        .iter()
+        .flat_map(|path| {
+            [("filter", "strip"), ("ident", "unspecified")]
+                .map(|(name, value)| (path.clone(), name.into(), value.into()))
+        })
+        .collect::<Vec<Attribute>>();
+    assert_eq!(
+        git.attributes(&paths, &["filter", "ident"], None).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn a_listing_past_the_limit_is_refused_in_plain_words() {
+    let fixture = Fixture::new();
+    write(&fixture.worktree, "a-rather-long-name.txt", "new\n");
+    let cancellation = CancellationToken::new();
+    let git = Git {
+        worktree: &fixture.worktree,
+        index: None,
+        quarantine: None,
+        cancellation: &cancellation,
+    };
+    let listing = git.command(["ls-files", "-z", "--others"]);
+    assert_eq!(listing.stdout_limit, MAX_FILE_INVENTORY_OUTPUT_BYTES);
+    let listing = listing.output_limits(4, DEFAULT_STDERR_LIMIT);
+    let error = git.checked(&listing).unwrap_err();
+    assert!(matches!(error, ContentError::TooMuchToRead), "{error}");
+    assert!(!error.to_string().contains("byte"), "{error}");
+}
+
+#[test]
 fn content_a_clean_filter_drops_is_unsaved() {
     let fixture = Fixture::new();
     git(
