@@ -3982,7 +3982,7 @@ impl<'a> DiffReviewContext<'a> {
         } else if !self.takes_comments {
             Some("These lines are from an earlier version")
         } else if side == crate::github::ReviewDiffSide::Left && olds == 0 {
-            Some("Removed lines take comments only among all changes")
+            Some("Show all changes to comment on a removed line")
         } else {
             None
         }
