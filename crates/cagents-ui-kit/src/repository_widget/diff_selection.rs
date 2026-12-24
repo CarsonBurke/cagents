@@ -278,7 +278,7 @@ impl RepositoryRuntime {
     }
 
     fn diff_patch(&self) -> Option<String> {
-        if self.hides_whitespace() {
+        if self.hunks_withheld().is_some() {
             return None;
         }
         let (lines, _) = self.selected_diff_lines()?;
@@ -299,7 +299,7 @@ impl RepositoryRuntime {
         let (lines, side) = self.selected_diff_lines()?;
         let path = self.diff_pathspec()?;
         let old = self.comparison_old_path();
-        let comparison = match &self.diff_basis {
+        let mut comparison = match &self.diff_basis {
             DiffBasis::IndexToWorktree => "the unstaged changes".to_owned(),
             DiffBasis::HeadToIndex => "the staged changes".to_owned(),
             DiffBasis::MergeBaseToHead { base_ref, .. } => {
@@ -308,6 +308,12 @@ impl RepositoryRuntime {
             DiffBasis::CommitToParent { oid, .. } => format!("commit {}", oid.short()),
             DiffBasis::PullRequest { number, .. } => format!("pull request #{number}"),
         };
+        if self
+            .diff_model()
+            .is_some_and(|model| model.hidden_whitespace() > 0)
+        {
+            comparison.push_str(" (whitespace changes are hidden)");
+        }
         lines.quote(old.as_deref().unwrap_or(&path), &path, side, &comparison)
     }
 
@@ -416,9 +422,7 @@ impl RepositoryRuntime {
             nothing,
             nothing
                 .or((!changes).then_some("No changed line is selected"))
-                .or(self
-                    .hides_whitespace()
-                    .then_some("Show whitespace to copy a patch")),
+                .or(self.hunks_withheld()),
             nothing,
         );
         let editor = nothing.or_else(|| {

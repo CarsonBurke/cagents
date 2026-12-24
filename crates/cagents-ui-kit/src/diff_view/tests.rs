@@ -289,7 +289,7 @@ fn hunks_found_without_whitespace_still_patch_exactly() {
 
 #[test]
 fn a_changed_line_marks_no_whitespace_while_it_is_ignored() {
-    let (before, after) = ("let x = one;\n", "    let x = two;\n");
+    let (before, after) = ("let value = one;\n", "    let value = two;\n");
     let marks = |model: &DiffModel| -> Vec<String> {
         let row = &model.split_rows[0];
         let text = model.split_new_text(row).unwrap();
@@ -305,6 +305,24 @@ fn a_changed_line_marks_no_whitespace_while_it_is_ignored() {
         model.inline_rows[1].changed,
         model.split_rows[0].new_changed
     );
+    // Where a space is all that changed, it is what the line has to show.
+    assert_eq!(marks(&build_unspaced("if(x) {\n", "if (x) {\n")), [" "]);
+}
+
+/// Ignoring whitespace can take another line for the one that moved, without
+/// hiding any change, and then its hunks are not the file's.
+#[test]
+fn hunks_say_whether_an_exact_comparison_has_them_too() {
+    let (before, after) = ("y\nx\n  x\n", "x\ny\n");
+    let model = build_unspaced(before, after);
+    assert_eq!(model.hidden_whitespace(), 0);
+    assert_ne!(model.hunks, build_diff(before, after).hunks);
+    assert!(!model.has_exact_hunks());
+
+    assert!(build_diff(before, after).has_exact_hunks());
+    assert!(build_unspaced("a\nb\n", "a\nc\n").has_exact_hunks());
+    assert!(build_unspaced("a\n", "a\n").has_exact_hunks());
+    assert!(!build_unspaced("a\nb\n", " a\nc\n").has_exact_hunks());
 }
 
 /// The plain rows are measured before any colours tell the sides apart.

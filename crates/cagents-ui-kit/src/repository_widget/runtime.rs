@@ -147,6 +147,7 @@ impl RepositoryRuntime {
             diff_horizontal: 0.0,
             diff_scroll_seen: Cell::new(None),
             diff_viewport_height: Cell::new(0.0),
+            diff_page_shown: Cell::new(false),
             diff_text: Default::default(),
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
             preview_scroll_seen: Cell::new(None),
@@ -3760,24 +3761,25 @@ impl RepositoryRuntime {
             && (!self.editable_working_diff() || self.working_model_current())
     }
 
-    /// Whether the comparison on screen leaves out changes in whitespace. A
-    /// hunk or patch taken from it would leave them out too, unseen.
-    pub(super) fn hides_whitespace(&self) -> bool {
+    /// Why no single change can be taken from the comparison on screen: it
+    /// ignores whitespace, and an exact one has other hunks.
+    pub(super) fn hunks_withheld(&self) -> Option<&'static str> {
         self.diff_model()
-            .is_some_and(|model| model.hidden_whitespace() > 0)
+            .is_some_and(|model| !model.has_exact_hunks())
+            .then_some("Show whitespace to stage, revert or copy one change")
     }
 
     pub(super) fn can_revert_hunks(&self) -> bool {
         self.hunk_offers().revert
             && self.hunks_current()
-            && !self.hides_whitespace()
+            && self.hunks_withheld().is_none()
             && !self.is_saving()
     }
 
     pub(super) fn can_stage_hunks(&self) -> bool {
         self.hunk_offers().stage.is_some()
             && self.hunks_current()
-            && !self.hides_whitespace()
+            && self.hunks_withheld().is_none()
             && !self.blocks_navigation()
     }
 

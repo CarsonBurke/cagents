@@ -5063,6 +5063,16 @@ async fn cached_offline_gutter_waits_for_verified_review_authority() {
     .expect("verified review authority restores gutter comments");
     dispatch_gutter(&mut runtime, &mut review, action).await;
     assert!(review.has_annotation(path, None, Some(1), false));
+
+    // The line stays on screen for its draft when its change is hidden.
+    runtime.set_diff_state(
+        basis.clone(),
+        DiffState::ready(staged_text_diff(unspaced_diff("old\n", "  old\n"))),
+    );
+    for (review, lines) in [(Some(&review), true), (None, false)] {
+        drop(diff_surface(card, &runtime, review));
+        assert_eq!(runtime.diff_text_visible(), lines);
+    }
 }
 
 #[test]
@@ -14832,16 +14842,18 @@ fn ignore_whitespace(runtime: &mut RepositoryRuntime, card: CardId) {
 #[test]
 fn hidden_whitespace_withholds_one_change_and_not_the_file() {
     let card = CardId::new();
-    let before = "a\nb\nc\nd\ne\nf\ng\nh\n";
-    for (after, withheld) in [
-        ("  a\nb\nc\nd\ne\nf\ng\nH\n", true),
-        ("a\nb\nc\nd\ne\nf\ng\nH\n", false),
+    let letters = "a\nb\nc\nd\ne\nf\ng\nh\n";
+    for (before, after, withheld) in [
+        (letters, "  a\nb\nc\nd\ne\nf\ng\nH\n", true),
+        (letters, "a\nb\nc\nd\ne\nf\ng\nH\n", false),
+        // Nothing is hidden, but another line is taken for the moved one.
+        ("y\nx\n  x\n", "x\ny\n", true),
     ] {
         let (mut runtime, _) = working_diff_runtime(card, before, after);
         assert!(runtime.can_stage_hunks() && runtime.can_revert_hunks());
         ignore_whitespace(&mut runtime, card);
         let hunk = runtime.diff_model().unwrap().hunk_ref(0).unwrap();
-        assert_eq!(runtime.hides_whitespace(), withheld);
+        assert_eq!(runtime.hunks_withheld().is_some(), withheld);
         assert_eq!(runtime.can_stage_hunks(), !withheld, "{after:?}");
         assert_eq!(runtime.can_revert_hunks(), !withheld, "{after:?}");
         assert_eq!(runtime.hunk_staging(&hunk, true).is_none(), withheld);
@@ -14948,26 +14960,41 @@ async fn the_live_comparison_is_built_again_when_whitespace_is_ignored() {
 }
 
 /// A file whose changes are all hidden is not called unchanged: its pane
-/// offers to show them, and a pull request, which shows the file, counts them.
+/// offers to show them, also in a pull request, and a change of its mode is
+/// said too.
 #[test]
 fn a_file_with_only_hidden_changes_says_so() {
     use crate::ui_controls::accessibility_probe::control_bounds;
     let card = CardId::new();
     let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", "  a\n\tb\n");
-    assert!(super::view::diff_notes(&runtime).is_empty());
     ignore_whitespace(&mut runtime, card);
     assert!(runtime.diff_model().unwrap().is_empty());
-    let offers = |runtime: &RepositoryRuntime| {
-        control_bounds(diff_surface(card, runtime, None), 900.0)
+    let (review, _) = crate::pull_request_review::test_support::state();
+    let offers = |runtime: &RepositoryRuntime, review| {
+        control_bounds(diff_surface(card, runtime, review), 900.0)
             .iter()
             .any(|(name, _)| name == "Show whitespace")
     };
-    assert!(offers(&runtime));
-    assert!(super::view::diff_notes(&runtime).is_empty());
+    let says = |runtime: &RepositoryRuntime, title: &str| {
+        element_labels(diff_surface(card, runtime, None))
+            .iter()
+            .any(|label| label == title)
+    };
+    assert!(offers(&runtime, None));
+    assert!(says(&runtime, "Only whitespace changed"));
+    assert_eq!(super::view::hidden_whitespace_note(&runtime), None);
     assert!(!runtime.diff_text_visible());
 
     let mut model = runtime.diff_model().unwrap().clone();
     model.executable = [false, true];
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(model.clone())),
+    );
+    assert!(offers(&runtime, None));
+    assert!(says(&runtime, "Now executable"));
+    assert!(!says(&runtime, "Only whitespace changed"));
+
     runtime.diff_basis = DiffBasis::PullRequest {
         number: 1,
         base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
@@ -14977,10 +15004,47 @@ fn a_file_with_only_hidden_changes_says_so() {
     let basis = runtime.diff_basis.clone();
     runtime.set_diff_state(basis, DiffState::ready(staged_text_diff(model)));
     assert_eq!(
-        super::view::diff_notes(&runtime),
-        ["2 whitespace changes hidden", "Now executable"]
+        super::view::hidden_whitespace_note(&runtime).as_deref(),
+        Some("2 whitespace changes hidden")
     );
-    assert!(runtime.diff_text_visible(), "Find searches the rows shown");
+    assert_eq!(super::view::mode_note(&runtime), Some("Now executable"));
+    assert!(offers(&runtime, Some(&review)));
+    assert!(
+        !runtime.diff_text_visible(),
+        "the page has no lines to find"
+    );
+}
+
+/// A pane whose diff has no header keeps its controls in the toolbar's
+/// overflow. That whitespace is ignored is said outside it, and undone there.
+#[test]
+fn a_toolbar_says_that_whitespace_is_ignored_with_its_overflow_closed() {
+    use crate::ui_controls::accessibility_probe::control_bounds;
+    let card = CardId::new();
+    for (after, note) in [
+        ("a\nc\n", "Ignoring whitespace"),
+        ("  a\nc\n", "1 whitespace change hidden"),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", after);
+        let shown = |runtime: &RepositoryRuntime, width| {
+            control_bounds(selected_file_toolbar(card, runtime).unwrap(), width)
+                .into_iter()
+                .find(|(name, _)| name == note)
+                .map(|(_, bounds)| bounds)
+        };
+        assert!(shown(&runtime, 320.0).is_none());
+        ignore_whitespace(&mut runtime, card);
+        assert!(!runtime.toolbar_overflow_open);
+        for width in [320.0_f32, 600.0, 1200.0] {
+            let bounds = shown(&runtime, width).expect(note);
+            assert!(
+                bounds.x >= 0.0 && bounds.x + bounds.width <= width,
+                "{note} at {bounds:?} leaves a toolbar {width} wide"
+            );
+        }
+        runtime.source_surface = SourceSurface::Editor;
+        assert!(shown(&runtime, 320.0).is_none());
+    }
 }
 
 /// Reverting one hunk edits the buffer, CR and missing final newline
@@ -15583,10 +15647,24 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let card = CardId::new();
-    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
-    runtime.source_surface = SourceSurface::Diff;
+    let mut plain = RepositoryRuntime::shown_diff_fixture(card);
+    plain.source_surface = SourceSurface::Diff;
+    let mut noted = RepositoryRuntime::shown_diff_fixture(card);
+    noted.set_diff_ignore_whitespace(true);
+    noted.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(unspaced_diff("a\nb\n", "  a\nc\n"))),
+    );
+    let note = "1 whitespace change hidden";
     let renderer = headless_renderer();
-    for width in [320.0_f32, 400.0, 909.0, 910.0, 1200.0] {
+    let widths = |runtime: &RepositoryRuntime| {
+        let one_line = super::view::diff_header_one_line(runtime);
+        [320.0_f32, 400.0, one_line - 1.0, one_line, 1400.0].map(|width| (width, width >= one_line))
+    };
+    let cases = [&plain, &noted]
+        .into_iter()
+        .flat_map(|runtime| widths(runtime).map(|(width, one_line)| (runtime, width, one_line)));
+    for (runtime, width, one_line) in cases {
         let review = DiffReview {
             stepper: Some(FileStepper {
                 position: "1024 of 2048 conflicts".into(),
@@ -15611,7 +15689,7 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
         };
         let mut header = diff_header(
             card,
-            &runtime,
+            runtime,
             review,
             &crate::shortcut_hints::EditorChords::default(),
             std::convert::identity,
@@ -15621,6 +15699,11 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
             &mut tree,
             &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(width, 400.0)),
+        );
+        assert_eq!(
+            node.bounds().height <= crate::design::HEADER_CONTENT_HEIGHT,
+            one_line,
+            "{width}"
         );
         let nodes =
             header
@@ -15653,6 +15736,11 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
         ] {
             assert!(names.iter().any(|name| name == expected), "{names:?}");
         }
+        assert_eq!(
+            names.iter().any(|name| name == note),
+            std::ptr::eq(runtime, &noted),
+            "{names:?}"
+        );
     }
 }
 

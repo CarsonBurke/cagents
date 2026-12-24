@@ -248,9 +248,13 @@ impl RepositoryRuntime {
             && self.basis_resolution.is_none()
             && self.current_disk_comparison().is_none()
             && self.working_diff_failure().is_none()
-            // A review shows the lines of a file whose changes are all hidden.
+            // A review shows the lines of a file whose changes are all hidden
+            // when they have discussions.
             && self.diff_model().is_some_and(|model| {
-                !model.is_empty() || (self.reviews_pull_request() && model.hidden_whitespace() > 0)
+                !model.is_empty()
+                    || (self.reviews_pull_request()
+                        && model.hidden_whitespace() > 0
+                        && !self.diff_page_shown.get())
             })
     }
 

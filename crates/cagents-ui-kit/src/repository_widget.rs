@@ -3382,6 +3382,9 @@ pub struct RepositoryRuntime {
     /// Latest finite viewport height observed by `Responsive` or `DiffScrollObserver`,
     /// preserved across scroll resets so clamping always uses the real height.
     diff_viewport_height: Cell<f32>,
+    /// Whether a review's file was last drawn as a page saying that all its
+    /// changes are hidden, rather than as the lines its discussions are on.
+    diff_page_shown: Cell<bool>,
     /// The selection and caret in the comparison's text, which the text itself
     /// changes and draws without a message or a rebuilt view.
     diff_text: std::cell::RefCell<diff_selection::DiffTextState>,

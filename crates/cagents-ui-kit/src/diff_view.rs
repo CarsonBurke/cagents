@@ -134,6 +134,9 @@ pub struct IgnoredWhitespace {
     pub hidden: u32,
     /// The 0-based new-side lines that an exact comparison counts as added.
     pub added: Vec<usize>,
+    /// Whether an exact comparison has other hunks: it shows hidden changes,
+    /// and can take another line for the one that moved.
+    pub other_hunks: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2199,6 +2202,14 @@ impl DiffModel {
             .map_or(0, |ignored| ignored.hidden)
     }
 
+    /// Whether the hunks are those of an exact comparison. Others would stage
+    /// or revert something else than what the file's changes are.
+    pub fn has_exact_hunks(&self) -> bool {
+        self.ignored_whitespace
+            .as_ref()
+            .is_none_or(|ignored| !ignored.other_hunks)
+    }
+
     /// Whether `row` reads as unchanged although its sides show different text.
     pub(crate) fn hides_whitespace_in(&self, row: &SplitDiffRow) -> bool {
         row.kind == DiffRowKind::Context
@@ -2886,8 +2897,13 @@ fn build_diff_rows(
                 let has_words = |text: &str, range: &Range<usize>| {
                     Unspaced(&text[range.clone()]).words().next().is_some()
                 };
-                old_changed.retain(|range| has_words(old_str, range));
-                new_changed.retain(|range| has_words(new_str, range));
+                // A line split or joined by a space has no other mark.
+                if old_changed.iter().any(|range| has_words(old_str, range))
+                    || new_changed.iter().any(|range| has_words(new_str, range))
+                {
+                    old_changed.retain(|range| has_words(old_str, range));
+                    new_changed.retain(|range| has_words(new_str, range));
+                }
             }
             if let Some(index) = old_index {
                 inline_rows[inline_start + index]
@@ -2942,9 +2958,21 @@ fn build_diff_rows(
                     before_lines[old as usize - 1] != after_lines[new as usize - 1]
                 })
         };
+        let exact = line_diff(
+            &InternedInput::new(before.as_ref(), after.as_ref()),
+            cancellation,
+        )?;
         Some(IgnoredWhitespace {
             hidden: split_rows.iter().filter(differ).count() as u32,
-            added: diff_added_source_lines(before, after, cancellation)?,
+            added: exact
+                .hunks()
+                .flat_map(|hunk| hunk.after)
+                .map(|line| line as usize)
+                .collect(),
+            other_hunks: !exact
+                .hunks()
+                .map(|hunk| (hunk.before, hunk.after))
+                .eq(diff.hunks().map(|hunk| (hunk.before, hunk.after))),
         })
     } else {
         None

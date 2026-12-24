@@ -375,17 +375,25 @@ fn a_selection_in_hidden_old_text_does_not_change_layout() {
     }
 }
 
-/// A patch without the hidden changes would not be the selected lines'.
+/// A patch without the hidden changes would not be the selected lines', and
+/// nor would one that moves another line. A message about them says what they
+/// leave out.
 #[test]
 fn hidden_whitespace_withholds_the_patch() {
     let mut pane = Pane::new(BEFORE, AFTER);
     let after = AFTER.replace("fn main() {", "fn  main() {");
-    for (model, copies) in [
+    for (model, copies, hides) in [
         (
             super::super::tests::unspaced_diff(BEFORE, after.as_str()),
             false,
+            true,
         ),
-        (build_diff(BEFORE, &after), true),
+        (
+            super::super::tests::unspaced_diff("y\nx\n  x\n", "x\ny\n"),
+            false,
+            false,
+        ),
+        (build_diff(BEFORE, &after), true, false),
     ] {
         pane.runtime.set_diff_state(
             DiffBasis::IndexToWorktree,
@@ -397,6 +405,12 @@ fn hidden_whitespace_withholds_the_patch() {
         );
         assert_eq!(pane.runtime.diff_patch().is_some(), copies);
         assert!(pane.runtime.diff_reference().is_some());
+        let quote = pane.runtime.diff_quote().unwrap();
+        assert_eq!(
+            quote.contains("the unstaged changes (whitespace changes are hidden):"),
+            hides,
+            "{quote}"
+        );
     }
 }
 
