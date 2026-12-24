@@ -90,10 +90,28 @@ cmd_start() {
         evidence cli pane width 1/3 --pane "stream-$n" >/dev/null
     done
     wait_streaming 8
+    show_project
     open "$together"
+    together_shown
 }
 
+# The seeded projects fill the sidebar; the scene's own is at its end.
+show_project() {
+    evidence drive scroll --at 130,600 v -- 400 >/dev/null
+    sleep 1
+}
 open() { evidence drive click "Open channel $1" >/dev/null; }
+# Whether the three chats side by side are on screen, or have left it with
+# `--gone`. Clicking a row that is scrolled away does nothing, and would
+# measure whatever was open before. The first chat's tab has the channel's
+# name, so this looks for the second's.
+together_shown() {
+    evidence drive wait stream-2 "$@" --timeout 10 >/dev/null || {
+        printf '%s\n' 'streaming-chats-scene: the channel did not open' >&2
+        evidence shot not-opened >/dev/null
+        return 1
+    }
+}
 rest() {
     evidence drive hover 1,1 >/dev/null
     sleep "$1"
@@ -130,7 +148,9 @@ cmd_measure() {
     # Whether the mark still needs time: its first five-second report covers
     # the step before it, so the summary needs a few more after that one.
     short() { [ $((SECONDS - began)) -lt 20 ]; }
+    show_project
     open "$together"
+    together_shown
     rest 6
     evidence shot streams-together
     mark watch-three
@@ -142,10 +162,12 @@ cmd_measure() {
             sleep 2
         done
     done
+    together_shown --gone
     evidence shot streams-switched
     mark watch-one
     rest 21
     open "$together"
+    together_shown
     rest 6
     mark scroll
     while short; do
