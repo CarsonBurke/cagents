@@ -27,6 +27,7 @@ use std::{
 mod adapter;
 mod events;
 mod images;
+mod recorded_agents;
 mod reports;
 pub mod rollout;
 mod session;

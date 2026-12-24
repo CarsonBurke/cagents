@@ -655,10 +655,22 @@ impl Title {
                     .or_else(|| fields.command.as_deref().map(headline)),
             ),
             // Claude's, and Antigravity's of the same shape.
-            "AskUserQuestion" | "ask_question" => named(
-                verb("Asking", "Asked", "Tried to ask"),
-                fields.questions.as_deref().and_then(asked),
-            ),
+            "AskUserQuestion" | "ask_question" => {
+                match fields.questions.as_deref().and_then(asked) {
+                    Some(question) => {
+                        named(verb("Asking", "Asked", "Tried to ask"), Some(question))
+                    }
+                    // The call can be shown before what it asks has come.
+                    None => named(
+                        verb(
+                            "Asking a question",
+                            "Asked a question",
+                            "Tried to ask a question",
+                        ),
+                        None,
+                    ),
+                }
+            }
             // A plan the person kept in planning was still proposed; its
             // result says what they want changed.
             "ExitPlanMode" => named(
@@ -885,6 +897,7 @@ mod tests {
                     {"question":"How far back?","options":[]}]}),
                 "Asked “Where should I get them from?” (+2 more)",
             ),
+            ("ask_question", json!({}), "Asked a question"),
             (
                 "ExitPlanMode",
                 json!({"plan":"# Plan\n…"}),

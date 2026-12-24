@@ -8012,6 +8012,11 @@ fn an_out_of_turn_child_question_reaches_its_row_before_the_tool_update() {
         };
         assert_eq!(question.title, format!("{who} asks"));
         assert_eq!(child_steps(&step)[0].0, id);
+        // The tool's name has not come yet; the row reads the same without it.
+        assert!(step.events.iter().any(|event| matches!(event,
+            Event::SubagentItem { item, .. }
+                if item.id == format!("tool:{call}")
+                && matches!(&item.content, ItemContent::Tool { name, .. } if name == "ask_question"))));
         assert!(items(&step).is_empty());
         assert!(listed(&step).contains(&(id, "", Some(ToolStatus::Running), Some(true))));
         assert!(step.writes.is_empty());
