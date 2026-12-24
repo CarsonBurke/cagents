@@ -4,6 +4,9 @@
 /// The fewest characters of a key or bearer token, so that `sk-learn` and
 /// "Bearer authentication" stay readable.
 const LEAST: usize = 16;
+/// How far into one a digit is looked for, which words joined by hyphens
+/// don't have.
+const DIGIT_WITHIN: usize = 64;
 
 /// `line` with each prefixed GitHub token, provider key (`sk-…`), bearer
 /// token, `Authorization` value and address's user information replaced by
@@ -61,22 +64,28 @@ pub fn without_credentials(line: &str) -> String {
 /// before the secret may be shown, and how many the secret takes.
 fn unnamed_secret(text: &str) -> Option<(usize, usize)> {
     const BEARER: &str = "bearer ";
-    let said = if text.starts_with("sk-") {
-        0
+    // A key has no `/` or `.`, which the path `sk-SK/messages-v2.json` does.
+    let (said, marks) = if text.starts_with("sk-") {
+        (0, "_-")
     } else if text
         .get(..BEARER.len())
         .is_some_and(|word| word.eq_ignore_ascii_case(BEARER))
     {
-        BEARER.len()
+        (BEARER.len(), "_-.~+/=")
     } else {
         return None;
     };
     let secret = &text[said..];
-    let length = secret
-        .find(|c: char| !(c.is_ascii_alphanumeric() || "_-.~+/=".contains(c)))
-        .unwrap_or(secret.len());
-    let secret = &secret[..length];
-    (length >= LEAST && secret.contains(|c: char| c.is_ascii_digit())).then_some((said, length))
+    let part = |byte: &u8| byte.is_ascii_alphanumeric() || marks.as_bytes().contains(byte);
+    // Looked for first, so that a long run of `sk-` is read only once.
+    let mut start = secret.bytes().take(DIGIT_WITHIN).take_while(part);
+    if !start.any(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let length = secret.bytes().take_while(part).count();
+    // The full stop of a sentence that ends in the token isn't part of it.
+    let length = secret[..length].trim_end_matches('.').len();
+    (length >= LEAST).then_some((said, length))
 }
 
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
@@ -117,6 +126,11 @@ mod tests {
                 "sent \"bearer eyJhbGciOi.J9abc-d_e=\" to the server",
                 Some("sent \"bearer [redacted]\" to the server"),
             ),
+            (
+                "refused Bearer abcdef0123456789.",
+                Some("refused Bearer [redacted]."),
+            ),
+            ("locales/sk-SK/messages-v2.json is missing", None),
             ("pip install sk-learn; use Bearer authentication", None),
             ("task-1234567890abcdef1234 failed", None),
         ] {

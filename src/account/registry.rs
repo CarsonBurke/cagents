@@ -1237,7 +1237,7 @@ impl std::error::Error for LaunchAccountError {}
 /// while its home was kept.
 pub fn released_sign_in(provider: Provider) -> String {
     format!(
-        "This sign-in to {} was given up: it wasn't finished, or its account was already in the list. Choose another account before continuing.",
+        "This sign-in to {} wasn't kept: it wasn't finished, or its account was already in the list. Choose another account before continuing.",
         provider.label()
     )
 }

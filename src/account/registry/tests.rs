@@ -1932,7 +1932,7 @@ fn a_kept_home_with_a_released_sign_in_is_not_restorable() {
         ));
         let said = refusal.to_string();
         assert!(
-            said.contains("was given up") && !said.contains("removed"),
+            said.contains("wasn't kept") && !said.contains("removed"),
             "{said}"
         );
     }
