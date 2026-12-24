@@ -1,5 +1,9 @@
 use super::*;
 
+/// How many reads in a row are dropped because the file changed meanwhile.
+/// The next is shown, and the change it missed reads the file again.
+const MAX_DOCUMENT_DISCARDS: u8 = 3;
+
 impl RepositoryRuntime {
     pub fn update(&mut self, action: RepositoryAction) -> Task<RepositoryAction> {
         self.clear_resolved_operation_recovery();
@@ -351,13 +355,17 @@ impl RepositoryRuntime {
                 if let (Some(revision), Some(watch)) = (watched, &self.document_watch)
                     && revision != watch.revision()
                 {
-                    self.document_reload_pending = true;
                     // A device answers with one version of the file, and one
                     // that keeps being written may have moved on every time.
-                    if self.host.is_local() {
+                    if !self.host.is_local() {
+                        self.document_reload_pending = true;
+                    } else if self.document_discards < MAX_DOCUMENT_DISCARDS {
+                        self.document_discards += 1;
+                        self.document_reload_pending = true;
                         return Task::none();
                     }
                 }
+                self.document_discards = 0;
                 // A device that can't be watched is still read in the
                 // background, to learn what a conflicting save found.
                 let background = (self.document_watch.is_some() || !self.host.is_local())
@@ -1152,10 +1160,13 @@ impl RepositoryRuntime {
                 // without assuming either order, and without consulting a
                 // global whose own update is a separate command.
                 let pending = active.pending.or_else(|| {
-                    (chosen_tone.is_none() && drawn.tone != intended).then_some(PdfView {
-                        tone: intended,
-                        ..drawn
-                    })
+                    (chosen_tone.is_none() && drawn.tone != intended)
+                        .then_some(PdfView {
+                            tone: intended,
+                            ..drawn
+                        })
+                        // It just failed, and would again without end.
+                        .filter(|next| *next != active.requested)
                 });
                 let Some(next) = pending else {
                     (*page, *tone, *zoom) = (drawn.page, drawn.tone, drawn.zoom);
@@ -1509,6 +1520,9 @@ impl RepositoryRuntime {
                             // original root, which attests them as a read
                             // would.
                             self.original_read_attested = true;
+                            // A read under way may hold the text from before
+                            // this save, so it must not be the one let through.
+                            self.document_discards = 0;
                             document.saved_text = saved_text;
                             document.disk_hash = content_hash;
                             document.saved_history_revision = ticket.history_revision;

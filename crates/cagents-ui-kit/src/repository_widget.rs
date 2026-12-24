@@ -3351,6 +3351,8 @@ pub struct RepositoryRuntime {
     document_rests_until: Option<Instant>,
     document_rest: Option<iced::task::Handle>,
     document_reload_pending: bool,
+    /// Reads in a row that were dropped because the file changed meanwhile.
+    document_discards: u8,
     search_mode: bool,
     /// Accepted caret/selection intent, independent of text version and response epoch.
     completion_intent: u64,

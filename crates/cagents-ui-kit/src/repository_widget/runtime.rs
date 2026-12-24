@@ -121,6 +121,7 @@ impl RepositoryRuntime {
             document_rests_until: None,
             document_rest: None,
             document_reload_pending: false,
+            document_discards: 0,
             diffs: Vec::new(),
             working_diff: WorkingDiffRefresh::default(),
             next_diff_request: 0,

@@ -8542,6 +8542,40 @@ fn a_theme_change_while_the_first_page_rendered_is_reconciled_when_it_arrives() 
     assert_eq!(requested, Some(rendering_view(0, shell)));
 }
 
+/// The page still drawn is in the old theme's tone, so a failed page is
+/// followed by one in the new tone; that one failing too is the end of it.
+#[test]
+fn a_page_that_fails_in_the_new_theme_is_not_rendered_without_end() {
+    let card = CardId::new();
+    let mut runtime = document_runtime(card, 4);
+    let other = other_document_tone(runtime.document_tone);
+    runtime.document_tone = other;
+    drop(runtime.update(RepositoryAction::PdfPage {
+        card,
+        page: 2,
+        tone: other,
+        zoom: crate::editor::PdfZoom::default(),
+    }));
+    let fail = |runtime: &mut RepositoryRuntime| {
+        drop(runtime.update(RepositoryAction::PdfPageRendered {
+            card,
+            request: runtime.pdf_request,
+            result: Err("this page could not be rendered".into()),
+        }));
+    };
+    fail(&mut runtime);
+    assert_eq!(
+        document_view_state(&runtime).2,
+        Some(rendering_view(0, other))
+    );
+    let dispatched = runtime.pdf_request;
+    fail(&mut runtime);
+    let (page, _, requested, message) = document_view_state(&runtime);
+    assert_eq!((page, requested), (0, None));
+    assert_eq!(runtime.pdf_request, dispatched);
+    assert!(message.is_some());
+}
+
 /// A reader who turns a page back to its own colours did so to read it.
 /// The shell changing underneath is no reason to take that away, and it
 /// is the only thing that stops following the theme being right.

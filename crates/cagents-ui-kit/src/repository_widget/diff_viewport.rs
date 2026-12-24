@@ -728,6 +728,7 @@ impl RepositoryRuntime {
         self.end_document_rest();
         self.document_read_starts();
         self.document_reload_pending = false;
+        self.document_discards = 0;
         let reading_due = if kept {
             let identity = identity.clone();
             cosmic::task::future(async move {
