@@ -118,7 +118,7 @@ fn an_expired_sign_in_is_said_once_in_plain_words() {
     assert!(!said.contains("Finished"), "{said}");
     let labels = labels(&app, card);
     assert!(labels.iter().any(|label| label == "Sign in again"));
-    for absent in ["Resume chat", "Open accounts", "Send again"] {
+    for absent in ["Resume chat", "Open Accounts", "Send again"] {
         assert!(!labels.iter().any(|label| label == absent), "{absent}");
     }
 }

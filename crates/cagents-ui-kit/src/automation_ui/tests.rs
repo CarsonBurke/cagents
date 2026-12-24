@@ -2010,7 +2010,7 @@ fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices(
         );
         for text in [
             "This result was shortened to keep history bounded.",
-            "Session release pending. New runs cannot start until cleanup finishes.",
+            "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
             "Cancel run",
             "Open agent",
             "Run history",
@@ -2135,11 +2135,12 @@ fn run_details_preserve_distinct_diagnostics_and_result_text_even_when_it_matche
         ..Default::default()
     };
     // The result is Markdown, whose text the outline doesn't hold: it takes a
-    // place of its own even where it repeats the summary.
-    let height = |state: &State| Outline::of(state, 900.0, 700.0).scrollables[0].1.height;
-    let without = height(&state);
+    // place of its own, above what else went wrong, even where it repeats the
+    // summary.
+    let below = |state: &State| Outline::of(state, 900.0, 700.0).text(extra).y;
+    let without = below(&state);
     state.run_result.show(summary);
-    assert!(height(&state) > without);
+    assert!(below(&state) > without);
     for width in [360.0, 900.0] {
         let outline = Outline::of(&state, width, 700.0);
         let messages: Vec<_> = outline
@@ -6186,6 +6187,64 @@ fn a_run_that_could_not_open_says_why_until_the_next_choice() {
     assert_eq!(state.error.as_deref(), Some(refusal));
     state.update(Action::Browse);
     assert!(state.error.is_none());
+}
+
+#[test]
+fn an_automation_stopped_at_a_run_leads_to_that_run() {
+    let mut stuck = automation();
+    stuck.active_firing = Some(Uuid::new_v4());
+    let shown = |automation: &Automation| {
+        let state = State {
+            selected: Some(automation.clone()),
+            ..Default::default()
+        };
+        buttons(&state, 900.0)
+            .into_iter()
+            .any(|button| button == ("See the run".into(), true))
+    };
+    assert!(!shown(&stuck), "a run that goes on is in the history");
+    stuck.blocked = Some("Its session could not be closed".into());
+    assert!(shown(&stuck));
+    assert_eq!(blocking_run(&stuck), stuck.active_firing);
+    stuck.also_active = vec![Uuid::new_v4()];
+    assert!(!shown(&stuck), "nothing says which of them it is");
+}
+
+#[test]
+fn an_automation_says_why_it_cannot_be_removed_and_how_it_goes_on_after_cleanup() {
+    use crate::automations::LifecycleCause;
+    let mut held = automation();
+    assert_eq!(held_reason(&held, None), None);
+    held.active_firing = Some(Uuid::new_v4());
+    assert!(held_reason(&held, None).unwrap().contains("cancel it"));
+    held.blocked = Some("Its session could not be closed".into());
+    assert!(held_reason(&held, None).unwrap().contains("stopped at"));
+    let cleaning = held_reason(&held, Some(LifecycleCause::PrecheckInterrupted));
+    assert!(cleaning.unwrap().contains("Restarting the computer"));
+
+    let resumes = |blocked: bool, cause| {
+        let mut paused = automation();
+        paused.enabled = false;
+        paused.blocked = blocked.then(|| "Its session could not be closed".into());
+        let state = State {
+            pause_cause: Some(PauseCause {
+                id: paused.id,
+                updated_ms: paused.updated_ms,
+                cause: Some(cause),
+            }),
+            selected: Some(paused),
+            ..Default::default()
+        };
+        Outline::of(&state, 900.0, 700.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text.starts_with("Nothing holds this automation up"))
+    };
+    assert!(resumes(false, LifecycleCause::ReleaseBlocked));
+    assert!(resumes(false, LifecycleCause::RunInterrupted));
+    assert!(resumes(false, LifecycleCause::PrecheckInterrupted));
+    assert!(!resumes(true, LifecycleCause::ReleaseBlocked));
+    assert!(!resumes(false, LifecycleCause::ProjectClosed));
 }
 
 #[test]

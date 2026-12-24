@@ -293,7 +293,7 @@ fn run_label(firing: &Firing, named: bool, calendar: &Calendar) -> String {
         },
         firing_state_label(firing, calendar),
         if firing.release_pending {
-            " · Session release pending"
+            " · Session still closing"
         } else {
             ""
         }

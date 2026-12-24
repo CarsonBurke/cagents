@@ -661,6 +661,20 @@ fn a_shared_codex_console_keeps_its_native_agent_and_requires_the_current_pair()
             .bind_handoff_console(&chat, Some(&console), &replacement, false)
             .unwrap()
     );
+    // A console that ended, and whose replacement never started, doesn't
+    // stand in the way of the next one.
+    let registry = std::sync::Mutex::new(registry);
+    let ended = crate::host::chat::ended_codex_console(&registry, chat.id)
+        .unwrap()
+        .expect("no holder runs it");
+    assert_eq!(ended, replacement);
+    let mut registry = registry.into_inner().unwrap();
+    replacement.launch.arguments.push("--fixture-next".into());
+    assert!(
+        registry
+            .bind_handoff_console(&chat, Some(&ended), &replacement, false)
+            .unwrap()
+    );
     let model = registry.model().unwrap();
     let agent = registry.agent(accepted.agent.id).unwrap();
     assert_eq!(agent.session, Some(native));

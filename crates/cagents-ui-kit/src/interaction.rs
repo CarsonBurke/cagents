@@ -99,7 +99,8 @@ pub fn a11y_target<'a, Message: 'a>(
     .into()
 }
 
-/// Let a focused field answer Escape before its native blur handler runs.
+/// Let a focused field answer Escape before its native blur handler runs. A
+/// menu open inside `content` is what Escape closes first.
 pub fn focused_escape<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     on_escape: impl Fn() -> Message + 'a,
@@ -3769,7 +3770,16 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     renderer,
                     &mut focus,
                 );
-                if focus.0 {
+                let mut open = raised::AnyRaised::default();
+                if focus.0 && crate::ui_controls::is_escape(event) {
+                    self.content.as_widget_mut().operate(
+                        &mut tree.children[0],
+                        layout,
+                        renderer,
+                        &mut open,
+                    );
+                }
+                if focus.0 && !open.0 {
                     shell.publish(message);
                     shell.capture_event();
                     return;

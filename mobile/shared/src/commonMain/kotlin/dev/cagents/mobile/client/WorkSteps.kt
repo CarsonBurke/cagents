@@ -72,5 +72,5 @@ suspend fun takeStep(
  * computer says it: what it says of none, or in a word this version doesn't
  * know, comes last.
  */
-fun byNextStep(items: List<WorkItem>): Map<NextStepGroup, List<WorkItem>> =
-    items.groupBy { it.nextStep?.group ?: NextStepGroup.Unknown }.toList().sortedBy { it.first }.toMap()
+fun <T> byNextStep(items: List<T>, work: (T) -> WorkItem): Map<NextStepGroup, List<T>> =
+    items.groupBy { work(it).nextStep?.group ?: NextStepGroup.Unknown }.toList().sortedBy { it.first }.toMap()

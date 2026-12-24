@@ -264,7 +264,8 @@ impl Cagents {
     /// selected, a terminal - keeps it; a press anywhere else in a chat,
     /// terminal or editor puts the keyboard in that pane's own control,
     /// with the draft and caret as they were. So does one in a browser whose
-    /// page waits on a dialog, which only its own controls answer.
+    /// page waits on a dialog, which only its own controls answer, or that
+    /// shows a PDF, whose own buttons take no focus.
     pub(super) fn focus_pane_keyboard_after_press(&mut self, card: CardId) -> Task<Message> {
         self.end_sign_in_return();
         let has_control = match self.cards.get(&card) {
@@ -272,7 +273,9 @@ impl Cagents {
                 true
             }
             #[cfg(target_os = "linux")]
-            Some(CardRuntime::Browser(browser)) => browser.dialog.is_some(),
+            Some(CardRuntime::Browser(browser)) => {
+                browser.dialog.is_some() || self.browser_pdf(card).is_some()
+            }
             _ => false,
         };
         if !has_control || !self.card_holds_keyboard(card) {
@@ -1147,13 +1150,21 @@ impl Cagents {
                     .diff_focus_target(card)
                     .unwrap_or_else(|| self.card_header_widget_id(card)),
             },
+            Some(CardRuntime::PullRequests(pane))
+                if pane.review.selected().is_some() && pane.runtime.find_is_shown() =>
+            {
+                repository_widget::find_focus_id(card)
+            }
             // A page that waits on a dialog takes no typing, and its dialog
-            // the keys that answer it.
+            // the keys that answer it. A PDF shown in its place scrolls.
             #[cfg(target_os = "linux")]
-            Some(CardRuntime::Browser(browser)) => browser.dialog.as_ref().map_or_else(
-                || self.card_header_widget_id(card),
-                |asked| browser_dialog::focus_id(card, asked),
-            ),
+            Some(CardRuntime::Browser(browser)) => match &browser.dialog {
+                Some(asked) => browser_dialog::focus_id(card, asked),
+                None => self.browser_pdf(card).map_or_else(
+                    || self.card_header_widget_id(card),
+                    |(_, pages)| pages.focus_id(),
+                ),
+            },
             // Arriving at settings means looking for one, so the keyboard
             // lands in its search field.
             Some(CardRuntime::Settings) => crate::settings_widgets::search_id(),

@@ -225,7 +225,7 @@ impl Cagents {
                             .as_ref()
                             .ok_or_else(|| {
                                 crate::session::ChatRebindError::Failed(
-                                    "Session storage is unavailable".into(),
+                                    "cagents can't save right now".into(),
                                 )
                             })
                             .and_then(|writer| {
@@ -270,7 +270,7 @@ impl Cagents {
                             .as_ref()
                             .ok_or_else(|| {
                                 crate::session::ChatRebindError::Failed(
-                                    "Session storage is unavailable".into(),
+                                    "cagents can't save right now".into(),
                                 )
                             })
                             .and_then(|writer| {
@@ -315,7 +315,7 @@ impl Cagents {
                             .as_ref()
                             .ok_or_else(|| {
                                 crate::session::ChatRebindError::Failed(
-                                    "Session storage is unavailable".into(),
+                                    "cagents can't save right now".into(),
                                 )
                             })
                             .and_then(|writer| {
@@ -1100,8 +1100,21 @@ impl Cagents {
                     Task::none()
                 } else {
                     // Failed recognition/attachment must never replace or
-                    // tear down the user's still-running terminal.
-                    self.report_switch_failed(target.card, failure.message, failure.recovery)
+                    // tear down the user's still-running terminal. The daemon
+                    // may have switched the pane all the same, which was held
+                    // back for this switch and shows now.
+                    let report =
+                        self.report_switch_failed(target.card, failure.message, failure.recovery);
+                    let shown = self.reconcile_shared_views();
+                    let switched = self
+                        .card_state(target.card)
+                        .is_some_and(|card| matches!(card.kind, CardKind::Chat(_)));
+                    if switched {
+                        self.resolve_notice(NoticeKey::ChatAttach(target.card));
+                        shown
+                    } else {
+                        Task::batch([report, shown])
+                    }
                 };
                 let cleanup = if account_source.is_some() {
                     self.retire_chat(target.card, None, Some(attempt.session.clone()))
