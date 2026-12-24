@@ -1441,7 +1441,6 @@ fn rebuild_stop_never_signals_or_unlinks_a_replacement_owner() {
     }
 }
 
-#[cfg(feature = "ui")]
 #[test]
 fn confirmed_restart_refuses_changed_proof_and_terminates_only_its_pinned_process() {
     use std::{
@@ -1518,7 +1517,6 @@ while True: time.sleep(1)
     );
 }
 
-#[cfg(feature = "ui")]
 #[test]
 fn restart_target_returns_none_when_no_daemon_is_running() {
     let dir = tempdir().unwrap();

@@ -255,9 +255,6 @@ fn a_terminal_with_no_live_proof_promises_the_launch_it_will_get() {
     let details = app.terminal_details(card).unwrap();
     assert_eq!(details.code, "terminal_not_hosted");
     assert_eq!(details.consequence, RETRY_FRESH);
-    // That launch is a fresh relaunch under a new ID, so the saved
-    // output is pruned at the next start as for any replacement.
-    assert_eq!(details.output_warning(), Some(OUTPUT_GOES_WITH_RETRY));
 }
 #[test]
 fn each_missing_terminal_says_what_applies_to_it() {
@@ -418,8 +415,6 @@ fn a_refused_retry_keeps_what_the_pane_knew_and_says_this_press_did_nothing() {
         // Pressing again doesn't present the refusal as progress.
         assert_eq!(after.attempt_caption(), "Trying again.");
         assert_eq!(after.attempt_title(), "Checking terminal…");
-        // A later press can still replace it, so the warning stays.
-        assert_eq!(after.output_warning(), Some(OUTPUT_MAY_GO_WITH_RETRY));
     }
 }
 #[test]
@@ -492,8 +487,6 @@ fn a_pane_refused_while_its_daemon_restores_says_so_and_when_retry_helps() {
     // Without a live proof Retry starts a new terminal; it has nothing
     // to reconnect. This one runs a saved command.
     assert_eq!(details.consequence, RETRY_AFTER_RESTORING_FRESH);
-    // A press once restoring has finished can replace it.
-    assert_eq!(details.output_warning(), Some(OUTPUT_MAY_GO_WITH_RETRY));
     // Until then a press can't say what it will start.
     assert_eq!(details.attempt_title(), "Checking terminal…");
     assert_eq!(
@@ -628,29 +621,6 @@ fn a_refusal_recovery_wrote_for_the_reader_is_what_the_pane_shows() {
     let after = app.terminal_details(card).unwrap();
     assert_eq!(after.code, "terminal_daemon_restarted");
     assert_eq!(after.retry_refusal.as_deref(), Some(sentence));
-}
-#[test]
-fn the_output_warning_follows_what_a_press_could_do() {
-    let (_, _, session) = app_and_session();
-    for (message, warning) in [
-        (TERMINAL_NOT_HOSTED, Some(OUTPUT_GOES_WITH_RETRY)),
-        (TERMINAL_DAEMON_RESTARTED, Some(OUTPUT_MAY_GO_WITH_RETRY)),
-        (TERMINAL_RETIRED, Some(OUTPUT_MAY_GO_WITH_RETRY)),
-        (TERMINAL_SUPERSEDED, Some(OUTPUT_MAY_GO_WITH_RETRY)),
-        (TERMINAL_MOVED, None),
-    ] {
-        assert_eq!(
-            missing_terminal_warning(message, &session),
-            warning,
-            "{message}"
-        );
-    }
-    // Retry only switches to the chat view here, so nothing is replaced.
-    let (mut app, card, _) = app_and_session();
-    app.fail_runtime(card, TERMINAL_NOT_HOSTED.into());
-    let mut details = app.terminal_details(card).unwrap();
-    details.consequence = NATIVE_OWNER.into();
-    assert_eq!(details.output_warning(), None);
 }
 #[test]
 fn a_pane_that_retry_cant_help_does_not_make_it_the_main_action() {

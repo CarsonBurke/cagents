@@ -3188,7 +3188,11 @@ impl Cagents {
                 close.chain(self.reset_settings())
             }
             Message::Lsp(event) => {
-                if let Some((card, locations)) = self.apply_lsp_event(event) {
+                let effect = self.apply_lsp_event(event);
+                if let Some(lsp_ui::LspEffect::Edited(card)) = effect {
+                    return self.drain_lsp_intents(card);
+                }
+                if let Some(lsp_ui::LspEffect::Definition(card, locations)) = effect {
                     if locations.len() == 1
                         && let crate::lsp::LspTarget::Workspace { path } = &locations[0].target
                     {
@@ -3356,7 +3360,8 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([inspection, confirmation, reattach, rejoin, panes])
+                let release = self.check_device_release();
+                Task::batch([inspection, confirmation, reattach, rejoin, panes, release])
             }
             Message::AcknowledgeSessionRecovery => {
                 if let Some(health) = &mut self.save_health {

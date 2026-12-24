@@ -397,7 +397,7 @@ impl Server {
         let busy = state.busy;
         let waiting = state.waiting;
         let usage = state.usage.clone();
-        let requests = state.requests.clone();
+        let requests = state.open_requests().to_vec();
         let request_readings = state.request_readings.clone();
         let active_model = state.active_model.clone();
         let active_model_revision = state.active_model_revision;

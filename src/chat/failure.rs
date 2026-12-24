@@ -236,12 +236,14 @@ pub fn is_notice(message: &str) -> bool {
 }
 
 /// Whether `message` answers one send and leaves the conversation as it
-/// was: a [`DeliveryOutcome`] that does, or an [`account_switch_refused`]
-/// report. The next attempt, whether the reader's or an automatic one,
-/// replaces it.
+/// was: a [`DeliveryOutcome`] that does, an [`account_switch_refused`]
+/// report, or the daemon's word that it had no room to store the message
+/// ([`DISK_FULL`](crate::terminal_ipc::DISK_FULL)). The next attempt, whether
+/// the reader's or an automatic one, replaces it.
 pub fn answers_one_send(message: &str) -> bool {
     DeliveryOutcome::parse(message).is_some_and(|outcome| outcome.notice)
         || account_switch_refusal_reason(message).is_some()
+        || message.trim() == crate::terminal_ipc::DISK_FULL
 }
 
 /// What a send's notice says when its automatic account switch was refused
@@ -1432,6 +1434,17 @@ mod tests {
         // Text quoting the report is not one.
         assert_eq!(not_installed_provider(&format!("Earlier: {report}")), None);
         assert!(!is_notice(&report));
+    }
+
+    /// The message stays in the composer, and the answer above it is as
+    /// finished as it was.
+    #[test]
+    fn a_full_disk_refuses_the_send_and_not_the_conversation() {
+        use crate::terminal_ipc::DISK_FULL;
+        assert!(answers_one_send(DISK_FULL) && is_notice(DISK_FULL));
+        // A tool that found no room failed in the conversation.
+        assert!(!is_notice("No space left on device (os error 28)"));
+        assert!(!is_notice(&format!("Claude said: {DISK_FULL}")));
     }
 
     /// A refused switch's report keeps the daemon's reason after its summary,

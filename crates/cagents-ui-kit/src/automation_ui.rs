@@ -5111,7 +5111,7 @@ impl State {
                                             "While it's enabled, it runs when a worktree's pull request merges."
                                         }
                                         Some(When::StewardQueue { .. }) => {
-                                            "While it's enabled, it takes the work you mark with Steward in Candidates."
+                                            "While it's enabled, it takes the work you mark with Steward, in Candidates or a worktree's menu."
                                         }
                                         Some(When::Schedule(_)) | None => {
                                             "It runs on its schedule while it's enabled, or when you choose Run now."

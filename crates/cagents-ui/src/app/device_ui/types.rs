@@ -175,6 +175,8 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
             | ProjectCommand::MoveDown
             | ProjectCommand::ResetSidebarOrder
             | ProjectCommand::Remove
+            // The queue is the daemon's this window works with, on the device.
+            | ProjectCommand::Steward(_)
             | ProjectCommand::Delete => return None,
             ProjectCommand::Reveal => SidebarRoute::BrowseOnDevice {
                 project_id: *project_id,

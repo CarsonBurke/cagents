@@ -338,30 +338,103 @@ pub enum SendError {
     Failed(String),
 }
 
+/// The most bytes a person's attachment sends in one part. Smaller than
+/// [`PART_BYTES`], which a device accepts, so that progress moves and a
+/// stall shows within [`TRANSFER_STALL`] even over a slow link.
+pub const TRANSFER_PART_BYTES: usize = 256 * 1024;
+
+/// How long a transfer to a device waits for it to take one part, or for a
+/// connection to it to open, before it calls the device unreachable. A part
+/// of [`TRANSFER_PART_BYTES`] needs about 9 KB/s to arrive in time.
+pub const TRANSFER_STALL: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Sends a validated image to the selected device in parts, and answers the
 /// attachment the device staged. `sent` hears how many bytes the device holds
 /// after each part, and stops the transfer by returning an error.
+/// `cancellation` ends a part the device is slow to take as soon as it is
+/// cancelled.
 #[cfg(feature = "ui")]
 pub fn send(
     bytes: &[u8],
     name: &str,
     provider: crate::agent::Provider,
     sent: impl FnMut(u64) -> Result<(), String>,
+    cancellation: &crate::device_service::file_upload::Cancellation,
 ) -> Result<crate::chat::Attachment, SendError> {
     let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
     // Every part goes over one connection, so the device knows the transfer
     // ended, and drops what it holds of it, once that connection closes.
-    let mut client = crate::device_service::connect_described(
+    let mut client = connect_for_transfer(device, failure_message)?;
+    let _connection = cancellation.register(&client)?;
+    send_with(bytes, name, provider, device, sent, |operation| {
+        client
+            .device_operation_until(operation, std::time::Instant::now() + TRANSFER_STALL)
+            .map_err(|error| part_failure(error, device, "image", failure_message))
+    })
+}
+
+/// A connection to the selected device for an attachment a person is
+/// sending. It is the connection of an explicit action: it dials the device
+/// even where a record of an earlier, unattended attempt says it was down,
+/// and it opens within the remote handshake budget or fails.
+#[cfg(feature = "ui")]
+pub(super) fn connect_for_transfer(
+    device: &str,
+    refused: impl FnOnce(crate::device_service::Failure, &str) -> SendError,
+) -> Result<crate::control::ControlClient, SendError> {
+    use crate::device_service::Failure;
+    crate::device_service::connect_described(
         crate::agent_execution::Authority::from_environment(),
         crate::control::daemon_autostart_disabled(),
-        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-        crate::device_service::ready_client,
+        || {
+            crate::device::registry()
+                .primary()
+                .socket_path_for_explicit_action()
+                .map_err(|error| error.to_string())
+        },
+        crate::device_service::ready_client_for_explicit_action,
         failure,
     )
-    .map_err(|error| failure_message(error, device))?;
-    send_with(bytes, name, provider, device, sent, |operation| {
-        client.device_operation(operation).map_err(failure)
+    .map_err(|failure| match failure {
+        Failure::Failed(detail) => unreachable(device, &detail),
+        failure => refused(failure, device),
     })
+}
+
+/// What a person reads when the device could not be reached at all.
+#[cfg(feature = "ui")]
+fn unreachable(device: &str, detail: &str) -> SendError {
+    let detail = crate::device::newest_stream_diagnostic().unwrap_or_else(|| detail.to_owned());
+    SendError::Failed(format!(
+        "Can't reach {device} ({}).",
+        detail.trim_end_matches('.')
+    ))
+}
+
+/// What a part's failure says: a device that stopped taking parts, or a
+/// connection that ended, says so plainly; anything else as `other` words
+/// the device's or the client's failure.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+pub(super) fn part_failure(
+    error: crate::control::ControlError,
+    device: &str,
+    noun: &str,
+    other: impl FnOnce(crate::device_service::Failure, &str) -> SendError,
+) -> SendError {
+    use crate::control::ControlError;
+    if crate::control::is_timeout_error(&error) {
+        return SendError::Failed(format!(
+            "{device} stopped responding while the {noun} was sent."
+        ));
+    }
+    match error {
+        ControlError::ConnectionClosed
+        | ControlError::ConnectionRejected { .. }
+        | ControlError::Frame(crate::terminal::ipc::FrameError::Io(_)) => SendError::Failed(
+            format!("The connection to {device} ended while the {noun} was sent."),
+        ),
+        error => other(failure(error), device),
+    }
 }
 
 /// The device words its own refusals for the person sending; a failure to
@@ -390,7 +463,7 @@ pub(super) fn send_with(
     mut sent: impl FnMut(u64) -> Result<(), String>,
     mut request: impl FnMut(
         crate::device_service::Operation,
-    ) -> Result<crate::device_service::Reply, crate::device_service::Failure>,
+    ) -> Result<crate::device_service::Reply, SendError>,
 ) -> Result<crate::chat::Attachment, SendError> {
     use crate::digest::sha256_hex;
     let name = within(name, MAX_NAME_BYTES);
@@ -398,7 +471,7 @@ pub(super) fn send_with(
     let sha256 = sha256_hex(bytes);
     let total = bytes.len() as u64;
     let mut offset = 0usize;
-    for chunk in bytes.chunks(PART_BYTES) {
+    for chunk in bytes.chunks(TRANSFER_PART_BYTES) {
         let part = ImagePart {
             upload,
             provider,
@@ -409,8 +482,7 @@ pub(super) fn send_with(
             bytes: chunk.to_vec(),
         };
         offset += chunk.len();
-        let reply = request(crate::device_service::Operation::StageImagePart(part))
-            .map_err(|failure| failure_message(failure, device))?;
+        let reply = request(crate::device_service::Operation::StageImagePart(part))?;
         let crate::device_service::Reply::ImageStaging {
             received,
             attachment,
@@ -719,7 +791,7 @@ mod tests {
                     let crate::device_service::Operation::StageImagePart(part) = operation else {
                         panic!("only image parts are sent");
                     };
-                    assert!(part.bytes.len() <= PART_BYTES);
+                    assert!(part.bytes.len() <= TRANSFER_PART_BYTES);
                     Ok(
                         match uploads
                             .receive(1, part, Instant::now())
@@ -746,10 +818,14 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(
-                progress,
-                [PART_BYTES as u64, PART_BYTES as u64 * 2, bytes.len() as u64]
-            );
+            // Parts small enough that progress moves, and a stall shows,
+            // within the stall budget even over a slow link.
+            let parts = bytes.len().div_ceil(TRANSFER_PART_BYTES);
+            assert!(parts > 8);
+            let expected: Vec<u64> = (1..=parts)
+                .map(|part| (part * TRANSFER_PART_BYTES).min(bytes.len()) as u64)
+                .collect();
+            assert_eq!(progress, expected);
             assert_eq!(std::fs::read(&attachment.path).unwrap(), bytes);
             assert_eq!(attachment.reference.unwrap().name, "screenshot.png");
         });
@@ -798,10 +874,63 @@ mod tests {
                     panic!("only image parts are sent");
                 };
                 sent = Some(part.name);
-                Err(crate::device_service::Failure::Failed("stop".into()))
+                Err(SendError::Failed("stop".into()))
             },
         );
         assert_eq!(sent.unwrap().len(), MAX_NAME_BYTES - 1);
+    }
+
+    /// A device that stops taking parts, or whose connection ends, is said
+    /// to have done so in a sentence of its own; the device's own refusals
+    /// keep their words.
+    #[test]
+    fn a_stalled_or_lost_transfer_says_so_plainly() {
+        use crate::{control::ControlError, terminal::ipc::FrameError};
+        let words = |failure: crate::device_service::Failure, device: &str| {
+            failure_message(failure, device)
+        };
+        let stalled = part_failure(
+            ControlError::ReplyTimeout {
+                timeout: TRANSFER_STALL,
+                error: FrameError::Io(std::io::ErrorKind::TimedOut.into()),
+            },
+            "desktop",
+            "image",
+            words,
+        );
+        assert_eq!(
+            stalled,
+            SendError::Failed("desktop stopped responding while the image was sent.".into())
+        );
+        for lost in [
+            ControlError::ConnectionClosed,
+            ControlError::Frame(FrameError::Io(std::io::ErrorKind::BrokenPipe.into())),
+        ] {
+            assert_eq!(
+                part_failure(lost, "desktop", "file", words),
+                SendError::Failed(
+                    "The connection to desktop ended while the file was sent.".into()
+                )
+            );
+        }
+        let refused = part_failure(
+            ControlError::Remote {
+                code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+                message: "This conversation takes images of up to 5 MiB.".into(),
+                retryable: false,
+            },
+            "desktop",
+            "image",
+            words,
+        );
+        assert_eq!(
+            refused,
+            SendError::Refused("This conversation takes images of up to 5 MiB.".into())
+        );
+        // A part waits no longer than the stall budget, and the budget is
+        // enough for a part over a slow link.
+        assert!(TRANSFER_STALL <= std::time::Duration::from_secs(30));
+        assert!(TRANSFER_PART_BYTES as u64 / TRANSFER_STALL.as_secs() <= 10 * 1024);
     }
 
     #[test]
@@ -817,7 +946,7 @@ mod tests {
             |_| {
                 requests += 1;
                 Ok(crate::device_service::Reply::ImageStaging {
-                    received: PART_BYTES as u64,
+                    received: TRANSFER_PART_BYTES as u64,
                     attachment: None,
                 })
             },
@@ -834,7 +963,12 @@ mod tests {
                 Provider::Codex,
                 "build-host",
                 |_| Ok(()),
-                |_| Err(failure.take().expect("one part is sent")),
+                |_| {
+                    Err(failure_message(
+                        failure.take().expect("one part is sent"),
+                        "build-host",
+                    ))
+                },
             )
             .unwrap_err()
         };

@@ -2945,6 +2945,14 @@ impl Cagents {
                             _ => (!self.device_ui.dirty()).then(|| SAVED_ON_DEVICE.to_owned()),
                         };
                     }
+                    // It would wait behind the change that waits for space.
+                    Ok(Reply::Project { .. }) if self.shared_views.disk_full => {
+                        read.queued_browse = queued_browse;
+                        return self.device_project_pick_refused(
+                            read,
+                            crate::terminal_ipc::DISK_FULL.into(),
+                        );
+                    }
                     Ok(Reply::Project { path, key, kind }) => {
                         // A name learned from the device's checkout listing
                         // outlives the metadata folder's name the key yields.
