@@ -50,11 +50,21 @@ fn the_ordinary_merged_worktree_takes_one_line() {
         }];
     });
     assert_eq!(
-        consequences(&merged, false),
+        consequences(
+            &merged,
+            Telling::Alone {
+                branch_offered: false
+            }
+        ),
         Consequences {
             kept: vec!["The branch feature is kept.".into()],
             lost: Vec::new(),
         }
+    );
+    // A group's list still says which are merged.
+    assert_eq!(
+        consequences(&merged, Telling::Listed).kept,
+        ["Its work is merged in #12. The branch feature is kept."]
     );
 }
 
@@ -80,7 +90,13 @@ fn a_landed_branch_can_go_with_its_worktree() {
     assert_eq!(choices(&kept), (None, false));
     assert_eq!(choices(&dirty), (None, false));
     assert_eq!(
-        consequences(&merged, true).kept,
+        consequences(
+            &merged,
+            Telling::Alone {
+                branch_offered: true
+            }
+        )
+        .kept,
         ["Its work is merged in #12."]
     );
 
@@ -155,7 +171,19 @@ fn unsaved_work_is_named_with_where_it_goes() {
     });
     review.unpushed = Some(1);
     assert_eq!(
-        consequences(&review, false),
+        consequences(&review, Telling::Listed).kept,
+        [
+            "The branch feature is kept, with 1 commit not pushed.",
+            "Saved in a Git snapshot first: 1 staged change, 2 changed files and 1 new file.",
+        ]
+    );
+    assert_eq!(
+        consequences(
+            &review,
+            Telling::Alone {
+                branch_offered: false
+            }
+        ),
         Consequences {
             kept: vec![
                 "The branch feature is kept, and the changes are saved in a Git snapshot.".into(),
@@ -175,7 +203,7 @@ fn what_no_snapshot_keeps_is_called_lost() {
         };
         inspection.nested = vec!["vendor/tool".into()];
     });
-    let said = consequences(&review, false);
+    let said = consequences(&review, Telling::Listed);
     assert_eq!(
         said.lost,
         ["The Git repository inside it, vendor/tool, can't be saved and will be lost."]
@@ -519,7 +547,7 @@ fn a_group_totals_what_each_member_loses() {
         ]
     );
     assert!(
-        consequences(&missing, false)
+        consequences(&missing, Telling::Listed)
             .lost
             .iter()
             .any(|said| said.contains("disk isn't connected, cancel"))
