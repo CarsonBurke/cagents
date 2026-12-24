@@ -120,7 +120,6 @@ host = [
     "dep:image",
     "dep:ksni",
     "dep:memchr",
-    "dep:regex",
     "dep:rusqlite",
     "dep:tokio",
     "tokio/net",
@@ -137,7 +136,6 @@ ui = [
     "dep:croner",
     "dep:ignore",
     "dep:jiff",
-    "dep:regex",
     "dep:rusqlite",
     "dep:tokio",
     "dep:tracing-subscriber",
@@ -180,9 +178,8 @@ hmac = { version = "0.13", optional = true }
 # Finds what the daemon recognizes in a transcript it relays still encoded,
 # without decoding one that holds none. Daemon only.
 memchr = { workspace = true, optional = true }
-# Searches a folder's names and contents, honoring its ignore files.
+# Searches a folder's names, honoring its ignore files.
 ignore = { workspace = true, optional = true }
-regex = { workspace = true, optional = true }
 image = { workspace = true, features = ["png"], optional = true }
 imara-diff.workspace = true
 libc.workspace = true

@@ -6,9 +6,8 @@ use super::{
 };
 use crate::{
     control::{ControlClient, ControlError},
-    file_search::{self, contents::Options},
+    file_search,
     file_watch::{self, Observed, Target, Watched},
-    settings::EditorFindOptions,
 };
 
 /// Long before a request with nothing to say is answered.
@@ -148,7 +147,7 @@ fn search(
 }
 
 #[test]
-fn a_window_searches_the_names_and_contents_of_files_here() {
+fn a_window_searches_the_names_of_files_here() {
     isolated(|window| {
         let root = window.root.clone();
         std::fs::create_dir(root.join("src")).unwrap();
@@ -162,29 +161,14 @@ fn a_window_searches_the_names_and_contents_of_files_here() {
             },
         )
         .unwrap();
-        assert!(
-            matches!(&names, file_search::Reply::Names(found)
-                if found.paths == [Path::new("src/plan.rs")]),
-            "{names:?}"
-        );
-        let contents = |query: &str, regex| file_search::Request::Contents {
-            root: root.clone(),
-            query: query.into(),
-            options: Options {
-                find: EditorFindOptions {
-                    regex,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+        let file_search::Reply::Names(found) = names;
+        assert_eq!(found.paths, [Path::new("src/plan.rs")]);
+        // A folder that can't be named is the window's to correct.
+        let relative = file_search::Request::Names {
+            root: "src".into(),
+            query: "plan".into(),
+            limit: 10,
         };
-        let found = search(&mut window.client, &contents("TODO", false)).unwrap();
-        assert!(
-            matches!(&found, file_search::Reply::Contents(found)
-                if found.files.len() == 1 && found.files[0].path == Path::new("src/plan.rs")),
-            "{found:?}"
-        );
-        // A pattern that can't be read is the person's to correct.
-        assert!(search(&mut window.client, &contents("(", true)).is_err());
+        assert!(search(&mut window.client, &relative).is_err());
     });
 }
