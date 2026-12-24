@@ -34636,11 +34636,11 @@ fn an_agent_that_stopped_for_its_sign_in_resumes_in_its_pane() {
 
 /// Shows `card`'s chat, which no window here lays out, once its next process
 /// answered.
-fn show_again(app: &mut Cagents, card: CardId) {
+fn show_again(app: &mut Cagents, card: CardId, handle: &ClientHandle, items: Vec<Arc<chat::Item>>) {
     let target = chat_runtime(app, card).target;
-    let runtime = app.chat_runtime_mut(target).unwrap();
-    runtime.show(true);
-    runtime.refresh();
+    app.chat_runtime_mut(target).unwrap().show(true);
+    // Hidden, it let go of the transcript, which the daemon sends once more.
+    publish(app, target, handle, |snapshot| snapshot.items = items);
     drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
 }
 
@@ -34678,13 +34678,14 @@ fn a_message_refused_for_its_sign_in_outlasts_the_resume() {
         let (resuming, session) = (attempt.target, attempt.session.clone());
         let mut snapshot = (*handle.snapshot()).clone();
         snapshot.generation += 1;
-        snapshot.items = if saved { refused } else { answered };
+        let items = if saved { refused } else { answered };
+        snapshot.items = items.clone();
         snapshot.error = None;
         snapshot.exited = false;
         snapshot.ready = true;
         let resumed = Arc::new(ClientHandle::fixture(session, snapshot));
-        answer_start(&mut app, resuming, Ok(resumed));
-        show_again(&mut app, card);
+        answer_start(&mut app, resuming, Ok(resumed.clone()));
+        show_again(&mut app, card, &resumed, items);
         let runtime = chat_runtime(&app, card);
         assert_eq!(
             runtime.composer.text().trim(),
@@ -34729,8 +34730,8 @@ fn a_resume_keeps_only_what_the_chat_was_asked_last() {
             snapshot.error = signed_out.clone();
             snapshot.exited = true;
             let refused = Arc::new(ClientHandle::fixture(session, snapshot));
-            answer_start(&mut app, resuming, Ok(refused));
-            show_again(&mut app, card);
+            answer_start(&mut app, resuming, Ok(refused.clone()));
+            show_again(&mut app, card, &refused, Vec::new());
         }
         assert_eq!(app.chat_ui.kept_messages.is_empty(), scrolled_up);
         assert_eq!(chat_runtime(&app, card).composer.text().trim(), "");
